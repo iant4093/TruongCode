@@ -1,1 +1,804 @@
-//! Hidden-directory Git snapshot manager (owned by T1.C2).
+//! Hidden-directory Git snapshot manager (T1.C2).
+//!
+//! [`GitSnapshotManager`] implements [`SnapshotManager`] with a private bare
+//! Git repository that lives outside the workspace:
+//!
+//! ```text
+//! <state_root>/opencode-rs/snapshots/<workspace-hash>/
+//! ```
+//!
+//! `<workspace-hash>` is the BLAKE3 hex digest of the canonical, `/`-normalized
+//! workspace path. Every Git invocation sets `GIT_DIR` to that hidden directory
+//! and `GIT_WORK_TREE` to the canonical workspace root, so the workspace's own
+//! `.git` is never read, created or modified and plain non-Git directories work.
+//!
+//! # Approach
+//!
+//! * [`GitSnapshotManager::snapshot`] initializes the hidden directory with
+//!   `git init --bare` when needed, stages the workspace with `git add -A` and
+//!   captures the resulting tree with `git write-tree`. The tree object is
+//!   content-addressed and holds the current bytes of every non-ignored
+//!   workspace file. The returned [`SnapshotRecord`] stores the normalized
+//!   workspace-relative `files` passed to `snapshot` (including paths that do
+//!   not exist yet, which makes them removable on restore) and is inserted
+//!   into the SQLite `snapshots` table at the injected `db_path`. The manager
+//!   applies the frozen Phase 0 migrations when the database is fresh, so it
+//!   does not depend on the repository layer.
+//! * [`GitSnapshotManager::restore`] lists the recorded tree with
+//!   `git ls-tree -r -z`, writes the blob bytes for every recorded path that
+//!   exists in the tree, and removes recorded paths that are absent from the
+//!   tree. Paths not listed in `files` are left alone, and repeating a restore
+//!   converges on the same bytes, so restore is idempotent.
+//! * [`GitSnapshotManager::latest`] returns the newest row for a session ordered
+//!   by `created_at DESC, rowid DESC`.
+//!
+//! Git invocations and database access are serialized through an internal mutex
+//! so concurrent snapshots cannot corrupt the hidden index, and blocking work
+//! runs on [`tokio::task::spawn_blocking`].
+//!
+//! Note: `git add -A` honors the workspace's `.gitignore` files, so ignored
+//! files are not captured in the tree; a recorded path that is absent from the
+//! tree is removed on restore, as documented by the snapshot contract.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use rusqlite::{Connection, OptionalExtension};
+use uuid::Uuid;
+
+use opencode_core::now_millis;
+use opencode_core::path_util::{normalize_lexical, normalize_path};
+use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
+
+use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
+
+/// Columns selected when loading a `snapshots` row, in [`decode_record`] order.
+const SNAPSHOT_COLUMNS: &str = "id, session_id, message_id, git_tree_oid, files_json, created_at";
+
+/// Hidden-directory Git snapshot manager.
+///
+/// Cloning the manager is cheap: all clones share the same hidden repository,
+/// database path and serialization lock.
+#[derive(Clone)]
+pub struct GitSnapshotManager {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    /// Workspace root as injected, made absolute and lexically normalized.
+    workspace_root: PathBuf,
+    /// Canonical workspace root used for containment checks and Git commands.
+    canonical_workspace_root: PathBuf,
+    /// Workspace root handed to Git (`canonical_workspace_root` without a
+    /// Windows verbatim `\\?\` prefix, which external Git builds reject).
+    git_work_tree: PathBuf,
+    /// SQLite database holding snapshot rows.
+    db_path: PathBuf,
+    /// Bare Git directory hidden under the injected state root.
+    git_dir: PathBuf,
+    /// Serializes Git invocations and database access within this manager.
+    git_lock: Mutex<()>,
+}
+
+impl fmt::Debug for GitSnapshotManager {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GitSnapshotManager")
+            .field("workspace_root", &self.inner.canonical_workspace_root)
+            .field("db_path", &self.inner.db_path)
+            .field("git_dir", &self.inner.git_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One entry of a captured Git tree.
+struct TreeEntry {
+    kind: String,
+    oid: String,
+}
+
+impl GitSnapshotManager {
+    /// Create a manager for `workspace_root` using explicit state and database
+    /// paths (intended for dependency injection in tests and embedding).
+    ///
+    /// The hidden Git directory is
+    /// `state_root/opencode-rs/snapshots/<blake3-hex-of-canonical-workspace-path>`.
+    /// `workspace_root` must exist; it is canonicalized here so that the
+    /// workspace hash and all containment checks are stable even when the
+    /// supplied path traverses a symlink (for example `/var` on macOS).
+    pub fn new(
+        workspace_root: PathBuf,
+        state_root: PathBuf,
+        db_path: PathBuf,
+    ) -> Result<Self, SnapshotError> {
+        let workspace_root = absolute_lexical(&workspace_root)?;
+        let canonical_workspace_root = std::fs::canonicalize(&workspace_root).map_err(|error| {
+            SnapshotError::Io(format!(
+                "cannot resolve workspace root {}: {error}",
+                workspace_root.display()
+            ))
+        })?;
+        if !canonical_workspace_root.is_dir() {
+            return Err(SnapshotError::Other(format!(
+                "workspace root {} is not a directory",
+                canonical_workspace_root.display()
+            )));
+        }
+        let state_root = strip_verbatim_prefix(&absolute_lexical(&state_root)?);
+        let db_path = strip_verbatim_prefix(&absolute_lexical(&db_path)?);
+        let git_dir = state_root
+            .join("opencode-rs")
+            .join("snapshots")
+            .join(workspace_hash(&canonical_workspace_root));
+        let git_work_tree = strip_verbatim_prefix(&canonical_workspace_root);
+        Ok(Self {
+            inner: Arc::new(Inner {
+                workspace_root,
+                canonical_workspace_root,
+                git_work_tree,
+                db_path,
+                git_dir,
+                git_lock: Mutex::new(()),
+            }),
+        })
+    }
+
+    /// Create a manager whose state root is
+    /// `${XDG_STATE_HOME:-$HOME/.local/state}` for the current process.
+    pub fn with_default_state_dir(
+        workspace_root: PathBuf,
+        db_path: PathBuf,
+    ) -> Result<Self, SnapshotError> {
+        let state_root = default_state_root().ok_or_else(|| {
+            SnapshotError::Other(
+                "cannot determine the default state directory: set XDG_STATE_HOME or HOME"
+                    .to_owned(),
+            )
+        })?;
+        Self::new(workspace_root, state_root, db_path)
+    }
+
+    /// Path of the hidden bare Git directory used for snapshots.
+    pub fn git_dir(&self) -> &Path {
+        &self.inner.git_dir
+    }
+
+    /// Canonical workspace root the manager operates on.
+    pub fn canonical_workspace_root(&self) -> &Path {
+        &self.inner.canonical_workspace_root
+    }
+
+    /// SQLite database path holding snapshot rows.
+    pub fn db_path(&self) -> &Path {
+        &self.inner.db_path
+    }
+}
+
+/// `${XDG_STATE_HOME:-$HOME/.local/state}` for the current process.
+///
+/// `XDG_STATE_HOME` takes precedence when set and non-empty. Otherwise
+/// `$HOME/.local/state` is used, falling back to `%USERPROFILE%` on Windows.
+/// Returns `None` when neither variable names a directory; tests should inject
+/// an explicit state root through [`GitSnapshotManager::new`] rather than rely
+/// on the ambient environment.
+pub fn default_state_root() -> Option<PathBuf> {
+    if let Some(xdg_state_home) = std::env::var_os("XDG_STATE_HOME") {
+        if !xdg_state_home.is_empty() {
+            return Some(PathBuf::from(xdg_state_home));
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))?;
+    Some(PathBuf::from(home).join(".local").join("state"))
+}
+
+/// Deterministic BLAKE3 hex hash of the canonical, `/`-normalized workspace
+/// path. Used as the hidden Git directory name.
+pub fn workspace_hash(canonical_workspace_root: &Path) -> String {
+    let normalized = normalize_path(canonical_workspace_root);
+    blake3::hash(normalized.as_bytes()).to_hex().to_string()
+}
+
+#[async_trait]
+impl SnapshotManager for GitSnapshotManager {
+    async fn snapshot(
+        &self,
+        session_id: Uuid,
+        message_id: Uuid,
+        paths: &[PathBuf],
+    ) -> Result<SnapshotRecord, SnapshotError> {
+        let manager = self.clone();
+        let paths = paths.to_vec();
+        run_blocking(move || {
+            manager
+                .inner
+                .snapshot_blocking(session_id, message_id, &paths)
+        })
+        .await
+    }
+
+    async fn restore(&self, snapshot_id: Uuid) -> Result<(), SnapshotError> {
+        let manager = self.clone();
+        run_blocking(move || manager.inner.restore_blocking(snapshot_id)).await
+    }
+
+    async fn latest(&self, session_id: Uuid) -> Result<Option<SnapshotRecord>, SnapshotError> {
+        let manager = self.clone();
+        run_blocking(move || manager.inner.latest_blocking(session_id)).await
+    }
+}
+
+/// Run blocking snapshot work off the async runtime and map join failures to a
+/// typed snapshot error.
+async fn run_blocking<T, F>(work: F) -> Result<T, SnapshotError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, SnapshotError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| SnapshotError::Other(format!("snapshot worker task failed: {error}")))?
+}
+
+impl Inner {
+    fn acquire_lock(&self) -> Result<std::sync::MutexGuard<'_, ()>, SnapshotError> {
+        self.git_lock.lock().map_err(|_| {
+            SnapshotError::Other("snapshot git lock was poisoned by a previous panic".to_owned())
+        })
+    }
+
+    fn snapshot_blocking(
+        &self,
+        session_id: Uuid,
+        message_id: Uuid,
+        paths: &[PathBuf],
+    ) -> Result<SnapshotRecord, SnapshotError> {
+        let _guard = self.acquire_lock()?;
+
+        let mut files: Vec<String> = Vec::new();
+        for path in paths {
+            let relative = self.workspace_relative(path)?;
+            if !files.contains(&relative) {
+                files.push(relative);
+            }
+        }
+
+        self.ensure_git_dir()?;
+        self.run_git(&["add", "-A"])?;
+        let tree_output = self.run_git(&["write-tree"])?;
+        let git_tree_oid = String::from_utf8_lossy(&tree_output).trim().to_owned();
+        if git_tree_oid.is_empty() {
+            return Err(SnapshotError::Git(
+                "`git write-tree` returned an empty tree id".to_owned(),
+            ));
+        }
+
+        let record = SnapshotRecord {
+            id: Uuid::new_v4(),
+            session_id,
+            message_id,
+            git_tree_oid,
+            files,
+            created_at: now_millis(),
+        };
+        let connection = self.open_database()?;
+        insert_snapshot(&connection, &record)?;
+        Ok(record)
+    }
+
+    fn restore_blocking(&self, snapshot_id: Uuid) -> Result<(), SnapshotError> {
+        let _guard = self.acquire_lock()?;
+        let record = {
+            let connection = self.open_database()?;
+            select_snapshot(&connection, snapshot_id)?
+                .ok_or(SnapshotError::NotFound(snapshot_id))?
+        };
+        if !self.canonical_workspace_root.is_dir() {
+            return Err(SnapshotError::Io(format!(
+                "workspace root {} is not a directory",
+                self.canonical_workspace_root.display()
+            )));
+        }
+        let entries = self.list_tree(&record.git_tree_oid)?;
+        for relative in &record.files {
+            let relative_path = validate_relative_path(relative)?;
+            let absolute = self.canonical_workspace_root.join(&relative_path);
+            match entries.get(relative.as_bytes()) {
+                Some(entry) => {
+                    if entry.kind != "blob" {
+                        return Err(SnapshotError::Git(format!(
+                            "snapshot path `{relative}` is a `{}` rather than a file in tree {}",
+                            entry.kind, record.git_tree_oid
+                        )));
+                    }
+                    let content = self.run_git(&["cat-file", "blob", &entry.oid])?;
+                    if let Some(parent) = absolute.parent() {
+                        std::fs::create_dir_all(parent).map_err(|error| {
+                            SnapshotError::Io(format!(
+                                "create directory {}: {error}",
+                                parent.display()
+                            ))
+                        })?;
+                    }
+                    std::fs::write(&absolute, &content).map_err(|error| {
+                        SnapshotError::Io(format!("write {}: {error}", absolute.display()))
+                    })?;
+                }
+                None => match std::fs::remove_file(&absolute) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(SnapshotError::Io(format!(
+                            "remove {}: {error}",
+                            absolute.display()
+                        )))
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
+
+    fn latest_blocking(&self, session_id: Uuid) -> Result<Option<SnapshotRecord>, SnapshotError> {
+        let _guard = self.acquire_lock()?;
+        let connection = self.open_database()?;
+        let session = session_id.to_string();
+        let query = format!(
+            "SELECT {SNAPSHOT_COLUMNS} FROM snapshots \
+             WHERE session_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1"
+        );
+        let row = connection
+            .query_row(&query, [&session], read_raw_row)
+            .optional()
+            .map_err(|error| {
+                SnapshotError::Storage(format!(
+                    "load latest snapshot for session {session_id}: {error}"
+                ))
+            })?;
+        row.map(decode_record).transpose()
+    }
+
+    /// Convert a caller-supplied path into a normalized workspace-relative
+    /// path, rejecting anything that resolves outside the workspace.
+    fn workspace_relative(&self, input: &Path) -> Result<String, SnapshotError> {
+        let candidate = if input.is_absolute() {
+            normalize_lexical(input)
+        } else {
+            normalize_lexical(&self.workspace_root.join(input))
+        };
+        let relative = if let Ok(rest) = candidate.strip_prefix(&self.canonical_workspace_root) {
+            rest.to_path_buf()
+        } else if let Ok(rest) = candidate.strip_prefix(&self.workspace_root) {
+            rest.to_path_buf()
+        } else {
+            let resolved = canonicalize_with_missing_tail(&candidate).map_err(|error| {
+                SnapshotError::Io(format!("cannot resolve path {}: {error}", input.display()))
+            })?;
+            match resolved.strip_prefix(&self.canonical_workspace_root) {
+                Ok(rest) => rest.to_path_buf(),
+                Err(_) => {
+                    return Err(SnapshotError::Other(format!(
+                        "path {} is outside the workspace {}",
+                        input.display(),
+                        self.canonical_workspace_root.display()
+                    )))
+                }
+            }
+        };
+        let mut cleaned = PathBuf::new();
+        for component in relative.components() {
+            match component {
+                Component::Normal(part) => cleaned.push(part),
+                _ => {
+                    return Err(SnapshotError::Other(format!(
+                        "path {} does not name a file inside the workspace {}",
+                        input.display(),
+                        self.canonical_workspace_root.display()
+                    )))
+                }
+            }
+        }
+        if cleaned.as_os_str().is_empty() {
+            return Err(SnapshotError::Other(format!(
+                "path {} does not name a file inside the workspace {}",
+                input.display(),
+                self.canonical_workspace_root.display()
+            )));
+        }
+        if touches_git_metadata(&cleaned) {
+            return Err(SnapshotError::Other(format!(
+                "path {} points inside Git metadata, which snapshots never capture",
+                input.display()
+            )));
+        }
+        if self.canonical_workspace_root.join(&cleaned).is_dir() {
+            return Err(SnapshotError::Other(format!(
+                "path {} is a directory; snapshots track files only",
+                input.display()
+            )));
+        }
+        Ok(normalize_path(&cleaned))
+    }
+
+    /// Create the hidden bare repository when it does not exist yet.
+    fn ensure_git_dir(&self) -> Result<(), SnapshotError> {
+        if !self.git_dir.join("HEAD").is_file() {
+            if let Some(parent) = self.git_dir.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    SnapshotError::Io(format!(
+                        "create snapshot directory {}: {error}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            let hidden = self.git_dir.to_string_lossy().into_owned();
+            // `git init` must not receive `GIT_WORK_TREE` (and needs no
+            // `GIT_DIR`): it initializes the directory passed as its argument.
+            let output = git_command(&self.git_dir, None)
+                .args(["init", "--bare", "--quiet", &hidden])
+                .output()
+                .map_err(|error| {
+                    SnapshotError::Git(format!(
+                        "failed to run `git init --bare {}`: {error}",
+                        self.git_dir.display()
+                    ))
+                })?;
+            if !output.status.success() {
+                return Err(SnapshotError::Git(format!(
+                    "`git init --bare {}` failed with {}: {}",
+                    self.git_dir.display(),
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+        }
+        self.exclude_nested_git_dir()
+    }
+
+    /// If the injected state root happens to live inside the workspace, keep the
+    /// hidden repository out of the snapshotted tree via `info/exclude`.
+    fn exclude_nested_git_dir(&self) -> Result<(), SnapshotError> {
+        let canonical_git_dir =
+            std::fs::canonicalize(&self.git_dir).unwrap_or_else(|_| self.git_dir.clone());
+        let Ok(nested) = canonical_git_dir.strip_prefix(&self.canonical_workspace_root) else {
+            return Ok(());
+        };
+        let pattern = format!("{}/", normalize_path(nested).trim_end_matches('/'));
+        let exclude_path = self.git_dir.join("info").join("exclude");
+        let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+        if existing.lines().any(|line| line == pattern) {
+            return Ok(());
+        }
+        if let Some(parent) = exclude_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                SnapshotError::Io(format!(
+                    "create git exclude directory {}: {error}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let mut updated = existing;
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(&pattern);
+        updated.push('\n');
+        std::fs::write(&exclude_path, updated).map_err(|error| {
+            SnapshotError::Io(format!(
+                "write git exclude file {}: {error}",
+                exclude_path.display()
+            ))
+        })
+    }
+
+    /// Run one Git command against the hidden repository and workspace.
+    fn run_git(&self, args: &[&str]) -> Result<Vec<u8>, SnapshotError> {
+        let output = git_command(&self.git_dir, Some(&self.git_work_tree))
+            .current_dir(&self.git_work_tree)
+            .args(args)
+            .output()
+            .map_err(|error| {
+                SnapshotError::Git(format!("failed to run `git {}`: {error}", args.join(" ")))
+            })?;
+        if !output.status.success() {
+            return Err(SnapshotError::Git(format!(
+                "`git {}` failed with {}: {}",
+                args.join(" "),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(output.stdout)
+    }
+
+    /// Parse `git ls-tree -r -z <tree>` into path (raw bytes) -> entry.
+    fn list_tree(&self, tree_oid: &str) -> Result<HashMap<Vec<u8>, TreeEntry>, SnapshotError> {
+        let output = self.run_git(&["ls-tree", "-r", "-z", tree_oid])?;
+        let mut entries = HashMap::new();
+        for raw_entry in output.split(|byte| *byte == 0) {
+            if raw_entry.is_empty() {
+                continue;
+            }
+            let Some(tab) = raw_entry.iter().position(|byte| *byte == b'\t') else {
+                return Err(SnapshotError::Git(format!(
+                    "unexpected `git ls-tree` entry for tree {tree_oid}"
+                )));
+            };
+            let header = String::from_utf8_lossy(&raw_entry[..tab]);
+            let mut fields = header.split_whitespace();
+            let _mode = fields.next();
+            let Some(kind) = fields.next() else {
+                return Err(SnapshotError::Git(format!(
+                    "unexpected `git ls-tree` entry for tree {tree_oid}"
+                )));
+            };
+            let Some(oid) = fields.next() else {
+                return Err(SnapshotError::Git(format!(
+                    "unexpected `git ls-tree` entry for tree {tree_oid}"
+                )));
+            };
+            entries.insert(
+                raw_entry[tab + 1..].to_vec(),
+                TreeEntry {
+                    kind: kind.to_owned(),
+                    oid: oid.to_owned(),
+                },
+            );
+        }
+        Ok(entries)
+    }
+
+    /// Open the snapshot database, creating it and applying the frozen Phase 0
+    /// migrations when needed.
+    fn open_database(&self) -> Result<Connection, SnapshotError> {
+        if let Some(parent) = self.db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    SnapshotError::Storage(format!(
+                        "create database directory {}: {error}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+        let connection = Connection::open(&self.db_path).map_err(|error| {
+            SnapshotError::Storage(format!("open database {}: {error}", self.db_path.display()))
+        })?;
+        connection
+            .busy_timeout(Duration::from_secs(10))
+            .map_err(|error| {
+                SnapshotError::Storage(format!("configure sqlite busy timeout: {error}"))
+            })?;
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .map_err(|error| {
+                SnapshotError::Storage(format!("enable sqlite foreign keys: {error}"))
+            })?;
+        migrate_database(&connection)?;
+        Ok(connection)
+    }
+}
+
+/// Build a `git` command isolated from the user's global and system Git config.
+///
+/// With `work_tree` set, the command is pointed at the hidden repository and
+/// that workspace work tree; without it, `git init` operates purely on its
+/// path argument.
+fn git_command(git_dir: &Path, work_tree: Option<&Path>) -> Command {
+    let mut command = Command::new("git");
+    command.env("GIT_CONFIG_NOSYSTEM", "1");
+    command.env("GIT_CONFIG_GLOBAL", null_device());
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(work_tree) = work_tree {
+        command.env("GIT_DIR", git_dir);
+        command.env("GIT_WORK_TREE", work_tree);
+    }
+    command
+}
+
+/// A null device path usable as an empty Git config file.
+fn null_device() -> &'static str {
+    if cfg!(windows) {
+        "NUL"
+    } else {
+        "/dev/null"
+    }
+}
+
+/// Remove a Windows verbatim path prefix (`\\?\`) so external tools such as
+/// `git` receive ordinary drive or UNC paths. No-op on non-Windows platforms.
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(text) = path.to_str() {
+            if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = text.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Apply any frozen migrations the database has not seen yet.
+fn migrate_database(connection: &Connection) -> Result<(), SnapshotError> {
+    let current: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| SnapshotError::Storage(format!("read sqlite user_version: {error}")))?;
+    let current = u32::try_from(current)
+        .map_err(|_| SnapshotError::Storage(format!("invalid sqlite user_version {current}")))?;
+    if current > LATEST_SCHEMA_VERSION {
+        return Err(SnapshotError::Storage(format!(
+            "database schema version {current} is newer than supported version {LATEST_SCHEMA_VERSION}"
+        )));
+    }
+    for migration in MIGRATIONS {
+        if migration.version <= current {
+            continue;
+        }
+        connection.execute_batch(migration.sql).map_err(|error| {
+            SnapshotError::Storage(format!(
+                "apply migration `{}` to snapshot database: {error}",
+                migration.name
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Absolute, lexically normalized form of `path` without touching the
+/// filesystem.
+fn absolute_lexical(path: &Path) -> Result<PathBuf, SnapshotError> {
+    if path.is_absolute() {
+        Ok(normalize_lexical(path))
+    } else {
+        let current = std::env::current_dir().map_err(|error| {
+            SnapshotError::Io(format!("cannot read current directory: {error}"))
+        })?;
+        Ok(normalize_lexical(&current.join(path)))
+    }
+}
+
+/// Canonicalize `path`, tolerating a tail that does not exist yet by resolving
+/// the deepest existing ancestor and re-appending the missing components.
+fn canonicalize_with_missing_tail(path: &Path) -> std::io::Result<PathBuf> {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path.to_path_buf();
+    loop {
+        match std::fs::canonicalize(&cursor) {
+            Ok(mut resolved) => {
+                for part in tail.iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
+            }
+            Err(error) => match (cursor.file_name(), cursor.parent()) {
+                (Some(name), Some(parent)) => {
+                    tail.push(name.to_os_string());
+                    cursor = parent.to_path_buf();
+                }
+                _ => return Err(error),
+            },
+        }
+    }
+}
+
+/// Validate a stored normalized workspace-relative path before joining it to
+/// the workspace root.
+fn validate_relative_path(relative: &str) -> Result<PathBuf, SnapshotError> {
+    if relative.is_empty() || relative.contains('\\') {
+        return Err(SnapshotError::Other(format!(
+            "invalid snapshot path `{relative}`"
+        )));
+    }
+    let mut cleaned = PathBuf::new();
+    for component in Path::new(relative).components() {
+        match component {
+            Component::Normal(part) => cleaned.push(part),
+            _ => {
+                return Err(SnapshotError::Other(format!(
+                    "snapshot path `{relative}` escapes the workspace"
+                )))
+            }
+        }
+    }
+    if cleaned.as_os_str().is_empty() {
+        return Err(SnapshotError::Other(format!(
+            "invalid snapshot path `{relative}`"
+        )));
+    }
+    if touches_git_metadata(&cleaned) {
+        return Err(SnapshotError::Other(format!(
+            "snapshot path `{relative}` points inside Git metadata, which snapshots never touch"
+        )));
+    }
+    Ok(cleaned)
+}
+
+/// Whether a workspace-relative path points at Git metadata (any `.git`
+/// component). Snapshots must never capture, restore or remove the user's
+/// `.git`, so such paths are rejected as a typed error.
+fn touches_git_metadata(relative: &Path) -> bool {
+    relative
+        .components()
+        .any(|component| matches!(component, Component::Normal(part) if part == ".git"))
+}
+
+type RawSnapshotRow = (String, String, String, String, String, i64);
+
+fn read_raw_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSnapshotRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+    ))
+}
+
+fn parse_uuid(value: &str, field: &str) -> Result<Uuid, SnapshotError> {
+    Uuid::parse_str(value).map_err(|error| {
+        SnapshotError::Storage(format!(
+            "invalid {field} uuid `{value}` in snapshots table: {error}"
+        ))
+    })
+}
+
+fn decode_record(raw: RawSnapshotRow) -> Result<SnapshotRecord, SnapshotError> {
+    let (id, session_id, message_id, git_tree_oid, files_json, created_at) = raw;
+    let files: Vec<String> = serde_json::from_str(&files_json)
+        .map_err(|error| SnapshotError::Storage(format!("decode snapshots.files_json: {error}")))?;
+    Ok(SnapshotRecord {
+        id: parse_uuid(&id, "snapshot")?,
+        session_id: parse_uuid(&session_id, "session")?,
+        message_id: parse_uuid(&message_id, "message")?,
+        git_tree_oid,
+        files,
+        created_at,
+    })
+}
+
+fn insert_snapshot(connection: &Connection, record: &SnapshotRecord) -> Result<(), SnapshotError> {
+    let files_json = serde_json::to_string(&record.files)
+        .map_err(|error| SnapshotError::Storage(format!("encode snapshots.files_json: {error}")))?;
+    connection
+        .execute(
+            "INSERT INTO snapshots \
+             (id, session_id, message_id, git_tree_oid, files_json, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                record.id.to_string(),
+                record.session_id.to_string(),
+                record.message_id.to_string(),
+                record.git_tree_oid,
+                files_json,
+                record.created_at,
+            ],
+        )
+        .map_err(|error| {
+            SnapshotError::Storage(format!("insert snapshot {}: {error}", record.id))
+        })?;
+    Ok(())
+}
+
+fn select_snapshot(
+    connection: &Connection,
+    snapshot_id: Uuid,
+) -> Result<Option<SnapshotRecord>, SnapshotError> {
+    let id = snapshot_id.to_string();
+    let query = format!("SELECT {SNAPSHOT_COLUMNS} FROM snapshots WHERE id = ?1");
+    let row = connection
+        .query_row(&query, [&id], read_raw_row)
+        .optional()
+        .map_err(|error| SnapshotError::Storage(format!("load snapshot {snapshot_id}: {error}")))?;
+    row.map(decode_record).transpose()
+}
