@@ -1,0 +1,1681 @@
+//! Integration tests for the lazy LSP diagnostics client (T2.F1).
+//!
+//! Every test drives an in-process fake language server over a
+//! `tokio::io::duplex` pipe (the only real child process is spawned by the
+//! `#[cfg(unix)]` cleanup test), so the suite is deterministic and never
+//! requires a real language server to be installed.
+
+use std::future::Future;
+use std::io;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use opencode_core::lsp::{DiagnosticSeverity, LspClient};
+use opencode_integrations::lsp::{
+    Language, LspConfig, LspConnection, LspManager, LspServerConfig, LspServerProcess,
+    LspTransport, DEFAULT_INITIALIZE_TIMEOUT, DEFAULT_WAIT_TIMEOUT,
+};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+// ---------------------------------------------------------------------------
+// Independent JSON-RPC framing used by the fake server side
+// ---------------------------------------------------------------------------
+
+fn encode_message(value: &Value) -> Vec<u8> {
+    let body = serde_json::to_vec(value).expect("serialize fake server message");
+    let mut frame = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+    frame.extend_from_slice(&body);
+    frame
+}
+
+/// Build the percent-encoded `file://` URI a spec-compliant client is expected
+/// to send for `path` (independent re-implementation for assertions).
+fn expected_file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let raw = raw.strip_prefix("//?/").unwrap_or(&raw);
+    let normalized = if raw.starts_with('/') {
+        raw.to_owned()
+    } else {
+        format!("/{raw}")
+    };
+    let mut uri = String::from("file://");
+    for byte in normalized.bytes() {
+        let ch = char::from(byte);
+        if ch.is_ascii_alphanumeric() || matches!(ch, '/' | ':' | '-' | '.' | '_' | '~') {
+            uri.push(ch);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
+struct MessageReader {
+    buffer: Vec<u8>,
+}
+
+impl MessageReader {
+    fn new() -> Self {
+        Self { buffer: Vec::new() }
+    }
+
+    async fn read(&mut self, stream: &mut DuplexStream) -> Option<Value> {
+        loop {
+            if let Some(value) = self.take() {
+                return Some(value);
+            }
+            let mut chunk = [0u8; 4096];
+            let read = stream.read(&mut chunk).await.expect("fake server read");
+            if read == 0 {
+                return None;
+            }
+            self.buffer.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    fn take(&mut self) -> Option<Value> {
+        let header_end = self.buffer.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let header =
+            std::str::from_utf8(&self.buffer[..header_end]).expect("client header is UTF-8");
+        let length = header
+            .split("\r\n")
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim().eq_ignore_ascii_case("content-length").then(|| {
+                    value
+                        .trim()
+                        .parse::<usize>()
+                        .expect("client Content-Length is numeric")
+                })
+            })
+            .expect("client sent a Content-Length header");
+        let start = header_end + 4;
+        if self.buffer.len() < start + length {
+            return None;
+        }
+        let body = self.buffer[start..start + length].to_vec();
+        self.buffer.drain(..start + length);
+        Some(serde_json::from_slice(&body).expect("client message is valid JSON"))
+    }
+}
+
+struct FakeServerIo {
+    stream: DuplexStream,
+    reader: MessageReader,
+    log: Arc<Mutex<Vec<Value>>>,
+}
+
+impl FakeServerIo {
+    /// Read one client message and append it to the transport message log.
+    async fn recv(&mut self) -> Option<Value> {
+        let value = self.reader.read(&mut self.stream).await?;
+        self.log
+            .lock()
+            .expect("fake server log lock")
+            .push(value.clone());
+        Some(value)
+    }
+
+    async fn expect_recv(&mut self, what: &str) -> Value {
+        self.recv()
+            .await
+            .unwrap_or_else(|| panic!("fake server expected {what}"))
+    }
+
+    async fn send(&mut self, value: &Value) {
+        let frame = encode_message(value);
+        self.stream
+            .write_all(&frame)
+            .await
+            .expect("fake server write");
+        self.stream.flush().await.expect("fake server flush");
+    }
+
+    /// Write one message one small chunk at a time so the client's framing
+    /// buffer has to reassemble across arbitrary chunk boundaries.
+    async fn send_chunked(&mut self, value: &Value, chunk_size: usize) {
+        let frame = encode_message(value);
+        for chunk in frame.chunks(chunk_size.max(1)) {
+            self.stream
+                .write_all(chunk)
+                .await
+                .expect("fake server chunk write");
+            self.stream.flush().await.expect("fake server chunk flush");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    async fn send_raw(&mut self, bytes: &[u8]) {
+        self.stream
+            .write_all(bytes)
+            .await
+            .expect("fake server raw write");
+        self.stream.flush().await.expect("fake server raw flush");
+    }
+}
+
+type HandlerFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type Handler = Box<dyn FnOnce(DuplexStream) -> HandlerFuture + Send>;
+type ConnectFn = Box<dyn Fn(Language, &LspServerConfig) -> io::Result<LspConnection> + Send + Sync>;
+
+/// A fake server transport: the first `connect` spawns the scripted handler on
+/// an in-process duplex pipe.
+struct ScriptedTransport {
+    connect: ConnectFn,
+    calls: Mutex<Vec<(Language, LspServerConfig)>>,
+}
+
+impl ScriptedTransport {
+    fn new<F>(connect: F) -> Arc<Self>
+    where
+        F: Fn(Language, &LspServerConfig) -> io::Result<LspConnection> + Send + Sync + 'static,
+    {
+        Arc::new(Self {
+            connect: Box::new(connect),
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn calls(&self) -> Vec<(Language, LspServerConfig)> {
+        self.calls.lock().expect("transport call log lock").clone()
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.lock().expect("transport call log lock").len()
+    }
+}
+
+impl LspTransport for ScriptedTransport {
+    fn connect(&self, language: Language, server: &LspServerConfig) -> io::Result<LspConnection> {
+        self.calls
+            .lock()
+            .expect("transport call log lock")
+            .push((language, server.clone()));
+        (self.connect)(language, server)
+    }
+}
+
+struct FakeServer {
+    transport: Arc<ScriptedTransport>,
+    log: Arc<Mutex<Vec<Value>>>,
+}
+
+impl FakeServer {
+    fn manager(&self, config: LspConfig) -> LspManager {
+        LspManager::with_transport(config, self.transport.clone())
+    }
+
+    /// All client -> server messages observed by the fake server, in order.
+    fn messages(&self) -> Vec<Value> {
+        self.log.lock().expect("fake server log lock").clone()
+    }
+
+    fn methods(&self) -> Vec<String> {
+        self.messages()
+            .iter()
+            .filter_map(|message| {
+                message
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+}
+
+fn fake_server_inner<F, Fut>(handler: F, process: Option<Box<dyn LspServerProcess>>) -> FakeServer
+where
+    F: FnOnce(FakeServerIo) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let log: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let log_for_handler = log.clone();
+    let handler: Handler = Box::new(move |stream| {
+        let io = FakeServerIo {
+            stream,
+            reader: MessageReader::new(),
+            log: log_for_handler.clone(),
+        };
+        Box::pin(handler(io))
+    });
+    let handler_slot: Mutex<Option<Handler>> = Mutex::new(Some(handler));
+    let process_slot: Mutex<Option<Box<dyn LspServerProcess>>> = Mutex::new(process);
+    let transport = ScriptedTransport::new(move |_, _| {
+        let handler = handler_slot
+            .lock()
+            .expect("fake handler lock")
+            .take()
+            .ok_or_else(|| io::Error::other("fake transport was connected more than once"))?;
+        let process = process_slot.lock().expect("fake process lock").take();
+        let (client_side, server_side) = tokio::io::duplex(1024);
+        tokio::spawn(handler(server_side));
+        let (reader, writer) = tokio::io::split(client_side);
+        Ok(LspConnection {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+            process,
+        })
+    });
+    FakeServer { transport, log }
+}
+
+fn fake_server<F, Fut>(handler: F) -> FakeServer
+where
+    F: FnOnce(FakeServerIo) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    fake_server_inner(handler, None)
+}
+
+fn fake_server_with_process<F, Fut>(handler: F, process: Box<dyn LspServerProcess>) -> FakeServer
+where
+    F: FnOnce(FakeServerIo) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    fake_server_inner(handler, Some(process))
+}
+
+// ---------------------------------------------------------------------------
+// Fake server helpers
+// ---------------------------------------------------------------------------
+
+async fn accept_initialize_with(
+    io: &mut FakeServerIo,
+    capabilities: Value,
+    chunk_size: usize,
+) -> Value {
+    let request = io.expect_recv("initialize request").await;
+    assert_eq!(
+        request["method"], "initialize",
+        "the first client message must be the initialize request"
+    );
+    assert!(
+        request["id"].is_i64(),
+        "initialize must carry a numeric request id: {request}"
+    );
+    let response = json!({
+        "jsonrpc": "2.0",
+        "id": request["id"].clone(),
+        "result": { "capabilities": capabilities },
+    });
+    if chunk_size > 0 {
+        io.send_chunked(&response, chunk_size).await;
+    } else {
+        io.send(&response).await;
+    }
+    let initialized = io.expect_recv("initialized notification").await;
+    assert_eq!(initialized["method"], "initialized");
+    assert!(
+        initialized.get("id").is_none(),
+        "initialized must be a notification without an id"
+    );
+    request
+}
+
+async fn accept_initialize(io: &mut FakeServerIo, chunk_size: usize) -> Value {
+    accept_initialize_with(io, json!({"textDocumentSync": 1}), chunk_size).await
+}
+
+async fn publish_diagnostics(
+    io: &mut FakeServerIo,
+    uri: &str,
+    diagnostics: Value,
+    chunk_size: usize,
+) {
+    let message = json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/publishDiagnostics",
+        "params": { "uri": uri, "diagnostics": diagnostics },
+    });
+    if chunk_size > 0 {
+        io.send_chunked(&message, chunk_size).await;
+    } else {
+        io.send(&message).await;
+    }
+}
+
+/// Reply to the LSP `shutdown` request and stop at the `exit` notification.
+async fn serve_until_shutdown(io: &mut FakeServerIo) {
+    while let Some(message) = io.recv().await {
+        match message.get("method").and_then(Value::as_str) {
+            Some("shutdown") => {
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": message["id"].clone(),
+                    "result": null,
+                });
+                io.send(&response).await;
+            }
+            Some("exit") => break,
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProcessCounters {
+    kills: AtomicUsize,
+    waits: AtomicUsize,
+}
+
+struct RecordingProcess {
+    counters: Arc<ProcessCounters>,
+}
+
+#[async_trait]
+impl LspServerProcess for RecordingProcess {
+    fn kill(&self) {
+        self.counters.kills.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn wait_for_exit(&self, _timeout: Duration) -> bool {
+        self.counters.waits.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+}
+
+fn base_config(root: &Path) -> LspConfig {
+    LspConfig::default().with_root(root)
+}
+
+/// Wait until the fake server's recorded message log contains `method`.
+///
+/// The client writes the `exit` notification to the pipe before returning from
+/// `shutdown()`; the fake server task still has to read it.
+async fn wait_for_method(server: &FakeServer, method: &str) {
+    for _ in 0..200 {
+        if server.methods().iter().any(|seen| seen == method) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!(
+        "fake server never received `{method}`; recorded methods: {:?}",
+        server.methods()
+    );
+}
+
+fn diagnostic_error(message: &str) -> Value {
+    json!({
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+        "severity": 1,
+        "message": message,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn defaults_cover_rs_ts_py_and_500ms_wait() {
+    assert_eq!(DEFAULT_WAIT_TIMEOUT, Duration::from_millis(500));
+    assert_eq!(DEFAULT_INITIALIZE_TIMEOUT, Duration::from_secs(10));
+
+    let config = LspConfig::default();
+    assert_eq!(config.wait_timeout, Duration::from_millis(500));
+    assert_eq!(config.initialize_timeout, Duration::from_secs(10));
+
+    let rust = config
+        .server(Language::Rust)
+        .expect("rust server configured");
+    assert_eq!(rust.command, "rust-analyzer");
+    assert!(rust.args.is_empty());
+
+    let typescript = config
+        .server(Language::TypeScript)
+        .expect("typescript server configured");
+    assert_eq!(typescript.command, "typescript-language-server");
+    assert_eq!(typescript.args, vec!["--stdio".to_owned()]);
+
+    let python = config
+        .server(Language::Python)
+        .expect("python server configured");
+    assert_eq!(python.command, "pyright-langserver");
+    assert_eq!(python.args, vec!["--stdio".to_owned()]);
+
+    assert_eq!(
+        Language::ALL,
+        [Language::Rust, Language::TypeScript, Language::Python]
+    );
+    assert_eq!(
+        Language::from_path(Path::new("src/main.rs")),
+        Some(Language::Rust)
+    );
+    assert_eq!(
+        Language::from_path(Path::new("web/app.ts")),
+        Some(Language::TypeScript)
+    );
+    assert_eq!(
+        Language::from_path(Path::new("script.py")),
+        Some(Language::Python)
+    );
+    assert_eq!(
+        Language::from_path(Path::new("script.PY")),
+        Some(Language::Python)
+    );
+    assert_eq!(Language::from_path(Path::new("script.js")), None);
+    assert_eq!(Language::from_path(Path::new("README.md")), None);
+    assert_eq!(Language::from_path(Path::new("Makefile")), None);
+    assert_eq!(Language::Rust.language_id(), "rust");
+    assert_eq!(Language::TypeScript.language_id(), "typescript");
+    assert_eq!(Language::Python.language_id(), "python");
+
+    let manager = LspManager::new();
+    assert_eq!(manager.config().wait_timeout, Duration::from_millis(500));
+    assert!(!manager.is_closed());
+
+    let custom = LspServerConfig::new("custom-server")
+        .with_args(["--stdio", "--flag"])
+        .with_env("OPENCODE_TEST", "1");
+    assert_eq!(custom.command, "custom-server");
+    assert_eq!(custom.args, vec!["--stdio".to_owned(), "--flag".to_owned()]);
+    assert_eq!(
+        custom.env.get("OPENCODE_TEST").map(String::as_str),
+        Some("1")
+    );
+
+    let config = config
+        .without_language(Language::Python)
+        .with_server(Language::Rust, custom.clone());
+    assert!(config.server(Language::Python).is_none());
+    assert_eq!(config.server(Language::Rust), Some(&custom));
+
+    let config = config
+        .with_root("/tmp/workspace")
+        .with_wait_timeout(Duration::from_millis(25));
+    assert_eq!(config.root.as_deref(), Some(Path::new("/tmp/workspace")));
+    assert_eq!(config.wait_timeout, Duration::from_millis(25));
+    let config = config.with_initialize_timeout(Duration::from_millis(75));
+    assert_eq!(config.initialize_timeout, Duration::from_millis(75));
+    assert!(config.without_root().root.is_none());
+}
+
+#[tokio::test]
+async fn initialize_did_open_and_normalized_diagnostics() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nested = dir.path().join("my dir");
+    std::fs::create_dir_all(&nested).expect("create nested directory");
+    let file = nested.join("caf\u{e9} main.rs");
+    let initial_text = "fn main() {\n    let unused = 1;\n}\n";
+    std::fs::write(&file, initial_text).expect("write source file");
+
+    // Publish via a path with a `..` segment (and, on macOS, the `/var` symlink):
+    // the client can only match it after percent-decoding AND canonicalizing.
+    let published_path = nested.join("..").join("my dir").join("caf\u{e9} main.rs");
+    let published_uri = expected_file_uri(&published_path);
+    let server_text = initial_text.to_owned();
+    let server_file = file.clone();
+
+    let server = fake_server(move |mut io| async move {
+        let initialize = accept_initialize(&mut io, 3).await;
+
+        let open = io.expect_recv("didOpen notification").await;
+        assert_eq!(open["method"], "textDocument/didOpen");
+        let text_document = &open["params"]["textDocument"];
+        assert_eq!(text_document["text"], json!(server_text));
+        assert_eq!(text_document["languageId"], json!("rust"));
+        assert_eq!(text_document["version"], json!(1));
+        let opened_uri = text_document["uri"]
+            .as_str()
+            .expect("didOpen uri")
+            .to_owned();
+        assert!(
+            opened_uri.contains("my%20dir"),
+            "spaces must be percent-encoded in didOpen URIs: {opened_uri}"
+        );
+        assert!(
+            opened_uri.contains("caf%C3%A9"),
+            "non-ASCII bytes must be percent-encoded in didOpen URIs: {opened_uri}"
+        );
+        let canonical_file = std::fs::canonicalize(&server_file).expect("canonicalize file");
+        assert_eq!(opened_uri, expected_file_uri(&canonical_file));
+        assert_ne!(
+            published_uri, opened_uri,
+            "publish URI is deliberately non-canonical"
+        );
+
+        let diagnostics = json!([
+            {
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                "severity": 1,
+                "code": 42,
+                "source": "rustc",
+                "message": "expected `;`, found `caf\u{e9} \u{2615}`",
+            },
+            {
+                "range": {"start": {"line": 4, "character": 3}, "end": {"line": 4, "character": 9}},
+                "severity": 2,
+                "code": "unused_variables",
+                "source": "rustc",
+                "message": "unused variable",
+            },
+            {
+                "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 1}},
+                "severity": 3,
+                "message": "information",
+            },
+            {
+                "range": {"start": {"line": 2, "character": 1}, "end": {"line": 2, "character": 2}},
+                "severity": 4,
+                "message": "hint",
+            },
+            {
+                "range": {"start": {"line": 3, "character": 2}, "end": {"line": 3, "character": 3}},
+                "message": "omitted severity defaults to hint",
+            },
+        ]);
+        // Small chunks split the header, body and multi-byte UTF-8 sequences.
+        publish_diagnostics(&mut io, &published_uri, diagnostics, 7).await;
+        io.send(&json!({"jsonrpc": "2.0", "method": "window/logMessage", "params": {"type": 3, "message": "ignored"}})).await;
+        assert_eq!(initialize["method"], "initialize");
+        serve_until_shutdown(&mut io).await;
+    });
+
+    let config = base_config(dir.path()).with_wait_timeout(Duration::from_millis(500));
+    let manager = server.manager(config);
+    let diagnostics = manager.diagnostics(&file).await;
+
+    assert_eq!(
+        diagnostics.len(),
+        5,
+        "expected five normalized diagnostics: {diagnostics:?}"
+    );
+    for diagnostic in &diagnostics {
+        assert_eq!(
+            diagnostic.path, file,
+            "returned path must be the requested path"
+        );
+    }
+
+    assert_eq!(diagnostics[0].line, 1);
+    assert_eq!(diagnostics[0].column, 1);
+    assert_eq!(diagnostics[0].severity, DiagnosticSeverity::Error);
+    assert_eq!(
+        diagnostics[0].message,
+        "expected `;`, found `caf\u{e9} \u{2615}`"
+    );
+    assert_eq!(diagnostics[0].source.as_deref(), Some("rustc"));
+    assert_eq!(diagnostics[0].code.as_deref(), Some("42"));
+
+    assert_eq!(diagnostics[1].line, 5);
+    assert_eq!(diagnostics[1].column, 4);
+    assert_eq!(diagnostics[1].severity, DiagnosticSeverity::Warning);
+    assert_eq!(diagnostics[1].source.as_deref(), Some("rustc"));
+    assert_eq!(diagnostics[1].code.as_deref(), Some("unused_variables"));
+
+    assert_eq!(diagnostics[2].line, 2);
+    assert_eq!(diagnostics[2].column, 1);
+    assert_eq!(diagnostics[2].severity, DiagnosticSeverity::Information);
+    assert_eq!(diagnostics[2].source, None);
+    assert_eq!(diagnostics[2].code, None);
+
+    assert_eq!(diagnostics[3].line, 3);
+    assert_eq!(diagnostics[3].column, 2);
+    assert_eq!(diagnostics[3].severity, DiagnosticSeverity::Hint);
+
+    assert_eq!(diagnostics[4].line, 4);
+    assert_eq!(diagnostics[4].column, 3);
+    assert_eq!(diagnostics[4].severity, DiagnosticSeverity::Hint);
+    assert_eq!(diagnostics[4].source, None);
+    assert_eq!(diagnostics[4].code, None);
+
+    // Protocol-level assertions on what the client sent.
+    let messages = server.messages();
+    let methods = server.methods();
+    assert_eq!(
+        methods,
+        ["initialize", "initialized", "textDocument/didOpen"],
+        "unexpected client messages: {messages:?}"
+    );
+    let initialize = &messages[0];
+    let params = &initialize["params"];
+    let canonical_root = std::fs::canonicalize(dir.path()).expect("canonicalize root");
+    let expected_root_uri = expected_file_uri(&canonical_root);
+    assert_eq!(params["rootUri"], json!(expected_root_uri));
+    assert_eq!(
+        params["rootPath"],
+        json!(canonical_root.to_string_lossy().into_owned())
+    );
+    assert_eq!(
+        params["workspaceFolders"][0]["uri"],
+        json!(expected_root_uri)
+    );
+    assert!(params["capabilities"].is_object());
+    assert_eq!(
+        params["capabilities"]["textDocument"]["synchronization"]["dynamicRegistration"],
+        json!(false)
+    );
+    assert!(params["capabilities"]["textDocument"]["publishDiagnostics"].is_object());
+    assert_eq!(params["clientInfo"]["name"], json!("opencode-rs"));
+    assert_eq!(messages[1]["params"], json!({}));
+    assert!(messages[1].get("id").is_none());
+
+    let calls = server.transport.calls();
+    assert_eq!(calls.len(), 1, "one language, one server");
+    assert_eq!(calls[0].0, Language::Rust);
+    assert_eq!(calls[0].1.command, "rust-analyzer");
+    assert!(calls[0].1.args.is_empty());
+
+    manager.shutdown().await;
+    assert_eq!(server.transport.call_count(), 1);
+}
+
+#[tokio::test]
+async fn did_change_sends_full_text_and_refreshes_diagnostics() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("lib.rs");
+    std::fs::write(&file, "fn one() {}\n").expect("write initial content");
+
+    let server = fake_server(move |mut io| async move {
+        // Advertise Incremental sync: the client still sends full-text changes,
+        // which LSP defines as a valid full replacement for incremental servers.
+        accept_initialize_with(&mut io, json!({"textDocumentSync": 2}), 0).await;
+
+        let open = io.expect_recv("didOpen notification").await;
+        assert_eq!(open["method"], "textDocument/didOpen");
+        assert_eq!(open["params"]["textDocument"]["version"], json!(1));
+        let uri = open["params"]["textDocument"]["uri"]
+            .as_str()
+            .expect("didOpen uri")
+            .to_owned();
+        publish_diagnostics(
+            &mut io,
+            &uri,
+            json!([{
+                "range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 6}},
+                "severity": 1,
+                "message": "first error",
+            }]),
+            0,
+        )
+        .await;
+
+        let change = io.expect_recv("didChange notification").await;
+        assert_eq!(change["method"], "textDocument/didChange");
+        let document = &change["params"]["textDocument"];
+        assert_eq!(document["uri"], json!(uri));
+        assert_eq!(document["version"], json!(2));
+        assert_eq!(
+            change["params"]["contentChanges"],
+            json!([{"text": "fn one() { let x = 1; }\n"}])
+        );
+        let content_changes = change["params"]["contentChanges"]
+            .as_array()
+            .expect("contentChanges array");
+        assert_eq!(content_changes.len(), 1);
+        assert!(
+            !content_changes[0]
+                .as_object()
+                .expect("content change object")
+                .contains_key("range"),
+            "full-text change must omit `range`"
+        );
+        publish_diagnostics(
+            &mut io,
+            &uri,
+            json!([
+                {
+                    "range": {"start": {"line": 0, "character": 11}, "end": {"line": 0, "character": 12}},
+                    "severity": 2,
+                    "message": "second warning",
+                },
+                {
+                    "range": {"start": {"line": 0, "character": 13}, "end": {"line": 0, "character": 14}},
+                    "severity": 1,
+                    "code": 7,
+                    "message": "third error",
+                },
+            ]),
+            0,
+        )
+        .await;
+        serve_until_shutdown(&mut io).await;
+    });
+
+    let manager = server.manager(base_config(dir.path()).with_wait_timeout(Duration::from_secs(2)));
+
+    let first = manager.diagnostics(&file).await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].message, "first error");
+    assert_eq!(first[0].severity, DiagnosticSeverity::Error);
+    assert_eq!(first[0].line, 1);
+    assert_eq!(first[0].column, 4);
+
+    std::fs::write(&file, "fn one() { let x = 1; }\n").expect("write changed content");
+    let second = manager.diagnostics(&file).await;
+    assert_eq!(second.len(), 2);
+    assert_eq!(second[0].message, "second warning");
+    assert_eq!(second[0].severity, DiagnosticSeverity::Warning);
+    assert_eq!(second[0].line, 1);
+    assert_eq!(second[0].column, 12);
+    assert_eq!(second[1].message, "third error");
+    assert_eq!(second[1].severity, DiagnosticSeverity::Error);
+    assert_eq!(second[1].code.as_deref(), Some("7"));
+
+    assert_eq!(
+        server.methods(),
+        [
+            "initialize",
+            "initialized",
+            "textDocument/didOpen",
+            "textDocument/didChange"
+        ]
+    );
+    assert_eq!(server.transport.call_count(), 1);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn timeout_falls_back_to_cached_and_unchanged_content_skips_wait() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").expect("write initial content");
+
+    let server = fake_server(move |mut io| async move {
+        accept_initialize(&mut io, 0).await;
+        let open = io.expect_recv("didOpen notification").await;
+        let uri = open["params"]["textDocument"]["uri"]
+            .as_str()
+            .expect("didOpen uri")
+            .to_owned();
+        publish_diagnostics(
+            &mut io,
+            &uri,
+            json!([{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                "severity": 1,
+                "message": "cached error",
+            }]),
+            0,
+        )
+        .await;
+
+        // Accept the didChange but deliberately publish nothing: the client must
+        // time out and fall back to the last known diagnostics.
+        let change = io.expect_recv("didChange notification").await;
+        assert_eq!(change["method"], "textDocument/didChange");
+        assert_eq!(change["params"]["textDocument"]["version"], json!(2));
+        serve_until_shutdown(&mut io).await;
+    });
+
+    let wait_timeout = Duration::from_millis(300);
+    let manager = server.manager(base_config(dir.path()).with_wait_timeout(wait_timeout));
+
+    let first = manager.diagnostics(&file).await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].message, "cached error");
+
+    std::fs::write(&file, "fn main() { let changed = true; }\n").expect("write changed content");
+    let started = Instant::now();
+    let after_change = manager.diagnostics(&file).await;
+    let elapsed = started.elapsed();
+    assert_eq!(
+        after_change, first,
+        "a timed-out wait must fall back to the last known diagnostics"
+    );
+    assert!(
+        elapsed >= wait_timeout - Duration::from_millis(20),
+        "the client should wait up to the configured timeout for fresh diagnostics, took {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the wait must stay bounded, took {elapsed:?}"
+    );
+
+    let messages_before = server.messages().len();
+    let started = Instant::now();
+    let unchanged = manager.diagnostics(&file).await;
+    let elapsed = started.elapsed();
+    assert_eq!(unchanged, first);
+    assert!(
+        elapsed < Duration::from_millis(150),
+        "unchanged content must return cached diagnostics without waiting, took {elapsed:?}"
+    );
+    assert_eq!(
+        server.messages().len(),
+        messages_before,
+        "unchanged content must not resend didOpen/didChange"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn timeout_without_any_publish_returns_empty_and_is_bounded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").expect("write");
+
+    let server = fake_server(move |mut io| async move {
+        accept_initialize(&mut io, 0).await;
+        let open = io.expect_recv("didOpen notification").await;
+        assert_eq!(open["method"], "textDocument/didOpen");
+        // Never publish diagnostics.
+        serve_until_shutdown(&mut io).await;
+    });
+
+    let wait_timeout = Duration::from_millis(120);
+    let manager = server.manager(base_config(dir.path()).with_wait_timeout(wait_timeout));
+
+    let started = Instant::now();
+    let diagnostics = manager.diagnostics(&file).await;
+    let elapsed = started.elapsed();
+    assert!(diagnostics.is_empty());
+    assert!(
+        elapsed >= wait_timeout - Duration::from_millis(20),
+        "the client should wait up to the configured timeout, took {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the wait must be bounded, took {elapsed:?}"
+    );
+
+    let started = Instant::now();
+    assert!(manager.diagnostics(&file).await.is_empty());
+    assert!(
+        started.elapsed() < Duration::from_millis(80),
+        "a cached empty result must return immediately"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn server_without_document_sync_receives_no_sync_messages() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").expect("write");
+
+    let server = fake_server(move |mut io| async move {
+        accept_initialize_with(&mut io, json!({"textDocumentSync": 0}), 0).await;
+        serve_until_shutdown(&mut io).await;
+    });
+
+    let manager = server.manager(base_config(dir.path()).with_wait_timeout(Duration::from_secs(5)));
+    let started = Instant::now();
+    let diagnostics = manager.diagnostics(&file).await;
+    assert!(diagnostics.is_empty());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "a server advertising TextDocumentSyncKind::None must not trigger a diagnostics wait"
+    );
+    assert_eq!(server.methods(), ["initialize", "initialized"]);
+    manager.shutdown().await;
+    wait_for_method(&server, "exit").await;
+    assert_eq!(
+        server.methods(),
+        ["initialize", "initialized", "shutdown", "exit"]
+    );
+}
+
+#[tokio::test]
+async fn missing_binary_silently_returns_empty_and_disables_language() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").expect("write");
+
+    let config = base_config(dir.path())
+        .with_wait_timeout(Duration::from_millis(50))
+        .with_initialize_timeout(Duration::from_millis(100))
+        .with_server(
+            Language::Rust,
+            LspServerConfig::new("opencode-rs-definitely-missing-lsp-binary"),
+        );
+    let manager = LspManager::with_config(config);
+
+    let started = Instant::now();
+    let diagnostics = manager.diagnostics(&file).await;
+    assert!(diagnostics.is_empty());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a missing binary must fail fast"
+    );
+
+    // The language stays disabled: no retry, no panic, still empty.
+    let started = Instant::now();
+    assert!(manager.diagnostics(&file).await.is_empty());
+    assert!(started.elapsed() < Duration::from_millis(100));
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn unsupported_extension_missing_file_and_disabled_language_return_empty_without_spawning() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let markdown = dir.path().join("notes.md");
+    std::fs::write(&markdown, "# hi\n").expect("write markdown");
+    let missing = dir.path().join("missing.rs");
+
+    let transport = ScriptedTransport::new(|_, _| -> io::Result<LspConnection> {
+        panic!("transport must not be asked to spawn for unsupported or missing files")
+    });
+    let manager = LspManager::with_transport(base_config(dir.path()), transport.clone());
+    assert!(manager.diagnostics(&markdown).await.is_empty());
+    assert!(manager.diagnostics(&missing).await.is_empty());
+    assert_eq!(transport.call_count(), 0);
+
+    let rust_file = dir.path().join("lib.rs");
+    std::fs::write(&rust_file, "pub fn x() {}\n").expect("write rust file");
+    let disabled_transport = ScriptedTransport::new(|_, _| -> io::Result<LspConnection> {
+        panic!("a disabled language must not spawn a server")
+    });
+    let disabled = LspManager::with_transport(
+        base_config(dir.path()).without_language(Language::Rust),
+        disabled_transport.clone(),
+    );
+    assert!(disabled.diagnostics(&rust_file).await.is_empty());
+    assert_eq!(disabled_transport.call_count(), 0);
+
+    manager.shutdown().await;
+    disabled.shutdown().await;
+}
+
+#[tokio::test]
+async fn multiple_files_share_one_server_and_cache_per_path() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = dir.path().join("a.rs");
+    let b = dir.path().join("b.rs");
+    std::fs::write(&a, "fn a() {}\n").expect("write a");
+    std::fs::write(&b, "fn b() {}\n").expect("write b");
+
+    let server = fake_server(move |mut io| async move {
+        accept_initialize(&mut io, 0).await;
+
+        let open_a = io.expect_recv("didOpen for a").await;
+        let a_uri = open_a["params"]["textDocument"]["uri"]
+            .as_str()
+            .expect("a uri")
+            .to_owned();
+        // Diagnostics for an unrelated URI must not leak into a's result.
+        publish_diagnostics(
+            &mut io,
+            "file:///definitely/not/a/real/file.rs",
+            json!([diagnostic_error("unrelated")]),
+            0,
+        )
+        .await;
+        publish_diagnostics(
+            &mut io,
+            &a_uri,
+            json!([
+                diagnostic_error("a error 1"),
+                {
+                    "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 3}},
+                    "severity": 2,
+                    "message": "a warning 2",
+                },
+            ]),
+            0,
+        )
+        .await;
+
+        let open_b = io.expect_recv("didOpen for b").await;
+        let b_uri = open_b["params"]["textDocument"]["uri"]
+            .as_str()
+            .expect("b uri")
+            .to_owned();
+        // Publishing for `a` while the client waits for `b` must not satisfy b's wait.
+        publish_diagnostics(
+            &mut io,
+            &a_uri,
+            json!([
+                diagnostic_error("a error 1"),
+                {
+                    "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 3}},
+                    "severity": 2,
+                    "message": "a warning 2",
+                },
+            ]),
+            0,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        publish_diagnostics(
+            &mut io,
+            &b_uri,
+            json!([{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                "severity": 3,
+                "message": "b info",
+            }]),
+            0,
+        )
+        .await;
+
+        let change_b = io.expect_recv("didChange for b").await;
+        assert_eq!(change_b["method"], "textDocument/didChange");
+        assert_eq!(change_b["params"]["textDocument"]["version"], json!(2));
+        publish_diagnostics(
+            &mut io,
+            &b_uri,
+            json!([{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                "severity": 4,
+                "message": "b hint",
+            }]),
+            0,
+        )
+        .await;
+        serve_until_shutdown(&mut io).await;
+    });
+
+    let manager = server.manager(base_config(dir.path()).with_wait_timeout(Duration::from_secs(2)));
+
+    let diagnostics_a = manager.diagnostics(&a).await;
+    assert_eq!(
+        diagnostics_a.len(),
+        2,
+        "a must get only its own diagnostics: {diagnostics_a:?}"
+    );
+    assert!(diagnostics_a.iter().all(|diagnostic| diagnostic.path == a));
+    assert_eq!(diagnostics_a[0].message, "a error 1");
+    assert_eq!(diagnostics_a[1].message, "a warning 2");
+
+    let diagnostics_b = manager.diagnostics(&b).await;
+    assert_eq!(diagnostics_b.len(), 1);
+    assert_eq!(diagnostics_b[0].message, "b info");
+    assert_eq!(diagnostics_b[0].path, b);
+    assert_eq!(diagnostics_b[0].severity, DiagnosticSeverity::Information);
+
+    // Repeated calls with unchanged content come from the cache with no I/O.
+    let messages_before = server.messages().len();
+    let started = Instant::now();
+    let diagnostics_a_again = manager.diagnostics(&a).await;
+    assert_eq!(diagnostics_a_again, diagnostics_a);
+    assert!(started.elapsed() < Duration::from_millis(150));
+    assert_eq!(manager.diagnostics(&a).await, diagnostics_a);
+    assert_eq!(server.messages().len(), messages_before);
+
+    // Changing b refreshes b only; a's cached diagnostics are untouched.
+    std::fs::write(&b, "fn b() { changed(); }\n").expect("write changed b");
+    let diagnostics_b_changed = manager.diagnostics(&b).await;
+    assert_eq!(diagnostics_b_changed.len(), 1);
+    assert_eq!(diagnostics_b_changed[0].message, "b hint");
+    assert_eq!(diagnostics_b_changed[0].severity, DiagnosticSeverity::Hint);
+    assert_eq!(manager.diagnostics(&a).await, diagnostics_a);
+
+    assert_eq!(
+        server.methods(),
+        [
+            "initialize",
+            "initialized",
+            "textDocument/didOpen",
+            "textDocument/didOpen",
+            "textDocument/didChange"
+        ]
+    );
+    assert_eq!(
+        server.transport.call_count(),
+        1,
+        "both files share one server"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_diagnostics_calls_are_safe() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = dir.path().join("a.py");
+    let b = dir.path().join("b.py");
+    std::fs::write(&a, "print('a')\n").expect("write a");
+    std::fs::write(&b, "print('b')\n").expect("write b");
+
+    let server = fake_server(move |mut io| async move {
+        accept_initialize(&mut io, 0).await;
+        while let Some(message) = io.recv().await {
+            match message.get("method").and_then(Value::as_str) {
+                Some("textDocument/didOpen") | Some("textDocument/didChange") => {
+                    let document = &message["params"]["textDocument"];
+                    let uri = document["uri"].as_str().expect("uri").to_owned();
+                    let version = document["version"].as_i64().unwrap_or(1);
+                    let text = message["params"]["contentChanges"][0]["text"]
+                        .as_str()
+                        .or_else(|| document["text"].as_str())
+                        .unwrap_or("");
+                    let count = text.matches("print").count();
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    publish_diagnostics(
+                        &mut io,
+                        &uri,
+                        json!([{
+                            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                            "severity": 1,
+                            "message": format!("v{version} prints={count}"),
+                        }]),
+                        0,
+                    )
+                    .await;
+                }
+                Some("shutdown") => {
+                    let response = json!({
+                        "jsonrpc": "2.0",
+                        "id": message["id"].clone(),
+                        "result": null,
+                    });
+                    io.send(&response).await;
+                }
+                Some("exit") => break,
+                _ => {}
+            }
+        }
+    });
+
+    let manager =
+        Arc::new(server.manager(base_config(dir.path()).with_wait_timeout(Duration::from_secs(2))));
+    let mut tasks = Vec::new();
+    for (index, path) in [a.clone(), b.clone(), a.clone(), b.clone(), a.clone()]
+        .into_iter()
+        .enumerate()
+    {
+        let manager = manager.clone();
+        tasks.push(tokio::spawn(async move {
+            (index, manager.diagnostics(&path).await)
+        }));
+    }
+    let mut results = Vec::new();
+    for task in tasks {
+        results.push(task.await.expect("diagnostics task joins"));
+    }
+    results.sort_by_key(|(index, _)| *index);
+    for (index, diagnostics) in results {
+        assert_eq!(
+            diagnostics.len(),
+            1,
+            "task {index} must get exactly one diagnostic: {diagnostics:?}"
+        );
+        let expected_path = if index % 2 == 0 { &a } else { &b };
+        assert_eq!(&diagnostics[0].path, expected_path);
+        assert_eq!(diagnostics[0].severity, DiagnosticSeverity::Error);
+        assert!(diagnostics[0].message.starts_with('v'));
+    }
+    assert_eq!(
+        server.transport.call_count(),
+        1,
+        "concurrent first calls for one language must share a single server"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn initialize_timeout_returns_empty_and_kills_the_server() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").expect("write");
+
+    let counters = Arc::new(ProcessCounters::default());
+    let server = fake_server_with_process(
+        move |mut io| async move {
+            let initialize = io.expect_recv("initialize request").await;
+            assert_eq!(initialize["method"], "initialize");
+            // Never answer; hold the pipe open until the test ends.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        },
+        Box::new(RecordingProcess {
+            counters: counters.clone(),
+        }),
+    );
+
+    let manager = server.manager(
+        base_config(dir.path())
+            .with_wait_timeout(Duration::from_secs(5))
+            .with_initialize_timeout(Duration::from_millis(120)),
+    );
+
+    let started = Instant::now();
+    let diagnostics = manager.diagnostics(&file).await;
+    let elapsed = started.elapsed();
+    assert!(diagnostics.is_empty());
+    assert!(
+        elapsed >= Duration::from_millis(100),
+        "the client should wait for the initialize timeout, took {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the initialize wait must stay bounded, took {elapsed:?}"
+    );
+    assert!(
+        counters.kills.load(Ordering::SeqCst) >= 1,
+        "a server that never initializes must be killed"
+    );
+    assert!(
+        counters.waits.load(Ordering::SeqCst) >= 1,
+        "a timed-out server must be waited on for cleanup"
+    );
+    assert_eq!(server.transport.call_count(), 1);
+
+    // The language stays disabled: no second spawn attempt.
+    assert!(manager.diagnostics(&file).await.is_empty());
+    assert_eq!(server.transport.call_count(), 1);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn server_eof_during_initialize_returns_empty_without_panicking() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").expect("write");
+
+    let server = fake_server(move |mut io| async move {
+        let initialize = io.expect_recv("initialize request").await;
+        assert_eq!(initialize["method"], "initialize");
+        // Drop the connection without answering.
+    });
+
+    let manager = server.manager(
+        base_config(dir.path())
+            .with_initialize_timeout(Duration::from_secs(5))
+            .with_wait_timeout(Duration::from_secs(5)),
+    );
+
+    let started = Instant::now();
+    assert!(manager.diagnostics(&file).await.is_empty());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "EOF must wake the initialize waiter promptly, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(server.transport.call_count(), 1);
+    assert!(manager.diagnostics(&file).await.is_empty());
+    assert_eq!(server.transport.call_count(), 1);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn server_eof_during_diagnostics_wait_returns_empty_promptly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").expect("write");
+
+    let server = fake_server(move |mut io| async move {
+        accept_initialize(&mut io, 0).await;
+        let open = io.expect_recv("didOpen notification").await;
+        assert_eq!(open["method"], "textDocument/didOpen");
+        // Crash without publishing diagnostics: drop the connection.
+    });
+
+    let manager = server.manager(base_config(dir.path()).with_wait_timeout(Duration::from_secs(5)));
+
+    let started = Instant::now();
+    let diagnostics = manager.diagnostics(&file).await;
+    let elapsed = started.elapsed();
+    assert!(
+        diagnostics.is_empty(),
+        "a crashed server must yield no diagnostics"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "EOF must wake the diagnostics waiter promptly instead of waiting for the timeout, took {elapsed:?}"
+    );
+    assert_eq!(server.transport.call_count(), 1);
+
+    assert!(manager.diagnostics(&file).await.is_empty());
+    assert_eq!(
+        server.transport.call_count(),
+        1,
+        "a dead language server must stay disabled"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn answers_server_requests_and_ignores_unknown_notifications() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").expect("write");
+
+    let server = fake_server(move |mut io| async move {
+        let initialize = io.expect_recv("initialize request").await;
+        assert_eq!(initialize["method"], "initialize");
+
+        // Unknown notifications must be ignored without stalling the reader.
+        io.send(&json!({"jsonrpc": "2.0", "method": "window/logMessage", "params": {"type": 3, "message": "hello"}})).await;
+        io.send(&json!({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "t", "value": {"kind": "begin"}}})).await;
+        // A server-initiated request must be answered while our initialize request is pending.
+        io.send(&json!({
+            "jsonrpc": "2.0",
+            "id": "server-config-1",
+            "method": "workspace/configuration",
+            "params": {"items": [{"section": "rust-analyzer"}, {"section": "editor"}]},
+        }))
+        .await;
+        let answer = io.expect_recv("workspace/configuration response").await;
+        assert_eq!(answer["id"], json!("server-config-1"));
+        assert_eq!(answer["result"], json!([null, null]));
+        assert!(answer.get("method").is_none());
+        assert_eq!(answer["jsonrpc"], json!("2.0"));
+
+        io.send(&json!({
+            "jsonrpc": "2.0",
+            "id": initialize["id"].clone(),
+            "result": {"capabilities": {"textDocumentSync": 1}},
+        }))
+        .await;
+
+        let initialized = io.expect_recv("initialized notification").await;
+        assert_eq!(initialized["method"], "initialized");
+        let open = io.expect_recv("didOpen notification").await;
+        let uri = open["params"]["textDocument"]["uri"]
+            .as_str()
+            .expect("didOpen uri")
+            .to_owned();
+        publish_diagnostics(&mut io, &uri, json!([diagnostic_error("after config")]), 0).await;
+        serve_until_shutdown(&mut io).await;
+    });
+
+    let manager = server.manager(base_config(dir.path()).with_wait_timeout(Duration::from_secs(2)));
+    let diagnostics = manager.diagnostics(&file).await;
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].message, "after config");
+    assert_eq!(server.transport.call_count(), 1);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn framing_handles_coalesced_frames_and_latest_publish_wins() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").expect("write");
+
+    let server = fake_server(move |mut io| async move {
+        let initialize = io.expect_recv("initialize request").await;
+
+        // Two coalesced frames in one write: the initialize response followed
+        // by an unknown notification.
+        let mut combined = encode_message(&json!({
+            "jsonrpc": "2.0",
+            "id": initialize["id"].clone(),
+            "result": {"capabilities": {"textDocumentSync": 1}},
+        }));
+        combined.extend_from_slice(&encode_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "telemetry/event",
+            "params": {"ignored": true},
+        })));
+        io.send_raw(&combined).await;
+
+        let initialized = io.expect_recv("initialized notification").await;
+        assert_eq!(initialized["method"], "initialized");
+        let open = io.expect_recv("didOpen notification").await;
+        let uri = open["params"]["textDocument"]["uri"]
+            .as_str()
+            .expect("didOpen uri")
+            .to_owned();
+
+        // Three coalesced frames in one write: stale publish, unknown
+        // notification, latest publish. The latest publish must win.
+        let mut combined = encode_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {"uri": uri, "diagnostics": [{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                "severity": 1,
+                "message": "stale",
+            }]},
+        }));
+        combined.extend_from_slice(&encode_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "window/logMessage",
+            "params": {"type": 3, "message": "between publishes"},
+        })));
+        combined.extend_from_slice(&encode_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {"uri": uri, "diagnostics": [{
+                "range": {"start": {"line": 2, "character": 5}, "end": {"line": 2, "character": 6}},
+                "severity": 2,
+                "message": "latest",
+            }]},
+        })));
+        io.send_raw(&combined).await;
+        serve_until_shutdown(&mut io).await;
+    });
+
+    let manager = server.manager(base_config(dir.path()).with_wait_timeout(Duration::from_secs(2)));
+    let diagnostics = manager.diagnostics(&file).await;
+    assert_eq!(
+        diagnostics.len(),
+        1,
+        "the latest publishDiagnostics notification must win: {diagnostics:?}"
+    );
+    assert_eq!(diagnostics[0].message, "latest");
+    assert_eq!(diagnostics[0].severity, DiagnosticSeverity::Warning);
+    assert_eq!(diagnostics[0].line, 3);
+    assert_eq!(diagnostics[0].column, 6);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_performs_handshake_and_stops_the_process() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").expect("write");
+
+    let counters = Arc::new(ProcessCounters::default());
+    let server = fake_server_with_process(
+        move |mut io| async move {
+            accept_initialize(&mut io, 0).await;
+            let open = io.expect_recv("didOpen notification").await;
+            let uri = open["params"]["textDocument"]["uri"]
+                .as_str()
+                .expect("didOpen uri")
+                .to_owned();
+            publish_diagnostics(&mut io, &uri, json!([diagnostic_error("err")]), 0).await;
+
+            let mut shutdown_id: Option<i64> = None;
+            while let Some(message) = io.recv().await {
+                match message.get("method").and_then(Value::as_str) {
+                    Some("shutdown") => {
+                        assert!(shutdown_id.is_none(), "shutdown request sent twice");
+                        shutdown_id = message["id"].as_i64();
+                        let response = json!({
+                            "jsonrpc": "2.0",
+                            "id": message["id"].clone(),
+                            "result": null,
+                        });
+                        io.send(&response).await;
+                    }
+                    Some("exit") => break,
+                    other => panic!("unexpected message during shutdown: {other:?}"),
+                }
+            }
+            assert!(
+                shutdown_id.is_some(),
+                "the client never sent a shutdown request"
+            );
+        },
+        Box::new(RecordingProcess {
+            counters: counters.clone(),
+        }),
+    );
+
+    let manager = server.manager(base_config(dir.path()).with_wait_timeout(Duration::from_secs(2)));
+    let diagnostics = manager.diagnostics(&file).await;
+    assert_eq!(diagnostics.len(), 1);
+
+    manager.shutdown().await;
+    wait_for_method(&server, "exit").await;
+    let messages = server.messages();
+    let methods = server.methods();
+    assert_eq!(
+        methods,
+        [
+            "initialize",
+            "initialized",
+            "textDocument/didOpen",
+            "shutdown",
+            "exit"
+        ]
+    );
+    let initialize_id = messages[0]["id"]
+        .as_i64()
+        .expect("initialize id is numeric");
+    let shutdown_id = messages[3]["id"].as_i64().expect("shutdown id is numeric");
+    assert_ne!(initialize_id, shutdown_id, "request ids must be unique");
+    assert_eq!(messages[3]["params"], Value::Null);
+    assert!(
+        messages[4].get("id").is_none(),
+        "exit must be a notification"
+    );
+    assert_eq!(
+        counters.waits.load(Ordering::SeqCst),
+        1,
+        "graceful shutdown waits for the process to exit"
+    );
+    assert_eq!(
+        counters.kills.load(Ordering::SeqCst),
+        0,
+        "a process that exited gracefully must not be killed"
+    );
+
+    assert!(manager.is_closed());
+    assert!(manager.diagnostics(&file).await.is_empty());
+    assert_eq!(
+        server.transport.call_count(),
+        1,
+        "a shut-down manager must not spawn again"
+    );
+    manager.shutdown().await; // idempotent
+    assert_eq!(server.transport.call_count(), 1);
+}
+
+#[tokio::test]
+async fn dropping_the_manager_kills_running_servers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").expect("write");
+
+    let counters = Arc::new(ProcessCounters::default());
+    let server = fake_server_with_process(
+        move |mut io| async move {
+            accept_initialize(&mut io, 0).await;
+            let open = io.expect_recv("didOpen notification").await;
+            let uri = open["params"]["textDocument"]["uri"]
+                .as_str()
+                .expect("didOpen uri")
+                .to_owned();
+            publish_diagnostics(&mut io, &uri, json!([diagnostic_error("err")]), 0).await;
+            serve_until_shutdown(&mut io).await;
+        },
+        Box::new(RecordingProcess {
+            counters: counters.clone(),
+        }),
+    );
+
+    let manager = server.manager(base_config(dir.path()).with_wait_timeout(Duration::from_secs(2)));
+    assert_eq!(manager.diagnostics(&file).await.len(), 1);
+    assert_eq!(counters.kills.load(Ordering::SeqCst), 0);
+
+    drop(manager);
+    assert!(
+        counters.kills.load(Ordering::SeqCst) >= 1,
+        "dropping the manager must kill a still-running language server"
+    );
+    // Let the fake server task observe the closed connection and finish.
+    tokio::task::yield_now().await;
+}
+
+#[tokio::test]
+async fn works_as_send_sync_lsp_client_trait_object() {
+    fn assert_send_sync<T: Send + Sync + ?Sized>() {}
+    assert_send_sync::<LspManager>();
+    assert_send_sync::<dyn LspClient>();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").expect("write");
+
+    let server = fake_server(move |mut io| async move {
+        accept_initialize(&mut io, 0).await;
+        let open = io.expect_recv("didOpen notification").await;
+        let uri = open["params"]["textDocument"]["uri"]
+            .as_str()
+            .expect("didOpen uri")
+            .to_owned();
+        publish_diagnostics(
+            &mut io,
+            &uri,
+            json!([diagnostic_error("through the trait object")]),
+            0,
+        )
+        .await;
+        serve_until_shutdown(&mut io).await;
+    });
+
+    let manager =
+        Arc::new(server.manager(base_config(dir.path()).with_wait_timeout(Duration::from_secs(2))));
+    let client: Arc<dyn LspClient> = manager.clone();
+    let owned_path = file.clone();
+    let joined = tokio::spawn(async move { client.diagnostics(&owned_path).await })
+        .await
+        .expect("spawned diagnostics call joins");
+    assert_eq!(joined.len(), 1);
+    assert_eq!(joined[0].message, "through the trait object");
+    assert_eq!(joined[0].path, file);
+
+    manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_transport_kills_and_reaps_real_child_on_initialize_timeout() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").expect("write");
+    let pid_file = dir.path().join("server.pid");
+
+    // `read` is a shell builtin that blocks on stdin without spawning helper
+    // processes, so the recorded PID is the direct child managed by the client.
+    let script = "printf '%s' \"$$\" > \"$OPENCODE_LSP_PID_FILE\"; while read -r _line; do :; done";
+    let config = base_config(dir.path())
+        .with_wait_timeout(Duration::from_millis(100))
+        .with_initialize_timeout(Duration::from_millis(250))
+        .with_server(
+            Language::Rust,
+            LspServerConfig::new("/bin/sh")
+                .with_args(["-c", script])
+                .with_env(
+                    "OPENCODE_LSP_PID_FILE",
+                    pid_file.to_string_lossy().into_owned(),
+                ),
+        );
+
+    let manager = LspManager::with_config(config);
+    let started = Instant::now();
+    let diagnostics = manager.diagnostics(&file).await;
+    assert!(
+        diagnostics.is_empty(),
+        "the shell script does not speak LSP"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the initialize timeout must bound the wait"
+    );
+    manager.shutdown().await;
+
+    let pid = std::fs::read_to_string(&pid_file)
+        .expect("fake server wrote its pid file")
+        .trim()
+        .to_owned();
+    assert!(!pid.is_empty(), "pid file is empty");
+
+    // The child must be killed AND reaped: `kill -0` has to fail with ESRCH.
+    let mut gone = false;
+    for _ in 0..100 {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !alive {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(gone, "language server child {pid} leaked after cleanup");
+}

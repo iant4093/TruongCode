@@ -1,1 +1,519 @@
-//! Lazy LSP diagnostics client (owned by T2.F1).
+//! Lazy LSP diagnostics client (T2.F1).
+//!
+//! [`LspManager`] implements [`opencode_core::lsp::LspClient`]. It starts one
+//! language server per language on the first [`LspClient::diagnostics`] call for
+//! a supported file (`.rs`, `.ts`, `.py`), keeps the document in sync with
+//! `textDocument/didOpen` / `textDocument/didChange`, and returns normalized,
+//! **1-based** diagnostics.
+//!
+//! ## Behaviour
+//!
+//! * **Lazy start** — nothing is spawned until the first diagnostics request for
+//!   a language; that language's server is initialized once (`initialize`
+//!   request with `rootUri` and client capabilities, then the `initialized`
+//!   notification). A server is never restarted after it fails or exits.
+//! * **Missing binary** — if the server command cannot be spawned, or
+//!   initialization fails/times out, that language is silently disabled for the
+//!   lifetime of the manager and `diagnostics` returns an empty vector. The
+//!   failure is logged through `tracing` at `debug` level; nothing is printed to
+//!   stdout and nothing panics.
+//! * **Document sync** — the current file content is read from disk on every
+//!   call. The first call sends `textDocument/didOpen` with the language id and
+//!   text; later calls whose content changed send `textDocument/didChange` with
+//!   a full-text replacement (no `range`). LSP defines a range-less change as a
+//!   full replacement, so this is valid for servers advertising either `Full` or
+//!   `Incremental` sync; a server advertising `TextDocumentSyncKind::None`
+//!   receives no sync messages. If the content is unchanged, cached diagnostics
+//!   are returned immediately without waiting.
+//! * **Diagnostics wait** — after a `didOpen` / `didChange`, the client waits at
+//!   most [`LspConfig::wait_timeout`] (default [`DEFAULT_WAIT_TIMEOUT`] = 500 ms)
+//!   for a fresh `textDocument/publishDiagnostics` notification for that path.
+//!   On timeout it falls back to the last known diagnostics (or an empty
+//!   vector). Notifications for other paths never satisfy the wait, and
+//!   unrelated server notifications are ignored.
+//! * **Normalization** — LSP's 0-based line/character positions become 1-based
+//!   [`LspDiagnostic::line`] / [`LspDiagnostic::column`] values (the range start
+//!   is used). Severity `1` maps to `Error`, `2` to `Warning`, `3` to
+//!   `Information`; `4` (`Hint`), unknown numeric values and an omitted severity
+//!   all map to `Hint`. A numeric `code` is stringified. File URIs are
+//!   percent-decoded and canonical paths are compared, so symlinked roots (for
+//!   example `/var` -> `/private/var` on macOS) match. The returned
+//!   [`LspDiagnostic::path`] is always the path passed to `diagnostics`.
+//! * **Shutdown** — [`LspManager::shutdown`] performs the LSP `shutdown` / `exit`
+//!   handshake and then kills and reaps the child if it does not exit within a
+//!   bounded grace period. Dropping the manager force-kills every server that is
+//!   still running (children are additionally spawned with `kill_on_drop`).
+//! * **Protocol robustness** — messages use `Content-Length` framing buffered
+//!   across arbitrary chunk boundaries; responses are matched to pending
+//!   requests by id while unrelated messages never block the reader loop.
+//!   Server-to-client requests are answered (for example
+//!   `workspace/configuration` replies with `null` per requested item) so a
+//!   server cannot stall waiting for the client. Server EOF/crash marks the
+//!   session unavailable, wakes waiters, and returns an empty vector.
+//!
+//! ## Wiring
+//!
+//! ```no_run
+//! use std::path::Path;
+//! use std::sync::Arc;
+//!
+//! use opencode_core::lsp::LspClient;
+//! use opencode_integrations::lsp::{LspConfig, LspManager};
+//!
+//! # async fn example(workspace: &Path, file: &Path) {
+//! let manager = Arc::new(LspManager::with_config(
+//!     LspConfig::default().with_root(workspace),
+//! ));
+//! let client: Arc<dyn LspClient> = manager.clone();
+//! let diagnostics = client.diagnostics(file).await;
+//! manager.shutdown().await;
+//! # let _ = diagnostics;
+//! # }
+//! ```
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use opencode_core::lsp::{LspClient, LspDiagnostic};
+
+mod protocol;
+mod session;
+mod transport;
+mod uri;
+
+pub use transport::{CommandTransport, LspConnection, LspServerProcess, LspTransport};
+
+use session::ServerSession;
+
+/// Default maximum time to wait for fresh diagnostics after a document change:
+/// **500 ms**.
+pub const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Default maximum time to wait for a server's `initialize` response: 10 s.
+///
+/// This bounds only the handshake; the per-call diagnostics wait is separately
+/// bounded by [`DEFAULT_WAIT_TIMEOUT`].
+pub const DEFAULT_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Lock a standard-library mutex, recovering the guard if a previous holder panicked.
+pub(crate) fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> StdMutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Languages with a built-in lazy language-server configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Language {
+    /// Rust (`.rs`), served by `rust-analyzer` by default.
+    Rust,
+    /// TypeScript (`.ts`), served by `typescript-language-server --stdio` by default.
+    TypeScript,
+    /// Python (`.py`), served by `pyright-langserver --stdio` by default.
+    Python,
+}
+
+impl Language {
+    /// Every language supported out of the box.
+    pub const ALL: [Language; 3] = [Language::Rust, Language::TypeScript, Language::Python];
+
+    /// Detect the language of `path` from its extension (`.rs`, `.ts` or `.py`).
+    ///
+    /// Extensions are matched case-insensitively; unsupported extensions and
+    /// paths without an extension return `None`.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let extension = path.extension()?.to_str()?;
+        if extension.eq_ignore_ascii_case("rs") {
+            Some(Self::Rust)
+        } else if extension.eq_ignore_ascii_case("ts") {
+            Some(Self::TypeScript)
+        } else if extension.eq_ignore_ascii_case("py") {
+            Some(Self::Python)
+        } else {
+            None
+        }
+    }
+
+    /// The LSP `languageId` sent in `textDocument/didOpen`.
+    pub fn language_id(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::TypeScript => "typescript",
+            Self::Python => "python",
+        }
+    }
+}
+
+impl fmt::Display for Language {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.language_id())
+    }
+}
+
+/// Command and environment used to spawn one language server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspServerConfig {
+    /// Executable name or path; looked up on `PATH` like any spawned command.
+    pub command: String,
+    /// Command-line arguments passed after `command`.
+    pub args: Vec<String>,
+    /// Extra environment variables set on the child process (the inherited
+    /// environment is kept).
+    pub env: BTreeMap<String, String>,
+}
+
+impl LspServerConfig {
+    /// Create a configuration for `command` with no arguments and no extra
+    /// environment variables.
+    pub fn new(command: impl Into<String>) -> Self {
+        Self {
+            command: command.into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        }
+    }
+
+    /// Replace the command-line arguments.
+    pub fn with_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Add one extra environment variable.
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.insert(key.into(), value.into());
+        self
+    }
+}
+
+/// Configuration for [`LspManager`].
+///
+/// The defaults cover the three required languages and wait **500 ms** for
+/// diagnostics, so `LspConfig::default()` is ready to use as-is:
+///
+/// | Language | Extension | Default server |
+/// | :--- | :--- | :--- |
+/// | [`Language::Rust`] | `.rs` | `rust-analyzer` |
+/// | [`Language::TypeScript`] | `.ts` | `typescript-language-server --stdio` |
+/// | [`Language::Python`] | `.py` | `pyright-langserver --stdio` |
+#[derive(Debug, Clone)]
+pub struct LspConfig {
+    /// Language-to-server command table. Removing an entry (see
+    /// [`LspConfig::without_language`]) disables that language.
+    pub servers: BTreeMap<Language, LspServerConfig>,
+    /// Maximum wait for fresh diagnostics after `didOpen` / `didChange`.
+    pub wait_timeout: Duration,
+    /// Maximum wait for the `initialize` handshake response.
+    pub initialize_timeout: Duration,
+    /// Workspace root sent as `rootUri` (`file://` URI) and `workspaceFolders`
+    /// in the `initialize` request. Defaults to the process working directory.
+    pub root: Option<PathBuf>,
+}
+
+impl Default for LspConfig {
+    fn default() -> Self {
+        let mut servers = BTreeMap::new();
+        servers.insert(Language::Rust, LspServerConfig::new("rust-analyzer"));
+        servers.insert(
+            Language::TypeScript,
+            LspServerConfig::new("typescript-language-server").with_args(["--stdio"]),
+        );
+        servers.insert(
+            Language::Python,
+            LspServerConfig::new("pyright-langserver").with_args(["--stdio"]),
+        );
+        Self {
+            servers,
+            wait_timeout: DEFAULT_WAIT_TIMEOUT,
+            initialize_timeout: DEFAULT_INITIALIZE_TIMEOUT,
+            root: std::env::current_dir().ok(),
+        }
+    }
+}
+
+impl LspConfig {
+    /// Create the default configuration (same as [`LspConfig::default`]).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Install or replace the server command for `language`.
+    pub fn with_server(mut self, language: Language, server: LspServerConfig) -> Self {
+        self.servers.insert(language, server);
+        self
+    }
+
+    /// Disable `language`: its diagnostics requests return an empty vector
+    /// without spawning anything.
+    pub fn without_language(mut self, language: Language) -> Self {
+        self.servers.remove(&language);
+        self
+    }
+
+    /// Override the diagnostics wait timeout (default [`DEFAULT_WAIT_TIMEOUT`]).
+    pub fn with_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.wait_timeout = timeout;
+        self
+    }
+
+    /// Override the `initialize` handshake timeout (default
+    /// [`DEFAULT_INITIALIZE_TIMEOUT`]).
+    pub fn with_initialize_timeout(mut self, timeout: Duration) -> Self {
+        self.initialize_timeout = timeout;
+        self
+    }
+
+    /// Set the workspace root sent in the `initialize` request.
+    pub fn with_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.root = Some(root.into());
+        self
+    }
+
+    /// Clear the workspace root so `initialize` sends `rootUri: null`.
+    pub fn without_root(mut self) -> Self {
+        self.root = None;
+        self
+    }
+
+    /// Look up the configured server command for `language`.
+    pub fn server(&self, language: Language) -> Option<&LspServerConfig> {
+        self.servers.get(&language)
+    }
+}
+
+/// State of one language slot in the manager.
+enum Slot {
+    /// No server has been started for this language yet.
+    Idle,
+    /// A live, initialized server session.
+    Running(Arc<ServerSession>),
+    /// The language is permanently disabled (spawn/init failure, server exit,
+    /// or shutdown).
+    Unavailable,
+}
+
+/// Lazy, per-language LSP diagnostics manager.
+///
+/// `LspManager` is `Send + Sync` and implements [`LspClient`], so it can be
+/// shared as `Arc<dyn LspClient>` (for example in `ToolContext::lsp_client`).
+/// It spawns one language server per language on first use and drops or shuts
+/// down every child it spawned.
+pub struct LspManager {
+    config: LspConfig,
+    transport: Arc<dyn LspTransport>,
+    slots: BTreeMap<Language, tokio::sync::Mutex<Slot>>,
+    closed: AtomicBool,
+    /// Serializes concurrent `shutdown()` calls: a second caller waits until
+    /// the first has finished stopping the servers it collected.
+    shutdown_lock: tokio::sync::Mutex<()>,
+}
+
+impl fmt::Debug for LspManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LspManager")
+            .field("config", &self.config)
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LspManager {
+    /// Create a manager with the default configuration and the real
+    /// [`CommandTransport`] (spawning `rust-analyzer`,
+    /// `typescript-language-server --stdio` and `pyright-langserver --stdio`).
+    pub fn new() -> Self {
+        Self::with_config(LspConfig::default())
+    }
+
+    /// Create a manager with a custom [`LspConfig`] using the real
+    /// [`CommandTransport`].
+    pub fn with_config(config: LspConfig) -> Self {
+        Self::with_transport(config, Arc::new(CommandTransport))
+    }
+
+    /// Create a manager with a custom configuration and transport.
+    ///
+    /// This is the injection point for tests and custom transports (for
+    /// example an in-process fake language server); production callers should
+    /// normally use [`LspManager::new`] or [`LspManager::with_config`].
+    pub fn with_transport(config: LspConfig, transport: Arc<dyn LspTransport>) -> Self {
+        let slots = config
+            .servers
+            .keys()
+            .map(|language| (*language, tokio::sync::Mutex::new(Slot::Idle)))
+            .collect();
+        Self {
+            config,
+            transport,
+            slots,
+            closed: AtomicBool::new(false),
+            shutdown_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// The configuration this manager was built with.
+    pub fn config(&self) -> &LspConfig {
+        &self.config
+    }
+
+    /// Whether [`LspManager::shutdown`] has been called (or the manager started
+    /// shutting down). A closed manager returns empty diagnostics and spawns
+    /// nothing.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Gracefully stop every running language server.
+    ///
+    /// For each live session this sends the LSP `shutdown` request (bounded
+    /// wait), the `exit` notification, closes stdin, and waits a bounded grace
+    /// period for the process to exit before killing and reaping it. The call
+    /// is idempotent and safe to await from multiple tasks; after it returns,
+    /// all diagnostics calls return an empty vector.
+    pub async fn shutdown(&self) {
+        let _shutdown_guard = self.shutdown_lock.lock().await;
+        self.closed.store(true, Ordering::Release);
+        let mut sessions = Vec::new();
+        for slot in self.slots.values() {
+            let mut guard = slot.lock().await;
+            if let Slot::Running(session) = &*guard {
+                sessions.push(session.clone());
+            }
+            *guard = Slot::Unavailable;
+        }
+        if !sessions.is_empty() {
+            futures::future::join_all(sessions.iter().map(|session| session.shutdown())).await;
+        }
+    }
+
+    /// Return the running session for `language`, starting it on first use.
+    async fn session(&self, language: Language) -> Option<Arc<ServerSession>> {
+        let slot_mutex = self.slots.get(&language)?;
+        let mut guard = slot_mutex.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        enum SlotAction {
+            Reuse(Arc<ServerSession>),
+            Retire(Arc<ServerSession>),
+            Start,
+            Disabled,
+        }
+        let action = match &*guard {
+            Slot::Running(session) if session.is_alive() => SlotAction::Reuse(session.clone()),
+            Slot::Running(session) => SlotAction::Retire(session.clone()),
+            Slot::Unavailable => SlotAction::Disabled,
+            Slot::Idle => SlotAction::Start,
+        };
+        match action {
+            SlotAction::Reuse(session) => return Some(session),
+            SlotAction::Disabled => return None,
+            SlotAction::Retire(session) => {
+                *guard = Slot::Unavailable;
+                drop(guard);
+                tracing::debug!(language = %language, "language server is no longer alive; disabling diagnostics");
+                session.abort().await;
+                return None;
+            }
+            SlotAction::Start => {}
+        }
+
+        let Some(server) = self.config.servers.get(&language) else {
+            *guard = Slot::Unavailable;
+            return None;
+        };
+        match ServerSession::start(language, server, &self.config, &self.transport).await {
+            Ok(session) => {
+                *guard = Slot::Running(session.clone());
+                // If shutdown() raced with this first start, it is waiting on
+                // the slot lock we hold and will collect the session as soon as
+                // we return; diagnostics on the new session then observe
+                // `alive == false` and return empty.
+                if self.closed.load(Ordering::Acquire) {
+                    return None;
+                }
+                Some(session)
+            }
+            Err(error) => {
+                tracing::debug!(language = %language, error = %error, "language server unavailable; disabling diagnostics for this language");
+                *guard = Slot::Unavailable;
+                None
+            }
+        }
+    }
+
+    /// Forget a dead session after a diagnostics call so the child is reaped and
+    /// future calls short-circuit.
+    async fn retire(&self, language: Language, session: &Arc<ServerSession>) {
+        if let Some(slot_mutex) = self.slots.get(&language) {
+            {
+                let mut guard = slot_mutex.lock().await;
+                let is_current = matches!(
+                    &*guard,
+                    Slot::Running(current) if Arc::ptr_eq(current, session)
+                );
+                if is_current {
+                    *guard = Slot::Unavailable;
+                }
+            }
+        }
+        session.abort().await;
+    }
+}
+
+impl Default for LspManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for LspManager {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        for slot_mutex in self.slots.values() {
+            if let Ok(mut guard) = slot_mutex.try_lock() {
+                if let Slot::Running(session) = &*guard {
+                    session.force_close();
+                }
+                *guard = Slot::Unavailable;
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl LspClient for LspManager {
+    async fn diagnostics(&self, path: &Path) -> Vec<LspDiagnostic> {
+        if self.is_closed() {
+            return Vec::new();
+        }
+        let Some(language) = Language::from_path(path) else {
+            tracing::trace!(path = %path.display(), "no language server configured for this file extension");
+            return Vec::new();
+        };
+        // Do not spawn a language server for a path that cannot be read as UTF-8
+        // text (missing file, directory, binary). The session reads the file
+        // again under its document lock to obtain the content it actually syncs.
+        if let Err(error) = tokio::fs::read_to_string(path).await {
+            tracing::debug!(path = %path.display(), error = %error, "skipping LSP diagnostics: file is not readable text");
+            return Vec::new();
+        }
+        let Some(session) = self.session(language).await else {
+            return Vec::new();
+        };
+        let diagnostics = session.diagnostics(path).await;
+        if !session.is_alive() {
+            self.retire(language, &session).await;
+        }
+        diagnostics
+    }
+}
