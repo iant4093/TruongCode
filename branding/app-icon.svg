@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <!-- TruongTemplate app icon brand: exact dark slate gradient + pure-white glyph -->
+  <defs>
+    <linearGradient id="bg-slate" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#20222B" />
+      <stop offset="100%" stop-color="#1A1C27" />
+    </linearGradient>
+    <filter id="dock-shadow" x="60" y="72" width="904" height="904" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="16" stdDeviation="18" flood-color="#000000" flood-opacity="0.34" />
+    </filter>
+  </defs>
+
+  <!-- Standard macOS squircle tile (824x824 centered inside 1024x1024) -->
+  <g filter="url(#dock-shadow)">
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg-slate)" />
+    <rect x="102" y="102" width="820" height="820" rx="183" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="4" />
+  </g>
+
+  <!-- TruongCode glyph: </> terminal code mark, pure white, centered in the 520px optical box -->
+  <g id="glyph" fill="none" stroke="#FFFFFF" stroke-width="56" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M392 344 L268 512 L392 680" />
+    <path d="M632 344 L756 512 L632 680" />
+    <path d="M546 332 L478 692" />
+  </g>
+</svg>

@@ -4,8 +4,11 @@ This repository is a lean, native Rust rewrite of OpenCode. Its objective is ful
 coding capability and developer UX parity without a TypeScript runtime, cloud/enterprise
 infrastructure, or peripheral platform bloat.
 
-Read `TASKS.md` and your assigned **Task Card** before touching any file. The kickoff blueprint
-is `opencode-rust-kickoff.md`; the frozen API documentation is the rustdoc in `crates/core`.
+Read this file and your assigned **Task Card** (pasted into your prompt by the Orchestrator)
+before touching any file. The live Orchestrator board is `TASKS.md` and the full kickoff
+blueprint is `scratch/opencode-rust-kickoff.md`; both are **local-only and git-ignored** per
+TruongTemplate repo hygiene (they are not present in fresh clones or worker worktrees). The
+frozen API documentation is the rustdoc in `crates/core`.
 
 ## Workspace map
 
@@ -24,6 +27,41 @@ is `opencode-rust-kickoff.md`; the frozen API documentation is the rustdoc in `c
 `../opencode-ref/` is a **read-only** shallow clone of `anomalyco/opencode` used strictly for
 behavioral reference. Never edit it, never commit it, and never translate TypeScript/Effect
 patterns literally into Rust.
+
+## TruongTemplate conformance (mandatory)
+
+All Ian Truong apps follow [TruongTemplate](https://github.com/iant4093/TruongTemplate). The
+template is also available read-only at `../TruongTemplate` on this machine. Never edit it or
+commit it. Every change in this repo must stay consistent with these conventions:
+
+* **Documentation rule — `README.md` only.** `README.md` is the only tracked Markdown
+  documentation file; keep it concise and aligned with `readme/README-TEMPLATE.md` (centered icon
+  header, badges, Features, Install, Tech stack, Build locally, Tests, CI and releases, Repository
+  layout, MIT license). `AGENTS.md` (agent rules) is the only other tracked Markdown rule file and
+  `config/system_prompt.md` is a runtime product asset, not documentation. Do **not** commit
+  architecture guides, plans, design docs, review notes, changelogs, migration guides, or
+  scratch writeups (`PLAN.md`, `ARCHITECTURE.md`, `DESIGN.md`, `docs/*.md`, …). The Orchestrator
+  board `TASKS.md` and kickoff blueprint stay local-only.
+* **Keep local-only work out of git.** `.gitignore` mirrors `repo-hygiene/gitignore.template`.
+  Never commit agent artifacts (`PLAN.md`, `TODO.md`, `NOTES.md`, `.claude/`, `.cursor/`, …),
+  non-CI test/debug/spike scripts, scratch/temp work, build outputs, local state, or secrets.
+  Before every commit: run `git status`, inspect every staged file for stray docs/artifacts, then
+  run the CI checks locally.
+* **README + brand.** Use the shared icon palette: 1024×1024 squircle, `#20222B` → `#1A1C27`
+  gradient, pure-white vector glyph (see `branding/APP-ICON.md` in the template). Source icon:
+  `branding/app-icon.svg`; README/in-app icon: `public/app-icon.png`. Never invent a different
+  palette.
+* **CI/CD security baseline.** Pin Actions to commit SHAs with weekly Dependabot updates,
+  least-privilege `permissions: contents: read`, `persist-credentials: false`, and PR-only
+  concurrency cancellation. Current workflow: `.github/workflows/ci.yml`. Phase 3 adopts the
+  template's `ci-cd/tauri-desktop` release pipeline before shipping desktop builds.
+* **Phase 3 desktop must reuse the template.** Tauri 2 locked-down config/capabilities
+  (`desktop-shell`), in-app signed GitHub Releases updater (`updater`), and the Codex Dark studio
+  theme (`styling/codex-dark`). Use the template's React 19 + TypeScript + Vite UI stack so the
+  template's `WindowControls.tsx` and updater components drop in unchanged — this supersedes the
+  kickoff's earlier "SolidJS or Svelte" suggestion.
+* The template is a reference, not a dependency: copy only the files you need and never add it as
+  a submodule.
 
 ## Strict Non-Goals (do not build)
 
@@ -109,9 +147,14 @@ but must not change the shared type definitions.
 * **Snapshots:** hidden Git directory is
   `${XDG_STATE_HOME:-~/.local/state}/opencode-rs/snapshots/<workspace-hash>` with
   `GIT_WORK_TREE=<workspace-root>`. Never touch the user's `.git`; must work in non-Git dirs.
-* **Cassette format:** each line of `tests/cassettes/**/*.jsonl` is one HTTP turn:
+* **Cassette format:** each line of `tests/cassettes/**/*.jsonl` is one HTTP turn
   `{ "status": 200, "headers": {}, "sse_frames": ["event: ...\ndata: ...\n\n", ...] }`.
-  Provider and E2E tests replay over a local `tokio::net::TcpListener` with zero network/API keys.
+  `status` (number) is required; `headers` (string→string) and `sse_frames` (array of raw SSE
+  frame strings) are optional. Turns are consumed in file order: HTTP attempt 1 reads line 1,
+  attempt 2 reads line 2 (a retry cassette starts with a `429` line, optionally
+  `"headers": {"retry-after": "0"}`). Provider and E2E tests replay over a local
+  `tokio::net::TcpListener` with zero network/API keys. Fixture locations:
+  `tests/cassettes/anthropic/`, `tests/cassettes/openai_compat/`, `tests/cassettes/e2e/`.
 
 ## Contract-Change Protocol
 
@@ -145,16 +188,16 @@ Run at least:
 
 ```text
 cargo fmt --all -- --check
-cargo clippy -p <crate> --all-targets -- -D warnings
-cargo test -p <crate>
+cargo clippy -p <crate> --all-targets --locked -- -D warnings
+cargo test -p <crate> --locked
 ```
 
 and, before reporting done, the workspace-wide gate (the Orchestrator also re-runs it after merge):
 
 ```text
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
 
 Tests are deterministic: provider tests replay cassettes over a local mock server; tool/storage
@@ -163,8 +206,9 @@ tests use `tempfile::TempDir`; no real network or API keys.
 ## Definition of Done
 
 1. Every acceptance criterion in the Task Card is met and covered by tests.
-2. `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and
-   `cargo test --workspace` pass with no `#[allow(...)]` suppression or ignored failing test.
+2. `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`,
+   and `cargo test --workspace --locked` pass with no `#[allow(...)]` suppression or ignored
+   failing test.
 3. Zero `.unwrap()` / `.expect()` in non-test library code.
 4. Non-Goal self-check confirms no out-of-scope features and no edits outside `Allowed Files`.
 5. The turn ends with this exact report:

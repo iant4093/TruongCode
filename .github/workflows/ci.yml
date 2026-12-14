@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-latest
+          - name: Windows
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ". -> target"
+          cache-on-failure: true
+
+      - name: Rust format and lint
+        # Runs on both OSes so platform-specific cfg(windows) / cfg(unix) code is linted.
+        # Pinned so a new stable release cannot add lints that fail unrelated changes.
+        shell: bash
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal -c clippy,rustfmt
+          cargo +1.94.0 fmt --all -- --check
+          cargo +1.94.0 clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Rust tests
+        shell: bash
+        run: cargo +1.94.0 test --workspace --locked

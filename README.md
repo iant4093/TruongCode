@@ -1,41 +1,131 @@
-# opencode-rs
+<div align="center">
 
-A lean, native Rust rewrite of OpenCode: local AI coding capability and developer UX parity
-without a TypeScript runtime, cloud/enterprise infrastructure, or peripheral platform bloat.
-The plan is [opencode-rust-kickoff.md](opencode-rust-kickoff.md); the live Orchestrator board is
-[TASKS.md](TASKS.md).
+<img src="public/app-icon.png" width="96" alt="TruongCode app icon">
+
+# TruongCode
+
+A lean native Rust rewrite of OpenCode for macOS and Windows — combining an SSH-friendly terminal UI, local AI coding tools, and a Tauri 2 desktop studio planned for Phase 3.
+
+[Releases](https://github.com/iant4093/TruongCode/releases) · [Build status](https://github.com/iant4093/TruongCode/actions) · [Report an issue](https://github.com/iant4093/TruongCode/issues) · [TruongTemplate](https://github.com/iant4093/TruongTemplate)
+
+![Rust](https://img.shields.io/badge/Rust-1.94%2B-000000?logo=rust&logoColor=white)
+![Tauri](https://img.shields.io/badge/Tauri-2_(Phase_3)-24C8DB?logo=tauri&logoColor=white)
+![Status](https://img.shields.io/badge/status-Phase_0_complete-555555)
+![Platforms](https://img.shields.io/badge/platforms-macOS_%7C_Windows-555555)
+[![CI](https://github.com/iant4093/TruongCode/actions/workflows/ci.yml/badge.svg)](https://github.com/iant4093/TruongCode/actions/workflows/ci.yml)
+
+</div>
+
+---
+
+TruongCode (binary `opencode-rs`) is a lean, native Rust rewrite of OpenCode: a local AI coding agent with streaming providers, built-in file/search/shell tools, SQLite persistence, hidden-Git snapshots, and an SSH-friendly terminal UI — without a TypeScript runtime, cloud services, or a local HTTP sidecar. It targets macOS and Windows, with a Tauri 2 desktop app planned for Phase 3.
+
+The workspace is a six-crate Rust monorepo with frozen `opencode-core` contracts, a data-driven model catalog, and deterministic cassette-based provider tests. Phase 0 is complete: the contracts are frozen and the seven Phase 1 Wave 1 tracks — Anthropic and OpenAI-compatible providers, file/search/bash tools, SQLite storage, permissions and snapshots — are ready to dispatch.
 
 ## Status
 
-**Phase 0 complete.** The contract surface is frozen at `CONTRACT_VERSION = 1`, the SQLite schema
-is in place, and Phase 1 Wave 1 is expanded into seven ready-to-dispatch Task Cards
-(`T1.A1`, `T1.A2`, `T1.B1`, `T1.B2`, `T1.B3`, `T1.C1`, `T1.C2`).
+| Phase | Scope | Status |
+| :--- | :--- | :--- |
+| Phase 0 | Workspace, frozen contracts, schema, model catalog, CI | Complete |
+| Phase 1 | Providers, tools, storage, agent loop, headless E2E | Wave 1 task cards ready to dispatch |
+| Phase 2 | TUI/CLI, LSP, MCP, config/skills | Planned |
+| Phase 3 | Tauri 2 desktop app with Codex Dark UI | Planned |
 
-## Workspace layout
+## Screenshots
 
-| Path | Purpose |
+The Phase 1 terminal UI and Phase 3 desktop studio have not been built yet, so there are no real screenshots to show. The screenshot table will be added with the TUI (Phase 2); desktop views will follow the standard TruongTemplate capture layout.
+
+## Features
+
+**Architecture already in place (Phase 0)**
+
+- Frozen core contracts for messages, streaming chunks, tools, events, permissions, snapshots, and modes
+- Six-crate workspace with exact-pinned dependencies and a `lto = "thin"` release profile
+- SQLite schema for sessions, messages/parts, permission approvals, and snapshots
+- Data-driven `config/models.toml` catalog and runtime-loaded default system prompt
+- Template-conformant CI on macOS + Windows, with Actions pinned to commit SHAs and weekly Dependabot updates
+
+**Planned product capability**
+
+- Anthropic native and OpenAI-compatible streaming providers with prompt caching, thinking signatures, and retries
+- Built-in tools: read, write, edit (three-tier fallback), apply_patch, bash (PTY + process-group cleanup), glob, grep, list, webfetch, todowrite, subagent
+- Agent loop with parallel read-only tools, per-path locked edits, cancellation-safe history, modes (build/plan/explore), auto-compaction, and async session titling
+- SQLite persistence and hidden-directory Git snapshots for instant multi-step undo
+- Ratatui TUI + Clap CLI (`opencode-rs run --json`, `--yes`, exit codes), LSP diagnostics, MCP tools, two-layer config
+- Tauri 2 desktop app reusing TruongTemplate's locked-down shell, signed GitHub Releases updater, Codex Dark theme, and React 19 UI stack
+
+## Install
+
+No release installers exist yet — the `opencode-rs` binary is a Phase 0 stub. Build from source:
+
+```sh
+cargo build --workspace --locked
+cargo run -p opencode-tui --bin opencode-rs
+```
+
+Requires Rust 1.94 or newer (CI pins 1.94.0). Signed macOS `.dmg` and Windows installers with in-app updates arrive with the Phase 3 desktop app.
+
+## Tech stack
+
+| Area | Technologies |
 | :--- | :--- |
-| `crates/core` | Frozen contracts (`message`, `provider`, `tool`, `event`, `permission`, `snapshot`, `file_tracker`, `lsp`, `todo`, `mode`, `model`) + agent runtime |
-| `crates/providers` | `AnthropicProvider` (T1.A1) + `OpenAiCompatProvider` (T1.A2) — module stubs for now |
-| `crates/tools` | Built-in tools — module stubs for now |
-| `crates/storage` | `001_init.sql` + migration registry; repository and snapshots land in T1.C1/T1.C2 |
-| `crates/integrations` | LSP, MCP, config/skills (Phase 2) |
-| `crates/tui` | Clap CLI + Ratatui TUI, binary `opencode-rs` (Phase 2) |
-| `config/models.toml` | Data-driven model catalog |
-| `config/system_prompt.md` | Runtime-loaded default system prompt |
-| `tests/cassettes/` | Shared SSE JSONL fixture format |
-| `../opencode-ref` | Read-only upstream behavioral reference (never edited or committed) |
+| Core | Rust 1.94 workspace, Tokio, serde, thiserror, async-trait |
+| Providers | Anthropic Messages API + OpenAI-compatible Chat Completions over SSE (`reqwest` rustls, `eventsource-stream`) |
+| Tools | `ignore`, `grep-searcher`, `grep-regex`, `globset`, `similar`, `blake3`, `portable-pty`, `htmd` |
+| Storage | SQLite via `rusqlite` (bundled), hidden-dir Git snapshots |
+| Terminal UI | `ratatui`, `crossterm`, `clap`, `syntect` |
+| Desktop (Phase 3) | Tauri 2 + TruongTemplate React 19 / TypeScript / Vite stack, Codex Dark studio theme |
+| Delivery | GitHub Actions (macOS + Windows), signed GitHub Releases updater (Phase 3) |
 
-## Verify
+## Build locally
+
+Requirements: **Rust 1.94 or newer** with Cargo, Git, and a C toolchain (for bundled SQLite). No Node.js is required yet.
+
+```sh
+git clone https://github.com/iant4093/TruongCode.git
+cd TruongCode
+
+cargo build --workspace --locked
+cargo run -p opencode-tui --bin opencode-rs
+```
+
+The repository follows [TruongTemplate](https://github.com/iant4093/TruongTemplate) for repo hygiene, README layout, the shared app-icon palette, and the CI security baseline. `AGENTS.md` carries the repository rules.
+
+## Tests
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
 
-All workspace dependencies are exact-pinned in the root `Cargo.toml` and were compile-verified on
-rustc 1.94.0 (the `grep-*` family is pinned one release behind its 1.96-MSRV versions).
+Rustdoc warnings are treated as errors with `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`.
 
-Read [AGENTS.md](AGENTS.md) for the frozen contract rules, Contract-Change Protocol,
-Stuck-Worker Rule, Strict Non-Goals, and the exact Completion Report format.
+## CI and releases
+
+Pull requests and pushes to `main` run [CI](.github/workflows/ci.yml) on macOS and Windows: rustfmt, strict Clippy lints across all workspace targets, and the workspace unit/integration tests. Actions are pinned to commit SHAs and Dependabot checks them weekly.
+
+There is no release pipeline yet. Phase 3 will adopt TruongTemplate's `ci-cd/tauri-desktop` flow for signed `.dmg` / Windows installer releases, updater artifacts, `latest.json`, and `SHA256SUMS`. Pull requests and ordinary pushes never publish.
+
+## Repository layout
+
+```text
+.
+├── crates/
+│   ├── core/            Frozen contracts + agent runtime
+│   ├── providers/       Anthropic + OpenAI-compatible streaming adapters
+│   ├── tools/           Built-in tools
+│   ├── storage/         SQLite schema/repository + Git snapshots
+│   ├── integrations/    LSP, MCP, config/skills (Phase 2)
+│   └── tui/             Clap CLI + Ratatui TUI binary `opencode-rs`
+├── config/              models.toml + system_prompt.md
+├── branding/            App icon source + 1024px PNG (TruongTemplate palette)
+├── public/              README/in-app app icon
+├── tests/cassettes/     Shared SSE JSONL fixture format
+├── .github/             CI workflow + Dependabot
+├── AGENTS.md            Agent/repo rules
+├── LICENSE              MIT
+└── README.md
+```
+
+TruongCode is licensed under the MIT License.
