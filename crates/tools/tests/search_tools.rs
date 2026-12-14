@@ -1,0 +1,796 @@
+//! Integration tests for the read-only discovery tools (`glob`, `grep`, `list`).
+//!
+//! Every test runs against a `tempfile::TempDir` working directory. Permission
+//! requests are captured by a mock `PermissionRequester`; file trackers and
+//! snapshot managers are unused by discovery tools but required by
+//! `ToolContext`.
+
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+use opencode_core::file_tracker::{FileRecord, FileTracker};
+use opencode_core::permission::{
+    PermissionAction, PermissionDecision, PermissionError, PermissionRequest, PermissionRequester,
+};
+use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
+use opencode_core::tool::{Tool, ToolContext, ToolError};
+use opencode_core::{normalize_path, AgentMode, EventBus};
+use opencode_tools::glob::GlobTool;
+use opencode_tools::grep::GrepTool;
+use opencode_tools::list::ListTool;
+use serde_json::json;
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+// ---------------------------------------------------------------------------
+// Test doubles
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct NoopFileTracker;
+
+impl FileTracker for NoopFileTracker {
+    fn record(&self, _path: &Path, _hash: &str) {}
+
+    fn get(&self, _path: &Path) -> Option<FileRecord> {
+        None
+    }
+
+    fn invalidate(&self, _path: &Path) {}
+
+    fn clear(&self) {}
+}
+
+struct UnusedSnapshots;
+
+#[async_trait]
+impl SnapshotManager for UnusedSnapshots {
+    async fn snapshot(
+        &self,
+        _session_id: Uuid,
+        _message_id: Uuid,
+        _paths: &[PathBuf],
+    ) -> Result<SnapshotRecord, SnapshotError> {
+        Err(SnapshotError::Other(
+            "snapshot manager is not used by discovery tools".to_owned(),
+        ))
+    }
+
+    async fn restore(&self, _snapshot_id: Uuid) -> Result<(), SnapshotError> {
+        Err(SnapshotError::Other(
+            "snapshot manager is not used by discovery tools".to_owned(),
+        ))
+    }
+
+    async fn latest(&self, _session_id: Uuid) -> Result<Option<SnapshotRecord>, SnapshotError> {
+        Err(SnapshotError::Other(
+            "snapshot manager is not used by discovery tools".to_owned(),
+        ))
+    }
+}
+
+/// Records every permission request and answers with a fixed decision.
+#[derive(Clone)]
+struct Permissions {
+    decision: PermissionDecision,
+    requests: Arc<Mutex<Vec<(PermissionAction, String)>>>,
+}
+
+impl Permissions {
+    fn allowing() -> Arc<Self> {
+        Self::with_decision(PermissionDecision::Allow)
+    }
+
+    fn denying() -> Arc<Self> {
+        Self::with_decision(PermissionDecision::Deny)
+    }
+
+    fn with_decision(decision: PermissionDecision) -> Arc<Self> {
+        Arc::new(Self {
+            decision,
+            requests: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    fn requests(&self) -> Vec<(PermissionAction, String)> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl PermissionRequester for Permissions {
+    async fn request(
+        &self,
+        request: PermissionRequest,
+    ) -> Result<PermissionDecision, PermissionError> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push((request.action, request.target));
+        Ok(self.decision)
+    }
+}
+
+fn context(root: &Path, permissions: Arc<Permissions>) -> ToolContext {
+    ToolContext {
+        session_id: Uuid::new_v4(),
+        message_id: Uuid::new_v4(),
+        call_id: "search-test-call".to_owned(),
+        workspace_root: root.to_path_buf(),
+        working_dir: root.to_path_buf(),
+        agent_mode: AgentMode::Build,
+        cancel: CancellationToken::new(),
+        file_tracker: Arc::new(NoopFileTracker),
+        snapshots: Arc::new(UnusedSnapshots),
+        lsp_client: None,
+        permission_requester: permissions,
+        events: EventBus::default(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem helpers
+// ---------------------------------------------------------------------------
+
+fn write_file(root: &Path, relative: &str, contents: impl AsRef<[u8]>) -> PathBuf {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(&path, contents).unwrap();
+    path
+}
+
+fn set_mtime(path: &Path, seconds_since_epoch: u64) {
+    let file = OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds_since_epoch))
+        .unwrap();
+}
+
+fn target(path: &Path) -> String {
+    normalize_path(path)
+}
+
+// ---------------------------------------------------------------------------
+// glob
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn glob_respects_gitignore_and_sorts_by_mtime_desc() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write_file(root, ".gitignore", "ignored.txt\nignored_dir/\n");
+    let older = write_file(root, "older.txt", "older");
+    let newer = write_file(root, "newer.txt", "newer");
+    let nested = write_file(root, "nested/deep.txt", "deep");
+    write_file(root, "ignored.txt", "ignored");
+    write_file(root, "ignored_dir/child.txt", "ignored dir");
+    set_mtime(&older, 1_700_000_100);
+    set_mtime(&nested, 1_700_000_200);
+    set_mtime(&newer, 1_700_000_300);
+
+    let permissions = Permissions::allowing();
+    let ctx = context(root, permissions.clone());
+    let output = GlobTool::new()
+        .execute(json!({ "pattern": "**/*.txt" }), &ctx)
+        .await
+        .unwrap();
+
+    assert!(!output.truncated);
+    assert_eq!(output.content, "newer.txt\nnested/deep.txt\nolder.txt");
+    assert_eq!(output.metadata["count"], json!(3));
+    assert_eq!(output.metadata["truncated"], json!(false));
+    assert_eq!(
+        permissions.requests(),
+        vec![(PermissionAction::Glob, target(root))]
+    );
+}
+
+#[tokio::test]
+async fn glob_caps_results_at_200_with_truncation_notice() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    for index in 0..205 {
+        let path = write_file(root, &format!("file-{index:03}.txt"), "x");
+        set_mtime(&path, 1_700_000_000);
+    }
+
+    let permissions = Permissions::allowing();
+    let ctx = context(root, permissions);
+    let output = GlobTool::new()
+        .execute(json!({ "pattern": "*.txt" }), &ctx)
+        .await
+        .unwrap();
+
+    assert!(output.truncated);
+    let lines: Vec<&str> = output.content.lines().collect();
+    assert_eq!(lines.len(), 201);
+    assert_eq!(lines[0], "file-000.txt");
+    assert_eq!(lines[199], "file-199.txt");
+    assert!(lines[200].to_lowercase().contains("truncated"));
+    assert_eq!(output.metadata["count"], json!(200));
+    assert_eq!(output.metadata["truncated"], json!(true));
+}
+
+#[tokio::test]
+async fn glob_invalid_pattern_returns_typed_error_without_permission_request() {
+    let temp = TempDir::new().unwrap();
+    let permissions = Permissions::allowing();
+    let ctx = context(temp.path(), permissions.clone());
+
+    let error = GlobTool::new()
+        .execute(json!({ "pattern": "[" }), &ctx)
+        .await
+        .unwrap_err();
+    match error {
+        ToolError::InvalidInput(message) => {
+            assert!(message.contains("invalid glob"), "message: {message}");
+            assert!(message.contains('['), "message: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert!(permissions.requests().is_empty());
+}
+
+#[tokio::test]
+async fn glob_reports_no_matches_and_validates_arguments() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write_file(root, "a.txt", "a");
+    let permissions = Permissions::allowing();
+    let ctx = context(root, permissions.clone());
+
+    let output = GlobTool::new()
+        .execute(json!({ "pattern": "**/*.rs" }), &ctx)
+        .await
+        .unwrap();
+    assert!(!output.truncated);
+    assert_eq!(output.content, "No files found");
+    assert_eq!(output.metadata["count"], json!(0));
+    assert_eq!(output.metadata["truncated"], json!(false));
+
+    // A leading `./` is equivalent to a pattern relative to the search root.
+    let dot_prefixed = GlobTool::new()
+        .execute(json!({ "pattern": "./*.txt" }), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(dot_prefixed.content, "a.txt");
+
+    let error = GlobTool::new().execute(json!({}), &ctx).await.unwrap_err();
+    match error {
+        ToolError::InvalidArguments(message) => {
+            assert!(
+                message.contains("missing field `pattern`"),
+                "message: {message}"
+            );
+        }
+        other => panic!("expected InvalidArguments, got {other:?}"),
+    }
+
+    let error = GlobTool::new()
+        .execute(json!({ "pattern": "*.txt", "path": 42 }), &ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ToolError::InvalidArguments(_)));
+}
+
+#[tokio::test]
+async fn glob_outputs_absolute_paths_for_roots_outside_working_dir() {
+    let workspace = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let file = write_file(outside.path(), "outside.txt", "x");
+
+    let permissions = Permissions::allowing();
+    let ctx = context(workspace.path(), permissions.clone());
+    let output = GlobTool::new()
+        .execute(
+            json!({
+                "pattern": "*.txt",
+                "path": outside.path().to_str().unwrap()
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(output.content, target(&file));
+    assert_eq!(
+        permissions.requests(),
+        vec![(PermissionAction::Glob, target(outside.path()))]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// grep
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn grep_matches_with_line_numbers_include_filter_gitignore_and_binary_skip() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write_file(root, ".gitignore", "ignored/\n*.log\n");
+    write_file(
+        root,
+        "src/main.rs",
+        "fn main() {\n    let needle = 1;\n    println!(\"done\");\n}\n",
+    );
+    write_file(root, "src/lib.rs", "// no match here\n");
+    write_file(root, "notes.txt", "needle in notes\n");
+    write_file(root, "debug.log", "needle in log\n");
+    write_file(root, "ignored/secret.rs", "needle in ignored\n");
+    write_file(root, "binary.bin", b"\x00\x01needle\n");
+
+    let permissions = Permissions::allowing();
+    let ctx = context(root, permissions.clone());
+
+    let all = GrepTool::new()
+        .execute(json!({ "pattern": "needle" }), &ctx)
+        .await
+        .unwrap();
+    assert!(!all.truncated);
+    assert_eq!(
+        all.content,
+        "notes.txt:1: needle in notes\nsrc/main.rs:2:     let needle = 1;"
+    );
+    assert_eq!(all.metadata["count"], json!(2));
+    assert_eq!(all.metadata["truncated"], json!(false));
+
+    let included = GrepTool::new()
+        .execute(json!({ "pattern": "needle", "include": "*.rs" }), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(included.content, "src/main.rs:2:     let needle = 1;");
+    assert_eq!(included.metadata["count"], json!(1));
+
+    let nested_include = GrepTool::new()
+        .execute(
+            json!({ "pattern": "needle", "include": "src/**/*.rs" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(nested_include.content, "src/main.rs:2:     let needle = 1;");
+
+    let expected_target = target(root);
+    assert_eq!(
+        permissions.requests(),
+        vec![
+            (PermissionAction::Grep, expected_target.clone()),
+            (PermissionAction::Grep, expected_target.clone()),
+            (PermissionAction::Grep, expected_target),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn grep_caps_matches_at_100_with_truncation_notice() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let contents: String = (1..=120)
+        .map(|index| format!("needle line {index}\n"))
+        .collect();
+    write_file(root, "many.txt", contents);
+
+    let permissions = Permissions::allowing();
+    let ctx = context(root, permissions);
+    let output = GrepTool::new()
+        .execute(json!({ "pattern": "needle" }), &ctx)
+        .await
+        .unwrap();
+
+    assert!(output.truncated);
+    let lines: Vec<&str> = output.content.lines().collect();
+    assert_eq!(lines.len(), 101);
+    assert_eq!(lines[0], "many.txt:1: needle line 1");
+    assert_eq!(lines[99], "many.txt:100: needle line 100");
+    assert!(lines[100].to_lowercase().contains("truncated"));
+    assert_eq!(output.metadata["count"], json!(100));
+    assert_eq!(output.metadata["truncated"], json!(true));
+}
+
+#[tokio::test]
+async fn grep_at_exactly_100_matches_is_not_truncated() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let contents: String = (1..=100)
+        .map(|index| format!("needle line {index}\n"))
+        .collect();
+    write_file(root, "exact.txt", contents);
+
+    let permissions = Permissions::allowing();
+    let ctx = context(root, permissions);
+    let output = GrepTool::new()
+        .execute(json!({ "pattern": "needle" }), &ctx)
+        .await
+        .unwrap();
+
+    assert!(!output.truncated);
+    assert_eq!(output.content.lines().count(), 100);
+    assert_eq!(output.metadata["count"], json!(100));
+    assert_eq!(output.metadata["truncated"], json!(false));
+}
+
+#[tokio::test]
+async fn grep_truncates_long_matched_lines_at_500_chars_on_char_boundary() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let long_line = format!("needle {}", "é".repeat(700));
+    write_file(root, "long.txt", format!("{long_line}\nshort needle\n"));
+
+    let permissions = Permissions::allowing();
+    let ctx = context(root, permissions);
+    let output = GrepTool::new()
+        .execute(json!({ "pattern": "needle" }), &ctx)
+        .await
+        .unwrap();
+
+    let lines: Vec<&str> = output.content.lines().collect();
+    assert_eq!(lines.len(), 2);
+    let preview = lines[0].strip_prefix("long.txt:1: ").unwrap();
+    assert_eq!(preview.chars().count(), 501);
+    assert!(preview.ends_with('…'));
+    let expected_prefix: String = long_line.chars().take(500).collect();
+    assert_eq!(preview.strip_suffix('…'), Some(expected_prefix.as_str()));
+    assert_eq!(lines[1], "long.txt:2: short needle");
+}
+
+#[tokio::test]
+async fn grep_invalid_regex_returns_typed_error_without_permission_request() {
+    let temp = TempDir::new().unwrap();
+    let permissions = Permissions::allowing();
+    let ctx = context(temp.path(), permissions.clone());
+
+    let error = GrepTool::new()
+        .execute(json!({ "pattern": "(" }), &ctx)
+        .await
+        .unwrap_err();
+    match error {
+        ToolError::InvalidInput(message) => {
+            assert!(message.contains("invalid regex"), "message: {message}");
+            assert!(message.contains('('), "message: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert!(permissions.requests().is_empty());
+}
+
+#[tokio::test]
+async fn grep_reports_no_matches() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write_file(root, "a.txt", "hello world\n");
+    let permissions = Permissions::allowing();
+    let ctx = context(root, permissions);
+
+    let output = GrepTool::new()
+        .execute(json!({ "pattern": "does-not-exist" }), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(output.content, "No matches found");
+    assert!(!output.truncated);
+    assert_eq!(output.metadata["count"], json!(0));
+}
+
+// ---------------------------------------------------------------------------
+// list
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn list_limits_depth_and_produces_deterministic_tree() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write_file(root, "a.txt", "a");
+    write_file(root, "dir/b.txt", "b");
+    write_file(root, "dir/nested/c.txt", "c");
+    write_file(root, "dir/nested/deeper/d.txt", "d");
+
+    let permissions = Permissions::allowing();
+    let ctx = context(root, permissions.clone());
+
+    let default = ListTool::new().execute(json!({}), &ctx).await.unwrap();
+    assert!(!default.truncated);
+    assert_eq!(default.content, "a.txt\ndir/\ndir/b.txt\ndir/nested/");
+    assert_eq!(default.metadata["count"], json!(4));
+    assert_eq!(default.metadata["depth"], json!(2));
+
+    let depth_one = ListTool::new()
+        .execute(json!({ "depth": 1 }), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(depth_one.content, "a.txt\ndir/");
+
+    let depth_three = ListTool::new()
+        .execute(json!({ "depth": 3 }), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        depth_three.content,
+        "a.txt\ndir/\ndir/b.txt\ndir/nested/\ndir/nested/c.txt\ndir/nested/deeper/"
+    );
+
+    let repeated = ListTool::new().execute(json!({}), &ctx).await.unwrap();
+    assert_eq!(repeated.content, default.content);
+
+    let expected_target = target(root);
+    assert_eq!(
+        permissions.requests(),
+        vec![
+            (PermissionAction::Read, expected_target.clone()),
+            (PermissionAction::Read, expected_target.clone()),
+            (PermissionAction::Read, expected_target.clone()),
+            (PermissionAction::Read, expected_target),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn list_respects_gitignore() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write_file(root, ".gitignore", "ignored/\n*.tmp\n");
+    write_file(root, "keep.txt", "keep");
+    write_file(root, "scratch.tmp", "tmp");
+    write_file(root, "ignored/hidden.txt", "hidden");
+    write_file(root, "src/main.rs", "fn main() {}");
+
+    let permissions = Permissions::allowing();
+    let ctx = context(root, permissions);
+    let output = ListTool::new().execute(json!({}), &ctx).await.unwrap();
+
+    assert!(!output.truncated);
+    assert_eq!(output.content, "keep.txt\nsrc/\nsrc/main.rs");
+}
+
+#[tokio::test]
+async fn list_caps_entries_at_200_with_truncation_notice() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    for index in 0..205 {
+        write_file(root, &format!("entry-{index:03}.txt"), "x");
+    }
+
+    let permissions = Permissions::allowing();
+    let ctx = context(root, permissions);
+    let output = ListTool::new()
+        .execute(json!({ "depth": 1 }), &ctx)
+        .await
+        .unwrap();
+
+    assert!(output.truncated);
+    let lines: Vec<&str> = output.content.lines().collect();
+    assert_eq!(lines.len(), 201);
+    assert_eq!(lines[0], "entry-000.txt");
+    assert_eq!(lines[199], "entry-199.txt");
+    assert!(lines[200].to_lowercase().contains("truncated"));
+    assert_eq!(output.metadata["count"], json!(200));
+    assert_eq!(output.metadata["truncated"], json!(true));
+}
+
+#[tokio::test]
+async fn list_validates_depth_and_handles_empty_directory() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let permissions = Permissions::allowing();
+    let ctx = context(root, permissions.clone());
+
+    let zero = ListTool::new()
+        .execute(json!({ "depth": 0 }), &ctx)
+        .await
+        .unwrap_err();
+    match zero {
+        ToolError::InvalidInput(message) => {
+            assert!(message.contains("depth"), "message: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    let negative = ListTool::new()
+        .execute(json!({ "depth": -1 }), &ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(negative, ToolError::InvalidArguments(_)));
+    let fractional = ListTool::new()
+        .execute(json!({ "depth": 1.5 }), &ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(fractional, ToolError::InvalidArguments(_)));
+    let wrong_path_type = ListTool::new()
+        .execute(json!({ "path": 5 }), &ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(wrong_path_type, ToolError::InvalidArguments(_)));
+    assert!(permissions.requests().is_empty());
+
+    let output = ListTool::new().execute(json!({}), &ctx).await.unwrap();
+    assert_eq!(output.content, "No files or directories found");
+    assert!(!output.truncated);
+    assert_eq!(output.metadata["count"], json!(0));
+}
+
+// ---------------------------------------------------------------------------
+// Shared permission / contract behavior
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn search_tools_request_expected_permission_action_and_root() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write_file(root, "sub/note.txt", "needle");
+
+    let permissions = Permissions::allowing();
+    let ctx = context(root, permissions.clone());
+
+    GlobTool::new()
+        .execute(json!({ "pattern": "*.txt", "path": "sub" }), &ctx)
+        .await
+        .unwrap();
+    GrepTool::new()
+        .execute(json!({ "pattern": "needle", "path": "sub" }), &ctx)
+        .await
+        .unwrap();
+    ListTool::new()
+        .execute(json!({ "path": "sub" }), &ctx)
+        .await
+        .unwrap();
+
+    let expected = target(&root.join("sub"));
+    assert_eq!(
+        permissions.requests(),
+        vec![
+            (PermissionAction::Glob, expected.clone()),
+            (PermissionAction::Grep, expected.clone()),
+            (PermissionAction::Read, expected),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn search_tools_denied_permission_returns_error_before_touching_filesystem() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let sentinel = write_file(root, "needle.txt", "needle");
+    let missing = root.join("does-not-exist");
+    let missing_arg = missing.to_str().unwrap();
+
+    let permissions = Permissions::denying();
+    let ctx = context(root, permissions.clone());
+
+    let error = GlobTool::new()
+        .execute(json!({ "pattern": "**/*", "path": missing_arg }), &ctx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        ToolError::PermissionDenied {
+            action: PermissionAction::Glob,
+            target: target(&missing),
+        }
+    );
+
+    let error = GrepTool::new()
+        .execute(json!({ "pattern": "needle", "path": missing_arg }), &ctx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        ToolError::PermissionDenied {
+            action: PermissionAction::Grep,
+            target: target(&missing),
+        }
+    );
+
+    let error = ListTool::new()
+        .execute(json!({ "path": missing_arg }), &ctx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        ToolError::PermissionDenied {
+            action: PermissionAction::Read,
+            target: target(&missing),
+        }
+    );
+
+    // A denied call must win over path validation (no filesystem probe) and
+    // must leave the workspace untouched.
+    assert_eq!(
+        permissions.requests(),
+        vec![
+            (PermissionAction::Glob, target(&missing)),
+            (PermissionAction::Grep, target(&missing)),
+            (PermissionAction::Read, target(&missing)),
+        ]
+    );
+    assert!(!missing.exists());
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "needle");
+}
+
+#[tokio::test]
+async fn search_tools_handle_missing_paths_and_file_roots() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let file = write_file(root, "single.txt", "alpha\nneedle here\n");
+    let permissions = Permissions::allowing();
+    let ctx = context(root, permissions.clone());
+
+    let missing_arg = "missing-dir";
+    let error = GlobTool::new()
+        .execute(json!({ "pattern": "**/*", "path": missing_arg }), &ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ToolError::NotFound(_)), "got {error:?}");
+
+    let error = GrepTool::new()
+        .execute(json!({ "pattern": "needle", "path": missing_arg }), &ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ToolError::NotFound(_)), "got {error:?}");
+
+    let error = ListTool::new()
+        .execute(json!({ "path": missing_arg }), &ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ToolError::NotFound(_)), "got {error:?}");
+
+    let file_arg = file.to_str().unwrap();
+    let error = GlobTool::new()
+        .execute(json!({ "pattern": "*", "path": file_arg }), &ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ToolError::InvalidInput(_)), "got {error:?}");
+
+    let error = ListTool::new()
+        .execute(json!({ "path": file_arg }), &ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ToolError::InvalidInput(_)), "got {error:?}");
+
+    let output = GrepTool::new()
+        .execute(json!({ "pattern": "needle", "path": file_arg }), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(output.content, "single.txt:2: needle here");
+    assert_eq!(
+        permissions.requests().last(),
+        Some(&(PermissionAction::Grep, target(&file)))
+    );
+}
+
+#[tokio::test]
+async fn search_tools_expose_contract_metadata() {
+    let glob = GlobTool::new();
+    assert_eq!(glob.name(), "glob");
+    assert_eq!(glob.definition().name, "glob");
+    assert_eq!(glob.permission_action(), Some(PermissionAction::Glob));
+    assert!(glob.is_read_only());
+    assert!(glob.affected_paths(&json!({ "pattern": "*" })).is_empty());
+    let glob_schema = glob.definition().parameters;
+    assert_eq!(glob_schema["required"], json!(["pattern"]));
+    assert_eq!(glob_schema["properties"]["path"]["type"], json!("string"));
+
+    let grep = GrepTool::new();
+    assert_eq!(grep.name(), "grep");
+    assert_eq!(grep.definition().name, "grep");
+    assert_eq!(grep.permission_action(), Some(PermissionAction::Grep));
+    assert!(grep.is_read_only());
+    assert!(grep.affected_paths(&json!({ "pattern": "*" })).is_empty());
+    let grep_schema = grep.definition().parameters;
+    assert_eq!(grep_schema["required"], json!(["pattern"]));
+    assert_eq!(
+        grep_schema["properties"]["include"]["type"],
+        json!("string")
+    );
+
+    let list = ListTool::new();
+    assert_eq!(list.name(), "list");
+    assert_eq!(list.definition().name, "list");
+    assert_eq!(list.permission_action(), Some(PermissionAction::Read));
+    assert!(list.is_read_only());
+    assert!(list.affected_paths(&json!({})).is_empty());
+    let list_schema = list.definition().parameters;
+    assert!(list_schema.get("required").is_none());
+    assert_eq!(list_schema["properties"]["depth"]["minimum"], json!(1));
+}
