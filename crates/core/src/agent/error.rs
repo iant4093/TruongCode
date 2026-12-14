@@ -43,6 +43,24 @@ pub enum AgentError {
     #[error("invalid agent configuration: {0}")]
     Config(String),
 
+    /// An optional runtime capability is not supported by the configured
+    /// collaborators.
+    ///
+    /// Raised for example by the default [`super::MessageStore::create_session`]
+    /// implementation (a message-only store cannot persist a `subagent` child
+    /// session).
+    #[error("unsupported agent operation: {0}")]
+    Unsupported(String),
+
+    /// The context compaction summarizer failed.
+    ///
+    /// Only returned by the explicit [`super::AgentRunner::compact_now`] path;
+    /// automatic compaction reports the same failure as a non-fatal
+    /// [`crate::AgentEvent::Error`] and continues the turn with the uncompacted
+    /// context.
+    #[error("context compaction failed: {0}")]
+    Compaction(String),
+
     /// A filesystem operation performed by the runtime (spillover bookkeeping)
     /// failed.
     #[error("i/o error: {0}")]

@@ -89,11 +89,60 @@
 //! Every `StepMeta` and `StepFinished` carries
 //! `cost_usd = (input_tokens * input_cost_per_mtok + output_tokens *
 //! output_cost_per_mtok) / 1_000_000`; see [`compute_cost_usd`].
+//!
+//! # Modes
+//!
+//! Each step snapshots the runner's live [`AgentMode`] (see
+//! [`AgentRunner::mode`] / [`AgentRunner::set_mode`]) and advertises only the
+//! tools that mode allows:
+//!
+//! * [`AgentMode::Build`] — every registered tool (including the built-in
+//!   `subagent` tool when a [`super::SubagentConfig`] is configured);
+//! * [`AgentMode::Plan`] — read-only tools only (`Tool::is_read_only()`);
+//! * [`AgentMode::Explore`] — read-only tools only, **never** `subagent`.
+//!
+//! A provider tool call for a tool withheld by the current mode is rejected
+//! with an `is_error: true` `ToolResult` stating that the tool is not available
+//! in the current mode, and it is never executed; the
+//! `ToolContext.agent_mode` handed to tools of a step is that step's mode. A
+//! runtime [`AgentRunner::set_mode`] therefore changes the tool list and tool
+//! contexts on the **next** step without rebuilding the runner.
+//!
+//! # Auto-compaction
+//!
+//! After every step the runner estimates context usage from the latest usage
+//! report (`input + cache_read + cache_write + output` tokens) against
+//! `model.context_window`. At or above
+//! [`AgentRunnerConfig::compaction_threshold`] (default `0.80`) it summarizes
+//! the provider-visible conversation before the next provider request — after
+//! executing and persisting the step's tool results — persists a new
+//! `Role::User` [`MessagePart::Compaction`] message, emits
+//! `AgentEvent::ContextCompacted`, and appends the newest todo list as a
+//! `## Current todo list` section. Old message rows stay in the store; the
+//! provider view keeps only the summary and messages after the cutoff (see
+//! [`super::view`]). Summarizer failure is non-fatal (`Error { fatal: false }`)
+//! and is attempted at most once per turn. [`AgentRunner::compact_now`] exposes
+//! the same compaction explicitly for `/compact`.
+//!
+//! # Async titling
+//!
+//! The first time a turn completes (`Completed`) on a runner whose store
+//! reports a known but empty session title, the runner spawns a **detached**
+//! `tokio::spawn` task that names the session with the configured cheap model
+//! (or the first 60 normalized characters of the first user prompt as a
+//! fallback), persists it through `MessageStore::update_session_title` and
+//! emits `AgentEvent::SessionUpdated`. `run_turn` never awaits it, the title
+//! is attempted once per runner, and a failure never changes the outcome or
+//! emits a fatal error. Stores without session metadata
+//! (`MessageStore::session_title` → `Ok(None)`) skip titling.
 
 use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::RwLock;
+use std::time::Duration;
 
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -109,14 +158,22 @@ use crate::now_millis;
 use crate::permission::PermissionRequester;
 use crate::provider::{Provider, ReasoningEffort};
 use crate::snapshot::SnapshotManager;
+use crate::todo::TodoItem;
 use crate::tool::{Tool, ToolDefinition};
 
 use super::call::ParsedCall;
+use super::compaction::{CompactionAttempt, DEFAULT_COMPACTION_THRESHOLD};
 use super::dispatch::MutationLocks;
 use super::request::{build_completion_request, compute_cost_usd};
 use super::store::MessageStore;
 use super::stream::{consume_provider_stream, StepAccumulator, StreamStop};
+use super::subagent::{
+    SubagentConfig, SubagentRuntime, SubagentTool, DEFAULT_EXPLORE_SYSTEM_PROMPT,
+    SUBAGENT_TOOL_NAME,
+};
 use super::support::{DenyAllPermissionRequester, NoopFileTracker, NoopSnapshotManager};
+use super::title::{self, DEFAULT_TITLE_TIMEOUT};
+use super::view::{latest_step_usage, provider_visible_messages};
 use super::{AgentError, CANCELLED_BY_USER_OUTPUT};
 
 /// Default maximum number of provider calls per user turn
@@ -205,6 +262,26 @@ pub struct AgentRunnerConfig {
     /// [`super::default_tool_output_dir`] (`${TMPDIR}/opencode-rs/outputs`).
     /// Tests point this at a per-test temp directory so no state leaks.
     pub tool_output_dir: Option<PathBuf>,
+    /// Context-usage fraction of `model.context_window` at or above which the
+    /// runner automatically compacts the conversation before the next provider
+    /// request. Defaults to [`DEFAULT_COMPACTION_THRESHOLD`] (`0.80`); values
+    /// are clamped to `0.0..=1.0` (non-finite values use the default). See
+    /// [`AgentRunner::compact_now`] for explicit compaction.
+    pub compaction_threshold: f64,
+    /// Timeout for one detached title-generation provider call. Defaults to
+    /// [`DEFAULT_TITLE_TIMEOUT`] (10 seconds); when the cheap model does not
+    /// answer in time the title falls back to the first 60 characters of the
+    /// first user prompt.
+    pub title_timeout: Duration,
+    /// Optional cheap explore provider/model wiring.
+    ///
+    /// When set, [`AgentRunner::new`] registers the built-in read-only
+    /// `subagent` tool in the runner's tool registry (unless a tool named
+    /// `subagent` is already registered), and the same provider/model is used
+    /// for automatic compaction summaries and detached session titling. When
+    /// `None`, no `subagent` tool is registered, compaction uses this runner's
+    /// own provider/model, and titling uses the prompt fallback.
+    pub subagent: Option<SubagentConfig>,
 }
 
 impl AgentRunnerConfig {
@@ -216,7 +293,9 @@ impl AgentRunnerConfig {
     /// [`EventBus`] (capacity [`EventBus::DEFAULT_CAPACITY`]), a fresh
     /// cancellation token, [`NoopFileTracker`], [`NoopSnapshotManager`], no LSP
     /// client, [`DenyAllPermissionRequester`], no temperature, no reasoning
-    /// effort and the default spillover directory.
+    /// effort, the default spillover directory,
+    /// [`DEFAULT_COMPACTION_THRESHOLD`] (`0.80`), [`DEFAULT_TITLE_TIMEOUT`] and
+    /// no `subagent` wiring.
     ///
     /// Use the `with_*` methods to replace any default.
     pub fn new(
@@ -246,6 +325,9 @@ impl AgentRunnerConfig {
             temperature: None,
             reasoning_effort: None,
             tool_output_dir: None,
+            compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
+            title_timeout: DEFAULT_TITLE_TIMEOUT,
+            subagent: None,
         }
     }
 
@@ -330,6 +412,37 @@ impl AgentRunnerConfig {
         self.tool_output_dir = tool_output_dir;
         self
     }
+
+    /// Set the automatic compaction threshold (a fraction of
+    /// `model.context_window`).
+    ///
+    /// Finite values are clamped to `0.0..=1.0`; non-finite values fall back to
+    /// [`DEFAULT_COMPACTION_THRESHOLD`] (`0.80`). The threshold is checked
+    /// against every step's usage report, at or above.
+    pub fn with_compaction_threshold(mut self, compaction_threshold: f64) -> Self {
+        self.compaction_threshold = super::compaction::normalize_threshold(compaction_threshold);
+        self
+    }
+
+    /// Set the timeout for one detached title-generation provider call.
+    pub fn with_title_timeout(mut self, title_timeout: Duration) -> Self {
+        self.title_timeout = title_timeout;
+        self
+    }
+
+    /// Configure the cheap explore provider/model and register the built-in
+    /// `subagent` tool automatically.
+    ///
+    /// [`AgentRunner::new`] builds the `subagent` tool from the **final**
+    /// configuration (so read-only tools added with
+    /// [`with_tools`](Self::with_tools) before or after this call are visible
+    /// to Explore children) and appends it to the registry unless a tool named
+    /// `subagent` is already present. The same provider/model is used for
+    /// compaction summaries and session titling.
+    pub fn with_subagent(mut self, subagent: SubagentConfig) -> Self {
+        self.subagent = Some(subagent);
+        self
+    }
 }
 
 impl fmt::Debug for AgentRunnerConfig {
@@ -348,6 +461,15 @@ impl fmt::Debug for AgentRunnerConfig {
             .field("temperature", &self.temperature)
             .field("reasoning_effort", &self.reasoning_effort)
             .field("tool_output_dir", &self.tool_output_dir)
+            .field("compaction_threshold", &self.compaction_threshold)
+            .field("title_timeout", &self.title_timeout)
+            .field(
+                "subagent_model",
+                &self
+                    .subagent
+                    .as_ref()
+                    .map(|subagent| subagent.model.id.as_str()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -374,6 +496,9 @@ impl Clone for AgentRunnerConfig {
             temperature: self.temperature,
             reasoning_effort: self.reasoning_effort,
             tool_output_dir: self.tool_output_dir.clone(),
+            compaction_threshold: self.compaction_threshold,
+            title_timeout: self.title_timeout,
+            subagent: self.subagent.clone(),
         }
     }
 }
@@ -424,11 +549,24 @@ impl TurnOutcome {
 /// concurrent `run_turn` callers cannot interleave user prompts and assistant
 /// steps in the same session history. Different sessions use different
 /// runners.
+///
+/// Cloneable runners share their live [`AgentMode`], mutation locks, turn lock,
+/// captured todo list and one-shot titling guard, so
+/// [`AgentRunner::set_mode`] on a clone is visible to the original and vice
+/// versa. (The `AgentRunnerConfig::mode` field records the mode the runner was
+/// constructed with; use [`AgentRunner::mode`] for the live value.)
 #[derive(Clone)]
 pub struct AgentRunner {
     pub(crate) config: AgentRunnerConfig,
     pub(crate) locks: Arc<MutationLocks>,
-    turn_lock: Arc<Mutex<()>>,
+    pub(crate) turn_lock: Arc<Mutex<()>>,
+    /// Live agent mode; starts as `config.mode` and is changed by
+    /// [`AgentRunner::set_mode`].
+    pub(crate) mode: Arc<RwLock<AgentMode>>,
+    /// Newest todo list captured from `todowrite` results (shared by clones).
+    pub(crate) todos: Arc<std::sync::Mutex<Option<Vec<TodoItem>>>>,
+    /// One-shot guard: titling is attempted at most once per runner.
+    pub(crate) title_attempted: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for AgentRunner {
@@ -437,24 +575,77 @@ impl fmt::Debug for AgentRunner {
             .debug_struct("AgentRunner")
             .field("session_id", &self.config.session_id)
             .field("model", &self.config.model.id)
-            .field("mode", &self.config.mode)
+            .field("mode", &self.mode())
             .field("max_steps_per_turn", &self.config.max_steps_per_turn)
             .field("tools", &self.config.tools.len())
+            .field("compaction_threshold", &self.config.compaction_threshold)
             .finish_non_exhaustive()
     }
 }
 
 impl AgentRunner {
     /// Create a runner from a complete configuration.
-    pub fn new(config: AgentRunnerConfig) -> Self {
+    ///
+    /// When [`AgentRunnerConfig::subagent`] is set and the registry does not
+    /// already contain a tool named `subagent`, the built-in read-only
+    /// `subagent` tool is registered here from the final configuration (all
+    /// read-only parent tools become available to Explore children, never
+    /// `subagent` itself). Everything else in `config` is retained as-is.
+    pub fn new(mut config: AgentRunnerConfig) -> Self {
+        if let Some(subagent) = config.subagent.as_ref() {
+            let already_registered = config
+                .tools
+                .iter()
+                .any(|tool| tool.name() == SUBAGENT_TOOL_NAME);
+            if !already_registered {
+                let read_only_tools = config
+                    .tools
+                    .iter()
+                    .filter(|tool| tool.is_read_only() && tool.name() != SUBAGENT_TOOL_NAME)
+                    .cloned()
+                    .collect();
+                let runtime = SubagentRuntime {
+                    provider: Arc::clone(&subagent.provider),
+                    model: subagent.model.clone(),
+                    system_prompt: subagent
+                        .system_prompt
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_EXPLORE_SYSTEM_PROMPT.to_owned()),
+                    max_steps_per_turn: subagent
+                        .max_steps_per_turn
+                        .unwrap_or(config.max_steps_per_turn),
+                    compaction_threshold: config.compaction_threshold,
+                    title_timeout: config.title_timeout,
+                    temperature: config.temperature,
+                    reasoning_effort: config.reasoning_effort,
+                    tool_output_dir: config.tool_output_dir.clone(),
+                    read_only_tools,
+                    store: Arc::clone(&config.store),
+                    events: config.events.clone(),
+                    permission_requester: Arc::clone(&config.permission_requester),
+                    file_tracker: Arc::clone(&config.file_tracker),
+                    snapshots: Arc::clone(&config.snapshots),
+                    lsp_client: config.lsp_client.clone(),
+                };
+                config.tools.push(Arc::new(SubagentTool::new(runtime)));
+            }
+        }
+        let mode = config.mode;
         Self {
             config,
             locks: Arc::new(MutationLocks::new()),
             turn_lock: Arc::new(Mutex::new(())),
+            mode: Arc::new(RwLock::new(mode)),
+            todos: Arc::new(std::sync::Mutex::new(None)),
+            title_attempted: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// The configuration this runner was built with.
+    ///
+    /// Note that [`AgentRunnerConfig::mode`] is the initial mode; the live
+    /// mode after a runtime [`AgentRunner::set_mode`] switch is
+    /// [`AgentRunner::mode`].
     pub fn config(&self) -> &AgentRunnerConfig {
         &self.config
     }
@@ -462,6 +653,74 @@ impl AgentRunner {
     /// The session id used for history and events.
     pub fn session_id(&self) -> Uuid {
         self.config.session_id
+    }
+
+    /// The live [`AgentMode`] that the next step will run under.
+    pub fn mode(&self) -> AgentMode {
+        match self.mode.read() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+
+    /// Switch the agent mode at runtime (for example Build ↔ Plan) on the same
+    /// runner/session without rebuilding it.
+    ///
+    /// The switch is visible immediately to [`AgentRunner::mode`] and takes
+    /// effect on the **next step**: the runner re-filters the tool definitions
+    /// advertised to the provider and the [`crate::ToolContext::agent_mode`]
+    /// handed to tools for that step. Calls already dispatched from the current
+    /// step keep the mode they started with.
+    ///
+    /// The switch is persisted best-effort through
+    /// [`MessageStore::update_session_mode`] (a no-op for stores without
+    /// session metadata; `SqliteRepository` updates the session row). A
+    /// persistence failure is reported as a non-fatal [`AgentEvent::Error`]
+    /// and does not undo the in-memory switch.
+    pub fn set_mode(&self, mode: AgentMode) {
+        match self.mode.write() {
+            Ok(mut guard) => *guard = mode,
+            Err(poisoned) => *poisoned.into_inner() = mode,
+        }
+        if let Err(error) = self
+            .config
+            .store
+            .update_session_mode(self.config.session_id, mode)
+        {
+            self.emit(AgentEvent::Error {
+                session_id: Some(self.config.session_id),
+                message: format!("failed to persist session mode: {error}"),
+                fatal: false,
+            });
+        }
+    }
+
+    /// The newest todo list captured from `todowrite` tool results, if any.
+    ///
+    /// Captured from `ToolOutput.metadata["todos"]` in tool dispatch, kept in
+    /// shared runner state and included in every compaction summary so a todo
+    /// list is never lost when older messages are compacted away.
+    pub fn latest_todos(&self) -> Option<Vec<TodoItem>> {
+        match self.todos.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Capture a `todowrite` result's `metadata["todos"]` array into runner
+    /// state. Malformed metadata is ignored (the tool call itself already
+    /// succeeded).
+    pub(crate) fn capture_todos(&self, metadata: &serde_json::Value) {
+        let Some(value) = metadata.get("todos") else {
+            return;
+        };
+        let Ok(todos) = serde_json::from_value::<Vec<TodoItem>>(value.clone()) else {
+            return;
+        };
+        match self.todos.lock() {
+            Ok(mut guard) => *guard = Some(todos),
+            Err(poisoned) => *poisoned.into_inner() = Some(todos),
+        }
     }
 
     /// A clone of the shared cancellation token.
@@ -517,10 +776,11 @@ impl AgentRunner {
             return Ok(self.finish_turn(0, TurnStopReason::Cancelled, None));
         }
 
-        let tool_definitions = match self.tool_definitions() {
-            Ok(definitions) => definitions,
-            Err(error) => return Err(self.abort_turn(0, error)),
-        };
+        // Validate the whole registry before touching history or the provider:
+        // an invalid configuration must not leave a prompt persisted.
+        if let Err(error) = self.validate_tools() {
+            return Err(self.abort_turn(0, error));
+        }
 
         let mut history = match config.store.load_messages(session_id) {
             Ok(messages) => messages,
@@ -532,9 +792,14 @@ impl AgentRunner {
         }
         history.push(user_message);
 
+        // First user prompt of the session, used for the title fallback.
+        let first_user_prompt = first_user_prompt(&history);
         let max_steps = u32::try_from(config.max_steps_per_turn).unwrap_or(u32::MAX);
         let mut steps: u32 = 0;
         let mut last_assistant: Option<Message> = None;
+        // After a summarizer failure, automatic compaction is attempted at most
+        // once per turn: the turn continues with the uncompacted context.
+        let mut compaction_failed = false;
 
         loop {
             if config.cancel.is_cancelled() {
@@ -551,6 +816,14 @@ impl AgentRunner {
                     last_assistant.as_ref(),
                 ));
             }
+
+            // Snapshot the live mode and the tool list for this step. A runtime
+            // `set_mode` (even one issued by a tool of the previous step) takes
+            // effect here, on the next step's request and tool contexts.
+            let step_mode = self.mode();
+            let active_tools = self.tools_for_mode(step_mode);
+            let tool_definitions: Vec<ToolDefinition> =
+                active_tools.iter().map(|tool| tool.definition()).collect();
 
             steps = steps.saturating_add(1);
             let step_number = steps;
@@ -679,15 +952,51 @@ impl AgentRunner {
                     last_assistant = Some(assistant.clone());
                     history.push(assistant);
 
+                    // Auto-compaction: estimate context usage from the latest
+                    // usage report (this step's StepMeta, or the newest
+                    // StepMeta still in the provider-visible history when the
+                    // step reported no usage) against `model.context_window`.
+                    let compact_due = !compaction_failed
+                        && latest_step_usage(&provider_visible_messages(&history))
+                            .is_some_and(|latest| self.compaction_due(&latest));
+
                     if calls.is_empty() {
-                        return Ok(self.finish_turn(
+                        if compact_due {
+                            match self.attempt_compaction(&mut history).await {
+                                CompactionAttempt::Compacted(_)
+                                | CompactionAttempt::NothingToCompact => {}
+                                CompactionAttempt::Failed(message) => {
+                                    // Non-fatal: the turn still completes with
+                                    // the uncompacted context.
+                                    self.emit(AgentEvent::Error {
+                                        session_id: Some(session_id),
+                                        message,
+                                        fatal: false,
+                                    });
+                                }
+                                CompactionAttempt::Cancelled => {
+                                    return Ok(self.finish_turn(
+                                        steps,
+                                        TurnStopReason::Cancelled,
+                                        last_assistant.as_ref(),
+                                    ));
+                                }
+                            }
+                        }
+                        let outcome = self.finish_turn(
                             steps,
                             TurnStopReason::Completed,
                             last_assistant.as_ref(),
-                        ));
+                        );
+                        // Detached titling: spawned after TurnFinished, never
+                        // awaited and never able to change the outcome.
+                        self.maybe_spawn_title(first_user_prompt.as_deref());
+                        return Ok(outcome);
                     }
 
-                    let outcomes = self.execute_tool_calls(assistant_id, &calls).await;
+                    let outcomes = self
+                        .execute_tool_calls(assistant_id, &calls, &active_tools, step_mode)
+                        .await;
                     let result_parts: Vec<MessagePart> = outcomes
                         .iter()
                         .map(|outcome| {
@@ -727,18 +1036,42 @@ impl AgentRunner {
                         ));
                     }
                     history.push(tool_message);
+
+                    // Compact after the step's tool results are persisted and
+                    // before the next provider request.
+                    if compact_due {
+                        match self.attempt_compaction(&mut history).await {
+                            CompactionAttempt::Compacted(_)
+                            | CompactionAttempt::NothingToCompact => {}
+                            CompactionAttempt::Failed(message) => {
+                                compaction_failed = true;
+                                self.emit(AgentEvent::Error {
+                                    session_id: Some(session_id),
+                                    message,
+                                    fatal: false,
+                                });
+                            }
+                            CompactionAttempt::Cancelled => {
+                                return Ok(self.finish_turn(
+                                    steps,
+                                    TurnStopReason::Cancelled,
+                                    last_assistant.as_ref(),
+                                ));
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    /// Validate the tool registry and snapshot its definitions for the turn.
+    /// Validate the tool registry.
     ///
     /// Contract: `Tool::definition().name == Tool::name()` and names are
     /// unique; a violation is a configuration error rather than a provider
-    /// request with an ambiguous tool list.
-    fn tool_definitions(&self) -> Result<Vec<ToolDefinition>, AgentError> {
-        let mut definitions = Vec::with_capacity(self.config.tools.len());
+    /// request with an ambiguous tool list. The whole registry is validated,
+    /// not just the tools the current mode advertises.
+    fn validate_tools(&self) -> Result<(), AgentError> {
         let mut seen: HashSet<&str> = HashSet::with_capacity(self.config.tools.len());
         for tool in &self.config.tools {
             let name = tool.name();
@@ -754,9 +1087,68 @@ impl AgentRunner {
                     "duplicate tool name `{name}` in the tool registry"
                 )));
             }
-            definitions.push(definition);
         }
-        Ok(definitions)
+        Ok(())
+    }
+
+    /// The tools callable and advertised under `mode`.
+    ///
+    /// * [`AgentMode::Build`] — every registered tool.
+    /// * [`AgentMode::Plan`] — only read-only tools (`Tool::is_read_only()`).
+    /// * [`AgentMode::Explore`] — only read-only tools, never `subagent` (no
+    ///   recursive spawning).
+    fn tools_for_mode(&self, mode: AgentMode) -> Vec<Arc<dyn Tool>> {
+        self.config
+            .tools
+            .iter()
+            .filter(|tool| match mode {
+                AgentMode::Build => true,
+                AgentMode::Plan => tool.is_read_only(),
+                AgentMode::Explore => tool.is_read_only() && tool.name() != SUBAGENT_TOOL_NAME,
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Spawn the detached titling task after a successful (`Completed`) turn.
+    ///
+    /// One-shot per runner: only the first `Completed` turn whose store reports
+    /// a known but empty session title (`session_title` → `Ok(Some(""))`)
+    /// spawns the detached `tokio::spawn` task. Stores without session metadata
+    /// (`Ok(None)`) and sessions with a non-empty title are skipped. The task is
+    /// never awaited, so `run_turn` returns immediately; its failures surface
+    /// only as non-fatal `Error` events inside the task.
+    fn maybe_spawn_title(&self, first_user_prompt: Option<&str>) {
+        if self.title_attempted.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let session_id = self.config.session_id;
+        match self.config.store.session_title(session_id) {
+            Ok(Some(title)) if !title.trim().is_empty() => return,
+            Ok(None) => return,
+            Ok(Some(_)) => {}
+            Err(error) => {
+                self.emit(AgentEvent::Error {
+                    session_id: Some(session_id),
+                    message: format!("failed to read the session title: {error}"),
+                    fatal: false,
+                });
+                return;
+            }
+        }
+        let cheap = self
+            .config
+            .subagent
+            .as_ref()
+            .map(|subagent| (Arc::clone(&subagent.provider), subagent.model.clone()));
+        title::spawn_title_task(
+            session_id,
+            first_user_prompt.unwrap_or_default().to_owned(),
+            cheap,
+            self.config.title_timeout,
+            Arc::clone(&self.config.store),
+            self.config.events.clone(),
+        );
     }
 
     /// Publish an event on the configured bus.
@@ -782,7 +1174,7 @@ impl AgentRunner {
             steps,
             reason,
             final_message_id: last_assistant.map(|message| message.id),
-            final_text: last_assistant.and_then(assistant_text),
+            final_text: last_assistant.and_then(message_text),
         }
     }
 
@@ -868,7 +1260,7 @@ fn step_meta_part(model: &ModelSpec, usage: TokenUsage, cost_usd: f64) -> Messag
 }
 
 /// Concatenated `Text` parts of `message`, or `None` when it has no text part.
-fn assistant_text(message: &Message) -> Option<String> {
+fn message_text(message: &Message) -> Option<String> {
     let mut text = String::new();
     let mut found = false;
     for part in &message.parts {
@@ -878,4 +1270,20 @@ fn assistant_text(message: &Message) -> Option<String> {
         }
     }
     found.then_some(text)
+}
+
+/// Text of the first user prompt in `history` that has visible text.
+///
+/// Compaction messages are `Role::User` but carry only a `Compaction` part, so
+/// they are skipped; the fallback scans seeded user messages before the current
+/// prompt, then the current prompt itself. Returns `None` only when no user
+/// message has non-whitespace text (the title fallback then uses
+/// [`super::UNTITLED_FALLBACK_TITLE`]).
+fn first_user_prompt(history: &[Message]) -> Option<String> {
+    history.iter().find_map(|message| {
+        if message.role != Role::User {
+            return None;
+        }
+        message_text(message).filter(|text| !text.trim().is_empty())
+    })
 }

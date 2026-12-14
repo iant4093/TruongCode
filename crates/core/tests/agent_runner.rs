@@ -21,8 +21,9 @@ use uuid::Uuid;
 
 use opencode_core::agent::{
     AgentError, AgentRunner, AgentRunnerConfig, AllowAllPermissionRequester, InMemoryMessageStore,
-    MessageStore, NoopFileTracker, NoopSnapshotManager, TurnOutcome, DEFAULT_MAX_STEPS_PER_TURN,
-    MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_LINES,
+    MessageStore, NoopFileTracker, NoopSnapshotManager, TurnOutcome, DEFAULT_COMPACTION_THRESHOLD,
+    DEFAULT_MAX_STEPS_PER_TURN, DEFAULT_TITLE_TIMEOUT, MAX_TOOL_OUTPUT_BYTES,
+    MAX_TOOL_OUTPUT_LINES,
 };
 use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
 use opencode_core::file_tracker::FileTracker;
@@ -844,6 +845,9 @@ fn harness(options: Options) -> Harness {
         temperature,
         reasoning_effort,
         tool_output_dir: Some(output_dir.clone()),
+        compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
+        title_timeout: DEFAULT_TITLE_TIMEOUT,
+        subagent: None,
     };
     let runner = AgentRunner::new(config);
 

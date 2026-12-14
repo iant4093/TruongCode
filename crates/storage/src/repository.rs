@@ -896,6 +896,47 @@ impl MessageStore for SqliteRepository {
             .map(|_record| ())
             .map_err(|error| AgentError::Storage(error.to_string()))
     }
+
+    fn session_title(&self, session_id: Uuid) -> Result<Option<String>, AgentError> {
+        SqliteRepository::get_session(self, session_id)
+            .map(|record| record.map(|record| record.title))
+            .map_err(|error| AgentError::Storage(error.to_string()))
+    }
+
+    fn update_session_mode(
+        &self,
+        session_id: Uuid,
+        mode: opencode_core::AgentMode,
+    ) -> Result<(), AgentError> {
+        SqliteRepository::update_session_mode(self, session_id, mode)
+            .map(|_record| ())
+            .map_err(|error| AgentError::Storage(error.to_string()))
+    }
+
+    fn create_session(
+        &self,
+        spec: &opencode_core::agent::SessionSpec,
+    ) -> Result<opencode_core::agent::SessionInfo, AgentError> {
+        let new = NewSession::new(spec.workspace_path.clone(), spec.model_id.clone())
+            .with_title(spec.title.clone())
+            .with_mode(spec.mode);
+        let new = match spec.parent_id {
+            Some(parent_id) => new.with_parent_id(parent_id),
+            None => new,
+        };
+        let record = SqliteRepository::create_session(self, &new)
+            .map_err(|error| AgentError::Storage(error.to_string()))?;
+        Ok(opencode_core::agent::SessionInfo {
+            id: record.id,
+            parent_id: record.parent_id,
+            title: record.title,
+            workspace_path: record.workspace_path,
+            mode: record.mode,
+            model_id: record.model_id,
+            created_at: record.created_at,
+            updated_at: record.updated_at,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------

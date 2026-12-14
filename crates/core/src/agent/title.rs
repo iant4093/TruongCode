@@ -1,0 +1,255 @@
+//! Detached asynchronous session titling.
+//!
+//! After the first successful (`Completed`) turn of a still-untitled session,
+//! [`AgentRunner::run_turn`](super::AgentRunner::run_turn) spawns a **detached**
+//! `tokio::spawn` task (never awaited, so the UI is never blocked) that asks
+//! the configured cheap/explore model for a short title, persists it through
+//! [`MessageStore::update_session_title`](super::MessageStore::update_session_title)
+//! and publishes [`AgentEvent::SessionUpdated`].
+//!
+//! The title task always sets a non-empty title:
+//!
+//! * a generated title is collapsed to a single line and cut to
+//!   [`TITLE_MAX_CHARS`] characters; common prefixes (`Title:`) and wrapping
+//!   quotes are stripped;
+//! * when no cheap model is configured, the model call fails or times out, or
+//!   the result is empty, the fallback is the first [`TITLE_FALLBACK_CHARS`]
+//!   characters of the first user prompt, with whitespace/newlines collapsed
+//!   and trimmed;
+//! * a prompt with no visible text falls back to [`UNTITLED_FALLBACK_TITLE`].
+//!
+//! Titling never emits a fatal error and never changes [`TurnOutcome`]
+//! ([`super::TurnOutcome`]); persistence failures are reported as non-fatal
+//! `AgentEvent::Error` events.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt;
+use uuid::Uuid;
+
+use crate::event::{AgentEvent, EventBus};
+use crate::message::{Message, Role};
+use crate::model::ModelSpec;
+use crate::now_millis;
+use crate::provider::{CompletionRequest, Provider, StreamChunk};
+
+use super::store::MessageStore;
+
+/// Maximum length of a generated title in characters (`<= ~80`).
+pub const TITLE_MAX_CHARS: usize = 80;
+
+/// Length of the first-user-prompt fallback title in characters.
+pub const TITLE_FALLBACK_CHARS: usize = 60;
+
+/// Default timeout for one title generation provider call.
+pub const DEFAULT_TITLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Title used when the first user prompt has no visible text.
+pub const UNTITLED_FALLBACK_TITLE: &str = "Untitled session";
+
+/// How much of the first user prompt is shown to the title model.
+const TITLE_INPUT_MAX_CHARS: usize = 2_000;
+
+/// Maximum output tokens requested for a title (clamped to the model's
+/// `max_output`).
+const TITLE_MAX_TOKENS: u32 = 64;
+
+/// System instruction sent to the title model.
+const TITLE_SYSTEM_PROMPT: &str = "You create short titles for coding-assistant conversations. Reply with only \
+the title: at most 80 characters, a single line, no quotes, no trailing punctuation, and no explanation.";
+
+/// Collapse every whitespace run (including newlines) to one space and trim.
+fn normalize_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Fallback title: the first [`TITLE_FALLBACK_CHARS`] characters of the first
+/// user prompt after trim/newline normalization.
+///
+/// Always returns a non-empty title; a blank prompt yields
+/// [`UNTITLED_FALLBACK_TITLE`].
+pub(crate) fn fallback_title(prompt: &str) -> String {
+    let normalized = normalize_whitespace(prompt);
+    let title: String = normalized.chars().take(TITLE_FALLBACK_CHARS).collect();
+    let title = title.trim();
+    if title.is_empty() {
+        UNTITLED_FALLBACK_TITLE.to_owned()
+    } else {
+        title.to_owned()
+    }
+}
+
+/// Clean up a model-generated title into a single-line title of at most
+/// [`TITLE_MAX_CHARS`] characters.
+///
+/// Returns `None` when nothing visible is left so the caller can fall back to
+/// the prompt.
+pub(crate) fn sanitize_generated_title(raw: &str) -> Option<String> {
+    let single_line = normalize_whitespace(raw);
+    if single_line.is_empty() {
+        return None;
+    }
+    let mut title = single_line.as_str();
+    for prefix in ["Title:", "title:", "TITLE:"] {
+        if let Some(rest) = title.strip_prefix(prefix) {
+            title = rest.trim();
+            break;
+        }
+    }
+    let title = title
+        .trim_matches(|character| matches!(character, '"' | '\'' | '`'))
+        .trim();
+    let truncated: String = title.chars().take(TITLE_MAX_CHARS).collect();
+    let title = truncated.trim();
+    if title.is_empty() {
+        None
+    } else {
+        Some(title.to_owned())
+    }
+}
+
+/// Build the user message shown to the title model from the first prompt.
+fn title_input(prompt: &str) -> String {
+    let bounded: String = prompt.chars().take(TITLE_INPUT_MAX_CHARS).collect();
+    format!("First user message:\n\n{bounded}")
+}
+
+/// Ask the cheap model for a title, bounded by `timeout`.
+///
+/// Returns `None` on any failure (launch error, stream error, truncated
+/// stream, timeout, empty result) so the caller falls back to the prompt.
+async fn request_title(
+    provider: Arc<dyn Provider>,
+    model: &ModelSpec,
+    prompt: &str,
+    session_id: Uuid,
+    timeout: Duration,
+) -> Option<String> {
+    let request = CompletionRequest {
+        model_id: model.id.clone(),
+        system_prompt: TITLE_SYSTEM_PROMPT.to_owned(),
+        messages: vec![Message::text(
+            session_id,
+            Role::User,
+            title_input(prompt),
+            now_millis(),
+        )],
+        tools: Vec::new(),
+        max_tokens: model.max_output.clamp(1, TITLE_MAX_TOKENS),
+        temperature: None,
+        reasoning_effort: None,
+        prompt_cache_breakpoints: Vec::new(),
+    };
+    match tokio::time::timeout(timeout, collect_title(provider, request)).await {
+        Ok(Some(text)) => sanitize_generated_title(&text),
+        _ => None,
+    }
+}
+
+/// Consume one tool-less title completion, returning the concatenated text once
+/// `Done` is received.
+async fn collect_title(provider: Arc<dyn Provider>, request: CompletionRequest) -> Option<String> {
+    let mut stream = provider.stream(request).await.ok()?;
+    let mut text = String::new();
+    loop {
+        match stream.next().await {
+            Some(Ok(StreamChunk::TextDelta(delta))) => text.push_str(&delta),
+            Some(Ok(StreamChunk::Done { .. })) => return Some(text),
+            Some(Ok(_)) => {}
+            Some(Err(_)) | None => return None,
+        }
+    }
+}
+
+/// Spawn the detached titling task for `session_id`.
+///
+/// `cheap` is the configured explore provider/model (taken from
+/// [`super::SubagentConfig`]); when `None` the task skips the model call and
+/// uses the prompt fallback. The task is detached: nothing awaits its
+/// `JoinHandle`, and persistence failures only publish a non-fatal
+/// [`AgentEvent::Error`].
+pub(crate) fn spawn_title_task(
+    session_id: Uuid,
+    first_prompt: String,
+    cheap: Option<(Arc<dyn Provider>, ModelSpec)>,
+    timeout: Duration,
+    store: Arc<dyn MessageStore>,
+    events: EventBus,
+) {
+    tokio::spawn(async move {
+        let generated = match cheap {
+            Some((provider, model)) => {
+                request_title(provider, &model, &first_prompt, session_id, timeout).await
+            }
+            None => None,
+        };
+        let title = generated.unwrap_or_else(|| fallback_title(&first_prompt));
+        match store.update_session_title(session_id, &title) {
+            Ok(()) => {
+                events.publish(AgentEvent::SessionUpdated {
+                    session_id,
+                    title: Some(title),
+                    updated_at: now_millis(),
+                });
+            }
+            Err(error) => {
+                events.publish(AgentEvent::Error {
+                    session_id: Some(session_id),
+                    message: format!("failed to persist session title: {error}"),
+                    fatal: false,
+                });
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_title_normalizes_whitespace_and_truncates_to_sixty_chars() {
+        assert_eq!(fallback_title("  hello\n\nworld  "), "hello world");
+        let long = "a".repeat(100);
+        let title = fallback_title(&long);
+        assert_eq!(title, "a".repeat(TITLE_FALLBACK_CHARS));
+        assert_eq!(title.chars().count(), 60);
+
+        let mixed = format!("first line\n{}", "b".repeat(80));
+        let title = fallback_title(&mixed);
+        assert_eq!(title.chars().count(), TITLE_FALLBACK_CHARS);
+        assert!(title.starts_with("first line bbbbb"));
+    }
+
+    #[test]
+    fn blank_prompts_get_a_non_empty_fallback() {
+        assert_eq!(fallback_title("   \n\t "), UNTITLED_FALLBACK_TITLE);
+        assert!(!fallback_title("").is_empty());
+    }
+
+    #[test]
+    fn generated_titles_are_sanitized_to_single_line_short_text() {
+        assert_eq!(
+            sanitize_generated_title("  Fix the login bug  \n"),
+            Some("Fix the login bug".to_owned())
+        );
+        assert_eq!(
+            sanitize_generated_title("Title: \"Fix login\""),
+            Some("Fix login".to_owned())
+        );
+        assert_eq!(
+            sanitize_generated_title("`Refactor parser`"),
+            Some("Refactor parser".to_owned())
+        );
+        assert_eq!(
+            sanitize_generated_title("line one\nline two"),
+            Some("line one line two".to_owned())
+        );
+        let long = "x".repeat(200);
+        let title = sanitize_generated_title(&long).expect("non-empty title");
+        assert_eq!(title.chars().count(), TITLE_MAX_CHARS);
+        assert_eq!(sanitize_generated_title("   \n "), None);
+        assert_eq!(sanitize_generated_title("Title: \"\""), None);
+    }
+}

@@ -9,8 +9,8 @@
 
 use std::sync::Arc;
 
-use opencode_core::agent::{AgentError, InMemoryMessageStore, MessageStore};
-use opencode_core::{now_millis, Message, MessagePart, Role};
+use opencode_core::agent::{AgentError, InMemoryMessageStore, MessageStore, SessionSpec};
+use opencode_core::{now_millis, AgentMode, Message, MessagePart, Role};
 use opencode_storage::repository::{NewSession, SqliteRepository};
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -249,4 +249,150 @@ fn in_memory_store_matches_the_trait_contract() {
             .expect("load other session"),
         vec![foreign]
     );
+}
+
+#[test]
+fn create_session_delegates_to_the_repository_and_returns_session_info() {
+    let (_dir, repository) = open_temp_repository();
+    let parent = create_session(&repository, "parent");
+    let store: Arc<dyn MessageStore> = Arc::new(repository.clone());
+
+    let spec = SessionSpec::new("/tmp/work", "cheap-model")
+        .with_parent_id(parent)
+        .with_mode(AgentMode::Explore);
+    let info = store
+        .create_session(&spec)
+        .expect("create child session through the trait");
+    assert_eq!(info.parent_id, Some(parent));
+    assert_eq!(info.mode, AgentMode::Explore);
+    assert_eq!(info.model_id, "cheap-model");
+    assert_eq!(info.workspace_path, "/tmp/work");
+    assert_eq!(info.title, "");
+    assert!(info.created_at > 0);
+    assert!(info.updated_at >= info.created_at);
+
+    let row = repository
+        .get_session(info.id)
+        .expect("get child session")
+        .expect("child session row exists");
+    assert_eq!(row.parent_id, Some(parent));
+    assert_eq!(row.mode, AgentMode::Explore);
+    assert_eq!(row.model_id, "cheap-model");
+    assert_eq!(row.workspace_path, "/tmp/work");
+    assert_eq!(row.title, "");
+
+    // A root session (no parent, default Build mode) works through the same path.
+    let root = store
+        .create_session(&SessionSpec::new("/tmp/root", "model"))
+        .expect("create root session");
+    let row = repository
+        .get_session(root.id)
+        .expect("get root session")
+        .expect("root session row exists");
+    assert_eq!(row.parent_id, None);
+    assert_eq!(row.mode, AgentMode::Build);
+
+    // A missing parent is a typed storage error, never a panic.
+    let orphan = SessionSpec::new("/tmp/work", "cheap-model").with_parent_id(Uuid::new_v4());
+    match store.create_session(&orphan) {
+        Err(AgentError::Storage(message)) => assert!(
+            message.contains("session not found"),
+            "expected the session-not-found diagnostic, got: {message}"
+        ),
+        other => panic!("expected AgentError::Storage, got {other:?}"),
+    }
+}
+
+#[test]
+fn session_title_reads_the_repository_and_reports_unknown_sessions_as_none() {
+    let (_dir, repository) = open_temp_repository();
+    let session_id = repository
+        .create_session(&NewSession::new("/tmp/work", "test-model"))
+        .expect("create session")
+        .id;
+    let store: Arc<dyn MessageStore> = Arc::new(repository.clone());
+
+    assert_eq!(
+        store.session_title(session_id).expect("read empty title"),
+        Some(String::new()),
+        "an untitled session reports an empty title (not None)"
+    );
+    store
+        .update_session_title(session_id, "Named")
+        .expect("update title");
+    assert_eq!(
+        store.session_title(session_id).expect("read updated title"),
+        Some("Named".to_owned())
+    );
+    assert_eq!(
+        store
+            .session_title(Uuid::new_v4())
+            .expect("unknown session is not an error"),
+        None
+    );
+}
+
+#[test]
+fn update_session_mode_delegates_to_the_repository_and_maps_errors() {
+    let (_dir, repository) = open_temp_repository();
+    let session_id = create_session(&repository, "modes");
+    let store: Arc<dyn MessageStore> = Arc::new(repository.clone());
+
+    store
+        .update_session_mode(session_id, AgentMode::Plan)
+        .expect("switch to plan");
+    assert_eq!(
+        repository
+            .get_session(session_id)
+            .expect("get session")
+            .expect("session exists")
+            .mode,
+        AgentMode::Plan
+    );
+    store
+        .update_session_mode(session_id, AgentMode::Explore)
+        .expect("switch to explore");
+    assert_eq!(
+        repository
+            .get_session(session_id)
+            .expect("get session")
+            .expect("session exists")
+            .mode,
+        AgentMode::Explore
+    );
+
+    match store.update_session_mode(Uuid::new_v4(), AgentMode::Build) {
+        Err(AgentError::Storage(message)) => assert!(
+            message.contains("session not found"),
+            "expected the session-not-found diagnostic, got: {message}"
+        ),
+        other => panic!("expected AgentError::Storage, got {other:?}"),
+    }
+}
+
+#[test]
+fn default_metadata_methods_keep_message_only_stores_working() {
+    let store: Arc<dyn MessageStore> = Arc::new(InMemoryMessageStore::new());
+    let session_id = Uuid::new_v4();
+
+    assert_eq!(
+        store
+            .session_title(session_id)
+            .expect("default session_title"),
+        None,
+        "a message-only store reports no title metadata so titling is skipped"
+    );
+    store
+        .update_session_title(session_id, "ignored")
+        .expect("default update_session_title is a no-op");
+    store
+        .update_session_mode(session_id, AgentMode::Plan)
+        .expect("default update_session_mode is a no-op");
+    match store.create_session(&SessionSpec::new("/tmp/work", "model")) {
+        Err(AgentError::Unsupported(message)) => assert!(
+            message.contains("does not support creating sessions"),
+            "unexpected unsupported diagnostic: {message}"
+        ),
+        other => panic!("expected AgentError::Unsupported, got {other:?}"),
+    }
 }

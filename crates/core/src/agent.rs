@@ -1,28 +1,49 @@
 //! Agent runtime: the provider ↔ tool loop, its configuration and persistence boundary.
 //!
-//! This module implements T1.D1. It exposes:
+//! This module implements T1.D1 plus the T1.D2 runtime behaviour: Build/Plan/
+//! Explore mode control, the built-in read-only `explore` subagent, automatic
+//! and explicit context compaction, and detached session titling. It exposes:
 //!
 //! * [`AgentRunner`] — drives one user turn end to end: streams a provider
 //!   completion, accumulates text / reasoning / tool-call parts, executes the
 //!   requested tools (read-only calls concurrently, mutating calls under
 //!   per-path locks), applies LLM-bound output spillover, persists the
 //!   resulting history and publishes [`crate::AgentEvent`]s on the shared
-//!   [`crate::EventBus`].
+//!   [`crate::EventBus`]. It also owns the live [`crate::AgentMode`]
+//!   ([`AgentRunner::mode`] / [`AgentRunner::set_mode`]), runs automatic and
+//!   explicit ([`AgentRunner::compact_now`]) context compaction, captures the
+//!   newest `todowrite` list and triggers detached titling after the first
+//!   completed turn.
 //! * [`AgentRunnerConfig`] — the shared `Arc` trait objects and per-turn
 //!   settings, including the [`crate::Provider`], tool registry,
 //!   [`crate::SnapshotManager`], [`crate::FileTracker`], optional
 //!   [`crate::LspClient`], [`crate::PermissionRequester`], [`MessageStore`],
-//!   event bus and cancellation token.
+//!   event bus, cancellation token, `compaction_threshold`, `title_timeout`
+//!   and the optional [`SubagentConfig`] cheap explore wiring.
 //! * [`TurnOutcome`] — what one [`AgentRunner::run_turn`] produced: session id,
 //!   `steps`, stop [`crate::TurnStopReason`], final assistant message id and
 //!   final assistant text.
 //! * [`AgentError`] — typed failures (provider, message store, snapshot,
-//!   configuration, I/O).
-//! * [`MessageStore`] — the history boundary (`load_messages`, `save_message`
-//!   and a default no-op `update_session_title` reserved for T1.D2 titling);
-//!   the SQLite adapter is `impl MessageStore for SqliteRepository` in
-//!   `opencode-storage`, and [`InMemoryMessageStore`] is a ready-made
-//!   in-process implementation.
+//!   configuration, unsupported capability, compaction, I/O).
+//! * [`MessageStore`] — the history and session-metadata boundary
+//!   (`load_messages`, `save_message`, plus defaulted `update_session_title`,
+//!   `session_title`, `update_session_mode` and `create_session`); the SQLite
+//!   adapter is `impl MessageStore for SqliteRepository` in `opencode-storage`,
+//!   and [`InMemoryMessageStore`] is a ready-made in-process implementation.
+//!   [`SessionSpec`] / [`SessionInfo`] describe sessions created through
+//!   `create_session`.
+//! * [`SubagentConfig`] — cheap explore provider/model wiring used by the
+//!   built-in `subagent` tool (registered automatically by
+//!   [`AgentRunner::new`]), by compaction summaries and by session titling.
+//!   The tool runs a real [`AgentRunner`] in [`crate::AgentMode::Explore`] and
+//!   returns only the child's final summary text; see [`SUBAGENT_TOOL_NAME`],
+//!   [`EXPLORE_AGENT`] and [`DEFAULT_EXPLORE_SYSTEM_PROMPT`].
+//! * [`CompactionResult`], [`DEFAULT_COMPACTION_THRESHOLD`],
+//!   [`COMPACTION_SYSTEM_PROMPT`], [`TODO_SECTION_HEADING`] — context
+//!   compaction surface and the summary shape (`MessagePart::Compaction` in a
+//!   new `Role::User` message; old rows are kept).
+//! * [`DEFAULT_TITLE_TIMEOUT`], [`TITLE_MAX_CHARS`], [`TITLE_FALLBACK_CHARS`],
+//!   [`UNTITLED_FALLBACK_TITLE`] — detached session titling limits.
 //! * [`compute_cost_usd`], [`default_tool_output_dir`], spillover caps and
 //!   small trait companions ([`NoopFileTracker`], [`NoopSnapshotManager`],
 //!   [`DenyAllPermissionRequester`], [`AllowAllPermissionRequester`]).
@@ -87,23 +108,57 @@
 //! * **Cost** — see [`compute_cost_usd`]:
 //!   `(input_tokens * input_cost_per_mtok + output_tokens *
 //!   output_cost_per_mtok) / 1_000_000`.
+//! * **Modes** — every step snapshots the live mode and advertises only the
+//!   tools that mode allows: Build advertises all registered tools, Plan only
+//!   read-only tools, Explore only read-only tools and never `subagent`. A tool
+//!   call withheld by the current mode is rejected with an `is_error: true`
+//!   result and never executed. `AgentRunner::set_mode` flips the mode on the
+//!   next step without rebuilding the runner and persists best-effort through
+//!   `MessageStore::update_session_mode`.
+//! * **Compaction** — after a step whose usage report reaches
+//!   `compaction_threshold` (default `0.80`) of `model.context_window`, the
+//!   runner summarizes the provider-visible conversation (cheap explore model
+//!   when configured, otherwise the session model), persists a new `Role::User`
+//!   `MessagePart::Compaction` message, keeps the old rows, emits
+//!   `ContextCompacted`, appends the latest todo list as `## Current todo
+//!   list`, and serves subsequent requests from the summary + post-cutoff
+//!   messages. Summarizer failure is non-fatal (`Error { fatal: false }`) and
+//!   not retried within the turn.
+//! * **Titling** — after the first `Completed` turn of a still-untitled session
+//!   (stores reporting a title through `MessageStore::session_title`), a
+//!   detached `tokio::spawn` task names the session with the cheap model or
+//!   the first 60 normalized characters of the first user prompt, persists it
+//!   and emits `SessionUpdated`. `run_turn` never awaits it.
 
 mod call;
+mod compaction;
 mod dispatch;
 mod error;
 mod request;
 mod runner;
 mod store;
 mod stream;
+mod subagent;
 mod support;
+mod title;
 mod truncate;
+mod view;
 
+pub use compaction::{
+    CompactionResult, COMPACTION_SYSTEM_PROMPT, DEFAULT_COMPACTION_THRESHOLD, TODO_SECTION_HEADING,
+};
 pub use error::AgentError;
 pub use request::compute_cost_usd;
 pub use runner::{AgentRunner, AgentRunnerConfig, TurnOutcome, DEFAULT_MAX_STEPS_PER_TURN};
-pub use store::{InMemoryMessageStore, MessageStore};
+pub use store::{InMemoryMessageStore, MessageStore, SessionInfo, SessionSpec};
+pub use subagent::{
+    SubagentConfig, DEFAULT_EXPLORE_SYSTEM_PROMPT, EXPLORE_AGENT, SUBAGENT_TOOL_NAME,
+};
 pub use support::{
     AllowAllPermissionRequester, DenyAllPermissionRequester, NoopFileTracker, NoopSnapshotManager,
+};
+pub use title::{
+    DEFAULT_TITLE_TIMEOUT, TITLE_FALLBACK_CHARS, TITLE_MAX_CHARS, UNTITLED_FALLBACK_TITLE,
 };
 pub use truncate::{default_tool_output_dir, MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_LINES};
 

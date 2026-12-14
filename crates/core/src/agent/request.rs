@@ -9,29 +9,36 @@ use crate::provider::{CompletionRequest, PromptCacheBreakpoint};
 use crate::tool::ToolDefinition;
 
 use super::runner::AgentRunnerConfig;
+use super::view::provider_visible_messages;
 
 /// Build the provider request for one step from the full conversation history.
 ///
 /// * `model_id`, `max_tokens` (`model.max_output`), `system_prompt`, `messages`
 ///   and the tool registry definitions come straight from the runner config /
 ///   model catalog.
+/// * `messages` is the **provider-visible** history after compaction (see
+///   [`provider_visible_messages`]): the full history when nothing was
+///   compacted, otherwise the latest [`MessagePart::Compaction`] summary message
+///   followed by the messages stored after the message it summarizes. The old
+///   message rows stay in the store; they are only dropped from this view.
 /// * `temperature` uses the configured value but is forced to `None` when
 ///   `model.supports_thinking` is `true` (OpenAI-compatible thinking models
 ///   reject a temperature).
 /// * `reasoning_effort` is forwarded only when configured.
 /// * `prompt_cache_breakpoints` are computed by
-///   [`prompt_cache_breakpoints`] and are empty when the model does not
-///   support caching.
+///   [`prompt_cache_breakpoints`] over the provider-visible messages and are
+///   empty when the model does not support caching.
 pub(crate) fn build_completion_request(
     config: &AgentRunnerConfig,
     tool_definitions: &[ToolDefinition],
     history: &[Message],
 ) -> CompletionRequest {
-    let breakpoints = prompt_cache_breakpoints(&config.model, tool_definitions.len(), history);
+    let messages = provider_visible_messages(history);
+    let breakpoints = prompt_cache_breakpoints(&config.model, tool_definitions.len(), &messages);
     CompletionRequest {
         model_id: config.model.id.clone(),
         system_prompt: config.system_prompt.clone(),
-        messages: history.to_vec(),
+        messages,
         tools: tool_definitions.to_vec(),
         max_tokens: config.model.max_output,
         temperature: effective_temperature(&config.model, config.temperature),

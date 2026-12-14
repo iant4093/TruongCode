@@ -33,6 +33,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::event::AgentEvent;
+use crate::mode::AgentMode;
 use crate::path_util::{normalize_lexical, resolve_path};
 use crate::tool::{Tool, ToolContext, ToolError};
 
@@ -106,6 +107,11 @@ impl CallOutcome {
 impl AgentRunner {
     /// Execute every tool call of one assistant message.
     ///
+    /// `active_tools` is the tool list the step advertised (already filtered by
+    /// `mode`): a call for a registered tool withheld by the mode is rejected
+    /// with an `is_error: true` result and never executed, and `mode` is the
+    /// `ToolContext.agent_mode` seen by the tools of this step.
+    ///
     /// Emits `ToolCallStarted` for every call (in call order) up front. The
     /// returned outcomes are in call order regardless of completion order; a
     /// call that did not finish before cancellation is returned as a synthetic
@@ -114,6 +120,8 @@ impl AgentRunner {
         &self,
         assistant_id: Uuid,
         calls: &[ParsedCall],
+        active_tools: &[Arc<dyn Tool>],
+        mode: AgentMode,
     ) -> Vec<CallOutcome> {
         let session_id = self.config.session_id;
         for call in calls {
@@ -135,7 +143,9 @@ impl AgentRunner {
         let futures = calls.iter().enumerate().map(|(index, call)| {
             let slots = Arc::clone(&slots);
             async move {
-                let outcome = self.execute_one_call(assistant_id, call).await;
+                let outcome = self
+                    .execute_one_call(assistant_id, call, active_tools, mode)
+                    .await;
                 slots.lock().await[index] = Some(outcome);
             }
         });
@@ -158,19 +168,35 @@ impl AgentRunner {
             .collect()
     }
 
-    async fn execute_one_call(&self, assistant_id: Uuid, call: &ParsedCall) -> CallOutcome {
+    async fn execute_one_call(
+        &self,
+        assistant_id: Uuid,
+        call: &ParsedCall,
+        active_tools: &[Arc<dyn Tool>],
+        mode: AgentMode,
+    ) -> CallOutcome {
         if let Some(error) = call.invalid_arguments_error() {
             let message = ToolError::InvalidArguments(error.to_owned()).to_string();
             return self.error_outcome(call, message);
         }
 
-        let Some(tool) = self
-            .config
-            .tools
+        let Some(tool) = active_tools
             .iter()
             .find(|tool| tool.name() == call.name)
             .cloned()
         else {
+            // A registered tool withheld by the current mode (mutating tools in
+            // Plan/Explore, `subagent` in Explore) is rejected without being
+            // executed; anything else is genuinely unknown.
+            if self
+                .config
+                .tools
+                .iter()
+                .any(|tool| tool.name() == call.name)
+            {
+                let message = format!("Tool `{}` is not available in {mode} mode", call.name);
+                return self.error_outcome(call, message);
+            }
             return self.error_outcome(call, format!("Unknown tool: {}", call.name));
         };
 
@@ -181,7 +207,7 @@ impl AgentRunner {
             call_id: call.call_id.clone(),
             workspace_root: self.config.workspace_root.clone(),
             working_dir: self.config.working_dir.clone(),
-            agent_mode: self.config.mode,
+            agent_mode: mode,
             cancel: self.config.cancel.clone(),
             file_tracker: Arc::clone(&self.config.file_tracker),
             snapshots: Arc::clone(&self.config.snapshots),
@@ -211,21 +237,28 @@ impl AgentRunner {
         };
 
         match result {
-            Ok(output) => match self.spill(&output.content, &call.call_id) {
-                Ok(truncated) => CallOutcome {
-                    call_id: call.call_id.clone(),
-                    name: call.name.clone(),
-                    output: truncated.content,
-                    is_error: false,
-                    truncated: truncated.truncated || output.truncated,
-                    diff: output.diff,
-                    cancelled: false,
-                },
-                Err(error) => self.error_outcome(
-                    call,
-                    format!("failed to spill tool output to disk: {error}"),
-                ),
-            },
+            Ok(output) => {
+                // Preserve the newest todo list across compaction: `todowrite`
+                // mirrors its list in `ToolOutput.metadata["todos"]`.
+                if call.name == "todowrite" {
+                    self.capture_todos(&output.metadata);
+                }
+                match self.spill(&output.content, &call.call_id) {
+                    Ok(truncated) => CallOutcome {
+                        call_id: call.call_id.clone(),
+                        name: call.name.clone(),
+                        output: truncated.content,
+                        is_error: false,
+                        truncated: truncated.truncated || output.truncated,
+                        diff: output.diff,
+                        cancelled: false,
+                    },
+                    Err(error) => self.error_outcome(
+                        call,
+                        format!("failed to spill tool output to disk: {error}"),
+                    ),
+                }
+            }
             Err(ToolError::Cancelled) => CallOutcome::cancelled(call),
             Err(error) => self.error_outcome(call, error.to_string()),
         }
