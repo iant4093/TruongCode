@@ -1,0 +1,4 @@
+{"status":429,"headers":{"retry-after":"0"},"sse_frames":["{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"too many requests\"}}"]}
+{"status":429,"headers":{"retry-after":"0"},"sse_frames":["{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"too many requests\"}}"]}
+{"status":429,"headers":{"retry-after":"0"},"sse_frames":["{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"too many requests\"}}"]}
+{"status":429,"headers":{"retry-after":"0"},"sse_frames":["{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"too many requests\"}}"]}

@@ -1,0 +1,2 @@
+{"status":401,"headers":{},"sse_frames":["{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key: test-secret-key-123\"}}"]}
+{"status":403,"headers":{},"sse_frames":["{\"type\":\"error\",\"error\":{\"type\":\"permission_error\",\"message\":\"forbidden for key test-secret-key-123\"}}"]}
