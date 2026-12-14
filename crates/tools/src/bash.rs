@@ -1,1 +1,588 @@
 //! PTY-backed shell tool (owned by T1.B3).
+//!
+//! [`BashTool`] executes a shell command in an in-process pseudo terminal
+//! created with `portable-pty`. On Unix the spawned shell is a session and
+//! process-group leader (`setsid`), so a timeout or cancellation kills the
+//! entire process group. On Windows the child is assigned to a Job Object and
+//! the job is terminated instead.
+//!
+//! Output is drained concurrently with waiting for the child so a full PTY
+//! buffer can never deadlock the command. Before returning, CR/CRLF line
+//! endings are normalized to LF, ANSI escape sequences are stripped with
+//! `strip-ansi-escapes`, and exactly one `Exit code: <n>` line is appended.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use opencode_core::permission::PermissionAction;
+use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
+use portable_pty::{
+    native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtyPair, PtySize,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+/// Default command timeout in milliseconds when `timeout_ms` is omitted.
+pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+
+/// How long to wait for the PTY reader to observe EOF after the child exits.
+const READER_GRACE: Duration = Duration::from_millis(500);
+/// How long to wait for the PTY reader to observe the stop flag.
+const READER_STOP_GRACE: Duration = Duration::from_millis(250);
+/// How long to wait for a killed child to be reaped.
+const REAP_GRACE: Duration = Duration::from_secs(5);
+/// Poll interval used by the Unix PTY reader loop.
+#[cfg(unix)]
+const READER_POLL_MS: libc::c_int = 50;
+/// Row count reported to the child terminal.
+const PTY_ROWS: u16 = 24;
+/// Column count reported to the child terminal.
+const PTY_COLS: u16 = 120;
+
+/// Shell command tool backed by an in-process PTY.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BashTool;
+
+impl BashTool {
+    /// Create the `bash` tool.
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+/// Arguments accepted by [`BashTool`].
+#[derive(Debug, Deserialize)]
+struct BashArgs {
+    command: String,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    workdir: Option<String>,
+}
+
+#[async_trait]
+impl Tool for BashTool {
+    fn name(&self) -> &str {
+        "bash"
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            "bash",
+            "Execute a shell command in an interactive PTY. Returns combined stdout/stderr with \
+             ANSI escapes stripped, followed by the exit code. The command runs in its own \
+             process group and is killed together with its children on timeout or cancellation.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Shell command string to execute."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Timeout in milliseconds before the command's process tree is killed (default 120000)."
+                    },
+                    "workdir": {
+                        "type": "string",
+                        "description": "Working directory for the command. Relative paths resolve against the session working directory."
+                    }
+                },
+                "required": ["command"]
+            }),
+        )
+    }
+
+    fn permission_action(&self) -> Option<PermissionAction> {
+        Some(PermissionAction::Shell)
+    }
+
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    fn affected_paths(&self, _args: &Value) -> Vec<PathBuf> {
+        // Bash is serialized with the global mutation lock; no individual paths.
+        Vec::new()
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let args: BashArgs = serde_json::from_value(args)
+            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+
+        ctx.ensure_writable()?;
+
+        let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+        if timeout_ms == 0 {
+            return Err(ToolError::InvalidInput(
+                "timeout_ms must be greater than 0".to_owned(),
+            ));
+        }
+
+        ctx.check_permission(PermissionAction::Shell, args.command.as_str())
+            .await?;
+
+        let workdir = match args.workdir.as_deref() {
+            Some(path) => ctx.resolve_path(path),
+            None => ctx.working_dir.clone(),
+        };
+        if !workdir.is_dir() {
+            return Err(ToolError::InvalidInput(format!(
+                "workdir is not a directory: {}",
+                workdir.display()
+            )));
+        }
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+
+        run_command(&args.command, &workdir, timeout_ms, &ctx.cancel).await
+    }
+}
+
+/// Open a PTY, spawn the shell, and supervise the child until exit, timeout,
+/// or cancellation.
+async fn run_command(
+    command: &str,
+    workdir: &Path,
+    timeout_ms: u64,
+    cancel: &CancellationToken,
+) -> Result<ToolOutput, ToolError> {
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: PTY_ROWS,
+            cols: PTY_COLS,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|error| ToolError::Io(format!("failed to open pty: {error}")))?;
+
+    let PtyPair { slave, master } = pair;
+    let mut child = slave
+        .spawn_command(shell_command(command, workdir))
+        .map_err(|error| ToolError::Io(format!("failed to spawn shell: {error}")))?;
+    // Close this process's copy of the slave side so the reader observes EOF
+    // once the shell and every process attached to the terminal have exited.
+    drop(slave);
+
+    let mut guard = TreeGuard::new(
+        ProcessTree::from_child(child.as_ref()),
+        child.clone_killer(),
+    );
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader = spawn_reader(master, Arc::clone(&output), Arc::clone(&stop));
+    let mut waiter = tokio::task::spawn_blocking(move || child.wait());
+
+    let sleep = tokio::time::sleep(Duration::from_millis(timeout_ms));
+    tokio::pin!(sleep);
+
+    tokio::select! {
+        _ = cancel.cancelled() => {
+            guard.kill();
+            if tokio::time::timeout(REAP_GRACE, &mut waiter).await.is_ok() {
+                guard.disarm();
+            }
+            let _ = collect_output(reader, stop, output).await;
+            Err(ToolError::Cancelled)
+        }
+        _ = &mut sleep => {
+            guard.kill();
+            if tokio::time::timeout(REAP_GRACE, &mut waiter).await.is_ok() {
+                guard.disarm();
+            }
+            let raw = collect_output(reader, stop, output).await;
+            Err(ToolError::Timeout(timeout_message(timeout_ms, &raw)))
+        }
+        joined = &mut waiter => match joined {
+            Ok(Ok(status)) => {
+                guard.disarm();
+                let raw = collect_output(reader, stop, output).await;
+                Ok(tool_output(&raw, status.exit_code()))
+            }
+            Ok(Err(error)) => Err(ToolError::Io(format!(
+                "failed to wait for command: {error}"
+            ))),
+            Err(error) => Err(ToolError::Other(format!(
+                "command waiter task failed: {error}"
+            ))),
+        },
+    }
+}
+
+/// Build the platform shell invocation for `command` in `workdir`.
+///
+/// `CommandBuilder::new` inherits the current process environment.
+#[cfg(unix)]
+fn shell_command(command: &str, workdir: &Path) -> CommandBuilder {
+    let mut builder = CommandBuilder::new("/bin/sh");
+    builder.arg("-c");
+    builder.arg(command);
+    builder.cwd(workdir);
+    builder
+}
+
+/// Build the platform shell invocation for `command` in `workdir`.
+#[cfg(windows)]
+fn shell_command(command: &str, workdir: &Path) -> CommandBuilder {
+    let shell = std::env::var_os("COMSPEC")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from("cmd.exe"));
+    let mut builder = CommandBuilder::new(shell);
+    builder.arg("/C");
+    builder.arg(command);
+    builder.cwd(workdir);
+    builder
+}
+
+/// Format the tool output: decoded command output plus one exit-code line.
+fn tool_output(raw: &[u8], exit_code: u32) -> ToolOutput {
+    let mut content = decode_output(raw);
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content.push_str(&format!("Exit code: {exit_code}\n"));
+    ToolOutput {
+        content,
+        diff: None,
+        metadata: json!({ "exit_code": exit_code }),
+        truncated: false,
+    }
+}
+
+/// Build the timeout error message, including any partial output collected
+/// before the process tree was killed.
+fn timeout_message(timeout_ms: u64, raw: &[u8]) -> String {
+    let partial = decode_output(raw);
+    let trimmed = partial.trim_end();
+    let mut message = format!("command timed out after {timeout_ms} ms");
+    if !trimmed.is_empty() {
+        message.push_str("; partial output:\n");
+        message.push_str(trimmed);
+    }
+    message
+}
+
+/// Convert raw PTY bytes into LLM-friendly text.
+///
+/// The bytes are decoded lossily as UTF-8, CR/CRLF line endings are normalized
+/// to LF, and ANSI escape sequences are removed with `strip-ansi-escapes`.
+fn decode_output(bytes: &[u8]) -> String {
+    let decoded = String::from_utf8_lossy(bytes);
+    let normalized = normalize_newlines(&decoded);
+    strip_ansi(&normalized)
+}
+
+/// Remove ANSI escape sequences while keeping horizontal tabs.
+///
+/// `strip-ansi-escapes` feeds text through a VTE parser that treats every C0
+/// control except LF as a terminal command and drops it, tabs included. ANSI
+/// escape sequences never contain a horizontal tab, so each tab-delimited
+/// segment is stripped separately and the tabs are re-joined afterwards.
+fn strip_ansi(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    for (index, segment) in input.split('\t').enumerate() {
+        if index > 0 {
+            output.push('\t');
+        }
+        output.push_str(&strip_ansi_escapes::strip_str(segment));
+    }
+    output
+}
+
+/// Normalize CRLF and lone CR line endings to LF.
+fn normalize_newlines(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut characters = input.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\r' {
+            if characters.peek() == Some(&'\n') {
+                characters.next();
+            }
+            output.push('\n');
+        } else {
+            output.push(character);
+        }
+    }
+    output
+}
+
+/// Wait for the PTY reader to finish draining, stopping it if a lingering
+/// process keeps the slave side open after the child has gone.
+async fn collect_output(
+    mut reader: JoinHandle<()>,
+    stop: Arc<AtomicBool>,
+    output: Arc<Mutex<Vec<u8>>>,
+) -> Vec<u8> {
+    if tokio::time::timeout(READER_GRACE, &mut reader)
+        .await
+        .is_err()
+    {
+        stop.store(true, Ordering::Relaxed);
+        let _ = tokio::time::timeout(READER_STOP_GRACE, &mut reader).await;
+    }
+    let mut guard = output
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::mem::take(&mut *guard)
+}
+
+/// Spawn the blocking PTY reader task.
+fn spawn_reader(
+    master: Box<dyn MasterPty + Send>,
+    output: Arc<Mutex<Vec<u8>>>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        {
+            if let Some(fd) = master.as_raw_fd() {
+                read_pty_unix(fd, &output, &stop);
+                return;
+            }
+        }
+        read_pty_blocking(master, &output, &stop);
+    })
+}
+
+/// Append bytes to the shared output buffer.
+fn append_output(output: &Mutex<Vec<u8>>, bytes: &[u8]) {
+    let mut guard = output
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.extend_from_slice(bytes);
+}
+
+/// Blocking `Read` fallback used when the master descriptor is unavailable
+/// (and on Windows, where `as_raw_fd` does not exist). The stop flag is
+/// checked between reads; a read already blocked is released by EOF once the
+/// child (or its Job Object) is gone.
+fn read_pty_blocking(
+    master: Box<dyn MasterPty + Send>,
+    output: &Mutex<Vec<u8>>,
+    stop: &AtomicBool,
+) {
+    let Ok(mut reader) = master.try_clone_reader() else {
+        return;
+    };
+    let mut buffer = [0_u8; 8192];
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => append_output(output, &buffer[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+/// Unix PTY reader that polls the master descriptor so it can observe the
+/// `stop` flag even when a background process keeps the slave side open.
+#[cfg(unix)]
+fn read_pty_unix(fd: libc::c_int, output: &Mutex<Vec<u8>>, stop: &AtomicBool) {
+    let mut buffer = [0_u8; 8192];
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `descriptor` is a valid `pollfd` for the duration of the call.
+        let ready = unsafe { libc::poll(&mut descriptor, 1, READER_POLL_MS) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if ready == 0 {
+            continue;
+        }
+        let events = descriptor.revents;
+        if events & libc::POLLNVAL != 0 {
+            break;
+        }
+        if events & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+            continue;
+        }
+        // SAFETY: `buffer` is valid for writes of `buffer.len()` bytes and `fd`
+        // is the live PTY master descriptor owned by the reader task.
+        let count = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if count > 0 {
+            append_output(output, &buffer[..count as usize]);
+        } else if count == 0 {
+            break;
+        } else if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        } else {
+            // EIO on a PTY master means the slave side has been closed.
+            break;
+        }
+    }
+}
+
+/// Handle used to terminate the child's whole process group or job.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+struct ProcessTree {
+    process_group: libc::pid_t,
+}
+
+#[cfg(unix)]
+impl ProcessTree {
+    /// Capture the child's process group. `portable-pty` spawns the child with
+    /// `setsid()`, so its PID is also its process-group and session ID.
+    fn from_child(child: &dyn Child) -> Option<Self> {
+        let pid = child.process_id()?;
+        let process_group = libc::pid_t::try_from(pid).ok()?;
+        if process_group <= 0 {
+            return None;
+        }
+        Some(Self { process_group })
+    }
+
+    /// Kill every process in the child's process group.
+    fn kill(&self) {
+        // SAFETY: `process_group` is the positive process-group id of the
+        // child spawned into its own session; `killpg` only sends a signal.
+        let _ = unsafe { libc::killpg(self.process_group, libc::SIGKILL) };
+    }
+}
+
+/// Windows Job Object wrapper shared with its `ProcessTree` handle.
+#[cfg(windows)]
+struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: a Job Object handle is a kernel handle that may be used from any
+// thread until it is closed.
+#[cfg(windows)]
+unsafe impl Send for JobHandle {}
+#[cfg(windows)]
+unsafe impl Sync for JobHandle {}
+
+#[cfg(windows)]
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is a live handle owned by this wrapper.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Handle used to terminate the child's whole job tree on Windows.
+#[cfg(windows)]
+#[derive(Clone)]
+struct ProcessTree {
+    job: Arc<JobHandle>,
+}
+
+#[cfg(windows)]
+impl ProcessTree {
+    /// Create a Job Object with `KILL_ON_JOB_CLOSE`, assign the spawned child
+    /// to it, and return a handle that terminates the whole job.
+    fn from_child(child: &dyn Child) -> Option<Self> {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        let process = child.as_raw_handle()? as HANDLE;
+        // SAFETY: null attributes/name request an unnamed job object; the
+        // returned handle is owned by `JobHandle`.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return None;
+        }
+        let job = JobHandle(job);
+        let mut information = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        information.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `information` is a valid `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`
+        // for the duration of the call and matches the requested info class.
+        let configured = unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                (&information as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if configured == 0 {
+            return None;
+        }
+        // SAFETY: both handles are live and owned by `job`/`child`.
+        let assigned = unsafe { AssignProcessToJobObject(job.0, process) };
+        if assigned == 0 {
+            return None;
+        }
+        Some(Self { job: Arc::new(job) })
+    }
+
+    /// Terminate every process assigned to the job.
+    fn kill(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+
+        // SAFETY: `self.job.0` is a live job handle owned by the Arc.
+        let _ = unsafe { TerminateJobObject(self.job.0, 1) };
+    }
+}
+
+/// Kills the child's process tree when dropped unless disarmed after a clean
+/// reap, so a dropped `execute` future cannot leak the shell.
+struct TreeGuard {
+    tree: Option<ProcessTree>,
+    killer: Box<dyn ChildKiller + Send + Sync>,
+    armed: bool,
+}
+
+impl TreeGuard {
+    fn new(tree: Option<ProcessTree>, killer: Box<dyn ChildKiller + Send + Sync>) -> Self {
+        Self {
+            tree,
+            killer,
+            armed: true,
+        }
+    }
+
+    /// Signal the whole process tree and keep the guard armed until the child
+    /// has been reaped.
+    fn kill(&mut self) {
+        match &self.tree {
+            Some(tree) => tree.kill(),
+            None => {
+                let _ = self.killer.kill();
+            }
+        }
+    }
+
+    /// Disarm the guard once the child has exited and been reaped.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TreeGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.kill();
+        }
+    }
+}
