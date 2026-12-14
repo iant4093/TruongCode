@@ -2310,6 +2310,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "directories",
+ "futures",
  "keyring",
  "lsp-types",
  "opencode-core",
@@ -2320,6 +2321,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "toml",
  "tracing",
  "uuid",
