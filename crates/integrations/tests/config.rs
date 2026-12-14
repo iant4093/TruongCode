@@ -1,0 +1,1090 @@
+//! Integration tests for the two-layer config loader, permission projection,
+//! model resolution and MCP merging (T2.G1).
+//!
+//! Every test builds explicit temp roots through [`ConfigPaths::from_roots`] so
+//! the real home directory, process environment and network are never touched.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use opencode_core::permission::engine::{PermissionEngine, PermissionMode};
+use opencode_core::{
+    AgentMode, EventBus, PermissionAction, PermissionEffect, PermissionRule, PermissionScope,
+};
+use opencode_integrations::config::{
+    load_config, load_model_catalog, parse_model_catalog, Config, ConfigError, ConfigLoader,
+    ConfigPaths, LoadedConfig, SystemPromptSource, BUNDLED_MODELS_TOML, BUNDLED_SYSTEM_PROMPT,
+    DEFAULT_COMPACTION_THRESHOLD, DEFAULT_MAX_STEPS_PER_TURN,
+};
+use opencode_integrations::mcp::McpTransport;
+use tempfile::TempDir;
+
+struct Fixture {
+    dir: TempDir,
+    paths: ConfigPaths,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let config_home = dir.path().join("config");
+        let data_home = dir.path().join("data");
+        let workspace = dir.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace root");
+        let paths = ConfigPaths::from_roots(&config_home, &data_home, &workspace);
+        Self { dir, paths }
+    }
+
+    fn write_global(&self, source: &str) {
+        write_file(&self.paths.global_config, source);
+    }
+
+    fn write_project(&self, source: &str) {
+        write_file(&self.paths.project_config, source);
+    }
+
+    fn loader(&self) -> ConfigLoader {
+        ConfigLoader::new(self.paths.clone())
+    }
+
+    fn load(&self) -> LoadedConfig {
+        self.loader().load().expect("load config")
+    }
+
+    fn load_result(&self) -> Result<LoadedConfig, ConfigError> {
+        self.loader().load()
+    }
+}
+
+fn write_file(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent directory");
+    }
+    fs::write(path, content).expect("write file");
+}
+
+fn engine(rules: &[PermissionRule]) -> PermissionEngine {
+    PermissionEngine::new(
+        EventBus::default(),
+        rules.iter().cloned(),
+        PermissionMode::AutoApprove,
+    )
+    .expect("build permission engine")
+}
+
+fn parse_error_path(error: &ConfigError) -> Option<&Path> {
+    match error {
+        ConfigError::Parse { path, .. } | ConfigError::Invalid { path, .. } => Some(path),
+        _ => None,
+    }
+}
+
+#[test]
+fn paths_from_roots_place_every_file_under_the_injected_directories() {
+    let fixture = Fixture::new();
+    let paths = &fixture.paths;
+    let config_dir = fixture.dir.path().join("config").join("opencode-rs");
+    let data_dir = fixture.dir.path().join("data").join("opencode-rs");
+    let workspace = fixture.dir.path().join("workspace");
+
+    assert_eq!(paths.global_config_dir, config_dir);
+    assert_eq!(paths.global_config, config_dir.join("config.toml"));
+    assert_eq!(paths.global_instructions, config_dir.join("AGENTS.md"));
+    assert_eq!(paths.global_commands_dir, config_dir.join("commands"));
+    assert_eq!(paths.global_skills_dir, config_dir.join("skills"));
+    assert_eq!(
+        paths.global_system_prompt,
+        config_dir.join("system_prompt.md")
+    );
+    assert_eq!(paths.data_dir, data_dir);
+    assert_eq!(paths.auth_file, data_dir.join("auth.toml"));
+    assert_eq!(paths.workspace_root, workspace);
+    assert_eq!(paths.project_config, workspace.join("opencode.toml"));
+    assert_eq!(
+        paths.project_opencode_dir,
+        workspace.join(".opencode"),
+        "project overlay lives under the workspace"
+    );
+    assert_eq!(
+        paths.project_commands_dir,
+        workspace.join(".opencode").join("commands")
+    );
+    assert_eq!(
+        paths.project_skills_dir,
+        workspace.join(".opencode").join("skills")
+    );
+    assert_eq!(
+        paths.project_system_prompt,
+        workspace.join(".opencode").join("system_prompt.md")
+    );
+    assert_eq!(paths.model_catalog, None, "bundled catalog is the default");
+
+    assert_eq!(
+        paths
+            .clone()
+            .with_model_catalog("/tmp/custom-models.toml")
+            .model_catalog,
+        Some("/tmp/custom-models.toml".into())
+    );
+    assert_eq!(
+        paths.clone().with_auth_file("/tmp/auth.toml").auth_file,
+        PathBuf::from("/tmp/auth.toml"),
+        "auth file override is applied"
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn paths_from_env_lookup_respects_xdg_and_home_fallbacks() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let workspace = dir.path().join("workspace");
+    let xdg_config = dir.path().join("xdg-config");
+    let xdg_data = dir.path().join("xdg-data");
+    let home = dir.path().join("home");
+
+    let xdg_config_env = xdg_config.clone();
+    let xdg_data_env = xdg_data.clone();
+    let home_env = home.clone();
+    let paths = ConfigPaths::from_env_lookup(&workspace, move |name: &str| match name {
+        "XDG_CONFIG_HOME" => Some(xdg_config_env.clone().into_os_string()),
+        "XDG_DATA_HOME" => Some(xdg_data_env.clone().into_os_string()),
+        "HOME" => Some(home_env.clone().into_os_string()),
+        _ => None,
+    })
+    .expect("resolve xdg paths");
+    assert_eq!(
+        paths.global_config,
+        xdg_config.join("opencode-rs/config.toml")
+    );
+    assert_eq!(
+        paths.global_instructions,
+        xdg_config.join("opencode-rs/AGENTS.md")
+    );
+    assert_eq!(paths.auth_file, xdg_data.join("opencode-rs/auth.toml"));
+    assert_eq!(paths.workspace_root, workspace);
+
+    let fallback_home = dir.path().join("fallback-home");
+    let fallback_home_env = fallback_home.clone();
+    let paths = ConfigPaths::from_env_lookup(&workspace, move |name: &str| match name {
+        "HOME" => Some(fallback_home_env.clone().into_os_string()),
+        _ => None,
+    })
+    .expect("resolve home fallback paths");
+    assert_eq!(
+        paths.global_config,
+        fallback_home.join(".config/opencode-rs/config.toml")
+    );
+    assert_eq!(
+        paths.auth_file,
+        fallback_home.join(".local/share/opencode-rs/auth.toml")
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn paths_from_env_lookup_uses_appdata_on_windows() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let workspace = dir.path().join("workspace");
+    let appdata = dir.path().join("AppData").join("Roaming");
+    let local_appdata = dir.path().join("AppData").join("Local");
+    let appdata_env = appdata.clone();
+    let local_env = local_appdata.clone();
+
+    let paths = ConfigPaths::from_env_lookup(&workspace, move |name: &str| match name {
+        "APPDATA" => Some(appdata_env.clone().into_os_string()),
+        "LOCALAPPDATA" => Some(local_env.clone().into_os_string()),
+        _ => None,
+    })
+    .expect("resolve windows paths");
+    assert_eq!(
+        paths.global_config,
+        appdata.join("opencode-rs").join("config.toml")
+    );
+    assert_eq!(
+        paths.auth_file,
+        local_appdata.join("opencode-rs").join("auth.toml")
+    );
+}
+
+#[test]
+fn missing_config_files_use_documented_defaults() {
+    let fixture = Fixture::new();
+    let loaded = fixture.load();
+
+    assert_eq!(loaded.config, Config::default());
+    assert_eq!(loaded.config.default_model, None);
+    assert_eq!(DEFAULT_COMPACTION_THRESHOLD, 0.80);
+    assert_eq!(DEFAULT_MAX_STEPS_PER_TURN, 50);
+    assert_eq!(loaded.config.compaction_threshold, 0.80);
+    assert_eq!(loaded.config.max_steps_per_turn, 50);
+    assert_eq!(loaded.config.compaction_threshold(), 0.80);
+    assert_eq!(loaded.config.max_steps(), 50);
+    assert_eq!(loaded.config.agents.build, None);
+    assert_eq!(loaded.config.agents.plan, None);
+    assert_eq!(loaded.config.agents.explore, None);
+    assert!(loaded.config.permissions.is_empty());
+    assert!(loaded.config.mcp_servers.is_empty());
+    assert!(loaded.config.enabled_mcp_servers().next().is_none());
+
+    assert_eq!(loaded.paths, fixture.paths);
+    assert!(loaded.instructions.is_empty());
+    assert!(loaded.instructions.files.is_empty());
+    assert!(loaded.instructions.text.is_empty());
+    assert!(loaded.commands.is_empty());
+    assert!(loaded.skills.is_empty());
+    assert_eq!(loaded.system_prompt.content, BUNDLED_SYSTEM_PROMPT);
+    assert_eq!(loaded.system_prompt.source, SystemPromptSource::Bundled);
+    assert_eq!(loaded.system_prompt.path, None);
+    assert_eq!(loaded.catalog.providers.len(), 2);
+    assert_eq!(loaded.catalog.models.len(), 3);
+    assert_eq!(
+        loaded
+            .catalog
+            .provider("anthropic")
+            .expect("anthropic provider")
+            .api_key_env,
+        "ANTHROPIC_API_KEY"
+    );
+    assert_eq!(
+        load_config(&fixture.paths).expect("load config only"),
+        loaded.config
+    );
+}
+
+#[test]
+fn bundled_model_catalog_parses_and_matches_the_bundled_source() {
+    let catalog = load_model_catalog(None).expect("load bundled catalog");
+    let parsed = parse_model_catalog(BUNDLED_MODELS_TOML).expect("parse bundled source");
+    assert_eq!(catalog, parsed);
+
+    let provider_ids: Vec<&str> = catalog
+        .providers
+        .iter()
+        .map(|provider| provider.id.as_str())
+        .collect();
+    assert_eq!(provider_ids, ["anthropic", "openai"]);
+    let model_ids: Vec<&str> = catalog
+        .models
+        .iter()
+        .map(|model| model.id.as_str())
+        .collect();
+    assert_eq!(
+        model_ids,
+        ["claude-sonnet-4-5", "claude-haiku-4-5", "gpt-4.1"]
+    );
+    let sonnet = catalog.model("claude-sonnet-4-5").expect("sonnet model");
+    assert_eq!(sonnet.provider, "anthropic");
+    assert_eq!(sonnet.context_window, 200_000);
+    assert_eq!(sonnet.max_output, 16_384);
+    assert!(sonnet.supports_thinking);
+    assert!(sonnet.supports_caching);
+    assert_eq!(
+        catalog
+            .provider("openai")
+            .expect("openai provider")
+            .api_key_env,
+        "OPENAI_API_KEY"
+    );
+}
+
+#[test]
+fn external_model_catalog_override_is_used_and_errors_carry_the_path() {
+    let fixture = Fixture::new();
+    let catalog_path = fixture.dir.path().join("custom-models.toml");
+    write_file(
+        &catalog_path,
+        r#"
+[[providers]]
+id = "custom"
+kind = "openai_compat"
+base_url = "http://127.0.0.1:9/v1"
+api_key_env = "CUSTOM_API_KEY"
+
+[[models]]
+id = "custom-model"
+provider = "custom"
+context_window = 8192
+max_output = 1024
+"#,
+    );
+    fixture.write_project("default_model = \"custom-model\"\n");
+
+    let paths = fixture.paths.clone().with_model_catalog(&catalog_path);
+    let loaded = ConfigLoader::new(paths)
+        .load()
+        .expect("load with custom catalog");
+    let catalog = &loaded.catalog;
+    assert_eq!(catalog.providers.len(), 1);
+    assert_eq!(catalog.models.len(), 1);
+    assert_eq!(
+        catalog
+            .provider("custom")
+            .expect("custom provider")
+            .api_key_env,
+        "CUSTOM_API_KEY"
+    );
+
+    let resolved = loaded
+        .resolve_mode_model(AgentMode::Build)
+        .expect("resolve custom model");
+    assert_eq!(resolved.model.id, "custom-model");
+    assert_eq!(resolved.provider.id, "custom");
+    assert_eq!(resolved.provider.base_url, "http://127.0.0.1:9/v1");
+
+    let broken_path = fixture.dir.path().join("broken-models.toml");
+    write_file(&broken_path, "[[providers]\nnot valid toml");
+    let broken_paths = fixture.paths.clone().with_model_catalog(&broken_path);
+    let error = ConfigLoader::new(broken_paths)
+        .load()
+        .expect_err("malformed catalog must fail");
+    assert!(matches!(error, ConfigError::Parse { .. }));
+    assert_eq!(parse_error_path(&error), Some(broken_path.as_path()));
+    assert!(error
+        .to_string()
+        .contains(&broken_path.display().to_string()));
+}
+
+#[test]
+fn global_and_project_layers_merge_with_project_precedence() {
+    let fixture = Fixture::new();
+    fixture.write_global(
+        r#"
+default_model = "claude-sonnet-4-5"
+compaction_threshold = 0.70
+max_steps_per_turn = 30
+
+[agents.build]
+model = "claude-sonnet-4-5"
+
+[agents.plan]
+model = "claude-sonnet-4-5"
+
+[agents.explore]
+model = "claude-haiku-4-5"
+
+[permissions]
+read = { "**/.ssh/*" = "deny", "*" = "allow" }
+
+[mcp.servers.shared]
+transport = "stdio"
+command = "global-shared"
+args = ["--global"]
+env = { GLOBAL_ONLY = "1", OVERRIDDEN = "global" }
+enabled = true
+
+[mcp.servers.global_only]
+transport = "stdio"
+command = "global-only"
+"#,
+    );
+    fixture.write_project(
+        r#"
+default_model = "gpt-4.1"
+max_steps_per_turn = 12
+
+[agents.build]
+model = "gpt-4.1"
+
+[permissions]
+read = { "*" = "allow" }
+
+[mcp.servers.shared]
+command = "project-shared"
+args = ["--project"]
+env = { OVERRIDDEN = "project", PROJECT_ONLY = "1" }
+enabled = false
+
+[mcp.servers.project_http]
+transport = "streamable_http"
+url = "http://127.0.0.1:8080/mcp"
+headers = { Authorization = "Bearer test-token" }
+"#,
+    );
+
+    let loaded = fixture.load();
+    let config = &loaded.config;
+
+    // Scalars: project overrides only the keys it declares.
+    assert_eq!(config.default_model.as_deref(), Some("gpt-4.1"));
+    assert_eq!(config.compaction_threshold, 0.70);
+    assert_eq!(config.max_steps_per_turn, 12);
+
+    // Agents merge per field.
+    assert_eq!(config.agents.build.as_deref(), Some("gpt-4.1"));
+    assert_eq!(config.agents.plan.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(config.agents.explore.as_deref(), Some("claude-haiku-4-5"));
+    assert_eq!(config.model_id_for_mode(AgentMode::Build), Some("gpt-4.1"));
+    assert_eq!(
+        config.model_id_for_mode(AgentMode::Plan),
+        Some("claude-sonnet-4-5")
+    );
+    assert_eq!(
+        config.model_id_for_mode(AgentMode::Explore),
+        Some("claude-haiku-4-5")
+    );
+
+    let build = config
+        .resolve_mode_model(AgentMode::Build, &loaded.catalog)
+        .expect("resolve build model");
+    assert_eq!(build.model.id, "gpt-4.1");
+    assert_eq!(build.provider.id, "openai");
+    let plan = config
+        .resolve_mode_model(AgentMode::Plan, &loaded.catalog)
+        .expect("resolve plan model");
+    assert_eq!(plan.model.id, "claude-sonnet-4-5");
+    assert_eq!(plan.provider.id, "anthropic");
+    let explore = loaded
+        .resolve_mode_model(AgentMode::Explore)
+        .expect("resolve explore model");
+    assert_eq!(explore.model.id, "claude-haiku-4-5");
+    assert_eq!(explore.provider.id, "anthropic");
+
+    // Permission rules are additive, global first, with scopes tagged.
+    let rules = config.permission_rules();
+    assert_eq!(rules.len(), 3);
+    assert_eq!(
+        (
+            rules[0].action,
+            rules[0].pattern.as_str(),
+            rules[0].effect,
+            rules[0].scope
+        ),
+        (
+            PermissionAction::Read,
+            "*",
+            PermissionEffect::Allow,
+            PermissionScope::Global
+        )
+    );
+    assert_eq!(
+        (rules[1].pattern.as_str(), rules[1].effect, rules[1].scope),
+        ("**/.ssh/*", PermissionEffect::Deny, PermissionScope::Global)
+    );
+    assert_eq!(
+        (rules[2].pattern.as_str(), rules[2].effect, rules[2].scope),
+        ("*", PermissionEffect::Allow, PermissionScope::Project)
+    );
+
+    // MCP map: project overrides same-name fields, adds new servers, keeps others.
+    let names: Vec<&str> = config.mcp_servers.keys().map(String::as_str).collect();
+    assert_eq!(names, ["global_only", "project_http", "shared"]);
+    for (name, server) in &config.mcp_servers {
+        assert_eq!(&server.name, name, "name is filled from the map key");
+    }
+
+    let shared = config.mcp_server("shared").expect("shared server");
+    assert_eq!(shared.transport, McpTransport::Stdio);
+    assert_eq!(shared.command.as_deref(), Some("project-shared"));
+    assert_eq!(shared.args, ["--project"]);
+    assert_eq!(shared.env.get("GLOBAL_ONLY").map(String::as_str), Some("1"));
+    assert_eq!(
+        shared.env.get("OVERRIDDEN").map(String::as_str),
+        Some("project")
+    );
+    assert_eq!(
+        shared.env.get("PROJECT_ONLY").map(String::as_str),
+        Some("1")
+    );
+    assert!(!shared.enabled);
+
+    let global_only = config
+        .mcp_server("global_only")
+        .expect("global-only server");
+    assert_eq!(global_only.transport, McpTransport::Stdio);
+    assert_eq!(global_only.command.as_deref(), Some("global-only"));
+    assert!(global_only.args.is_empty());
+    assert!(global_only.enabled);
+
+    let http = config
+        .mcp_server("project_http")
+        .expect("project http server");
+    assert_eq!(http.transport, McpTransport::StreamableHttp);
+    assert_eq!(http.url.as_deref(), Some("http://127.0.0.1:8080/mcp"));
+    assert_eq!(http.command, None);
+    assert_eq!(
+        http.headers.get("Authorization").map(String::as_str),
+        Some("Bearer test-token")
+    );
+    assert!(http.enabled);
+
+    let enabled: Vec<&str> = config
+        .enabled_mcp_servers()
+        .map(|server| server.name.as_str())
+        .collect();
+    assert_eq!(enabled, ["global_only", "project_http"]);
+}
+
+#[test]
+fn project_agent_table_without_model_keeps_the_global_model() {
+    let fixture = Fixture::new();
+    fixture.write_global(
+        r#"
+[agents.build]
+model = "claude-sonnet-4-5"
+"#,
+    );
+    fixture.write_project(
+        r#"
+[agents.build]
+"#,
+    );
+    let loaded = fixture.load();
+    assert_eq!(
+        loaded.config.agents.build.as_deref(),
+        Some("claude-sonnet-4-5")
+    );
+}
+
+#[test]
+fn sample_permission_maps_evaluate_as_documented_against_permission_engine() {
+    let fixture = Fixture::new();
+    fixture.write_global(
+        r#"
+[permissions]
+edit = "ask"
+bash = { "git status*" = "allow", "git diff*" = "allow", "cargo test*" = "allow", "git push*" = "ask", "*" = "ask" }
+read = { "**/.env*" = "ask", "**/.ssh/*" = "deny", "*" = "allow" }
+"#,
+    );
+    let loaded = fixture.load();
+    let rules = &loaded.config.permissions;
+    assert!(rules
+        .iter()
+        .all(|rule| rule.scope == PermissionScope::Global));
+
+    // The bash alias maps to Shell.
+    let shell_patterns: Vec<&str> = rules
+        .iter()
+        .filter(|rule| rule.action == PermissionAction::Shell)
+        .map(|rule| rule.pattern.as_str())
+        .collect();
+    assert_eq!(
+        shell_patterns,
+        ["*", "git diff*", "git push*", "git status*", "cargo test*"]
+    );
+
+    let read_patterns: Vec<&str> = rules
+        .iter()
+        .filter(|rule| rule.action == PermissionAction::Read)
+        .map(|rule| rule.pattern.as_str())
+        .collect();
+    assert_eq!(read_patterns, ["*", "**/.env*", "**/.ssh/*"]);
+
+    let edit_rules: Vec<&PermissionRule> = rules
+        .iter()
+        .filter(|rule| rule.action == PermissionAction::Edit)
+        .collect();
+    assert_eq!(edit_rules.len(), 1);
+    assert_eq!(edit_rules[0].pattern, "*");
+    assert_eq!(edit_rules[0].effect, PermissionEffect::Ask);
+
+    let engine = engine(rules);
+    assert_eq!(
+        engine.evaluate(PermissionAction::Shell, "git status -s"),
+        PermissionEffect::Allow
+    );
+    assert_eq!(
+        engine.evaluate(PermissionAction::Shell, "git diff HEAD"),
+        PermissionEffect::Allow
+    );
+    assert_eq!(
+        engine.evaluate(PermissionAction::Shell, "cargo test --workspace"),
+        PermissionEffect::Allow
+    );
+    assert_eq!(
+        engine.evaluate(PermissionAction::Shell, "git push origin main"),
+        PermissionEffect::Ask
+    );
+    assert_eq!(
+        engine.evaluate(PermissionAction::Shell, "rm -rf /tmp/x"),
+        PermissionEffect::Ask
+    );
+
+    assert_eq!(
+        engine.evaluate(PermissionAction::Read, ".env.local"),
+        PermissionEffect::Ask
+    );
+    assert_eq!(
+        engine.evaluate(PermissionAction::Read, "config/.env.production"),
+        PermissionEffect::Ask
+    );
+    assert_eq!(
+        engine.evaluate(PermissionAction::Read, ".ssh/id_rsa"),
+        PermissionEffect::Deny
+    );
+    assert_eq!(
+        engine.evaluate(PermissionAction::Read, "home/.ssh/config"),
+        PermissionEffect::Deny
+    );
+    assert_eq!(
+        engine.evaluate(PermissionAction::Read, "src/main.rs"),
+        PermissionEffect::Allow
+    );
+    assert_eq!(
+        engine.evaluate(PermissionAction::Edit, "src/lib.rs"),
+        PermissionEffect::Ask
+    );
+    assert_eq!(
+        engine.evaluate(PermissionAction::Webfetch, "https://example.com"),
+        PermissionEffect::Ask
+    );
+}
+
+#[test]
+fn project_cannot_weaken_a_global_deny_but_can_override_global_ask() {
+    let fixture = Fixture::new();
+    fixture.write_global(
+        r#"
+[permissions]
+read = { "**/.ssh/*" = "deny", "**/.env*" = "ask", "*" = "allow" }
+edit = { "**/*.lock" = "ask", "*" = "allow" }
+"#,
+    );
+    fixture.write_project(
+        r#"
+[permissions]
+read = { "**/.ssh/*" = "allow", "*" = "allow" }
+edit = { "**/*.lock" = "allow" }
+"#,
+    );
+    let loaded = fixture.load();
+    let rules = &loaded.config.permissions;
+    let global_deny = rules
+        .iter()
+        .find(|rule| rule.pattern == "**/.ssh/*" && rule.scope == PermissionScope::Global)
+        .expect("global deny rule kept");
+    assert_eq!(global_deny.effect, PermissionEffect::Deny);
+    let project_allow = rules
+        .iter()
+        .find(|rule| rule.pattern == "**/.ssh/*" && rule.scope == PermissionScope::Project)
+        .expect("project allow rule kept");
+    assert_eq!(project_allow.effect, PermissionEffect::Allow);
+
+    let engine = engine(rules);
+    // The explicit global Deny wins even though a project Allow matches later.
+    assert_eq!(
+        engine.evaluate(PermissionAction::Read, ".ssh/id_rsa"),
+        PermissionEffect::Deny
+    );
+    assert_eq!(
+        engine.evaluate(PermissionAction::Read, "home/.ssh/config"),
+        PermissionEffect::Deny
+    );
+    assert_eq!(
+        engine.evaluate(PermissionAction::Read, "src/main.rs"),
+        PermissionEffect::Allow
+    );
+    // Project rules may override a global Ask (that is not a Deny).
+    assert_eq!(
+        engine.evaluate(PermissionAction::Read, ".env.local"),
+        PermissionEffect::Allow
+    );
+    assert_eq!(
+        engine.evaluate(PermissionAction::Edit, "Cargo.lock"),
+        PermissionEffect::Allow
+    );
+    assert_eq!(
+        engine.evaluate(PermissionAction::Edit, "src/lib.rs"),
+        PermissionEffect::Allow
+    );
+}
+
+#[test]
+fn permission_rules_sort_by_specificity_regardless_of_declaration_order() {
+    let fixture = Fixture::new();
+    // Catch-all declared first: the specificity sort still puts it before the
+    // more specific glob so last-match-wins lets "git status*" win.
+    fixture.write_global(
+        r#"
+[permissions]
+bash = { "*" = "ask", "git status*" = "allow" }
+"#,
+    );
+    let loaded = fixture.load();
+    let engine = engine(&loaded.config.permissions);
+    assert_eq!(
+        engine.evaluate(PermissionAction::Shell, "git status -s"),
+        PermissionEffect::Allow
+    );
+    assert_eq!(
+        engine.evaluate(PermissionAction::Shell, "git push origin main"),
+        PermissionEffect::Ask
+    );
+}
+
+#[test]
+fn invalid_permission_maps_are_typed_errors_with_the_offending_path() {
+    let fixture = Fixture::new();
+    let cases = [
+        (
+            "[permissions]\nfoo = \"allow\"\n",
+            "unknown permission action `foo`",
+        ),
+        (
+            "[permissions]\nread = \"maybe\"\n",
+            "invalid effect `maybe`",
+        ),
+        (
+            "[permissions]\nread = { \"*.md\" = \"allow\", \"*\" = \"maybe\" }\n",
+            "invalid effect `maybe`",
+        ),
+        (
+            "[permissions]\nedit = 7\n",
+            "must be a string effect or a table of glob patterns to effects",
+        ),
+        (
+            "[permissions]\nread = { \"*.md\" = 7 }\n",
+            "must be a string effect (`allow`, `ask` or `deny`)",
+        ),
+    ];
+    for (source, expected_message) in cases {
+        fixture.write_global(source);
+        let error = fixture
+            .load_result()
+            .expect_err("invalid permission config");
+        assert!(
+            matches!(error, ConfigError::Invalid { .. }),
+            "source: {source}"
+        );
+        assert_eq!(
+            parse_error_path(&error),
+            Some(fixture.paths.global_config.as_path())
+        );
+        assert!(
+            error.to_string().contains(expected_message),
+            "expected `{expected_message}` in: {error}"
+        );
+    }
+}
+
+#[test]
+fn malformed_toml_reports_a_parse_error_with_the_offending_path() {
+    let fixture = Fixture::new();
+    fixture.write_global("default_model = \"unterminated\n");
+    let error = fixture.load_result().expect_err("malformed global toml");
+    assert!(matches!(error, ConfigError::Parse { .. }));
+    assert_eq!(
+        parse_error_path(&error),
+        Some(fixture.paths.global_config.as_path())
+    );
+    let rendered = error.to_string();
+    assert!(rendered.contains("failed to parse"));
+    assert!(rendered.contains(&fixture.paths.global_config.display().to_string()));
+
+    fixture.write_global("max_steps_per_turn = \"many\"\n");
+    let error = fixture.load_result().expect_err("wrong scalar type");
+    assert!(matches!(error, ConfigError::Parse { .. }));
+    assert_eq!(
+        parse_error_path(&error),
+        Some(fixture.paths.global_config.as_path())
+    );
+
+    fixture.write_global("");
+    fixture.write_project("default_model = [\n");
+    let error = fixture.load_result().expect_err("malformed project toml");
+    assert!(matches!(error, ConfigError::Parse { .. }));
+    assert_eq!(
+        parse_error_path(&error),
+        Some(fixture.paths.project_config.as_path())
+    );
+}
+
+#[test]
+fn invalid_scalar_values_are_reported_with_the_offending_path() {
+    let fixture = Fixture::new();
+    let cases = [
+        (
+            "compaction_threshold = 1.5\n",
+            "`compaction_threshold` must be a finite number between 0.0 and 1.0",
+        ),
+        (
+            "compaction_threshold = -0.1\n",
+            "`compaction_threshold` must be a finite number between 0.0 and 1.0",
+        ),
+        (
+            "compaction_threshold = nan\n",
+            "`compaction_threshold` must be a finite number between 0.0 and 1.0",
+        ),
+        (
+            "default_model = \"   \"\n",
+            "`default_model` must not be empty",
+        ),
+        (
+            "[agents.build]\nmodel = \"\"\n",
+            "`[agents.build] model` must not be empty",
+        ),
+    ];
+    for (source, expected_message) in cases {
+        fixture.write_global(source);
+        let error = fixture.load_result().expect_err("invalid scalar");
+        assert!(
+            matches!(error, ConfigError::Invalid { .. }),
+            "source: {source}"
+        );
+        assert_eq!(
+            parse_error_path(&error),
+            Some(fixture.paths.global_config.as_path())
+        );
+        assert!(
+            error.to_string().contains(expected_message),
+            "expected `{expected_message}` in: {error}"
+        );
+    }
+
+    // Boundaries and valid agent tables load fine.
+    fixture.write_global(
+        "compaction_threshold = 1.0\nmax_steps_per_turn = 0\n[agents.plan]\nmodel = \"  claude-haiku-4-5  \"\n",
+    );
+    let loaded = fixture.load();
+    assert_eq!(loaded.config.compaction_threshold, 1.0);
+    assert_eq!(loaded.config.max_steps_per_turn, 0);
+    assert_eq!(
+        loaded.config.agents.plan.as_deref(),
+        Some("claude-haiku-4-5")
+    );
+}
+
+#[test]
+fn unknown_keys_and_unknown_agent_names_are_ignored() {
+    let fixture = Fixture::new();
+    fixture.write_global(
+        r#"
+default_model = "claude-sonnet-4-5"
+future_setting = 123
+
+[future_table]
+a = 1
+
+[agents.build]
+model = "claude-sonnet-4-5"
+extra = "ignored"
+
+[agents.future_agent]
+model = "whatever"
+"#,
+    );
+    let loaded = fixture.load();
+    assert_eq!(
+        loaded.config.default_model.as_deref(),
+        Some("claude-sonnet-4-5")
+    );
+    assert_eq!(
+        loaded.config.agents.build.as_deref(),
+        Some("claude-sonnet-4-5")
+    );
+    assert_eq!(loaded.config.agents.plan, None);
+    assert_eq!(loaded.config.agents.explore, None);
+}
+
+#[test]
+fn mcp_servers_require_transport_and_accept_the_http_alias() {
+    let fixture = Fixture::new();
+    fixture.write_global(
+        r#"
+[mcp.servers.broken]
+command = "missing-transport"
+"#,
+    );
+    let error = fixture.load_result().expect_err("missing transport");
+    assert!(matches!(error, ConfigError::Invalid { .. }));
+    assert_eq!(
+        parse_error_path(&error),
+        Some(fixture.paths.global_config.as_path())
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("[mcp.servers.broken]"),
+        "message: {message}"
+    );
+    assert!(message.contains("transport"), "message: {message}");
+
+    fixture.write_global(
+        r#"
+[mcp.servers.remote]
+transport = "http"
+url = "http://127.0.0.1:7777/mcp"
+"#,
+    );
+    let loaded = fixture.load();
+    let remote = loaded.config.mcp_server("remote").expect("remote server");
+    assert_eq!(remote.transport, McpTransport::StreamableHttp);
+    assert_eq!(remote.url.as_deref(), Some("http://127.0.0.1:7777/mcp"));
+    assert!(remote.enabled);
+
+    fixture.write_global(
+        r#"
+[mcp.servers.remote]
+transport = "carrier-pigeon"
+"#,
+    );
+    let error = fixture.load_result().expect_err("unknown transport");
+    assert!(matches!(error, ConfigError::Parse { .. }));
+    assert_eq!(
+        parse_error_path(&error),
+        Some(fixture.paths.global_config.as_path())
+    );
+
+    fixture.write_global(
+        r#"
+[mcp.servers.""]
+transport = "stdio"
+command = "x"
+"#,
+    );
+    let error = fixture.load_result().expect_err("empty server name");
+    assert!(matches!(error, ConfigError::Invalid { .. }));
+    assert!(error
+        .to_string()
+        .contains("MCP server names must not be empty"));
+}
+
+#[test]
+fn project_partial_mcp_override_inherits_global_fields_and_fills_the_name() {
+    let fixture = Fixture::new();
+    fixture.write_global(
+        r#"
+[mcp.servers.docs]
+name = "ignored-name"
+transport = "stdio"
+command = "docs-server"
+args = ["--stdio"]
+cwd = "/tmp/docs"
+"#,
+    );
+    fixture.write_project(
+        r#"
+[mcp.servers.docs]
+enabled = false
+"#,
+    );
+    let loaded = fixture.load();
+    let docs = loaded.config.mcp_server("docs").expect("docs server");
+    assert_eq!(docs.name, "docs", "loader fills name from the map key");
+    assert_eq!(docs.transport, McpTransport::Stdio);
+    assert_eq!(docs.command.as_deref(), Some("docs-server"));
+    assert_eq!(docs.args, ["--stdio"]);
+    assert_eq!(docs.cwd.as_deref(), Some("/tmp/docs"));
+    assert!(!docs.enabled);
+}
+
+#[test]
+fn model_lookup_falls_back_to_default_model_and_reports_typed_errors() {
+    let fixture = Fixture::new();
+    fixture.write_global(
+        r#"
+default_model = "claude-sonnet-4-5"
+
+[agents.explore]
+model = "claude-haiku-4-5"
+"#,
+    );
+    let loaded = fixture.load();
+
+    assert_eq!(
+        loaded.config.model_id_for_mode(AgentMode::Build),
+        Some("claude-sonnet-4-5")
+    );
+    assert_eq!(
+        loaded.config.model_id_for_mode(AgentMode::Plan),
+        Some("claude-sonnet-4-5")
+    );
+    assert_eq!(
+        loaded.config.model_id_for_mode(AgentMode::Explore),
+        Some("claude-haiku-4-5")
+    );
+    assert_eq!(loaded.config.agents.for_mode(AgentMode::Build), None);
+
+    let build = loaded
+        .resolve_mode_model(AgentMode::Build)
+        .expect("build model");
+    assert_eq!(build.model.id, "claude-sonnet-4-5");
+    assert_eq!(build.provider.id, "anthropic");
+    let explore = loaded
+        .resolve_mode_model(AgentMode::Explore)
+        .expect("explore model");
+    assert_eq!(explore.model.id, "claude-haiku-4-5");
+    assert_eq!(explore.provider.id, "anthropic");
+
+    let explicit = loaded.resolve_model("gpt-4.1").expect("explicit model");
+    assert_eq!(explicit.model.id, "gpt-4.1");
+    assert_eq!(explicit.provider.id, "openai");
+
+    let unknown = loaded
+        .resolve_model("no-such-model")
+        .expect_err("unknown model");
+    assert!(matches!(&unknown, ConfigError::UnknownModel { model } if model == "no-such-model"));
+    assert!(unknown
+        .to_string()
+        .contains("unknown model `no-such-model`"));
+
+    // No default model and no agent model: typed error with actionable text.
+    let empty = Fixture::new();
+    let empty_loaded = empty.load();
+    let missing = empty_loaded
+        .resolve_mode_model(AgentMode::Build)
+        .expect_err("no model configured");
+    assert!(matches!(
+        missing,
+        ConfigError::NoModelConfigured {
+            mode: AgentMode::Build
+        }
+    ));
+    assert!(missing
+        .to_string()
+        .contains("no model configured for `build` mode"));
+    assert!(missing.to_string().contains("default_model"));
+}
+
+#[test]
+fn model_referencing_a_missing_provider_reports_unknown_provider() {
+    let fixture = Fixture::new();
+    let catalog_path = fixture.dir.path().join("orphan-models.toml");
+    write_file(
+        &catalog_path,
+        r#"
+[[models]]
+id = "orphan"
+provider = "missing-provider"
+context_window = 1000
+max_output = 100
+"#,
+    );
+    fixture.write_global("default_model = \"orphan\"\n");
+    let paths = fixture.paths.clone().with_model_catalog(&catalog_path);
+    let loaded = ConfigLoader::new(paths).load().expect("load with catalog");
+    let error = loaded
+        .resolve_mode_model(AgentMode::Build)
+        .expect_err("missing provider");
+    assert!(
+        matches!(error, ConfigError::UnknownProvider { ref provider } if provider == "missing-provider")
+    );
+    assert!(error
+        .to_string()
+        .contains("unknown provider `missing-provider`"));
+}
+
+#[test]
+fn loader_can_reload_after_files_change() {
+    let fixture = Fixture::new();
+    fixture.write_global("default_model = \"claude-sonnet-4-5\"\n");
+    let loader = fixture.loader();
+    assert_eq!(
+        loader
+            .load()
+            .expect("first load")
+            .config
+            .default_model
+            .as_deref(),
+        Some("claude-sonnet-4-5")
+    );
+    fixture.write_global("default_model = \"gpt-4.1\"\n");
+    assert_eq!(
+        loader
+            .load()
+            .expect("second load")
+            .config
+            .default_model
+            .as_deref(),
+        Some("gpt-4.1")
+    );
+}

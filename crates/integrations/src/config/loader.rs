@@ -1,0 +1,182 @@
+//! `ConfigLoader`, `LoadedConfig` and the top-level [`load`] entry point.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use opencode_core::{AgentMode, ModelCatalog};
+
+use super::auth::AuthStore;
+use super::commands::{load_commands, CommandDefinition};
+use super::error::ConfigError;
+use super::instructions::{load_instructions_for, Instructions};
+use super::model::{catalog_for, resolve_model, ResolvedModel};
+use super::paths::ConfigPaths;
+use super::prompt::{load_system_prompt, SystemPrompt};
+use super::settings::{load_config, Config};
+use super::skills::{load_skills, SkillDefinition};
+
+/// Everything loaded for one workspace by [`ConfigLoader::load`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedConfig {
+    /// Effective merged config (global layer + project layer).
+    pub config: Config,
+    /// Parsed model catalog: the bundled `config/models.toml` unless
+    /// [`ConfigPaths::model_catalog`] points at an external file.
+    pub catalog: ModelCatalog,
+    /// Paths the loader read from.
+    pub paths: ConfigPaths,
+    /// Layered `AGENTS.md` instructions (global first, then project root and
+    /// nested working-directory ancestors).
+    pub instructions: Instructions,
+    /// Slash commands keyed by command name; project entries override global
+    /// entries with the same name.
+    pub commands: BTreeMap<String, CommandDefinition>,
+    /// Skills keyed by skill id (directory name); project entries override
+    /// global entries with the same id.
+    pub skills: BTreeMap<String, SkillDefinition>,
+    /// Effective system prompt (project override > global override > bundled).
+    pub system_prompt: SystemPrompt,
+}
+
+impl LoadedConfig {
+    /// An [`AuthStore`] bound to [`ConfigPaths::auth_file`].
+    pub fn auth_store(&self) -> AuthStore {
+        self.paths.auth_store()
+    }
+
+    /// Resolve a model and provider by explicit model id.
+    pub fn resolve_model(&self, model_id: &str) -> Result<ResolvedModel<'_>, ConfigError> {
+        resolve_model(&self.catalog, model_id)
+    }
+
+    /// Resolve the model and provider configured for `mode`.
+    pub fn resolve_mode_model(&self, mode: AgentMode) -> Result<ResolvedModel<'_>, ConfigError> {
+        self.config.resolve_mode_model(mode, &self.catalog)
+    }
+
+    /// Resolve the API key for `provider_id` using the process environment then
+    /// `auth.toml` (and the opt-in keychain, which is off by default).
+    pub fn resolve_api_key_for_provider(&self, provider_id: &str) -> Result<String, ConfigError> {
+        self.auth_store()
+            .resolve_provider_key(&self.catalog, provider_id)
+    }
+
+    /// Injected-environment variant of [`Self::resolve_api_key_for_provider`].
+    pub fn resolve_api_key_for_provider_with_env<F>(
+        &self,
+        provider_id: &str,
+        env: F,
+    ) -> Result<String, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        self.auth_store()
+            .resolve_provider_key_with_env(&self.catalog, provider_id, env)
+    }
+
+    /// Resolve the API key for the provider configured for `mode` using the
+    /// process environment then `auth.toml`.
+    pub fn resolve_api_key_for_mode(&self, mode: AgentMode) -> Result<String, ConfigError> {
+        let provider_id = self.resolve_mode_model(mode)?.provider.id.clone();
+        self.resolve_api_key_for_provider(&provider_id)
+    }
+
+    /// Injected-environment variant of [`Self::resolve_api_key_for_mode`].
+    pub fn resolve_api_key_for_mode_with_env<F>(
+        &self,
+        mode: AgentMode,
+        env: F,
+    ) -> Result<String, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let provider_id = self.resolve_mode_model(mode)?.provider.id.clone();
+        self.resolve_api_key_for_provider_with_env(&provider_id, env)
+    }
+
+    /// Look up one loaded command by name.
+    pub fn command(&self, name: &str) -> Option<&CommandDefinition> {
+        self.commands.get(name)
+    }
+
+    /// Look up one loaded skill by id.
+    pub fn skill(&self, id: &str) -> Option<&SkillDefinition> {
+        self.skills.get(id)
+    }
+}
+
+/// Loads the complete configuration bundle for one workspace.
+///
+/// The loader holds no cache: every [`load`](Self::load) re-reads all files, so
+/// callers can reload after editing config, instructions, commands or skills.
+#[derive(Debug, Clone)]
+pub struct ConfigLoader {
+    paths: ConfigPaths,
+}
+
+impl ConfigLoader {
+    /// Create a loader for explicit paths (for example
+    /// [`ConfigPaths::from_roots`] or [`ConfigPaths::from_env`]).
+    pub fn new(paths: ConfigPaths) -> Self {
+        Self { paths }
+    }
+
+    /// The paths this loader reads from.
+    pub fn paths(&self) -> &ConfigPaths {
+        &self.paths
+    }
+
+    /// Load everything using `paths.workspace_root` as the working directory for
+    /// nested `AGENTS.md` layering.
+    pub fn load(&self) -> Result<LoadedConfig, ConfigError> {
+        self.load_with_working_dir(&self.paths.workspace_root)
+    }
+
+    /// Like [`load`](Self::load), but layers nested `AGENTS.md` ancestors from
+    /// the workspace root down to `working_dir`.
+    pub fn load_with_working_dir(
+        &self,
+        working_dir: impl AsRef<Path>,
+    ) -> Result<LoadedConfig, ConfigError> {
+        let paths = &self.paths;
+        let config = load_config(paths)?;
+        let catalog = catalog_for(paths)?;
+        let instructions = load_instructions_for(paths, working_dir.as_ref())?;
+        let commands = load_commands(paths)?;
+        let skills = load_skills(paths)?;
+        let system_prompt = load_system_prompt(paths)?;
+        Ok(LoadedConfig {
+            config,
+            catalog,
+            paths: paths.clone(),
+            instructions,
+            commands,
+            skills,
+            system_prompt,
+        })
+    }
+}
+
+/// Load configuration for `workspace_root` using environment-resolved paths.
+///
+/// Resolves [`ConfigPaths::from_env`] and runs [`ConfigLoader::load`]. Global
+/// config comes from `$XDG_CONFIG_HOME/opencode-rs` (default
+/// `~/.config/opencode-rs`) on Unix or `%APPDATA%\opencode-rs` on Windows; the
+/// auth file from `$XDG_DATA_HOME/opencode-rs/auth.toml` (default
+/// `~/.local/share/opencode-rs/auth.toml`) on Unix or
+/// `%LOCALAPPDATA%\opencode-rs\auth.toml` on Windows. Tests should use
+/// [`ConfigPaths::from_roots`] plus [`ConfigLoader`] instead.
+pub fn load(workspace_root: impl AsRef<Path>) -> Result<LoadedConfig, ConfigError> {
+    let paths = ConfigPaths::from_env(workspace_root)?;
+    ConfigLoader::new(paths).load()
+}
+
+/// Load configuration for `workspace_root` with a separate `working_dir` for
+/// nested `AGENTS.md` layering.
+pub fn load_with_working_dir(
+    workspace_root: impl AsRef<Path>,
+    working_dir: impl AsRef<Path>,
+) -> Result<LoadedConfig, ConfigError> {
+    let paths = ConfigPaths::from_env(workspace_root)?;
+    ConfigLoader::new(paths).load_with_working_dir(working_dir)
+}

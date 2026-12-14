@@ -1,0 +1,105 @@
+//! Typed errors for the config, auth and instructions loaders.
+
+use std::path::PathBuf;
+
+use opencode_core::AgentMode;
+use thiserror::Error;
+
+/// Error returned by the config, auth and instructions loaders.
+///
+/// Every I/O, parse and validation error embeds the offending path so CLI/TUI
+/// surfaces can show an actionable message (for example
+/// `failed to parse \`/home/me/.config/opencode-rs/config.toml\`: ...`).
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// Reading a config, auth, prompt or `.opencode/` file failed.
+    #[error("failed to read `{}`: {source}", path.display())]
+    Read {
+        /// File or directory that could not be read.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Writing a config or auth file failed.
+    #[error("failed to write `{}`: {source}", path.display())]
+    Write {
+        /// File or directory that could not be written.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A TOML config/auth file or a Markdown frontmatter block is malformed.
+    #[error("failed to parse `{}`: {message}", path.display())]
+    Parse {
+        /// Offending file (or a descriptive placeholder for non-file sources).
+        path: PathBuf,
+        /// Parser diagnostic, including line/column information when available.
+        message: String,
+    },
+    /// A parsed config value is invalid (unknown permission action, effect or
+    /// threshold out of range, missing transport, ...).
+    #[error("invalid value in `{}`: {message}", path.display())]
+    Invalid {
+        /// Offending file.
+        path: PathBuf,
+        /// What is wrong and how to fix it.
+        message: String,
+    },
+    /// Serializing a config/auth document failed.
+    #[error("failed to serialize `{}`: {message}", path.display())]
+    Serialize {
+        /// Destination file.
+        path: PathBuf,
+        /// Serializer diagnostic.
+        message: String,
+    },
+    /// The process environment does not define a config/data/home directory.
+    #[error("could not resolve default config paths: {0}")]
+    Environment(String),
+    /// No API key is available for a provider.
+    #[error(transparent)]
+    MissingApiKey(#[from] MissingApiKey),
+    /// No model is configured for the requested mode.
+    #[error(
+        "no model configured for `{mode}` mode: set `default_model` or `[agents.{mode}] model` in `config.toml`/`opencode.toml`"
+    )]
+    NoModelConfigured {
+        /// Mode whose model was requested.
+        mode: AgentMode,
+    },
+    /// A configured model id is not present in the model catalog.
+    #[error("unknown model `{model}`: not present in the model catalog")]
+    UnknownModel {
+        /// Requested model id.
+        model: String,
+    },
+    /// A model refers to a provider that is not present in the model catalog.
+    #[error("unknown provider `{provider}`: not present in the model catalog")]
+    UnknownProvider {
+        /// Provider id.
+        provider: String,
+    },
+}
+
+/// Typed "no API key available" error.
+///
+/// Returned (wrapped in [`ConfigError::MissingApiKey`]) after the provider's
+/// environment variable, the auth file and any explicitly enabled keychain
+/// lookup all miss. The `Display` message tells the user exactly which
+/// environment variable to set or which command to run:
+/// `opencode-rs auth set <provider>`.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error(
+    "no API key found for provider `{provider_id}`: set the `{env_var}` environment variable or run `opencode-rs auth set {provider_id}` (credentials file: {})",
+    auth_path.display()
+)]
+pub struct MissingApiKey {
+    /// Provider id whose key is missing (for example `anthropic`).
+    pub provider_id: String,
+    /// Environment variable named by the provider's `api_key_env` catalog field.
+    pub env_var: String,
+    /// Auth file path that would satisfy the lookup.
+    pub auth_path: PathBuf,
+}

@@ -1,0 +1,212 @@
+//! Minimal flat frontmatter parser shared by the command and skill loaders.
+//!
+//! Only the "simple frontmatter" described by the config contract is
+//! supported: an optional block delimited by `---` lines at the very start of
+//! the file, containing flat `key: value` lines. Values may be unquoted,
+//! double-quoted (with `\n`, `\t`, `\r`, `\"` and `\\` escapes) or
+//! single-quoted (`''` escapes a single quote). Nested YAML/TOML structures are
+//! rejected with a readable error; every other malformed frontmatter block is
+//! also a typed [`super::ConfigError::Parse`] error carrying the file path.
+
+/// Parsed Markdown document: flat frontmatter entries plus the trimmed body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Document {
+    /// Frontmatter entries in declaration order (duplicates allowed; the last
+    /// one wins on lookup).
+    pub(crate) frontmatter: Vec<(String, String)>,
+    /// Markdown body after the frontmatter block, with surrounding whitespace
+    /// trimmed. Equals the whole (trimmed) file when there is no frontmatter.
+    pub(crate) body: String,
+}
+
+impl Document {
+    /// Look up a frontmatter value by exact key; the last duplicate wins.
+    pub(crate) fn get(&self, key: &str) -> Option<&str> {
+        self.frontmatter
+            .iter()
+            .rev()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Look up the first present key among `keys` (used for kebab/snake aliases).
+    pub(crate) fn get_any(&self, keys: &[&str]) -> Option<&str> {
+        keys.iter().find_map(|key| self.get(key))
+    }
+}
+
+/// Parse a Markdown document with optional simple `---` frontmatter.
+pub(crate) fn parse(source: &str) -> Result<Document, String> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+
+    let Some(newline) = source.find('\n') else {
+        return Ok(Document {
+            frontmatter: Vec::new(),
+            body: source.trim().to_owned(),
+        });
+    };
+    let first_line = &source[..newline];
+    if first_line.trim_end() != "---" {
+        return Ok(Document {
+            frontmatter: Vec::new(),
+            body: source.trim().to_owned(),
+        });
+    }
+
+    let rest = &source[newline + 1..];
+    let mut consumed = 0usize;
+    let mut closing = None;
+    for line in rest.split_inclusive('\n') {
+        let content_line = line.trim_end_matches(['\r', '\n']);
+        if content_line.trim_end() == "---" {
+            closing = Some((consumed, consumed + line.len()));
+            break;
+        }
+        consumed += line.len();
+    }
+    let Some((frontmatter_end, body_start)) = closing else {
+        return Err(
+            "unterminated frontmatter: expected a closing `---` line at the start of the file"
+                .to_owned(),
+        );
+    };
+
+    let frontmatter_source = &rest[..frontmatter_end];
+    let body = rest[body_start..].trim().to_owned();
+    let mut frontmatter = Vec::new();
+    for (index, raw_line) in frontmatter_source.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, raw_value)) = line.split_once(':') else {
+            return Err(format!(
+                "frontmatter line {}: expected `key: value`, found `{line}`",
+                index + 1
+            ));
+        };
+        let key = key.trim();
+        if key.is_empty()
+            || !key.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            })
+        {
+            return Err(format!(
+                "frontmatter line {}: invalid key `{key}`",
+                index + 1
+            ));
+        }
+        let value = parse_value(raw_value.trim())
+            .map_err(|message| format!("frontmatter `{key}`: {message}"))?;
+        frontmatter.push((key.to_owned(), value));
+    }
+
+    Ok(Document { frontmatter, body })
+}
+
+fn parse_value(value: &str) -> Result<String, String> {
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    if let Some(inner) = value.strip_prefix('"') {
+        let Some(inner) = inner.strip_suffix('"') else {
+            return Err("unterminated double-quoted value".to_owned());
+        };
+        return unescape_double_quoted(inner);
+    }
+    if let Some(inner) = value.strip_prefix('\'') {
+        let Some(inner) = inner.strip_suffix('\'') else {
+            return Err("unterminated single-quoted value".to_owned());
+        };
+        return Ok(inner.replace("''", "'"));
+    }
+    match value.chars().next() {
+        Some('[' | '{') => Err(
+            "nested collections are not supported in simple frontmatter; use a flat `key: value` line"
+                .to_owned(),
+        ),
+        _ => Ok(value.to_owned()),
+    }
+}
+
+fn unescape_double_quoted(inner: &str) -> Result<String, String> {
+    let mut output = String::with_capacity(inner.len());
+    let mut characters = inner.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            output.push(character);
+            continue;
+        }
+        let Some(escaped) = characters.next() else {
+            return Err("trailing escape in double-quoted value".to_owned());
+        };
+        match escaped {
+            'n' => output.push('\n'),
+            't' => output.push('\t'),
+            'r' => output.push('\r'),
+            '"' => output.push('"'),
+            '\\' => output.push('\\'),
+            other => {
+                return Err(format!(
+                    "unsupported escape `\\{other}` in double-quoted value"
+                ))
+            }
+        }
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_flat_frontmatter_and_trims_body() {
+        let document =
+            parse("---\ndescription: Review code\nargument-hint: \"<file>\"\n---\n\nBody line\n")
+                .expect("parse document");
+        assert_eq!(document.get("description"), Some("Review code"));
+        assert_eq!(document.get("argument-hint"), Some("<file>"));
+        assert_eq!(document.body, "Body line");
+    }
+
+    #[test]
+    fn no_frontmatter_uses_whole_content() {
+        let document = parse("\nJust a body\n").expect("parse document");
+        assert!(document.frontmatter.is_empty());
+        assert_eq!(document.body, "Just a body");
+    }
+
+    #[test]
+    fn rejects_unterminated_and_malformed_frontmatter() {
+        assert!(parse("---\ndescription: x\n").is_err());
+        let error = parse("---\nnot a key value\n---\nbody").expect_err("malformed line");
+        assert!(error.contains("expected `key: value`"));
+        let error = parse("---\ndescription: \"unterminated\n---\nbody").expect_err("bad quote");
+        assert!(error.contains("unterminated double-quoted value"));
+    }
+
+    #[test]
+    fn parses_quotes_and_escapes() {
+        let document = parse("---\na: \"line\\nnext\"\nb: 'it''s'\nc: plain: value\nd:\n---\nbody")
+            .expect("parse document");
+        assert_eq!(document.get("a"), Some("line\nnext"));
+        assert_eq!(document.get("b"), Some("it's"));
+        assert_eq!(document.get("c"), Some("plain: value"));
+        assert_eq!(document.get("d"), Some(""));
+    }
+
+    #[test]
+    fn crlf_and_bom_are_accepted() {
+        let document =
+            parse("\u{feff}---\r\ndescription: x\r\n---\r\nbody\r\n").expect("parse crlf document");
+        assert_eq!(document.get("description"), Some("x"));
+        assert_eq!(document.body, "body");
+    }
+
+    #[test]
+    fn last_duplicate_wins() {
+        let document = parse("---\nname: one\nname: two\n---\nbody").expect("parse document");
+        assert_eq!(document.get("name"), Some("two"));
+    }
+}
