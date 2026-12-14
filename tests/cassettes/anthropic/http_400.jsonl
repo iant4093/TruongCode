@@ -1,0 +1,1 @@
+{"status":400,"headers":{},"sse_frames":["{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages: At least one message is required\"}}"]}

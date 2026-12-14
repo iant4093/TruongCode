@@ -1,1 +1,1451 @@
 //! Anthropic Messages API streaming adapter (owned by T1.A1).
+//!
+//! [`AnthropicProvider`] speaks the native Anthropic Messages API over SSE:
+//!
+//! * converts [`CompletionRequest`] history into Anthropic `system` / `messages` / `tools`
+//!   payloads, merges adjacent same-role messages and preserves extended-thinking signatures
+//!   verbatim;
+//! * applies caller-supplied prompt-cache breakpoints as `"cache_control": { "type": "ephemeral" }`;
+//! * maps the SSE event stream into [`StreamChunk`]s, aggregating usage into a final `Usage`
+//!   before the single terminal `Done`;
+//! * retries retryable HTTP failures (429/500/502/503/529) and transport failures before the
+//!   first chunk with exponential backoff plus jitter, honoring numeric `Retry-After` headers,
+//!   and never retries once any chunk has been yielded.
+//!
+//! Empty `system_prompt` and empty `tools` lists are omitted from the wire body, and
+//! `temperature` / `thinking` are only sent when the request sets them.
+//!
+//! # Extended thinking mapping
+//!
+//! `reasoning_effort` maps deterministically to an Anthropic `thinking.budget_tokens`:
+//! `Minimal` = 1024, `Low` = 2048, `Medium` = 4096, `High` = 8192. The budget is clamped to
+//! `max_tokens - 1` so it is always strictly below `max_tokens`. When `max_tokens` is too small
+//! to host the Anthropic minimum budget (1024), the request fails with
+//! [`ProviderError::Unsupported`] instead of sending an invalid payload. Requests that enable
+//! thinking (or replay thinking blocks) carry the `interleaved-thinking-2025-05-14` beta header.
+//!
+//! # Prompt-cache breakpoints
+//!
+//! Exactly the breakpoints in [`CompletionRequest::prompt_cache_breakpoints`] are applied:
+//! `SystemPrompt` targets the last (and only) top-level `system` text block, `Tool { index }`
+//! targets that entry of `tools`, and `Message { message_id, part_index }` targets the converted
+//! block produced by `Message::parts[part_index]` of the message with that id. Out-of-range
+//! indices and unknown message ids are ignored; no markers are invented when the list is empty.
+//! `MessagePart::StepMeta` parts are orchestration telemetry, produce no block and are omitted.
+//!
+//! # Retry policy
+//!
+//! Production defaults live in [`RetryPolicy::default`]: up to 3 retries with exponential backoff
+//! from 500 ms (capped at 8 s) plus jitter, honoring `Retry-After` (capped at 15 minutes). Tests
+//! shrink every delay through [`AnthropicProvider::with_retry_policy`].
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::pin::Pin;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use eventsource_stream::{Event, EventStreamError, Eventsource};
+use futures::{Stream, StreamExt};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use opencode_core::message::{Message, MessagePart, Role, TokenUsage};
+use opencode_core::provider::{
+    CompletionRequest, PromptCacheBreakpoint, Provider, ProviderError, ProviderStream,
+    ReasoningEffort, StreamChunk,
+};
+
+/// Value of the `anthropic-version` header.
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+/// Path appended to the configured base URL.
+const MESSAGES_PATH: &str = "/v1/messages";
+/// Beta flag required for interleaved / extended thinking.
+const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
+/// Anthropic's minimum `thinking.budget_tokens`.
+const MIN_THINKING_BUDGET: u32 = 1024;
+/// How much of an error response body is read before giving up on the rest.
+const MAX_ERROR_EXCERPT_BYTES: usize = 2048;
+/// Upper bound for a human-readable error message excerpt.
+const MAX_ERROR_MESSAGE_CHARS: usize = 512;
+/// Placeholder used when redacting the API key from an error message.
+const REDACTED: &str = "[redacted]";
+
+/// Connection settings for [`AnthropicProvider`].
+#[derive(Clone)]
+pub struct AnthropicConfig {
+    /// Base URL of the Anthropic-compatible endpoint (for example `https://api.anthropic.com`).
+    /// A trailing `/` is ignored; the adapter posts to `{base_url}/v1/messages`.
+    pub base_url: String,
+    /// API key sent in the `x-api-key` header. Never written to logs or error messages.
+    pub api_key: String,
+}
+
+impl AnthropicConfig {
+    /// Convenience constructor for the two required fields.
+    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            api_key: api_key.into(),
+        }
+    }
+}
+
+impl fmt::Debug for AnthropicConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AnthropicConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &REDACTED)
+            .finish()
+    }
+}
+
+/// Retry/backoff configuration for [`AnthropicProvider`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Maximum number of retries after the first attempt (3 means 4 attempts in total).
+    pub max_retries: u32,
+    /// Base delay of the exponential backoff; retry `n` waits `base_delay * 2^n` plus jitter.
+    pub base_delay: Duration,
+    /// Upper bound for the locally computed exponential backoff (jitter included).
+    pub max_delay: Duration,
+    /// Upper bound applied to a server-supplied `Retry-After` delay.
+    pub max_retry_after: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 3,
+            base_delay: Duration::from_millis(500),
+            max_delay: Duration::from_secs(8),
+            max_retry_after: Duration::from_secs(15 * 60),
+        }
+    }
+}
+
+/// Native Anthropic Messages API streaming provider.
+pub struct AnthropicProvider {
+    config: AnthropicConfig,
+    retry: RetryPolicy,
+    client: reqwest::Client,
+}
+
+impl AnthropicProvider {
+    /// Create a provider with production retry defaults.
+    pub fn new(config: AnthropicConfig) -> Self {
+        Self {
+            config,
+            retry: RetryPolicy::default(),
+            client: reqwest::Client::new(),
+        }
+    }
+
+    /// Replace the retry/backoff policy (tests use millisecond delays).
+    pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// The active retry policy.
+    pub fn retry_policy(&self) -> &RetryPolicy {
+        &self.retry
+    }
+
+    async fn send_with_retry(
+        &self,
+        url: &str,
+        body: &[u8],
+        beta_header: Option<&str>,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let mut retries_used: u32 = 0;
+        loop {
+            let mut request = self
+                .client
+                .post(url)
+                .header("x-api-key", self.config.api_key.as_str())
+                .header("anthropic-version", ANTHROPIC_VERSION)
+                .header("content-type", "application/json")
+                .header("accept", "text/event-stream")
+                .body(body.to_vec());
+            if let Some(beta) = beta_header {
+                request = request.header("anthropic-beta", beta);
+            }
+
+            let error = match request.send().await {
+                Ok(response) if response.status().is_success() => return Ok(response),
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let retry_after = response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(parse_retry_after);
+                    let excerpt = read_error_excerpt(response).await;
+                    map_http_error(status, &excerpt, retry_after, &self.config.api_key)
+                }
+                Err(error) => ProviderError::Transport {
+                    message: redact_secret(&transport_message(&error), &self.config.api_key),
+                },
+            };
+
+            if !error.is_retryable() || retries_used >= self.retry.max_retries {
+                return Err(error);
+            }
+            let delay = retry_delay(&self.retry, retries_used, error.retry_after());
+            retries_used += 1;
+            tokio::time::sleep(delay).await;
+        }
+    }
+}
+
+impl fmt::Debug for AnthropicProvider {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AnthropicProvider")
+            .field("config", &self.config)
+            .field("retry", &self.retry)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl Provider for AnthropicProvider {
+    fn name(&self) -> &str {
+        "anthropic"
+    }
+
+    async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
+        let prepared = PreparedRequest::build(&self.config, &request)?;
+        let body = serde_json::to_vec(&prepared.body).map_err(|error| {
+            ProviderError::Other(format!("failed to encode anthropic request: {error}"))
+        })?;
+        let response = self
+            .send_with_retry(&prepared.url, &body, prepared.beta_header)
+            .await?;
+        Ok(stream_from_response(response, &self.config.api_key))
+    }
+}
+
+// =============================================================================
+// Wire request lowering
+// =============================================================================
+
+#[derive(Debug)]
+struct PreparedRequest {
+    url: String,
+    beta_header: Option<&'static str>,
+    body: WireRequest,
+}
+
+impl PreparedRequest {
+    fn build(config: &AnthropicConfig, request: &CompletionRequest) -> Result<Self, ProviderError> {
+        let thinking = match request.reasoning_effort {
+            Some(effort) => Some(WireThinking {
+                kind: "enabled",
+                budget_tokens: thinking_budget(effort, request.max_tokens)?,
+            }),
+            None => None,
+        };
+        let replays_reasoning = request.messages.iter().any(|message| {
+            message
+                .parts
+                .iter()
+                .any(|part| matches!(part, MessagePart::Reasoning { .. }))
+        });
+        let beta_header =
+            (thinking.is_some() || replays_reasoning).then_some(INTERLEAVED_THINKING_BETA);
+
+        let system_cached = request
+            .prompt_cache_breakpoints
+            .iter()
+            .any(|breakpoint| matches!(breakpoint, PromptCacheBreakpoint::SystemPrompt));
+        let system = if request.system_prompt.is_empty() {
+            None
+        } else {
+            Some(vec![WireBlock::Text {
+                text: request.system_prompt.clone(),
+                cache_control: system_cached.then_some(EPHEMERAL),
+            }])
+        };
+
+        let cached_tool_indices: Vec<usize> = request
+            .prompt_cache_breakpoints
+            .iter()
+            .filter_map(|breakpoint| match breakpoint {
+                PromptCacheBreakpoint::Tool { index } => Some(*index),
+                _ => None,
+            })
+            .collect();
+        let tools: Vec<WireTool> = request
+            .tools
+            .iter()
+            .enumerate()
+            .map(|(index, tool)| WireTool {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                input_schema: tool.parameters.clone(),
+                cache_control: cached_tool_indices.contains(&index).then_some(EPHEMERAL),
+            })
+            .collect();
+
+        let mut message_breakpoints: HashMap<Uuid, Vec<usize>> = HashMap::new();
+        for breakpoint in &request.prompt_cache_breakpoints {
+            if let PromptCacheBreakpoint::Message {
+                message_id,
+                part_index,
+            } = breakpoint
+            {
+                message_breakpoints
+                    .entry(*message_id)
+                    .or_default()
+                    .push(*part_index);
+            }
+        }
+        let messages = build_wire_messages(&request.messages, &message_breakpoints);
+        if messages.is_empty() {
+            return Err(ProviderError::Unsupported {
+                message: "anthropic request requires at least one non-empty message".to_owned(),
+            });
+        }
+
+        let base_url = config.base_url.trim_end_matches('/');
+        Ok(Self {
+            url: format!("{base_url}{MESSAGES_PATH}"),
+            beta_header,
+            body: WireRequest {
+                model: request.model_id.clone(),
+                max_tokens: request.max_tokens,
+                system,
+                messages,
+                tools,
+                temperature: request.temperature,
+                thinking,
+            },
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct WireRequest {
+    model: String,
+    max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system: Option<Vec<WireBlock>>,
+    messages: Vec<WireMessage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<WireTool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<WireThinking>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct WireMessage {
+    role: &'static str,
+    content: Vec<WireBlock>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireBlock {
+    Text {
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    Thinking {
+        thinking: String,
+        signature: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    ToolResult {
+        tool_use_id: String,
+        content: String,
+        is_error: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+struct CacheControl {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+const EPHEMERAL: CacheControl = CacheControl { kind: "ephemeral" };
+
+#[derive(Debug, Clone, Serialize)]
+struct WireTool {
+    name: String,
+    description: String,
+    input_schema: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct WireThinking {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    budget_tokens: u32,
+}
+
+/// Deterministic mapping from [`ReasoningEffort`] to a valid Anthropic thinking budget.
+///
+/// Anthropic requires `1024 <= budget_tokens < max_tokens`; budgets that would violate the
+/// upper bound are clamped to `max_tokens - 1`, and requests that cannot host the minimum are
+/// rejected with [`ProviderError::Unsupported`] rather than emitting an invalid payload.
+fn thinking_budget(effort: ReasoningEffort, max_tokens: u32) -> Result<u32, ProviderError> {
+    let desired = match effort {
+        ReasoningEffort::Minimal => 1_024,
+        ReasoningEffort::Low => 2_048,
+        ReasoningEffort::Medium => 4_096,
+        ReasoningEffort::High => 8_192,
+    };
+    let budget = desired.min(max_tokens.saturating_sub(1));
+    if budget < MIN_THINKING_BUDGET {
+        return Err(ProviderError::Unsupported {
+            message: format!(
+                "anthropic extended thinking requires max_tokens >= {} (got {max_tokens})",
+                MIN_THINKING_BUDGET + 1
+            ),
+        });
+    }
+    Ok(budget)
+}
+
+/// Convert canonical history into alternating Anthropic `messages`.
+///
+/// `breakpoints` maps a message id to the indices of `Message::parts` that requested an
+/// ephemeral cache marker. Adjacent same-role results are merged while building, so the output
+/// always alternates roles.
+fn build_wire_messages(
+    messages: &[Message],
+    breakpoints: &HashMap<Uuid, Vec<usize>>,
+) -> Vec<WireMessage> {
+    let mut converted: Vec<WireMessage> = Vec::new();
+    for message in messages {
+        let marked_parts = breakpoints.get(&message.id);
+        let is_marked = |index: usize| marked_parts.is_some_and(|indices| indices.contains(&index));
+        match message.role {
+            Role::Assistant => {
+                // Anthropic requires thinking blocks to precede text and tool_use blocks in an
+                // assistant turn, regardless of the order the canonical parts were stored in.
+                let mut thinking = Vec::new();
+                let mut content = Vec::new();
+                let mut tool_results = Vec::new();
+                for (index, part) in message.parts.iter().enumerate() {
+                    let cache_control = is_marked(index).then_some(EPHEMERAL);
+                    match part {
+                        MessagePart::Reasoning { text, signature } => {
+                            thinking.push(WireBlock::Thinking {
+                                thinking: text.clone(),
+                                // Replay the signature verbatim; never trim or normalize it.
+                                signature: signature.clone().unwrap_or_default(),
+                                cache_control,
+                            });
+                        }
+                        MessagePart::Text { text } => content.push(WireBlock::Text {
+                            text: text.clone(),
+                            cache_control,
+                        }),
+                        MessagePart::ToolCall {
+                            call_id,
+                            name,
+                            arguments,
+                        } => content.push(WireBlock::ToolUse {
+                            id: call_id.clone(),
+                            name: name.clone(),
+                            input: arguments.clone(),
+                            cache_control,
+                        }),
+                        MessagePart::ToolResult {
+                            call_id,
+                            output,
+                            is_error,
+                            ..
+                        } => tool_results.push(WireBlock::ToolResult {
+                            tool_use_id: call_id.clone(),
+                            content: output.clone(),
+                            is_error: *is_error,
+                            cache_control,
+                        }),
+                        MessagePart::Compaction { summary, .. } => content.push(WireBlock::Text {
+                            text: summary.clone(),
+                            cache_control,
+                        }),
+                        MessagePart::StepMeta { .. } => {}
+                    }
+                }
+                push_wire_message(
+                    &mut converted,
+                    "assistant",
+                    thinking.into_iter().chain(content).collect(),
+                );
+                push_wire_message(&mut converted, "user", tool_results);
+            }
+            Role::User | Role::Tool | Role::System => {
+                let mut content = Vec::new();
+                for (index, part) in message.parts.iter().enumerate() {
+                    let cache_control = is_marked(index).then_some(EPHEMERAL);
+                    match part {
+                        MessagePart::Text { text } => content.push(WireBlock::Text {
+                            text: text.clone(),
+                            cache_control,
+                        }),
+                        MessagePart::Compaction { summary, .. } => content.push(WireBlock::Text {
+                            text: summary.clone(),
+                            cache_control,
+                        }),
+                        MessagePart::ToolResult {
+                            call_id,
+                            output,
+                            is_error,
+                            ..
+                        } => content.push(WireBlock::ToolResult {
+                            tool_use_id: call_id.clone(),
+                            content: output.clone(),
+                            is_error: *is_error,
+                            cache_control,
+                        }),
+                        // Anthropic only accepts thinking blocks in assistant turns, and
+                        // orchestration telemetry never goes on the wire.
+                        MessagePart::Reasoning { .. }
+                        | MessagePart::ToolCall { .. }
+                        | MessagePart::StepMeta { .. } => {}
+                    }
+                }
+                push_wire_message(&mut converted, "user", content);
+            }
+        }
+    }
+    converted
+}
+
+fn push_wire_message(converted: &mut Vec<WireMessage>, role: &'static str, blocks: Vec<WireBlock>) {
+    if blocks.is_empty() {
+        return;
+    }
+    if let Some(last) = converted.last_mut() {
+        if last.role == role {
+            last.content.extend(blocks);
+            return;
+        }
+    }
+    converted.push(WireMessage {
+        role,
+        content: blocks,
+    });
+}
+
+// =============================================================================
+// SSE stream -> StreamChunk state machine
+// =============================================================================
+
+type BoxedEventStream =
+    Pin<Box<dyn Stream<Item = Result<Event, EventStreamError<reqwest::Error>>> + Send>>;
+
+struct StreamState {
+    events: BoxedEventStream,
+    api_key: String,
+    pending: VecDeque<Result<StreamChunk, ProviderError>>,
+    active_tools: HashMap<usize, String>,
+    usage: UsageAccumulator,
+    stop_reason: Option<String>,
+    finished: bool,
+}
+
+fn stream_from_response(response: reqwest::Response, api_key: &str) -> ProviderStream {
+    let events: BoxedEventStream = Box::pin(response.bytes_stream().eventsource());
+    let state = StreamState {
+        events,
+        api_key: api_key.to_owned(),
+        pending: VecDeque::new(),
+        active_tools: HashMap::new(),
+        usage: UsageAccumulator::default(),
+        stop_reason: None,
+        finished: false,
+    };
+    // `unfold` owns the response body (and therefore the connection) directly: there is no
+    // detached reader task, so dropping the returned stream cancels the in-flight request.
+    let stream = futures::stream::unfold(state, |mut state| async move {
+        loop {
+            if let Some(item) = state.pending.pop_front() {
+                return Some((item, state));
+            }
+            if state.finished {
+                return None;
+            }
+            match state.events.next().await {
+                Some(Ok(event)) => process_event(&mut state, event),
+                Some(Err(error)) => {
+                    state
+                        .pending
+                        .push_back(Err(stream_transport_error(error, &state.api_key)));
+                    state.finished = true;
+                }
+                None => {
+                    state.pending.push_back(Err(ProviderError::Stream {
+                        message: "anthropic SSE stream ended before message_stop".to_owned(),
+                    }));
+                    state.finished = true;
+                }
+            }
+        }
+    });
+    Box::pin(stream)
+}
+
+fn is_known_event(name: &str) -> bool {
+    matches!(
+        name,
+        "message_start"
+            | "content_block_start"
+            | "content_block_delta"
+            | "content_block_stop"
+            | "message_delta"
+            | "message_stop"
+            | "ping"
+            | "error"
+    )
+}
+
+fn process_event(state: &mut StreamState, event: Event) {
+    let name = event.event.as_str();
+    if is_known_event(name) {
+        process_known_event(state, name, &event.data);
+        return;
+    }
+    // Frames without an explicit `event:` line arrive with the default name `message`; fall
+    // back to the `type` carried in the JSON payload. Every other event name is unknown and
+    // ignored without parsing so future event types cannot break the stream.
+    if name.is_empty() || name == "message" {
+        if let Ok(value) = serde_json::from_str::<Value>(&event.data) {
+            if let Some(kind) = value.get("type").and_then(Value::as_str) {
+                if is_known_event(kind) {
+                    process_known_event(state, kind, &event.data);
+                }
+            }
+        }
+    }
+}
+
+fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
+    match kind {
+        "ping" => {}
+        "message_start" => {
+            if let Some(event) = parse_event::<MessageStartEvent>(state, kind, data) {
+                if let Some(usage) = event.message.and_then(|message| message.usage) {
+                    state.usage.merge(usage);
+                }
+            }
+        }
+        "content_block_start" => {
+            if let Some(event) = parse_event::<ContentBlockStartEvent>(state, kind, data) {
+                handle_block_start(state, event);
+            }
+        }
+        "content_block_delta" => {
+            if let Some(event) = parse_event::<ContentBlockDeltaEvent>(state, kind, data) {
+                handle_block_delta(state, event);
+            }
+        }
+        "content_block_stop" => {
+            if let Some(event) = parse_event::<ContentBlockStopEvent>(state, kind, data) {
+                if let Some(index) = event.index {
+                    state.active_tools.remove(&index);
+                }
+            }
+        }
+        "message_delta" => {
+            if let Some(event) = parse_event::<MessageDeltaEvent>(state, kind, data) {
+                if let Some(usage) = event.usage {
+                    state.usage.merge(usage);
+                }
+                if let Some(stop_reason) = event.delta.and_then(|delta| delta.stop_reason) {
+                    state.stop_reason = Some(stop_reason);
+                }
+            }
+        }
+        "message_stop" => {
+            if let Err(error) = serde_json::from_str::<Value>(data) {
+                fail_decode(state, kind, &error);
+                return;
+            }
+            let usage = state.usage.finish();
+            state.pending.push_back(Ok(StreamChunk::Usage(usage)));
+            let stop_reason = state
+                .stop_reason
+                .take()
+                .unwrap_or_else(|| "unknown".to_owned());
+            state
+                .pending
+                .push_back(Ok(StreamChunk::Done { stop_reason }));
+            state.finished = true;
+        }
+        "error" => {
+            if let Some(event) = parse_event::<ErrorEnvelope>(state, kind, data) {
+                let message = event
+                    .detail()
+                    .unwrap_or_else(|| "anthropic stream error".to_owned());
+                let message = redact_secret(
+                    &format!("anthropic stream error: {message}"),
+                    &state.api_key,
+                );
+                state
+                    .pending
+                    .push_back(Err(ProviderError::Stream { message }));
+                state.finished = true;
+            }
+        }
+        // `is_known_event` gates this function, so this arm is unreachable in practice.
+        _ => {}
+    }
+}
+
+fn parse_event<T: DeserializeOwned>(state: &mut StreamState, kind: &str, data: &str) -> Option<T> {
+    match serde_json::from_str::<T>(data) {
+        Ok(event) => Some(event),
+        Err(error) => {
+            fail_decode(state, kind, &error);
+            None
+        }
+    }
+}
+
+fn fail_decode(state: &mut StreamState, kind: &str, error: &serde_json::Error) {
+    state.pending.push_back(Err(ProviderError::Decode {
+        message: format!("malformed anthropic `{kind}` event: {error}"),
+    }));
+    state.finished = true;
+}
+
+fn handle_block_start(state: &mut StreamState, event: ContentBlockStartEvent) {
+    let Some(block) = event.content_block else {
+        return;
+    };
+    match block.block_type.as_str() {
+        "text" => {
+            if let Some(text) = block.text.filter(|text| !text.is_empty()) {
+                state.pending.push_back(Ok(StreamChunk::TextDelta(text)));
+            }
+        }
+        "thinking" => {
+            if let Some(thinking) = block.thinking.filter(|thinking| !thinking.is_empty()) {
+                state
+                    .pending
+                    .push_back(Ok(StreamChunk::ReasoningDelta(thinking)));
+            }
+            if let Some(signature) = block.signature.filter(|signature| !signature.is_empty()) {
+                state
+                    .pending
+                    .push_back(Ok(StreamChunk::ReasoningSignature(signature)));
+            }
+        }
+        "tool_use" => {
+            let (Some(index), Some(id)) = (event.index, block.id) else {
+                return;
+            };
+            if id.is_empty() {
+                return;
+            }
+            state.active_tools.insert(index, id.clone());
+            let name = block.name.unwrap_or_default();
+            state.pending.push_back(Ok(StreamChunk::ToolCallStart {
+                call_id: id.clone(),
+                name,
+            }));
+            if let Some(input) = block.input {
+                if !is_empty_object(&input) {
+                    state.pending.push_back(Ok(StreamChunk::ToolCallArgsDelta {
+                        call_id: id,
+                        delta: input.to_string(),
+                    }));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_block_delta(state: &mut StreamState, event: ContentBlockDeltaEvent) {
+    let Some(delta) = event.delta else {
+        return;
+    };
+    match delta.delta_type.as_str() {
+        "text_delta" => {
+            if let Some(text) = delta.text.filter(|text| !text.is_empty()) {
+                state.pending.push_back(Ok(StreamChunk::TextDelta(text)));
+            }
+        }
+        "thinking_delta" => {
+            if let Some(thinking) = delta.thinking.filter(|thinking| !thinking.is_empty()) {
+                state
+                    .pending
+                    .push_back(Ok(StreamChunk::ReasoningDelta(thinking)));
+            }
+        }
+        "signature_delta" => {
+            // Each fragment is forwarded verbatim; callers concatenate the signature fragments.
+            if let Some(signature) = delta.signature.filter(|signature| !signature.is_empty()) {
+                state
+                    .pending
+                    .push_back(Ok(StreamChunk::ReasoningSignature(signature)));
+            }
+        }
+        "input_json_delta" => {
+            let (Some(index), Some(partial_json)) = (event.index, delta.partial_json) else {
+                return;
+            };
+            if partial_json.is_empty() {
+                return;
+            }
+            let Some(call_id) = state.active_tools.get(&index).cloned() else {
+                return;
+            };
+            state.pending.push_back(Ok(StreamChunk::ToolCallArgsDelta {
+                call_id,
+                delta: partial_json,
+            }));
+        }
+        _ => {}
+    }
+}
+
+fn is_empty_object(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Object(map) => map.is_empty(),
+        _ => false,
+    }
+}
+
+fn stream_transport_error(error: EventStreamError<reqwest::Error>, api_key: &str) -> ProviderError {
+    let detail = match error {
+        EventStreamError::Transport(error) => format!("transport error: {error}"),
+        EventStreamError::Utf8(error) => format!("invalid UTF-8 in event stream: {error}"),
+        EventStreamError::Parser(error) => format!("malformed SSE framing: {error}"),
+    };
+    ProviderError::Stream {
+        message: redact_secret(
+            &format!("anthropic SSE stream interrupted: {detail}"),
+            api_key,
+        ),
+    }
+}
+
+#[derive(Debug, Default)]
+struct UsageAccumulator {
+    input: Option<u32>,
+    output: Option<u32>,
+    cache_read: Option<u32>,
+    cache_write: Option<u32>,
+}
+
+impl UsageAccumulator {
+    /// Right-biased per-field merge: `message_delta` carries the authoritative totals for the
+    /// fields it reports while `message_start` supplies the input/cache breakdown.
+    fn merge(&mut self, usage: WireUsage) {
+        if let Some(value) = usage.input_tokens {
+            self.input = Some(value);
+        }
+        if let Some(value) = usage.output_tokens {
+            self.output = Some(value);
+        }
+        if let Some(value) = usage.cache_read_input_tokens {
+            self.cache_read = Some(value);
+        }
+        if let Some(value) = usage.cache_creation_input_tokens {
+            self.cache_write = Some(value);
+        }
+    }
+
+    fn finish(&self) -> TokenUsage {
+        TokenUsage {
+            input_tokens: self.input.unwrap_or(0),
+            output_tokens: self.output.unwrap_or(0),
+            cache_read_tokens: self.cache_read.unwrap_or(0),
+            cache_write_tokens: self.cache_write.unwrap_or(0),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WireUsage {
+    #[serde(default)]
+    input_tokens: Option<u32>,
+    #[serde(default)]
+    output_tokens: Option<u32>,
+    #[serde(default)]
+    cache_read_input_tokens: Option<u32>,
+    #[serde(default)]
+    cache_creation_input_tokens: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MessageStartEvent {
+    #[serde(default)]
+    message: Option<StartMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StartMessage {
+    #[serde(default)]
+    usage: Option<WireUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ContentBlockStartEvent {
+    #[serde(default)]
+    index: Option<usize>,
+    #[serde(default)]
+    content_block: Option<StartBlock>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StartBlock {
+    #[serde(rename = "type")]
+    block_type: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
+    signature: Option<String>,
+    #[serde(default)]
+    input: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ContentBlockDeltaEvent {
+    #[serde(default)]
+    index: Option<usize>,
+    #[serde(default)]
+    delta: Option<DeltaPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeltaPayload {
+    #[serde(rename = "type")]
+    delta_type: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
+    signature: Option<String>,
+    #[serde(default)]
+    partial_json: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ContentBlockStopEvent {
+    #[serde(default)]
+    index: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MessageDeltaEvent {
+    #[serde(default)]
+    delta: Option<MessageDeltaPayload>,
+    #[serde(default)]
+    usage: Option<WireUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MessageDeltaPayload {
+    #[serde(default)]
+    stop_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ErrorEnvelope {
+    #[serde(default)]
+    error: Option<ErrorDetail>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ErrorDetail {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+impl ErrorEnvelope {
+    /// Extract a readable `type: message` summary from an Anthropic error envelope.
+    fn detail(&self) -> Option<String> {
+        match &self.error {
+            Some(detail) => match (&detail.kind, &detail.message) {
+                (Some(kind), Some(message)) => Some(format!("{kind}: {message}")),
+                (Some(kind), None) => Some(kind.clone()),
+                (None, Some(message)) => Some(message.clone()),
+                (None, None) => None,
+            },
+            None => self.message.clone(),
+        }
+    }
+}
+
+// =============================================================================
+// Retries, errors and small helpers
+// =============================================================================
+
+/// Compute the delay before retry number `attempt_index` (0-based).
+///
+/// Locally computed exponential backoff is `base_delay * 2^n`, capped at `max_delay` and scaled
+/// by up to 25% jitter. A server-provided `Retry-After` is honored as a lower bound (capped at
+/// `max_retry_after`).
+fn retry_delay(
+    policy: &RetryPolicy,
+    attempt_index: u32,
+    retry_after: Option<Duration>,
+) -> Duration {
+    let exponent = attempt_index.min(8);
+    let backoff = policy
+        .base_delay
+        .saturating_mul(1u32 << exponent)
+        .min(policy.max_delay);
+    // Add up to 25% jitter with saturating integer arithmetic so even a pathological
+    // `RetryPolicy` cannot overflow (and panic) inside `Duration::mul_f64`.
+    let jitter_nanos = (backoff.as_nanos() as f64 * jitter_fraction() * 0.25) as u64;
+    let jittered = backoff
+        .saturating_add(Duration::from_nanos(jitter_nanos))
+        .min(policy.max_delay);
+    match retry_after {
+        Some(server_delay) => server_delay.min(policy.max_retry_after).max(jittered),
+        None => jittered,
+    }
+}
+
+/// Pseudo-random fraction in `[0, 1)` without pulling in an RNG dependency.
+fn jitter_fraction() -> f64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0);
+    let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut state = nanos ^ sequence.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    state ^= state >> 12;
+    state ^= state << 25;
+    state ^= state >> 27;
+    let value = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+    (value >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Parse a `Retry-After` header. Numeric seconds (integer or fractional) are supported; HTTP
+/// dates are ignored and fall back to local exponential backoff.
+fn parse_retry_after(raw: &str) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    if let Ok(seconds) = trimmed.parse::<f64>() {
+        if seconds.is_finite() && seconds >= 0.0 {
+            return Duration::try_from_secs_f64(seconds).ok();
+        }
+    }
+    None
+}
+
+/// Read at most [`MAX_ERROR_EXCERPT_BYTES`] of an error response body.
+async fn read_error_excerpt(response: reqwest::Response) -> String {
+    let mut stream = response.bytes_stream();
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(next) = stream.next().await {
+        let Ok(chunk) = next else {
+            break;
+        };
+        let remaining = MAX_ERROR_EXCERPT_BYTES.saturating_sub(bytes.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        bytes.extend_from_slice(&chunk[..take]);
+        if bytes.len() >= MAX_ERROR_EXCERPT_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn map_http_error(
+    status: u16,
+    body: &str,
+    retry_after: Option<Duration>,
+    api_key: &str,
+) -> ProviderError {
+    let message = http_error_message(status, body, api_key);
+    match status {
+        401 | 403 => ProviderError::Auth {
+            message: format!("HTTP {status}: {message}"),
+        },
+        429 => ProviderError::RateLimited {
+            message: format!("HTTP 429: {message}"),
+            retry_after,
+        },
+        _ => ProviderError::Http {
+            status,
+            message,
+            retry_after,
+        },
+    }
+}
+
+fn http_error_message(status: u16, body: &str, api_key: &str) -> String {
+    let detail = extract_error_detail(body).unwrap_or_else(|| collapse_whitespace(body));
+    let bounded = bound_text(&detail, MAX_ERROR_MESSAGE_CHARS);
+    let base = if bounded.is_empty() {
+        format!("empty response body (HTTP {status})")
+    } else {
+        bounded
+    };
+    redact_secret(&base, api_key)
+}
+
+fn extract_error_detail(body: &str) -> Option<String> {
+    let envelope: ErrorEnvelope = serde_json::from_str(body).ok()?;
+    envelope.detail()
+}
+
+fn transport_message(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        format!("request timed out: {error}")
+    } else if error.is_connect() {
+        format!("connection failed: {error}")
+    } else {
+        format!("request failed: {error}")
+    }
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn bound_text(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let mut chars = trimmed.chars();
+    let bounded: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{bounded}…")
+    } else {
+        bounded
+    }
+}
+
+fn redact_secret(message: &str, secret: &str) -> String {
+    if secret.is_empty() || !message.contains(secret) {
+        return message.to_owned();
+    }
+    message.replace(secret, REDACTED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opencode_core::tool::ToolDefinition;
+    use serde_json::json;
+
+    fn config() -> AnthropicConfig {
+        AnthropicConfig {
+            base_url: "http://127.0.0.1:9/".to_owned(),
+            api_key: "test-api-key".to_owned(),
+        }
+    }
+
+    fn message(id: u128, role: Role, parts: Vec<MessagePart>) -> Message {
+        Message {
+            id: Uuid::from_u128(id),
+            session_id: Uuid::from_u128(0x5e55_1000),
+            role,
+            parts,
+            created_at: 1_700_000_000_000,
+        }
+    }
+
+    fn request() -> CompletionRequest {
+        CompletionRequest {
+            model_id: "claude-sonnet-4-5".to_owned(),
+            system_prompt: "You are helpful.".to_owned(),
+            messages: vec![message(1, Role::User, vec![MessagePart::text("hi")])],
+            tools: vec![ToolDefinition::new(
+                "read",
+                "Read a file",
+                json!({"type": "object"}),
+            )],
+            max_tokens: 4_096,
+            temperature: None,
+            reasoning_effort: None,
+            prompt_cache_breakpoints: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn thinking_budget_maps_efforts_and_stays_strictly_below_max_tokens() {
+        assert_eq!(thinking_budget(ReasoningEffort::Minimal, 16_000), Ok(1_024));
+        assert_eq!(thinking_budget(ReasoningEffort::Low, 16_000), Ok(2_048));
+        assert_eq!(thinking_budget(ReasoningEffort::Medium, 16_000), Ok(4_096));
+        assert_eq!(thinking_budget(ReasoningEffort::High, 16_000), Ok(8_192));
+        assert_eq!(thinking_budget(ReasoningEffort::Medium, 4_096), Ok(4_095));
+        assert_eq!(thinking_budget(ReasoningEffort::High, 4_096), Ok(4_095));
+        assert_eq!(thinking_budget(ReasoningEffort::Minimal, 1_025), Ok(1_024));
+
+        for effort in [
+            ReasoningEffort::Minimal,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+        ] {
+            let budget = thinking_budget(effort, 8_192).expect("valid budget");
+            assert!(budget < 8_192);
+            assert!(budget >= MIN_THINKING_BUDGET);
+        }
+        assert!(matches!(
+            thinking_budget(ReasoningEffort::Minimal, 1_024),
+            Err(ProviderError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            thinking_budget(ReasoningEffort::High, 0),
+            Err(ProviderError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn thinking_request_carries_beta_header_and_bounded_budget() {
+        let mut request = request();
+        request.reasoning_effort = Some(ReasoningEffort::High);
+        request.max_tokens = 16_384;
+        let prepared = PreparedRequest::build(&config(), &request).expect("build request");
+        assert_eq!(prepared.beta_header, Some(INTERLEAVED_THINKING_BETA));
+        assert_eq!(prepared.url, "http://127.0.0.1:9/v1/messages");
+        let body = serde_json::to_value(&prepared.body).expect("serialize body");
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 8_192})
+        );
+        let budget = body["thinking"]["budget_tokens"].as_u64().expect("budget");
+        assert!(budget < u64::from(request.max_tokens));
+
+        let mut plain = request;
+        plain.reasoning_effort = None;
+        let prepared = PreparedRequest::build(&config(), &plain).expect("build plain request");
+        assert_eq!(prepared.beta_header, None);
+        let body = serde_json::to_value(&prepared.body).expect("serialize body");
+        assert!(body.get("thinking").is_none());
+    }
+
+    #[test]
+    fn thinking_request_rejects_invalid_budget_window() {
+        let mut request = request();
+        request.reasoning_effort = Some(ReasoningEffort::Minimal);
+        request.max_tokens = 512;
+        let error = PreparedRequest::build(&config(), &request).expect_err("must reject");
+        assert!(matches!(error, ProviderError::Unsupported { .. }));
+    }
+
+    #[test]
+    fn reasoning_replay_orders_thinking_first_and_preserves_signature_verbatim() {
+        let signature = "  Sig+/=EXACT==  ".to_owned();
+        let mut request = request();
+        request.messages = vec![
+            message(1, Role::User, vec![MessagePart::text("think")]),
+            message(
+                2,
+                Role::Assistant,
+                vec![
+                    MessagePart::text("answer"),
+                    MessagePart::reasoning("reasoning text", Some(signature.clone())),
+                    MessagePart::tool_call("toolu_1", "read", json!({"path": "a.txt"})),
+                ],
+            ),
+            message(
+                3,
+                Role::Tool,
+                vec![MessagePart::tool_result(
+                    "toolu_1", "read", "content", true, false,
+                )],
+            ),
+        ];
+        let prepared = PreparedRequest::build(&config(), &request).expect("build request");
+        // Replaying thinking blocks requests the interleaved-thinking beta header even without
+        // `reasoning_effort`.
+        assert_eq!(prepared.beta_header, Some(INTERLEAVED_THINKING_BETA));
+        let body = serde_json::to_value(&prepared.body).expect("serialize body");
+        let assistant = &body["messages"][1];
+        assert_eq!(assistant["role"], "assistant");
+        assert_eq!(
+            assistant["content"][0],
+            json!({"type": "thinking", "thinking": "reasoning text", "signature": signature})
+        );
+        assert_eq!(assistant["content"][1]["type"], "text");
+        assert_eq!(assistant["content"][2]["type"], "tool_use");
+        assert_eq!(
+            body["messages"][2],
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "content", "is_error": true}
+            ]})
+        );
+    }
+
+    #[test]
+    fn empty_message_history_is_rejected() {
+        let mut request = request();
+        request.messages = vec![message(
+            1,
+            Role::Assistant,
+            vec![MessagePart::step_meta("claude", 1, 2, 0, 0, 0.0)],
+        )];
+        let error = PreparedRequest::build(&config(), &request).expect_err("must reject");
+        assert!(matches!(error, ProviderError::Unsupported { .. }));
+    }
+
+    #[test]
+    fn parse_retry_after_accepts_numeric_seconds_only() {
+        assert_eq!(parse_retry_after("0"), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after(" 2 "), Some(Duration::from_secs(2)));
+        assert_eq!(parse_retry_after("0.5"), Some(Duration::from_millis(500)));
+        assert_eq!(parse_retry_after("-1"), None);
+        assert_eq!(parse_retry_after("NaN"), None);
+        assert_eq!(parse_retry_after(""), None);
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+    }
+
+    #[test]
+    fn retry_delay_honors_retry_after_and_bounds_backoff() {
+        let policy = RetryPolicy {
+            max_retries: 3,
+            base_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(20),
+            max_retry_after: Duration::from_secs(30),
+        };
+        for attempt in 0..8 {
+            let delay = retry_delay(&policy, attempt, None);
+            assert!(delay >= Duration::from_millis(10));
+            assert!(delay <= Duration::from_millis(20));
+        }
+        let honored = retry_delay(&policy, 0, Some(Duration::from_secs(2)));
+        assert_eq!(honored, Duration::from_secs(2));
+        let capped = retry_delay(&policy, 0, Some(Duration::from_secs(600)));
+        assert_eq!(capped, Duration::from_secs(30));
+        let zero = retry_delay(&policy, 0, Some(Duration::ZERO));
+        assert!(zero >= Duration::from_millis(10));
+        assert!(zero <= Duration::from_millis(20));
+
+        // Even a pathological policy must not overflow or panic while adding jitter.
+        let huge = RetryPolicy {
+            max_retries: 3,
+            base_delay: Duration::MAX,
+            max_delay: Duration::MAX,
+            max_retry_after: Duration::MAX,
+        };
+        let delay = retry_delay(&huge, 3, None);
+        assert!(delay >= Duration::MAX / 2);
+    }
+
+    #[test]
+    fn retry_policy_defaults_match_frozen_policy() {
+        let policy = RetryPolicy::default();
+        assert_eq!(policy.max_retries, 3);
+        assert_eq!(policy.base_delay, Duration::from_millis(500));
+        assert_eq!(policy.max_delay, Duration::from_secs(8));
+        assert_eq!(policy.max_retry_after, Duration::from_secs(900));
+    }
+
+    #[test]
+    fn http_errors_map_statuses_and_redact_the_api_key() {
+        let secret = "sk-ant-super-secret";
+        let body = json!({
+            "type": "error",
+            "error": {"type": "authentication_error", "message": "bad key sk-ant-super-secret"}
+        })
+        .to_string();
+        let auth = map_http_error(401, &body, None, secret);
+        match &auth {
+            ProviderError::Auth { message } => {
+                assert!(message.contains("authentication_error"));
+                assert!(!message.contains(secret));
+                assert!(message.contains(REDACTED));
+            }
+            other => panic!("expected Auth, got {other:?}"),
+        }
+        assert!(matches!(
+            map_http_error(403, &body, None, secret),
+            ProviderError::Auth { .. }
+        ));
+        let limited = map_http_error(
+            429,
+            "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}",
+            Some(Duration::from_secs(1)),
+            secret,
+        );
+        match limited {
+            ProviderError::RateLimited {
+                message,
+                retry_after,
+            } => {
+                assert!(message.contains("rate_limit_error: slow down"));
+                assert_eq!(retry_after, Some(Duration::from_secs(1)));
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+        let server = map_http_error(500, "  upstream   exploded  ", None, secret);
+        match server {
+            ProviderError::Http {
+                status,
+                message,
+                retry_after,
+            } => {
+                assert_eq!(status, 500);
+                assert_eq!(message, "upstream exploded");
+                assert_eq!(retry_after, None);
+            }
+            other => panic!("expected Http, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn error_excerpts_are_bounded() {
+        let long = "x".repeat(4_000);
+        let message = http_error_message(400, &long, "secret");
+        assert!(message.chars().count() <= MAX_ERROR_MESSAGE_CHARS + 1);
+        assert!(message.ends_with('…'));
+        let empty = http_error_message(500, "", "secret");
+        assert!(empty.contains("empty response body"));
+        let redacted = redact_secret("prefix secret suffix", "secret");
+        assert_eq!(redacted, "prefix [redacted] suffix");
+        assert_eq!(redact_secret("unchanged", ""), "unchanged");
+    }
+
+    #[test]
+    fn debug_output_never_contains_the_api_key() {
+        let provider = AnthropicProvider::new(config());
+        let rendered = format!("{provider:?}");
+        assert!(!rendered.contains("test-api-key"));
+        assert!(rendered.contains(REDACTED));
+    }
+}

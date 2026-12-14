@@ -1,0 +1,1306 @@
+//! Cassette replay tests for `AnthropicProvider`.
+//!
+//! Every scenario replays a JSONL cassette from `tests/cassettes/anthropic/` over a local
+//! `tokio::net::TcpListener` mock HTTP server. No real network and no API keys are used; the
+//! mock records each incoming HTTP request so tests can assert the exact wire payload.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures::StreamExt;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use opencode_core::message::{Message, MessagePart, Role, TokenUsage};
+use opencode_core::provider::{
+    CompletionRequest, PromptCacheBreakpoint, Provider, ProviderError, ProviderStream,
+    ReasoningEffort, StreamChunk,
+};
+use opencode_core::tool::ToolDefinition;
+use opencode_providers::anthropic::{AnthropicConfig, AnthropicProvider, RetryPolicy};
+
+const API_KEY: &str = "test-api-key-not-real";
+const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
+/// Split the SSE payload into small writes so frames arrive split across network reads.
+const WRITE_CHUNK_BYTES: usize = 53;
+
+// =============================================================================
+// Cassette reader
+// =============================================================================
+
+#[derive(Debug, Clone, Deserialize)]
+struct CassetteTurn {
+    status: u16,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    #[serde(default)]
+    sse_frames: Vec<String>,
+}
+
+fn cassette_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/cassettes/anthropic")
+}
+
+fn load_cassette(name: &str) -> Vec<CassetteTurn> {
+    let path = cassette_dir().join(name);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("failed to read cassette {}: {error}", path.display()));
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str::<CassetteTurn>(line).unwrap_or_else(|error| {
+                panic!("invalid cassette line in {}: {error}", path.display())
+            })
+        })
+        .collect()
+}
+
+// =============================================================================
+// Local mock HTTP server
+// =============================================================================
+
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+impl RecordedRequest {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).expect("recorded request body should be JSON")
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).map(String::as_str)
+    }
+}
+
+struct MockServer {
+    base_url: String,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    accept_task: JoinHandle<()>,
+}
+
+impl MockServer {
+    async fn start(turns: Vec<CassetteTurn>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock listener");
+        let address = listener.local_addr().expect("mock listener address");
+        let queue = Arc::new(Mutex::new(VecDeque::from(turns)));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let accept_requests = Arc::clone(&requests);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _peer)) = listener.accept().await else {
+                    break;
+                };
+                let queue = Arc::clone(&queue);
+                let requests = Arc::clone(&accept_requests);
+                tokio::spawn(async move {
+                    let _ = handle_connection(stream, queue, requests).await;
+                });
+            }
+        });
+        Self {
+            base_url: format!("http://{address}"),
+            requests,
+            accept_task,
+        }
+    }
+
+    fn recorded_requests(&self) -> Vec<RecordedRequest> {
+        self.requests.lock().expect("requests lock").clone()
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests.lock().expect("requests lock").len()
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+async fn handle_connection(
+    mut stream: TcpStream,
+    queue: Arc<Mutex<VecDeque<CassetteTurn>>>,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+) -> std::io::Result<()> {
+    let Some(request) = read_recorded_request(&mut stream).await? else {
+        return Ok(());
+    };
+    requests.lock().expect("requests lock").push(request);
+    let turn = queue
+        .lock()
+        .expect("queue lock")
+        .pop_front()
+        .unwrap_or_else(|| CassetteTurn {
+            status: 500,
+            headers: HashMap::new(),
+            sse_frames: vec![
+                r#"{"type":"error","error":{"type":"test_error","message":"cassette exhausted"}}"#
+                    .to_owned(),
+            ],
+        });
+    write_turn(&mut stream, &turn).await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+async fn read_recorded_request(stream: &mut TcpStream) -> std::io::Result<Option<RecordedRequest>> {
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut scratch = [0u8; 2048];
+    let header_end = loop {
+        if let Some(position) = find_bytes(&buffer, b"\r\n\r\n") {
+            break position + 4;
+        }
+        if buffer.len() > 256 * 1024 {
+            return Ok(None);
+        }
+        let read = stream.read(&mut scratch).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        buffer.extend_from_slice(&scratch[..read]);
+    };
+    let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let mut pieces = request_line.split_whitespace();
+    let method = pieces.next().unwrap_or_default().to_owned();
+    let path = pieces.next().unwrap_or_default().to_owned();
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+        }
+    }
+    let content_length: usize = headers
+        .get("content-length")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let mut body = buffer[header_end..].to_vec();
+    while body.len() < content_length {
+        let read = stream.read(&mut scratch).await?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&scratch[..read]);
+    }
+    body.truncate(content_length);
+    Ok(Some(RecordedRequest {
+        method,
+        path,
+        headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    }))
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        529 => "Overloaded",
+        _ => "Status",
+    }
+}
+
+async fn write_turn(stream: &mut TcpStream, turn: &CassetteTurn) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\n",
+        turn.status,
+        reason_phrase(turn.status)
+    );
+    let mut has_content_type = false;
+    for (name, value) in &turn.headers {
+        if name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("connection") {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("content-type") {
+            has_content_type = true;
+        }
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if !has_content_type {
+        let content_type = if turn.status == 200 {
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
+        head.push_str(&format!("content-type: {content_type}\r\n"));
+    }
+    head.push_str("connection: close\r\n\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    let payload = turn.sse_frames.concat();
+    if turn.status == 200 {
+        let bytes = payload.as_bytes();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let end = (offset + WRITE_CHUNK_BYTES).min(bytes.len());
+            stream.write_all(&bytes[offset..end]).await?;
+            stream.flush().await?;
+            offset = end;
+            if offset < bytes.len() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    } else {
+        // Non-2xx turns use `sse_frames` as raw response-body fragments.
+        stream.write_all(payload.as_bytes()).await?;
+        stream.flush().await?;
+    }
+    Ok(())
+}
+
+// =============================================================================
+// Request / provider helpers
+// =============================================================================
+
+fn fast_retry_policy() -> RetryPolicy {
+    RetryPolicy {
+        max_retries: 3,
+        base_delay: Duration::from_millis(1),
+        max_delay: Duration::from_millis(5),
+        max_retry_after: Duration::from_millis(50),
+    }
+}
+
+fn provider_for(server: &MockServer, api_key: &str) -> AnthropicProvider {
+    AnthropicProvider::new(AnthropicConfig {
+        base_url: server.base_url.clone(),
+        api_key: api_key.to_owned(),
+    })
+    .with_retry_policy(fast_retry_policy())
+}
+
+fn request(model: &str, messages: Vec<Message>, max_tokens: u32) -> CompletionRequest {
+    CompletionRequest {
+        model_id: model.to_owned(),
+        system_prompt: "You are a helpful assistant.".to_owned(),
+        messages,
+        tools: Vec::new(),
+        max_tokens,
+        temperature: None,
+        reasoning_effort: None,
+        prompt_cache_breakpoints: Vec::new(),
+    }
+}
+
+fn message(id: u128, role: Role, parts: Vec<MessagePart>) -> Message {
+    Message {
+        id: Uuid::from_u128(id),
+        session_id: Uuid::from_u128(0x5e55_1000),
+        role,
+        parts,
+        created_at: 1_700_000_000_000,
+    }
+}
+
+fn user_message(id: u128, text: &str) -> Message {
+    message(id, Role::User, vec![MessagePart::text(text)])
+}
+
+async fn collect(stream: ProviderStream) -> Vec<Result<StreamChunk, ProviderError>> {
+    let mut stream = stream;
+    let mut items = Vec::new();
+    while let Some(item) = stream.next().await {
+        items.push(item);
+    }
+    items
+}
+
+async fn collect_ok(stream: ProviderStream) -> Vec<StreamChunk> {
+    collect(stream)
+        .await
+        .into_iter()
+        .map(|item| item.unwrap_or_else(|error| panic!("unexpected stream error: {error}")))
+        .collect()
+}
+
+async fn open_error(provider: &AnthropicProvider, request: CompletionRequest) -> ProviderError {
+    match provider.stream(request).await {
+        Ok(_) => panic!("expected the stream call to fail, but it opened a stream"),
+        Err(error) => error,
+    }
+}
+
+fn count_cache_controls(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => {
+            let own = usize::from(map.contains_key("cache_control"));
+            own + map.values().map(count_cache_controls).sum::<usize>()
+        }
+        Value::Array(items) => items.iter().map(count_cache_controls).sum(),
+        _ => 0,
+    }
+}
+
+fn sse_frame(event: &str, data: Value) -> String {
+    format!("event: {event}\ndata: {data}\n\n")
+}
+
+// =============================================================================
+// 1. Text streaming
+// =============================================================================
+
+#[tokio::test]
+async fn text_streaming_reconstructs_text_and_usage() {
+    let server = MockServer::start(load_cassette("text_stream.jsonl")).await;
+    // A trailing slash on base_url must be trimmed before appending /v1/messages.
+    let provider = AnthropicProvider::new(AnthropicConfig {
+        base_url: format!("{}/", server.base_url),
+        api_key: API_KEY.to_owned(),
+    })
+    .with_retry_policy(fast_retry_policy());
+    assert_eq!(provider.name(), "anthropic");
+
+    let req = request(
+        "claude-sonnet-4-5",
+        vec![user_message(1, "Say hello.")],
+        1024,
+    );
+    let chunks = collect_ok(provider.stream(req).await.expect("stream opens")).await;
+
+    let text: String = chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            StreamChunk::TextDelta(delta) => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "Hello, world!");
+    assert_eq!(
+        chunks,
+        vec![
+            StreamChunk::TextDelta("Hello".to_owned()),
+            StreamChunk::TextDelta(", ".to_owned()),
+            StreamChunk::TextDelta("world!".to_owned()),
+            StreamChunk::Usage(TokenUsage {
+                input_tokens: 25,
+                output_tokens: 15,
+                cache_read_tokens: 5,
+                cache_write_tokens: 10,
+            }),
+            StreamChunk::Done {
+                stop_reason: "end_turn".to_owned(),
+            },
+        ]
+    );
+    assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
+
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    let recorded = &requests[0];
+    assert_eq!(recorded.method, "POST");
+    assert_eq!(recorded.path, "/v1/messages");
+    assert_eq!(recorded.header("x-api-key"), Some(API_KEY));
+    assert_eq!(recorded.header("anthropic-version"), Some("2023-06-01"));
+    assert_eq!(recorded.header("content-type"), Some("application/json"));
+    assert_eq!(recorded.header("accept"), Some("text/event-stream"));
+    assert_eq!(recorded.header("anthropic-beta"), None);
+
+    let body = recorded.json();
+    assert_eq!(body["model"], "claude-sonnet-4-5");
+    assert_eq!(body["max_tokens"], 1024);
+    assert!(body.get("temperature").is_none());
+    assert!(body.get("thinking").is_none());
+    assert!(body.get("tools").is_none());
+    assert_eq!(
+        body["system"],
+        json!([{"type": "text", "text": "You are a helpful assistant."}])
+    );
+    assert_eq!(
+        body["messages"],
+        json!([{"role": "user", "content": [{"type": "text", "text": "Say hello."}]}])
+    );
+    assert_eq!(count_cache_controls(&body), 0);
+}
+
+// =============================================================================
+// 2. Tool use streaming
+// =============================================================================
+
+#[tokio::test]
+async fn tool_use_streaming_assembles_fragmented_arguments() {
+    let server = MockServer::start(load_cassette("tool_use_stream.jsonl")).await;
+    let provider = provider_for(&server, API_KEY);
+    let mut req = request(
+        "claude-sonnet-4-5",
+        vec![user_message(1, "Read src/main.rs")],
+        2048,
+    );
+    req.temperature = Some(0.25);
+    req.tools = vec![ToolDefinition::new(
+        "read",
+        "Read a file from disk",
+        json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"]
+        }),
+    )];
+
+    let chunks = collect_ok(provider.stream(req).await.expect("stream opens")).await;
+    let starts: Vec<&StreamChunk> = chunks
+        .iter()
+        .filter(|chunk| matches!(chunk, StreamChunk::ToolCallStart { .. }))
+        .collect();
+    assert_eq!(starts.len(), 1, "exactly one ToolCallStart expected");
+    assert_eq!(
+        starts[0],
+        &StreamChunk::ToolCallStart {
+            call_id: "toolu_01Read".to_owned(),
+            name: "read".to_owned(),
+        }
+    );
+
+    let mut arguments = String::new();
+    for chunk in &chunks {
+        if let StreamChunk::ToolCallArgsDelta { call_id, delta } = chunk {
+            assert_eq!(call_id, "toolu_01Read");
+            arguments.push_str(delta);
+        }
+    }
+    assert_eq!(arguments, r#"{"path":"src/main.rs"}"#);
+    let parsed: Value =
+        serde_json::from_str(&arguments).expect("concatenated tool arguments must be JSON");
+    assert_eq!(parsed, json!({"path": "src/main.rs"}));
+    assert_eq!(
+        chunks.last(),
+        Some(&StreamChunk::Done {
+            stop_reason: "tool_use".to_owned(),
+        })
+    );
+    assert_eq!(
+        chunks[chunks.len() - 2],
+        StreamChunk::Usage(TokenUsage {
+            input_tokens: 30,
+            output_tokens: 22,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        })
+    );
+
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    let body = requests[0].json();
+    assert_eq!(body["temperature"], 0.25);
+    assert_eq!(body["max_tokens"], 2048);
+    assert_eq!(
+        body["tools"],
+        json!([{
+            "name": "read",
+            "description": "Read a file from disk",
+            "input_schema": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"]
+            }
+        }])
+    );
+}
+
+// =============================================================================
+// 3. Extended thinking + signature replay
+// =============================================================================
+
+#[tokio::test]
+async fn extended_thinking_and_signature_replay_are_verbatim() {
+    let server = MockServer::start(load_cassette("thinking_signature_replay.jsonl")).await;
+    let provider = provider_for(&server, API_KEY);
+    // Leading/trailing spaces and base64 punctuation must survive untouched.
+    let signature = "  Sig+/=EXACT==  ";
+
+    // Turn 1: request thinking; stream thinking deltas, signature fragments and text.
+    let mut first = request(
+        "claude-sonnet-4-5",
+        vec![user_message(1, "Think then answer.")],
+        8192,
+    );
+    first.reasoning_effort = Some(ReasoningEffort::Medium);
+    let chunks = collect_ok(provider.stream(first).await.expect("first stream opens")).await;
+
+    let reasoning: String = chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            StreamChunk::ReasoningDelta(delta) => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasoning, "Let me think step by step.");
+    let streamed_signature: String = chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            StreamChunk::ReasoningSignature(fragment) => Some(fragment.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(streamed_signature, signature);
+    assert_eq!(
+        chunks,
+        vec![
+            StreamChunk::ReasoningDelta("Let me think".to_owned()),
+            StreamChunk::ReasoningDelta(" step by step.".to_owned()),
+            StreamChunk::ReasoningSignature("  Sig+/=".to_owned()),
+            StreamChunk::ReasoningSignature("EXACT==  ".to_owned()),
+            StreamChunk::TextDelta("The answer is 42.".to_owned()),
+            StreamChunk::Usage(TokenUsage {
+                input_tokens: 40,
+                output_tokens: 18,
+                cache_read_tokens: 8,
+                cache_write_tokens: 12,
+            }),
+            StreamChunk::Done {
+                stop_reason: "end_turn".to_owned(),
+            },
+        ]
+    );
+
+    // Turn 2: replay the signed thinking block; canonical parts store text before reasoning,
+    // but the wire message must put the thinking block first with the exact same signature.
+    let replay_messages = vec![
+        user_message(1, "Think then answer."),
+        message(
+            2,
+            Role::Assistant,
+            vec![
+                MessagePart::text("The answer is 42."),
+                MessagePart::reasoning(
+                    "Let me think step by step.",
+                    Some(streamed_signature.clone()),
+                ),
+            ],
+        ),
+        user_message(3, "Thanks"),
+    ];
+    let mut second = request("claude-sonnet-4-5", replay_messages, 8192);
+    second.reasoning_effort = Some(ReasoningEffort::Medium);
+    let chunks = collect_ok(provider.stream(second).await.expect("second stream opens")).await;
+    assert_eq!(
+        chunks.last(),
+        Some(&StreamChunk::Done {
+            stop_reason: "end_turn".to_owned(),
+        })
+    );
+
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    for recorded in &requests {
+        let beta = recorded.header("anthropic-beta").unwrap_or_default();
+        assert!(
+            beta.contains(INTERLEAVED_THINKING_BETA),
+            "missing thinking beta header: {beta:?}"
+        );
+        let body = recorded.json();
+        assert_eq!(body["thinking"]["type"], "enabled");
+        let budget = body["thinking"]["budget_tokens"]
+            .as_u64()
+            .expect("thinking budget");
+        let max_tokens = body["max_tokens"].as_u64().expect("max tokens");
+        assert!(budget >= 1024);
+        assert!(
+            budget < max_tokens,
+            "budget {budget} must be below {max_tokens}"
+        );
+    }
+    assert_eq!(requests[0].json()["thinking"]["budget_tokens"], 4096);
+
+    let second_body = requests[1].json();
+    assert_eq!(
+        second_body["messages"][1],
+        json!({
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Let me think step by step.", "signature": signature},
+                {"type": "text", "text": "The answer is 42."}
+            ]
+        })
+    );
+    let replayed = second_body["messages"][1]["content"][0]["signature"]
+        .as_str()
+        .expect("replayed signature");
+    assert_eq!(replayed, signature);
+    assert_eq!(replayed.len(), 17);
+    assert!(requests[1].body.contains(signature));
+}
+
+// =============================================================================
+// 4. Prompt cache breakpoints
+// =============================================================================
+
+#[tokio::test]
+async fn prompt_cache_breakpoints_are_applied_exactly_where_requested() {
+    let server = MockServer::start(load_cassette("cache_breakpoints.jsonl")).await;
+    let provider = provider_for(&server, API_KEY);
+    let tools = vec![
+        ToolDefinition::new("read", "Read a file", json!({"type": "object"})),
+        ToolDefinition::new("edit", "Edit a file", json!({"type": "object"})),
+        ToolDefinition::new("write", "Write a file", json!({"type": "object"})),
+    ];
+
+    let mut full = request(
+        "claude-sonnet-4-5",
+        vec![
+            user_message(1, "earlier user"),
+            message(
+                2,
+                Role::Assistant,
+                vec![MessagePart::text("earlier assistant")],
+            ),
+            message(
+                3,
+                Role::User,
+                vec![
+                    MessagePart::step_meta("claude-sonnet-4-5", 10, 20, 0, 0, 0.01),
+                    MessagePart::text("recent user"),
+                ],
+            ),
+            message(
+                4,
+                Role::Assistant,
+                vec![MessagePart::text("recent assistant")],
+            ),
+        ],
+        2048,
+    );
+    full.system_prompt = "You are a caching test.".to_owned();
+    full.tools = tools.clone();
+    full.prompt_cache_breakpoints = vec![
+        PromptCacheBreakpoint::SystemPrompt,
+        PromptCacheBreakpoint::Tool { index: 2 },
+        PromptCacheBreakpoint::Message {
+            message_id: Uuid::from_u128(3),
+            part_index: 1,
+        },
+        PromptCacheBreakpoint::Message {
+            message_id: Uuid::from_u128(4),
+            part_index: 0,
+        },
+    ];
+    collect_ok(provider.stream(full).await.expect("full stream opens")).await;
+
+    // Invalid indices and unknown message ids are ignored, never a panic.
+    let mut invalid = request("claude-sonnet-4-5", vec![user_message(10, "hello")], 1024);
+    invalid.tools = tools.clone();
+    invalid.prompt_cache_breakpoints = vec![
+        PromptCacheBreakpoint::Tool { index: 99 },
+        PromptCacheBreakpoint::Message {
+            message_id: Uuid::from_u128(404),
+            part_index: 0,
+        },
+        PromptCacheBreakpoint::Message {
+            message_id: Uuid::from_u128(10),
+            part_index: 9,
+        },
+    ];
+    collect_ok(
+        provider
+            .stream(invalid)
+            .await
+            .expect("invalid stream opens"),
+    )
+    .await;
+
+    // An empty breakpoint list adds no markers.
+    let empty = request(
+        "claude-sonnet-4-5",
+        vec![user_message(11, "hello again")],
+        1024,
+    );
+    collect_ok(provider.stream(empty).await.expect("empty stream opens")).await;
+
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 3);
+
+    let body = requests[0].json();
+    assert_eq!(
+        body["system"],
+        json!([{
+            "type": "text",
+            "text": "You are a caching test.",
+            "cache_control": {"type": "ephemeral"}
+        }])
+    );
+    let wire_tools = body["tools"].as_array().expect("tools array");
+    assert_eq!(wire_tools.len(), 3);
+    assert!(wire_tools[0].get("cache_control").is_none());
+    assert!(wire_tools[1].get("cache_control").is_none());
+    assert_eq!(wire_tools[2]["cache_control"], json!({"type": "ephemeral"}));
+    assert_eq!(
+        body["messages"],
+        json!([
+            {"role": "user", "content": [{"type": "text", "text": "earlier user"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "earlier assistant"}]},
+            {"role": "user", "content": [{
+                "type": "text",
+                "text": "recent user",
+                "cache_control": {"type": "ephemeral"}
+            }]},
+            {"role": "assistant", "content": [{
+                "type": "text",
+                "text": "recent assistant",
+                "cache_control": {"type": "ephemeral"}
+            }]}
+        ])
+    );
+    assert_eq!(
+        count_cache_controls(&body),
+        4,
+        "exactly four markers requested"
+    );
+
+    let invalid_body = requests[1].json();
+    assert_eq!(count_cache_controls(&invalid_body), 0);
+    assert!(
+        invalid_body["system"]
+            .as_array()
+            .is_some_and(|blocks| blocks
+                .iter()
+                .all(|block| block.get("cache_control").is_none())),
+        "invalid breakpoints must not mark the system prompt"
+    );
+    let empty_body = requests[2].json();
+    assert_eq!(count_cache_controls(&empty_body), 0);
+}
+
+// =============================================================================
+// 5. Adjacent same-role merge
+// =============================================================================
+
+#[tokio::test]
+async fn adjacent_same_role_messages_merge_into_alternating_wire_messages() {
+    let server = MockServer::start(load_cassette("same_role_merge.jsonl")).await;
+    let provider = provider_for(&server, API_KEY);
+    let messages = vec![
+        message(
+            1,
+            Role::User,
+            vec![
+                MessagePart::compaction("Summary of earlier work.", Uuid::from_u128(7)),
+                MessagePart::text("hello"),
+            ],
+        ),
+        user_message(2, "world"),
+        message(
+            3,
+            Role::Assistant,
+            vec![
+                MessagePart::text("hi"),
+                MessagePart::step_meta("claude-sonnet-4-5", 5, 6, 0, 0, 0.0),
+                MessagePart::tool_call("toolu_1", "read", json!({"path": "a.txt"})),
+                MessagePart::tool_call("toolu_2", "grep", json!({"pattern": "x"})),
+            ],
+        ),
+        message(
+            4,
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                "toolu_1",
+                "read",
+                "content-a",
+                false,
+                false,
+            )],
+        ),
+        message(
+            5,
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                "toolu_2",
+                "grep",
+                "no matches",
+                true,
+                false,
+            )],
+        ),
+        user_message(6, "thanks"),
+        message(7, Role::Assistant, vec![MessagePart::text("ok")]),
+        message(8, Role::Assistant, vec![MessagePart::text("bye")]),
+    ];
+
+    let chunks = collect_ok(
+        provider
+            .stream(request("claude-sonnet-4-5", messages, 1024))
+            .await
+            .expect("stream opens"),
+    )
+    .await;
+    assert_eq!(chunks[0], StreamChunk::TextDelta("merged-ok".to_owned()));
+    assert_eq!(
+        chunks.last(),
+        Some(&StreamChunk::Done {
+            stop_reason: "end_turn".to_owned(),
+        })
+    );
+
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    let body = requests[0].json();
+    assert_eq!(
+        body["messages"],
+        json!([
+            {"role": "user", "content": [
+                {"type": "text", "text": "Summary of earlier work."},
+                {"type": "text", "text": "hello"},
+                {"type": "text", "text": "world"}
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {"path": "a.txt"}},
+                {"type": "tool_use", "id": "toolu_2", "name": "grep", "input": {"pattern": "x"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "content-a", "is_error": false},
+                {"type": "tool_result", "tool_use_id": "toolu_2", "content": "no matches", "is_error": true},
+                {"type": "text", "text": "thanks"}
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "ok"},
+                {"type": "text", "text": "bye"}
+            ]}
+        ])
+    );
+    let roles: Vec<&str> = body["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .filter_map(|wire_message| wire_message["role"].as_str())
+        .collect();
+    assert_eq!(roles, vec!["user", "assistant", "user", "assistant"]);
+    assert!(!requests[0].body.contains("step_meta"));
+}
+
+// =============================================================================
+// 6. Retries and errors
+// =============================================================================
+
+#[tokio::test]
+async fn retry_after_429_then_success_uses_two_attempts() {
+    let server = MockServer::start(load_cassette("retry_429_then_ok.jsonl")).await;
+    let provider = provider_for(&server, API_KEY);
+    let started = Instant::now();
+    let chunks = collect_ok(
+        provider
+            .stream(request(
+                "claude-sonnet-4-5",
+                vec![user_message(1, "hello")],
+                256,
+            ))
+            .await
+            .expect("retry should succeed"),
+    )
+    .await;
+    assert_eq!(chunks[0], StreamChunk::TextDelta("recovered".to_owned()));
+    assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "retry delays must be overridden to milliseconds, took {elapsed:?}"
+    );
+
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 2, "429 then 200 must use two attempts");
+    assert_eq!(
+        requests[0].body, requests[1].body,
+        "retry must resend the same body"
+    );
+    assert_eq!(requests[0].path, "/v1/messages");
+    assert_eq!(requests[1].path, "/v1/messages");
+    assert_eq!(requests[0].header("x-api-key"), Some(API_KEY));
+    assert_eq!(requests[1].header("x-api-key"), Some(API_KEY));
+}
+
+#[tokio::test]
+async fn rate_limited_requests_stop_after_three_retries() {
+    let server = MockServer::start(load_cassette("retry_429_exhausted.jsonl")).await;
+    let provider = provider_for(&server, API_KEY);
+    let started = Instant::now();
+    let error = open_error(
+        &provider,
+        request("claude-sonnet-4-5", vec![user_message(1, "hello")], 256),
+    )
+    .await;
+    match &error {
+        ProviderError::RateLimited {
+            message,
+            retry_after,
+        } => {
+            assert!(message.contains("too many requests"), "message: {message}");
+            assert_eq!(*retry_after, Some(Duration::ZERO));
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+    assert_eq!(
+        server.request_count(),
+        4,
+        "3 retries means 4 attempts total"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn retryable_http_statuses_are_retried_then_succeed() {
+    let server = MockServer::start(load_cassette("retry_statuses_then_ok.jsonl")).await;
+    let provider = provider_for(&server, API_KEY);
+    for status in [500u16, 502, 503, 529] {
+        let chunks = collect_ok(
+            provider
+                .stream(request(
+                    "claude-sonnet-4-5",
+                    vec![user_message(1, "hello")],
+                    256,
+                ))
+                .await
+                .unwrap_or_else(|error| panic!("status {status} should be retried: {error}")),
+        )
+        .await;
+        assert_eq!(chunks[0], StreamChunk::TextDelta(format!("ok-{status}")));
+        assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
+    }
+    assert_eq!(
+        server.request_count(),
+        8,
+        "each retryable status costs one retry plus one success"
+    );
+}
+
+#[tokio::test]
+async fn http_400_is_not_retried() {
+    let server = MockServer::start(load_cassette("http_400.jsonl")).await;
+    let provider = provider_for(&server, API_KEY);
+    let error = open_error(
+        &provider,
+        request("claude-sonnet-4-5", vec![user_message(1, "hello")], 256),
+    )
+    .await;
+    match &error {
+        ProviderError::Http {
+            status,
+            message,
+            retry_after,
+        } => {
+            assert_eq!(*status, 400);
+            assert!(
+                message.contains("invalid_request_error"),
+                "message should include the error type: {message}"
+            );
+            assert!(
+                message.contains("At least one message is required"),
+                "message should include the bounded body excerpt: {message}"
+            );
+            assert_eq!(*retry_after, None);
+        }
+        other => panic!("expected Http, got {other:?}"),
+    }
+    assert!(!error.to_string().contains(API_KEY));
+    assert_eq!(server.request_count(), 1, "400 must not be retried");
+}
+
+#[tokio::test]
+async fn auth_errors_are_not_retried_and_never_leak_the_api_key() {
+    let secret = "test-secret-key-123";
+    let server = MockServer::start(load_cassette("http_auth_errors.jsonl")).await;
+    let provider = provider_for(&server, secret);
+    for status in [401u16, 403] {
+        let error = open_error(
+            &provider,
+            request("claude-sonnet-4-5", vec![user_message(1, "hello")], 256),
+        )
+        .await;
+        match &error {
+            ProviderError::Auth { message } => {
+                assert!(
+                    message.contains(&format!("HTTP {status}")),
+                    "message: {message}"
+                );
+                assert!(message.contains("[redacted]"), "message: {message}");
+                assert!(
+                    !message.contains(secret),
+                    "api key leaked in message: {message}"
+                );
+            }
+            other => panic!("expected Auth, got {other:?}"),
+        }
+        assert!(!error.to_string().contains(secret));
+    }
+    assert_eq!(
+        server.request_count(),
+        2,
+        "401 and 403 must each be attempted exactly once"
+    );
+}
+
+#[tokio::test]
+async fn mid_stream_error_is_surfaced_without_retrying_or_faking_done() {
+    let server = MockServer::start(load_cassette("mid_stream_error.jsonl")).await;
+    let provider = provider_for(&server, API_KEY);
+    let items = collect(
+        provider
+            .stream(request(
+                "claude-sonnet-4-5",
+                vec![user_message(1, "hello")],
+                256,
+            ))
+            .await
+            .expect("stream opens"),
+    )
+    .await;
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        items[0].as_ref().expect("first item is a text delta"),
+        &StreamChunk::TextDelta("partial".to_owned())
+    );
+    match items[1].as_ref().expect_err("second item must be an error") {
+        ProviderError::Stream { message } => {
+            assert!(message.contains("overloaded_error"), "message: {message}");
+            assert!(message.contains("Overloaded"), "message: {message}");
+        }
+        other => panic!("expected Stream error, got {other:?}"),
+    }
+    assert!(
+        !items
+            .iter()
+            .any(|item| matches!(item, Ok(StreamChunk::Done { .. }))),
+        "must not fake Done after a mid-stream error"
+    );
+    assert_eq!(
+        server.request_count(),
+        1,
+        "must not retry after a chunk has been yielded"
+    );
+}
+
+#[tokio::test]
+async fn stream_ending_before_message_stop_is_a_stream_error_not_done() {
+    let server = MockServer::start(load_cassette("truncated_stream.jsonl")).await;
+    let provider = provider_for(&server, API_KEY);
+    let items = collect(
+        provider
+            .stream(request(
+                "claude-sonnet-4-5",
+                vec![user_message(1, "hello")],
+                256,
+            ))
+            .await
+            .expect("stream opens"),
+    )
+    .await;
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        items[0].as_ref().expect("first item is a text delta"),
+        &StreamChunk::TextDelta("cut off".to_owned())
+    );
+    match items[1].as_ref().expect_err("second item must be an error") {
+        ProviderError::Stream { message } => {
+            assert!(message.contains("message_stop"), "message: {message}");
+        }
+        other => panic!("expected Stream error, got {other:?}"),
+    }
+    assert!(
+        !items
+            .iter()
+            .any(|item| matches!(item, Ok(StreamChunk::Done { .. }))),
+        "a truncated stream must never fake Done"
+    );
+    assert_eq!(server.request_count(), 1);
+}
+
+#[tokio::test]
+async fn malformed_provider_json_maps_to_decode() {
+    let server = MockServer::start(load_cassette("malformed_json.jsonl")).await;
+    let provider = provider_for(&server, API_KEY);
+    let items = collect(
+        provider
+            .stream(request(
+                "claude-sonnet-4-5",
+                vec![user_message(1, "hello")],
+                256,
+            ))
+            .await
+            .expect("stream opens"),
+    )
+    .await;
+    assert_eq!(items.len(), 1);
+    match items[0].as_ref().expect_err("item must be an error") {
+        ProviderError::Decode { message } => {
+            assert!(
+                message.contains("content_block_delta"),
+                "message: {message}"
+            );
+        }
+        other => panic!("expected Decode error, got {other:?}"),
+    }
+    assert_eq!(server.request_count(), 1);
+}
+
+#[tokio::test]
+async fn transport_failures_map_to_transport() {
+    // Port 1 on loopback is closed, so the connection is refused immediately.
+    let provider = AnthropicProvider::new(AnthropicConfig {
+        base_url: "http://127.0.0.1:1".to_owned(),
+        api_key: API_KEY.to_owned(),
+    })
+    .with_retry_policy(fast_retry_policy());
+    let started = Instant::now();
+    let error = open_error(
+        &provider,
+        request("claude-sonnet-4-5", vec![user_message(1, "hello")], 256),
+    )
+    .await;
+    assert!(
+        matches!(error, ProviderError::Transport { .. }),
+        "expected Transport, got {error:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(provider.retry_policy().max_retries, 3);
+}
+
+// =============================================================================
+// 7. Forward compatibility
+// =============================================================================
+
+#[tokio::test]
+async fn unknown_events_and_extra_json_keys_are_ignored() {
+    let server = MockServer::start(load_cassette("forward_compat.jsonl")).await;
+    let provider = provider_for(&server, API_KEY);
+    let chunks = collect_ok(
+        provider
+            .stream(request(
+                "claude-sonnet-4-5",
+                vec![user_message(1, "hello")],
+                512,
+            ))
+            .await
+            .expect("stream opens"),
+    )
+    .await;
+    assert_eq!(
+        chunks,
+        vec![
+            StreamChunk::TextDelta("Forward".to_owned()),
+            StreamChunk::TextDelta(" compatible".to_owned()),
+            StreamChunk::Usage(TokenUsage {
+                input_tokens: 11,
+                output_tokens: 9,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            }),
+            StreamChunk::Done {
+                stop_reason: "end_turn".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(server.request_count(), 1);
+}
+
+// =============================================================================
+// Cancellation on drop
+// =============================================================================
+
+#[tokio::test]
+async fn dropping_the_stream_cancels_the_inflight_request() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind hanging listener");
+    let address = listener.local_addr().expect("hanging listener address");
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let Ok((mut socket, _peer)) = listener.accept().await else {
+            return;
+        };
+        let mut request_buffer = [0u8; 4096];
+        let _ = socket.read(&mut request_buffer).await;
+        let mut frames = String::new();
+        frames.push_str(&sse_frame(
+            "message_start",
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_hang",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-5",
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": {"input_tokens": 5, "output_tokens": 1}
+                }
+            }),
+        ));
+        frames.push_str(&sse_frame(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""}
+            }),
+        ));
+        frames.push_str(&sse_frame(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "partial"}
+            }),
+        ));
+        let head =
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+        let _ = socket.write_all(head.as_bytes()).await;
+        let _ = socket.write_all(frames.as_bytes()).await;
+        let _ = socket.flush().await;
+        // Keep the response open until the client drops the stream; the read only completes
+        // once the client's connection is closed (i.e. the request was actually cancelled).
+        let mut probe = [0u8; 1];
+        let _ = socket.read(&mut probe).await;
+        let _ = closed_tx.send(());
+    });
+
+    let provider = AnthropicProvider::new(AnthropicConfig {
+        base_url: format!("http://{address}"),
+        api_key: API_KEY.to_owned(),
+    })
+    .with_retry_policy(fast_retry_policy());
+    let mut stream = provider
+        .stream(request(
+            "claude-sonnet-4-5",
+            vec![user_message(1, "hello")],
+            256,
+        ))
+        .await
+        .expect("stream opens");
+    let first = stream
+        .next()
+        .await
+        .expect("first chunk arrives")
+        .expect("first chunk is ok");
+    assert_eq!(first, StreamChunk::TextDelta("partial".to_owned()));
+    drop(stream);
+
+    tokio::time::timeout(Duration::from_secs(2), closed_rx)
+        .await
+        .expect("server should observe the cancelled connection")
+        .expect("server closed signal");
+}
