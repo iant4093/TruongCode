@@ -1,1 +1,1024 @@
 //! OpenAI-compatible Chat Completions streaming adapter (owned by T1.A2).
+//!
+//! Streams `POST {base_url}/chat/completions` SSE responses into
+//! [`opencode_core::provider::StreamChunk`]s. The adapter accumulates
+//! fragmented `delta.tool_calls` by `index`, captures `reasoning_content`,
+//! always requests usage (`stream_options.include_usage`), and applies the
+//! frozen provider retry policy before any chunk is yielded.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::pin::Pin;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use futures::{Stream, StreamExt};
+use opencode_core::message::{Message, MessagePart, Role, TokenUsage};
+use opencode_core::provider::{
+    CompletionRequest, Provider, ProviderError, ProviderStream, ReasoningEffort, StreamChunk,
+};
+use serde::Serialize;
+use serde_json::Value;
+
+/// Maximum number of bytes read from a failed HTTP response body.
+const ERROR_BODY_LIMIT: usize = 2048;
+/// Maximum number of characters kept from an error body / provider message.
+const ERROR_EXCERPT_CHARS: usize = 512;
+
+/// Connection settings for [`OpenAiCompatProvider`].
+///
+/// `base_url` is the API prefix (for OpenAI: `https://api.openai.com/v1`); the
+/// adapter appends `/chat/completions`. A trailing `/` is ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenAiCompatConfig {
+    pub base_url: String,
+    pub api_key: String,
+}
+
+/// Retry knobs for [`OpenAiCompatProvider`].
+///
+/// Production defaults follow the frozen policy: up to 3 retries with
+/// exponential backoff plus jitter. `max_delay` only bounds the exponential
+/// backoff; a server-supplied `Retry-After` is honored as-is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Number of retries after the initial attempt (3 means 4 attempts total).
+    pub max_retries: u32,
+    /// Delay used for the first retry before exponential growth and jitter.
+    pub base_delay: Duration,
+    /// Upper bound for computed exponential backoff delays.
+    pub max_delay: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 3,
+            base_delay: Duration::from_millis(500),
+            max_delay: Duration::from_secs(8),
+        }
+    }
+}
+
+/// Streaming client for OpenAI-compatible Chat Completions APIs.
+pub struct OpenAiCompatProvider {
+    client: reqwest::Client,
+    config: OpenAiCompatConfig,
+    retry: RetryPolicy,
+}
+
+impl OpenAiCompatProvider {
+    /// Build a provider with the production retry policy.
+    pub fn new(config: OpenAiCompatConfig) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            config,
+            retry: RetryPolicy::default(),
+        }
+    }
+
+    /// Override retry behavior (used by tests to keep delays in milliseconds).
+    pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    fn endpoint(&self) -> String {
+        let base = self.config.base_url.trim_end_matches('/');
+        format!("{base}/chat/completions")
+    }
+
+    async fn send_attempt(
+        &self,
+        url: &str,
+        body: &Value,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let request = self
+            .client
+            .post(url)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {}", self.config.api_key),
+            )
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .json(body);
+        request
+            .send()
+            .await
+            .map_err(|error| ProviderError::Transport {
+                message: redact_secret(
+                    &format!("request to {url} failed: {error}"),
+                    &self.config.api_key,
+                ),
+            })
+    }
+
+    async fn classify_http_error(&self, response: reqwest::Response) -> ProviderError {
+        let status = response.status().as_u16();
+        let retry_after = parse_retry_after(response.headers().get(reqwest::header::RETRY_AFTER));
+        let excerpt = self.read_error_excerpt(response).await;
+        let message = if excerpt.is_empty() {
+            "empty response body".to_string()
+        } else {
+            excerpt
+        };
+        if matches!(status, 401 | 403) {
+            ProviderError::Auth { message }
+        } else if status == 429 {
+            ProviderError::RateLimited {
+                message,
+                retry_after,
+            }
+        } else {
+            ProviderError::Http {
+                status,
+                message,
+                retry_after,
+            }
+        }
+    }
+
+    async fn read_error_excerpt(&self, response: reqwest::Response) -> String {
+        let mut stream = response.bytes_stream();
+        let mut buffer: Vec<u8> = Vec::new();
+        while buffer.len() < ERROR_BODY_LIMIT {
+            match stream.next().await {
+                Some(Ok(chunk)) => {
+                    let remaining = ERROR_BODY_LIMIT - buffer.len();
+                    let take = remaining.min(chunk.len());
+                    buffer.extend_from_slice(&chunk[..take]);
+                    if buffer.len() >= ERROR_BODY_LIMIT {
+                        break;
+                    }
+                }
+                Some(Err(_)) | None => break,
+            }
+        }
+        let text = String::from_utf8_lossy(&buffer);
+        redact_secret(bounded_excerpt(&text).as_str(), &self.config.api_key)
+    }
+
+    fn should_retry(&self, error: &ProviderError, attempt: u32) -> bool {
+        attempt < self.retry.max_retries && error.is_retryable()
+    }
+
+    async fn sleep_before_retry(&self, attempt: u32, error: &ProviderError) {
+        let delay = match error.retry_after() {
+            Some(retry_after) => retry_after,
+            None => self.backoff_delay(attempt),
+        };
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    fn backoff_delay(&self, attempt: u32) -> Duration {
+        let multiplier = 1u32.checked_shl(attempt).unwrap_or(u32::MAX);
+        let capped = self
+            .retry
+            .base_delay
+            .saturating_mul(multiplier)
+            .min(self.retry.max_delay);
+        if capped.is_zero() {
+            return Duration::ZERO;
+        }
+        let jittered = capped.as_nanos() as f64 * jitter_fraction();
+        let nanos = jittered.min(u64::MAX as f64) as u64;
+        Duration::from_nanos(nanos)
+    }
+
+    fn response_stream(&self, response: reqwest::Response) -> ProviderStream {
+        // `bytes_stream` yields `bytes::Bytes`, which is not a direct dependency
+        // of this crate; convert each chunk to `Vec<u8>` without naming it.
+        let body = response
+            .bytes_stream()
+            .map(|item| item.map(|chunk| chunk.to_vec()));
+        let state = ResponseState::new(Box::pin(body), self.config.api_key.clone());
+        Box::pin(futures::stream::unfold(state, |mut state| async move {
+            let item = state.next_item().await?;
+            Some((item, state))
+        }))
+    }
+}
+
+#[async_trait]
+impl Provider for OpenAiCompatProvider {
+    fn name(&self) -> &str {
+        "openai_compat"
+    }
+
+    async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
+        let body = serde_json::to_value(build_request_body(&request)).map_err(|error| {
+            ProviderError::Other(format!("failed to encode completion request: {error}"))
+        })?;
+        let url = self.endpoint();
+        let mut attempt: u32 = 0;
+        loop {
+            let error = match self.send_attempt(&url, &body).await {
+                Ok(response) if response.status().is_success() => {
+                    return Ok(self.response_stream(response));
+                }
+                Ok(response) => self.classify_http_error(response).await,
+                Err(error) => error,
+            };
+            if !self.should_retry(&error, attempt) {
+                return Err(error);
+            }
+            self.sleep_before_retry(attempt, &error).await;
+            attempt += 1;
+        }
+    }
+}
+
+// =============================================================================
+// Request encoding
+// =============================================================================
+
+#[derive(Serialize)]
+struct ChatRequestBody<'a> {
+    model: &'a str,
+    messages: Vec<WireMessage>,
+    tools: Vec<WireTool>,
+    max_tokens: u32,
+    stream: bool,
+    stream_options: StreamOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<ReasoningEffort>,
+}
+
+#[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Serialize)]
+struct WireMessage {
+    role: &'static str,
+    content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tool_calls: Vec<WireToolCall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct WireToolCall {
+    id: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: WireFunctionCall,
+}
+
+#[derive(Serialize)]
+struct WireFunctionCall {
+    name: String,
+    arguments: String,
+}
+
+#[derive(Serialize)]
+struct WireTool {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: WireToolFunction,
+}
+
+#[derive(Serialize)]
+struct WireToolFunction {
+    name: String,
+    description: String,
+    parameters: Value,
+}
+
+fn build_request_body(request: &CompletionRequest) -> ChatRequestBody<'_> {
+    let tools = request
+        .tools
+        .iter()
+        .map(|tool| WireTool {
+            kind: "function",
+            function: WireToolFunction {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                parameters: tool.parameters.clone(),
+            },
+        })
+        .collect();
+    ChatRequestBody {
+        model: request.model_id.as_str(),
+        messages: convert_messages(request),
+        tools,
+        max_tokens: request.max_tokens,
+        stream: true,
+        stream_options: StreamOptions {
+            include_usage: true,
+        },
+        temperature: request.temperature,
+        reasoning_effort: request.reasoning_effort,
+    }
+}
+
+fn convert_messages(request: &CompletionRequest) -> Vec<WireMessage> {
+    let mut wire = Vec::new();
+    // `system_prompt` is always the leading system message.
+    wire.push(WireMessage {
+        role: "system",
+        content: Some(request.system_prompt.clone()),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+    });
+    for message in &request.messages {
+        convert_message(message, &mut wire);
+    }
+    wire
+}
+
+fn convert_message(message: &Message, out: &mut Vec<WireMessage>) {
+    let role = match message.role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        // A tool message carries no content of its own; stray text in one is
+        // still shown to the model as user content rather than dropped.
+        Role::Tool => "user",
+    };
+    let is_assistant = matches!(message.role, Role::Assistant);
+    let mut aggregate = PendingWireMessage::new(role, is_assistant);
+
+    for part in &message.parts {
+        match part {
+            MessagePart::Text { text } => aggregate.text.push(text.clone()),
+            MessagePart::Reasoning { text, .. } => aggregate.reasoning.push(text.clone()),
+            MessagePart::ToolCall {
+                call_id,
+                name,
+                arguments,
+            } => aggregate.tool_calls.push(WireToolCall {
+                id: call_id.clone(),
+                kind: "function",
+                function: WireFunctionCall {
+                    name: name.clone(),
+                    arguments: arguments.to_string(),
+                },
+            }),
+            MessagePart::Compaction { summary, .. } => aggregate.text.push(summary.clone()),
+            MessagePart::StepMeta { .. } => {}
+            MessagePart::ToolResult {
+                call_id, output, ..
+            } => {
+                if let Some(wire) = aggregate.take() {
+                    out.push(wire);
+                }
+                out.push(WireMessage {
+                    role: "tool",
+                    content: Some(output.clone()),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some(call_id.clone()),
+                });
+            }
+        }
+    }
+    if let Some(wire) = aggregate.take() {
+        out.push(wire);
+    }
+}
+
+/// Accumulates the contiguous non-`ToolResult` parts of one message.
+struct PendingWireMessage {
+    role: &'static str,
+    is_assistant: bool,
+    text: Vec<String>,
+    reasoning: Vec<String>,
+    tool_calls: Vec<WireToolCall>,
+}
+
+impl PendingWireMessage {
+    fn new(role: &'static str, is_assistant: bool) -> Self {
+        Self {
+            role,
+            is_assistant,
+            text: Vec::new(),
+            reasoning: Vec::new(),
+            tool_calls: Vec::new(),
+        }
+    }
+
+    fn take(&mut self) -> Option<WireMessage> {
+        let has_text = self.text.iter().any(|part| !part.is_empty());
+        let has_reasoning = self.is_assistant && self.reasoning.iter().any(|part| !part.is_empty());
+        let has_tool_calls = !self.tool_calls.is_empty();
+        if !has_text && !has_reasoning && !has_tool_calls {
+            self.text.clear();
+            self.reasoning.clear();
+            self.tool_calls.clear();
+            return None;
+        }
+        let content = self.text.join("\n");
+        let reasoning_content = if has_reasoning {
+            Some(self.reasoning.join("\n"))
+        } else {
+            None
+        };
+        // A tool-call-only assistant message uses `content: null`; an assistant
+        // with no text but with reasoning keeps an empty string content.
+        let wire_content = if self.is_assistant && !has_text && has_tool_calls {
+            None
+        } else {
+            Some(content)
+        };
+        self.text.clear();
+        self.reasoning.clear();
+        Some(WireMessage {
+            role: self.role,
+            content: wire_content,
+            reasoning_content,
+            tool_calls: std::mem::take(&mut self.tool_calls),
+            tool_call_id: None,
+        })
+    }
+}
+
+// =============================================================================
+// SSE stream decoding
+// =============================================================================
+
+/// Per-response streaming state. Everything runs inside the returned stream, so
+/// dropping it drops the response body and cancels the HTTP request.
+struct ResponseState {
+    body: Pin<Box<dyn Stream<Item = Result<Vec<u8>, reqwest::Error>> + Send + 'static>>,
+    buffer: Vec<u8>,
+    event_name: String,
+    data: String,
+    has_event_data: bool,
+    first_line: bool,
+    tools: BTreeMap<u64, PendingToolCall>,
+    last_tool_index: Option<u64>,
+    usage: Option<TokenUsage>,
+    finish_reason: Option<String>,
+    queue: VecDeque<Result<StreamChunk, ProviderError>>,
+    terminal: bool,
+    done_emitted: bool,
+    api_key: String,
+}
+
+impl ResponseState {
+    fn new(
+        body: Pin<Box<dyn Stream<Item = Result<Vec<u8>, reqwest::Error>> + Send + 'static>>,
+        api_key: String,
+    ) -> Self {
+        Self {
+            body,
+            buffer: Vec::new(),
+            event_name: String::new(),
+            data: String::new(),
+            has_event_data: false,
+            first_line: true,
+            tools: BTreeMap::new(),
+            last_tool_index: None,
+            usage: None,
+            finish_reason: None,
+            queue: VecDeque::new(),
+            terminal: false,
+            done_emitted: false,
+            api_key,
+        }
+    }
+
+    async fn next_item(&mut self) -> Option<Result<StreamChunk, ProviderError>> {
+        loop {
+            if let Some(item) = self.queue.pop_front() {
+                return Some(item);
+            }
+            if self.terminal {
+                return None;
+            }
+            if let Err(error) = self.process_buffer() {
+                self.queue.push_back(Err(error));
+                self.terminal = true;
+                continue;
+            }
+            if !self.queue.is_empty() || self.terminal {
+                continue;
+            }
+            match self.body.next().await {
+                Some(Ok(chunk)) => self.buffer.extend_from_slice(&chunk),
+                Some(Err(error)) => {
+                    let message = redact_secret(
+                        &format!("stream failed while reading the response body: {error}"),
+                        &self.api_key,
+                    );
+                    self.queue.push_back(Err(ProviderError::Stream { message }));
+                    self.terminal = true;
+                }
+                None => self.finalize_on_eof(),
+            }
+        }
+    }
+
+    /// Consume every complete SSE line currently buffered.
+    fn process_buffer(&mut self) -> Result<(), ProviderError> {
+        while !self.terminal {
+            let Some(newline) = self.buffer.iter().position(|byte| *byte == b'\n') else {
+                break;
+            };
+            let mut line: Vec<u8> = self.buffer.drain(..=newline).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            self.process_line(&line)?;
+        }
+        Ok(())
+    }
+
+    fn process_line(&mut self, raw: &[u8]) -> Result<(), ProviderError> {
+        let decoded = std::str::from_utf8(raw).map_err(|error| ProviderError::Decode {
+            message: format!("invalid UTF-8 in SSE stream: {error}"),
+        })?;
+        let line = if self.first_line {
+            self.first_line = false;
+            decoded.strip_prefix('\u{feff}').unwrap_or(decoded)
+        } else {
+            decoded
+        };
+        if line.is_empty() {
+            self.dispatch_event();
+            return Ok(());
+        }
+        if line.starts_with(':') {
+            return Ok(());
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+            None => (line, ""),
+        };
+        match field {
+            "data" => {
+                // Some simple compatible servers emit back-to-back `data:`
+                // lines without a blank separator. If the buffered payload is
+                // already a complete event, dispatch it before starting the
+                // next one; otherwise keep accumulating multi-line data.
+                if self.has_event_data && self.data_buffer_is_complete() {
+                    self.dispatch_event();
+                    if self.terminal {
+                        return Ok(());
+                    }
+                }
+                self.data.push_str(value);
+                self.data.push('\n');
+                self.has_event_data = true;
+            }
+            "event" => {
+                self.event_name.clear();
+                self.event_name.push_str(value);
+            }
+            // `id`, `retry` and unknown fields are irrelevant for chat streams.
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn data_buffer_is_complete(&self) -> bool {
+        let trimmed = self.data.trim();
+        trimmed == "[DONE]" || serde_json::from_str::<Value>(trimmed).is_ok()
+    }
+
+    fn dispatch_event(&mut self) {
+        if !self.has_event_data {
+            self.event_name.clear();
+            return;
+        }
+        let data = std::mem::take(&mut self.data);
+        let event_name = std::mem::take(&mut self.event_name);
+        self.has_event_data = false;
+        let payload = data.trim_end_matches('\n');
+        self.handle_event(&event_name, payload);
+    }
+
+    fn handle_event(&mut self, event_name: &str, payload: &str) {
+        let trimmed = payload.trim();
+        if event_name == "error" {
+            let detail = match serde_json::from_str::<Value>(trimmed) {
+                Ok(value) => {
+                    error_message_from_value(&value).unwrap_or_else(|| bounded_excerpt(trimmed))
+                }
+                Err(_) => bounded_excerpt(trimmed),
+            };
+            let message = if detail.is_empty() {
+                "provider sent an error event with no details".to_string()
+            } else {
+                format!("provider sent an error event: {detail}")
+            };
+            let message = redact_secret(&message, &self.api_key);
+            self.fail_stream(message);
+            return;
+        }
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed == "[DONE]" {
+            self.finalize_completion();
+            return;
+        }
+        let value: Value = match serde_json::from_str(trimmed) {
+            Ok(value) => value,
+            Err(error) => {
+                let message = redact_secret(
+                    &format!("malformed JSON in SSE data: {error}"),
+                    &self.api_key,
+                );
+                self.queue.push_back(Err(ProviderError::Decode { message }));
+                self.terminal = true;
+                return;
+            }
+        };
+        self.handle_json(&value);
+    }
+
+    fn handle_json(&mut self, value: &Value) {
+        let Some(object) = value.as_object() else {
+            // Unknown non-object chunk shapes are ignored for forward compatibility.
+            return;
+        };
+        if let Some(error) = object.get("error").filter(|error| !error.is_null()) {
+            let detail = error_message_from_value(error)
+                .unwrap_or_else(|| bounded_excerpt(&value.to_string()));
+            let message = redact_secret(
+                &format!("provider reported an error: {detail}"),
+                &self.api_key,
+            );
+            self.fail_stream(message);
+            return;
+        }
+        let top_usage = object.get("usage").filter(|usage| !usage.is_null());
+        if let Some(usage) = top_usage.and_then(parse_usage) {
+            self.usage = Some(usage);
+        }
+        let Some(choices) = object.get("choices").and_then(Value::as_array) else {
+            return;
+        };
+        let Some(choice) = choices.first().and_then(Value::as_object) else {
+            // Usage-only chunks carry an empty `choices` array.
+            return;
+        };
+        if top_usage.is_none() {
+            if let Some(usage) = choice.get("usage").and_then(parse_usage) {
+                self.usage = Some(usage);
+            }
+        }
+        if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
+            self.handle_delta(delta);
+        }
+        if let Some(finish_reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            if !finish_reason.is_empty() {
+                self.finish_reason = Some(finish_reason.to_string());
+                if matches!(finish_reason, "error" | "network_error") {
+                    let message =
+                        format!("provider finished with finish_reason \"{finish_reason}\"");
+                    let message = redact_secret(&message, &self.api_key);
+                    self.fail_stream(message);
+                }
+            }
+        }
+    }
+
+    fn handle_delta(&mut self, delta: &serde_json::Map<String, Value>) {
+        if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
+            if !reasoning.is_empty() {
+                self.queue
+                    .push_back(Ok(StreamChunk::ReasoningDelta(reasoning.to_string())));
+            }
+        }
+        if let Some(content) = delta.get("content").and_then(Value::as_str) {
+            if !content.is_empty() {
+                self.queue
+                    .push_back(Ok(StreamChunk::TextDelta(content.to_string())));
+            }
+        }
+        if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            let batch_len = tool_calls.len();
+            for (position, item) in tool_calls.iter().enumerate() {
+                self.handle_tool_call_delta(item, position, batch_len);
+            }
+        }
+    }
+
+    fn handle_tool_call_delta(&mut self, item: &Value, position: usize, batch_len: usize) {
+        let Some(object) = item.as_object() else {
+            return;
+        };
+        let explicit_index = object.get("index").and_then(value_as_u64);
+        let id = object
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        let function = object.get("function").and_then(Value::as_object);
+        let name = function
+            .and_then(|function| function.get("name"))
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty());
+        let arguments = function
+            .and_then(|function| function.get("arguments"))
+            .and_then(Value::as_str);
+        if explicit_index.is_none() && id.is_none() && name.is_none() && arguments.is_none() {
+            // Unknown tool-call shape: ignore it (forward compatibility).
+            return;
+        }
+        let index = match explicit_index {
+            Some(index) => index,
+            None => {
+                let matched = id.and_then(|id| {
+                    self.tools
+                        .iter()
+                        .find(|(_, call)| call.id.as_deref() == Some(id))
+                        .map(|(index, _)| *index)
+                });
+                match matched {
+                    Some(index) => index,
+                    None if batch_len > 1 => position as u64,
+                    None => self.last_tool_index.unwrap_or(position as u64),
+                }
+            }
+        };
+        self.last_tool_index = Some(index);
+        let call = self.tools.entry(index).or_default();
+        if let Some(id) = id {
+            merge_identity(&mut call.id, id);
+        }
+        if let Some(name) = name {
+            merge_identity(&mut call.name, name);
+        }
+        if call.started_call_id.is_none() {
+            if let (Some(call_id), Some(name)) = (call.id.clone(), call.name.clone()) {
+                self.queue.push_back(Ok(StreamChunk::ToolCallStart {
+                    call_id: call_id.clone(),
+                    name,
+                }));
+                call.started_call_id = Some(call_id.clone());
+                if !call.pending_args.is_empty() {
+                    let delta = std::mem::take(&mut call.pending_args);
+                    self.queue
+                        .push_back(Ok(StreamChunk::ToolCallArgsDelta { call_id, delta }));
+                }
+            }
+        }
+        if let Some(arguments) = arguments {
+            if !arguments.is_empty() {
+                match call.started_call_id.clone() {
+                    Some(call_id) => {
+                        self.queue.push_back(Ok(StreamChunk::ToolCallArgsDelta {
+                            call_id,
+                            delta: arguments.to_string(),
+                        }));
+                    }
+                    None => call.pending_args.push_str(arguments),
+                }
+            }
+        }
+    }
+
+    fn fail_stream(&mut self, message: String) {
+        if self.terminal {
+            return;
+        }
+        self.queue.push_back(Err(ProviderError::Stream { message }));
+        self.terminal = true;
+    }
+
+    /// Emit the final `Usage` (when seen) and exactly one `Done`.
+    fn finalize_completion(&mut self) {
+        if self.terminal || self.done_emitted {
+            return;
+        }
+        let truncated = matches!(
+            self.finish_reason.as_deref(),
+            Some("length" | "content_filter")
+        );
+        if !truncated {
+            if let Some((index, _)) = self
+                .tools
+                .iter()
+                .find(|(_, call)| call.started_call_id.is_none() && call.has_payload())
+            {
+                let message = format!(
+                    "tool call at index {index} ended before its id and name were received"
+                );
+                self.queue.push_back(Err(ProviderError::Stream { message }));
+                self.terminal = true;
+                return;
+            }
+        }
+        if let Some(usage) = self.usage.take() {
+            self.queue.push_back(Ok(StreamChunk::Usage(usage)));
+        }
+        let stop_reason = self
+            .finish_reason
+            .clone()
+            .unwrap_or_else(|| "stop".to_string());
+        self.queue.push_back(Ok(StreamChunk::Done { stop_reason }));
+        self.done_emitted = true;
+        self.terminal = true;
+    }
+
+    fn finalize_on_eof(&mut self) {
+        if self.terminal {
+            return;
+        }
+        if let Err(error) = self.flush_pending() {
+            self.queue.push_back(Err(error));
+            self.terminal = true;
+            return;
+        }
+        if self.terminal {
+            return;
+        }
+        if self.finish_reason.is_some() {
+            self.finalize_completion();
+        } else {
+            let message = redact_secret(
+                "stream ended before completion (no finish_reason or [DONE])",
+                &self.api_key,
+            );
+            self.queue.push_back(Err(ProviderError::Stream { message }));
+            self.terminal = true;
+        }
+    }
+
+    /// Flush a trailing line/event that was not terminated by a blank line.
+    fn flush_pending(&mut self) -> Result<(), ProviderError> {
+        if !self.buffer.is_empty() {
+            let mut line = std::mem::take(&mut self.buffer);
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            self.process_line(&line)?;
+        }
+        if !self.terminal && self.has_event_data {
+            self.dispatch_event();
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct PendingToolCall {
+    id: Option<String>,
+    name: Option<String>,
+    started_call_id: Option<String>,
+    pending_args: String,
+}
+
+impl PendingToolCall {
+    fn has_payload(&self) -> bool {
+        self.id.is_some() || self.name.is_some() || !self.pending_args.is_empty()
+    }
+}
+
+/// Merge a streamed identity fragment with what was already observed.
+///
+/// OpenAI normally repeats the complete `id`/`name` (or omits them) on later
+/// fragments, while some compatible servers append the value piecewise; this
+/// accepts both without duplicating a repeated full value.
+fn merge_identity(slot: &mut Option<String>, fragment: &str) {
+    match slot {
+        None => *slot = Some(fragment.to_string()),
+        Some(existing) => {
+            if existing == fragment || existing.ends_with(fragment) {
+                // Repeated complete value (or repeated suffix): keep as-is.
+            } else if fragment.starts_with(existing.as_str()) {
+                *slot = Some(fragment.to_string());
+            } else {
+                existing.push_str(fragment);
+            }
+        }
+    }
+}
+
+fn parse_usage(value: &Value) -> Option<TokenUsage> {
+    let object = value.as_object()?;
+    let input = object.get("prompt_tokens").and_then(value_as_u32);
+    let output = object.get("completion_tokens").and_then(value_as_u32);
+    let prompt_details = object
+        .get("prompt_tokens_details")
+        .and_then(Value::as_object);
+    let cache_read = prompt_details
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(value_as_u32)
+        .or_else(|| object.get("prompt_cache_hit_tokens").and_then(value_as_u32))
+        .or_else(|| object.get("cached_tokens").and_then(value_as_u32))
+        .or_else(|| object.get("cache_read_input_tokens").and_then(value_as_u32));
+    let cache_write = prompt_details
+        .and_then(|details| details.get("cache_write_tokens"))
+        .and_then(value_as_u32)
+        .or_else(|| {
+            object
+                .get("cache_created_input_tokens")
+                .and_then(value_as_u32)
+        })
+        .or_else(|| {
+            object
+                .get("cache_write_input_tokens")
+                .and_then(value_as_u32)
+        });
+    if input.is_none() && output.is_none() && cache_read.is_none() && cache_write.is_none() {
+        return None;
+    }
+    Some(TokenUsage {
+        input_tokens: input.unwrap_or(0),
+        output_tokens: output.unwrap_or(0),
+        cache_read_tokens: cache_read.unwrap_or(0),
+        cache_write_tokens: cache_write.unwrap_or(0),
+    })
+}
+
+fn value_as_u64(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number.as_u64().or_else(|| {
+            number
+                .as_i64()
+                .and_then(|number| u64::try_from(number).ok())
+        }),
+        _ => None,
+    }
+}
+
+fn value_as_u32(value: &Value) -> Option<u32> {
+    value
+        .as_u64()
+        .map(|number| u32::try_from(number).unwrap_or(u32::MAX))
+}
+
+fn error_message_from_value(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(bounded_excerpt(text)),
+        Value::Object(object) => {
+            let message = object.get("message").and_then(Value::as_str);
+            let code = object.get("code").and_then(|code| match code {
+                Value::String(code) => Some(code.clone()),
+                Value::Number(code) => Some(code.to_string()),
+                _ => None,
+            });
+            let kind = object.get("type").and_then(Value::as_str);
+            match (message, code, kind) {
+                (Some(message), Some(code), _) => {
+                    Some(bounded_excerpt(&format!("{message} (code {code})")))
+                }
+                (Some(message), None, Some(kind)) => {
+                    Some(bounded_excerpt(&format!("{message} ({kind})")))
+                }
+                (Some(message), None, None) => Some(bounded_excerpt(message)),
+                (None, Some(code), _) => Some(format!("error code {code}")),
+                (None, None, Some(kind)) => Some(format!("error type {kind}")),
+                (None, None, None) => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn bounded_excerpt(text: &str) -> String {
+    let trimmed = text.trim();
+    let mut excerpt: String = trimmed.chars().take(ERROR_EXCERPT_CHARS).collect();
+    if trimmed.chars().count() > ERROR_EXCERPT_CHARS {
+        excerpt.push_str("...");
+    }
+    excerpt
+}
+
+fn redact_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(secret, "[redacted]")
+    }
+}
+
+fn parse_retry_after(value: Option<&reqwest::header::HeaderValue>) -> Option<Duration> {
+    let raw = value?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    if let Ok(seconds) = raw.parse::<f64>() {
+        if seconds.is_finite() && seconds >= 0.0 {
+            return Some(Duration::from_secs_f64(seconds));
+        }
+    }
+    None
+}
+
+/// Jitter fraction in `[0.5, 1.0)` sourced from the clock without a `rand` dep.
+fn jitter_fraction() -> f64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.subsec_nanos())
+        .unwrap_or(0);
+    let mixed = nanos.wrapping_mul(2_654_435_761);
+    0.5 + f64::from(mixed % 1000) / 2000.0
+}

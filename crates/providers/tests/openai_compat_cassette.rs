@@ -1,0 +1,1400 @@
+//! Cassette replay tests for `OpenAiCompatProvider`.
+//!
+//! Every request is served by a local `tokio::net::TcpListener` mock that
+//! replays `tests/cassettes/openai_compat/*.jsonl` turns over loopback. No real
+//! network or API keys are used and all retry delays are reduced to
+//! milliseconds.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::StreamExt;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+use opencode_core::message::{Message, MessagePart, Role, TokenUsage};
+use opencode_core::provider::{
+    CompletionRequest, PromptCacheBreakpoint, Provider, ProviderError, ReasoningEffort, StreamChunk,
+};
+use opencode_core::tool::ToolDefinition;
+use opencode_providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider, RetryPolicy};
+
+// =============================================================================
+// Cassette loading
+// =============================================================================
+
+#[derive(Debug, Clone)]
+struct CassetteTurn {
+    status: u16,
+    headers: HashMap<String, String>,
+    sse_frames: Vec<String>,
+}
+
+fn load_cassette(name: &str) -> Vec<CassetteTurn> {
+    let directory =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/cassettes/openai_compat");
+    let path = directory.join(name);
+    let raw = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("failed to read cassette {}: {error}", path.display()));
+    raw.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| parse_cassette_turn(line, name))
+        .collect()
+}
+
+fn parse_cassette_turn(line: &str, name: &str) -> CassetteTurn {
+    let value: Value = serde_json::from_str(line)
+        .unwrap_or_else(|error| panic!("invalid cassette JSON in {name}: {error}"));
+    let status = value
+        .get("status")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| panic!("cassette turn in {name} is missing a numeric status"));
+    let status = u16::try_from(status)
+        .unwrap_or_else(|error| panic!("invalid cassette status in {name}: {error}"));
+    let headers = value
+        .get("headers")
+        .and_then(Value::as_object)
+        .map(|object| {
+            object
+                .iter()
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|value| (key.clone(), value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let sse_frames = value
+        .get("sse_frames")
+        .and_then(Value::as_array)
+        .map(|frames| {
+            frames
+                .iter()
+                .filter_map(|frame| frame.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    CassetteTurn {
+        status,
+        headers,
+        sse_frames,
+    }
+}
+
+// =============================================================================
+// Local mock HTTP server
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: Value,
+}
+
+struct MockServer {
+    base_url: String,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MockServer {
+    async fn start(turns: Vec<CassetteTurn>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock cassette listener");
+        let address = listener.local_addr().expect("mock listener address");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let task = tokio::spawn(async move {
+            let mut remaining: VecDeque<CassetteTurn> = turns.into_iter().collect();
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some(request) = read_request(&mut socket).await else {
+                    continue;
+                };
+                recorded
+                    .lock()
+                    .expect("recorded requests lock")
+                    .push(request);
+                match remaining.pop_front() {
+                    Some(turn) => serve_turn(&mut socket, &turn).await,
+                    None => {
+                        write_simple_response(
+                            &mut socket,
+                            500,
+                            "mock cassette exhausted: unexpected extra HTTP request",
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
+        Self {
+            base_url: format!("http://{address}"),
+            requests,
+            task,
+        }
+    }
+
+    async fn from_cassette(name: &str) -> Self {
+        Self::start(load_cassette(name)).await
+    }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        self.requests
+            .lock()
+            .expect("recorded requests lock")
+            .clone()
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn read_request(socket: &mut TcpStream) -> Option<RecordedRequest> {
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let read = socket.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position;
+        }
+        if buffer.len() > 128 * 1024 {
+            return None;
+        }
+    };
+    let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_string();
+    let path = parts.next().unwrap_or_default().to_string();
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    let content_length: usize = headers
+        .get("content-length")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let mut body = buffer[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let read = socket.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+    let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    Some(RecordedRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+async fn serve_turn(socket: &mut TcpStream, turn: &CassetteTurn) {
+    let reason = match turn.status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        529 => "Overloaded",
+        _ => "Status",
+    };
+    let mut head = format!("HTTP/1.1 {} {}\r\n", turn.status, reason);
+    let mut has_content_type = false;
+    for (name, value) in &turn.headers {
+        if name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("connection") {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("content-type") {
+            has_content_type = true;
+        }
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if !has_content_type {
+        let content_type = if turn.status == 200 {
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
+        head.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    if socket.write_all(head.as_bytes()).await.is_err() {
+        return;
+    }
+    for frame in &turn.sse_frames {
+        if socket.write_all(frame.as_bytes()).await.is_err() {
+            return;
+        }
+    }
+    let _ = socket.flush().await;
+    let _ = socket.shutdown().await;
+}
+
+async fn write_simple_response(socket: &mut TcpStream, status: u16, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status} Error\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = socket.write_all(response.as_bytes()).await;
+    let _ = socket.shutdown().await;
+}
+
+// =============================================================================
+// Provider and request helpers
+// =============================================================================
+
+fn fast_retry_policy() -> RetryPolicy {
+    RetryPolicy {
+        max_retries: 3,
+        base_delay: Duration::from_millis(1),
+        max_delay: Duration::from_millis(5),
+    }
+}
+
+fn provider_with_policy(base_url: &str, policy: RetryPolicy) -> OpenAiCompatProvider {
+    OpenAiCompatProvider::new(OpenAiCompatConfig {
+        base_url: base_url.to_string(),
+        api_key: "test-key".to_string(),
+    })
+    .with_retry_policy(policy)
+}
+
+fn provider(base_url: &str) -> OpenAiCompatProvider {
+    provider_with_policy(base_url, fast_retry_policy())
+}
+
+fn base_request() -> CompletionRequest {
+    CompletionRequest {
+        model_id: "gpt-4o-mini".to_string(),
+        system_prompt: "You are a concise test assistant.".to_string(),
+        messages: vec![Message::text(Uuid::nil(), Role::User, "Say hello.", 1_000)],
+        tools: Vec::new(),
+        max_tokens: 128,
+        temperature: None,
+        reasoning_effort: None,
+        prompt_cache_breakpoints: Vec::new(),
+    }
+}
+
+async fn collect_chunks(
+    provider: &OpenAiCompatProvider,
+    request: CompletionRequest,
+) -> Vec<Result<StreamChunk, ProviderError>> {
+    let stream = provider.stream(request).await.expect("stream should start");
+    stream.collect::<Vec<_>>().await
+}
+
+fn ok_chunks(items: &[Result<StreamChunk, ProviderError>]) -> Vec<&StreamChunk> {
+    items
+        .iter()
+        .map(|item| {
+            item.as_ref()
+                .unwrap_or_else(|error| panic!("unexpected stream error: {error:?}"))
+        })
+        .collect()
+}
+
+// =============================================================================
+// 1. Basic text + usage
+// =============================================================================
+
+#[tokio::test]
+async fn basic_text_stream_asserts_request_and_maps_usage() {
+    let server = MockServer::from_cassette("basic_text.jsonl").await;
+    // Trailing slash on base_url is trimmed; base_url already includes /v1.
+    let provider = provider(&format!("{}/v1/", server.base_url));
+    let mut request = base_request();
+    request.tools = vec![ToolDefinition::new(
+        "read",
+        "Read a file from disk",
+        json!({
+            "type": "object",
+            "properties": { "path": { "type": "string" } },
+            "required": ["path"]
+        }),
+    )];
+
+    let items = collect_chunks(&provider, request).await;
+    let chunks = ok_chunks(&items);
+    assert_eq!(chunks.len(), 5, "unexpected chunks: {chunks:?}");
+    assert_eq!(chunks[0], &StreamChunk::TextDelta("Hello".to_string()));
+    assert_eq!(chunks[1], &StreamChunk::TextDelta(", ".to_string()));
+    assert_eq!(chunks[2], &StreamChunk::TextDelta("world!".to_string()));
+    assert_eq!(
+        chunks[3],
+        &StreamChunk::Usage(TokenUsage {
+            input_tokens: 12,
+            output_tokens: 5,
+            cache_read_tokens: 4,
+            cache_write_tokens: 2,
+        })
+    );
+    assert_eq!(
+        chunks[4],
+        &StreamChunk::Done {
+            stop_reason: "stop".to_string(),
+        }
+    );
+    assert_eq!(
+        chunks
+            .iter()
+            .filter(|chunk| matches!(chunk, StreamChunk::Done { .. }))
+            .count(),
+        1,
+        "Done must be emitted exactly once"
+    );
+    assert!(
+        matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+        "Done must be the final chunk"
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let recorded = &requests[0];
+    assert_eq!(recorded.method, "POST");
+    assert_eq!(recorded.path, "/v1/chat/completions");
+    assert_eq!(
+        recorded.headers.get("authorization").map(String::as_str),
+        Some("Bearer test-key")
+    );
+    assert_eq!(
+        recorded.headers.get("content-type").map(String::as_str),
+        Some("application/json")
+    );
+    assert_eq!(
+        recorded.headers.get("accept").map(String::as_str),
+        Some("text/event-stream")
+    );
+
+    let body = &recorded.body;
+    assert_eq!(body["model"], "gpt-4o-mini");
+    assert_eq!(body["max_tokens"], 128);
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["stream_options"], json!({ "include_usage": true }));
+    assert!(
+        body.get("temperature").is_none(),
+        "temperature must be omitted when None"
+    );
+    assert!(
+        body.get("reasoning_effort").is_none(),
+        "reasoning_effort must be omitted when None"
+    );
+    assert_eq!(
+        body["messages"],
+        json!([
+            { "role": "system", "content": "You are a concise test assistant." },
+            { "role": "user", "content": "Say hello." }
+        ])
+    );
+    assert_eq!(
+        body["tools"],
+        json!([{
+            "type": "function",
+            "function": {
+                "name": "read",
+                "description": "Read a file from disk",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                }
+            }
+        }])
+    );
+}
+
+#[tokio::test]
+async fn request_includes_temperature_and_reasoning_effort_only_when_set() {
+    let server = MockServer::from_cassette("basic_text.jsonl").await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let mut request = base_request();
+    request.temperature = Some(0.25);
+    request.reasoning_effort = Some(ReasoningEffort::High);
+
+    let items = collect_chunks(&provider, request).await;
+    assert!(matches!(items.last(), Some(Ok(StreamChunk::Done { .. }))));
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body = &requests[0].body;
+    assert_eq!(body["temperature"], json!(0.25));
+    assert_eq!(body["reasoning_effort"], "high");
+}
+
+// =============================================================================
+// 2. Fragmented tool calls
+// =============================================================================
+
+#[tokio::test]
+async fn fragmented_tool_calls_are_assembled_per_index() {
+    let server = MockServer::from_cassette("fragmented_tool_calls.jsonl").await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let items = collect_chunks(&provider, base_request()).await;
+    let chunks = ok_chunks(&items);
+
+    let starts: Vec<(String, String)> = chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            StreamChunk::ToolCallStart { call_id, name } => Some((call_id.clone(), name.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts.len(), 2, "expected exactly one start per tool call");
+    assert_eq!(
+        starts,
+        vec![
+            ("call_beta".to_string(), "grep".to_string()),
+            ("call_alpha".to_string(), "read".to_string()),
+        ],
+        "id and name fragments must map per streaming index"
+    );
+
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut arguments: HashMap<String, String> = HashMap::new();
+    let mut deltas: HashMap<String, Vec<String>> = HashMap::new();
+    let mut started: HashSet<String> = HashSet::new();
+    for chunk in &chunks {
+        match chunk {
+            StreamChunk::ToolCallStart { call_id, name } => {
+                assert!(
+                    names.insert(call_id.clone(), name.clone()).is_none(),
+                    "duplicate ToolCallStart for {call_id}"
+                );
+                started.insert(call_id.clone());
+            }
+            StreamChunk::ToolCallArgsDelta { call_id, delta } => {
+                assert!(
+                    started.contains(call_id),
+                    "argument delta emitted before ToolCallStart for {call_id}"
+                );
+                deltas
+                    .entry(call_id.clone())
+                    .or_default()
+                    .push(delta.clone());
+                arguments
+                    .entry(call_id.clone())
+                    .or_default()
+                    .push_str(delta);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(names.get("call_alpha").map(String::as_str), Some("read"));
+    assert_eq!(names.get("call_beta").map(String::as_str), Some("grep"));
+    assert_eq!(
+        deltas.get("call_alpha"),
+        Some(&vec![
+            "{\"path\":\"RE".to_string(),
+            "ADME.md\"}".to_string()
+        ]),
+        "an argument fragment received before the name must be buffered until ToolCallStart"
+    );
+    assert_eq!(
+        deltas.get("call_beta"),
+        Some(&vec![
+            "{\"pattern\":\"fn ".to_string(),
+            "main\"}".to_string()
+        ])
+    );
+
+    let alpha_text = arguments.get("call_alpha").expect("alpha arguments");
+    let beta_text = arguments.get("call_beta").expect("beta arguments");
+    assert_eq!(
+        serde_json::from_str::<Value>(alpha_text).expect("alpha arguments are valid JSON"),
+        json!({ "path": "README.md" })
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(beta_text).expect("beta arguments are valid JSON"),
+        json!({ "pattern": "fn main" })
+    );
+
+    let usage_index = chunks
+        .iter()
+        .position(|chunk| matches!(chunk, StreamChunk::Usage(_)))
+        .expect("usage chunk");
+    let done_index = chunks
+        .iter()
+        .position(|chunk| matches!(chunk, StreamChunk::Done { .. }))
+        .expect("done chunk");
+    assert_eq!(done_index, chunks.len() - 1, "Done must be last");
+    assert!(usage_index < done_index, "Usage must precede Done");
+    assert_eq!(
+        chunks[usage_index],
+        &StreamChunk::Usage(TokenUsage {
+            input_tokens: 20,
+            output_tokens: 9,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        })
+    );
+    assert_eq!(
+        chunks[done_index],
+        &StreamChunk::Done {
+            stop_reason: "tool_calls".to_string(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn sse_frames_split_across_network_chunks_are_buffered() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind split-frame listener");
+    let address = listener.local_addr().expect("split-frame listener address");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener
+            .accept()
+            .await
+            .expect("accept split-frame connection");
+        let _ = read_request(&mut socket).await;
+        let _ = socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        // Split one SSE frame in the middle of a JSON string; flush each half.
+        let _ = socket
+            .write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"con")
+            .await;
+        let _ = socket.flush().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = socket
+            .write_all(b"tent\":\"split across chunks\"},\"finish_reason\":null}]}\n\n")
+            .await;
+        let _ = socket
+            .write_all(
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            )
+            .await;
+        let _ = socket.write_all(b"data: [DONE]\n\n").await;
+        let _ = socket.flush().await;
+        let _ = socket.shutdown().await;
+    });
+
+    let provider = provider(&format!("http://{address}/v1"));
+    let items = collect_chunks(&provider, base_request()).await;
+    let chunks = ok_chunks(&items);
+    assert_eq!(
+        chunks,
+        vec![
+            &StreamChunk::TextDelta("split across chunks".to_string()),
+            &StreamChunk::Done {
+                stop_reason: "stop".to_string(),
+            },
+        ],
+        "a partial SSE frame must be buffered across network chunks"
+    );
+    server.await.expect("split-frame server task");
+}
+
+#[tokio::test]
+async fn back_to_back_data_lines_without_blank_separator_are_processed() {
+    let turns = vec![CassetteTurn {
+        status: 200,
+        headers: HashMap::from([(
+            "content-type".to_string(),
+            "text/event-stream".to_string(),
+        )]),
+        sse_frames: vec![
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tight\"},\"finish_reason\":null}]}\n"
+                .to_string(),
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n".to_string(),
+            "data: [DONE]\n".to_string(),
+        ],
+    }];
+    let server = MockServer::start(turns).await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let items = collect_chunks(&provider, base_request()).await;
+    let chunks = ok_chunks(&items);
+    assert_eq!(
+        chunks,
+        vec![
+            &StreamChunk::TextDelta("tight".to_string()),
+            &StreamChunk::Done {
+                stop_reason: "stop".to_string(),
+            },
+        ]
+    );
+    assert_eq!(server.requests().len(), 1);
+}
+
+// =============================================================================
+// 3. Reasoning content + replay
+// =============================================================================
+
+#[tokio::test]
+async fn reasoning_content_streams_and_replays() {
+    let server = MockServer::from_cassette("reasoning_content.jsonl").await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let items = collect_chunks(&provider, base_request()).await;
+    let chunks = ok_chunks(&items);
+
+    let reasoning: String = chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            StreamChunk::ReasoningDelta(delta) => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasoning, "Let me think. The answer is 42.");
+    assert_eq!(
+        chunks
+            .iter()
+            .filter(|chunk| matches!(chunk, StreamChunk::ReasoningDelta(_)))
+            .count(),
+        2,
+        "each reasoning_content delta must map to ReasoningDelta"
+    );
+    let text: String = chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            StreamChunk::TextDelta(delta) => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "Therefore, 42.");
+    assert!(matches!(
+        chunks.last(),
+        Some(StreamChunk::Done { stop_reason }) if stop_reason == "stop"
+    ));
+
+    // Second request built from the persisted Reasoning part replays it as
+    // `reasoning_content` on the assistant wire message.
+    let mut follow_up = base_request();
+    follow_up.messages = vec![
+        Message::text(Uuid::nil(), Role::User, "What is the answer?", 1_000),
+        Message::new(
+            Uuid::nil(),
+            Role::Assistant,
+            vec![
+                MessagePart::reasoning(reasoning.clone(), None),
+                MessagePart::text("Therefore, 42."),
+            ],
+            1_001,
+        ),
+        Message::text(Uuid::nil(), Role::User, "Confirm it.", 1_002),
+    ];
+    let second = collect_chunks(&provider, follow_up).await;
+    assert!(matches!(second.last(), Some(Ok(StreamChunk::Done { .. }))));
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let messages = requests[1].body["messages"]
+        .as_array()
+        .expect("messages array");
+    assert_eq!(messages.len(), 4);
+    let assistant = &messages[2];
+    assert_eq!(assistant["role"], "assistant");
+    assert_eq!(
+        assistant["reasoning_content"],
+        "Let me think. The answer is 42."
+    );
+    assert_eq!(assistant["content"], "Therefore, 42.");
+    assert!(
+        messages[1].get("reasoning_content").is_none(),
+        "reasoning_content belongs on assistant messages only"
+    );
+}
+
+// =============================================================================
+// 4. Message conversion
+// =============================================================================
+
+#[tokio::test]
+async fn message_conversion_preserves_order_and_omits_step_meta() {
+    let server = MockServer::from_cassette("message_conversion.jsonl").await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let session = Uuid::nil();
+    let mut request = base_request();
+    request.system_prompt = "System prompt for conversion test.".to_string();
+    request.tools = vec![ToolDefinition::new(
+        "read",
+        "Read a file from disk",
+        json!({ "type": "object" }),
+    )];
+    request.messages = vec![
+        Message::new(
+            session,
+            Role::User,
+            vec![
+                MessagePart::text("First question"),
+                MessagePart::text("Second line"),
+            ],
+            1_000,
+        ),
+        Message::new(
+            session,
+            Role::Assistant,
+            vec![
+                MessagePart::reasoning("Internal thought", None),
+                MessagePart::text("I will read the file."),
+                MessagePart::tool_call("call_1", "read", json!({ "path": "src/main.rs" })),
+                MessagePart::tool_call("call_2", "grep", json!({ "pattern": "TODO" })),
+                MessagePart::step_meta("gpt-4o-mini", 10, 3, 0, 0, 0.001),
+            ],
+            1_001,
+        ),
+        Message::new(
+            session,
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                "call_1",
+                "read",
+                "fn main() {}",
+                false,
+                false,
+            )],
+            1_002,
+        ),
+        Message::new(
+            session,
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                "call_2",
+                "grep",
+                "no matches",
+                false,
+                false,
+            )],
+            1_003,
+        ),
+        Message::new(
+            session,
+            Role::User,
+            vec![
+                MessagePart::compaction("Earlier conversation was compacted.", Uuid::nil()),
+                MessagePart::text("Continue from here."),
+            ],
+            1_004,
+        ),
+        Message::new(
+            session,
+            Role::Assistant,
+            vec![MessagePart::step_meta("gpt-4o-mini", 1, 1, 0, 0, 0.0)],
+            1_005,
+        ),
+        Message::text(session, Role::User, "Final question.", 1_006),
+    ];
+    request.prompt_cache_breakpoints = vec![
+        PromptCacheBreakpoint::SystemPrompt,
+        PromptCacheBreakpoint::Tool { index: 0 },
+        PromptCacheBreakpoint::Message {
+            message_id: Uuid::nil(),
+            part_index: 0,
+        },
+    ];
+
+    let items = collect_chunks(&provider, request).await;
+    assert!(matches!(items.last(), Some(Ok(StreamChunk::Done { .. }))));
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body = &requests[0].body;
+    let messages = body["messages"].as_array().expect("messages array");
+    assert_eq!(messages.len(), 7, "unexpected wire messages: {messages:#?}");
+    assert_eq!(
+        messages[0],
+        json!({ "role": "system", "content": "System prompt for conversion test." }),
+        "system_prompt must be the first message"
+    );
+    assert_eq!(
+        messages[1],
+        json!({ "role": "user", "content": "First question\nSecond line" }),
+        "multiple Text parts merge with newlines"
+    );
+
+    let assistant = &messages[2];
+    assert_eq!(assistant["role"], "assistant");
+    assert_eq!(assistant["content"], "I will read the file.");
+    assert_eq!(assistant["reasoning_content"], "Internal thought");
+    assert!(assistant.get("tool_call_id").is_none());
+    let tool_calls = assistant["tool_calls"]
+        .as_array()
+        .expect("assistant tool_calls");
+    assert_eq!(tool_calls.len(), 2);
+    assert_eq!(tool_calls[0]["id"], "call_1");
+    assert_eq!(tool_calls[0]["type"], "function");
+    assert_eq!(tool_calls[0]["function"]["name"], "read");
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            tool_calls[0]["function"]["arguments"]
+                .as_str()
+                .expect("tool call arguments are a JSON string")
+        )
+        .expect("tool call arguments parse as JSON"),
+        json!({ "path": "src/main.rs" })
+    );
+    assert_eq!(tool_calls[1]["id"], "call_2");
+    assert_eq!(tool_calls[1]["function"]["name"], "grep");
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            tool_calls[1]["function"]["arguments"]
+                .as_str()
+                .expect("tool call arguments are a JSON string")
+        )
+        .expect("tool call arguments parse as JSON"),
+        json!({ "pattern": "TODO" })
+    );
+
+    assert_eq!(
+        messages[3],
+        json!({ "role": "tool", "tool_call_id": "call_1", "content": "fn main() {}" })
+    );
+    assert_eq!(
+        messages[4],
+        json!({ "role": "tool", "tool_call_id": "call_2", "content": "no matches" })
+    );
+    assert_eq!(
+        messages[5],
+        json!({
+            "role": "user",
+            "content": "Earlier conversation was compacted.\nContinue from here."
+        }),
+        "compaction summary must be rendered as plain text in order"
+    );
+    assert_eq!(
+        messages[6],
+        json!({ "role": "user", "content": "Final question." }),
+        "StepMeta-only messages are omitted"
+    );
+
+    let encoded = body.to_string();
+    assert!(
+        !encoded.contains("cache_control"),
+        "breakpoints are Anthropic-specific"
+    );
+    assert!(!encoded.contains("prompt_cache_breakpoints"));
+    assert!(!encoded.contains("step_meta"));
+    assert!(!encoded.contains("cost_usd"));
+}
+
+// =============================================================================
+// 5. Retries and errors
+// =============================================================================
+
+#[tokio::test]
+async fn retries_429_then_succeeds_with_two_attempts() {
+    let server = MockServer::from_cassette("retry_429_then_200.jsonl").await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+
+    let items = collect_chunks(&provider, base_request()).await;
+    let chunks = ok_chunks(&items);
+    let text: String = chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            StreamChunk::TextDelta(delta) => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "Recovered after retry.");
+    assert!(chunks.iter().any(|chunk| matches!(
+        chunk,
+        StreamChunk::Usage(TokenUsage {
+            input_tokens: 3,
+            output_tokens: 4,
+            ..
+        })
+    )));
+    assert!(matches!(
+        chunks.last(),
+        Some(StreamChunk::Done { stop_reason }) if stop_reason == "stop"
+    ));
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "429 must be retried exactly once");
+    assert_eq!(
+        requests[0].body, requests[1].body,
+        "retries must replay the same request body"
+    );
+}
+
+#[tokio::test]
+async fn non_retryable_400_is_returned_without_retry() {
+    let server = MockServer::from_cassette("status_400.jsonl").await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let error = match provider.stream(base_request()).await {
+        Ok(_) => panic!("a 400 response must not succeed"),
+        Err(error) => error,
+    };
+    match &error {
+        ProviderError::Http {
+            status,
+            message,
+            retry_after,
+        } => {
+            assert_eq!(*status, 400);
+            assert!(
+                message.contains("bad request body"),
+                "expected response body excerpt, got: {message}"
+            );
+            assert_eq!(*retry_after, None);
+        }
+        other => panic!("expected ProviderError::Http 400, got {other:?}"),
+    }
+    assert_eq!(error.status(), Some(400));
+    assert!(!error.is_retryable());
+    assert_eq!(server.requests().len(), 1, "400 must not be retried");
+    assert!(
+        !error.to_string().contains("test-key"),
+        "API key must not leak into error messages"
+    );
+}
+
+#[tokio::test]
+async fn authentication_failures_map_to_auth_without_retry() {
+    let server = MockServer::from_cassette("status_401.jsonl").await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let error = match provider.stream(base_request()).await {
+        Ok(_) => panic!("a 401 response must not succeed"),
+        Err(error) => error,
+    };
+    match &error {
+        ProviderError::Auth { message } => assert!(
+            message.contains("invalid api key"),
+            "expected response body excerpt, got: {message}"
+        ),
+        other => panic!("expected ProviderError::Auth, got {other:?}"),
+    }
+    assert_eq!(server.requests().len(), 1, "401 must not be retried");
+}
+
+#[tokio::test]
+async fn forbidden_maps_to_auth_without_retry() {
+    let turns = vec![CassetteTurn {
+        status: 403,
+        headers: HashMap::from([("content-type".to_string(), "application/json".to_string())]),
+        sse_frames: vec!["{\"error\":{\"message\":\"forbidden key\"}}".to_string()],
+    }];
+    let server = MockServer::start(turns).await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let error = match provider.stream(base_request()).await {
+        Ok(_) => panic!("a 403 response must not succeed"),
+        Err(error) => error,
+    };
+    match &error {
+        ProviderError::Auth { message } => assert!(
+            message.contains("forbidden key"),
+            "expected response body excerpt, got: {message}"
+        ),
+        other => panic!("expected ProviderError::Auth, got {other:?}"),
+    }
+    assert_eq!(server.requests().len(), 1, "403 must not be retried");
+}
+
+#[tokio::test]
+async fn retryable_failures_stop_after_three_retries() {
+    let server = MockServer::from_cassette("retry_exhausted_503.jsonl").await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let error = match provider.stream(base_request()).await {
+        Ok(_) => panic!("four 503 responses must fail"),
+        Err(error) => error,
+    };
+    match &error {
+        ProviderError::Http { status, .. } => assert_eq!(*status, 503),
+        other => panic!("expected ProviderError::Http 503, got {other:?}"),
+    }
+    assert_eq!(
+        server.requests().len(),
+        4,
+        "initial attempt plus three retries"
+    );
+}
+
+#[tokio::test]
+async fn retry_can_succeed_on_the_fourth_attempt() {
+    let overloaded = CassetteTurn {
+        status: 503,
+        headers: HashMap::new(),
+        sse_frames: vec!["{\"error\":{\"message\":\"overloaded\"}}".to_string()],
+    };
+    let success = CassetteTurn {
+        status: 200,
+        headers: HashMap::from([(
+            "content-type".to_string(),
+            "text/event-stream".to_string(),
+        )]),
+        sse_frames: vec![
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fourth attempt\"},\"finish_reason\":null}]}\n\n"
+                .to_string(),
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                .to_string(),
+            "data: [DONE]\n\n".to_string(),
+        ],
+    };
+    let server = MockServer::start(vec![
+        overloaded.clone(),
+        overloaded.clone(),
+        overloaded,
+        success,
+    ])
+    .await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let items = collect_chunks(&provider, base_request()).await;
+    let chunks = ok_chunks(&items);
+    assert_eq!(
+        chunks,
+        vec![
+            &StreamChunk::TextDelta("fourth attempt".to_string()),
+            &StreamChunk::Done {
+                stop_reason: "stop".to_string(),
+            },
+        ]
+    );
+    assert_eq!(
+        server.requests().len(),
+        4,
+        "the fourth attempt (initial + three retries) may succeed"
+    );
+}
+
+#[tokio::test]
+async fn rate_limit_exhaustion_returns_rate_limited_error() {
+    let limited = CassetteTurn {
+        status: 429,
+        headers: HashMap::from([
+            ("content-type".to_string(), "application/json".to_string()),
+            ("retry-after".to_string(), "0".to_string()),
+        ]),
+        sse_frames: vec!["{\"error\":{\"message\":\"still limited\"}}".to_string()],
+    };
+    let server = MockServer::start(vec![
+        limited.clone(),
+        limited.clone(),
+        limited.clone(),
+        limited,
+    ])
+    .await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let error = match provider.stream(base_request()).await {
+        Ok(_) => panic!("four 429 responses must fail"),
+        Err(error) => error,
+    };
+    match &error {
+        ProviderError::RateLimited {
+            message,
+            retry_after,
+        } => {
+            assert!(message.contains("still limited"), "got: {message}");
+            assert_eq!(*retry_after, Some(Duration::ZERO));
+        }
+        other => panic!("expected ProviderError::RateLimited, got {other:?}"),
+    }
+    assert_eq!(error.status(), Some(429));
+    assert_eq!(
+        server.requests().len(),
+        4,
+        "initial attempt plus three retries"
+    );
+}
+
+#[tokio::test]
+async fn mid_stream_provider_error_is_surfaced_without_retry() {
+    let server = MockServer::from_cassette("mid_stream_error.jsonl").await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let stream = provider
+        .stream(base_request())
+        .await
+        .expect("stream should start");
+    let items: Vec<Result<StreamChunk, ProviderError>> = stream.collect().await;
+
+    assert_eq!(items.len(), 2, "unexpected stream items: {items:?}");
+    assert_eq!(
+        items[0].as_ref().expect("text delta"),
+        &StreamChunk::TextDelta("Partial output before failure.".to_string())
+    );
+    let error = match &items[1] {
+        Err(ProviderError::Stream { message }) => message,
+        other => panic!("expected ProviderError::Stream, got {other:?}"),
+    };
+    assert!(
+        error.contains("upstream exploded"),
+        "expected provider error detail, got: {error}"
+    );
+    assert!(
+        !items
+            .iter()
+            .any(|item| matches!(item, Ok(StreamChunk::Done { .. }))),
+        "a mid-stream error must never be followed by a fake Done"
+    );
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "must not retry after a chunk was already yielded"
+    );
+    assert!(
+        !error.contains("test-key"),
+        "API key must not leak into stream errors"
+    );
+}
+
+#[tokio::test]
+async fn malformed_json_in_stream_maps_to_decode_error() {
+    let server = MockServer::from_cassette("malformed_json.jsonl").await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let items = collect_chunks(&provider, base_request()).await;
+    assert_eq!(items.len(), 2, "unexpected stream items: {items:?}");
+    assert_eq!(
+        items[0].as_ref().expect("text delta"),
+        &StreamChunk::TextDelta("before malformed".to_string())
+    );
+    match &items[1] {
+        Err(ProviderError::Decode { message }) => assert!(
+            message.contains("malformed JSON"),
+            "expected decode diagnostic, got: {message}"
+        ),
+        other => panic!("expected ProviderError::Decode, got {other:?}"),
+    }
+    assert!(
+        !items
+            .iter()
+            .any(|item| matches!(item, Ok(StreamChunk::Done { .. }))),
+        "malformed JSON must not produce a fake Done"
+    );
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn sse_error_event_maps_to_stream_error() {
+    let turns = vec![CassetteTurn {
+        status: 200,
+        headers: HashMap::from([(
+            "content-type".to_string(),
+            "text/event-stream".to_string(),
+        )]),
+        sse_frames: vec![
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n"
+                .to_string(),
+            "event: error\ndata: {\"message\":\"overloaded from event\",\"type\":\"server_error\"}\n\n"
+                .to_string(),
+        ],
+    }];
+    let server = MockServer::start(turns).await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let items = collect_chunks(&provider, base_request()).await;
+    assert_eq!(items.len(), 2, "unexpected stream items: {items:?}");
+    assert_eq!(
+        items[0].as_ref().expect("text delta"),
+        &StreamChunk::TextDelta("partial".to_string())
+    );
+    match &items[1] {
+        Err(ProviderError::Stream { message }) => {
+            assert!(message.contains("overloaded from event"), "got: {message}");
+        }
+        other => panic!("expected ProviderError::Stream, got {other:?}"),
+    }
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn error_messages_redact_the_api_key() {
+    let turns = vec![CassetteTurn {
+        status: 400,
+        headers: HashMap::from([("content-type".to_string(), "application/json".to_string())]),
+        sse_frames: vec![
+            "{\"error\":{\"message\":\"request rejected for key test-key\"}}".to_string(),
+        ],
+    }];
+    let server = MockServer::start(turns).await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let error = match provider.stream(base_request()).await {
+        Ok(_) => panic!("a 400 response must fail"),
+        Err(error) => error,
+    };
+    let rendered = error.to_string();
+    assert!(
+        !rendered.contains("test-key"),
+        "API key leaked into error: {rendered}"
+    );
+    assert!(
+        rendered.contains("[redacted]"),
+        "expected redaction marker in error: {rendered}"
+    );
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn truncated_stream_surfaces_stream_error_and_no_done() {
+    let server = MockServer::from_cassette("truncated_stream.jsonl").await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let items = collect_chunks(&provider, base_request()).await;
+    assert_eq!(items.len(), 2, "unexpected stream items: {items:?}");
+    assert_eq!(
+        items[0].as_ref().expect("text delta"),
+        &StreamChunk::TextDelta("Cut off mid-sentence".to_string())
+    );
+    match &items[1] {
+        Err(ProviderError::Stream { message }) => assert!(
+            message.contains("ended before completion"),
+            "expected truncation diagnostic, got: {message}"
+        ),
+        other => panic!("expected ProviderError::Stream, got {other:?}"),
+    }
+    assert!(
+        !items
+            .iter()
+            .any(|item| matches!(item, Ok(StreamChunk::Done { .. }))),
+        "truncated streams must never fabricate Done"
+    );
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "a truncated stream is not retried"
+    );
+}
+
+#[tokio::test]
+async fn clean_eof_after_finish_reason_emits_usage_and_done() {
+    let server = MockServer::from_cassette("clean_eof_after_finish.jsonl").await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let items = collect_chunks(&provider, base_request()).await;
+    let chunks = ok_chunks(&items);
+    assert_eq!(chunks.len(), 3, "unexpected chunks: {chunks:?}");
+    assert_eq!(
+        chunks[0],
+        &StreamChunk::TextDelta("Finished without done sentinel.".to_string())
+    );
+    assert_eq!(
+        chunks[1],
+        &StreamChunk::Usage(TokenUsage {
+            input_tokens: 7,
+            output_tokens: 2,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        })
+    );
+    assert_eq!(
+        chunks[2],
+        &StreamChunk::Done {
+            stop_reason: "length".to_string(),
+        },
+        "the provider's raw finish_reason is preserved"
+    );
+    assert_eq!(server.requests().len(), 1);
+}
+
+// =============================================================================
+// 6. Forward compatibility
+// =============================================================================
+
+#[tokio::test]
+async fn forward_compatible_stream_ignores_unknown_fields_and_shapes() {
+    let server = MockServer::from_cassette("forward_compat.jsonl").await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let items = collect_chunks(&provider, base_request()).await;
+    let chunks = ok_chunks(&items);
+    assert_eq!(
+        chunks,
+        vec![
+            &StreamChunk::TextDelta("Hi".to_string()),
+            &StreamChunk::TextDelta(" there".to_string()),
+            &StreamChunk::Usage(TokenUsage {
+                input_tokens: 9,
+                output_tokens: 3,
+                cache_read_tokens: 1,
+                cache_write_tokens: 0,
+            }),
+            &StreamChunk::Done {
+                stop_reason: "stop".to_string(),
+            },
+        ],
+        "unknown keys, chunk shapes and events must be ignored"
+    );
+    assert_eq!(server.requests().len(), 1);
+}
+
+// =============================================================================
+// Dropping the stream cancels the HTTP request
+// =============================================================================
+
+#[tokio::test]
+async fn dropping_the_stream_cancels_the_in_flight_request() {
+    let (base_url, disconnected) = start_hold_open_server().await;
+    let provider = provider(&format!("{}/v1", base_url));
+    let mut stream = provider
+        .stream(base_request())
+        .await
+        .expect("stream should start");
+    let first = stream
+        .next()
+        .await
+        .expect("first chunk")
+        .expect("first chunk should be ok");
+    assert_eq!(first, StreamChunk::TextDelta("hold".to_string()));
+
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(3), disconnected)
+        .await
+        .expect("timed out waiting for the server to observe the closed connection")
+        .expect("hold-open server dropped its disconnect signal");
+}
+
+/// Accepts one request, writes one SSE frame, then holds the connection until
+/// the client closes it (signalled through the returned receiver).
+async fn start_hold_open_server() -> (String, oneshot::Receiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind hold-open listener");
+    let address = listener.local_addr().expect("hold-open listener address");
+    let (disconnected_tx, disconnected_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        if read_request(&mut socket).await.is_none() {
+            return;
+        }
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        if socket.write_all(head.as_bytes()).await.is_err() {
+            let _ = disconnected_tx.send(());
+            return;
+        }
+        let frame = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hold\"},\"finish_reason\":null}]}\n\n";
+        if socket.write_all(frame.as_bytes()).await.is_err() {
+            let _ = disconnected_tx.send(());
+            return;
+        }
+        if socket.flush().await.is_err() {
+            let _ = disconnected_tx.send(());
+            return;
+        }
+        let mut discard = [0u8; 64];
+        loop {
+            match socket.read(&mut discard).await {
+                Ok(0) | Err(_) => {
+                    let _ = disconnected_tx.send(());
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+    });
+    (format!("http://{address}"), disconnected_rx)
+}
