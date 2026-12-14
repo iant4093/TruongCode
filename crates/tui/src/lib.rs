@@ -1,1 +1,20 @@
-//! Terminal UI library for `opencode-rs` (Phase 2).
+//! Terminal UI and command-line interface for `opencode-rs` (Phase 2).
+//!
+//! The crate is split into three layers:
+//!
+//! * [`cli`] — the Clap surface of the `opencode-rs` binary (`tui`, `run`,
+//!   `sessions`, `undo`, `models`, `auth set`), headless NDJSON event output
+//!   and exit-code handling (T2.E1);
+//! * [`runtime`] — the shared runtime builder wiring config, providers,
+//!   built-in/MCP tools, the permission engine, SQLite persistence, hidden-dir
+//!   snapshots, LSP and the `AgentRunner`; also pure exit-code mapping,
+//!   cancellation wiring and undo (T2.E1);
+//! * [`tui`] — the minimal entry seam for the interactive Ratatui screens that
+//!   T2.E2 adds on top of the runtime.
+//!
+//! The `opencode-rs` binary in `src/main.rs` is a thin wrapper around
+//! [`cli::run`].
+
+pub mod cli;
+pub mod runtime;
+pub mod tui;

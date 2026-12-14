@@ -1,0 +1,766 @@
+//! Shared runtime wiring for the `opencode-rs` CLI and TUI.
+//!
+//! [`Runtime`] is the single place that connects the merged Phase 1 and Phase 2
+//! building blocks into one runnable stack:
+//!
+//! ```text
+//! config (opencode-integrations)
+//!   → provider (opencode-providers) + model catalog entry
+//!   → built-in tools + MCP tools → PermissionEngine
+//!   → FileTracker + GitSnapshotManager + SqliteRepository
+//!   → AgentRunner
+//! ```
+//!
+//! Both the headless `opencode-rs run` command (T2.E1) and the interactive
+//! Ratatui UI (T2.E2) are thin layers on top of this module. The intended
+//! T2.E2 flow is:
+//!
+//! 1. `Runtime::build(options)` with [`PermissionMode::Interactive`];
+//! 2. `let mut events = runtime.events.subscribe();` **before** creating the
+//!    session (the session-created event is published synchronously);
+//! 3. `let session = runtime.create_session()?;` and `runtime.runner_for(&session)`;
+//! 4. drive `runner.run_turn(prompt)` while rendering `AgentEvent`s from
+//!    `events`, answering [`AgentEvent::PermissionRequested`] through
+//!    `runtime.permission_engine.respond(id, decision)`;
+//! 5. call [`Runtime::shutdown`] when leaving the UI so MCP children and LSP
+//!    servers are reaped.
+//!
+//! # State layout and test redirection
+//!
+//! * configuration and auth paths come from [`opencode_integrations::config::ConfigPaths`]
+//!   (`XDG_CONFIG_HOME`, `XDG_DATA_HOME` and, on Windows, `APPDATA`/`LOCALAPPDATA`);
+//! * the SQLite database lives at `<data_dir>/opencode.db` ([`DB_FILENAME`]);
+//! * spilled tool output lives at `<data_dir>/tool-outputs`;
+//! * the hidden snapshot Git directory lives under
+//!   `<state_root>/opencode-rs/snapshots/<workspace-hash>` where `state_root`
+//!   is `XDG_STATE_HOME` (via [`GitSnapshotManager::with_default_state_dir`]);
+//! * setting [`MODELS_ENV_VAR`] (`OPENCODE_RS_MODELS`) points the loader at an
+//!   alternate `models.toml` (relative paths resolve against the workspace
+//!   root), which lets tests direct providers at a loopback mock server.
+//!
+//! Tests and embedders that should not touch process environment variables can
+//! pass explicit [`ConfigPaths`] and a state root through
+//! [`RuntimeOptions::with_paths`] / [`RuntimeOptions::with_state_root`].
+//!
+//! # Exit codes
+//!
+//! [`exit_code_for`] is the pure mapping used by the headless CLI:
+//! `0` success (`Completed` / `MaxSteps`), `1` runtime/provider/config/auth
+//! errors, `2` permission denied, `130` cancelled (Ctrl+C). Cancellation takes
+//! precedence over errors, errors over permission denials, and a permission
+//! denial over a completed / max-steps turn. [`PermissionTracker`] records any
+//! request answered with [`PermissionDecision::Deny`] (including
+//! `NonInteractive` `Ask` → `Deny` and explicit `Deny` rules) so the CLI can
+//! exit `2` even when the agent turn itself completed.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Waker};
+
+use async_trait::async_trait;
+use thiserror::Error;
+use uuid::Uuid;
+
+use opencode_core::agent::{
+    AgentError, AgentRunner, AgentRunnerConfig, MessageStore, SubagentConfig, TurnOutcome,
+};
+use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
+use opencode_core::file_tracker::FileTracker;
+use opencode_core::lsp::LspClient;
+use opencode_core::mode::AgentMode;
+use opencode_core::model::{ModelSpec, ProviderKind, ProviderSpec};
+use opencode_core::permission::engine::{PermissionEngine, PermissionMode};
+use opencode_core::permission::{
+    PermissionDecision, PermissionError, PermissionRequest, PermissionRequester, PermissionRule,
+};
+use opencode_core::provider::Provider;
+use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
+use opencode_core::tool::Tool;
+use opencode_integrations::config::{ConfigError, ConfigLoader, ConfigPaths, LoadedConfig};
+use opencode_integrations::lsp::{LspConfig, LspManager};
+use opencode_integrations::mcp::{McpManager, McpServerConfig, McpServerOutcome};
+use opencode_providers::anthropic::{AnthropicConfig, AnthropicProvider};
+use opencode_providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
+use opencode_storage::repository::{
+    ApprovalRecord, NewSession, SessionRecord, SqliteRepository, StorageError,
+};
+use opencode_storage::snapshots::GitSnapshotManager;
+use opencode_tools::apply_patch::ApplyPatchTool;
+use opencode_tools::bash::BashTool;
+use opencode_tools::edit::EditTool;
+use opencode_tools::file_tracker::InMemoryFileTracker;
+use opencode_tools::glob::GlobTool;
+use opencode_tools::grep::GrepTool;
+use opencode_tools::list::ListTool;
+use opencode_tools::read::ReadTool;
+use opencode_tools::todowrite::TodoWriteTool;
+use opencode_tools::webfetch::WebfetchTool;
+use opencode_tools::write::WriteTool;
+
+/// Environment variable naming an alternate model catalog TOML file.
+///
+/// When set (and non-empty), the path replaces the bundled `config/models.toml`
+/// through [`ConfigPaths::with_model_catalog`]. A relative path is resolved
+/// against the workspace root.
+pub const MODELS_ENV_VAR: &str = "OPENCODE_RS_MODELS";
+
+/// SQLite database filename inside the resolved data directory.
+pub const DB_FILENAME: &str = "opencode.db";
+
+/// Subdirectory of the data directory holding spilled tool output.
+pub const TOOL_OUTPUT_DIRNAME: &str = "tool-outputs";
+
+/// Exit code for a successful turn (`Completed` / `MaxSteps`).
+pub const EXIT_SUCCESS: i32 = 0;
+/// Exit code for runtime, provider, configuration and auth errors.
+pub const EXIT_ERROR: i32 = 1;
+/// Exit code used when any permission request resolved to `Deny`.
+pub const EXIT_PERMISSION_DENIED: i32 = 2;
+/// Exit code for a turn cancelled by Ctrl+C (SIGINT).
+pub const EXIT_CANCELLED: i32 = 130;
+
+/// Typed errors returned by the shared runtime.
+#[derive(Debug, Error)]
+pub enum RuntimeError {
+    /// Configuration, model catalog, instruction or auth loading failed.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// SQLite persistence failed.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    /// Snapshot capture or restore failed.
+    #[error(transparent)]
+    Snapshot(#[from] SnapshotError),
+    /// Permission rule compilation or approval persistence failed.
+    #[error(transparent)]
+    Permission(#[from] PermissionError),
+    /// The agent turn failed fatally.
+    #[error(transparent)]
+    Agent(#[from] AgentError),
+    /// The workspace directory could not be resolved or canonicalized.
+    #[error("cannot resolve the workspace directory: {0}")]
+    Workspace(#[source] std::io::Error),
+    /// A `--session` id does not name a persisted session.
+    #[error("session `{0}` was not found")]
+    SessionNotFound(Uuid),
+    /// The requested session has no recorded snapshot.
+    #[error("no snapshot is recorded for session `{0}`")]
+    NoSnapshot(Uuid),
+    /// No persisted session has a snapshot to restore.
+    #[error("no snapshots are recorded yet; run a turn that mutates a file first")]
+    NoSnapshots,
+}
+
+/// Options for [`Runtime::build`].
+#[derive(Debug, Clone)]
+pub struct RuntimeOptions {
+    /// Workspace root the runtime operates in. Canonicalized by the builder.
+    pub workspace_root: PathBuf,
+    /// Agent mode for new sessions (default [`AgentMode::Build`]).
+    pub mode: AgentMode,
+    /// Optional explicit model id override (`--model`); `None` uses the
+    /// configured mode model via `LoadedConfig::resolve_mode_model`.
+    pub model: Option<String>,
+    /// Permission mode for the [`PermissionEngine`]: `AutoApprove` for
+    /// `--yes`, `NonInteractive` for unattended headless runs, and
+    /// `Interactive` for the T2.E2 UI.
+    pub permission_mode: PermissionMode,
+    /// Explicit config/auth paths (tests and embedders). `None` resolves them
+    /// from the process environment, including [`MODELS_ENV_VAR`].
+    pub paths: Option<ConfigPaths>,
+    /// Explicit snapshot state root (tests and embedders). `None` uses
+    /// `XDG_STATE_HOME` / `HOME` through
+    /// [`GitSnapshotManager::with_default_state_dir`].
+    pub state_root: Option<PathBuf>,
+}
+
+impl RuntimeOptions {
+    /// Start with `workspace_root`, [`AgentMode::Build`], no model override,
+    /// [`PermissionMode::NonInteractive`] and environment-derived paths.
+    pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+            mode: AgentMode::Build,
+            model: None,
+            permission_mode: PermissionMode::NonInteractive,
+            paths: None,
+            state_root: None,
+        }
+    }
+
+    /// Set the agent mode for new sessions.
+    pub fn with_mode(mut self, mode: AgentMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Override the selected model id.
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    /// Set the permission engine mode.
+    pub fn with_permission_mode(mut self, permission_mode: PermissionMode) -> Self {
+        self.permission_mode = permission_mode;
+        self
+    }
+
+    /// Use explicit config/auth paths instead of environment-derived ones.
+    pub fn with_paths(mut self, paths: ConfigPaths) -> Self {
+        self.paths = Some(paths);
+        self
+    }
+
+    /// Use an explicit snapshot state root instead of `XDG_STATE_HOME`.
+    pub fn with_state_root(mut self, state_root: impl Into<PathBuf>) -> Self {
+        self.state_root = Some(state_root.into());
+        self
+    }
+}
+
+/// Thread-safe record of permission denials observed during a run.
+///
+/// [`Runtime`] wraps the [`PermissionEngine`] in a recording
+/// [`PermissionRequester`] that calls [`PermissionTracker::record_denial`]
+/// whenever a request resolves to [`PermissionDecision::Deny`]. The CLI reads
+/// [`PermissionTracker::is_denied`] after the turn to map a completed turn to
+/// exit code `2`.
+#[derive(Debug, Clone, Default)]
+pub struct PermissionTracker {
+    denied: Arc<AtomicBool>,
+}
+
+impl PermissionTracker {
+    /// Create an empty tracker.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record that at least one permission request resolved to `Deny`.
+    pub fn record_denial(&self) {
+        self.denied.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether any permission request has resolved to `Deny` so far.
+    pub fn is_denied(&self) -> bool {
+        self.denied.load(Ordering::SeqCst)
+    }
+}
+
+/// [`PermissionRequester`] wrapper that records every `Deny` decision.
+struct DenialRecordingRequester {
+    inner: Arc<dyn PermissionRequester>,
+    tracker: PermissionTracker,
+}
+
+#[async_trait]
+impl PermissionRequester for DenialRecordingRequester {
+    async fn request(
+        &self,
+        request: PermissionRequest,
+    ) -> Result<PermissionDecision, PermissionError> {
+        let decision = self.inner.request(request).await?;
+        if decision == PermissionDecision::Deny {
+            self.tracker.record_denial();
+        }
+        Ok(decision)
+    }
+}
+
+/// Shared runtime wiring for one workspace: config, providers, tools, permissions,
+/// persistence, snapshots, LSP and MCP.
+///
+/// Build it once with [`Runtime::build`], then subscribe to [`Runtime::events`]
+/// and create runners with [`Runtime::runner_for`]. Call [`Runtime::shutdown`]
+/// before the process exits so MCP and LSP children are cleaned up.
+pub struct Runtime {
+    /// Canonical workspace root the runtime operates in.
+    pub workspace_root: PathBuf,
+    /// Normalized (`/`-separated) workspace root used as the approval key and
+    /// as the session `workspace_path`.
+    pub workspace_key: String,
+    /// Everything loaded from the two config layers, instructions, commands,
+    /// skills and the system prompt.
+    pub loaded: LoadedConfig,
+    /// SQLite database path (`<data_dir>/opencode.db`).
+    pub db_path: PathBuf,
+    /// Durable session, message, snapshot and approval repository.
+    pub repository: SqliteRepository,
+    /// Hidden-directory Git snapshot manager sharing [`Runtime::db_path`].
+    pub snapshot_manager: GitSnapshotManager,
+    /// Event bus shared by the runner, tools, permission engine and UI.
+    pub events: EventBus,
+    /// Permission engine used by the runner and tools. The T2.E2 permission
+    /// modal answers pending prompts with `respond(id, decision)`.
+    pub permission_engine: Arc<PermissionEngine>,
+    /// Denial tracker wired into the runner's permission requester.
+    pub permission_tracker: PermissionTracker,
+    /// Permission requester handed to the runner (the denial-recording wrapper
+    /// around [`Runtime::permission_engine`]).
+    pub permission_requester: Arc<dyn PermissionRequester>,
+    /// Provider for the selected model.
+    pub provider: Arc<dyn Provider>,
+    /// Selected model catalog entry.
+    pub model: ModelSpec,
+    /// Agent mode used for new sessions.
+    pub mode: AgentMode,
+    /// Provider for the cheap explore/subagent/compaction/titling model.
+    pub explore_provider: Arc<dyn Provider>,
+    /// Cheap explore model catalog entry.
+    pub explore_model: ModelSpec,
+    /// Effective system prompt: the loaded prompt plus layered `AGENTS.md`
+    /// instructions when present.
+    pub system_prompt: String,
+    /// Tool registry registered on every runner: all built-in tools followed
+    /// by the connected MCP tools. `AgentRunner::new` appends the built-in
+    /// `subagent` tool because [`Runtime::runner_for`] wires [`SubagentConfig`].
+    pub tools: Vec<Arc<dyn Tool>>,
+    /// In-memory file freshness tracker shared by the tools (clear it after an
+    /// undo so later edits must re-read).
+    pub file_tracker: Arc<InMemoryFileTracker>,
+    /// Lazy LSP diagnostics manager (rooted at the workspace; nothing is
+    /// spawned until a read touches a supported source file).
+    pub lsp: Arc<LspManager>,
+    /// MCP manager owning any connected server processes.
+    pub mcp: McpManager,
+    /// One outcome per requested MCP server, in config order. `Failed` entries
+    /// should be surfaced as warnings on stderr by the frontend.
+    pub mcp_outcomes: Vec<McpServerOutcome>,
+    tool_output_dir: PathBuf,
+}
+
+impl Runtime {
+    /// Resolve config, providers, tools, permissions, persistence, snapshots
+    /// and optional LSP/MCP for `options.workspace_root`, returning the fully
+    /// wired runtime.
+    ///
+    /// Config is loaded through [`ConfigLoader::load`] over environment-resolved
+    /// [`ConfigPaths`] (the same steps as
+    /// `opencode_integrations::config::load`), with [`MODELS_ENV_VAR`] applied
+    /// as the model catalog override first.
+    ///
+    /// # Errors
+    ///
+    /// * [`RuntimeError::Workspace`] — the workspace directory cannot be
+    ///   canonicalized;
+    /// * [`RuntimeError::Config`] — config/model catalog/auth loading fails
+    ///   (including an actionable [`ConfigError::MissingApiKey`]);
+    /// * [`RuntimeError::Storage`] / [`RuntimeError::Snapshot`] — the SQLite
+    ///   database or hidden snapshot directory cannot be opened;
+    /// * [`RuntimeError::Permission`] — a configured permission glob is invalid.
+    pub async fn build(options: RuntimeOptions) -> Result<Self, RuntimeError> {
+        let workspace_root = canonicalize_workspace(&options.workspace_root)?;
+        let workspace_key = opencode_core::normalize_path(&workspace_root);
+        let paths = match options.paths {
+            Some(paths) => paths,
+            None => config_paths(&workspace_root)?,
+        };
+        let loaded = ConfigLoader::new(paths).load()?;
+
+        // --- model + provider for the selected mode / --model override -------
+        let (provider_spec, model) = match options.model.as_deref() {
+            Some(model_id) => {
+                let resolved = loaded.resolve_model(model_id)?;
+                (resolved.provider.clone(), resolved.model.clone())
+            }
+            None => {
+                let resolved = loaded.resolve_mode_model(options.mode)?;
+                (resolved.provider.clone(), resolved.model.clone())
+            }
+        };
+        let api_key = loaded.resolve_api_key_for_provider(&provider_spec.id)?;
+        let provider = build_provider(&provider_spec, &api_key);
+
+        // --- cheap explore model/provider -------------------------------------
+        // A separate `[agents.explore] model` is resolved through
+        // `resolve_mode_model`; when none is configured the selected model is
+        // the explore fallback.
+        let (explore_provider_spec, explore_model) = if loaded.config.agents.explore.is_some() {
+            let resolved = loaded.resolve_mode_model(AgentMode::Explore)?;
+            (resolved.provider.clone(), resolved.model.clone())
+        } else {
+            (provider_spec.clone(), model.clone())
+        };
+        let explore_provider = if explore_provider_spec.id == provider_spec.id {
+            Arc::clone(&provider)
+        } else {
+            let key = loaded.resolve_api_key_for_provider(&explore_provider_spec.id)?;
+            build_provider(&explore_provider_spec, &key)
+        };
+
+        // --- system prompt = loaded prompt + AGENTS.md instructions ----------
+        let system_prompt =
+            compose_system_prompt(&loaded.system_prompt.content, &loaded.instructions.text);
+
+        // --- persistence, snapshots, events -----------------------------------
+        let db_path = database_path(&loaded.paths);
+        let repository = SqliteRepository::open(&db_path)?;
+        let snapshot_manager = match &options.state_root {
+            Some(state_root) => GitSnapshotManager::new(
+                workspace_root.clone(),
+                state_root.clone(),
+                db_path.clone(),
+            )?,
+            None => {
+                GitSnapshotManager::with_default_state_dir(workspace_root.clone(), db_path.clone())?
+            }
+        };
+        let events = EventBus::new(EventBus::DEFAULT_CAPACITY);
+        let permission_tracker = PermissionTracker::new();
+
+        // --- permission rules: config layers, then persisted project approvals
+        let mut rules = loaded.config.permissions.clone();
+        let stored_approvals = repository.list_approvals(&workspace_key)?;
+        rules.extend(stored_approvals.iter().map(ApprovalRecord::to_rule));
+
+        let approval_workspace = workspace_key.clone();
+        let approval_repository = repository.clone();
+        let approval_hook = Arc::new(move |_request: &PermissionRequest, rule: &PermissionRule| {
+            approval_repository
+                .upsert_approval(&approval_workspace, rule.action, &rule.pattern, rule.effect)
+                .map(|_record| ())
+                .map_err(|error| PermissionError::Other(error.to_string()))
+        });
+        let engine = PermissionEngine::new(events.clone(), rules, options.permission_mode)?
+            .with_approval_hook(approval_hook);
+        let permission_engine = Arc::new(engine);
+        let engine_requester: Arc<dyn PermissionRequester> = permission_engine.clone();
+        let permission_requester: Arc<dyn PermissionRequester> =
+            Arc::new(DenialRecordingRequester {
+                inner: engine_requester,
+                tracker: permission_tracker.clone(),
+            });
+
+        // --- built-in tools + MCP tools ---------------------------------------
+        let mut tools: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(ReadTool::new()),
+            Arc::new(WriteTool::new()),
+            Arc::new(EditTool::new()),
+            Arc::new(ApplyPatchTool::new()),
+            Arc::new(GlobTool::new()),
+            Arc::new(GrepTool::new()),
+            Arc::new(ListTool::new()),
+            Arc::new(BashTool::new()),
+            Arc::new(WebfetchTool::new()),
+            Arc::new(TodoWriteTool::new()),
+        ];
+        let mcp = McpManager::new();
+        let enabled_servers: Vec<McpServerConfig> =
+            loaded.config.enabled_mcp_servers().cloned().collect();
+        let mcp_outcomes = if enabled_servers.is_empty() {
+            Vec::new()
+        } else {
+            mcp.connect_all(&enabled_servers).await
+        };
+        tools.extend(mcp.tools());
+
+        // --- lazy LSP manager rooted at the workspace --------------------------
+        let lsp = Arc::new(LspManager::with_config(
+            LspConfig::default().with_root(workspace_root.clone()),
+        ));
+
+        let tool_output_dir = loaded.paths.data_dir.join(TOOL_OUTPUT_DIRNAME);
+        Ok(Self {
+            workspace_root,
+            workspace_key,
+            loaded,
+            db_path,
+            repository,
+            snapshot_manager,
+            events,
+            permission_engine,
+            permission_tracker,
+            permission_requester,
+            provider,
+            model,
+            mode: options.mode,
+            explore_provider,
+            explore_model,
+            system_prompt,
+            tools,
+            file_tracker: Arc::new(InMemoryFileTracker::new()),
+            lsp,
+            mcp,
+            mcp_outcomes,
+            tool_output_dir,
+        })
+    }
+
+    /// Publish the `SessionCreated` event for an already-persisted session
+    /// record. [`Runtime::create_session`] calls this after inserting the row.
+    pub fn announce_session(&self, session: &SessionRecord) {
+        self.events.publish(AgentEvent::SessionCreated {
+            session_id: session.id,
+            parent_id: session.parent_id,
+            title: session.title.clone(),
+            workspace_path: session.workspace_path.clone(),
+            mode: session.mode,
+            model_id: session.model_id.clone(),
+            created_at: session.created_at,
+        });
+    }
+
+    /// Create a session for the workspace, selected model and mode through
+    /// `SqliteRepository::create_session`, then publish [`AgentEvent::SessionCreated`].
+    ///
+    /// Subscribe to [`Runtime::events`] before calling so the event is not
+    /// missed.
+    pub fn create_session(&self) -> Result<SessionRecord, RuntimeError> {
+        let new_session =
+            NewSession::new(self.workspace_key.clone(), self.model.id.clone()).with_mode(self.mode);
+        let session = self.repository.create_session(&new_session)?;
+        self.announce_session(&session);
+        Ok(session)
+    }
+
+    /// Build an [`AgentRunner`] bound to `session` with every runtime piece:
+    /// selected provider/model, system prompt, tools (built-ins + MCP), the
+    /// explore [`SubagentConfig`], workspace, max steps / compaction threshold
+    /// from config, snapshots, tracker, LSP, the denial-recording permission
+    /// requester and the shared [`Runtime::events`] bus.
+    ///
+    /// The runner's mode is `session.mode`; use [`AgentRunner::set_mode`] to
+    /// switch modes live. Each runner gets its own cancellation token (use
+    /// [`AgentRunner::cancel`] or [`spawn_ctrl_c_canceller`]).
+    pub fn runner_for(&self, session: &SessionRecord) -> AgentRunner {
+        let store: Arc<dyn MessageStore> = Arc::new(self.repository.clone());
+        let snapshots: Arc<dyn SnapshotManager> = Arc::new(self.snapshot_manager.clone());
+        let file_tracker: Arc<dyn FileTracker> = self.file_tracker.clone();
+        let lsp_client: Arc<dyn LspClient> = self.lsp.clone();
+        let config = AgentRunnerConfig::new(
+            session.id,
+            Arc::clone(&self.provider),
+            self.model.clone(),
+            self.system_prompt.clone(),
+            store,
+        )
+        .with_tools(self.tools.clone())
+        .with_workspace(self.workspace_root.clone(), self.workspace_root.clone())
+        .with_mode(session.mode)
+        .with_max_steps_per_turn(self.loaded.config.max_steps_per_turn)
+        .with_events(self.events.clone())
+        .with_file_tracker(file_tracker)
+        .with_snapshots(snapshots)
+        .with_lsp_client(Some(lsp_client))
+        .with_permission_requester(Arc::clone(&self.permission_requester))
+        .with_tool_output_dir(Some(self.tool_output_dir.clone()))
+        .with_compaction_threshold(self.loaded.config.compaction_threshold)
+        .with_subagent(SubagentConfig::new(
+            Arc::clone(&self.explore_provider),
+            self.explore_model.clone(),
+        ));
+        AgentRunner::new(config)
+    }
+
+    /// Stop MCP connections and LSP servers. Idempotent; call before exit.
+    pub async fn shutdown(&self) {
+        self.mcp.shutdown().await;
+        self.lsp.shutdown().await;
+    }
+}
+
+/// Resolve the process current directory as a canonical workspace root.
+pub fn current_workspace_root() -> Result<PathBuf, RuntimeError> {
+    let current = std::env::current_dir().map_err(RuntimeError::Workspace)?;
+    canonicalize_workspace(&current)
+}
+
+/// Canonicalize a workspace path and strip a Windows verbatim (`\\?\`) prefix.
+///
+/// Stripping the prefix keeps paths accepted by external Git and process
+/// spawning APIs (see `GitSnapshotManager` and the Phase 1 headless gate).
+pub fn canonicalize_workspace(path: &Path) -> Result<PathBuf, RuntimeError> {
+    let canonical = path.canonicalize().map_err(RuntimeError::Workspace)?;
+    Ok(strip_verbatim_prefix(canonical))
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(text) = path.to_str() {
+            if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = text.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+/// Resolve [`ConfigPaths`] for `workspace_root` from the process environment,
+/// applying the [`MODELS_ENV_VAR`] model catalog override when it is set.
+pub fn config_paths(workspace_root: &Path) -> Result<ConfigPaths, ConfigError> {
+    let paths = ConfigPaths::from_env(workspace_root)?;
+    let paths = match std::env::var_os(MODELS_ENV_VAR) {
+        Some(value) if !value.is_empty() => {
+            let candidate = PathBuf::from(value);
+            let catalog = if candidate.is_absolute() {
+                candidate
+            } else {
+                workspace_root.join(candidate)
+            };
+            paths.with_model_catalog(catalog)
+        }
+        _ => paths,
+    };
+    Ok(paths)
+}
+
+/// Load the complete configuration bundle for `workspace_root` from the
+/// environment-derived paths (honouring [`MODELS_ENV_VAR`]).
+pub fn load_workspace_config(workspace_root: &Path) -> Result<LoadedConfig, RuntimeError> {
+    let paths = config_paths(workspace_root)?;
+    Ok(ConfigLoader::new(paths).load()?)
+}
+
+/// The SQLite database path for resolved `paths`: `<data_dir>/opencode.db`.
+pub fn database_path(paths: &ConfigPaths) -> PathBuf {
+    paths.data_dir.join(DB_FILENAME)
+}
+
+/// Compose the effective system prompt from the loaded prompt and layered
+/// `AGENTS.md` instruction text.
+///
+/// Returns the prompt unchanged when there are no instructions, the instruction
+/// text alone when the prompt is empty, and `"<prompt>\n\n<instructions>"` when
+/// both are non-empty.
+pub fn compose_system_prompt(system_prompt: &str, instructions: &str) -> String {
+    if instructions.trim().is_empty() {
+        system_prompt.to_owned()
+    } else if system_prompt.trim().is_empty() {
+        instructions.to_owned()
+    } else {
+        format!(
+            "{}\n\n{}",
+            system_prompt.trim_end(),
+            instructions.trim_start()
+        )
+    }
+}
+
+/// Map a finished turn (plus whether any permission request was denied) to the
+/// CLI exit code.
+///
+/// * `Cancelled` → [`EXIT_CANCELLED`] (`130`), regardless of denials;
+/// * `Error` → [`EXIT_ERROR`] (`1`), regardless of denials;
+/// * `Completed` / `MaxSteps` with a recorded denial → [`EXIT_PERMISSION_DENIED`]
+///   (`2`);
+/// * otherwise → [`EXIT_SUCCESS`] (`0`).
+pub fn exit_code_for(outcome: &TurnOutcome, denied: bool) -> i32 {
+    match outcome.reason {
+        TurnStopReason::Cancelled => EXIT_CANCELLED,
+        TurnStopReason::Error => EXIT_ERROR,
+        TurnStopReason::Completed | TurnStopReason::MaxSteps => {
+            if denied {
+                EXIT_PERMISSION_DENIED
+            } else {
+                EXIT_SUCCESS
+            }
+        }
+    }
+}
+
+/// Install a Ctrl+C (SIGINT) handler that cancels `runner`'s current turn.
+///
+/// The `tokio::signal::ctrl_c` future is polled once before spawning the
+/// handler task, which registers the signal listener synchronously. A SIGINT
+/// that arrives right after this function returns therefore cancels the runner
+/// (turning into [`TurnStopReason::Cancelled`] → exit code `130`) instead of
+/// killing the process with the default signal disposition.
+///
+/// Callers should abort the returned task once the turn has finished.
+pub fn spawn_ctrl_c_canceller(runner: &AgentRunner) -> tokio::task::JoinHandle<()> {
+    let mut signal = Box::pin(tokio::signal::ctrl_c());
+    let mut context = Context::from_waker(Waker::noop());
+    // Polling once registers the signal listener; `Pending` is the normal result.
+    let _ = signal.as_mut().poll(&mut context);
+    let runner = runner.clone();
+    tokio::spawn(async move {
+        match signal.await {
+            Ok(()) => runner.cancel(),
+            Err(error) => {
+                tracing::warn!(%error, "failed to listen for Ctrl+C; cancellation is unavailable");
+            }
+        }
+    })
+}
+
+/// Report returned by [`undo`] after restoring a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoReport {
+    /// Session whose snapshot was restored.
+    pub session_id: Uuid,
+    /// Snapshot row that was restored.
+    pub snapshot: SnapshotRecord,
+    /// Workspace-relative files recorded in the snapshot (printed by `undo`).
+    pub restored_files: Vec<String>,
+}
+
+/// Restore a workspace snapshot through the hidden-directory snapshot manager.
+///
+/// With `session_id = Some(id)`, the latest snapshot of that session is
+/// restored. With `None`, the most recently updated session that has a
+/// snapshot is chosen from `SqliteRepository::list_sessions`.
+///
+/// The workspace's own `.git` is never touched: the snapshot manager uses its
+/// hidden bare directory under the XDG state root.
+pub async fn undo(
+    workspace_root: &Path,
+    session_id: Option<Uuid>,
+) -> Result<UndoReport, RuntimeError> {
+    let workspace_root = canonicalize_workspace(workspace_root)?;
+    let paths = config_paths(&workspace_root)?;
+    let db_path = database_path(&paths);
+    let repository = SqliteRepository::open(&db_path)?;
+    let manager =
+        GitSnapshotManager::with_default_state_dir(workspace_root.clone(), db_path.clone())?;
+
+    let snapshot = match session_id {
+        Some(id) => {
+            if repository.get_session(id)?.is_none() {
+                return Err(RuntimeError::SessionNotFound(id));
+            }
+            repository
+                .latest_snapshot(id)?
+                .ok_or(RuntimeError::NoSnapshot(id))?
+        }
+        None => {
+            let mut chosen: Option<SnapshotRecord> = None;
+            for session in repository.list_sessions()? {
+                if let Some(snapshot) = repository.latest_snapshot(session.id)? {
+                    chosen = Some(snapshot);
+                    break;
+                }
+            }
+            chosen.ok_or(RuntimeError::NoSnapshots)?
+        }
+    };
+
+    manager.restore(snapshot.id).await?;
+    let restored_files = snapshot.files.clone();
+    let session_id = snapshot.session_id;
+    Ok(UndoReport {
+        session_id,
+        snapshot,
+        restored_files,
+    })
+}
+
+/// Build the provider adapter selected by `provider.kind`.
+fn build_provider(provider: &ProviderSpec, api_key: &str) -> Arc<dyn Provider> {
+    match provider.kind {
+        ProviderKind::Anthropic => Arc::new(AnthropicProvider::new(AnthropicConfig::new(
+            provider.base_url.clone(),
+            api_key,
+        ))),
+        ProviderKind::OpenAiCompat => Arc::new(OpenAiCompatProvider::new(OpenAiCompatConfig {
+            base_url: provider.base_url.clone(),
+            api_key: api_key.to_owned(),
+        })),
+    }
+}

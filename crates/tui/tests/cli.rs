@@ -1,0 +1,2005 @@
+//! CLI integration tests for T2.E1.
+//!
+//! Everything here is deterministic and offline:
+//!
+//! * Clap parsing and exit-code mapping are pure tests;
+//! * `run --yes --json` drives the real `opencode-rs` binary against the shared
+//!   `MockCassetteServer` replaying `tests/cassettes/e2e/phase1_headless_gate.jsonl`
+//!   over loopback, with a custom `models.toml` (via `OPENCODE_RS_MODELS`) and
+//!   all XDG roots redirected to private temp directories;
+//! * permission-denial, auth, models, sessions and undo tests use temp roots
+//!   only, never the real home directory, network or API keys.
+
+mod support;
+
+use std::process::{Output, Stdio};
+use std::time::Duration;
+
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser};
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command as TokioCommand;
+use uuid::Uuid;
+
+use opencode_core::agent::TurnOutcome;
+use opencode_core::event::{AgentEvent, TurnStopReason};
+use opencode_core::message::{Message, MessagePart, Role};
+use opencode_core::mode::AgentMode;
+use opencode_core::normalize_path;
+use opencode_core::permission::engine::PermissionMode;
+use opencode_core::permission::{
+    PermissionAction, PermissionDecision, PermissionEffect, PermissionRequest,
+};
+use opencode_core::snapshot::SnapshotManager;
+use opencode_integrations::config::{load_auth_file, ConfigPaths, BUNDLED_SYSTEM_PROMPT};
+use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
+use opencode_storage::snapshots::GitSnapshotManager;
+use opencode_tui::cli::{
+    AuthArgs, AuthCommand, Cli, CliMode, Command as CliCommand, RunArgs, SessionsArgs, UndoArgs,
+};
+use opencode_tui::runtime::{
+    canonicalize_workspace, exit_code_for, PermissionTracker, Runtime, RuntimeOptions,
+};
+
+use support::{MockCassetteServer, RecordedRequest};
+
+// ---------------------------------------------------------------------------
+// Fixture constants (mirroring tests/cassettes/e2e/phase1_headless_gate.jsonl)
+// ---------------------------------------------------------------------------
+
+const TEST_MODEL: &str = "test-model";
+const CHEAP_MODEL: &str = "test-cheap";
+const TEST_API_KEY: &str = "cli-integration-test-key";
+const STORED_API_KEY: &str = "sk-stored-auth-secret";
+
+const FIRST_PROMPT: &str =
+    "Read greeting.txt, update its greeting line, run the bash check, then confirm.";
+const ORIGINAL_GREETING: &str = "hello e2e\nsecond line\n";
+const EDITED_GREETING: &str = "hello edited e2e\nsecond line\n";
+const FINAL_TEXT: &str =
+    "All done: greeting.txt was read, edited, and the bash check printed e2e-bash-ok.";
+const AGENTS_INSTRUCTIONS: &str =
+    "CLI end-to-end instruction marker: always confirm before editing.";
+
+const BUILTIN_TOOL_NAMES: [&str; 10] = [
+    "read",
+    "write",
+    "edit",
+    "apply_patch",
+    "glob",
+    "grep",
+    "list",
+    "bash",
+    "webfetch",
+    "todowrite",
+];
+
+fn repo_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("resolve the opencode-rs repository root")
+}
+
+fn phase1_cassette() -> std::path::PathBuf {
+    repo_root().join("tests/cassettes/e2e/phase1_headless_gate.jsonl")
+}
+
+/// Write a temp cassette holding only the first four turns of the Phase 1 gate
+/// cassette (`read -> edit -> bash -> final answer`), so a one-turn CLI run
+/// consumes exactly those lines and a detached title request can never eat a
+/// later compaction/follow-up line.
+fn one_turn_cassette(env: &TestEnv) -> std::path::PathBuf {
+    let source = std::fs::read_to_string(phase1_cassette()).expect("read phase1 cassette");
+    let lines: Vec<&str> = source
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(4)
+        .collect();
+    assert_eq!(
+        lines.len(),
+        4,
+        "phase1 cassette must have four first-turn lines"
+    );
+    let path = env.root.path().join("one_turn_cassette.jsonl");
+    std::fs::write(&path, format!("{}\n", lines.join("\n"))).expect("write one-turn cassette");
+    path
+}
+
+// ---------------------------------------------------------------------------
+// Temp roots + child-process helpers
+// ---------------------------------------------------------------------------
+
+/// Private workspace/config/data/state roots for one CLI invocation family.
+struct TestEnv {
+    root: TempDir,
+    workspace: std::path::PathBuf,
+    config_home: std::path::PathBuf,
+    data_home: std::path::PathBuf,
+    state_home: std::path::PathBuf,
+    home: std::path::PathBuf,
+    models_path: std::path::PathBuf,
+    config_path: std::path::PathBuf,
+}
+
+impl TestEnv {
+    fn new() -> Self {
+        let root = TempDir::new().expect("create temp root");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("create workspace dir");
+        let workspace = canonicalize_workspace(&workspace).expect("canonicalize workspace");
+        let config_home = root.path().join("config-home");
+        let data_home = root.path().join("data-home");
+        let state_home = root.path().join("state-home");
+        let home = root.path().join("home");
+        for dir in [&config_home, &data_home, &state_home, &home] {
+            std::fs::create_dir_all(dir).expect("create temp root subdirectory");
+        }
+        let models_path = root.path().join("models.toml");
+        let config_path = workspace.join("opencode.toml");
+        Self {
+            root,
+            workspace,
+            config_home,
+            data_home,
+            state_home,
+            home,
+            models_path,
+            config_path,
+        }
+    }
+
+    /// Write the custom model catalog pointing both providers at `base_url`.
+    fn write_models(&self, base_url: &str) {
+        let base = base_url.trim_end_matches('/');
+        let catalog = format!(
+            "# Custom model catalog for CLI tests.\n\n\
+             [[providers]]\n\
+             id = \"anthropic\"\n\
+             kind = \"anthropic\"\n\
+             base_url = \"{base}\"\n\
+             api_key_env = \"ANTHROPIC_API_KEY\"\n\n\
+             [[providers]]\n\
+             id = \"openai\"\n\
+             kind = \"openai_compat\"\n\
+             base_url = \"{base}/v1\"\n\
+             api_key_env = \"OPENAI_API_KEY\"\n\n\
+             [[models]]\n\
+             id = \"{TEST_MODEL}\"\n\
+             provider = \"anthropic\"\n\
+             context_window = 200000\n\
+             max_output = 16384\n\
+             supports_thinking = false\n\
+             supports_caching = false\n\
+             input_cost_per_mtok = 1.0\n\
+             output_cost_per_mtok = 2.0\n\n\
+             [[models]]\n\
+             id = \"{CHEAP_MODEL}\"\n\
+             provider = \"anthropic\"\n\
+             context_window = 100000\n\
+             max_output = 8192\n\
+             supports_thinking = false\n\
+             supports_caching = false\n\
+             input_cost_per_mtok = 0.5\n\
+             output_cost_per_mtok = 1.0\n"
+        );
+        std::fs::write(&self.models_path, catalog).expect("write custom models.toml");
+    }
+
+    /// Write the project `opencode.toml`: test models, read/bash allow and the
+    /// requested effect for `edit` (`ask`, `deny`, ...).
+    fn write_project_config(&self, edit_effect: &str) {
+        let content = format!(
+            "default_model = \"{TEST_MODEL}\"\n\n\
+             [agents.build]\n\
+             model = \"{TEST_MODEL}\"\n\n\
+             [agents.plan]\n\
+             model = \"{TEST_MODEL}\"\n\n\
+             [agents.explore]\n\
+             model = \"{CHEAP_MODEL}\"\n\n\
+             [permissions]\n\
+             read = \"allow\"\n\
+             edit = \"{edit_effect}\"\n\
+             bash = \"allow\"\n"
+        );
+        std::fs::write(&self.config_path, content).expect("write project opencode.toml");
+    }
+
+    fn write_workspace_file(&self, relative: &str, content: &str) {
+        let path = self.workspace.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create workspace file parent");
+        }
+        std::fs::write(path, content).expect("write workspace file");
+    }
+
+    fn read_workspace_file(&self, relative: &str) -> String {
+        std::fs::read_to_string(self.workspace.join(relative)).expect("read workspace file")
+    }
+
+    fn auth_path(&self) -> std::path::PathBuf {
+        self.data_home.join("opencode-rs").join("auth.toml")
+    }
+
+    fn db_path(&self) -> std::path::PathBuf {
+        self.data_home.join("opencode-rs").join("opencode.db")
+    }
+
+    /// Build the `opencode-rs` child command with every state directory
+    /// redirected to this environment (no API key is injected by default).
+    fn command(&self, args: &[&str]) -> TokioCommand {
+        let mut command = TokioCommand::new(env!("CARGO_BIN_EXE_opencode-rs"));
+        command
+            .args(args)
+            .current_dir(&self.workspace)
+            .env("XDG_CONFIG_HOME", &self.config_home)
+            .env("XDG_DATA_HOME", &self.data_home)
+            .env("XDG_STATE_HOME", &self.state_home)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("APPDATA", &self.config_home)
+            .env("LOCALAPPDATA", &self.data_home)
+            .env("OPENCODE_RS_MODELS", &self.models_path)
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn run_cli(
+        &self,
+        args: &[&str],
+        api_key: Option<&str>,
+        stdin_data: Option<&str>,
+    ) -> Output {
+        let mut command = self.command(args);
+        if let Some(key) = api_key {
+            command.env("ANTHROPIC_API_KEY", key);
+        }
+        run_child(command, &args.join(" "), stdin_data).await
+    }
+}
+
+/// Spawn a configured child, optionally feed its stdin, and wait (bounded).
+async fn run_child(mut command: TokioCommand, label: &str, stdin_data: Option<&str>) -> Output {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin_data.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command
+        .spawn()
+        .unwrap_or_else(|error| panic!("spawn opencode-rs for `{label}`: {error}"));
+    if let Some(data) = stdin_data {
+        let mut stdin = child.stdin.take().expect("child stdin pipe");
+        match stdin.write_all(data.as_bytes()).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(error) => panic!("write stdin for `{label}`: {error}"),
+        }
+        let _ = stdin.shutdown().await;
+    }
+    tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .unwrap_or_else(|_| panic!("opencode-rs `{label}` did not finish within 30s"))
+        .unwrap_or_else(|error| panic!("wait for opencode-rs `{label}`: {error}"))
+}
+
+fn stdout_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn assert_exit(output: &Output, expected: i32, context: &str) {
+    assert_eq!(
+        output.status.code(),
+        Some(expected),
+        "{context}: expected exit code {expected}, got {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        stdout_of(output),
+        stderr_of(output)
+    );
+}
+
+fn parse_events(stdout: &str) -> Vec<AgentEvent> {
+    let mut events = Vec::new();
+    for (index, line) in stdout.lines().enumerate() {
+        assert!(
+            !line.trim().is_empty(),
+            "--json stdout must not contain blank lines (line {})",
+            index + 1
+        );
+        let event: AgentEvent = serde_json::from_str(line).unwrap_or_else(|error| {
+            panic!(
+                "--json stdout line {} is not a valid AgentEvent: {error}\nline: {line}",
+                index + 1
+            )
+        });
+        events.push(event);
+    }
+    assert!(!events.is_empty(), "expected at least one AgentEvent");
+    events
+}
+
+fn short_id(id: Uuid) -> String {
+    id.to_string().chars().take(8).collect()
+}
+
+fn message_text(message: &Message) -> String {
+    message
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            MessagePart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tool_arguments(body: &Value) -> Vec<String> {
+    body["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|tool| {
+            tool["name"]
+                .as_str()
+                .expect("tool definition name")
+                .to_owned()
+        })
+        .collect()
+}
+
+/// Built-in tool names in registration order plus the runtime-added `subagent`.
+fn expected_tool_names() -> Vec<String> {
+    BUILTIN_TOOL_NAMES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .chain(std::iter::once("subagent".to_owned()))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Clap parsing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn clap_parses_every_subcommand_and_run_flags() {
+    let bare = Cli::try_parse_from(["opencode-rs"]).expect("bare invocation parses");
+    assert_eq!(bare.command, None, "no subcommand must default to the TUI");
+
+    let tui = Cli::try_parse_from(["opencode-rs", "tui"]).expect("tui parses");
+    assert_eq!(tui.command, Some(CliCommand::Tui));
+
+    let run = Cli::try_parse_from([
+        "opencode-rs",
+        "run",
+        "hello",
+        "--model",
+        "gpt-4.1",
+        "--mode",
+        "plan",
+        "--yes",
+        "--json",
+    ])
+    .expect("run with all flags parses");
+    assert_eq!(
+        run.command,
+        Some(CliCommand::Run(RunArgs {
+            prompt: "hello".to_owned(),
+            model: Some("gpt-4.1".to_owned()),
+            mode: CliMode::Plan,
+            yes: true,
+            json: true,
+        }))
+    );
+
+    let default_run = Cli::try_parse_from(["opencode-rs", "run", "--json", "hello"])
+        .expect("run with flags before the prompt parses");
+    assert_eq!(
+        default_run.command,
+        Some(CliCommand::Run(RunArgs {
+            prompt: "hello".to_owned(),
+            model: None,
+            mode: CliMode::Build,
+            yes: false,
+            json: true,
+        })),
+        "run defaults: Build mode, no model override, no --yes, no --json"
+    );
+
+    let sessions = Cli::try_parse_from(["opencode-rs", "sessions"]).expect("sessions parses");
+    assert_eq!(
+        sessions.command,
+        Some(CliCommand::Sessions(SessionsArgs { json: false }))
+    );
+    let sessions_json =
+        Cli::try_parse_from(["opencode-rs", "sessions", "--json"]).expect("sessions --json parses");
+    assert_eq!(
+        sessions_json.command,
+        Some(CliCommand::Sessions(SessionsArgs { json: true }))
+    );
+
+    let undo = Cli::try_parse_from(["opencode-rs", "undo"]).expect("undo parses");
+    assert_eq!(
+        undo.command,
+        Some(CliCommand::Undo(UndoArgs { session: None }))
+    );
+    let session_id = Uuid::parse_str("11111111-2222-3333-4444-555555555555").expect("uuid");
+    let undo_session = Cli::try_parse_from([
+        "opencode-rs",
+        "undo",
+        "--session",
+        "11111111-2222-3333-4444-555555555555",
+    ])
+    .expect("undo --session parses");
+    assert_eq!(
+        undo_session.command,
+        Some(CliCommand::Undo(UndoArgs {
+            session: Some(session_id)
+        }))
+    );
+
+    let models = Cli::try_parse_from(["opencode-rs", "models"]).expect("models parses");
+    assert_eq!(models.command, Some(CliCommand::Models));
+
+    let auth =
+        Cli::try_parse_from(["opencode-rs", "auth", "set", "anthropic"]).expect("auth set parses");
+    assert_eq!(
+        auth.command,
+        Some(CliCommand::Auth(AuthArgs {
+            command: AuthCommand::Set {
+                provider: "anthropic".to_owned()
+            }
+        }))
+    );
+
+    let mut command = Cli::command();
+    assert_eq!(command.get_name(), "opencode-rs");
+    assert_eq!(command.get_version(), Some(env!("CARGO_PKG_VERSION")));
+    let help = command.render_help().to_string();
+    command.debug_assert();
+    for subcommand in ["tui", "run", "sessions", "undo", "models", "auth"] {
+        assert!(
+            help.contains(subcommand),
+            "help output must document `{subcommand}`:\n{help}"
+        );
+    }
+
+    assert_eq!(CliMode::Build.as_agent_mode(), AgentMode::Build);
+    assert_eq!(CliMode::Plan.as_agent_mode(), AgentMode::Plan);
+}
+
+#[test]
+fn clap_rejects_invalid_args_and_reports_help_or_version() {
+    let invalid: Vec<Vec<&str>> = vec![
+        vec!["opencode-rs", "bogus"],
+        vec!["opencode-rs", "run"],
+        vec!["opencode-rs", "run", "hello", "--mode", "explore"],
+        vec!["opencode-rs", "run", "hello", "--mode", "bogus"],
+        vec!["opencode-rs", "run", "hello", "--unknown-flag"],
+        vec!["opencode-rs", "undo", "--session", "not-a-uuid"],
+        vec!["opencode-rs", "auth"],
+        vec!["opencode-rs", "auth", "set"],
+        vec!["opencode-rs", "auth", "delete", "anthropic"],
+    ];
+    for args in invalid {
+        let error = Cli::try_parse_from(args.iter().copied())
+            .expect_err("invalid args must be a parse error");
+        assert_eq!(
+            error.exit_code(),
+            2,
+            "expected a clap parse error for {args:?}: {error}"
+        );
+    }
+
+    let mode_error = Cli::try_parse_from(["opencode-rs", "run", "hello", "--mode", "explore"])
+        .expect_err("--mode explore must be rejected");
+    assert_eq!(
+        mode_error.kind(),
+        ErrorKind::InvalidValue,
+        "invalid mode must be a value error, got: {mode_error}"
+    );
+    let missing_prompt = Cli::try_parse_from(["opencode-rs", "run"])
+        .expect_err("run without a prompt must be rejected");
+    assert_eq!(missing_prompt.kind(), ErrorKind::MissingRequiredArgument);
+
+    let help = Cli::try_parse_from(["opencode-rs", "--help"])
+        .expect_err("--help is surfaced as a clap display error");
+    assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+    assert_eq!(help.exit_code(), 0);
+    let version = Cli::try_parse_from(["opencode-rs", "--version"])
+        .expect_err("--version is surfaced as a clap display error");
+    assert_eq!(version.kind(), ErrorKind::DisplayVersion);
+    assert!(version.to_string().contains("opencode-rs"));
+}
+
+// ---------------------------------------------------------------------------
+// 2. Pure exit-code mapping + tracker
+// ---------------------------------------------------------------------------
+
+#[test]
+fn exit_code_mapping_covers_turn_reasons_and_permission_denials() {
+    let outcome = |reason: TurnStopReason| TurnOutcome {
+        session_id: Uuid::new_v4(),
+        steps: 1,
+        reason,
+        final_message_id: None,
+        final_text: None,
+    };
+
+    assert_eq!(exit_code_for(&outcome(TurnStopReason::Completed), false), 0);
+    assert_eq!(exit_code_for(&outcome(TurnStopReason::MaxSteps), false), 0);
+    assert_eq!(
+        exit_code_for(&outcome(TurnStopReason::Cancelled), false),
+        130
+    );
+    assert_eq!(exit_code_for(&outcome(TurnStopReason::Error), false), 1);
+
+    // Any recorded permission denial turns a completed / max-steps turn into 2.
+    assert_eq!(exit_code_for(&outcome(TurnStopReason::Completed), true), 2);
+    assert_eq!(exit_code_for(&outcome(TurnStopReason::MaxSteps), true), 2);
+    // Cancellation and fatal errors keep their more specific exit codes.
+    assert_eq!(
+        exit_code_for(&outcome(TurnStopReason::Cancelled), true),
+        130
+    );
+    assert_eq!(exit_code_for(&outcome(TurnStopReason::Error), true), 1);
+
+    assert!(outcome(TurnStopReason::Cancelled).is_cancelled());
+    assert!(!outcome(TurnStopReason::Completed).is_cancelled());
+
+    let tracker = PermissionTracker::new();
+    assert!(!tracker.is_denied());
+    let clone = tracker.clone();
+    clone.record_denial();
+    assert!(
+        tracker.is_denied(),
+        "clones share the denial flag with the runtime"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. `run --yes --json` end-to-end against the loopback mock SSE cassette
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_yes_json_end_to_end_against_mock_cassette() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_workspace_file("greeting.txt", ORIGINAL_GREETING);
+    env.write_workspace_file("AGENTS.md", &format!("{AGENTS_INSTRUCTIONS}\n"));
+
+    let server = MockCassetteServer::start(one_turn_cassette(&env)).await;
+    env.write_models(server.base_url());
+
+    let output = env
+        .run_cli(
+            &["run", FIRST_PROMPT, "--yes", "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 0, "run --yes --json");
+
+    // --- stdout is pure NDJSON AgentEvent lines -----------------------------------------
+    let stdout = stdout_of(&output);
+    assert!(
+        stdout.ends_with('\n'),
+        "--json output should end with a newline: {stdout:?}"
+    );
+    let events = parse_events(&stdout);
+    let session_id = match &events[0] {
+        AgentEvent::SessionCreated {
+            session_id,
+            parent_id,
+            title,
+            workspace_path,
+            mode,
+            model_id,
+            ..
+        } => {
+            assert!(parent_id.is_none());
+            assert_eq!(title, "", "a fresh session starts untitled");
+            assert_eq!(workspace_path, &normalize_path(&env.workspace));
+            assert_eq!(*mode, AgentMode::Build);
+            assert_eq!(model_id, TEST_MODEL);
+            *session_id
+        }
+        other => panic!("the first --json event must be SessionCreated, got {other:?}"),
+    };
+
+    let started: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolCallStarted { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started, vec!["read", "edit", "bash"]);
+
+    let completed: Vec<(&str, bool)> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolCallCompleted { name, is_error, .. } => {
+                Some((name.as_str(), *is_error))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        completed,
+        vec![("read", false), ("edit", false), ("bash", false)],
+        "every tool call completes successfully under --yes"
+    );
+
+    let step_numbers: Vec<u32> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::StepFinished { step, model_id, .. } => {
+                assert_eq!(model_id, TEST_MODEL);
+                Some(*step)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(step_numbers, vec![1, 2, 3, 4]);
+
+    let deltas: String = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::TextDelta { delta, .. } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas, FINAL_TEXT);
+
+    let finished: Vec<(u32, TurnStopReason)> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::TurnFinished { steps, reason, .. } => Some((*steps, *reason)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished, vec![(4, TurnStopReason::Completed)]);
+    assert!(
+        matches!(events.last(), Some(AgentEvent::TurnFinished { .. })),
+        "TurnFinished must be the last event of the turn: {events:?}"
+    );
+
+    // --- persisted state under the temp XDG dirs ------------------------------------------
+    assert_eq!(
+        env.read_workspace_file("greeting.txt"),
+        EDITED_GREETING,
+        "the edit tool changed the workspace file"
+    );
+    assert!(
+        !env.workspace.join(".git").exists(),
+        "the CLI must never create a .git directory in the workspace"
+    );
+    assert!(
+        env.state_home
+            .join("opencode-rs")
+            .join("snapshots")
+            .is_dir(),
+        "the hidden snapshot directory lives under XDG_STATE_HOME"
+    );
+
+    let repository = SqliteRepository::open(env.db_path()).expect("open temp SQLite repository");
+    let sessions = repository.list_sessions().expect("list persisted sessions");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, session_id);
+    assert_eq!(sessions[0].mode, AgentMode::Build);
+    assert_eq!(sessions[0].model_id, TEST_MODEL);
+    assert_eq!(
+        sessions[0].workspace_path,
+        normalize_path(&env.workspace),
+        "session workspace is the canonical workspace root"
+    );
+    let messages = repository
+        .load_messages(session_id)
+        .expect("load persisted messages");
+    assert_eq!(
+        messages.len(),
+        8,
+        "user prompt, three tool-call rounds with results, final assistant reply"
+    );
+    assert_eq!(messages[0].role, Role::User);
+    assert_eq!(messages[7].role, Role::Assistant);
+    assert_eq!(message_text(&messages[7]), FINAL_TEXT);
+    let snapshots = repository
+        .list_snapshots(session_id)
+        .expect("list snapshot rows");
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].files, vec!["greeting.txt".to_owned()]);
+
+    // --- wire requests: model, system prompt + AGENTS.md, all built-in tools + subagent --
+    let requests = server.recorded_requests();
+    assert!(
+        requests.len() >= 4,
+        "expected at least the four turn requests, got {}",
+        requests.len()
+    );
+    assert!(
+        server.request_count() >= requests.len(),
+        "recorded request counters agree"
+    );
+    assert_eq!(
+        server.remaining_turns(),
+        0,
+        "every cassette line of the turn was consumed"
+    );
+    for request in requests.iter().take(4) {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/v1/messages");
+        assert_eq!(request.header("x-api-key"), Some(TEST_API_KEY));
+    }
+    let bodies: Vec<Value> = requests.iter().take(4).map(RecordedRequest::json).collect();
+    let agent_path = env.workspace.join("AGENTS.md");
+    let expected_instructions = format!(
+        "Instructions from: {}\n{}",
+        agent_path.display(),
+        AGENTS_INSTRUCTIONS
+    );
+    let expected_tools = expected_tool_names();
+    for body in &bodies {
+        assert_eq!(body["model"], TEST_MODEL);
+        assert_eq!(
+            body["tools"].as_array().expect("tools array").len(),
+            expected_tools.len()
+        );
+        assert_eq!(tool_arguments(body), expected_tools);
+        let system = body["system"][0]["text"]
+            .as_str()
+            .expect("system prompt text");
+        assert!(
+            system.starts_with(BUNDLED_SYSTEM_PROMPT.trim_end()),
+            "system prompt must start with the bundled prompt: {system}"
+        );
+        assert!(
+            system.ends_with(&expected_instructions),
+            "AGENTS.md instructions must be appended to the system prompt: {system}"
+        );
+    }
+    assert_eq!(
+        bodies[0]["messages"][0]["content"][0]["text"], FIRST_PROMPT,
+        "the first provider step carries the user prompt"
+    );
+
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Permission denials: NonInteractive Ask -> Deny and explicit Deny under --yes
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_without_yes_denies_ask_exits_2_without_mutation() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_workspace_file("greeting.txt", ORIGINAL_GREETING);
+    let server = MockCassetteServer::start(one_turn_cassette(&env)).await;
+    env.write_models(server.base_url());
+
+    let output = env
+        .run_cli(&["run", FIRST_PROMPT, "--json"], Some(TEST_API_KEY), None)
+        .await;
+    assert_exit(&output, 2, "run without --yes on an edit ask");
+
+    // stdout stays pure AgentEvent NDJSON even when denied.
+    let events = parse_events(&stdout_of(&output));
+    assert!(matches!(
+        events.first(),
+        Some(AgentEvent::SessionCreated { .. })
+    ));
+    let edit_completed = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolCallCompleted {
+                name,
+                is_error,
+                output,
+                ..
+            } if name == "edit" => Some((*is_error, output.clone())),
+            _ => None,
+        })
+        .expect("the edit tool call completes with an error result");
+    assert!(edit_completed.0, "denied edit must be an error tool result");
+    assert!(
+        edit_completed.1.contains("permission denied"),
+        "tool result should explain the denial: {}",
+        edit_completed.1
+    );
+    let finished: Vec<(u32, TurnStopReason)> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::TurnFinished { steps, reason, .. } => Some((*steps, *reason)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        finished,
+        vec![(4, TurnStopReason::Completed)],
+        "the turn itself completes; the exit code reflects the denial"
+    );
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("permission denied"),
+        "stderr should explain the denial: {stderr}"
+    );
+
+    // The mutation never happened and no snapshot was captured.
+    assert_eq!(env.read_workspace_file("greeting.txt"), ORIGINAL_GREETING);
+    let repository = SqliteRepository::open(env.db_path()).expect("open temp SQLite repository");
+    let sessions = repository.list_sessions().expect("list sessions");
+    assert_eq!(sessions.len(), 1);
+    let session_id = sessions[0].id;
+    assert!(
+        repository
+            .list_snapshots(session_id)
+            .expect("list snapshots")
+            .is_empty(),
+        "a denied edit must not capture a snapshot"
+    );
+    assert_eq!(
+        repository
+            .load_messages(session_id)
+            .expect("messages")
+            .len(),
+        8
+    );
+    assert_eq!(server.remaining_turns(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_yes_does_not_override_explicit_deny() {
+    let env = TestEnv::new();
+    env.write_project_config("deny");
+    env.write_workspace_file("greeting.txt", ORIGINAL_GREETING);
+    let server = MockCassetteServer::start(one_turn_cassette(&env)).await;
+    env.write_models(server.base_url());
+
+    let output = env
+        .run_cli(
+            &["run", FIRST_PROMPT, "--yes", "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 2, "explicit edit deny must win over --yes");
+
+    let events = parse_events(&stdout_of(&output));
+    let edit_error = events.iter().any(|event| {
+        matches!(
+            event,
+            AgentEvent::ToolCallCompleted {
+                name,
+                is_error: true,
+                output,
+                ..
+            } if name == "edit" && output.contains("permission denied")
+        )
+    });
+    assert!(
+        edit_error,
+        "the explicit deny must surface as an edit tool error"
+    );
+    assert!(stderr_of(&output).contains("permission denied"));
+    assert_eq!(
+        env.read_workspace_file("greeting.txt"),
+        ORIGINAL_GREETING,
+        "an explicit deny still prevents the mutation under --yes"
+    );
+    let repository = SqliteRepository::open(env.db_path()).expect("open temp SQLite repository");
+    let sessions = repository.list_sessions().expect("list sessions");
+    assert!(repository
+        .list_snapshots(sessions[0].id)
+        .expect("list snapshots")
+        .is_empty());
+    assert_eq!(server.remaining_turns(), 0);
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 5. auth set, missing-key handling, auth.toml resolution
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_set_saves_key_with_0600_and_run_resolves_auth_toml() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_models("http://127.0.0.1:9");
+    env.write_workspace_file("greeting.txt", ORIGINAL_GREETING);
+
+    // 1. Missing key: clean, actionable error on stderr, exit 1, nothing on stdout.
+    let missing = env
+        .run_cli(&["run", "hello", "--yes", "--json"], None, None)
+        .await;
+    assert_exit(&missing, 1, "run without any API key");
+    assert!(
+        stdout_of(&missing).is_empty(),
+        "missing-key failure must not emit partial events: {}",
+        stdout_of(&missing)
+    );
+    let missing_err = stderr_of(&missing);
+    assert!(
+        missing_err.contains("opencode-rs auth set anthropic"),
+        "stderr must point at `opencode-rs auth set anthropic`: {missing_err}"
+    );
+    assert!(
+        missing_err.contains("ANTHROPIC_API_KEY"),
+        "stderr must name the environment variable: {missing_err}"
+    );
+    assert!(
+        !missing_err.contains("panicked"),
+        "missing keys must not panic: {missing_err}"
+    );
+
+    // 2. Empty stdin is rejected cleanly and does not create auth.toml.
+    let empty = env
+        .run_cli(&["auth", "set", "anthropic"], None, Some("   \n"))
+        .await;
+    assert_exit(&empty, 1, "auth set with empty input");
+    assert!(
+        stderr_of(&empty).contains("empty"),
+        "empty input error should be explicit: {}",
+        stderr_of(&empty)
+    );
+    assert!(!env.auth_path().exists());
+
+    // 3. Unknown provider is rejected before reading stdin.
+    let unknown = env
+        .run_cli(&["auth", "set", "does-not-exist"], None, None)
+        .await;
+    assert_exit(&unknown, 1, "auth set for an unknown provider");
+    assert!(
+        stderr_of(&unknown).contains("unknown provider `does-not-exist`"),
+        "stderr: {}",
+        stderr_of(&unknown)
+    );
+    assert!(!env.auth_path().exists());
+
+    // 4. Valid key via stdin: trimmed, 0600 on Unix, never echoed.
+    let raw_key = format!("  {STORED_API_KEY}  \n");
+    let saved = env
+        .run_cli(&["auth", "set", "anthropic"], None, Some(&raw_key))
+        .await;
+    assert_exit(&saved, 0, "auth set anthropic");
+    let saved_out = stdout_of(&saved);
+    let saved_err = stderr_of(&saved);
+    assert!(
+        saved_out.contains(env.auth_path().to_string_lossy().as_ref()),
+        "success message must print the auth path: {saved_out}"
+    );
+    for stream in [&saved_out, &saved_err] {
+        assert!(
+            !stream.contains(STORED_API_KEY),
+            "auth set must never echo the API key: {stream}"
+        );
+    }
+    assert!(env.auth_path().is_file(), "auth.toml must be written");
+    let auth = load_auth_file(&env.auth_path()).expect("load auth.toml");
+    assert_eq!(
+        auth.providers
+            .get("anthropic")
+            .map(|provider| provider.api_key.as_str()),
+        Some(STORED_API_KEY),
+        "the stored key is trimmed of surrounding whitespace"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(env.auth_path())
+            .expect("auth.toml metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "auth.toml must be mode 0600 on Unix");
+    }
+
+    // 5. A later `run` without any key in the environment resolves auth.toml.
+    let server = MockCassetteServer::start(one_turn_cassette(&env)).await;
+    env.write_models(server.base_url());
+    let output = env
+        .run_cli(&["run", FIRST_PROMPT, "--yes", "--json"], None, None)
+        .await;
+    assert_exit(&output, 0, "run using the stored auth.toml key");
+    let events = parse_events(&stdout_of(&output));
+    assert!(matches!(
+        events.first(),
+        Some(AgentEvent::SessionCreated { .. })
+    ));
+    let requests = server.recorded_requests();
+    assert!(requests.len() >= 4);
+    assert!(
+        requests
+            .iter()
+            .take(4)
+            .all(|request| request.header("x-api-key") == Some(STORED_API_KEY)),
+        "the provider must receive the key stored by `auth set`"
+    );
+    assert_eq!(server.remaining_turns(), 0);
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 6. `models`
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn models_lists_catalog_and_marks_configured_default() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_models("http://127.0.0.1:9");
+
+    let custom = env.run_cli(&["models"], None, None).await;
+    assert_exit(&custom, 0, "models with the custom catalog");
+    let out = stdout_of(&custom);
+    for header in [
+        "DEFAULT",
+        "MODEL",
+        "PROVIDER",
+        "CONTEXT",
+        "OUTPUT",
+        "THINKING",
+        "CACHING",
+        "INPUT $/MTOK",
+        "OUTPUT $/MTOK",
+    ] {
+        assert!(
+            out.contains(header),
+            "models output missing `{header}`:\n{out}"
+        );
+    }
+    let model_line = out
+        .lines()
+        .find(|line| line.contains(TEST_MODEL))
+        .expect("test-model row");
+    assert!(
+        model_line.trim_start().starts_with('*'),
+        "configured default must be marked with *: {model_line}"
+    );
+    assert_eq!(
+        model_line.split_whitespace().collect::<Vec<_>>(),
+        vec![
+            "*",
+            TEST_MODEL,
+            "anthropic",
+            "200000",
+            "16384",
+            "no",
+            "no",
+            "1.00",
+            "2.00"
+        ],
+        "model row shows provider, context/output, flags and input/output cost"
+    );
+    let cheap_line = out
+        .lines()
+        .find(|line| line.contains(CHEAP_MODEL))
+        .expect("test-cheap row");
+    assert!(
+        !cheap_line.trim_start().starts_with('*'),
+        "non-default model must not be marked: {cheap_line}"
+    );
+    assert_eq!(
+        cheap_line.split_whitespace().collect::<Vec<_>>(),
+        vec![
+            CHEAP_MODEL,
+            "anthropic",
+            "100000",
+            "8192",
+            "no",
+            "no",
+            "0.50",
+            "1.00"
+        ]
+    );
+    assert!(out.contains(&format!("Default for build mode: {TEST_MODEL}")));
+
+    // With OPENCODE_RS_MODELS unset the bundled catalog is listed and marked.
+    let bundled_env = TestEnv::new();
+    std::fs::write(
+        bundled_env.workspace.join("opencode.toml"),
+        "default_model = \"gpt-4.1\"\n",
+    )
+    .expect("write project config");
+    let mut command = bundled_env.command(&["models"]);
+    command.env_remove("OPENCODE_RS_MODELS");
+    let bundled = run_child(command, "models (bundled catalog)", None).await;
+    assert_exit(&bundled, 0, "models with the bundled catalog");
+    let bundled_out = stdout_of(&bundled);
+    assert!(bundled_out.contains("claude-sonnet-4-5"));
+    assert!(bundled_out.contains("gpt-4.1"));
+    assert!(bundled_out.contains("openai"));
+    let gpt_line = bundled_out
+        .lines()
+        .find(|line| line.contains("gpt-4.1"))
+        .expect("gpt-4.1 row");
+    assert!(
+        gpt_line.trim_start().starts_with('*'),
+        "bundled catalog must mark the configured default: {gpt_line}"
+    );
+    assert_eq!(
+        gpt_line.split_whitespace().collect::<Vec<_>>(),
+        vec!["*", "gpt-4.1", "openai", "1047576", "32768", "no", "no", "2.00", "8.00"]
+    );
+    let sonnet_line = bundled_out
+        .lines()
+        .find(|line| line.contains("claude-sonnet-4-5"))
+        .expect("claude-sonnet-4-5 row");
+    assert!(!sonnet_line.trim_start().starts_with('*'));
+}
+
+// ---------------------------------------------------------------------------
+// 7. `sessions` and `undo`
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessions_and_undo_work_against_temp_state() {
+    let env = TestEnv::new();
+
+    // Empty database: friendly message, exit 0; --json yields an empty array.
+    let empty = env.run_cli(&["sessions"], None, None).await;
+    assert_exit(&empty, 0, "sessions on an empty database");
+    assert!(
+        stdout_of(&empty).contains("No sessions yet"),
+        "empty sessions should be friendly: {}",
+        stdout_of(&empty)
+    );
+    let empty_json = env.run_cli(&["sessions", "--json"], None, None).await;
+    assert_exit(&empty_json, 0, "sessions --json on an empty database");
+    assert_eq!(stdout_of(&empty_json).trim(), "[]");
+
+    // --- seed a repository + snapshot exactly like a completed edit turn ------------------
+    let db_path = env.db_path();
+    let repository = SqliteRepository::open(&db_path).expect("open temp SQLite repository");
+    let session_a = repository
+        .create_session(
+            &NewSession::new(normalize_path(&env.workspace), TEST_MODEL)
+                .with_title("First session")
+                .with_mode(AgentMode::Build),
+        )
+        .expect("create session a");
+    env.write_workspace_file("greeting.txt", ORIGINAL_GREETING);
+    let snapshot_manager = GitSnapshotManager::new(
+        env.workspace.clone(),
+        env.state_home.clone(),
+        db_path.clone(),
+    )
+    .expect("build snapshot manager for seeding");
+    let snapshot = snapshot_manager
+        .snapshot(
+            session_a.id,
+            Uuid::new_v4(),
+            &[std::path::PathBuf::from("greeting.txt")],
+        )
+        .await
+        .expect("capture snapshot");
+
+    // A newer session without any snapshot must be skipped by `undo` (no --session).
+    let session_b = repository
+        .create_session(
+            &NewSession::new(normalize_path(&env.workspace), TEST_MODEL)
+                .with_title("No snapshot session")
+                .with_mode(AgentMode::Plan),
+        )
+        .expect("create session b");
+    repository
+        .update_session_title(session_b.id, "No snapshot session")
+        .expect("bump session b updated_at");
+
+    env.write_workspace_file("greeting.txt", "changed on disk\n");
+
+    // --- sessions table: newest first, short id, mode, model, timestamp, title ------------
+    let table = env.run_cli(&["sessions"], None, None).await;
+    assert_exit(&table, 0, "sessions table");
+    let table_out = stdout_of(&table);
+    for header in ["ID", "MODE", "MODEL", "UPDATED", "TITLE"] {
+        assert!(
+            table_out.contains(header),
+            "sessions table missing `{header}`:\n{table_out}"
+        );
+    }
+    for needle in [
+        TEST_MODEL,
+        "build",
+        "plan",
+        "First session",
+        "No snapshot session",
+        "Z",
+    ] {
+        assert!(
+            table_out.contains(needle),
+            "sessions table missing `{needle}`:\n{table_out}"
+        );
+    }
+    let pos_a = table_out
+        .find(&short_id(session_a.id))
+        .expect("session a short id in table");
+    let pos_b = table_out
+        .find(&short_id(session_b.id))
+        .expect("session b short id in table");
+    assert!(
+        pos_b < pos_a,
+        "sessions must be listed newest (updated_at) first:\n{table_out}"
+    );
+    assert!(
+        !table_out.contains(&session_a.id.to_string()),
+        "the table uses short ids, not the full uuid"
+    );
+
+    let json_output = env.run_cli(&["sessions", "--json"], None, None).await;
+    assert_exit(&json_output, 0, "sessions --json");
+    let records: Vec<SessionRecord> =
+        serde_json::from_str(stdout_of(&json_output).trim()).expect("sessions --json array");
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].id, session_b.id);
+    assert_eq!(records[1].id, session_a.id);
+    assert_eq!(records[1].title, "First session");
+
+    // --- undo (no --session): picks session a, the most recent session WITH a snapshot ----
+    let undo = env.run_cli(&["undo"], None, None).await;
+    assert_exit(&undo, 0, "undo without --session");
+    let undo_out = stdout_of(&undo);
+    assert!(
+        undo_out.contains("greeting.txt"),
+        "undo prints the restored file(s): {undo_out}"
+    );
+    assert_eq!(
+        env.read_workspace_file("greeting.txt"),
+        ORIGINAL_GREETING,
+        "undo restores the snapshot bytes"
+    );
+    assert!(
+        !env.workspace.join(".git").exists(),
+        "undo must never create or touch a workspace .git"
+    );
+    assert_eq!(
+        repository
+            .latest_snapshot(session_a.id)
+            .expect("latest snapshot row"),
+        Some(snapshot.clone()),
+        "restore keeps the snapshot row"
+    );
+
+    // --- undo --session <a>: explicit session works after another mutation ----------------
+    env.write_workspace_file("greeting.txt", "changed again\n");
+    let undo_a = env
+        .run_cli(
+            &["undo", "--session", &session_a.id.to_string()],
+            None,
+            None,
+        )
+        .await;
+    assert_exit(&undo_a, 0, "undo --session <a>");
+    assert_eq!(env.read_workspace_file("greeting.txt"), ORIGINAL_GREETING);
+
+    // --- undo --session <b>: session exists but has no snapshot -> clean error exit 1 ------
+    env.write_workspace_file("greeting.txt", "left alone\n");
+    let undo_b = env
+        .run_cli(
+            &["undo", "--session", &session_b.id.to_string()],
+            None,
+            None,
+        )
+        .await;
+    assert_exit(&undo_b, 1, "undo for a session without snapshots");
+    assert!(
+        stderr_of(&undo_b).contains("no snapshot"),
+        "stderr: {}",
+        stderr_of(&undo_b)
+    );
+    assert_eq!(env.read_workspace_file("greeting.txt"), "left alone\n");
+
+    // --- undo on a fresh environment: no snapshots at all -> clean error exit 1 ------------
+    let fresh = TestEnv::new();
+    let no_snapshots = fresh.run_cli(&["undo"], None, None).await;
+    assert_exit(&no_snapshots, 1, "undo with no snapshots");
+    assert!(
+        stderr_of(&no_snapshots).contains("no snapshot"),
+        "stderr: {}",
+        stderr_of(&no_snapshots)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Runtime seam: AllowAlways approval hook persists and reloads
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_allow_always_persists_approval_and_reloads() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_models("http://127.0.0.1:9");
+
+    let paths = ConfigPaths::from_roots(&env.config_home, &env.data_home, &env.workspace)
+        .with_model_catalog(&env.models_path);
+    paths
+        .auth_store()
+        .save_api_key("anthropic", TEST_API_KEY)
+        .expect("seed temp auth.toml");
+
+    let interactive = Runtime::build(
+        RuntimeOptions::new(env.workspace.clone())
+            .with_paths(paths.clone())
+            .with_state_root(env.state_home.clone())
+            .with_permission_mode(PermissionMode::Interactive),
+    )
+    .await
+    .expect("build interactive runtime");
+    assert_eq!(
+        interactive.permission_engine.mode(),
+        PermissionMode::Interactive
+    );
+    assert_eq!(interactive.model.id, TEST_MODEL);
+    assert_eq!(interactive.explore_model.id, CHEAP_MODEL);
+    assert!(!interactive.permission_tracker.is_denied());
+    assert_eq!(
+        interactive.tools.len(),
+        BUILTIN_TOOL_NAMES.len(),
+        "without MCP servers the runtime registers exactly the built-in tools"
+    );
+
+    let mut events = interactive.events.subscribe();
+    let session = interactive.create_session().expect("create session");
+    let target = normalize_path(&env.workspace.join("greeting.txt"));
+    let request = PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: session.id,
+        action: PermissionAction::Edit,
+        target: target.clone(),
+        description: None,
+    };
+    let requester = interactive.permission_requester.clone();
+    let pending = tokio::spawn(async move { requester.request(request).await });
+
+    // Wait for the interactive PermissionRequested event, then answer AllowAlways.
+    let mut presented_id = None;
+    for _ in 0..16 {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("permission event before timeout")
+            .expect("event on the bus");
+        if let AgentEvent::PermissionRequested { request } = event {
+            presented_id = Some(request.id);
+            break;
+        }
+    }
+    let presented_id = presented_id.expect("PermissionRequested event");
+    assert!(
+        interactive
+            .permission_engine
+            .respond(presented_id, PermissionDecision::AllowAlways)
+            .await,
+        "the presented prompt accepts an AllowAlways answer"
+    );
+    let decision = pending
+        .await
+        .expect("join pending permission request")
+        .expect("permission request resolves");
+    assert_eq!(decision, PermissionDecision::AllowAlways);
+    assert!(
+        !interactive.permission_tracker.is_denied(),
+        "AllowAlways is not a denial"
+    );
+
+    // The approval hook persisted a project-scoped Allow rule to SQLite.
+    let approvals = interactive
+        .repository
+        .list_approvals(&interactive.workspace_key)
+        .expect("list persisted approvals");
+    assert_eq!(approvals.len(), 1, "exactly one approval row was persisted");
+    assert_eq!(approvals[0].action, PermissionAction::Edit);
+    assert_eq!(approvals[0].effect, PermissionEffect::Allow);
+    assert_eq!(approvals[0].pattern, target);
+    assert_eq!(approvals[0].workspace_path, interactive.workspace_key);
+
+    // The in-memory rule is already effective: the same target resolves Allow.
+    let repeat = PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: session.id,
+        action: PermissionAction::Edit,
+        target: target.clone(),
+        description: None,
+    };
+    assert_eq!(
+        interactive
+            .permission_requester
+            .request(repeat)
+            .await
+            .expect("repeat request resolves"),
+        PermissionDecision::Allow
+    );
+    interactive.shutdown().await;
+
+    // A freshly built runtime loads the stored approval: even NonInteractive allows it.
+    let reloaded = Runtime::build(
+        RuntimeOptions::new(env.workspace.clone())
+            .with_paths(paths)
+            .with_state_root(env.state_home.clone())
+            .with_permission_mode(PermissionMode::NonInteractive),
+    )
+    .await
+    .expect("rebuild runtime from the same paths");
+    assert_eq!(
+        reloaded
+            .permission_engine
+            .evaluate(PermissionAction::Edit, &target),
+        PermissionEffect::Allow,
+        "stored project approvals are loaded into the permission engine"
+    );
+    let sessions = reloaded.repository.list_sessions().expect("sessions");
+    assert_eq!(sessions.len(), 1);
+
+    // Function-level cancellation: a pre-cancelled runner returns TurnOutcome
+    // { reason: Cancelled, steps: 0 } and maps to exit code 130 without calling
+    // the provider or persisting a prompt.
+    let runner = reloaded.runner_for(&sessions[0]);
+    runner.cancel();
+    let cancelled = runner
+        .run_turn("this prompt must never reach the provider")
+        .await
+        .expect("a cancelled turn is Ok(TurnOutcome)");
+    assert_eq!(cancelled.reason, TurnStopReason::Cancelled);
+    assert_eq!(cancelled.steps, 0);
+    assert_eq!(exit_code_for(&cancelled, false), 130);
+    assert!(!reloaded.permission_tracker.is_denied());
+    assert!(
+        reloaded
+            .repository
+            .load_messages(sessions[0].id)
+            .expect("load messages")
+            .is_empty(),
+        "a pre-cancelled turn persists nothing"
+    );
+    reloaded.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 9. Cancellation: Ctrl+C maps to exit code 130
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_cancels_turn_and_exits_130() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let cassette = env.root.path().join("sigint_sleep_cassette.jsonl");
+    write_sleep_tool_cassette(&cassette);
+    let server = MockCassetteServer::start(&cassette).await;
+    env.write_models(server.base_url());
+
+    let mut command = env.command(&["run", "start a slow command", "--yes", "--json"]);
+    command
+        .env("ANTHROPIC_API_KEY", TEST_API_KEY)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn opencode-rs for SIGINT test");
+    let pid = child.id().expect("child pid");
+    let stdout = child.stdout.take().expect("child stdout pipe");
+    let mut stderr_pipe = child.stderr.take().expect("child stderr pipe");
+    let stderr_task = tokio::spawn(async move {
+        let mut text = String::new();
+        let _ = stderr_pipe.read_to_string(&mut text).await;
+        text
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut events = Vec::new();
+    let mut sent_sigint = false;
+    while let Ok(Ok(Some(line))) = tokio::time::timeout_at(deadline, lines.next_line()).await {
+        let event: AgentEvent = serde_json::from_str(&line).unwrap_or_else(|error| {
+            panic!("invalid event JSON during SIGINT test: {error}\n{line}")
+        });
+        let is_bash_start =
+            matches!(&event, AgentEvent::ToolCallStarted { name, .. } if name == "bash");
+        events.push(event);
+        if is_bash_start && !sent_sigint {
+            let status = std::process::Command::new("kill")
+                .arg("-INT")
+                .arg(pid.to_string())
+                .status()
+                .expect("run kill -INT");
+            assert!(status.success(), "kill -INT failed for child {pid}");
+            sent_sigint = true;
+        }
+    }
+    assert!(
+        sent_sigint,
+        "expected a ToolCallStarted(bash) event before the deadline; events: {events:?}"
+    );
+    let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
+        .await
+        .expect("the child must exit promptly after SIGINT")
+        .expect("wait for opencode-rs child");
+    let stderr = stderr_task.await.expect("stderr reader task");
+    assert_eq!(
+        status.code(),
+        Some(130),
+        "SIGINT must map to exit code 130; stderr: {stderr}"
+    );
+    assert_eq!(
+        server.request_count(),
+        1,
+        "a cancelled turn makes no further provider request"
+    );
+    assert_eq!(server.remaining_turns(), 0);
+    assert!(matches!(
+        events.first(),
+        Some(AgentEvent::SessionCreated { .. })
+    ));
+    assert!(
+        matches!(
+            events.last(),
+            Some(AgentEvent::TurnFinished {
+                reason: TurnStopReason::Cancelled,
+                ..
+            })
+        ),
+        "the stream must end with TurnFinished {{ reason: Cancelled }}: {events:?}"
+    );
+    assert!(
+        events.iter().any(
+            |event| matches!(event, AgentEvent::ToolCallStarted { name, .. } if name == "bash")
+        ),
+        "the slow tool call started before cancellation"
+    );
+    server.shutdown().await;
+}
+
+/// Build a one-turn Anthropic cassette whose single assistant step calls
+/// `bash` with `sleep 30`, so the SIGINT test can interrupt a running tool.
+#[cfg(unix)]
+fn write_sleep_tool_cassette(path: &std::path::Path) {
+    let event = |name: &str, data: Value| format!("event: {name}\ndata: {data}\n\n");
+    let frames = vec![
+        event(
+            "message_start",
+            serde_json::json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_cli_sigint",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": TEST_MODEL,
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": {"input_tokens": 11, "output_tokens": 1}
+                }
+            }),
+        ),
+        event(
+            "content_block_start",
+            serde_json::json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_cli_sigint",
+                    "name": "bash",
+                    "input": {}
+                }
+            }),
+        ),
+        event(
+            "content_block_delta",
+            serde_json::json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": "{\"command\":\"sleep 30\",\"timeout_ms\":60000}"
+                }
+            }),
+        ),
+        event(
+            "content_block_stop",
+            serde_json::json!({"type": "content_block_stop", "index": 0}),
+        ),
+        event(
+            "message_delta",
+            serde_json::json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+                "usage": {"output_tokens": 5}
+            }),
+        ),
+        event("message_stop", serde_json::json!({"type": "message_stop"})),
+    ];
+    let turn = serde_json::json!({"status": 200, "headers": {}, "sse_frames": frames});
+    std::fs::write(path, format!("{turn}\n")).expect("write SIGINT cassette");
+}
+
+// ---------------------------------------------------------------------------
+// 10. `--mode plan` and `--model` override (runtime wiring)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_plan_mode_with_model_override_is_read_only() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_workspace_file("greeting.txt", ORIGINAL_GREETING);
+    let server = MockCassetteServer::start(one_turn_cassette(&env)).await;
+    env.write_models(server.base_url());
+
+    let output = env
+        .run_cli(
+            &[
+                "run",
+                FIRST_PROMPT,
+                "--model",
+                CHEAP_MODEL,
+                "--mode",
+                "plan",
+                "--json",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 0, "run --mode plan --model test-cheap --json");
+    let events = parse_events(&stdout_of(&output));
+
+    match &events[0] {
+        AgentEvent::SessionCreated { mode, model_id, .. } => {
+            assert_eq!(
+                *mode,
+                AgentMode::Plan,
+                "session records the --mode plan mode"
+            );
+            assert_eq!(model_id, CHEAP_MODEL, "--model overrides the session model");
+        }
+        other => panic!("first event must be SessionCreated, got {other:?}"),
+    }
+
+    // Plan mode withholds mutating tools: read succeeds, edit/bash are rejected.
+    let completed: Vec<(&str, bool)> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolCallCompleted { name, is_error, .. } => {
+                Some((name.as_str(), *is_error))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        completed,
+        vec![("read", false), ("edit", true), ("bash", true)],
+        "Plan mode must reject mutating tool calls without executing them"
+    );
+    assert_eq!(
+        env.read_workspace_file("greeting.txt"),
+        ORIGINAL_GREETING,
+        "Plan mode never mutates the workspace"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            steps: 4,
+            ..
+        })
+    ));
+
+    let requests = server.recorded_requests();
+    assert!(requests.len() >= 4);
+    for request in requests.iter().take(4) {
+        let body = request.json();
+        assert_eq!(
+            body["model"], CHEAP_MODEL,
+            "--model reaches the provider request"
+        );
+        assert_eq!(
+            tool_arguments(&body),
+            vec![
+                "read",
+                "glob",
+                "grep",
+                "list",
+                "webfetch",
+                "todowrite",
+                "subagent"
+            ],
+            "Plan mode advertises only read-only tools"
+        );
+    }
+    assert_eq!(server.remaining_turns(), 0);
+
+    let repository = SqliteRepository::open(env.db_path()).expect("open temp SQLite repository");
+    let sessions = repository.list_sessions().expect("list sessions");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].mode, AgentMode::Plan);
+    assert_eq!(sessions[0].model_id, CHEAP_MODEL);
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 11. Human-readable (non---json) output stream
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_human_output_streams_text_and_summary() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_workspace_file("greeting.txt", ORIGINAL_GREETING);
+    let server = MockCassetteServer::start(one_turn_cassette(&env)).await;
+    env.write_models(server.base_url());
+
+    let output = env
+        .run_cli(&["run", FIRST_PROMPT, "--yes"], Some(TEST_API_KEY), None)
+        .await;
+    assert_exit(&output, 0, "run in human-readable mode");
+    let stdout = stdout_of(&output);
+    let stderr = stderr_of(&output);
+    assert!(
+        stdout.contains(FINAL_TEXT),
+        "human output must stream the assistant text deltas to stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("| completed | 4 steps |"),
+        "human output must end with a final summary:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("in / ") && stdout.contains("out tokens"),
+        "summary reports token usage:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("{\"type\":\"session_created\""),
+        "human mode must not print NDJSON events:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("tool read ok") && stderr.contains("tool edit ok"),
+        "tool progress belongs on stderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("edited"),
+        "the streamed final answer is visible on stdout"
+    );
+    assert_eq!(env.read_workspace_file("greeting.txt"), EDITED_GREETING);
+    assert_eq!(server.remaining_turns(), 0);
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 12. Clean configuration / provider error exits (exit code 1, pure stderr)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_unknown_model_is_a_clean_config_error() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_models("http://127.0.0.1:9");
+    env.write_workspace_file("greeting.txt", ORIGINAL_GREETING);
+
+    let output = env
+        .run_cli(
+            &[
+                "run",
+                "hello",
+                "--model",
+                "does-not-exist",
+                "--yes",
+                "--json",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 1, "run with an unknown --model");
+    assert!(
+        stdout_of(&output).is_empty(),
+        "a config failure happens before any turn event: {}",
+        stdout_of(&output)
+    );
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("unknown model `does-not-exist`"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_provider_error_exits_1_with_pure_event_stream() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_workspace_file("greeting.txt", ORIGINAL_GREETING);
+    let cassette = repo_root().join("tests/cassettes/anthropic/http_400.jsonl");
+    let server = MockCassetteServer::start(&cassette).await;
+    env.write_models(server.base_url());
+
+    let output = env
+        .run_cli(
+            &["run", "hello", "--yes", "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 1, "provider 400 error");
+
+    // stdout stays pure AgentEvent JSON: SessionCreated, Error{fatal}, TurnFinished.
+    let events = parse_events(&stdout_of(&output));
+    assert!(matches!(
+        events.first(),
+        Some(AgentEvent::SessionCreated { .. })
+    ));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Error { fatal: true, .. })),
+        "a provider failure emits a fatal Error event: {events:?}"
+    );
+    assert!(
+        matches!(
+            events.last(),
+            Some(AgentEvent::TurnFinished {
+                reason: TurnStopReason::Error,
+                ..
+            })
+        ),
+        "the stream ends with TurnFinished {{ reason: Error }}: {events:?}"
+    );
+    let stderr = stderr_of(&output);
+    assert!(stderr.contains("error:"), "stderr: {stderr}");
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+    assert_eq!(server.remaining_turns(), 0);
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 13. Optional MCP wiring: a failed server warns on stderr and is skipped
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_warns_about_failed_mcp_server_and_still_completes() {
+    use std::io::Write as _;
+
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_workspace_file("greeting.txt", ORIGINAL_GREETING);
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&env.config_path)
+        .expect("open opencode.toml for append");
+    writeln!(
+        config,
+        "\n[mcp.servers.broken]\ntransport = \"stdio\"\ncommand = \"opencode-rs-definitely-missing-mcp-command\"\n"
+    )
+    .expect("append broken MCP server config");
+    drop(config);
+
+    let server = MockCassetteServer::start(one_turn_cassette(&env)).await;
+    env.write_models(server.base_url());
+
+    let output = env
+        .run_cli(
+            &["run", FIRST_PROMPT, "--yes", "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 0, "run with a skipped MCP server");
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("warning: MCP server `broken` was skipped"),
+        "a failed MCP server must warn on stderr: {stderr}"
+    );
+    // stdout remains pure event JSON (warnings never leak into --json output).
+    let events = parse_events(&stdout_of(&output));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    )));
+    let requests = server.recorded_requests();
+    assert!(requests.len() >= 4);
+    assert_eq!(
+        tool_arguments(&requests[0].json()),
+        expected_tool_names(),
+        "a skipped MCP server contributes no tools"
+    );
+    assert_eq!(server.remaining_turns(), 0);
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 14. Runtime wiring: explore fallback and runner config knobs
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_explore_fallback_and_runner_config_wiring() {
+    let env = TestEnv::new();
+    env.write_models("http://127.0.0.1:9");
+    // No [agents.explore]: the selected model must be the explore fallback.
+    std::fs::write(
+        &env.config_path,
+        format!(
+            "default_model = \"{TEST_MODEL}\"\n\
+             compaction_threshold = 0.5\n\
+             max_steps_per_turn = 7\n\n\
+             [agents.build]\n\
+             model = \"{TEST_MODEL}\"\n\n\
+             [agents.plan]\n\
+             model = \"{TEST_MODEL}\"\n"
+        ),
+    )
+    .expect("write project config without explore model");
+    let paths = ConfigPaths::from_roots(&env.config_home, &env.data_home, &env.workspace)
+        .with_model_catalog(&env.models_path);
+    paths
+        .auth_store()
+        .save_api_key("anthropic", TEST_API_KEY)
+        .expect("seed temp auth.toml");
+
+    let runtime = Runtime::build(
+        RuntimeOptions::new(env.workspace.clone())
+            .with_paths(paths.clone())
+            .with_state_root(env.state_home.clone())
+            .with_model(CHEAP_MODEL)
+            .with_mode(AgentMode::Plan),
+    )
+    .await
+    .expect("build runtime with --model override");
+    assert_eq!(
+        runtime.model.id, CHEAP_MODEL,
+        "--model overrides the mode model"
+    );
+    assert_eq!(
+        runtime.explore_model.id, CHEAP_MODEL,
+        "without a separate explore model the selected model is the explore fallback"
+    );
+    assert_eq!(runtime.mode, AgentMode::Plan);
+
+    let session = runtime.create_session().expect("create session");
+    let runner = runtime.runner_for(&session);
+    assert_eq!(runner.mode(), AgentMode::Plan);
+    assert_eq!(runner.config().max_steps_per_turn, 7);
+    assert!((runner.config().compaction_threshold - 0.5).abs() < f64::EPSILON);
+    assert!(
+        runner.config().subagent.is_some(),
+        "the runner registers the explore subagent config"
+    );
+    assert!(
+        runner.config().lsp_client.is_some(),
+        "the lazy LSP manager is wired into the runner"
+    );
+    let runner_tool_names: Vec<&str> = runner
+        .config()
+        .tools
+        .iter()
+        .map(|tool| tool.name())
+        .collect();
+    for builtin in BUILTIN_TOOL_NAMES {
+        assert!(
+            runner_tool_names.contains(&builtin),
+            "runner is missing built-in tool `{builtin}`: {runner_tool_names:?}"
+        );
+    }
+    assert!(runner_tool_names.contains(&"subagent"));
+    runtime.shutdown().await;
+
+    // Without --model the configured default model is selected for explore too.
+    let defaulted = Runtime::build(
+        RuntimeOptions::new(env.workspace.clone())
+            .with_paths(paths)
+            .with_state_root(env.state_home.clone()),
+    )
+    .await
+    .expect("build runtime without --model");
+    assert_eq!(defaulted.model.id, TEST_MODEL);
+    assert_eq!(defaulted.explore_model.id, TEST_MODEL);
+    defaulted.shutdown().await;
+}

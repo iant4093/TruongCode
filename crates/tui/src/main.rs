@@ -1,5 +1,12 @@
-//! `opencode-rs` binary stub. The real CLI/TUI arrives in Phase 2 (T2.E1/T2.E2).
+//! `opencode-rs` binary entry point: parse the Clap CLI and run it.
 
-fn main() {
-    println!("opencode-rs: Phase 0 workspace scaffold — the TUI is implemented in Phase 2.");
+use clap::Parser;
+
+use opencode_tui::cli::{self, Cli};
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    let cli = Cli::parse();
+    let code = cli::run(cli).await;
+    std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
