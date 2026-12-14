@@ -1,0 +1,414 @@
+//! JSON-RPC message helpers and MCP payload parsing shared by all transports.
+
+use serde_json::{json, Value};
+
+use super::McpError;
+
+/// Build a JSON-RPC 2.0 request object.
+pub(crate) fn request_message(id: u64, method: &str, params: Option<Value>) -> Value {
+    message_object(Some(id), method, params)
+}
+
+/// Build a JSON-RPC 2.0 notification object (no `id`, no response expected).
+pub(crate) fn notification_message(method: &str, params: Option<Value>) -> Value {
+    message_object(None, method, params)
+}
+
+fn message_object(id: Option<u64>, method: &str, params: Option<Value>) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("jsonrpc".to_owned(), Value::String("2.0".to_owned()));
+    if let Some(id) = id {
+        object.insert("id".to_owned(), Value::from(id));
+    }
+    object.insert("method".to_owned(), Value::String(method.to_owned()));
+    if let Some(params) = params {
+        object.insert("params".to_owned(), params);
+    }
+    Value::Object(object)
+}
+
+/// Extract a numeric JSON-RPC id from a message, accepting numeric strings as a lenient fallback.
+pub(crate) fn response_id(value: &Value) -> Option<u64> {
+    match value.get("id") {
+        Some(Value::Number(number)) => number.as_u64(),
+        Some(Value::String(text)) => text.parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn response_matches(value: &Value, expected_id: u64) -> bool {
+    // Server-initiated requests also carry an `id`; only responses lack a `method`.
+    value.get("method").is_none() && response_id(value) == Some(expected_id)
+}
+
+/// Convert one JSON-RPC response for `expected_id` into its result or a typed error.
+///
+/// Returns `None` when `value` is not a response for `expected_id` (for example a notification or
+/// a server-initiated request).
+pub(crate) fn take_response(value: &Value, expected_id: u64) -> Option<Result<Value, McpError>> {
+    if !response_matches(value, expected_id) {
+        return None;
+    }
+    if let Some(error) = value.get("error") {
+        let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown JSON-RPC error");
+        return Some(Err(McpError::Rpc {
+            code,
+            message: message.to_owned(),
+        }));
+    }
+    Some(match value.get("result") {
+        Some(result) => Ok(result.clone()),
+        None => Err(McpError::Protocol(format!(
+            "JSON-RPC response for request {expected_id} has neither `result` nor `error`"
+        ))),
+    })
+}
+
+/// Resolve a single response or a JSON-RPC batch payload to the result for `expected_id`.
+pub(crate) fn take_response_from_payload(
+    payload: &Value,
+    expected_id: u64,
+) -> Result<Value, McpError> {
+    match payload {
+        Value::Array(items) => {
+            for item in items {
+                if let Some(outcome) = take_response(item, expected_id) {
+                    return outcome;
+                }
+            }
+        }
+        other => {
+            if let Some(outcome) = take_response(other, expected_id) {
+                return outcome;
+            }
+        }
+    }
+    Err(McpError::Protocol(format!(
+        "JSON-RPC payload contained no response for request {expected_id}"
+    )))
+}
+
+/// Build a reply when `value` is a server-initiated JSON-RPC request.
+///
+/// Only `ping` is supported (answered with an empty result); any other server request is rejected
+/// with `-32601 Method not found`, since sampling/roots/elicitation are deliberately out of scope.
+pub(crate) fn server_request_reply(value: &Value) -> Option<Value> {
+    let method = value.get("method").and_then(Value::as_str)?;
+    let id = value.get("id")?;
+    if id.is_null() {
+        return None;
+    }
+    if method == "ping" {
+        Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+    } else {
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("method not supported by client: {method}"),
+            },
+        }))
+    }
+}
+
+/// One tool advertised by `tools/list`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct McpToolDescriptor {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) input_schema: Value,
+}
+
+/// One parsed page of `tools/list`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ToolsPage {
+    pub(crate) tools: Vec<McpToolDescriptor>,
+    pub(crate) next_cursor: Option<String>,
+}
+
+/// Parse one `tools/list` result page.
+pub(crate) fn parse_tools_page(result: &Value) -> Result<ToolsPage, McpError> {
+    let Some(object) = result.as_object() else {
+        return Err(McpError::Protocol(
+            "tools/list result was not a JSON object".to_owned(),
+        ));
+    };
+    let Some(raw_tools) = object.get("tools").and_then(Value::as_array) else {
+        return Err(McpError::Protocol(
+            "tools/list result is missing the `tools` array".to_owned(),
+        ));
+    };
+    let mut tools = Vec::new();
+    for raw in raw_tools {
+        let Some(name) = raw
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+        else {
+            tracing::warn!("ignoring MCP tool entry without a non-empty `name`");
+            continue;
+        };
+        let description = raw
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let input_schema = match raw.get("inputSchema") {
+            Some(schema @ Value::Object(_)) => schema.clone(),
+            _ => json!({ "type": "object", "properties": {} }),
+        };
+        tools.push(McpToolDescriptor {
+            name: name.to_owned(),
+            description,
+            input_schema,
+        });
+    }
+    let next_cursor = object
+        .get("nextCursor")
+        .and_then(Value::as_str)
+        .filter(|cursor| !cursor.is_empty())
+        .map(str::to_owned);
+    Ok(ToolsPage { tools, next_cursor })
+}
+
+/// Normalized outcome of one `tools/call` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToolCallOutcome {
+    pub(crate) content: String,
+    pub(crate) is_error: bool,
+}
+
+/// Parse a `tools/call` result into concatenated text plus the `isError` flag.
+///
+/// Text items are concatenated in order with `\n`. Image/audio/resource payloads are summarized
+/// instead of echoing base64 data. When no content items are present, `structuredContent` is
+/// serialized as compact JSON as a fallback.
+pub(crate) fn parse_tool_call_result(result: &Value) -> Result<ToolCallOutcome, McpError> {
+    let Some(object) = result.as_object() else {
+        return Err(McpError::Protocol(
+            "tools/call result was not a JSON object".to_owned(),
+        ));
+    };
+    let is_error = object
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut pieces: Vec<String> = Vec::new();
+    if let Some(items) = object.get("content").and_then(Value::as_array) {
+        for item in items {
+            let piece = summarize_content_item(item);
+            if !piece.is_empty() {
+                pieces.push(piece);
+            }
+        }
+    }
+    if pieces.is_empty() {
+        if let Some(structured) = object
+            .get("structuredContent")
+            .filter(|value| !value.is_null())
+        {
+            if let Ok(text) = serde_json::to_string(structured) {
+                pieces.push(text);
+            }
+        }
+    }
+    Ok(ToolCallOutcome {
+        content: pieces.join("\n"),
+        is_error,
+    })
+}
+
+fn summarize_content_item(item: &Value) -> String {
+    let Some(object) = item.as_object() else {
+        return "[malformed MCP content item]".to_owned();
+    };
+    let kind = object
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    match kind {
+        "text" => object
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        "image" | "audio" => {
+            let mime = object
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("application/octet-stream");
+            let chars = object
+                .get("data")
+                .and_then(Value::as_str)
+                .map(str::len)
+                .unwrap_or(0);
+            format!("[{kind}: {mime}, {chars} base64 chars]")
+        }
+        "resource" => match object.get("resource") {
+            Some(resource) => summarize_resource(resource),
+            None => "[resource: <missing>]".to_owned(),
+        },
+        "resource_link" => {
+            let uri = object
+                .get("uri")
+                .and_then(Value::as_str)
+                .unwrap_or("<unknown uri>");
+            match object.get("name").and_then(Value::as_str) {
+                Some(name) => format!("[resource link: {uri} ({name})]"),
+                None => format!("[resource link: {uri}]"),
+            }
+        }
+        other => format!("[{other} content omitted]"),
+    }
+}
+
+fn summarize_resource(resource: &Value) -> String {
+    let Some(object) = resource.as_object() else {
+        return "[resource: <malformed>]".to_owned();
+    };
+    let uri = object
+        .get("uri")
+        .and_then(Value::as_str)
+        .unwrap_or("<unknown uri>");
+    let mime = object
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or("application/octet-stream");
+    if let Some(text) = object.get("text").and_then(Value::as_str) {
+        format!("[resource: {uri}]\n{text}")
+    } else if let Some(blob) = object.get("blob").and_then(Value::as_str) {
+        format!("[resource: {uri}, {mime}, {} base64 chars]", blob.len())
+    } else {
+        format!("[resource: {uri}, {mime}]")
+    }
+}
+
+/// Incremental parser for `text/event-stream` bodies.
+///
+/// Feed raw bytes with [`SseDecoder::push`], then drain complete `data:` payloads with
+/// [`SseDecoder::next_event`]. Handles LF and CRLF line endings, comments, ignored fields and
+/// multi-line `data:` fields (joined with `\n`). Runs of consecutive events are handled in order.
+pub(crate) struct SseDecoder {
+    buffer: Vec<u8>,
+    data_lines: Vec<String>,
+}
+
+impl SseDecoder {
+    pub(crate) fn new() -> Self {
+        Self {
+            buffer: Vec::new(),
+            data_lines: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
+        self.buffer.extend_from_slice(chunk);
+    }
+
+    /// Return the next complete event's `data` payload, if one is buffered.
+    pub(crate) fn next_event(&mut self) -> Option<String> {
+        loop {
+            let newline = self.buffer.iter().position(|byte| *byte == b'\n')?;
+            let mut line: Vec<u8> = self.buffer.drain(..=newline).collect();
+            if line.last() == Some(&b'\n') {
+                line.pop();
+            }
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            let Ok(text) = String::from_utf8(line) else {
+                // Non-UTF-8 bytes cannot be a JSON payload; drop the line and keep parsing.
+                continue;
+            };
+            if text.is_empty() {
+                if self.data_lines.is_empty() {
+                    continue;
+                }
+                let payload = self.data_lines.join("\n");
+                self.data_lines.clear();
+                return Some(payload);
+            }
+            if text.starts_with(':') {
+                continue;
+            }
+            if let Some(rest) = text.strip_prefix("data:") {
+                let rest = rest.strip_prefix(' ').unwrap_or(rest);
+                self.data_lines.push(rest.to_owned());
+            }
+            // `event:`, `id:`, `retry:` and unknown fields are ignored.
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sse_decoder_handles_crlf_comments_multiline_and_trailing_events() {
+        let mut decoder = SseDecoder::new();
+        decoder.push(b": comment\r\nevent: message\r\ndata: {\"a\":\r\ndata: 1}\r\n\r\n");
+        assert_eq!(decoder.next_event().as_deref(), Some("{\"a\":\n1}"));
+        assert_eq!(decoder.next_event(), None);
+        decoder.push(b"data: {\"b\":2}");
+        decoder.push(b"\n\n");
+        assert_eq!(decoder.next_event().as_deref(), Some("{\"b\":2}"));
+    }
+
+    #[test]
+    fn sse_decoder_buffers_partial_lines_across_chunks() {
+        let mut decoder = SseDecoder::new();
+        decoder.push(b"data: {\"jsonrpc\":\"2.0\",");
+        assert_eq!(decoder.next_event(), None);
+        decoder.push(b"\"id\":1,\"result\":{}}\n\n");
+        assert_eq!(
+            decoder.next_event().as_deref(),
+            Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}")
+        );
+    }
+
+    #[test]
+    fn batch_payload_resolves_matching_response() {
+        let payload = json!([
+            {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info"}},
+            {"jsonrpc": "2.0", "id": 7, "result": {"tools": []}},
+        ]);
+        let resolved = take_response_from_payload(&payload, 7)
+            .unwrap_or_else(|error| panic!("batch response should resolve: {error}"));
+        assert_eq!(resolved, json!({"tools": []}));
+        assert!(matches!(
+            take_response_from_payload(&payload, 8),
+            Err(McpError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn server_request_reply_answers_ping_and_rejects_other_methods() {
+        let ping = json!({"jsonrpc": "2.0", "id": 5, "method": "ping"});
+        assert_eq!(
+            server_request_reply(&ping),
+            Some(json!({"jsonrpc": "2.0", "id": 5, "result": {}}))
+        );
+        let sampling = json!({"jsonrpc": "2.0", "id": "abc", "method": "sampling/createMessage"});
+        let Some(reply) = server_request_reply(&sampling) else {
+            panic!("expected a reply for the server-initiated request");
+        };
+        assert_eq!(reply["error"]["code"], json!(-32601));
+        assert_eq!(reply["id"], json!("abc"));
+        // Responses and notifications are not server-initiated requests.
+        assert_eq!(
+            server_request_reply(&json!({"jsonrpc": "2.0", "id": 1, "result": {}})),
+            None
+        );
+        assert_eq!(
+            server_request_reply(&json!({"jsonrpc": "2.0", "method": "notifications/x"})),
+            None
+        );
+    }
+}

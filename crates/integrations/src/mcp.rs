@@ -1,12 +1,109 @@
-//! MCP client and tool bridge (owned by T2.F2).
+//! MCP (Model Context Protocol) client and tool bridge (owned by T2.F2).
 //!
 //! The shared [`McpServerConfig`] / [`McpTransport`] types below are the configuration contract
 //! consumed by the config loader (T2.G1) and the MCP client implementation (T2.F2). T2.F2 may add
 //! client/manager types and methods but must keep these shapes compatible.
+//!
+//! # Overview
+//!
+//! [`McpManager`] connects to configured MCP servers over **Stdio** or **Streamable HTTP**, runs
+//! the MCP `initialize` handshake plus `tools/list` within a per-server startup timeout
+//! ([`DEFAULT_STARTUP_TIMEOUT`], 10 seconds), and exposes every discovered tool as an
+//! `opencode_core::tool::Tool` ([`McpManager::tools`]). Callers such as the CLI/TUI (T2.E1) build
+//! the manager from `[mcp.servers.*]` config, append [`McpManager::tools`] to the tool list handed
+//! to the `AgentRunner`, and call [`McpManager::shutdown`] at exit:
+//!
+//! ```text
+//! let manager = McpManager::new();                     // 10 s startup timeout
+//! let outcomes = manager.connect_all(&servers).await;  // Vec<McpServerOutcome>, in config order
+//! let tools = manager.tools();                         // Vec<Arc<dyn opencode_core::tool::Tool>>
+//! manager.shutdown().await;                            // kills stdio children, ends HTTP sessions
+//! ```
+//!
+//! Servers that fail to start or exceed the startup timeout are skipped with a `tracing::warn!`
+//! and reported as [`McpServerOutcome::Failed`]; they never block or fail the remaining servers.
+//! `connect_all` connects servers concurrently, so the total wait is bounded by the startup
+//! timeout (plus teardown), not by the number of servers.
+//!
+//! # Wiring for T2.E1
+//!
+//! 1. Take the MCP server map produced by T2.G1's config loader (a map of [`McpServerConfig`]
+//!    keyed by server name) and pass its values to [`McpManager::connect_all`]. `connect_all`
+//!    honors `enabled` and reports one [`McpServerOutcome`] per input config, in input order.
+//! 2. Append [`McpManager::tools`] to the built-in tools before building the `AgentRunner` (for
+//!    example `AgentRunnerConfig::with_tools(...)`); no separate registry or sidecar is needed.
+//! 3. Call [`McpManager::shutdown`] on exit (or let the manager drop) so stdio children are
+//!    reaped and HTTP sessions are terminated. Keep the manager alive for as long as its tools
+//!    may be called; `tools()` returns owned `Arc`s, but those handles fail once shutdown runs.
+//!
+//! # Tool naming
+//!
+//! Tools are namespaced as `<namespace>_<tool>`. The namespace is derived from the server name by
+//! [`sanitize_server_name`] (lowercased; every character outside `[a-z0-9_]` becomes `_`; an empty
+//! name falls back to `server`) and the tool portion is normalized by [`sanitize_tool_name`] with
+//! the same rule, so provider-facing names only contain `[a-z0-9_]`. The original MCP tool name is
+//! preserved and sent in `tools/call`.
+//!
+//! Sanitization can collapse distinct names onto the same identifier. The manager resolves that
+//! deterministically: when two connected servers sanitize to the same namespace, the later
+//! connection gets `_2`, `_3`, ... appended to its namespace (`my_server`, `my_server_2`, ...).
+//! Within one server, tools whose sanitized names collide are deduplicated: the first is kept and
+//! the rest are skipped with a warning. [`namespaced_tool_name`] computes the uncollided base
+//! `<sanitized_server>_<tool>` name.
+//!
+//! # Permissions and errors
+//!
+//! MCP tools are never read-only (`is_read_only() == false`). Before any `tools/call`, [`McpTool`]
+//! calls `ToolContext::check_permission(PermissionAction::Shell, <namespaced tool name>)`; `Shell`
+//! is used because an MCP server is an external process that can perform arbitrary side effects.
+//! A denial becomes `ToolError::PermissionDenied` and no request reaches the server. Invalid
+//! arguments become `ToolError::InvalidArguments`; an MCP `isError: true` result becomes
+//! `ToolError::Other(<concatenated text>)`; JSON-RPC, HTTP and transport failures also map to typed
+//! `ToolError`s. Tool results concatenate text content; image, audio, resource and resource-link
+//! items are summarized safely instead of echoing base64 payloads.
+//!
+//! # Transports
+//!
+//! * **Stdio** spawns the configured command with its args, extra env and optional cwd, speaks
+//!   newline-delimited JSON-RPC on stdin/stdout, drains stderr into `tracing` (target
+//!   `opencode_integrations::mcp`) so the child can never block on a full pipe, answers `ping`
+//!   requests, and kills/reaps the child on [`McpManager::shutdown`] and on drop.
+//! * **Streamable HTTP** POSTs JSON-RPC to the configured URL with the configured headers, accepts
+//!   both `application/json` and `text/event-stream` responses (plus JSON-RPC batches), captures
+//!   and echoes the `Mcp-Session-Id` header returned by `initialize`, sends `MCP-Protocol-Version`
+//!   after the handshake, and sends a best-effort `DELETE` on shutdown.
+//!
+//! This is a deliberately thin JSON-RPC client built on the pinned `reqwest`/`tokio` crates rather
+//! than the pinned `rmcp` 3.14 client: rmcp 3.14 negotiates the newer `2026-07-28` sessionless
+//! protocol by default and drives a heavier worker/service layer; the subset needed here
+//! (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`) is small and easier to
+//! keep deterministic against local mock servers. OAuth, resources, prompts, elicitation, sampling
+//! and server-initiated requests beyond `ping` are intentionally out of scope.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+mod client;
+mod http;
+mod manager;
+mod protocol;
+mod stdio;
+mod tool;
+mod transport;
+
+pub use manager::{McpManager, McpServerInfo, McpServerOutcome};
+pub use tool::McpTool;
+
+/// Default per-server startup timeout (10 seconds).
+///
+/// It bounds the `initialize` + `notifications/initialized` + `tools/list` handshake for one
+/// server. A server that misses the deadline is killed (stdio) or abandoned (HTTP) and skipped.
+pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// MCP protocol revision advertised in `initialize`.
+pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// Transport for one MCP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -47,4 +144,148 @@ pub struct McpServerConfig {
     pub headers: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+impl McpServerConfig {
+    /// Build an enabled stdio server config.
+    ///
+    /// `args`, `env` and `cwd` are left empty for the caller to fill in.
+    pub fn stdio(name: impl Into<String>, command: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            transport: McpTransport::Stdio,
+            command: Some(command.into()),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            url: None,
+            headers: BTreeMap::new(),
+            enabled: true,
+        }
+    }
+
+    /// Build an enabled Streamable HTTP server config.
+    ///
+    /// `headers` is left empty for the caller to fill in (for example an `Authorization` header).
+    pub fn streamable_http(name: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            transport: McpTransport::StreamableHttp,
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            url: Some(url.into()),
+            headers: BTreeMap::new(),
+            enabled: true,
+        }
+    }
+}
+
+/// Normalize an MCP server name into a tool namespace.
+///
+/// The name is lowercased and every character outside `[a-z0-9_]` is replaced with `_`. An empty
+/// result falls back to `server`. See the module documentation for how the manager resolves
+/// namespaces that collide after sanitization.
+pub fn sanitize_server_name(name: &str) -> String {
+    let mut sanitized = sanitize_component(name);
+    if sanitized.is_empty() {
+        sanitized.push_str("server");
+    }
+    sanitized
+}
+
+/// Normalize an MCP tool name for use inside a provider-facing tool name.
+///
+/// Uses the same rule as [`sanitize_server_name`] (lowercase; characters outside `[a-z0-9_]`
+/// become `_`) but does not apply the empty-name fallback; the original name is kept for
+/// `tools/call`.
+pub fn sanitize_tool_name(tool: &str) -> String {
+    sanitize_component(tool)
+}
+
+/// Compute the uncollided base `<sanitized_server>_<tool>` name.
+///
+/// When [`McpManager`] detects that two connected servers sanitize to the same namespace, the later
+/// server's namespace gains a `_2`, `_3`, ... suffix, so the names returned by this helper may
+/// differ from the manager-assigned name for a colliding server.
+pub fn namespaced_tool_name(server: &str, tool: &str) -> String {
+    format!(
+        "{}_{}",
+        sanitize_server_name(server),
+        sanitize_tool_name(tool)
+    )
+}
+
+fn sanitize_component(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' {
+                character.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Typed failures produced by the MCP manager, transports and tool bridge.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum McpError {
+    /// The server is disabled in configuration (`enabled = false`).
+    #[error("MCP server `{server}` is disabled")]
+    Disabled {
+        /// Configured server name (or `server` when the name was empty).
+        server: String,
+    },
+    /// `initialize` + `tools/list` did not finish within the configured startup timeout.
+    #[error("MCP server `{server}` did not finish startup within {timeout:?}")]
+    StartupTimeout {
+        /// Configured server name.
+        server: String,
+        /// The startup timeout that elapsed.
+        timeout: Duration,
+    },
+    /// Spawning the stdio child process failed (for example, the command does not exist).
+    #[error("failed to start MCP server `{server}`: {message}")]
+    Spawn {
+        /// Configured server name.
+        server: String,
+        /// Underlying spawn diagnostic.
+        message: String,
+    },
+    /// The server config is missing required fields or contains invalid values.
+    #[error("invalid MCP server config for `{server}`: {message}")]
+    InvalidConfig {
+        /// Configured server name.
+        server: String,
+        /// What is wrong with the configuration.
+        message: String,
+    },
+    /// The stdio child or HTTP connection closed before a response arrived.
+    #[error("MCP server `{server}` closed the connection: {message}")]
+    TransportClosed {
+        /// Configured server name.
+        server: String,
+        /// Why the transport is considered closed.
+        message: String,
+    },
+    /// Malformed or unexpected JSON-RPC payload.
+    #[error("MCP protocol error: {0}")]
+    Protocol(String),
+    /// The server answered a request with a JSON-RPC error object.
+    #[error("MCP error response {code}: {message}")]
+    Rpc {
+        /// JSON-RPC error code.
+        code: i64,
+        /// JSON-RPC error message.
+        message: String,
+    },
+    /// HTTP transport failure (network error, non-2xx status, unreadable body).
+    #[error("MCP HTTP error: {0}")]
+    Http(String),
+    /// I/O failure while writing to a stdio transport.
+    #[error("MCP i/o error: {0}")]
+    Io(String),
 }

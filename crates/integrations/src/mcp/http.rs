@@ -1,0 +1,395 @@
+//! Streamable HTTP transport: POST JSON-RPC and accept JSON or SSE responses.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex as StdMutex, PoisonError};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
+use reqwest::StatusCode;
+use serde_json::Value;
+
+use super::protocol::{self, SseDecoder};
+use super::transport::RpcTransport;
+use super::{McpError, McpServerConfig, MCP_PROTOCOL_VERSION};
+
+const SESSION_HEADER: &str = "mcp-session-id";
+const PROTOCOL_HEADER: &str = "mcp-protocol-version";
+const SESSION_DELETE_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_ERROR_BODY_CHARS: usize = 300;
+
+/// Streamable HTTP JSON-RPC transport.
+pub(crate) struct HttpTransport {
+    server: String,
+    url: reqwest::Url,
+    client: reqwest::Client,
+    custom_headers: HeaderMap,
+    session_id: StdMutex<Option<String>>,
+    protocol_version: StdMutex<Option<String>>,
+    next_id: AtomicU64,
+    closed: AtomicBool,
+}
+
+impl HttpTransport {
+    /// Validate `config.url`/`config.headers` and build the HTTP client.
+    pub(crate) fn new(server: &str, config: &McpServerConfig) -> Result<Self, McpError> {
+        let raw_url = config
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| McpError::InvalidConfig {
+                server: server.to_owned(),
+                message: "streamable HTTP transport requires a non-empty `url`".to_owned(),
+            })?;
+        let url = reqwest::Url::parse(raw_url).map_err(|error| McpError::InvalidConfig {
+            server: server.to_owned(),
+            message: format!("invalid `url` `{raw_url}`: {error}"),
+        })?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(McpError::InvalidConfig {
+                server: server.to_owned(),
+                message: format!(
+                    "unsupported URL scheme `{}`; expected http or https",
+                    url.scheme()
+                ),
+            });
+        }
+
+        let mut custom_headers = HeaderMap::new();
+        for (name, value) in &config.headers {
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+                McpError::InvalidConfig {
+                    server: server.to_owned(),
+                    message: format!("invalid header name `{name}`: {error}"),
+                }
+            })?;
+            // Never echo the header value: it may carry credentials.
+            let header_value =
+                HeaderValue::from_str(value).map_err(|error| McpError::InvalidConfig {
+                    server: server.to_owned(),
+                    message: format!("invalid value for header `{name}`: {error}"),
+                })?;
+            custom_headers.insert(header_name, header_value);
+        }
+
+        let client = reqwest::Client::builder()
+            .user_agent(concat!("opencode-rs/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|error| {
+                McpError::Http(format!(
+                    "failed to build HTTP client for `{server}`: {error}"
+                ))
+            })?;
+
+        Ok(Self {
+            server: server.to_owned(),
+            url,
+            client,
+            custom_headers,
+            session_id: StdMutex::new(None),
+            protocol_version: StdMutex::new(None),
+            next_id: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    fn session_id(&self) -> Option<String> {
+        self.session_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn protocol_version(&self) -> Option<String> {
+        self.protocol_version
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn remember_session(&self, headers: &HeaderMap) {
+        if let Some(value) = headers
+            .get(SESSION_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            *self
+                .session_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(value.to_owned());
+        }
+    }
+
+    fn base_headers(&self) -> HeaderMap {
+        let mut headers = self.custom_headers.clone();
+        // Protocol headers are inserted after custom headers so config cannot break the wire format.
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        if let Some(session) = self.session_id() {
+            if let Ok(value) = HeaderValue::from_str(&session) {
+                headers.insert(HeaderName::from_static(SESSION_HEADER), value);
+            }
+        }
+        if let Some(version) = self.protocol_version() {
+            if let Ok(value) = HeaderValue::from_str(&version) {
+                headers.insert(HeaderName::from_static(PROTOCOL_HEADER), value);
+            }
+        }
+        headers
+    }
+
+    async fn send_post(
+        &self,
+        message: &Value,
+        method: &str,
+    ) -> Result<reqwest::Response, McpError> {
+        let body = serde_json::to_vec(message).map_err(|error| {
+            McpError::Protocol(format!("failed to encode `{method}` request: {error}"))
+        })?;
+        self.client
+            .post(self.url.clone())
+            .headers(self.base_headers())
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| McpError::Http(format!("`{method}` request failed: {error}")))
+    }
+
+    fn status_error(&self, method: &str, status: StatusCode, body: &str) -> McpError {
+        let snippet: String = body.trim().chars().take(MAX_ERROR_BODY_CHARS).collect();
+        let mut message = format!("`{method}` returned HTTP {}", status.as_u16());
+        if !snippet.is_empty() {
+            message.push_str(": ");
+            message.push_str(&snippet);
+        }
+        if matches!(status.as_u16(), 401 | 403) {
+            message.push_str(" (check the server's configured `headers`)");
+        }
+        McpError::Http(message)
+    }
+
+    async fn read_error_body(response: reqwest::Response) -> String {
+        match response.text().await {
+            Ok(text) => text,
+            Err(error) => format!("<unreadable body: {error}>"),
+        }
+    }
+
+    fn response_content_type(response: &reqwest::Response) -> String {
+        response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    }
+
+    /// Feed one SSE `data` payload; returns the response result once our request id arrives.
+    fn handle_sse_payload(
+        &self,
+        payload: &str,
+        expected_id: u64,
+    ) -> Result<Option<Value>, McpError> {
+        let value: Value = match serde_json::from_str(payload) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(
+                    target: "opencode_integrations::mcp",
+                    server = %self.server,
+                    "ignoring invalid JSON in MCP SSE event: {error}"
+                );
+                return Ok(None);
+            }
+        };
+        let candidates: Vec<&Value> = match &value {
+            Value::Array(items) => items.iter().collect(),
+            other => vec![other],
+        };
+        for candidate in candidates {
+            if let Some(outcome) = protocol::take_response(candidate, expected_id) {
+                return outcome.map(Some);
+            }
+            if protocol::server_request_reply(candidate).is_some() {
+                tracing::debug!(
+                    target: "opencode_integrations::mcp",
+                    server = %self.server,
+                    "ignoring a server-initiated request received on an MCP SSE response stream"
+                );
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read a `text/event-stream` response until the matching JSON-RPC response arrives.
+    async fn read_sse_response(
+        &self,
+        response: reqwest::Response,
+        expected_id: u64,
+        method: &str,
+    ) -> Result<Value, McpError> {
+        let mut decoder = SseDecoder::new();
+        let mut stream = response.bytes_stream();
+        loop {
+            match stream.next().await {
+                Some(Ok(chunk)) => {
+                    decoder.push(&chunk);
+                    while let Some(payload) = decoder.next_event() {
+                        if let Some(result) = self.handle_sse_payload(&payload, expected_id)? {
+                            return Ok(result);
+                        }
+                    }
+                }
+                Some(Err(error)) => {
+                    return Err(McpError::Http(format!(
+                        "failed to read SSE response for `{method}`: {error}"
+                    )));
+                }
+                None => {
+                    // Tolerate a final event without the trailing blank line.
+                    decoder.push(b"\n\n");
+                    while let Some(payload) = decoder.next_event() {
+                        if let Some(result) = self.handle_sse_payload(&payload, expected_id)? {
+                            return Ok(result);
+                        }
+                    }
+                    return Err(McpError::Protocol(format!(
+                        "SSE stream for `{method}` ended before a JSON-RPC response arrived"
+                    )));
+                }
+            }
+        }
+    }
+
+    fn take_sse_payloads(&self, bytes: &[u8], expected_id: u64) -> Result<Option<Value>, McpError> {
+        let mut decoder = SseDecoder::new();
+        decoder.push(bytes);
+        decoder.push(b"\n\n");
+        while let Some(payload) = decoder.next_event() {
+            if let Some(result) = self.handle_sse_payload(&payload, expected_id)? {
+                return Ok(Some(result));
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[async_trait]
+impl RpcTransport for HttpTransport {
+    async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(McpError::TransportClosed {
+                server: self.server.clone(),
+                message: "transport is closed".to_owned(),
+            });
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let message = protocol::request_message(id, method, params);
+        let response = self.send_post(&message, method).await?;
+        self.remember_session(response.headers());
+        let status = response.status();
+        if !status.is_success() {
+            let body = Self::read_error_body(response).await;
+            return Err(self.status_error(method, status, &body));
+        }
+
+        let content_type = Self::response_content_type(&response);
+        let result = if content_type.contains("text/event-stream") {
+            self.read_sse_response(response, id, method).await?
+        } else {
+            let text = response.text().await.map_err(|error| {
+                McpError::Http(format!("failed to read `{method}` response body: {error}"))
+            })?;
+            match serde_json::from_str::<Value>(&text) {
+                Ok(payload) => protocol::take_response_from_payload(&payload, id)?,
+                Err(error) => match self.take_sse_payloads(text.as_bytes(), id)? {
+                    Some(value) => value,
+                    None => {
+                        return Err(McpError::Protocol(format!(
+                            "invalid JSON in `{method}` response: {error}"
+                        )));
+                    }
+                },
+            }
+        };
+
+        if method == "initialize" {
+            let negotiated = result
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(MCP_PROTOCOL_VERSION)
+                .to_owned();
+            *self
+                .protocol_version
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(negotiated);
+        }
+        Ok(result)
+    }
+
+    async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(McpError::TransportClosed {
+                server: self.server.clone(),
+                message: "transport is closed".to_owned(),
+            });
+        }
+        let message = protocol::notification_message(method, params);
+        let response = self.send_post(&message, method).await?;
+        self.remember_session(response.headers());
+        let status = response.status();
+        if !status.is_success() {
+            let body = Self::read_error_body(response).await;
+            return Err(self.status_error(method, status, &body));
+        }
+        // A notification is normally answered with `202 Accepted`; drain small bodies so the
+        // connection can be reused, but never wait on an event stream.
+        if !Self::response_content_type(&response).contains("text/event-stream") {
+            let _ = response.bytes().await;
+        }
+        Ok(())
+    }
+
+    async fn close(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(session) = self.session_id() else {
+            return;
+        };
+        let mut headers = self.custom_headers.clone();
+        if let Ok(value) = HeaderValue::from_str(&session) {
+            headers.insert(HeaderName::from_static(SESSION_HEADER), value);
+        }
+        if let Some(version) = self.protocol_version() {
+            if let Ok(value) = HeaderValue::from_str(&version) {
+                headers.insert(HeaderName::from_static(PROTOCOL_HEADER), value);
+            }
+        }
+        let request = self.client.delete(self.url.clone()).headers(headers);
+        match tokio::time::timeout(SESSION_DELETE_TIMEOUT, request.send()).await {
+            Ok(Ok(response)) => {
+                let _ = response.bytes().await;
+            }
+            Ok(Err(error)) => tracing::debug!(
+                target: "opencode_integrations::mcp",
+                server = %self.server,
+                "MCP session DELETE failed: {error}"
+            ),
+            Err(_) => tracing::debug!(
+                target: "opencode_integrations::mcp",
+                server = %self.server,
+                "MCP session DELETE timed out"
+            ),
+        }
+    }
+
+    fn close_sync(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
