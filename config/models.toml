@@ -1,0 +1,51 @@
+# opencode-rs model catalog — data-driven, no model metadata is hard-coded in Rust.
+#
+# `kind` selects the wire adapter:
+#   * "anthropic"      → Anthropic Messages API (T1.A1)
+#   * "openai_compat"  → OpenAI-compatible Chat Completions API (T1.A2)
+#
+# `api_key_env` names the environment variable checked first at runtime; the
+# fallback is ~/.local/share/opencode-rs/auth.toml (0600) or the OS keychain.
+# Prices are USD per million tokens and are reference defaults — edit freely.
+
+[[providers]]
+id = "anthropic"
+kind = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[[providers]]
+id = "openai"
+kind = "openai_compat"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+
+[[models]]
+id = "claude-sonnet-4-5"
+provider = "anthropic"
+context_window = 200000
+max_output = 16384
+supports_thinking = true
+supports_caching = true
+input_cost_per_mtok = 3.0
+output_cost_per_mtok = 15.0
+
+[[models]]
+id = "claude-haiku-4-5"
+provider = "anthropic"
+context_window = 200000
+max_output = 8192
+supports_thinking = true
+supports_caching = true
+input_cost_per_mtok = 1.0
+output_cost_per_mtok = 5.0
+
+[[models]]
+id = "gpt-4.1"
+provider = "openai"
+context_window = 1047576
+max_output = 32768
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 2.0
+output_cost_per_mtok = 8.0

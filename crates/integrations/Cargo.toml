@@ -1,0 +1,27 @@
+[package]
+name = "opencode-integrations"
+description = "LSP, MCP, config and skills integrations for opencode-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+opencode-core = { path = "../core" }
+async-trait.workspace = true
+directories.workspace = true
+keyring.workspace = true
+lsp-types.workspace = true
+reqwest.workspace = true
+rmcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

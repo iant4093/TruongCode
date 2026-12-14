@@ -1,0 +1,36 @@
+[package]
+name = "opencode-tui"
+description = "Terminal UI and command-line interface for opencode-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "opencode-rs"
+path = "src/main.rs"
+
+[dependencies]
+opencode-core = { path = "../core" }
+opencode-integrations = { path = "../integrations" }
+opencode-providers = { path = "../providers" }
+opencode-storage = { path = "../storage" }
+opencode-tools = { path = "../tools" }
+anyhow.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+directories.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+syntect.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

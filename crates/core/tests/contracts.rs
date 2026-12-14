@@ -1,0 +1,554 @@
+//! Phase 0 contract freeze tests: serialization shapes, helper behavior and
+//! object-safe trait usage.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
+use opencode_core::file_tracker::{FileRecord, FileTracker};
+use opencode_core::message::{Message, MessagePart, Role, TokenUsage};
+use opencode_core::mode::AgentMode;
+use opencode_core::path_util::{normalize_lexical, normalize_path, resolve_path};
+use opencode_core::permission::{
+    PermissionAction, PermissionDecision, PermissionError, PermissionRequest, PermissionRequester,
+    PermissionRule, PermissionScope,
+};
+use opencode_core::provider::{
+    CompletionRequest, PromptCacheBreakpoint, ProviderError, ReasoningEffort, StreamChunk,
+    RETRYABLE_STATUSES,
+};
+use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
+use opencode_core::todo::{TodoItem, TodoStatus};
+use opencode_core::tool::{ToolContext, ToolDefinition, ToolError, ToolOutput};
+
+fn sample_message() -> Message {
+    Message {
+        id: Uuid::new_v4(),
+        session_id: Uuid::new_v4(),
+        role: Role::Assistant,
+        parts: vec![MessagePart::text("hello")],
+        created_at: 1_700_000_000_000,
+    }
+}
+
+#[test]
+fn message_part_json_is_tagged_and_round_trips() {
+    let text = MessagePart::text("hi");
+    assert_eq!(
+        serde_json::to_value(&text).expect("serialize text part"),
+        json!({ "type": "text", "text": "hi" })
+    );
+
+    let message = sample_message();
+    let decoded: Message =
+        serde_json::from_str(&serde_json::to_string(&message).expect("serialize message"))
+            .expect("deserialize message");
+    assert_eq!(decoded, message);
+    assert_eq!(text.kind(), "text");
+}
+
+#[test]
+fn every_message_part_variant_survives_json_round_trip() {
+    let target = Uuid::new_v4();
+    let parts = vec![
+        MessagePart::text("body"),
+        MessagePart::reasoning("thinking", Some("sig-123".to_owned())),
+        MessagePart::reasoning("unsigned", None),
+        MessagePart::tool_call("call-1", "read", json!({ "path": "a.txt" })),
+        MessagePart::tool_result("call-1", "read", "1: hello", false, false),
+        MessagePart::compaction("short summary", target),
+        MessagePart::step_meta("claude-sonnet-4-5", 10, 20, 3, 4, 0.25),
+    ];
+    for part in &parts {
+        let encoded = serde_json::to_string(part).expect("serialize part");
+        let decoded: MessagePart = serde_json::from_str(&encoded).expect("deserialize part");
+        assert_eq!(&decoded, part);
+        assert!(serde_json::to_value(part)
+            .expect("part to value")
+            .get("type")
+            .is_some());
+        assert!(!part.kind().is_empty());
+    }
+    let unsigned = serde_json::to_value(&parts[2]).expect("serialize unsigned reasoning");
+    assert!(unsigned.get("signature").is_none());
+    let signed = serde_json::to_value(&parts[1]).expect("serialize signed reasoning");
+    assert_eq!(signed["signature"], json!("sig-123"));
+}
+
+#[test]
+fn stream_chunks_round_trip_with_type_and_data_tags() {
+    let chunks = vec![
+        StreamChunk::TextDelta("a".to_owned()),
+        StreamChunk::ReasoningDelta("r".to_owned()),
+        StreamChunk::ReasoningSignature("s".to_owned()),
+        StreamChunk::ToolCallStart {
+            call_id: "call-1".to_owned(),
+            name: "read".to_owned(),
+        },
+        StreamChunk::ToolCallArgsDelta {
+            call_id: "call-1".to_owned(),
+            delta: "{".to_owned(),
+        },
+        StreamChunk::Usage(TokenUsage {
+            input_tokens: 1,
+            output_tokens: 2,
+            cache_read_tokens: 3,
+            cache_write_tokens: 4,
+        }),
+        StreamChunk::Done {
+            stop_reason: "end_turn".to_owned(),
+        },
+    ];
+    for chunk in &chunks {
+        let encoded = serde_json::to_string(chunk).expect("serialize chunk");
+        let decoded: StreamChunk = serde_json::from_str(&encoded).expect("deserialize chunk");
+        assert_eq!(&decoded, chunk);
+    }
+    assert_eq!(
+        serde_json::to_value(&chunks[0]).expect("serialize chunk"),
+        json!({ "type": "text_delta", "data": "a" })
+    );
+}
+
+#[test]
+fn completion_request_contains_the_frozen_fields() {
+    let request = CompletionRequest {
+        model_id: "claude-sonnet-4-5".to_owned(),
+        system_prompt: "You are helpful.".to_owned(),
+        messages: vec![sample_message()],
+        tools: vec![ToolDefinition::new(
+            "read",
+            "Read a file",
+            json!({ "type": "object" }),
+        )],
+        max_tokens: 1024,
+        temperature: Some(0.2),
+        reasoning_effort: Some(ReasoningEffort::Medium),
+        prompt_cache_breakpoints: vec![
+            PromptCacheBreakpoint::SystemPrompt,
+            PromptCacheBreakpoint::Tool { index: 0 },
+            PromptCacheBreakpoint::Message {
+                message_id: Uuid::new_v4(),
+                part_index: 0,
+            },
+        ],
+    };
+    let encoded = serde_json::to_string(&request).expect("serialize request");
+    let decoded: CompletionRequest = serde_json::from_str(&encoded).expect("deserialize request");
+    assert_eq!(decoded.model_id, request.model_id);
+    assert_eq!(decoded.messages, request.messages);
+    assert_eq!(decoded.tools, request.tools);
+    assert_eq!(decoded.max_tokens, request.max_tokens);
+    assert_eq!(decoded.temperature, request.temperature);
+    assert_eq!(decoded.reasoning_effort, request.reasoning_effort);
+    assert_eq!(
+        decoded.prompt_cache_breakpoints,
+        request.prompt_cache_breakpoints
+    );
+}
+
+#[test]
+fn provider_error_retry_classification_matches_the_blueprint() {
+    assert_eq!(RETRYABLE_STATUSES, [429, 500, 502, 503, 529]);
+    for status in [429, 500, 502, 503, 529] {
+        let error = ProviderError::Http {
+            status,
+            message: "try again".to_owned(),
+            retry_after: Some(Duration::from_secs(2)),
+        };
+        assert!(error.is_retryable(), "status {status} should retry");
+        assert_eq!(error.status(), Some(status));
+        assert_eq!(error.retry_after(), Some(Duration::from_secs(2)));
+    }
+    for status in [400, 401, 403, 404] {
+        let error = ProviderError::Http {
+            status,
+            message: "nope".to_owned(),
+            retry_after: None,
+        };
+        assert!(!error.is_retryable(), "status {status} must not retry");
+    }
+    assert!(ProviderError::RateLimited {
+        message: "slow down".to_owned(),
+        retry_after: None,
+    }
+    .is_retryable());
+    assert!(!ProviderError::Auth {
+        message: "bad key".to_owned(),
+    }
+    .is_retryable());
+    assert!(!ProviderError::Decode {
+        message: "bad json".to_owned(),
+    }
+    .is_retryable());
+}
+
+#[test]
+fn agent_modes_parse_and_mark_read_only_variants() {
+    assert_eq!(
+        "build".parse::<AgentMode>().expect("build"),
+        AgentMode::Build
+    );
+    assert_eq!("plan".parse::<AgentMode>().expect("plan"), AgentMode::Plan);
+    assert_eq!(
+        "explore".parse::<AgentMode>().expect("explore"),
+        AgentMode::Explore
+    );
+    assert!("nope".parse::<AgentMode>().is_err());
+    assert!(!AgentMode::Build.is_read_only());
+    assert!(AgentMode::Plan.is_read_only());
+    assert!(AgentMode::Explore.is_read_only());
+    assert_eq!(
+        serde_json::to_value(AgentMode::Explore).expect("serialize mode"),
+        json!("explore")
+    );
+}
+
+#[test]
+fn permission_actions_accept_bash_alias_and_round_trip() {
+    for action in PermissionAction::ALL {
+        let parsed: PermissionAction =
+            serde_json::from_str(&serde_json::to_string(&action).expect("serialize action"))
+                .expect("deserialize action");
+        assert_eq!(parsed, action);
+    }
+    assert_eq!(
+        serde_json::from_str::<PermissionAction>("\"bash\"").expect("bash alias"),
+        PermissionAction::Shell
+    );
+    assert_eq!(
+        "bash".parse::<PermissionAction>().expect("bash parse"),
+        PermissionAction::Shell
+    );
+    assert_eq!(
+        serde_json::to_value(PermissionAction::Shell).expect("serialize shell"),
+        json!("shell")
+    );
+    let rule = PermissionRule {
+        action: PermissionAction::Read,
+        pattern: "**/.env*".to_owned(),
+        effect: opencode_core::permission::PermissionEffect::Ask,
+        scope: PermissionScope::Project,
+    };
+    let encoded = serde_json::to_string(&rule).expect("serialize rule");
+    assert_eq!(
+        serde_json::from_str::<PermissionRule>(&encoded).expect("deserialize rule"),
+        rule
+    );
+}
+
+#[test]
+fn agent_event_wire_tags_and_round_trips_cover_every_variant() {
+    let session_id = Uuid::new_v4();
+    let message_id = Uuid::new_v4();
+    let request = PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id,
+        action: PermissionAction::Edit,
+        target: "src/main.rs".to_owned(),
+        description: Some("Edit file".to_owned()),
+    };
+    let events = vec![
+        AgentEvent::SessionCreated {
+            session_id,
+            parent_id: None,
+            title: "demo".to_owned(),
+            workspace_path: "/tmp/work".to_owned(),
+            mode: AgentMode::Build,
+            model_id: "claude-sonnet-4-5".to_owned(),
+            created_at: 1,
+        },
+        AgentEvent::SessionUpdated {
+            session_id,
+            title: Some("renamed".to_owned()),
+            updated_at: 2,
+        },
+        AgentEvent::TextDelta {
+            session_id,
+            message_id,
+            delta: "hi".to_owned(),
+        },
+        AgentEvent::ReasoningDelta {
+            session_id,
+            message_id,
+            delta: "thinking".to_owned(),
+        },
+        AgentEvent::ToolCallStarted {
+            session_id,
+            message_id,
+            call_id: "call-1".to_owned(),
+            name: "read".to_owned(),
+            arguments: json!({ "path": "a.txt" }),
+        },
+        AgentEvent::ToolCallProgress {
+            session_id,
+            call_id: "call-1".to_owned(),
+            delta: "chunk".to_owned(),
+        },
+        AgentEvent::ToolCallCompleted {
+            session_id,
+            message_id,
+            call_id: "call-1".to_owned(),
+            name: "read".to_owned(),
+            output: "1: hello".to_owned(),
+            is_error: false,
+            truncated: false,
+            diff: None,
+        },
+        AgentEvent::PermissionRequested {
+            request: request.clone(),
+        },
+        AgentEvent::PermissionResolved {
+            request_id: request.id,
+            decision: PermissionDecision::Allow,
+        },
+        AgentEvent::DiagnosticsUpdated {
+            session_id,
+            path: "src/main.rs".to_owned(),
+            diagnostics: Vec::new(),
+        },
+        AgentEvent::ContextCompacted {
+            session_id,
+            summary: "earlier work".to_owned(),
+            compacted_up_to_message_id: message_id,
+        },
+        AgentEvent::TodoListUpdated {
+            session_id,
+            todos: vec![TodoItem {
+                id: "1".to_owned(),
+                content: "do it".to_owned(),
+                status: TodoStatus::InProgress,
+            }],
+        },
+        AgentEvent::StepFinished {
+            session_id,
+            message_id,
+            step: 1,
+            model_id: "claude-sonnet-4-5".to_owned(),
+            usage: TokenUsage::default(),
+            cost_usd: 0.0,
+        },
+        AgentEvent::TurnFinished {
+            session_id,
+            steps: 1,
+            reason: TurnStopReason::Completed,
+        },
+        AgentEvent::Error {
+            session_id: Some(session_id),
+            message: "boom".to_owned(),
+            fatal: true,
+        },
+    ];
+    let mut tags = Vec::new();
+    for event in &events {
+        let value = serde_json::to_value(event).expect("event to value");
+        let tag = value["type"]
+            .as_str()
+            .expect("event has string type tag")
+            .to_owned();
+        tags.push(tag);
+        let decoded: AgentEvent =
+            serde_json::from_str(&serde_json::to_string(event).expect("serialize event"))
+                .expect("deserialize event");
+        assert_eq!(&decoded, event);
+    }
+    assert_eq!(
+        tags,
+        vec![
+            "session_created",
+            "session_updated",
+            "text_delta",
+            "reasoning_delta",
+            "tool_call_started",
+            "tool_call_progress",
+            "tool_call_completed",
+            "permission_requested",
+            "permission_resolved",
+            "diagnostics_updated",
+            "context_compacted",
+            "todo_list_updated",
+            "step_finished",
+            "turn_finished",
+            "error",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn event_bus_publishes_to_subscribers_without_failing_when_empty() {
+    let bus = EventBus::new(0);
+    assert_eq!(
+        bus.publish(AgentEvent::Error {
+            session_id: None,
+            message: "no listeners".to_owned(),
+            fatal: false,
+        }),
+        0
+    );
+    let mut receiver = bus.subscribe();
+    let event = AgentEvent::TurnFinished {
+        session_id: Uuid::new_v4(),
+        steps: 2,
+        reason: TurnStopReason::MaxSteps,
+    };
+    assert_eq!(bus.publish(event.clone()), 1);
+    let received = receiver.recv().await.expect("receive event");
+    assert_eq!(received, event);
+}
+
+#[test]
+fn path_helpers_normalize_and_resolve_lexically() {
+    assert_eq!(
+        normalize_path(Path::new("a/b/c.rs")),
+        "a/b/c.rs".replace('\\', "/")
+    );
+    assert_eq!(
+        normalize_lexical(Path::new("a/./b/../c")),
+        PathBuf::from("a").join("c")
+    );
+    assert_eq!(
+        resolve_path(Path::new("work"), Path::new("src/../README.md")),
+        PathBuf::from("work").join("README.md")
+    );
+}
+
+struct NoopTracker;
+
+impl FileTracker for NoopTracker {
+    fn record(&self, _path: &Path, _hash: &str) {}
+    fn get(&self, _path: &Path) -> Option<FileRecord> {
+        None
+    }
+    fn invalidate(&self, _path: &Path) {}
+    fn clear(&self) {}
+}
+
+struct NoopSnapshots;
+
+#[async_trait]
+impl SnapshotManager for NoopSnapshots {
+    async fn snapshot(
+        &self,
+        _session_id: Uuid,
+        _message_id: Uuid,
+        _paths: &[PathBuf],
+    ) -> Result<SnapshotRecord, SnapshotError> {
+        Err(SnapshotError::Other("not used in this test".to_owned()))
+    }
+
+    async fn restore(&self, snapshot_id: Uuid) -> Result<(), SnapshotError> {
+        Err(SnapshotError::NotFound(snapshot_id))
+    }
+
+    async fn latest(&self, _session_id: Uuid) -> Result<Option<SnapshotRecord>, SnapshotError> {
+        Ok(None)
+    }
+}
+
+struct FixedRequester(Result<PermissionDecision, PermissionError>);
+
+#[async_trait]
+impl PermissionRequester for FixedRequester {
+    async fn request(
+        &self,
+        _request: PermissionRequest,
+    ) -> Result<PermissionDecision, PermissionError> {
+        self.0.clone()
+    }
+}
+
+fn context_with(requester: Arc<dyn PermissionRequester>) -> ToolContext {
+    ToolContext {
+        session_id: Uuid::new_v4(),
+        message_id: Uuid::new_v4(),
+        call_id: "call-test".to_owned(),
+        workspace_root: PathBuf::from("/tmp/work"),
+        working_dir: PathBuf::from("/tmp/work"),
+        agent_mode: AgentMode::Build,
+        cancel: CancellationToken::new(),
+        file_tracker: Arc::new(NoopTracker),
+        snapshots: Arc::new(NoopSnapshots),
+        lsp_client: None,
+        permission_requester: requester,
+        events: EventBus::default(),
+    }
+}
+
+#[tokio::test]
+async fn check_permission_maps_decisions_and_errors_to_tool_errors() {
+    let allowed = context_with(Arc::new(FixedRequester(Ok(PermissionDecision::Allow))));
+    assert!(allowed
+        .check_permission(PermissionAction::Read, "a.txt")
+        .await
+        .is_ok());
+
+    let allow_always = context_with(Arc::new(FixedRequester(Ok(
+        PermissionDecision::AllowAlways,
+    ))));
+    assert!(allow_always
+        .check_permission(PermissionAction::Edit, "a.txt")
+        .await
+        .is_ok());
+
+    let denied = context_with(Arc::new(FixedRequester(Ok(PermissionDecision::Deny))));
+    assert!(matches!(
+        denied
+            .check_permission(PermissionAction::Shell, "rm -rf /")
+            .await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+
+    let cancelled = context_with(Arc::new(FixedRequester(Err(PermissionError::Cancelled))));
+    assert_eq!(
+        cancelled
+            .check_permission(PermissionAction::Read, "a.txt")
+            .await,
+        Err(ToolError::Cancelled)
+    );
+
+    let unavailable = context_with(Arc::new(FixedRequester(Err(PermissionError::Unavailable))));
+    assert!(matches!(
+        unavailable
+            .check_permission(PermissionAction::Read, "a.txt")
+            .await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+}
+
+#[test]
+fn read_only_modes_reject_mutation_through_ensure_writable() {
+    let mut ctx = context_with(Arc::new(FixedRequester(Ok(PermissionDecision::Allow))));
+    assert!(ctx.ensure_writable().is_ok());
+    ctx.agent_mode = AgentMode::Plan;
+    assert!(matches!(
+        ctx.ensure_writable(),
+        Err(ToolError::Unsupported(_))
+    ));
+    ctx.agent_mode = AgentMode::Explore;
+    assert!(matches!(
+        ctx.ensure_writable(),
+        Err(ToolError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn tool_output_and_error_shapes_are_serializable() {
+    let output = ToolOutput::text("1: hello");
+    let value = serde_json::to_value(&output).expect("serialize output");
+    assert_eq!(value["content"], json!("1: hello"));
+    assert_eq!(value["truncated"], json!(false));
+    assert_eq!(
+        serde_json::from_value::<ToolOutput>(value).expect("deserialize output"),
+        output
+    );
+    assert_eq!(
+        ToolError::InvalidArguments("missing field `path`".to_owned()).to_string(),
+        "Invalid arguments: missing field `path`"
+    );
+}

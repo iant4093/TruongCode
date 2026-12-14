@@ -1,0 +1,158 @@
+//! Agent event bus contract.
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use crate::lsp::LspDiagnostic;
+use crate::message::TokenUsage;
+use crate::mode::AgentMode;
+use crate::permission::{PermissionDecision, PermissionRequest};
+use crate::todo::TodoItem;
+
+/// Why a turn ended. Used by the CLI to map exit codes (`Cancelled` → 130,
+/// `Error` → 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStopReason {
+    Completed,
+    MaxSteps,
+    Cancelled,
+    Error,
+}
+
+/// Events published on the workspace-wide [`EventBus`]. JSON emitted by
+/// `opencode-rs run --json` is one `AgentEvent` per line, tagged by `"type"`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    SessionCreated {
+        session_id: Uuid,
+        parent_id: Option<Uuid>,
+        title: String,
+        workspace_path: String,
+        mode: AgentMode,
+        model_id: String,
+        created_at: i64,
+    },
+    SessionUpdated {
+        session_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        updated_at: i64,
+    },
+    TextDelta {
+        session_id: Uuid,
+        message_id: Uuid,
+        delta: String,
+    },
+    ReasoningDelta {
+        session_id: Uuid,
+        message_id: Uuid,
+        delta: String,
+    },
+    ToolCallStarted {
+        session_id: Uuid,
+        message_id: Uuid,
+        call_id: String,
+        name: String,
+        arguments: serde_json::Value,
+    },
+    ToolCallProgress {
+        session_id: Uuid,
+        call_id: String,
+        delta: String,
+    },
+    ToolCallCompleted {
+        session_id: Uuid,
+        message_id: Uuid,
+        call_id: String,
+        name: String,
+        output: String,
+        is_error: bool,
+        truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff: Option<String>,
+    },
+    PermissionRequested {
+        request: PermissionRequest,
+    },
+    PermissionResolved {
+        request_id: Uuid,
+        decision: PermissionDecision,
+    },
+    DiagnosticsUpdated {
+        session_id: Uuid,
+        /// Normalized (`/`) path string.
+        path: String,
+        diagnostics: Vec<LspDiagnostic>,
+    },
+    ContextCompacted {
+        session_id: Uuid,
+        summary: String,
+        compacted_up_to_message_id: Uuid,
+    },
+    TodoListUpdated {
+        session_id: Uuid,
+        todos: Vec<TodoItem>,
+    },
+    StepFinished {
+        session_id: Uuid,
+        message_id: Uuid,
+        step: u32,
+        model_id: String,
+        usage: TokenUsage,
+        cost_usd: f64,
+    },
+    TurnFinished {
+        session_id: Uuid,
+        steps: u32,
+        reason: TurnStopReason,
+    },
+    Error {
+        session_id: Option<Uuid>,
+        message: String,
+        /// `true` when the current turn has ended because of this error.
+        fatal: bool,
+    },
+}
+
+/// Fan-out event bus shared by the agent runtime, tools and UI.
+#[derive(Debug, Clone)]
+pub struct EventBus {
+    sender: broadcast::Sender<AgentEvent>,
+}
+
+impl EventBus {
+    /// Default broadcast ring-buffer capacity.
+    pub const DEFAULT_CAPACITY: usize = 1024;
+
+    /// Create a bus. A zero capacity is clamped to one because
+    /// `tokio::sync::broadcast::channel(0)` panics.
+    pub fn new(capacity: usize) -> Self {
+        let (sender, _receiver) = broadcast::channel(capacity.max(1));
+        Self { sender }
+    }
+
+    /// Subscribe to future events.
+    pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
+        self.sender.subscribe()
+    }
+
+    /// Cloneable raw sender for bridges that need `broadcast::Sender` directly.
+    pub fn sender(&self) -> broadcast::Sender<AgentEvent> {
+        self.sender.clone()
+    }
+
+    /// Publish an event. Returns the number of active receivers; a broadcast
+    /// with no subscribers is not an error.
+    pub fn publish(&self, event: AgentEvent) -> usize {
+        self.sender.send(event).unwrap_or_default()
+    }
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_CAPACITY)
+    }
+}

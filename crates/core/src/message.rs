@@ -1,0 +1,208 @@
+//! Canonical message and message-part model.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+/// Author of a conversation message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+impl Role {
+    /// Canonical lowercase key stored in SQLite.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Tool => "tool",
+        }
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Token accounting shared by providers and events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    #[serde(default)]
+    pub input_tokens: u32,
+    #[serde(default)]
+    pub output_tokens: u32,
+    #[serde(default)]
+    pub cache_read_tokens: u32,
+    #[serde(default)]
+    pub cache_write_tokens: u32,
+}
+
+/// A typed piece of a [`Message`].
+///
+/// Serialized JSON is internally tagged with `"type"`:
+/// `{"type":"text","text":"hello"}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MessagePart {
+    Text {
+        text: String,
+    },
+    /// Extended thinking / reasoning text. `signature` MUST be preserved
+    /// verbatim by providers that issue one (Anthropic replay requires it).
+    Reasoning {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
+    ToolCall {
+        call_id: String,
+        name: String,
+        arguments: Value,
+    },
+    ToolResult {
+        call_id: String,
+        name: String,
+        output: String,
+        #[serde(default)]
+        is_error: bool,
+        #[serde(default)]
+        truncated: bool,
+    },
+    /// Summary replacing everything up to `compacted_up_to_message_id`.
+    Compaction {
+        summary: String,
+        compacted_up_to_message_id: Uuid,
+    },
+    /// Per-step provider telemetry persisted alongside a turn.
+    StepMeta {
+        model_id: String,
+        #[serde(default)]
+        input_tokens: u32,
+        #[serde(default)]
+        output_tokens: u32,
+        #[serde(default)]
+        cache_read_tokens: u32,
+        #[serde(default)]
+        cache_write_tokens: u32,
+        #[serde(default)]
+        cost_usd: f64,
+    },
+}
+
+impl MessagePart {
+    /// Low-cardinality discriminator matching SQLite `message_parts.kind` and
+    /// the `"type"` JSON tag.
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            MessagePart::Text { .. } => "text",
+            MessagePart::Reasoning { .. } => "reasoning",
+            MessagePart::ToolCall { .. } => "tool_call",
+            MessagePart::ToolResult { .. } => "tool_result",
+            MessagePart::Compaction { .. } => "compaction",
+            MessagePart::StepMeta { .. } => "step_meta",
+        }
+    }
+
+    pub fn text(text: impl Into<String>) -> Self {
+        MessagePart::Text { text: text.into() }
+    }
+
+    pub fn reasoning(text: impl Into<String>, signature: Option<String>) -> Self {
+        MessagePart::Reasoning {
+            text: text.into(),
+            signature,
+        }
+    }
+
+    pub fn tool_call(
+        call_id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: Value,
+    ) -> Self {
+        MessagePart::ToolCall {
+            call_id: call_id.into(),
+            name: name.into(),
+            arguments,
+        }
+    }
+
+    pub fn tool_result(
+        call_id: impl Into<String>,
+        name: impl Into<String>,
+        output: impl Into<String>,
+        is_error: bool,
+        truncated: bool,
+    ) -> Self {
+        MessagePart::ToolResult {
+            call_id: call_id.into(),
+            name: name.into(),
+            output: output.into(),
+            is_error,
+            truncated,
+        }
+    }
+
+    pub fn compaction(summary: impl Into<String>, compacted_up_to_message_id: Uuid) -> Self {
+        MessagePart::Compaction {
+            summary: summary.into(),
+            compacted_up_to_message_id,
+        }
+    }
+
+    pub fn step_meta(
+        model_id: impl Into<String>,
+        input_tokens: u32,
+        output_tokens: u32,
+        cache_read_tokens: u32,
+        cache_write_tokens: u32,
+        cost_usd: f64,
+    ) -> Self {
+        MessagePart::StepMeta {
+            model_id: model_id.into(),
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            cost_usd,
+        }
+    }
+}
+
+/// One ordered conversation message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: Uuid,
+    pub session_id: Uuid,
+    pub role: Role,
+    pub parts: Vec<MessagePart>,
+    /// Unix epoch milliseconds.
+    pub created_at: i64,
+}
+
+impl Message {
+    /// Create a message with a freshly generated UUID.
+    pub fn new(session_id: Uuid, role: Role, parts: Vec<MessagePart>, created_at: i64) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            session_id,
+            role,
+            parts,
+            created_at,
+        }
+    }
+
+    /// Convenience constructor for a single-text-part message.
+    pub fn text(session_id: Uuid, role: Role, text: impl Into<String>, created_at: i64) -> Self {
+        Self::new(session_id, role, vec![MessagePart::text(text)], created_at)
+    }
+}

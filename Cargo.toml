@@ -1,0 +1,112 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/providers",
+    "crates/tools",
+    "crates/storage",
+    "crates/integrations",
+    "crates/tui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+license = "MIT"
+authors = ["opencode-rs contributors"]
+
+[workspace.dependencies]
+# Async runtime & cancellation
+tokio = { version = "=1.54.2", features = [
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "fs",
+    "process",
+    "io-util",
+    "net",
+    "signal",
+    "test-util",
+] }
+tokio-util = { version = "=0.7.20", features = ["rt"] }
+futures = "=0.3.34"
+async-trait = "=0.1.92"
+
+# HTTP & SSE streaming
+reqwest = { version = "=0.13.5", default-features = false, features = [
+    "rustls",
+    "json",
+    "stream",
+    "charset",
+    "http2",
+    "system-proxy",
+] }
+eventsource-stream = "=0.2.3"
+
+# Serialization & config
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+toml = "=1.2.3"
+directories = "=6.0.0"
+uuid = { version = "=1.29.3", features = ["v4", "serde"] }
+
+# Native code search
+ignore = "=0.4.35"
+grep-searcher = "=0.1.17"
+grep-regex = "=0.1.14"
+grep-matcher = "=0.1.9"
+globset = "=0.4.22"
+
+# Diffing & file integrity
+similar = "=3.3.0"
+blake3 = "=1.8.9"
+
+# Shell & interactive PTY
+portable-pty = "=0.9.0"
+strip-ansi-escapes = "=0.2.1"
+libc = "=0.2.191"
+windows-sys = { version = "=0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
+] }
+
+# Storage
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
+
+# LSP & MCP
+lsp-types = "=0.97.0"
+rmcp = { version = "=3.14.0", default-features = false, features = [
+    "client",
+    "transport-child-process",
+    "transport-io",
+    "transport-streamable-http-client-reqwest",
+] }
+
+# Web fetch
+htmd = "=0.7.0"
+
+# CLI & TUI
+clap = { version = "=4.6.10", features = ["derive", "env"] }
+ratatui = "=0.30.2"
+crossterm = "=0.29.0"
+syntect = "=5.3.0"
+
+# Auth & logging
+keyring = "=4.2.0"
+thiserror = "=2.0.21"
+anyhow = "=1.0.105"
+tracing = "=0.1.45"
+tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
+
+# Testing
+tempfile = "=3.27.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

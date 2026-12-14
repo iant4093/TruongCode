@@ -1,0 +1,10 @@
+//! Streaming model provider adapters for `opencode-rs`.
+//!
+//! Phase 0 freezes the [`opencode_core::provider::Provider`] contract only.
+//! Implementations arrive in Phase 1 Wave 1:
+//!
+//! * `anthropic` — T1.A1, `AnthropicProvider`
+//! * `openai_compat` — T1.A2, `OpenAiCompatProvider`
+
+pub mod anthropic;
+pub mod openai_compat;

@@ -1,0 +1,17 @@
+//! Built-in tools for `opencode-rs`.
+//!
+//! Every tool implements [`opencode_core::tool::Tool`]. Module ownership is
+//! recorded in `TASKS.md` (Phase 1 Wave 1: T1.B1, T1.B2, T1.B3).
+
+pub mod apply_patch;
+pub mod bash;
+pub mod edit;
+pub mod file_tracker;
+pub mod glob;
+pub mod grep;
+pub mod list;
+pub mod read;
+pub mod todowrite;
+pub mod truncate;
+pub mod webfetch;
+pub mod write;
