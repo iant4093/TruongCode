@@ -54,12 +54,14 @@ commit it. Every change in this repo must stay consistent with these conventions
 * **CI/CD security baseline.** Pin Actions to commit SHAs with weekly Dependabot updates,
   least-privilege `permissions: contents: read`, `persist-credentials: false`, and PR-only
   concurrency cancellation. Current workflow: `.github/workflows/ci.yml`. Phase 3 adopts the
-  template's `ci-cd/tauri-desktop` release pipeline before shipping desktop builds.
-* **Phase 3 desktop must reuse the template.** Tauri 2 locked-down config/capabilities
-  (`desktop-shell`), in-app signed GitHub Releases updater (`updater`), and the Codex Dark studio
-  theme (`styling/codex-dark`). Use the template's React 19 + TypeScript + Vite UI stack so the
-  template's `WindowControls.tsx` and updater components drop in unchanged — this supersedes the
-  kickoff's earlier "SolidJS or Svelte" suggestion.
+  template's CI/release security conventions (SHA-pinned Actions, signed installers, updater
+  artifacts, checksums) with a release workflow tailored to our own UI stack.
+* **Product UI is ours — not templated.** TruongTemplate governs repo hygiene, README layout, the
+  shared app-icon palette, and CI security only. Do **not** copy the template's Codex Dark theme,
+  React 19 UI stack, window chrome, or updater UI components as requirements. TruongCode gets its
+  own original interface and visual language; the kickoff blueprint direction stands: Ratatui
+  terminal UI (Phase 2) and a Tauri 2 + lightweight SolidJS or Svelte desktop app (Phase 3)
+  linking `opencode-core` in-process.
 * The template is a reference, not a dependency: copy only the files you need and never add it as
   a submodule.
 

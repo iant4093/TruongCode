@@ -4,7 +4,7 @@
 
 # TruongCode
 
-A lean native Rust rewrite of OpenCode for macOS and Windows — combining an SSH-friendly terminal UI, local AI coding tools, and a Tauri 2 desktop studio planned for Phase 3.
+A lean native Rust rewrite of OpenCode for macOS and Windows — combining an SSH-friendly terminal UI, local AI coding tools, and a Tauri 2 desktop app planned for Phase 3.
 
 [Releases](https://github.com/iant4093/TruongCode/releases) · [Build status](https://github.com/iant4093/TruongCode/actions) · [Report an issue](https://github.com/iant4093/TruongCode/issues) · [TruongTemplate](https://github.com/iant4093/TruongTemplate)
 
@@ -29,11 +29,11 @@ The workspace is a six-crate Rust monorepo with frozen `opencode-core` contracts
 | Phase 0 | Workspace, frozen contracts, schema, model catalog, CI | Complete |
 | Phase 1 | Providers, tools, storage, agent loop, headless E2E | Wave 1 task cards ready to dispatch |
 | Phase 2 | TUI/CLI, LSP, MCP, config/skills | Planned |
-| Phase 3 | Tauri 2 desktop app with Codex Dark UI | Planned |
+| Phase 3 | Tauri 2 desktop app with an original TruongCode interface | Planned |
 
 ## Screenshots
 
-The Phase 1 terminal UI and Phase 3 desktop studio have not been built yet, so there are no real screenshots to show. The screenshot table will be added with the TUI (Phase 2); desktop views will follow the standard TruongTemplate capture layout.
+The Phase 1 terminal UI and Phase 3 desktop app have not been built yet, so there are no real screenshots to show. The screenshot table will be added with the TUI (Phase 2); desktop views will be designed alongside our own Phase 3 interface.
 
 ## Features
 
@@ -52,7 +52,7 @@ The Phase 1 terminal UI and Phase 3 desktop studio have not been built yet, so t
 - Agent loop with parallel read-only tools, per-path locked edits, cancellation-safe history, modes (build/plan/explore), auto-compaction, and async session titling
 - SQLite persistence and hidden-directory Git snapshots for instant multi-step undo
 - Ratatui TUI + Clap CLI (`opencode-rs run --json`, `--yes`, exit codes), LSP diagnostics, MCP tools, two-layer config
-- Tauri 2 desktop app reusing TruongTemplate's locked-down shell, signed GitHub Releases updater, Codex Dark theme, and React 19 UI stack
+- Tauri 2 desktop app with an original in-house interface and a direct in-process `opencode-core` bridge (Phase 3)
 
 ## Install
 
@@ -74,7 +74,7 @@ Requires Rust 1.94 or newer (CI pins 1.94.0). Signed macOS `.dmg` and Windows in
 | Tools | `ignore`, `grep-searcher`, `grep-regex`, `globset`, `similar`, `blake3`, `portable-pty`, `htmd` |
 | Storage | SQLite via `rusqlite` (bundled), hidden-dir Git snapshots |
 | Terminal UI | `ratatui`, `crossterm`, `clap`, `syntect` |
-| Desktop (Phase 3) | Tauri 2 + TruongTemplate React 19 / TypeScript / Vite stack, Codex Dark studio theme |
+| Desktop (Phase 3) | Tauri 2 + lightweight SolidJS or Svelte frontend with TruongCode's own interface design |
 | Delivery | GitHub Actions (macOS + Windows), signed GitHub Releases updater (Phase 3) |
 
 ## Build locally
@@ -89,7 +89,7 @@ cargo build --workspace --locked
 cargo run -p opencode-tui --bin opencode-rs
 ```
 
-The repository follows [TruongTemplate](https://github.com/iant4093/TruongTemplate) for repo hygiene, README layout, the shared app-icon palette, and the CI security baseline. `AGENTS.md` carries the repository rules.
+The repository follows [TruongTemplate](https://github.com/iant4093/TruongTemplate) for repo hygiene, README layout, the shared app-icon palette, and the CI security baseline. The product UI is intentionally not templated — TruongCode gets its own original interface and visual language. `AGENTS.md` carries the repository rules.
 
 ## Tests
 
@@ -105,7 +105,7 @@ Rustdoc warnings are treated as errors with `RUSTDOCFLAGS="-D warnings" cargo do
 
 Pull requests and pushes to `main` run [CI](.github/workflows/ci.yml) on macOS and Windows: rustfmt, strict Clippy lints across all workspace targets, and the workspace unit/integration tests. Actions are pinned to commit SHAs and Dependabot checks them weekly.
 
-There is no release pipeline yet. Phase 3 will adopt TruongTemplate's `ci-cd/tauri-desktop` flow for signed `.dmg` / Windows installer releases, updater artifacts, `latest.json`, and `SHA256SUMS`. Pull requests and ordinary pushes never publish.
+There is no release pipeline yet. Phase 3 will add signed `.dmg` / Windows installer releases, updater artifacts, `latest.json`, and `SHA256SUMS`, following the template's CI security conventions with a release flow tailored to our own UI stack. Pull requests and ordinary pushes never publish.
 
 ## Repository layout
 
