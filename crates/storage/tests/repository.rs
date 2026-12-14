@@ -1,0 +1,1179 @@
+//! Integration tests for the SQLite repository (T1.C1).
+//!
+//! Every test uses a `tempfile::TempDir` (file-backed database) or a private
+//! in-memory database; no test touches the network, the user's home directory,
+//! or a shared database file.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use opencode_core::{
+    now_millis, AgentMode, Message, MessagePart, PermissionAction, PermissionEffect,
+    PermissionRule, PermissionScope, Role, SnapshotRecord,
+};
+use opencode_storage::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
+use opencode_storage::repository::{NewSession, SqliteRepository, StorageError};
+use rusqlite::Connection;
+use tempfile::TempDir;
+use uuid::Uuid;
+
+/// Open a file-backed repository in a fresh temp directory, returning the
+/// directory guard, the database path (for raw SQL verification) and the
+/// repository itself.
+fn open_temp_repository() -> (TempDir, PathBuf, SqliteRepository) {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let db_path = dir.path().join("state").join("opencode.db");
+    let repository = SqliteRepository::open(&db_path).expect("open repository");
+    (dir, db_path, repository)
+}
+
+fn table_names(connection: &Connection) -> Vec<String> {
+    let mut statement = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .expect("prepare table query");
+    statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("query tables")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("collect tables")
+}
+
+#[test]
+fn open_applies_migrations_once_and_reopen_keeps_data() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let db_path = dir.path().join("nested").join("state").join("opencode.db");
+    assert!(!db_path.exists(), "database must not exist before open");
+
+    let repository = SqliteRepository::open(&db_path).expect("open fresh database");
+    assert_eq!(
+        repository.schema_version().expect("read schema version"),
+        LATEST_SCHEMA_VERSION
+    );
+    assert_eq!(LATEST_SCHEMA_VERSION, 1);
+
+    {
+        let raw = Connection::open(&db_path).expect("open raw connection");
+        let version: i64 = raw
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("read user_version");
+        assert_eq!(version, i64::from(LATEST_SCHEMA_VERSION));
+        let tables = table_names(&raw);
+        for expected in [
+            "message_parts",
+            "messages",
+            "permission_approvals",
+            "sessions",
+            "snapshots",
+        ] {
+            assert!(
+                tables.iter().any(|name| name == expected),
+                "missing table {expected}"
+            );
+        }
+    }
+
+    let session = repository
+        .create_session(&NewSession::new("/tmp/work", "model-a").with_title("kept"))
+        .expect("create session");
+    drop(repository);
+
+    // Reopening an already-migrated database succeeds without re-running 001_init
+    // and keeps every persisted row.
+    let reopened = SqliteRepository::open(&db_path).expect("reopen migrated database");
+    assert_eq!(
+        reopened.schema_version().expect("read schema version"),
+        LATEST_SCHEMA_VERSION
+    );
+    assert_eq!(
+        reopened.get_session(session.id).expect("get session"),
+        Some(session)
+    );
+}
+
+#[test]
+fn open_in_memory_applies_migrations_and_clones_share_state() {
+    fn assert_repository_traits<T: Clone + Send + Sync + 'static>() {}
+    fn assert_error_traits<E: std::error::Error + Send + Sync + 'static>() {}
+    assert_repository_traits::<SqliteRepository>();
+    assert_error_traits::<StorageError>();
+
+    let repository = SqliteRepository::open_in_memory().expect("open in-memory database");
+    assert_eq!(
+        repository.schema_version().expect("read schema version"),
+        LATEST_SCHEMA_VERSION
+    );
+
+    let clone = repository.clone();
+    let session = repository
+        .create_session(&NewSession::new("/tmp/memory", "model-m"))
+        .expect("create session");
+    assert_eq!(
+        clone
+            .get_session(session.id)
+            .expect("get session via clone"),
+        Some(session.clone())
+    );
+    assert_eq!(clone.list_sessions().expect("list sessions"), vec![session]);
+}
+
+#[test]
+fn session_crud_listing_and_title_bump_round_trip() {
+    let (_dir, _db_path, repository) = open_temp_repository();
+    assert!(repository.list_sessions().expect("list empty").is_empty());
+
+    let before = now_millis();
+    let first = repository
+        .create_session(&NewSession::new("/tmp/workspace-a", "model-a").with_title("First"))
+        .expect("create first session");
+    let after = now_millis();
+
+    assert_ne!(first.id, Uuid::nil());
+    assert_eq!(first.parent_id, None);
+    assert_eq!(first.title, "First");
+    assert_eq!(first.workspace_path, "/tmp/workspace-a");
+    assert_eq!(first.mode, AgentMode::Build);
+    assert_eq!(first.model_id, "model-a");
+    assert!(first.created_at >= before && first.created_at <= after);
+    assert_eq!(first.updated_at, first.created_at);
+
+    let child = repository
+        .create_session(
+            &NewSession::new("/tmp/workspace-a", "model-b")
+                .with_title("Child")
+                .with_parent_id(first.id)
+                .with_mode(AgentMode::Explore),
+        )
+        .expect("create child session");
+    assert_eq!(child.parent_id, Some(first.id));
+    assert_eq!(child.mode, AgentMode::Explore);
+    assert_eq!(child.title, "Child");
+    assert_eq!(child.workspace_path, "/tmp/workspace-a");
+    assert_eq!(child.model_id, "model-b");
+    assert_ne!(child.id, first.id);
+
+    // UUIDs and timestamps round-trip exactly.
+    assert_eq!(
+        repository.get_session(first.id).expect("get first"),
+        Some(first.clone())
+    );
+    assert_eq!(
+        repository.get_session(child.id).expect("get child"),
+        Some(child.clone())
+    );
+    assert_eq!(
+        repository.get_session(Uuid::new_v4()).expect("get missing"),
+        None
+    );
+
+    // Most recently updated first; the child was created after the first session.
+    let listed: Vec<Uuid> = repository
+        .list_sessions()
+        .expect("list sessions")
+        .iter()
+        .map(|session| session.id)
+        .collect();
+    assert_eq!(listed, vec![child.id, first.id]);
+
+    // Renaming bumps updated_at, preserves every other field and moves the
+    // session to the front of the list.
+    std::thread::sleep(Duration::from_millis(5));
+    let renamed = repository
+        .update_session_title(first.id, "Renamed")
+        .expect("rename session");
+    assert_eq!(renamed.id, first.id);
+    assert_eq!(renamed.title, "Renamed");
+    assert!(renamed.updated_at > first.updated_at);
+    assert_eq!(renamed.created_at, first.created_at);
+    assert_eq!(renamed.parent_id, first.parent_id);
+    assert_eq!(renamed.workspace_path, first.workspace_path);
+    assert_eq!(renamed.mode, first.mode);
+    assert_eq!(renamed.model_id, first.model_id);
+    assert_eq!(
+        repository.get_session(first.id).expect("get renamed"),
+        Some(renamed.clone())
+    );
+    let listed: Vec<Uuid> = repository
+        .list_sessions()
+        .expect("list sessions")
+        .iter()
+        .map(|session| session.id)
+        .collect();
+    assert_eq!(listed, vec![first.id, child.id]);
+
+    // Mode and model updates also persist and bump updated_at.
+    let planned = repository
+        .update_session_mode(first.id, AgentMode::Plan)
+        .expect("update mode");
+    assert_eq!(planned.mode, AgentMode::Plan);
+    assert_eq!(planned.title, "Renamed");
+    assert!(planned.updated_at > renamed.updated_at);
+    let remodelled = repository
+        .update_session_model(first.id, "model-z")
+        .expect("update model");
+    assert_eq!(remodelled.model_id, "model-z");
+    assert_eq!(remodelled.mode, AgentMode::Plan);
+    assert_eq!(remodelled.title, "Renamed");
+    assert!(remodelled.updated_at > planned.updated_at);
+    assert_eq!(
+        repository.get_session(first.id).expect("get updated"),
+        Some(remodelled.clone())
+    );
+
+    // Missing rows and missing parents surface as typed not-found errors.
+    let missing = Uuid::new_v4();
+    assert!(matches!(
+        repository.update_session_title(missing, "x"),
+        Err(StorageError::SessionNotFound(id)) if id == missing
+    ));
+    assert!(matches!(
+        repository.update_session_mode(missing, AgentMode::Build),
+        Err(StorageError::SessionNotFound(id)) if id == missing
+    ));
+    assert!(matches!(
+        repository.update_session_model(missing, "x"),
+        Err(StorageError::SessionNotFound(id)) if id == missing
+    ));
+    assert!(matches!(
+        repository.create_session(
+            &NewSession::new("/tmp/workspace-a", "model-a").with_parent_id(missing)
+        ),
+        Err(StorageError::SessionNotFound(id)) if id == missing
+    ));
+
+    // Deleting is idempotent and reports whether a row was removed.
+    assert!(repository.delete_session(child.id).expect("delete child"));
+    assert_eq!(repository.get_session(child.id).expect("get deleted"), None);
+    assert!(!repository
+        .delete_session(child.id)
+        .expect("delete child again"));
+    assert!(!repository.delete_session(missing).expect("delete missing"));
+    assert_eq!(
+        repository.list_sessions().expect("list after delete"),
+        vec![remodelled]
+    );
+}
+
+#[test]
+fn message_parts_round_trip_in_order_and_seq_is_dense_per_session() {
+    let (_dir, db_path, repository) = open_temp_repository();
+    let session = repository
+        .create_session(&NewSession::new("/tmp/work", "model-a"))
+        .expect("create session");
+    let other = repository
+        .create_session(&NewSession::new("/tmp/work", "model-a"))
+        .expect("create other session");
+
+    let system = Message::new(
+        session.id,
+        Role::System,
+        vec![MessagePart::text("system prompt")],
+        1_700_000_000_000,
+    );
+    let user = Message::new(
+        session.id,
+        Role::User,
+        vec![MessagePart::text("hello")],
+        1_700_000_000_001,
+    );
+    let rich = Message {
+        id: Uuid::new_v4(),
+        session_id: session.id,
+        role: Role::Assistant,
+        parts: vec![
+            MessagePart::Text {
+                text: "thinking out loud".into(),
+            },
+            MessagePart::Reasoning {
+                text: "let me reason".into(),
+                signature: Some("sig-abc".into()),
+            },
+            MessagePart::Reasoning {
+                text: "unsigned reasoning".into(),
+                signature: None,
+            },
+            MessagePart::tool_call(
+                "call-1",
+                "read",
+                serde_json::json!({"path": "src/lib.rs", "limit": 10}),
+            ),
+            MessagePart::tool_result("call-1", "read", "file body", false, false),
+            MessagePart::tool_result("call-2", "bash", "permission denied", true, true),
+            MessagePart::compaction("summary of earlier turns", Uuid::new_v4()),
+            MessagePart::step_meta("model-a", 128, 32, 16, 8, 0.0125),
+        ],
+        created_at: 1_700_000_000_002,
+    };
+    let tool = Message::new(
+        session.id,
+        Role::Tool,
+        vec![MessagePart::tool_result(
+            "call-3", "glob", "[]", false, false,
+        )],
+        1_700_000_000_003,
+    );
+    let other_message = Message::text(other.id, Role::User, "isolated", 1_700_000_000_004);
+
+    // Dense 0-based seq per session, isolated between sessions.
+    assert_eq!(
+        repository.append_message(&system).expect("append system"),
+        0
+    );
+    assert_eq!(repository.append_message(&user).expect("append user"), 1);
+    assert_eq!(repository.append_message(&rich).expect("append rich"), 2);
+    assert_eq!(repository.append_message(&tool).expect("append tool"), 3);
+    assert_eq!(
+        repository
+            .append_message(&other_message)
+            .expect("append other"),
+        0
+    );
+
+    let loaded = repository.load_messages(session.id).expect("load session");
+    assert_eq!(
+        loaded,
+        vec![system.clone(), user.clone(), rich.clone(), tool.clone()]
+    );
+    assert_eq!(
+        loaded
+            .iter()
+            .map(|message| message.role)
+            .collect::<Vec<_>>(),
+        vec![Role::System, Role::User, Role::Assistant, Role::Tool]
+    );
+    assert_eq!(
+        repository.load_messages(other.id).expect("load other"),
+        vec![other_message]
+    );
+
+    // Inspect the raw rows: role strings, dense part seq, kinds, fresh part
+    // UUIDs and serde payloads.
+    {
+        let raw = Connection::open(&db_path).expect("open raw connection");
+        let message_row: (i64, String, i64) = raw
+            .query_row(
+                "SELECT seq, role, created_at FROM messages WHERE id = ?1",
+                rusqlite::params![rich.id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read stored message row");
+        assert_eq!(message_row, (2, "assistant".to_owned(), rich.created_at));
+
+        let mut statement = raw
+            .prepare(
+                "SELECT id, seq, kind, payload_json FROM message_parts \
+                 WHERE message_id = ?1 ORDER BY seq ASC",
+            )
+            .expect("prepare part query");
+        let stored_parts = statement
+            .query_map(rusqlite::params![rich.id.to_string()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .expect("query parts")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("collect parts");
+        assert_eq!(stored_parts.len(), rich.parts.len());
+        let mut part_ids = std::collections::HashSet::new();
+        for (index, (part_id, seq, kind, payload_json)) in stored_parts.iter().enumerate() {
+            let parsed_id = Uuid::parse_str(part_id).expect("parse stored part id");
+            assert!(part_ids.insert(parsed_id), "part ids must be unique");
+            assert_eq!(*seq, i64::try_from(index).expect("part seq fits i64"));
+            assert_eq!(kind.as_str(), rich.parts[index].kind());
+            let decoded: MessagePart =
+                serde_json::from_str(payload_json).expect("decode payload_json");
+            assert_eq!(decoded, rich.parts[index]);
+        }
+    }
+
+    // Appending stays dense per session after interleaved appends.
+    let follow_up = Message::text(session.id, Role::User, "one more", 1_700_000_000_005);
+    assert_eq!(
+        repository
+            .append_message(&follow_up)
+            .expect("append follow-up"),
+        4
+    );
+    assert_eq!(
+        repository
+            .load_messages(session.id)
+            .expect("load session")
+            .len(),
+        5
+    );
+
+    // Duplicate ids and unknown sessions are typed errors.
+    assert!(matches!(
+        repository.append_message(&rich),
+        Err(StorageError::MessageAlreadyExists(id)) if id == rich.id
+    ));
+    let orphan = Message::new(
+        Uuid::new_v4(),
+        Role::User,
+        vec![MessagePart::text("orphan")],
+        1,
+    );
+    assert!(matches!(
+        repository.append_message(&orphan),
+        Err(StorageError::SessionNotFound(id)) if id == orphan.session_id
+    ));
+    assert!(repository
+        .load_messages(Uuid::new_v4())
+        .expect("load unknown session")
+        .is_empty());
+}
+
+#[test]
+fn upsert_message_rewrites_parts_in_place_and_appends_unseen_ids() {
+    let (_dir, db_path, repository) = open_temp_repository();
+    let session = repository
+        .create_session(&NewSession::new("/tmp/work", "model-a"))
+        .expect("create session");
+    let other = repository
+        .create_session(&NewSession::new("/tmp/work", "model-a"))
+        .expect("create other session");
+
+    let user = Message::new(session.id, Role::User, vec![MessagePart::text("hello")], 10);
+    let assistant = Message::new(
+        session.id,
+        Role::Assistant,
+        vec![MessagePart::text("draft")],
+        11,
+    );
+    let trailing = Message::new(
+        session.id,
+        Role::Tool,
+        vec![MessagePart::text("tool output")],
+        12,
+    );
+    assert_eq!(repository.append_message(&user).expect("append user"), 0);
+    assert_eq!(
+        repository
+            .append_message(&assistant)
+            .expect("append assistant"),
+        1
+    );
+    assert_eq!(
+        repository
+            .append_message(&trailing)
+            .expect("append trailing"),
+        2
+    );
+
+    let rewritten_parts = vec![
+        MessagePart::text("final answer"),
+        MessagePart::reasoning("checked the code", Some("sig-1".into())),
+        MessagePart::tool_call("call-9", "grep", serde_json::json!({"pattern": "fn main"})),
+        MessagePart::tool_result("call-9", "grep", "src/main.rs:1: fn main()", false, false),
+    ];
+    let rewritten = Message {
+        id: assistant.id,
+        session_id: session.id,
+        role: Role::Assistant,
+        parts: rewritten_parts.clone(),
+        created_at: assistant.created_at,
+    };
+    assert_eq!(
+        repository.save_message(&rewritten).expect("save rewritten"),
+        1
+    );
+
+    let loaded = repository.load_messages(session.id).expect("load messages");
+    assert_eq!(
+        loaded,
+        vec![user.clone(), rewritten.clone(), trailing.clone()]
+    );
+    assert_eq!(loaded[1].parts, rewritten_parts);
+
+    // upsert_message behaves identically and re-rewriting keeps the same seq.
+    let trimmed = Message {
+        id: rewritten.id,
+        session_id: rewritten.session_id,
+        role: rewritten.role,
+        parts: vec![MessagePart::text("final v3")],
+        created_at: rewritten.created_at,
+    };
+    assert_eq!(
+        repository.upsert_message(&trimmed).expect("upsert trimmed"),
+        1
+    );
+    let loaded = repository.load_messages(session.id).expect("load messages");
+    assert_eq!(
+        loaded.iter().map(|message| message.id).collect::<Vec<_>>(),
+        vec![user.id, assistant.id, trailing.id]
+    );
+    assert_eq!(loaded[1], trimmed);
+
+    // Old parts are gone: raw tables hold only the newly written part rows.
+    {
+        let raw = Connection::open(&db_path).expect("open raw connection");
+        let part_count: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM message_parts WHERE message_id = ?1",
+                rusqlite::params![assistant.id.to_string()],
+                |row| row.get(0),
+            )
+            .expect("count parts");
+        assert_eq!(part_count, 1);
+        let message_count: i64 = raw
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .expect("count messages");
+        assert_eq!(message_count, 3);
+        let assistant_seq: i64 = raw
+            .query_row(
+                "SELECT seq FROM messages WHERE id = ?1",
+                rusqlite::params![assistant.id.to_string()],
+                |row| row.get(0),
+            )
+            .expect("read assistant seq");
+        assert_eq!(assistant_seq, 1);
+    }
+
+    // A brand-new id passed to save_message is appended at the next dense seq.
+    let fresh = Message::new(
+        session.id,
+        Role::User,
+        vec![MessagePart::text("follow-up")],
+        20,
+    );
+    assert_eq!(repository.save_message(&fresh).expect("save fresh"), 3);
+    let loaded = repository.load_messages(session.id).expect("load messages");
+    assert_eq!(loaded.len(), 4);
+    assert_eq!(loaded.last().map(|message| message.id), Some(fresh.id));
+
+    // Messages cannot move between sessions.
+    let moved = Message {
+        id: fresh.id,
+        session_id: other.id,
+        role: fresh.role,
+        parts: fresh.parts.clone(),
+        created_at: fresh.created_at,
+    };
+    assert!(matches!(
+        repository.save_message(&moved),
+        Err(StorageError::MessageSessionMismatch { id, expected, actual })
+            if id == fresh.id && expected == other.id && actual == session.id
+    ));
+    assert!(repository
+        .load_messages(other.id)
+        .expect("load other")
+        .is_empty());
+    assert_eq!(
+        repository
+            .load_messages(session.id)
+            .expect("load session")
+            .len(),
+        4
+    );
+}
+
+#[test]
+fn deleting_session_cascades_to_messages_parts_snapshots_and_children() {
+    let (_dir, db_path, repository) = open_temp_repository();
+    let doomed = repository
+        .create_session(&NewSession::new("/tmp/doomed", "model-a"))
+        .expect("create doomed session");
+    let survivor = repository
+        .create_session(&NewSession::new("/tmp/survivor", "model-a"))
+        .expect("create survivor session");
+    let child = repository
+        .create_session(&NewSession::new("/tmp/doomed", "model-a").with_parent_id(doomed.id))
+        .expect("create child session");
+
+    let doomed_message = Message::new(
+        doomed.id,
+        Role::Assistant,
+        vec![
+            MessagePart::text("bye"),
+            MessagePart::tool_call("call-1", "read", serde_json::json!({})),
+        ],
+        1,
+    );
+    repository
+        .append_message(&doomed_message)
+        .expect("append doomed message");
+    repository
+        .append_message(&Message::text(survivor.id, Role::User, "stay", 2))
+        .expect("append survivor message");
+
+    let doomed_snapshot = SnapshotRecord {
+        id: Uuid::new_v4(),
+        session_id: doomed.id,
+        message_id: doomed_message.id,
+        git_tree_oid: "deadbeef".into(),
+        files: vec!["a.txt".into()],
+        created_at: 3,
+    };
+    let survivor_snapshot = SnapshotRecord {
+        id: Uuid::new_v4(),
+        session_id: survivor.id,
+        message_id: Uuid::new_v4(),
+        git_tree_oid: "cafebabe".into(),
+        files: Vec::new(),
+        created_at: 4,
+    };
+    repository
+        .insert_snapshot(&doomed_snapshot)
+        .expect("insert doomed snapshot");
+    repository
+        .insert_snapshot(&survivor_snapshot)
+        .expect("insert survivor snapshot");
+
+    assert!(repository
+        .delete_session(doomed.id)
+        .expect("delete doomed session"));
+    assert_eq!(repository.get_session(doomed.id).expect("get doomed"), None);
+    assert_eq!(repository.get_session(child.id).expect("get child"), None);
+    assert!(repository
+        .load_messages(doomed.id)
+        .expect("load doomed")
+        .is_empty());
+    assert!(repository
+        .list_snapshots(doomed.id)
+        .expect("list doomed snapshots")
+        .is_empty());
+    assert_eq!(
+        repository
+            .latest_snapshot(doomed.id)
+            .expect("latest doomed"),
+        None
+    );
+    assert_eq!(
+        repository
+            .get_snapshot(doomed_snapshot.id)
+            .expect("get doomed snapshot"),
+        None
+    );
+
+    // Rows belonging to the surviving session are untouched.
+    assert_eq!(
+        repository
+            .load_messages(survivor.id)
+            .expect("load survivor")
+            .len(),
+        1
+    );
+    assert_eq!(
+        repository
+            .list_snapshots(survivor.id)
+            .expect("list survivor snapshots"),
+        vec![survivor_snapshot]
+    );
+    assert_eq!(
+        repository.get_session(survivor.id).expect("get survivor"),
+        Some(survivor)
+    );
+
+    let raw = Connection::open(&db_path).expect("open raw connection");
+    let message_count: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            rusqlite::params![doomed.id.to_string()],
+            |row| row.get(0),
+        )
+        .expect("count doomed messages");
+    assert_eq!(message_count, 0);
+    let parts_count: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM message_parts WHERE message_id = ?1",
+            rusqlite::params![doomed_message.id.to_string()],
+            |row| row.get(0),
+        )
+        .expect("count doomed message parts");
+    assert_eq!(parts_count, 0);
+    let snapshot_count: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM snapshots WHERE session_id = ?1",
+            rusqlite::params![doomed.id.to_string()],
+            |row| row.get(0),
+        )
+        .expect("count doomed snapshots");
+    assert_eq!(snapshot_count, 0);
+    let child_count: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+            rusqlite::params![child.id.to_string()],
+            |row| row.get(0),
+        )
+        .expect("count child session");
+    assert_eq!(child_count, 0);
+}
+
+#[test]
+fn approvals_upsert_unique_key_and_list_per_workspace() {
+    let (_dir, db_path, repository) = open_temp_repository();
+    assert!(repository
+        .list_approvals("/tmp/project-a")
+        .expect("empty approvals")
+        .is_empty());
+
+    let before = now_millis();
+    let allow = repository
+        .upsert_approval(
+            "/tmp/project-a",
+            PermissionAction::Edit,
+            "src/**",
+            PermissionEffect::Allow,
+        )
+        .expect("upsert allow");
+    let after = now_millis();
+    assert_ne!(allow.id, Uuid::nil());
+    assert_eq!(allow.workspace_path, "/tmp/project-a");
+    assert_eq!(allow.action, PermissionAction::Edit);
+    assert_eq!(allow.pattern, "src/**");
+    assert_eq!(allow.effect, PermissionEffect::Allow);
+    assert!(allow.created_at >= before && allow.created_at <= after);
+    assert_eq!(
+        allow.to_rule(),
+        PermissionRule {
+            action: PermissionAction::Edit,
+            pattern: "src/**".into(),
+            effect: PermissionEffect::Allow,
+            scope: PermissionScope::Project,
+        }
+    );
+
+    // The same unique key updates the effect instead of inserting a second row.
+    let denied = repository
+        .upsert_approval(
+            "/tmp/project-a",
+            PermissionAction::Edit,
+            "src/**",
+            PermissionEffect::Deny,
+        )
+        .expect("upsert deny");
+    assert_eq!(denied.id, allow.id);
+    assert_eq!(denied.created_at, allow.created_at);
+    assert_eq!(denied.effect, PermissionEffect::Deny);
+    assert_eq!(
+        repository
+            .list_approvals("/tmp/project-a")
+            .expect("list after conflict"),
+        vec![denied.clone()]
+    );
+
+    let shell = repository
+        .upsert_approval(
+            "/tmp/project-a",
+            PermissionAction::Shell,
+            "cargo *",
+            PermissionEffect::Ask,
+        )
+        .expect("upsert shell");
+    let other = repository
+        .upsert_approval(
+            "/tmp/project-b",
+            PermissionAction::Edit,
+            "src/**",
+            PermissionEffect::Allow,
+        )
+        .expect("upsert other workspace");
+
+    assert_eq!(
+        repository
+            .list_approvals("/tmp/project-a")
+            .expect("list project a"),
+        vec![denied.clone(), shell.clone()]
+    );
+    assert_eq!(
+        repository
+            .list_approvals("/tmp/project-b")
+            .expect("list project b"),
+        vec![other.clone()]
+    );
+
+    // Raw rows store canonical action/effect keys and never duplicate the key.
+    {
+        let raw = Connection::open(&db_path).expect("open raw connection");
+        let total: i64 = raw
+            .query_row("SELECT COUNT(*) FROM permission_approvals", [], |row| {
+                row.get(0)
+            })
+            .expect("count approvals");
+        assert_eq!(total, 3, "conflicting upsert must not duplicate the row");
+        let mut statement = raw
+            .prepare(
+                "SELECT action, effect FROM permission_approvals \
+                 WHERE workspace_path = '/tmp/project-a' ORDER BY created_at ASC, rowid ASC",
+            )
+            .expect("prepare approval query");
+        let stored = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .expect("query approvals")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("collect approvals");
+        assert_eq!(
+            stored,
+            vec![
+                ("edit".to_owned(), "deny".to_owned()),
+                ("shell".to_owned(), "ask".to_owned()),
+            ]
+        );
+    }
+
+    assert!(repository
+        .delete_approval("/tmp/project-a", PermissionAction::Edit, "src/**")
+        .expect("delete by key"));
+    assert!(!repository
+        .delete_approval("/tmp/project-a", PermissionAction::Edit, "src/**")
+        .expect("delete by key again"));
+    assert_eq!(
+        repository
+            .list_approvals("/tmp/project-a")
+            .expect("list after key delete"),
+        vec![shell]
+    );
+    assert!(repository
+        .delete_approval_by_id(other.id)
+        .expect("delete by id"));
+    assert!(!repository
+        .delete_approval_by_id(other.id)
+        .expect("delete by id again"));
+    assert!(repository
+        .list_approvals("/tmp/project-b")
+        .expect("list project b")
+        .is_empty());
+}
+
+#[test]
+fn snapshots_round_trip_list_latest_and_delete() {
+    let (_dir, db_path, repository) = open_temp_repository();
+    let session = repository
+        .create_session(&NewSession::new("/tmp/work", "model-a"))
+        .expect("create session");
+    let other = repository
+        .create_session(&NewSession::new("/tmp/work", "model-a"))
+        .expect("create other session");
+    assert_eq!(
+        repository
+            .latest_snapshot(session.id)
+            .expect("empty latest"),
+        None
+    );
+    assert!(repository
+        .list_snapshots(session.id)
+        .expect("empty list")
+        .is_empty());
+
+    let first = SnapshotRecord {
+        id: Uuid::new_v4(),
+        session_id: session.id,
+        message_id: Uuid::new_v4(),
+        git_tree_oid: "1111111".into(),
+        files: vec!["src/lib.rs".into(), "README.md".into()],
+        created_at: 1_000,
+    };
+    let second = SnapshotRecord {
+        id: Uuid::new_v4(),
+        session_id: session.id,
+        message_id: Uuid::new_v4(),
+        git_tree_oid: "2222222".into(),
+        files: vec!["src/lib.rs".into()],
+        created_at: 2_000,
+    };
+    // Same timestamp as `second`, inserted later: rowid breaks the tie.
+    let third = SnapshotRecord {
+        id: Uuid::new_v4(),
+        session_id: session.id,
+        message_id: Uuid::new_v4(),
+        git_tree_oid: "3333333".into(),
+        files: Vec::new(),
+        created_at: 2_000,
+    };
+    let other_snapshot = SnapshotRecord {
+        id: Uuid::new_v4(),
+        session_id: other.id,
+        message_id: Uuid::new_v4(),
+        git_tree_oid: "9999999".into(),
+        files: vec!["other.txt".into()],
+        created_at: 3_000,
+    };
+    for snapshot in [&first, &second, &third, &other_snapshot] {
+        repository
+            .insert_snapshot(snapshot)
+            .expect("insert snapshot");
+    }
+
+    assert_eq!(
+        repository.get_snapshot(first.id).expect("get first"),
+        Some(first.clone())
+    );
+    assert_eq!(
+        repository
+            .get_snapshot(Uuid::new_v4())
+            .expect("get missing"),
+        None
+    );
+    assert_eq!(
+        repository.latest_snapshot(session.id).expect("latest"),
+        Some(third.clone())
+    );
+    assert_eq!(
+        repository.latest_snapshot(other.id).expect("latest other"),
+        Some(other_snapshot.clone())
+    );
+    assert_eq!(
+        repository
+            .latest_snapshot(Uuid::new_v4())
+            .expect("latest unknown session"),
+        None
+    );
+    assert_eq!(
+        repository
+            .list_snapshots(session.id)
+            .expect("list snapshots"),
+        vec![third.clone(), second.clone(), first.clone()]
+    );
+    assert_eq!(
+        repository
+            .list_snapshots(other.id)
+            .expect("list other snapshots"),
+        vec![other_snapshot.clone()]
+    );
+
+    // `files_json` is the JSON encoding of `Vec<String>`.
+    {
+        let raw = Connection::open(&db_path).expect("open raw connection");
+        let files_json: String = raw
+            .query_row(
+                "SELECT files_json FROM snapshots WHERE id = ?1",
+                rusqlite::params![first.id.to_string()],
+                |row| row.get(0),
+            )
+            .expect("read files_json");
+        let decoded: Vec<String> = serde_json::from_str(&files_json).expect("decode files_json");
+        assert_eq!(decoded, first.files);
+        assert_eq!(
+            serde_json::to_string(&first.files).expect("encode files"),
+            files_json
+        );
+    }
+
+    // Duplicate ids and unknown sessions are typed errors.
+    assert!(matches!(
+        repository.insert_snapshot(&first),
+        Err(StorageError::Sqlite(_))
+    ));
+    let orphan = SnapshotRecord {
+        id: Uuid::new_v4(),
+        session_id: Uuid::new_v4(),
+        message_id: Uuid::new_v4(),
+        git_tree_oid: "0000000".into(),
+        files: Vec::new(),
+        created_at: 5,
+    };
+    assert!(matches!(
+        repository.insert_snapshot(&orphan),
+        Err(StorageError::SessionNotFound(id)) if id == orphan.session_id
+    ));
+
+    assert!(repository
+        .delete_snapshot(second.id)
+        .expect("delete second"));
+    assert!(!repository
+        .delete_snapshot(second.id)
+        .expect("delete second again"));
+    assert_eq!(
+        repository.get_snapshot(second.id).expect("get deleted"),
+        None
+    );
+    assert_eq!(
+        repository
+            .list_snapshots(session.id)
+            .expect("list after delete"),
+        vec![third.clone(), first]
+    );
+    assert_eq!(
+        repository
+            .latest_snapshot(session.id)
+            .expect("latest after delete"),
+        Some(third)
+    );
+}
+
+#[test]
+fn open_errors_are_typed_for_io_migration_and_newer_schema() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+
+    // I/O error: a regular file cannot be used as a parent directory.
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, b"not a directory").expect("write blocker file");
+    let io_error = SqliteRepository::open(blocker.join("nested").join("opencode.db"))
+        .expect_err("opening beneath a file must fail");
+    assert!(
+        matches!(io_error, StorageError::Io(_)),
+        "expected StorageError::Io, got {io_error:?}"
+    );
+
+    // A database migrated by a newer build is rejected instead of corrupted.
+    let newer_path = dir.path().join("newer.db");
+    {
+        let raw = Connection::open(&newer_path).expect("open raw connection");
+        raw.execute_batch("PRAGMA user_version = 99;")
+            .expect("set newer user_version");
+    }
+    match SqliteRepository::open(&newer_path) {
+        Err(StorageError::UnsupportedSchema { found, supported }) => {
+            assert_eq!(found, 99);
+            assert_eq!(supported, LATEST_SCHEMA_VERSION);
+        }
+        other => panic!("expected UnsupportedSchema, got {other:?}"),
+    }
+
+    // A failing migration reports migration context and rolls back.
+    let broken_path = dir.path().join("broken.db");
+    {
+        let raw = Connection::open(&broken_path).expect("open raw connection");
+        raw.execute_batch("CREATE TABLE sessions (id TEXT PRIMARY KEY NOT NULL);")
+            .expect("create conflicting table");
+    }
+    match SqliteRepository::open(&broken_path) {
+        Err(StorageError::Migration(message)) => {
+            assert!(
+                message.contains("001_init"),
+                "unexpected migration error: {message}"
+            );
+        }
+        other => panic!("expected Migration, got {other:?}"),
+    }
+    {
+        let raw = Connection::open(&broken_path).expect("open raw connection");
+        let version: i64 = raw
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("read user_version");
+        assert_eq!(version, 0, "failed migration must roll back user_version");
+    }
+}
+
+#[test]
+fn corrupt_rows_surface_typed_storage_errors() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let db_path = dir.path().join("corrupt.db");
+    let valid_session = Uuid::new_v4();
+    let bad_mode_session = Uuid::new_v4();
+    let bad_role_session = Uuid::new_v4();
+    let bad_json_session = Uuid::new_v4();
+    let bad_kind_session = Uuid::new_v4();
+    let bad_role_message = Uuid::new_v4();
+    let bad_json_message = Uuid::new_v4();
+    let bad_kind_message = Uuid::new_v4();
+    let bad_snapshot = Uuid::new_v4();
+    let bad_approval = Uuid::new_v4();
+    {
+        let raw = Connection::open(&db_path).expect("open raw connection");
+        raw.execute_batch(MIGRATIONS[0].sql)
+            .expect("apply frozen schema");
+        for (session_id, mode) in [
+            (&valid_session, "build"),
+            (&bad_mode_session, "turbo"),
+            (&bad_role_session, "build"),
+            (&bad_json_session, "build"),
+            (&bad_kind_session, "build"),
+        ] {
+            raw.execute(
+                "INSERT INTO sessions \
+                     (id, parent_id, title, workspace_path, mode, model_id, created_at, updated_at) \
+                 VALUES (?1, NULL, 'seeded', '/tmp/work', ?2, 'model-a', 1, 1)",
+                rusqlite::params![session_id.to_string(), mode],
+            )
+            .expect("seed session");
+        }
+        raw.execute(
+            "INSERT INTO messages (id, session_id, seq, role, created_at) \
+             VALUES (?1, ?2, 0, 'robot', 1)",
+            rusqlite::params![bad_role_message.to_string(), bad_role_session.to_string()],
+        )
+        .expect("seed bad-role message");
+        raw.execute(
+            "INSERT INTO messages (id, session_id, seq, role, created_at) \
+             VALUES (?1, ?2, 0, 'user', 1)",
+            rusqlite::params![bad_json_message.to_string(), bad_json_session.to_string()],
+        )
+        .expect("seed bad-json message");
+        raw.execute(
+            "INSERT INTO message_parts (id, message_id, seq, kind, payload_json) \
+             VALUES (?1, ?2, 0, 'text', '{not json')",
+            rusqlite::params![Uuid::new_v4().to_string(), bad_json_message.to_string()],
+        )
+        .expect("seed bad-json part");
+        raw.execute(
+            "INSERT INTO messages (id, session_id, seq, role, created_at) \
+             VALUES (?1, ?2, 0, 'assistant', 1)",
+            rusqlite::params![bad_kind_message.to_string(), bad_kind_session.to_string()],
+        )
+        .expect("seed bad-kind message");
+        raw.execute(
+            "INSERT INTO message_parts (id, message_id, seq, kind, payload_json) \
+             VALUES (?1, ?2, 0, 'tool_call', '{\"type\":\"text\",\"text\":\"hi\"}')",
+            rusqlite::params![Uuid::new_v4().to_string(), bad_kind_message.to_string()],
+        )
+        .expect("seed bad-kind part");
+        raw.execute(
+            "INSERT INTO permission_approvals \
+                 (id, workspace_path, action, pattern, effect, created_at) \
+             VALUES (?1, '/tmp/work', 'read', '*', 'maybe', 1)",
+            rusqlite::params![bad_approval.to_string()],
+        )
+        .expect("seed bad approval");
+        raw.execute(
+            "INSERT INTO snapshots \
+                 (id, session_id, message_id, git_tree_oid, files_json, created_at) \
+             VALUES (?1, ?2, ?3, 'abc', 'not-json', 1)",
+            rusqlite::params![
+                bad_snapshot.to_string(),
+                valid_session.to_string(),
+                Uuid::new_v4().to_string()
+            ],
+        )
+        .expect("seed bad snapshot");
+    }
+
+    let repository = SqliteRepository::open(&db_path).expect("open seeded database");
+    assert!(matches!(
+        repository.get_session(bad_mode_session),
+        Err(StorageError::InvalidData {
+            column: "sessions.mode",
+            ..
+        })
+    ));
+    assert!(matches!(
+        repository.load_messages(bad_role_session),
+        Err(StorageError::InvalidData {
+            column: "messages.role",
+            ..
+        })
+    ));
+    assert!(matches!(
+        repository.load_messages(bad_json_session),
+        Err(StorageError::Json(_))
+    ));
+    assert!(matches!(
+        repository.load_messages(bad_kind_session),
+        Err(StorageError::InvalidData {
+            column: "message_parts.kind",
+            ..
+        })
+    ));
+    assert!(matches!(
+        repository.list_approvals("/tmp/work"),
+        Err(StorageError::InvalidData {
+            column: "permission_approvals.effect",
+            ..
+        })
+    ));
+    assert!(matches!(
+        repository.get_snapshot(bad_snapshot),
+        Err(StorageError::Json(_))
+    ));
+
+    // Healthy rows in the same database still read fine.
+    assert!(repository
+        .load_messages(valid_session)
+        .expect("load valid session")
+        .is_empty());
+}

@@ -1,1 +1,1145 @@
-//! SQLite repository (owned by T1.C1).
+//! SQLite repository for sessions, messages, permission approvals and snapshots.
+//!
+//! [`SqliteRepository`] is the single persistence surface used by the agent
+//! runtime and the TUI. It owns one [`rusqlite::Connection`] behind an
+//! `Arc<Mutex<_>>` (so clones share the same database), applies the frozen
+//! migrations from [`crate::migrations::MIGRATIONS`] using `PRAGMA user_version`,
+//! and stores all timestamps as Unix epoch milliseconds (UTC).
+//!
+//! Storage conventions:
+//!
+//! * UUIDs are stored as hyphenated `TEXT`.
+//! * `sessions.mode` uses [`AgentMode::as_str`]; `messages.role` uses
+//!   [`Role::as_str`]; approvals store canonical [`PermissionAction::as_str`] and
+//!   `allow` / `ask` / `deny` effect keys.
+//! * Each `message_parts` row stores `kind = MessagePart::kind()` and
+//!   `payload_json = serde_json::to_string(part)`; parts are ordered by a dense
+//!   per-message `seq`.
+//! * Workspace paths (sessions and approvals) are stored verbatim; callers
+//!   should pass the same normalized absolute path (see
+//!   [`opencode_core::normalize_path`]) so approvals match their sessions.
+//! * `snapshots.files_json` is the JSON encoding of `Vec<String>`.
+//!
+//! All multi-row writes run inside a SQLite transaction, and every failure —
+//! including a poisoned connection lock — is reported as a typed [`StorageError`].
+
+use std::fmt;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use opencode_core::{
+    now_millis, AgentMode, Message, MessagePart, PermissionAction, PermissionEffect,
+    PermissionRule, PermissionScope, Role, SnapshotRecord,
+};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
+
+/// Busy timeout configured on every repository connection so competing
+/// connections (for example the snapshot manager's) wait for locks instead of
+/// failing immediately.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Typed failure returned by [`SqliteRepository`] operations.
+#[derive(Debug, thiserror::Error)]
+pub enum StorageError {
+    /// Underlying SQLite failure (constraint violation, busy database, corrupt file, ...).
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    /// A `payload_json` or `files_json` column could not be (de)serialized.
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    /// A migration script failed or left `PRAGMA user_version` inconsistent.
+    #[error("migration error: {0}")]
+    Migration(String),
+    /// Filesystem failure while creating the database directory or its parent directories.
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    /// The referenced session row does not exist.
+    #[error("session not found: {0}")]
+    SessionNotFound(Uuid),
+    /// [`SqliteRepository::append_message`] was called with an id that is already stored.
+    #[error("message already exists: {0}; use `save_message` to rewrite it")]
+    MessageAlreadyExists(Uuid),
+    /// A message id already exists in another session; messages never move between sessions.
+    #[error("message {id} belongs to session {actual}, not {expected}")]
+    MessageSessionMismatch {
+        /// Message id being written.
+        id: Uuid,
+        /// Session id requested by the caller.
+        expected: Uuid,
+        /// Session id currently stored for this message.
+        actual: Uuid,
+    },
+    /// A stored column held a value this build does not understand.
+    #[error("invalid stored value in `{column}`: {value}")]
+    InvalidData {
+        /// Column that failed to parse.
+        column: &'static str,
+        /// Raw value that could not be interpreted.
+        value: String,
+    },
+    /// The database was migrated by a newer build than this one.
+    #[error("database schema version {found} is newer than supported version {supported}")]
+    UnsupportedSchema {
+        /// Version found in `PRAGMA user_version`.
+        found: u32,
+        /// Latest version known to this build.
+        supported: u32,
+    },
+    /// The internal connection mutex was poisoned by a panicking holder.
+    #[error("repository connection lock was poisoned")]
+    LockPoisoned,
+}
+
+// ---------------------------------------------------------------------------
+// Repository
+// ---------------------------------------------------------------------------
+
+/// Thread-safe SQLite repository for sessions, messages, approvals and snapshots.
+///
+/// The repository owns a single [`rusqlite::Connection`] behind an
+/// `Arc<Mutex<_>>`: cloning is cheap, every clone talks to the same connection,
+/// and `SqliteRepository` is `Clone + Send + Sync`. Each call is synchronous and
+/// internally serialized; async callers should invoke it from a blocking task or
+/// dedicated thread when latency matters.
+///
+/// Opening configures `PRAGMA foreign_keys = ON`, a five-second busy timeout, and
+/// applies pending migrations transactionally. `PRAGMA user_version` is the
+/// migration cursor, so reopening an already-migrated database is a no-op.
+#[derive(Clone)]
+pub struct SqliteRepository {
+    connection: Arc<Mutex<Connection>>,
+}
+
+impl fmt::Debug for SqliteRepository {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SqliteRepository")
+            .finish_non_exhaustive()
+    }
+}
+
+impl SqliteRepository {
+    /// Open (creating it if necessary) the SQLite database at `path` and apply
+    /// pending migrations.
+    ///
+    /// Missing parent directories are created. A fresh database applies every
+    /// migration in [`MIGRATIONS`] exactly once; an existing up-to-date database
+    /// is left untouched. A database whose `PRAGMA user_version` is newer than
+    /// [`LATEST_SCHEMA_VERSION`] is rejected with
+    /// [`StorageError::UnsupportedSchema`].
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let path = path.as_ref();
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        Self::from_connection(Connection::open(path)?)
+    }
+
+    /// Open a private in-memory SQLite database and apply migrations.
+    ///
+    /// The database lives as long as any clone of this repository (or a
+    /// `rusqlite::Connection` created from it) is alive.
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    /// Configure an existing [`Connection`] and apply pending migrations.
+    ///
+    /// The connection must not be shared with other users while the repository
+    /// is alive, and it must not already be inside a transaction.
+    pub fn from_connection(mut connection: Connection) -> Result<Self, StorageError> {
+        configure_connection(&connection)?;
+        apply_migrations(&mut connection)?;
+        Ok(Self {
+            connection: Arc::new(Mutex::new(connection)),
+        })
+    }
+
+    /// The schema version stored in `PRAGMA user_version`.
+    ///
+    /// After a successful open this always equals [`LATEST_SCHEMA_VERSION`].
+    pub fn schema_version(&self) -> Result<u32, StorageError> {
+        let connection = self.lock()?;
+        read_user_version(&connection)
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
+        self.connection
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+
+/// A persisted session row.
+///
+/// All timestamps are Unix epoch milliseconds (UTC).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRecord {
+    /// Session UUID.
+    pub id: Uuid,
+    /// Parent session for `subagent` child sessions.
+    pub parent_id: Option<Uuid>,
+    /// Human-readable title; empty until the caller names the session.
+    pub title: String,
+    /// Workspace root the session operates in, stored verbatim (callers should
+    /// pass a normalized absolute path, see [`opencode_core::normalize_path`]).
+    pub workspace_path: String,
+    /// Mode the session runs under.
+    pub mode: AgentMode,
+    /// Model catalog id used for the session.
+    pub model_id: String,
+    /// Creation time, Unix epoch milliseconds.
+    pub created_at: i64,
+    /// Last mutation time, Unix epoch milliseconds.
+    pub updated_at: i64,
+}
+
+/// Input for [`SqliteRepository::create_session`].
+///
+/// Build it with [`NewSession::new`] and the optional `with_*` setters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSession {
+    /// Parent session for `subagent` child sessions.
+    pub parent_id: Option<Uuid>,
+    /// Initial title (defaults to an empty string).
+    pub title: String,
+    /// Workspace root the session operates in (stored verbatim; pass a
+    /// normalized absolute path so approvals keyed by workspace match).
+    pub workspace_path: String,
+    /// Mode to run under; defaults to [`AgentMode::Build`].
+    pub mode: AgentMode,
+    /// Model catalog id.
+    pub model_id: String,
+}
+
+impl NewSession {
+    /// Start building a session for `workspace_path` using `model_id`.
+    ///
+    /// Defaults: no parent, empty title, [`AgentMode::Build`].
+    pub fn new(workspace_path: impl Into<String>, model_id: impl Into<String>) -> Self {
+        Self {
+            parent_id: None,
+            title: String::new(),
+            workspace_path: workspace_path.into(),
+            mode: AgentMode::Build,
+            model_id: model_id.into(),
+        }
+    }
+
+    /// Set the initial title.
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
+    }
+
+    /// Set the parent session id (for `subagent` child sessions).
+    pub fn with_parent_id(mut self, parent_id: Uuid) -> Self {
+        self.parent_id = Some(parent_id);
+        self
+    }
+
+    /// Set the initial [`AgentMode`].
+    pub fn with_mode(mut self, mode: AgentMode) -> Self {
+        self.mode = mode;
+        self
+    }
+}
+
+impl SqliteRepository {
+    /// Persist a new session and return the stored record.
+    ///
+    /// `id` is generated here (`Uuid::new_v4()`), and both timestamps start at
+    /// [`now_millis`]. When `parent_id` is set, the parent session must already
+    /// exist ([`StorageError::SessionNotFound`] otherwise).
+    pub fn create_session(&self, new: &NewSession) -> Result<SessionRecord, StorageError> {
+        let now = now_millis();
+        let record = SessionRecord {
+            id: Uuid::new_v4(),
+            parent_id: new.parent_id,
+            title: new.title.clone(),
+            workspace_path: new.workspace_path.clone(),
+            mode: new.mode,
+            model_id: new.model_id.clone(),
+            created_at: now,
+            updated_at: now,
+        };
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        if let Some(parent_id) = record.parent_id {
+            ensure_session_exists(&transaction, parent_id)?;
+        }
+        transaction.execute(
+            "INSERT INTO sessions \
+                 (id, parent_id, title, workspace_path, mode, model_id, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                record.id.to_string(),
+                record.parent_id.map(|parent_id| parent_id.to_string()),
+                record.title,
+                record.workspace_path,
+                record.mode.as_str(),
+                record.model_id,
+                record.created_at,
+                record.updated_at,
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(record)
+    }
+
+    /// Fetch a session by id, or `Ok(None)` when it does not exist.
+    pub fn get_session(&self, id: Uuid) -> Result<Option<SessionRecord>, StorageError> {
+        let connection = self.lock()?;
+        select_session(&connection, id)
+    }
+
+    /// List every session, most recently updated first.
+    ///
+    /// Ties on `updated_at` are ordered by insertion order (newest row first) so
+    /// the result is deterministic.
+    pub fn list_sessions(&self) -> Result<Vec<SessionRecord>, StorageError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT id, parent_id, title, workspace_path, mode, model_id, created_at, updated_at \
+             FROM sessions ORDER BY updated_at DESC, rowid DESC",
+        )?;
+        let rows = statement
+            .query_map([], raw_session)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().map(RawSession::into_record).collect()
+    }
+
+    /// Rename a session and return the updated record.
+    ///
+    /// `updated_at` is bumped to `max(now_millis(), previous updated_at + 1)` so
+    /// the timestamp strictly advances even for same-millisecond edits, which
+    /// keeps [`SqliteRepository::list_sessions`] ordering stable. Returns
+    /// [`StorageError::SessionNotFound`] when `id` does not exist.
+    pub fn update_session_title(
+        &self,
+        id: Uuid,
+        title: impl Into<String>,
+    ) -> Result<SessionRecord, StorageError> {
+        self.update_session_fields(id, Some(title.into()), None, None)
+    }
+
+    /// Change a session's mode and return the updated record.
+    ///
+    /// Bumps `updated_at` like [`SqliteRepository::update_session_title`].
+    pub fn update_session_mode(
+        &self,
+        id: Uuid,
+        mode: AgentMode,
+    ) -> Result<SessionRecord, StorageError> {
+        self.update_session_fields(id, None, Some(mode), None)
+    }
+
+    /// Change a session's model id and return the updated record.
+    ///
+    /// Bumps `updated_at` like [`SqliteRepository::update_session_title`].
+    pub fn update_session_model(
+        &self,
+        id: Uuid,
+        model_id: impl Into<String>,
+    ) -> Result<SessionRecord, StorageError> {
+        self.update_session_fields(id, None, None, Some(model_id.into()))
+    }
+
+    /// Delete a session and (via `ON DELETE CASCADE`) its messages, message parts,
+    /// snapshots and child sessions.
+    ///
+    /// Returns `true` when a row was removed and `false` when the id was unknown,
+    /// making repeated deletes idempotent.
+    pub fn delete_session(&self, id: Uuid) -> Result<bool, StorageError> {
+        let connection = self.lock()?;
+        let deleted = connection.execute(
+            "DELETE FROM sessions WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    fn update_session_fields(
+        &self,
+        id: Uuid,
+        title: Option<String>,
+        mode: Option<AgentMode>,
+        model_id: Option<String>,
+    ) -> Result<SessionRecord, StorageError> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let existing =
+            select_session(&transaction, id)?.ok_or(StorageError::SessionNotFound(id))?;
+        let SessionRecord {
+            parent_id,
+            title: existing_title,
+            workspace_path,
+            mode: existing_mode,
+            model_id: existing_model_id,
+            created_at,
+            updated_at: existing_updated_at,
+            ..
+        } = existing;
+        let updated = SessionRecord {
+            id,
+            parent_id,
+            title: title.unwrap_or(existing_title),
+            workspace_path,
+            mode: mode.unwrap_or(existing_mode),
+            model_id: model_id.unwrap_or(existing_model_id),
+            created_at,
+            updated_at: now_millis().max(existing_updated_at.saturating_add(1)),
+        };
+        transaction.execute(
+            "UPDATE sessions SET title = ?1, mode = ?2, model_id = ?3, updated_at = ?4 \
+             WHERE id = ?5",
+            params![
+                updated.title,
+                updated.mode.as_str(),
+                updated.model_id,
+                updated.updated_at,
+                id.to_string(),
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(updated)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+impl SqliteRepository {
+    /// Append `message` to its session with the next dense `seq` and return that `seq`.
+    ///
+    /// The `messages` row and all of its parts are written in one transaction.
+    /// Parts receive fresh UUIDs and dense `seq` values starting at 0; `kind` is
+    /// [`MessagePart::kind`] and `payload_json` is the serde JSON form of the part.
+    ///
+    /// Fails with [`StorageError::SessionNotFound`] if the session does not exist
+    /// and [`StorageError::MessageAlreadyExists`] if a message with this id is
+    /// already stored (use [`SqliteRepository::save_message`] to rewrite it).
+    pub fn append_message(&self, message: &Message) -> Result<i64, StorageError> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let seq = append_message_row(&transaction, message)?;
+        transaction.commit()?;
+        Ok(seq)
+    }
+
+    /// Insert or rewrite `message` and its parts, returning the message's `seq`.
+    ///
+    /// If a message with `message.id` already exists in the same session, its
+    /// `seq` is preserved (conversation order never changes), its `role` and
+    /// `created_at` are updated, and its parts are atomically replaced by the
+    /// supplied list (each part receiving a fresh UUID). If the message does not
+    /// exist yet it is appended exactly like
+    /// [`SqliteRepository::append_message`], including dense `seq` assignment.
+    ///
+    /// Returns [`StorageError::MessageSessionMismatch`] when the id is already
+    /// stored in a different session.
+    pub fn save_message(&self, message: &Message) -> Result<i64, StorageError> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        ensure_session_exists(&transaction, message.session_id)?;
+        let existing = transaction
+            .query_row(
+                "SELECT session_id, seq FROM messages WHERE id = ?1",
+                params![message.id.to_string()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        let seq = match existing {
+            Some((stored_session_id, seq)) => {
+                let stored_session_id = parse_uuid("messages.session_id", &stored_session_id)?;
+                if stored_session_id != message.session_id {
+                    return Err(StorageError::MessageSessionMismatch {
+                        id: message.id,
+                        expected: message.session_id,
+                        actual: stored_session_id,
+                    });
+                }
+                transaction.execute(
+                    "UPDATE messages SET role = ?1, created_at = ?2 WHERE id = ?3",
+                    params![
+                        message.role.as_str(),
+                        message.created_at,
+                        message.id.to_string(),
+                    ],
+                )?;
+                replace_parts(&transaction, message.id, &message.parts)?;
+                seq
+            }
+            None => {
+                let next_seq = next_message_seq(&transaction, message.session_id)?;
+                insert_message_row(&transaction, message, next_seq)?;
+                next_seq
+            }
+        };
+        transaction.commit()?;
+        Ok(seq)
+    }
+
+    /// Alias for [`SqliteRepository::save_message`]: insert or rewrite `message`.
+    pub fn upsert_message(&self, message: &Message) -> Result<i64, StorageError> {
+        self.save_message(message)
+    }
+
+    /// Load every message in `session_id` ordered by `seq`, with each message's
+    /// parts ordered by their per-message `seq`.
+    ///
+    /// A session without messages (or an unknown session id) yields an empty
+    /// vector. Corrupt rows surface as [`StorageError::InvalidData`] or
+    /// [`StorageError::Json`] instead of being skipped silently.
+    pub fn load_messages(&self, session_id: Uuid) -> Result<Vec<Message>, StorageError> {
+        let connection = self.lock()?;
+        let mut message_statement = connection.prepare(
+            "SELECT id, role, created_at FROM messages WHERE session_id = ?1 ORDER BY seq ASC",
+        )?;
+        let raw_messages = message_statement
+            .query_map(params![session_id.to_string()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut part_statement = connection.prepare(
+            "SELECT kind, payload_json FROM message_parts WHERE message_id = ?1 ORDER BY seq ASC",
+        )?;
+        let mut messages = Vec::with_capacity(raw_messages.len());
+        for (raw_id, raw_role, created_at) in raw_messages {
+            let id = parse_uuid("messages.id", &raw_id)?;
+            let role = parse_role(&raw_role)?;
+            let raw_parts = part_statement
+                .query_map(params![raw_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut parts = Vec::with_capacity(raw_parts.len());
+            for (kind, payload_json) in raw_parts {
+                let part: MessagePart = serde_json::from_str(&payload_json)?;
+                if part.kind() != kind {
+                    return Err(StorageError::InvalidData {
+                        column: "message_parts.kind",
+                        value: kind,
+                    });
+                }
+                parts.push(part);
+            }
+            messages.push(Message {
+                id,
+                session_id,
+                role,
+                parts,
+                created_at,
+            });
+        }
+        Ok(messages)
+    }
+}
+
+fn append_message_row(
+    transaction: &Transaction<'_>,
+    message: &Message,
+) -> Result<i64, StorageError> {
+    ensure_session_exists(transaction, message.session_id)?;
+    let existing_seq = transaction
+        .query_row(
+            "SELECT seq FROM messages WHERE id = ?1",
+            params![message.id.to_string()],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    if existing_seq.is_some() {
+        return Err(StorageError::MessageAlreadyExists(message.id));
+    }
+    let next_seq = next_message_seq(transaction, message.session_id)?;
+    insert_message_row(transaction, message, next_seq)?;
+    Ok(next_seq)
+}
+
+fn next_message_seq(transaction: &Transaction<'_>, session_id: Uuid) -> Result<i64, StorageError> {
+    let seq = transaction.query_row(
+        "SELECT COALESCE(MAX(seq) + 1, 0) FROM messages WHERE session_id = ?1",
+        params![session_id.to_string()],
+        |row| row.get(0),
+    )?;
+    Ok(seq)
+}
+
+fn insert_message_row(
+    transaction: &Transaction<'_>,
+    message: &Message,
+    seq: i64,
+) -> Result<(), StorageError> {
+    transaction.execute(
+        "INSERT INTO messages (id, session_id, seq, role, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            message.id.to_string(),
+            message.session_id.to_string(),
+            seq,
+            message.role.as_str(),
+            message.created_at,
+        ],
+    )?;
+    replace_parts(transaction, message.id, &message.parts)
+}
+
+fn replace_parts(
+    transaction: &Transaction<'_>,
+    message_id: Uuid,
+    parts: &[MessagePart],
+) -> Result<(), StorageError> {
+    transaction.execute(
+        "DELETE FROM message_parts WHERE message_id = ?1",
+        params![message_id.to_string()],
+    )?;
+    let mut statement = transaction.prepare(
+        "INSERT INTO message_parts (id, message_id, seq, kind, payload_json) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for (index, part) in parts.iter().enumerate() {
+        let seq = i64::try_from(index).map_err(|_| StorageError::InvalidData {
+            column: "message_parts.seq",
+            value: index.to_string(),
+        })?;
+        let payload_json = serde_json::to_string(part)?;
+        statement.execute(params![
+            Uuid::new_v4().to_string(),
+            message_id.to_string(),
+            seq,
+            part.kind(),
+            payload_json,
+        ])?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Permission approvals
+// ---------------------------------------------------------------------------
+
+/// A persisted `permission_approvals` row: a project-scoped allow/ask/deny rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRecord {
+    /// Approval row UUID (stable across effect updates for the same key).
+    pub id: Uuid,
+    /// Workspace root the rule belongs to.
+    pub workspace_path: String,
+    /// Permission action the rule applies to.
+    pub action: PermissionAction,
+    /// Normalized glob pattern the rule matches.
+    pub pattern: String,
+    /// Decision applied when the rule matches.
+    pub effect: PermissionEffect,
+    /// Creation time, Unix epoch milliseconds.
+    pub created_at: i64,
+}
+
+impl ApprovalRecord {
+    /// Convert this persisted approval into a project-scoped [`PermissionRule`]
+    /// for the permission engine.
+    pub fn to_rule(&self) -> PermissionRule {
+        PermissionRule {
+            action: self.action,
+            pattern: self.pattern.clone(),
+            effect: self.effect,
+            scope: PermissionScope::Project,
+        }
+    }
+}
+
+impl SqliteRepository {
+    /// Create or update the approval keyed by `(workspace_path, action, pattern)`.
+    ///
+    /// On conflict the existing row keeps its `id` and `created_at` while its
+    /// `effect` is replaced, so repeated "Allow Always" answers never duplicate a
+    /// rule. Returns the stored record with typed action and effect values.
+    pub fn upsert_approval(
+        &self,
+        workspace_path: &str,
+        action: PermissionAction,
+        pattern: &str,
+        effect: PermissionEffect,
+    ) -> Result<ApprovalRecord, StorageError> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO permission_approvals \
+                 (id, workspace_path, action, pattern, effect, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(workspace_path, action, pattern) DO UPDATE SET effect = excluded.effect",
+            params![
+                Uuid::new_v4().to_string(),
+                workspace_path,
+                action.as_str(),
+                pattern,
+                effect_key(effect),
+                now_millis(),
+            ],
+        )?;
+        let raw = transaction.query_row(
+            "SELECT id, workspace_path, action, pattern, effect, created_at \
+             FROM permission_approvals \
+             WHERE workspace_path = ?1 AND action = ?2 AND pattern = ?3",
+            params![workspace_path, action.as_str(), pattern],
+            raw_approval,
+        )?;
+        transaction.commit()?;
+        raw.into_record()
+    }
+
+    /// List every approval saved for `workspace_path`, oldest first.
+    pub fn list_approvals(
+        &self,
+        workspace_path: &str,
+    ) -> Result<Vec<ApprovalRecord>, StorageError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT id, workspace_path, action, pattern, effect, created_at \
+             FROM permission_approvals \
+             WHERE workspace_path = ?1 ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = statement
+            .query_map(params![workspace_path], raw_approval)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().map(RawApproval::into_record).collect()
+    }
+
+    /// Delete the approval keyed by `(workspace_path, action, pattern)`.
+    ///
+    /// Returns `true` when a row was removed.
+    pub fn delete_approval(
+        &self,
+        workspace_path: &str,
+        action: PermissionAction,
+        pattern: &str,
+    ) -> Result<bool, StorageError> {
+        let connection = self.lock()?;
+        let deleted = connection.execute(
+            "DELETE FROM permission_approvals \
+             WHERE workspace_path = ?1 AND action = ?2 AND pattern = ?3",
+            params![workspace_path, action.as_str(), pattern],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Delete an approval by its row id; returns `true` when a row was removed.
+    pub fn delete_approval_by_id(&self, id: Uuid) -> Result<bool, StorageError> {
+        let connection = self.lock()?;
+        let deleted = connection.execute(
+            "DELETE FROM permission_approvals WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(deleted > 0)
+    }
+}
+
+fn effect_key(effect: PermissionEffect) -> &'static str {
+    match effect {
+        PermissionEffect::Allow => "allow",
+        PermissionEffect::Ask => "ask",
+        PermissionEffect::Deny => "deny",
+    }
+}
+
+fn effect_from_key(raw: &str) -> Result<PermissionEffect, StorageError> {
+    match raw {
+        "allow" => Ok(PermissionEffect::Allow),
+        "ask" => Ok(PermissionEffect::Ask),
+        "deny" => Ok(PermissionEffect::Deny),
+        other => Err(StorageError::InvalidData {
+            column: "permission_approvals.effect",
+            value: other.to_owned(),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots
+// ---------------------------------------------------------------------------
+
+impl SqliteRepository {
+    /// Persist a snapshot row, encoding `files` as the JSON array `files_json`.
+    ///
+    /// The referenced session must exist ([`StorageError::SessionNotFound`]
+    /// otherwise); `message_id` is stored as given (the schema has no foreign key
+    /// on it). Duplicate snapshot ids surface as [`StorageError::Sqlite`].
+    pub fn insert_snapshot(&self, snapshot: &SnapshotRecord) -> Result<(), StorageError> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        ensure_session_exists(&transaction, snapshot.session_id)?;
+        let files_json = serde_json::to_string(&snapshot.files)?;
+        transaction.execute(
+            "INSERT INTO snapshots \
+                 (id, session_id, message_id, git_tree_oid, files_json, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                snapshot.id.to_string(),
+                snapshot.session_id.to_string(),
+                snapshot.message_id.to_string(),
+                snapshot.git_tree_oid,
+                files_json,
+                snapshot.created_at,
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Fetch a snapshot by id, or `Ok(None)` when it does not exist.
+    pub fn get_snapshot(&self, id: Uuid) -> Result<Option<SnapshotRecord>, StorageError> {
+        let connection = self.lock()?;
+        let raw = connection
+            .query_row(
+                "SELECT id, session_id, message_id, git_tree_oid, files_json, created_at \
+                 FROM snapshots WHERE id = ?1",
+                params![id.to_string()],
+                raw_snapshot,
+            )
+            .optional()?;
+        raw.map(RawSnapshot::into_record).transpose()
+    }
+
+    /// The most recent snapshot for `session_id`, or `Ok(None)` when there is none.
+    ///
+    /// "Most recent" is `created_at DESC, rowid DESC` so snapshots written within
+    /// the same millisecond still resolve to the one inserted last.
+    pub fn latest_snapshot(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Option<SnapshotRecord>, StorageError> {
+        let connection = self.lock()?;
+        let raw = connection
+            .query_row(
+                "SELECT id, session_id, message_id, git_tree_oid, files_json, created_at \
+                 FROM snapshots WHERE session_id = ?1 \
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![session_id.to_string()],
+                raw_snapshot,
+            )
+            .optional()?;
+        raw.map(RawSnapshot::into_record).transpose()
+    }
+
+    /// List every snapshot for `session_id`, newest first.
+    ///
+    /// Ordered by `created_at DESC, rowid DESC`, matching
+    /// [`SqliteRepository::latest_snapshot`].
+    pub fn list_snapshots(&self, session_id: Uuid) -> Result<Vec<SnapshotRecord>, StorageError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT id, session_id, message_id, git_tree_oid, files_json, created_at \
+             FROM snapshots WHERE session_id = ?1 ORDER BY created_at DESC, rowid DESC",
+        )?;
+        let rows = statement
+            .query_map(params![session_id.to_string()], raw_snapshot)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().map(RawSnapshot::into_record).collect()
+    }
+
+    /// Delete a snapshot by id; returns `true` when a row was removed.
+    pub fn delete_snapshot(&self, id: Uuid) -> Result<bool, StorageError> {
+        let connection = self.lock()?;
+        let deleted = connection.execute(
+            "DELETE FROM snapshots WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(deleted > 0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Migration and connection helpers
+// ---------------------------------------------------------------------------
+
+fn configure_connection(connection: &Connection) -> Result<(), StorageError> {
+    connection.busy_timeout(BUSY_TIMEOUT)?;
+    connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+    Ok(())
+}
+
+fn read_user_version(connection: &Connection) -> Result<u32, StorageError> {
+    let raw: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    u32::try_from(raw).map_err(|_| StorageError::InvalidData {
+        column: "PRAGMA user_version",
+        value: raw.to_string(),
+    })
+}
+
+fn apply_migrations(connection: &mut Connection) -> Result<(), StorageError> {
+    let current = read_user_version(connection)?;
+    if current > LATEST_SCHEMA_VERSION {
+        return Err(StorageError::UnsupportedSchema {
+            found: current,
+            supported: LATEST_SCHEMA_VERSION,
+        });
+    }
+    if current == LATEST_SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    let transaction = connection.transaction()?;
+    let mut version = current;
+    for migration in MIGRATIONS {
+        if migration.version <= version {
+            continue;
+        }
+        if migration.version != version + 1 {
+            return Err(StorageError::Migration(format!(
+                "migration gap: database is at schema version {version}, \
+                 next available migration is {} (`{}`)",
+                migration.version, migration.name
+            )));
+        }
+        transaction.execute_batch(migration.sql).map_err(|error| {
+            StorageError::Migration(format!(
+                "failed to apply migration {} (`{}`): {error}",
+                migration.version, migration.name
+            ))
+        })?;
+        let applied = read_user_version(&transaction)?;
+        if applied != migration.version {
+            return Err(StorageError::Migration(format!(
+                "migration {} (`{}`) left user_version at {applied}, expected {}",
+                migration.version, migration.name, migration.version
+            )));
+        }
+        version = applied;
+    }
+    if version != LATEST_SCHEMA_VERSION {
+        return Err(StorageError::Migration(format!(
+            "database is at schema version {version} after applying migrations, \
+             expected {LATEST_SCHEMA_VERSION}"
+        )));
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+fn ensure_session_exists(connection: &Connection, session_id: Uuid) -> Result<(), StorageError> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+        params![session_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if exists {
+        Ok(())
+    } else {
+        Err(StorageError::SessionNotFound(session_id))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Row decoding
+// ---------------------------------------------------------------------------
+
+fn parse_uuid(column: &'static str, raw: &str) -> Result<Uuid, StorageError> {
+    Uuid::parse_str(raw).map_err(|_| StorageError::InvalidData {
+        column,
+        value: raw.to_owned(),
+    })
+}
+
+fn parse_role(raw: &str) -> Result<Role, StorageError> {
+    match raw {
+        "system" => Ok(Role::System),
+        "user" => Ok(Role::User),
+        "assistant" => Ok(Role::Assistant),
+        "tool" => Ok(Role::Tool),
+        other => Err(StorageError::InvalidData {
+            column: "messages.role",
+            value: other.to_owned(),
+        }),
+    }
+}
+
+struct RawSession {
+    id: String,
+    parent_id: Option<String>,
+    title: String,
+    workspace_path: String,
+    mode: String,
+    model_id: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+fn raw_session(row: &Row<'_>) -> rusqlite::Result<RawSession> {
+    Ok(RawSession {
+        id: row.get(0)?,
+        parent_id: row.get(1)?,
+        title: row.get(2)?,
+        workspace_path: row.get(3)?,
+        mode: row.get(4)?,
+        model_id: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+impl RawSession {
+    fn into_record(self) -> Result<SessionRecord, StorageError> {
+        let id = parse_uuid("sessions.id", &self.id)?;
+        let parent_id = match self.parent_id {
+            Some(raw) => Some(parse_uuid("sessions.parent_id", &raw)?),
+            None => None,
+        };
+        let mode = self
+            .mode
+            .parse::<AgentMode>()
+            .map_err(|_| StorageError::InvalidData {
+                column: "sessions.mode",
+                value: self.mode.clone(),
+            })?;
+        Ok(SessionRecord {
+            id,
+            parent_id,
+            title: self.title,
+            workspace_path: self.workspace_path,
+            mode,
+            model_id: self.model_id,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+fn select_session(
+    connection: &Connection,
+    id: Uuid,
+) -> Result<Option<SessionRecord>, StorageError> {
+    let raw = connection
+        .query_row(
+            "SELECT id, parent_id, title, workspace_path, mode, model_id, created_at, updated_at \
+             FROM sessions WHERE id = ?1",
+            params![id.to_string()],
+            raw_session,
+        )
+        .optional()?;
+    raw.map(RawSession::into_record).transpose()
+}
+
+struct RawApproval {
+    id: String,
+    workspace_path: String,
+    action: String,
+    pattern: String,
+    effect: String,
+    created_at: i64,
+}
+
+fn raw_approval(row: &Row<'_>) -> rusqlite::Result<RawApproval> {
+    Ok(RawApproval {
+        id: row.get(0)?,
+        workspace_path: row.get(1)?,
+        action: row.get(2)?,
+        pattern: row.get(3)?,
+        effect: row.get(4)?,
+        created_at: row.get(5)?,
+    })
+}
+
+impl RawApproval {
+    fn into_record(self) -> Result<ApprovalRecord, StorageError> {
+        let id = parse_uuid("permission_approvals.id", &self.id)?;
+        let action =
+            PermissionAction::from_key(&self.action).ok_or_else(|| StorageError::InvalidData {
+                column: "permission_approvals.action",
+                value: self.action.clone(),
+            })?;
+        let effect = effect_from_key(&self.effect)?;
+        Ok(ApprovalRecord {
+            id,
+            workspace_path: self.workspace_path,
+            action,
+            pattern: self.pattern,
+            effect,
+            created_at: self.created_at,
+        })
+    }
+}
+
+struct RawSnapshot {
+    id: String,
+    session_id: String,
+    message_id: String,
+    git_tree_oid: String,
+    files_json: String,
+    created_at: i64,
+}
+
+fn raw_snapshot(row: &Row<'_>) -> rusqlite::Result<RawSnapshot> {
+    Ok(RawSnapshot {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        message_id: row.get(2)?,
+        git_tree_oid: row.get(3)?,
+        files_json: row.get(4)?,
+        created_at: row.get(5)?,
+    })
+}
+
+impl RawSnapshot {
+    fn into_record(self) -> Result<SnapshotRecord, StorageError> {
+        let id = parse_uuid("snapshots.id", &self.id)?;
+        let session_id = parse_uuid("snapshots.session_id", &self.session_id)?;
+        let message_id = parse_uuid("snapshots.message_id", &self.message_id)?;
+        let files: Vec<String> = serde_json::from_str(&self.files_json)?;
+        Ok(SnapshotRecord {
+            id,
+            session_id,
+            message_id,
+            git_tree_oid: self.git_tree_oid,
+            files,
+            created_at: self.created_at,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    use super::*;
+
+    #[test]
+    fn poisoned_connection_lock_maps_to_typed_error() {
+        let repository = SqliteRepository::open_in_memory().expect("open in-memory repository");
+        let connection = repository.connection.clone();
+        let _ = catch_unwind(AssertUnwindSafe(move || {
+            let _guard = match connection.lock() {
+                Ok(guard) => guard,
+                Err(_) => return,
+            };
+            panic!("poison the connection mutex on purpose");
+        }));
+        assert!(matches!(
+            repository.schema_version(),
+            Err(StorageError::LockPoisoned)
+        ));
+        assert!(matches!(
+            repository.list_sessions(),
+            Err(StorageError::LockPoisoned)
+        ));
+    }
+}
