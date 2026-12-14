@@ -28,6 +28,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use opencode_core::agent::{AgentError, MessageStore};
 use opencode_core::{
     now_millis, AgentMode, Message, MessagePart, PermissionAction, PermissionEffect,
     PermissionRule, PermissionScope, Role, SnapshotRecord,
@@ -865,6 +866,35 @@ impl SqliteRepository {
             params![id.to_string()],
         )?;
         Ok(deleted > 0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Agent runtime adapter
+// ---------------------------------------------------------------------------
+
+/// `SqliteRepository` is the durable [`MessageStore`] for [`opencode_core::agent::AgentRunner`].
+///
+/// Each method delegates to the existing inherent repository method — the
+/// repository's ordering (dense per-session `seq`) and upsert-by-id semantics
+/// are unchanged — and maps every [`StorageError`] into
+/// [`AgentError::Storage`] with the original diagnostic preserved.
+impl MessageStore for SqliteRepository {
+    fn load_messages(&self, session_id: Uuid) -> Result<Vec<Message>, AgentError> {
+        SqliteRepository::load_messages(self, session_id)
+            .map_err(|error| AgentError::Storage(error.to_string()))
+    }
+
+    fn save_message(&self, message: &Message) -> Result<(), AgentError> {
+        SqliteRepository::save_message(self, message)
+            .map(|_seq| ())
+            .map_err(|error| AgentError::Storage(error.to_string()))
+    }
+
+    fn update_session_title(&self, session_id: Uuid, title: &str) -> Result<(), AgentError> {
+        SqliteRepository::update_session_title(self, session_id, title)
+            .map(|_record| ())
+            .map_err(|error| AgentError::Storage(error.to_string()))
     }
 }
 

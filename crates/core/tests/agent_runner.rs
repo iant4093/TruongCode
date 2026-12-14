@@ -1,0 +1,3074 @@
+//! Integration tests for the T1.D1 `AgentRunner` loop.
+//!
+//! Everything runs in-process against a scripted mock provider, mock tools, an
+//! in-memory `MessageStore`, no-op tracker/snapshots, a recording permission
+//! requester and a real `EventBus`. No network, no API keys, and every temp
+//! directory is private to one test and removed on drop.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::{Stream, StreamExt};
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, Barrier, Notify};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use opencode_core::agent::{
+    AgentError, AgentRunner, AgentRunnerConfig, AllowAllPermissionRequester, InMemoryMessageStore,
+    MessageStore, NoopFileTracker, NoopSnapshotManager, TurnOutcome, DEFAULT_MAX_STEPS_PER_TURN,
+    MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_LINES,
+};
+use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
+use opencode_core::file_tracker::FileTracker;
+use opencode_core::message::{Message, MessagePart, Role, TokenUsage};
+use opencode_core::mode::AgentMode;
+use opencode_core::model::ModelSpec;
+use opencode_core::normalize_path;
+use opencode_core::permission::{
+    PermissionAction, PermissionDecision, PermissionError, PermissionRequest, PermissionRequester,
+};
+use opencode_core::provider::{
+    CompletionRequest, Provider, ProviderError, ProviderStream, ReasoningEffort, StreamChunk,
+};
+use opencode_core::snapshot::SnapshotManager;
+use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
+
+// ---------------------------------------------------------------------------
+// Temp directory helper (no extra dev-dependency required)
+// ---------------------------------------------------------------------------
+
+/// Self-cleaning temp directory so every test owns its workspace and spillover
+/// root and nothing leaks between tests.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("opencode-agent-{label}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scripted provider
+// ---------------------------------------------------------------------------
+
+/// One scripted provider response.
+enum Script {
+    /// Yield these stream items in order, then end the stream.
+    Items(Vec<Result<StreamChunk, ProviderError>>),
+    /// Yield these chunks, then stay pending forever (used for cancellation).
+    Stall(Vec<StreamChunk>),
+    /// Fail before a stream is opened (`Provider::stream` returns `Err`).
+    LaunchError(ProviderError),
+    /// Stay pending forever inside `Provider::stream` (slow connection phase).
+    PendingLaunch,
+}
+
+impl Script {
+    fn ok(chunks: Vec<StreamChunk>) -> Self {
+        Script::Items(chunks.into_iter().map(Ok).collect())
+    }
+
+    fn stall(chunks: Vec<StreamChunk>) -> Self {
+        Script::Stall(chunks)
+    }
+
+    fn launch_error(error: ProviderError) -> Self {
+        Script::LaunchError(error)
+    }
+}
+
+struct ScriptedProvider {
+    scripts: Mutex<VecDeque<Script>>,
+    requests: Mutex<Vec<CompletionRequest>>,
+}
+
+impl ScriptedProvider {
+    fn new(scripts: Vec<Script>) -> Self {
+        Self {
+            scripts: Mutex::new(scripts.into()),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn requests(&self) -> Vec<CompletionRequest> {
+        self.requests.lock().expect("requests lock").clone()
+    }
+
+    fn remaining_scripts(&self) -> usize {
+        self.scripts.lock().expect("scripts lock").len()
+    }
+}
+
+#[async_trait]
+impl Provider for ScriptedProvider {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+
+    async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
+        self.requests.lock().expect("requests lock").push(request);
+        let script = self
+            .scripts
+            .lock()
+            .expect("scripts lock")
+            .pop_front()
+            .ok_or_else(|| {
+                ProviderError::Other("scripted provider ran out of scripts".to_owned())
+            })?;
+        match script {
+            Script::Items(items) => {
+                let stream: Pin<Box<dyn Stream<Item = Result<StreamChunk, ProviderError>> + Send>> =
+                    Box::pin(futures::stream::iter(items));
+                Ok(stream)
+            }
+            Script::Stall(chunks) => {
+                let stream =
+                    futures::stream::iter(chunks.into_iter().map(Ok::<StreamChunk, ProviderError>))
+                        .chain(futures::stream::pending::<Result<StreamChunk, ProviderError>>());
+                let stream: Pin<Box<dyn Stream<Item = Result<StreamChunk, ProviderError>> + Send>> =
+                    Box::pin(stream);
+                Ok(stream)
+            }
+            Script::LaunchError(error) => Err(error),
+            Script::PendingLaunch => {
+                futures::future::pending::<Result<ProviderStream, ProviderError>>().await
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chunk constructors
+// ---------------------------------------------------------------------------
+
+fn text(value: &str) -> StreamChunk {
+    StreamChunk::TextDelta(value.to_owned())
+}
+
+fn reasoning(value: &str) -> StreamChunk {
+    StreamChunk::ReasoningDelta(value.to_owned())
+}
+
+fn signature(value: &str) -> StreamChunk {
+    StreamChunk::ReasoningSignature(value.to_owned())
+}
+
+fn call_start(call_id: &str, name: &str) -> StreamChunk {
+    StreamChunk::ToolCallStart {
+        call_id: call_id.to_owned(),
+        name: name.to_owned(),
+    }
+}
+
+fn call_args(call_id: &str, delta: &str) -> StreamChunk {
+    StreamChunk::ToolCallArgsDelta {
+        call_id: call_id.to_owned(),
+        delta: delta.to_owned(),
+    }
+}
+
+fn usage(input_tokens: u32, output_tokens: u32) -> StreamChunk {
+    StreamChunk::Usage(TokenUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+    })
+}
+
+fn usage_full(
+    input_tokens: u32,
+    output_tokens: u32,
+    cache_read_tokens: u32,
+    cache_write_tokens: u32,
+) -> StreamChunk {
+    StreamChunk::Usage(TokenUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+    })
+}
+
+fn done() -> StreamChunk {
+    StreamChunk::Done {
+        stop_reason: "end_turn".to_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mock tools
+// ---------------------------------------------------------------------------
+
+/// A simple tool that records its arguments and returns a fixed `ToolOutput`.
+struct MockTool {
+    name: &'static str,
+    read_only: bool,
+    paths: Vec<PathBuf>,
+    output: ToolOutput,
+    calls: Arc<Mutex<Vec<Value>>>,
+}
+
+#[async_trait]
+impl Tool for MockTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(self.name, "mock tool", json!({ "type": "object" }))
+    }
+
+    fn permission_action(&self) -> Option<PermissionAction> {
+        None
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn affected_paths(&self, _args: &Value) -> Vec<PathBuf> {
+        self.paths.clone()
+    }
+
+    async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.calls.lock().expect("calls lock").push(args);
+        Ok(self.output.clone())
+    }
+}
+
+fn mock_tool_with_output(
+    name: &'static str,
+    read_only: bool,
+    paths: Vec<PathBuf>,
+    output: ToolOutput,
+) -> (Arc<dyn Tool>, Arc<Mutex<Vec<Value>>>) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let tool: Arc<dyn Tool> = Arc::new(MockTool {
+        name,
+        read_only,
+        paths,
+        output,
+        calls: Arc::clone(&calls),
+    });
+    (tool, calls)
+}
+
+fn mock_read_tool(name: &'static str, output: &str) -> (Arc<dyn Tool>, Arc<Mutex<Vec<Value>>>) {
+    mock_tool_with_output(name, true, Vec::new(), ToolOutput::text(output))
+}
+
+/// A tool whose `execute` always fails with `error`.
+struct FailingTool {
+    name: &'static str,
+    error: ToolError,
+    calls: Arc<Mutex<Vec<Value>>>,
+}
+
+#[async_trait]
+impl Tool for FailingTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(self.name, "failing mock tool", json!({ "type": "object" }))
+    }
+
+    fn permission_action(&self) -> Option<PermissionAction> {
+        None
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.calls.lock().expect("calls lock").push(args);
+        Err(self.error.clone())
+    }
+}
+
+fn mock_failing_tool(name: &'static str, error: ToolError) -> Arc<dyn Tool> {
+    Arc::new(FailingTool {
+        name,
+        error,
+        calls: Arc::new(Mutex::new(Vec::new())),
+    })
+}
+
+/// Read-only or mutating tool that waits on a shared barrier inside `execute`.
+struct BarrierTool {
+    name: &'static str,
+    read_only: bool,
+    paths: Vec<PathBuf>,
+    barrier: Arc<Barrier>,
+    output: String,
+    calls: Arc<Mutex<Vec<Value>>>,
+}
+
+#[async_trait]
+impl Tool for BarrierTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(self.name, "barrier mock tool", json!({ "type": "object" }))
+    }
+
+    fn permission_action(&self) -> Option<PermissionAction> {
+        None
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn affected_paths(&self, _args: &Value) -> Vec<PathBuf> {
+        self.paths.clone()
+    }
+
+    async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.calls.lock().expect("calls lock").push(args);
+        self.barrier.wait().await;
+        Ok(ToolOutput::text(self.output.clone()))
+    }
+}
+
+/// Records overlap of concurrent tool executions.
+#[derive(Default)]
+struct ConcurrencyRecorder {
+    active: AtomicUsize,
+    max_active: AtomicUsize,
+    entries: Mutex<Vec<String>>,
+}
+
+impl ConcurrencyRecorder {
+    fn enter(&self, name: &str) {
+        let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active.fetch_max(now, Ordering::SeqCst);
+        self.entries
+            .lock()
+            .expect("entries lock")
+            .push(name.to_owned());
+    }
+
+    fn leave(&self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn max_active(&self) -> usize {
+        self.max_active.load(Ordering::SeqCst)
+    }
+
+    fn entries(&self) -> Vec<String> {
+        self.entries.lock().expect("entries lock").clone()
+    }
+}
+
+/// Mutating tool that records overlap and holds for `hold` inside `execute`.
+struct SerializedTool {
+    name: &'static str,
+    paths: Vec<PathBuf>,
+    hold: Duration,
+    recorder: Arc<ConcurrencyRecorder>,
+    calls: Arc<Mutex<Vec<Value>>>,
+}
+
+#[async_trait]
+impl Tool for SerializedTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            self.name,
+            "serialized mock tool",
+            json!({ "type": "object" }),
+        )
+    }
+
+    fn permission_action(&self) -> Option<PermissionAction> {
+        None
+    }
+
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    fn affected_paths(&self, _args: &Value) -> Vec<PathBuf> {
+        self.paths.clone()
+    }
+
+    async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.calls.lock().expect("calls lock").push(args);
+        self.recorder.enter(self.name);
+        tokio::time::sleep(self.hold).await;
+        self.recorder.leave();
+        Ok(ToolOutput::text(format!("{} done", self.name)))
+    }
+}
+
+/// Mutating tool that waits for cancellation and returns `ToolError::Cancelled`.
+struct AwaitCancelTool {
+    name: &'static str,
+    paths: Vec<PathBuf>,
+    started: Arc<Notify>,
+    calls: Arc<Mutex<Vec<Value>>>,
+}
+
+#[async_trait]
+impl Tool for AwaitCancelTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            self.name,
+            "cancel-aware mock tool",
+            json!({ "type": "object" }),
+        )
+    }
+
+    fn permission_action(&self) -> Option<PermissionAction> {
+        None
+    }
+
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    fn affected_paths(&self, _args: &Value) -> Vec<PathBuf> {
+        self.paths.clone()
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.calls.lock().expect("calls lock").push(args);
+        self.started.notify_one();
+        ctx.cancel.cancelled().await;
+        Err(ToolError::Cancelled)
+    }
+}
+
+/// Snapshot of the `ToolContext` a probe tool saw.
+#[derive(Debug, Clone, PartialEq)]
+struct ContextSnapshot {
+    session_id: Uuid,
+    message_id: Uuid,
+    call_id: String,
+    workspace_root: PathBuf,
+    working_dir: PathBuf,
+    agent_mode: AgentMode,
+    cancelled: bool,
+    permission: Result<(), String>,
+}
+
+/// Read-only tool that inspects and records its `ToolContext`, optionally
+/// asking for `read` permission on `probe.txt` first.
+struct ContextProbeTool {
+    name: &'static str,
+    snapshots: Arc<Mutex<Vec<ContextSnapshot>>>,
+    ctx_token: Arc<Mutex<Option<CancellationToken>>>,
+}
+
+#[async_trait]
+impl Tool for ContextProbeTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(self.name, "context probe tool", json!({ "type": "object" }))
+    }
+
+    fn permission_action(&self) -> Option<PermissionAction> {
+        None
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, _args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let permission = ctx
+            .check_permission(PermissionAction::Read, "probe.txt")
+            .await;
+        *self.ctx_token.lock().expect("ctx token lock") = Some(ctx.cancel.clone());
+        self.snapshots
+            .lock()
+            .expect("snapshots lock")
+            .push(ContextSnapshot {
+                session_id: ctx.session_id,
+                message_id: ctx.message_id,
+                call_id: ctx.call_id.clone(),
+                workspace_root: ctx.workspace_root.clone(),
+                working_dir: ctx.working_dir.clone(),
+                agent_mode: ctx.agent_mode,
+                cancelled: ctx.cancel.is_cancelled(),
+                permission: permission
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|error| error.to_string()),
+            });
+        permission?;
+        Ok(ToolOutput::text("probed"))
+    }
+}
+
+/// Tool whose definition name disagrees with `Tool::name()`.
+struct MismatchedDefinitionTool;
+
+#[async_trait]
+impl Tool for MismatchedDefinitionTool {
+    fn name(&self) -> &str {
+        "good_name"
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            "other_name",
+            "mismatched definition",
+            json!({ "type": "object" }),
+        )
+    }
+
+    fn permission_action(&self) -> Option<PermissionAction> {
+        None
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::text("never"))
+    }
+}
+
+/// Permission requester that records every request and returns a fixed answer.
+struct RecordingRequester {
+    requests: Mutex<Vec<PermissionRequest>>,
+    decision: PermissionDecision,
+}
+
+#[async_trait]
+impl PermissionRequester for RecordingRequester {
+    async fn request(
+        &self,
+        request: PermissionRequest,
+    ) -> Result<PermissionDecision, PermissionError> {
+        self.requests.lock().expect("requests lock").push(request);
+        Ok(self.decision)
+    }
+}
+
+/// Message store whose load and/or save always fail with a typed error.
+struct FailingStore {
+    fail_load: bool,
+    fail_save: bool,
+}
+
+impl MessageStore for FailingStore {
+    fn load_messages(&self, _session_id: Uuid) -> Result<Vec<Message>, AgentError> {
+        if self.fail_load {
+            Err(AgentError::Storage("load failed".to_owned()))
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn save_message(&self, _message: &Message) -> Result<(), AgentError> {
+        if self.fail_save {
+            Err(AgentError::Storage("save failed".to_owned()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+fn default_model() -> ModelSpec {
+    ModelSpec {
+        id: "test-model".to_owned(),
+        provider: "mock".to_owned(),
+        context_window: 200_000,
+        max_output: 4096,
+        supports_thinking: false,
+        supports_caching: false,
+        input_cost_per_mtok: 3.0,
+        output_cost_per_mtok: 15.0,
+    }
+}
+
+fn model_with(supports_caching: bool, supports_thinking: bool) -> ModelSpec {
+    ModelSpec {
+        supports_caching,
+        supports_thinking,
+        ..default_model()
+    }
+}
+
+struct Options {
+    scripts: Vec<Script>,
+    model: ModelSpec,
+    tools: Vec<Arc<dyn Tool>>,
+    max_steps_per_turn: usize,
+    temperature: Option<f32>,
+    reasoning_effort: Option<ReasoningEffort>,
+    mode: AgentMode,
+    system_prompt: String,
+    permission_requester: Option<Arc<dyn PermissionRequester>>,
+    store: Option<Arc<dyn MessageStore>>,
+    tool_output_dir: Option<PathBuf>,
+}
+
+impl Options {
+    fn new(scripts: Vec<Script>) -> Self {
+        Self {
+            scripts,
+            model: default_model(),
+            tools: Vec::new(),
+            max_steps_per_turn: DEFAULT_MAX_STEPS_PER_TURN,
+            temperature: None,
+            reasoning_effort: None,
+            mode: AgentMode::Build,
+            system_prompt: "You are a test agent.".to_owned(),
+            permission_requester: None,
+            store: None,
+            tool_output_dir: None,
+        }
+    }
+
+    fn with_model(mut self, model: ModelSpec) -> Self {
+        self.model = model;
+        self
+    }
+
+    fn with_tools(mut self, tools: Vec<Arc<dyn Tool>>) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    fn with_max_steps(mut self, max_steps_per_turn: usize) -> Self {
+        self.max_steps_per_turn = max_steps_per_turn;
+        self
+    }
+
+    fn with_temperature(mut self, temperature: Option<f32>) -> Self {
+        self.temperature = temperature;
+        self
+    }
+
+    fn with_reasoning_effort(mut self, reasoning_effort: Option<ReasoningEffort>) -> Self {
+        self.reasoning_effort = reasoning_effort;
+        self
+    }
+
+    fn with_mode(mut self, mode: AgentMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    fn with_system_prompt(mut self, system_prompt: &str) -> Self {
+        self.system_prompt = system_prompt.to_owned();
+        self
+    }
+
+    fn with_permission_requester(mut self, requester: Arc<dyn PermissionRequester>) -> Self {
+        self.permission_requester = Some(requester);
+        self
+    }
+
+    fn with_store(mut self, store: Arc<dyn MessageStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    fn with_tool_output_dir(mut self, dir: PathBuf) -> Self {
+        self.tool_output_dir = Some(dir);
+        self
+    }
+}
+
+struct Harness {
+    provider: Arc<ScriptedProvider>,
+    store: Arc<dyn MessageStore>,
+    receiver: broadcast::Receiver<AgentEvent>,
+    cancel: CancellationToken,
+    session_id: Uuid,
+    workspace: PathBuf,
+    output_dir: PathBuf,
+    _temp: TempDir,
+    runner: AgentRunner,
+    collected: Vec<AgentEvent>,
+}
+
+impl Harness {
+    fn events(&self) -> &[AgentEvent] {
+        &self.collected
+    }
+
+    fn messages(&self) -> Vec<Message> {
+        self.store
+            .load_messages(self.session_id)
+            .expect("load messages from store")
+    }
+
+    fn requests(&self) -> Vec<CompletionRequest> {
+        self.provider.requests()
+    }
+
+    fn seed(&self, messages: &[Message]) {
+        for message in messages {
+            self.store
+                .save_message(message)
+                .expect("seed message into store");
+        }
+    }
+
+    async fn run(&mut self, prompt: &str) -> Result<TurnOutcome, AgentError> {
+        let outcome = self.runner.run_turn(prompt).await;
+        self.drain_events();
+        outcome
+    }
+
+    fn drain_events(&mut self) {
+        while let Ok(event) = self.receiver.try_recv() {
+            self.collected.push(event);
+        }
+    }
+
+    async fn wait_for<F>(&mut self, predicate: F) -> AgentEvent
+    where
+        F: Fn(&AgentEvent) -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let event = tokio::time::timeout(remaining, self.receiver.recv())
+                .await
+                .expect("timed out waiting for an event")
+                .expect("event bus closed unexpectedly");
+            let matched = predicate(&event);
+            self.collected.push(event.clone());
+            if matched {
+                return event;
+            }
+        }
+    }
+
+    /// Simulate the CLI starting a new turn after cancellation: same session,
+    /// store, provider, tools and event bus, but a fresh cancellation token
+    /// (a `CancellationToken` stays cancelled once fired, so the next turn
+    /// needs a new one).
+    fn reset_cancel(&mut self) {
+        let mut config = self.runner.config().clone();
+        let cancel = CancellationToken::new();
+        config.cancel = cancel.clone();
+        self.cancel = cancel;
+        self.runner = AgentRunner::new(config);
+    }
+}
+
+fn harness(options: Options) -> Harness {
+    let Options {
+        scripts,
+        model,
+        tools,
+        max_steps_per_turn,
+        temperature,
+        reasoning_effort,
+        mode,
+        system_prompt,
+        permission_requester,
+        store,
+        tool_output_dir,
+    } = options;
+
+    let temp = TempDir::new("runner");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("create workspace dir");
+    let output_dir = tool_output_dir.unwrap_or_else(|| temp.path().join("outputs"));
+
+    let provider = Arc::new(ScriptedProvider::new(scripts));
+    let store: Arc<dyn MessageStore> =
+        store.unwrap_or_else(|| Arc::new(InMemoryMessageStore::new()));
+    let events = EventBus::new(1024);
+    let receiver = events.subscribe();
+    let cancel = CancellationToken::new();
+    let session_id = Uuid::new_v4();
+    let permission_requester: Arc<dyn PermissionRequester> =
+        permission_requester.unwrap_or_else(|| Arc::new(AllowAllPermissionRequester));
+
+    let config = AgentRunnerConfig {
+        session_id,
+        provider: Arc::clone(&provider) as Arc<dyn Provider>,
+        model,
+        system_prompt,
+        tools,
+        workspace_root: workspace.clone(),
+        working_dir: workspace.clone(),
+        mode,
+        max_steps_per_turn,
+        events: events.clone(),
+        cancel: cancel.clone(),
+        file_tracker: Arc::new(NoopFileTracker),
+        snapshots: Arc::new(NoopSnapshotManager),
+        lsp_client: None,
+        permission_requester,
+        store: Arc::clone(&store),
+        temperature,
+        reasoning_effort,
+        tool_output_dir: Some(output_dir.clone()),
+    };
+    let runner = AgentRunner::new(config);
+
+    Harness {
+        provider,
+        store,
+        receiver,
+        cancel,
+        session_id,
+        workspace,
+        output_dir,
+        _temp: temp,
+        runner,
+        collected: Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event / message inspection helpers
+// ---------------------------------------------------------------------------
+
+fn event_tag(event: &AgentEvent) -> &'static str {
+    match event {
+        AgentEvent::SessionCreated { .. } => "session_created",
+        AgentEvent::SessionUpdated { .. } => "session_updated",
+        AgentEvent::TextDelta { .. } => "text_delta",
+        AgentEvent::ReasoningDelta { .. } => "reasoning_delta",
+        AgentEvent::ToolCallStarted { .. } => "tool_call_started",
+        AgentEvent::ToolCallProgress { .. } => "tool_call_progress",
+        AgentEvent::ToolCallCompleted { .. } => "tool_call_completed",
+        AgentEvent::PermissionRequested { .. } => "permission_requested",
+        AgentEvent::PermissionResolved { .. } => "permission_resolved",
+        AgentEvent::DiagnosticsUpdated { .. } => "diagnostics_updated",
+        AgentEvent::ContextCompacted { .. } => "context_compacted",
+        AgentEvent::TodoListUpdated { .. } => "todo_list_updated",
+        AgentEvent::StepFinished { .. } => "step_finished",
+        AgentEvent::TurnFinished { .. } => "turn_finished",
+        AgentEvent::Error { .. } => "error",
+    }
+}
+
+fn event_tags(events: &[AgentEvent]) -> Vec<&'static str> {
+    events.iter().map(event_tag).collect()
+}
+
+fn text_deltas(events: &[AgentEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::TextDelta { delta, .. } => Some(delta.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn reasoning_deltas(events: &[AgentEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ReasoningDelta { delta, .. } => Some(delta.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tool_started(events: &[AgentEvent]) -> Vec<(String, String, Value)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolCallStarted {
+                call_id,
+                name,
+                arguments,
+                ..
+            } => Some((call_id.clone(), name.clone(), arguments.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct CompletedView {
+    session_id: Uuid,
+    message_id: Uuid,
+    call_id: String,
+    name: String,
+    output: String,
+    is_error: bool,
+    truncated: bool,
+    diff: Option<String>,
+}
+
+fn tool_completed(events: &[AgentEvent]) -> Vec<CompletedView> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolCallCompleted {
+                session_id,
+                message_id,
+                call_id,
+                name,
+                output,
+                is_error,
+                truncated,
+                diff,
+            } => Some(CompletedView {
+                session_id: *session_id,
+                message_id: *message_id,
+                call_id: call_id.clone(),
+                name: name.clone(),
+                output: output.clone(),
+                is_error: *is_error,
+                truncated: *truncated,
+                diff: diff.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct StepView {
+    session_id: Uuid,
+    message_id: Uuid,
+    step: u32,
+    model_id: String,
+    usage: TokenUsage,
+    cost_usd: f64,
+}
+
+fn step_finished(events: &[AgentEvent]) -> Vec<StepView> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::StepFinished {
+                session_id,
+                message_id,
+                step,
+                model_id,
+                usage,
+                cost_usd,
+            } => Some(StepView {
+                session_id: *session_id,
+                message_id: *message_id,
+                step: *step,
+                model_id: model_id.clone(),
+                usage: *usage,
+                cost_usd: *cost_usd,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+fn turn_finished(events: &[AgentEvent]) -> Vec<(u32, TurnStopReason)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::TurnFinished { steps, reason, .. } => Some((*steps, *reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn errors(events: &[AgentEvent]) -> Vec<(Option<Uuid>, String, bool)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::Error {
+                session_id,
+                message,
+                fatal,
+            } => Some((*session_id, message.clone(), *fatal)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Assert exactly one `TurnFinished` with the expected steps/reason, emitted as
+/// the final event of the sequence.
+fn assert_single_turn_finished(events: &[AgentEvent], steps: u32, reason: TurnStopReason) {
+    assert_eq!(
+        turn_finished(events),
+        vec![(steps, reason)],
+        "exactly one TurnFinished with the expected reason"
+    );
+    let last = events.last().expect("at least one event");
+    assert_eq!(
+        event_tag(last),
+        "turn_finished",
+        "TurnFinished must be the last event"
+    );
+}
+
+/// Assert that every assistant `ToolCall` is followed by exactly one matching
+/// `ToolResult` in the next `Role::Tool` message and that no orphaned tool
+/// result message exists.
+fn assert_tool_calls_paired(messages: &[Message]) {
+    let mut index = 0;
+    while index < messages.len() {
+        let message = &messages[index];
+        if message.role == Role::Tool {
+            panic!("orphaned Tool message at index {index}: no preceding tool calls");
+        }
+        let call_ids: Vec<&str> = if message.role == Role::Assistant {
+            message
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    MessagePart::ToolCall { call_id, .. } => Some(call_id.as_str()),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        index += 1;
+        if call_ids.is_empty() {
+            continue;
+        }
+        let mut result_ids: Vec<&str> = Vec::new();
+        while index < messages.len() && messages[index].role == Role::Tool {
+            for part in &messages[index].parts {
+                if let MessagePart::ToolResult { call_id, .. } = part {
+                    result_ids.push(call_id.as_str());
+                }
+            }
+            index += 1;
+        }
+        assert_eq!(
+            call_ids, result_ids,
+            "tool calls must be followed by one matching ToolResult each, in order"
+        );
+    }
+}
+
+fn text_of(message: &Message) -> String {
+    message
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            MessagePart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn tool_result_of(message: &Message) -> (&str, &str, &str, bool, bool) {
+    let part = message
+        .parts
+        .iter()
+        .find_map(|part| match part {
+            MessagePart::ToolResult {
+                call_id,
+                name,
+                output,
+                is_error,
+                truncated,
+            } => Some((
+                call_id.as_str(),
+                name.as_str(),
+                output.as_str(),
+                *is_error,
+                *truncated,
+            )),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("message has no ToolResult part: {message:?}"));
+    part
+}
+
+fn assert_cost(actual: f64, expected: f64) {
+    assert!(
+        (actual - expected).abs() < 1e-12,
+        "cost {actual} != expected {expected}"
+    );
+}
+
+fn assert_no_spillover_files(harness: &Harness) {
+    assert!(
+        !harness.output_dir.exists(),
+        "small outputs must not create the spillover directory"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 1. Text-only turn
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn text_only_turn_streams_reasoning_text_usage_and_persists_step_meta() {
+    let mut h = harness(Options::new(vec![Script::ok(vec![
+        reasoning("thin"),
+        reasoning("king"),
+        signature("sig-"),
+        signature("end"),
+        text("Hel"),
+        text("lo"),
+        usage_full(100, 20, 30, 10),
+        done(),
+    ])]));
+
+    let outcome = h.run("Say hello").await.expect("text-only turn succeeds");
+
+    assert_eq!(outcome.session_id, h.session_id);
+    assert_eq!(outcome.steps, 1);
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.final_text.as_deref(), Some("Hello"));
+    assert!(!outcome.is_cancelled());
+
+    let messages = h.messages();
+    assert_eq!(messages.len(), 2, "user prompt + one assistant message");
+    assert_eq!(messages[0].role, Role::User);
+    assert_eq!(messages[0].parts, vec![MessagePart::text("Say hello")]);
+    assert_eq!(messages[1].role, Role::Assistant);
+    assert_eq!(outcome.final_message_id, Some(messages[1].id));
+
+    let expected_cost = (100.0 * 3.0 + 20.0 * 15.0) / 1_000_000.0;
+    assert_eq!(
+        messages[1].parts,
+        vec![
+            MessagePart::reasoning("thinking", Some("sig-end".to_owned())),
+            MessagePart::text("Hello"),
+            MessagePart::step_meta("test-model", 100, 20, 30, 10, expected_cost),
+        ]
+    );
+
+    let events = h.events();
+    assert_eq!(
+        event_tags(events),
+        vec![
+            "reasoning_delta",
+            "reasoning_delta",
+            "text_delta",
+            "text_delta",
+            "step_finished",
+            "turn_finished",
+        ]
+    );
+    assert_eq!(reasoning_deltas(events), vec!["thin", "king"]);
+    assert_eq!(text_deltas(events), vec!["Hel", "lo"]);
+    assert!(errors(events).is_empty());
+    assert!(tool_started(events).is_empty());
+    assert_single_turn_finished(events, 1, TurnStopReason::Completed);
+
+    let steps = step_finished(events);
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].step, 1);
+    assert_eq!(steps[0].session_id, h.session_id);
+    assert_eq!(steps[0].message_id, messages[1].id);
+    assert_eq!(steps[0].model_id, "test-model");
+    assert_eq!(
+        steps[0].usage,
+        TokenUsage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 30,
+            cache_write_tokens: 10,
+        }
+    );
+    assert_cost(steps[0].cost_usd, expected_cost);
+
+    let requests = h.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].messages, vec![messages[0].clone()]);
+    assert_eq!(requests[0].model_id, "test-model");
+    assert_eq!(requests[0].max_tokens, 4096);
+    assert_eq!(requests[0].system_prompt, "You are a test agent.");
+    assert_eq!(requests[0].temperature, None);
+    assert_eq!(requests[0].reasoning_effort, None);
+    assert!(requests[0].prompt_cache_breakpoints.is_empty());
+    assert_no_spillover_files(&h);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Multi-step tool loop
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn multi_step_tool_loop_dispatches_tools_pairs_results_and_builds_cache_breakpoints() {
+    let (read_a, calls_a) = mock_read_tool("read_a", "alpha content");
+    let (read_b, calls_b) = mock_read_tool("read_b", "beta content");
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("call_1", "read_a"),
+                call_args("call_1", r#"{"path":"#),
+                call_args("call_1", r#""a.txt"}"#),
+                call_start("call_2", "read_b"),
+                call_args("call_2", r#"{"path":"b.txt"}"#),
+                usage(10, 4),
+                done(),
+            ]),
+            Script::ok(vec![text("All "), text("done."), usage(20, 6), done()]),
+        ])
+        .with_model(model_with(true, false))
+        .with_tools(vec![read_a, read_b]),
+    );
+
+    let outcome = h.run("run both tools").await.expect("tool loop succeeds");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.steps, 2);
+    assert_eq!(outcome.final_text.as_deref(), Some("All done."));
+
+    let messages = h.messages();
+    assert_eq!(
+        messages.len(),
+        4,
+        "user, assistant(tool calls), tool results, assistant"
+    );
+    assert_eq!(
+        messages.iter().map(|m| m.role).collect::<Vec<_>>(),
+        vec![Role::User, Role::Assistant, Role::Tool, Role::Assistant]
+    );
+    let user = &messages[0];
+    let assistant_one = &messages[1];
+    let tool_message = &messages[2];
+    let assistant_two = &messages[3];
+    assert_eq!(outcome.final_message_id, Some(assistant_two.id));
+
+    let cost_one = (10.0 * 3.0 + 4.0 * 15.0) / 1_000_000.0;
+    let cost_two = (20.0 * 3.0 + 6.0 * 15.0) / 1_000_000.0;
+    assert_eq!(
+        assistant_one.parts,
+        vec![
+            MessagePart::tool_call("call_1", "read_a", json!({ "path": "a.txt" })),
+            MessagePart::tool_call("call_2", "read_b", json!({ "path": "b.txt" })),
+            MessagePart::step_meta("test-model", 10, 4, 0, 0, cost_one),
+        ]
+    );
+    assert_eq!(
+        tool_message.parts,
+        vec![
+            MessagePart::tool_result("call_1", "read_a", "alpha content", false, false),
+            MessagePart::tool_result("call_2", "read_b", "beta content", false, false),
+        ]
+    );
+    assert_eq!(
+        assistant_two.parts,
+        vec![
+            MessagePart::text("All done."),
+            MessagePart::step_meta("test-model", 20, 6, 0, 0, cost_two),
+        ]
+    );
+    assert_eq!(text_of(assistant_two), "All done.");
+
+    assert_eq!(
+        *calls_a.lock().expect("calls a"),
+        vec![json!({ "path": "a.txt" })]
+    );
+    assert_eq!(
+        *calls_b.lock().expect("calls b"),
+        vec![json!({ "path": "b.txt" })]
+    );
+
+    // Events: step 1 finished → both calls started → both completed → step 2
+    // finished → turn finished. Started/Completed stay in call order.
+    let events = h.events();
+    assert_eq!(
+        event_tags(events),
+        vec![
+            "step_finished",
+            "tool_call_started",
+            "tool_call_started",
+            "tool_call_completed",
+            "tool_call_completed",
+            "text_delta",
+            "text_delta",
+            "step_finished",
+            "turn_finished",
+        ]
+    );
+    assert_eq!(text_deltas(events), vec!["All ", "done."]);
+    assert_eq!(
+        tool_started(events),
+        vec![
+            (
+                "call_1".to_owned(),
+                "read_a".to_owned(),
+                json!({ "path": "a.txt" })
+            ),
+            (
+                "call_2".to_owned(),
+                "read_b".to_owned(),
+                json!({ "path": "b.txt" })
+            ),
+        ]
+    );
+    let completed = tool_completed(events);
+    assert_eq!(completed.len(), 2);
+    assert_eq!(
+        completed[0],
+        CompletedView {
+            session_id: h.session_id,
+            message_id: assistant_one.id,
+            call_id: "call_1".to_owned(),
+            name: "read_a".to_owned(),
+            output: "alpha content".to_owned(),
+            is_error: false,
+            truncated: false,
+            diff: None,
+        }
+    );
+    assert_eq!(
+        completed[1],
+        CompletedView {
+            session_id: h.session_id,
+            message_id: assistant_one.id,
+            call_id: "call_2".to_owned(),
+            name: "read_b".to_owned(),
+            output: "beta content".to_owned(),
+            is_error: false,
+            truncated: false,
+            diff: None,
+        }
+    );
+    let steps = step_finished(events);
+    assert_eq!(steps.len(), 2);
+    assert_eq!((steps[0].step, steps[0].message_id), (1, assistant_one.id));
+    assert_eq!((steps[1].step, steps[1].message_id), (2, assistant_two.id));
+    assert_cost(steps[0].cost_usd, cost_one);
+    assert_cost(steps[1].cost_usd, cost_two);
+    assert_single_turn_finished(events, 2, TurnStopReason::Completed);
+    assert!(errors(events).is_empty());
+    assert_tool_calls_paired(&messages);
+
+    // Request 1: only the user prompt. Request 2: full history with the tool
+    // result message included.
+    let requests = h.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].messages, vec![user.clone()]);
+    assert_eq!(
+        requests[1].messages,
+        vec![user.clone(), assistant_one.clone(), tool_message.clone()]
+    );
+    assert_eq!(
+        requests[0]
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["read_a", "read_b"]
+    );
+    assert_eq!(requests[0].tools, requests[1].tools);
+
+    // Cache breakpoints: system + last tool + the two most recent messages,
+    // each at its last cacheable part index (StepMeta never counts).
+    assert_eq!(
+        requests[0].prompt_cache_breakpoints,
+        vec![
+            opencode_core::provider::PromptCacheBreakpoint::SystemPrompt,
+            opencode_core::provider::PromptCacheBreakpoint::Tool { index: 1 },
+            opencode_core::provider::PromptCacheBreakpoint::Message {
+                message_id: user.id,
+                part_index: 0,
+            },
+        ]
+    );
+    assert_eq!(
+        requests[1].prompt_cache_breakpoints,
+        vec![
+            opencode_core::provider::PromptCacheBreakpoint::SystemPrompt,
+            opencode_core::provider::PromptCacheBreakpoint::Tool { index: 1 },
+            opencode_core::provider::PromptCacheBreakpoint::Message {
+                message_id: assistant_one.id,
+                // tool call at index 1; trailing StepMeta at index 2 is skipped
+                part_index: 1,
+            },
+            opencode_core::provider::PromptCacheBreakpoint::Message {
+                message_id: tool_message.id,
+                // the tool message holds two ToolResult parts; the last is index 1
+                part_index: 1,
+            },
+        ]
+    );
+    assert_no_spillover_files(&h);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Request construction
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn request_construction_forwards_config_model_and_cache_breakpoints() {
+    let (read_a, _) = mock_read_tool("read_a", "a");
+    let (read_b, _) = mock_read_tool("read_b", "b");
+    let model = ModelSpec {
+        id: "cache-model".to_owned(),
+        max_output: 8192,
+        supports_caching: true,
+        supports_thinking: false,
+        ..default_model()
+    };
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("ok"), done()])])
+            .with_model(model)
+            .with_tools(vec![read_a.clone(), read_b.clone()])
+            .with_system_prompt("SYSTEM PROMPT")
+            .with_temperature(Some(0.25))
+            .with_reasoning_effort(Some(ReasoningEffort::High)),
+    );
+
+    let old_user = Message::text(h.session_id, Role::User, "old question", 1);
+    let old_assistant = Message::new(
+        h.session_id,
+        Role::Assistant,
+        vec![
+            MessagePart::reasoning("old thought", Some("sig".to_owned())),
+            MessagePart::text("old answer"),
+            MessagePart::step_meta("cache-model", 1, 1, 0, 0, 0.0),
+        ],
+        2,
+    );
+    h.seed(&[old_user.clone(), old_assistant.clone()]);
+
+    let outcome = h.run("new question").await.expect("turn succeeds");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+
+    let requests = h.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.model_id, "cache-model");
+    assert_eq!(request.system_prompt, "SYSTEM PROMPT");
+    assert_eq!(request.max_tokens, 8192);
+    assert_eq!(request.temperature, Some(0.25));
+    assert_eq!(request.reasoning_effort, Some(ReasoningEffort::High));
+    assert_eq!(
+        request.tools,
+        vec![read_a.definition(), read_b.definition()],
+        "tool definitions are sent in registry order"
+    );
+
+    assert_eq!(request.messages.len(), 3);
+    assert_eq!(request.messages[0], old_user);
+    assert_eq!(request.messages[1], old_assistant);
+    assert_eq!(request.messages[2].role, Role::User);
+    assert_eq!(
+        request.messages[2].parts,
+        vec![MessagePart::text("new question")]
+    );
+    let new_user_id = request.messages[2].id;
+
+    // Only the two most recent cacheable messages are marked: old_assistant at
+    // its Text part (index 1, not the trailing StepMeta) and the new user prompt.
+    assert_eq!(
+        request.prompt_cache_breakpoints,
+        vec![
+            opencode_core::provider::PromptCacheBreakpoint::SystemPrompt,
+            opencode_core::provider::PromptCacheBreakpoint::Tool { index: 1 },
+            opencode_core::provider::PromptCacheBreakpoint::Message {
+                message_id: old_assistant.id,
+                part_index: 1,
+            },
+            opencode_core::provider::PromptCacheBreakpoint::Message {
+                message_id: new_user_id,
+                part_index: 0,
+            },
+        ]
+    );
+    for breakpoint in &request.prompt_cache_breakpoints {
+        if let opencode_core::provider::PromptCacheBreakpoint::Message {
+            message_id,
+            part_index,
+        } = breakpoint
+        {
+            let message = request
+                .messages
+                .iter()
+                .find(|message| message.id == *message_id)
+                .expect("breakpoint message exists");
+            assert!(
+                *part_index < message.parts.len(),
+                "breakpoint part index must be valid"
+            );
+            assert!(
+                matches!(
+                    message.parts[*part_index],
+                    MessagePart::Text { .. }
+                        | MessagePart::ToolCall { .. }
+                        | MessagePart::ToolResult { .. }
+                        | MessagePart::Compaction { .. }
+                ),
+                "breakpoint must point at a cacheable part"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn cache_breakpoints_are_omitted_when_caching_is_disabled() {
+    let (read_a, _) = mock_read_tool("read_a", "a");
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("ok"), done()])])
+            .with_model(model_with(false, false))
+            .with_tools(vec![read_a])
+            .with_temperature(Some(0.7))
+            .with_reasoning_effort(Some(ReasoningEffort::Low)),
+    );
+
+    h.run("hello").await.expect("turn succeeds");
+    let requests = h.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert!(
+        request.prompt_cache_breakpoints.is_empty(),
+        "no breakpoints may be invented when supports_caching is false"
+    );
+    assert_eq!(request.temperature, Some(0.7));
+    assert_eq!(request.reasoning_effort, Some(ReasoningEffort::Low));
+    assert_eq!(request.tools.len(), 1);
+}
+
+#[tokio::test]
+async fn thinking_models_force_temperature_none_and_keep_reasoning_effort() {
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("ok"), done()])])
+            .with_model(model_with(false, true))
+            .with_temperature(Some(0.9))
+            .with_reasoning_effort(Some(ReasoningEffort::Medium)),
+    );
+
+    h.run("hello").await.expect("turn succeeds");
+    let requests = h.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].temperature, None,
+        "temperature must be forced off for supports_thinking models"
+    );
+    assert_eq!(requests[0].reasoning_effort, Some(ReasoningEffort::Medium));
+}
+
+#[tokio::test]
+async fn messages_without_cacheable_parts_are_skipped_when_selecting_breakpoints() {
+    let (read_a, _) = mock_read_tool("read_a", "a");
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("ok"), done()])])
+            .with_model(model_with(true, false))
+            .with_tools(vec![read_a]),
+    );
+    let old_user = Message::text(h.session_id, Role::User, "old", 1);
+    let skipped = Message::new(
+        h.session_id,
+        Role::Assistant,
+        vec![
+            MessagePart::reasoning("thinking only", Some("sig".to_owned())),
+            MessagePart::step_meta("test-model", 1, 1, 0, 0, 0.0),
+        ],
+        2,
+    );
+    h.seed(&[old_user.clone(), skipped]);
+
+    h.run("new").await.expect("turn succeeds");
+    let requests = h.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.messages.len(), 3);
+    let new_user = &request.messages[2];
+    assert_eq!(
+        request.prompt_cache_breakpoints,
+        vec![
+            opencode_core::provider::PromptCacheBreakpoint::SystemPrompt,
+            opencode_core::provider::PromptCacheBreakpoint::Tool { index: 0 },
+            opencode_core::provider::PromptCacheBreakpoint::Message {
+                message_id: old_user.id,
+                part_index: 0,
+            },
+            opencode_core::provider::PromptCacheBreakpoint::Message {
+                message_id: new_user.id,
+                part_index: 0,
+            },
+        ],
+        "a message with only Reasoning/StepMeta is skipped and the search continues"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Invalid tool JSON self-heal
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn invalid_tool_arguments_self_heal_without_executing_the_tool() {
+    let (read_a, calls) = mock_read_tool("read_a", "should not run");
+    let raw = r#"{"path": "a.txt""#;
+    let expected_error = serde_json::from_str::<Value>(raw)
+        .expect_err("fixture must be malformed")
+        .to_string();
+    let expected_output = format!("Invalid arguments: {expected_error}");
+
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("call_1", "read_a"),
+                call_args("call_1", r#"{"path":"#),
+                call_args("call_1", r#" "a.txt""#),
+                done(),
+            ]),
+            Script::ok(vec![text("self-healed"), done()]),
+        ])
+        .with_tools(vec![read_a]),
+    );
+
+    let outcome = h.run("call with bad json").await.expect("turn succeeds");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.steps, 2);
+    assert_eq!(outcome.final_text.as_deref(), Some("self-healed"));
+
+    assert!(
+        calls.lock().expect("calls lock").is_empty(),
+        "a malformed call must never reach the tool"
+    );
+
+    let messages = h.messages();
+    assert_eq!(messages.len(), 4);
+    let assistant_one = &messages[1];
+    let tool_message = &messages[2];
+    assert_eq!(
+        assistant_one.parts[0],
+        MessagePart::tool_call("call_1", "read_a", Value::Null)
+    );
+    assert_eq!(
+        tool_message.parts,
+        vec![MessagePart::tool_result(
+            "call_1",
+            "read_a",
+            expected_output.clone(),
+            true,
+            false
+        )]
+    );
+    assert_eq!(messages[3].parts[0], MessagePart::text("self-healed"));
+    assert_tool_calls_paired(&messages);
+
+    let events = h.events();
+    assert_eq!(
+        tool_started(events),
+        vec![("call_1".to_owned(), "read_a".to_owned(), Value::Null)]
+    );
+    let completed = tool_completed(events);
+    assert_eq!(completed.len(), 1);
+    assert!(completed[0].is_error);
+    assert!(!completed[0].truncated);
+    assert_eq!(completed[0].output, expected_output);
+    assert_eq!(completed[0].diff, None);
+    assert!(
+        errors(events).is_empty(),
+        "invalid JSON is not a fatal error"
+    );
+    assert_single_turn_finished(events, 2, TurnStopReason::Completed);
+
+    let requests = h.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].messages,
+        vec![
+            messages[0].clone(),
+            assistant_one.clone(),
+            tool_message.clone()
+        ],
+        "the next step sees the invalid call paired with its error result"
+    );
+    assert_no_spillover_files(&h);
+}
+
+#[tokio::test]
+async fn empty_tool_arguments_are_treated_as_null() {
+    let (no_args, calls) = mock_read_tool("no_args", "ran");
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![call_start("call_1", "no_args"), done()]),
+            Script::ok(vec![text("done"), done()]),
+        ])
+        .with_tools(vec![no_args]),
+    );
+
+    let outcome = h.run("no args").await.expect("turn succeeds");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.steps, 2);
+    assert_eq!(*calls.lock().expect("calls lock"), vec![Value::Null]);
+
+    let messages = h.messages();
+    assert_eq!(
+        messages[1].parts[0],
+        MessagePart::tool_call("call_1", "no_args", Value::Null)
+    );
+    assert_eq!(
+        messages[2].parts,
+        vec![MessagePart::tool_result(
+            "call_1", "no_args", "ran", false, false
+        )]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. Unknown tool
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn unknown_tool_returns_an_error_result_and_the_loop_continues() {
+    let mut h = harness(Options::new(vec![
+        Script::ok(vec![
+            call_start("call_1", "missing_tool"),
+            call_args("call_1", r#"{"x":1}"#),
+            done(),
+        ]),
+        Script::ok(vec![text("recovered"), done()]),
+    ]));
+
+    let outcome = h.run("call missing").await.expect("turn succeeds");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.steps, 2);
+    assert_eq!(outcome.final_text.as_deref(), Some("recovered"));
+
+    let messages = h.messages();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(
+        messages[1].parts[0],
+        MessagePart::tool_call("call_1", "missing_tool", json!({ "x": 1 }))
+    );
+    assert_eq!(
+        messages[2].parts,
+        vec![MessagePart::tool_result(
+            "call_1",
+            "missing_tool",
+            "Unknown tool: missing_tool",
+            true,
+            false
+        )]
+    );
+    assert_eq!(messages[3].parts[0], MessagePart::text("recovered"));
+    assert_tool_calls_paired(&messages);
+
+    let events = h.events();
+    let completed = tool_completed(events);
+    assert_eq!(completed.len(), 1);
+    assert!(completed[0].is_error);
+    assert_eq!(completed[0].output, "Unknown tool: missing_tool");
+    assert!(
+        errors(events).is_empty(),
+        "an unknown tool is not a fatal error"
+    );
+    assert_single_turn_finished(events, 2, TurnStopReason::Completed);
+    assert_no_spillover_files(&h);
+}
+
+// ---------------------------------------------------------------------------
+// Tool failures and truncated flags
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tool_errors_become_error_results_and_the_loop_continues() {
+    let tool = mock_failing_tool("explode", ToolError::Other("boom".to_owned()));
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("call_1", "explode"),
+                call_args("call_1", "{}"),
+                done(),
+            ]),
+            Script::ok(vec![text("continued"), done()]),
+        ])
+        .with_tools(vec![tool]),
+    );
+
+    let outcome = h.run("explode").await.expect("turn succeeds");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.steps, 2);
+    assert_eq!(outcome.final_text.as_deref(), Some("continued"));
+
+    let messages = h.messages();
+    assert_eq!(
+        messages[2].parts,
+        vec![MessagePart::tool_result(
+            "call_1", "explode", "boom", true, false
+        )]
+    );
+    let completed = tool_completed(h.events());
+    assert_eq!(completed.len(), 1);
+    assert!(completed[0].is_error);
+    assert_eq!(completed[0].output, "boom");
+    assert!(errors(h.events()).is_empty());
+    assert_tool_calls_paired(&messages);
+}
+
+#[tokio::test]
+async fn tool_output_truncated_flag_is_preserved_without_spillover() {
+    let output = ToolOutput {
+        content: "short".to_owned(),
+        diff: Some("--- a\n+++ b\n".to_owned()),
+        metadata: json!({ "exit_code": 0 }),
+        truncated: true,
+    };
+    let (tool, _calls) = mock_tool_with_output("flagging", true, Vec::new(), output);
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("call_1", "flagging"),
+                call_args("call_1", "{}"),
+                done(),
+            ]),
+            Script::ok(vec![text("ok"), done()]),
+        ])
+        .with_tools(vec![tool]),
+    );
+
+    h.run("go").await.expect("turn succeeds");
+    let messages = h.messages();
+    assert_eq!(
+        messages[2].parts,
+        vec![MessagePart::tool_result(
+            "call_1", "flagging", "short", false, true
+        )],
+        "the tool's own truncated flag must be preserved"
+    );
+    let completed = tool_completed(h.events());
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].output, "short");
+    assert_eq!(completed[0].diff.as_deref(), Some("--- a\n+++ b\n"));
+    assert!(completed[0].truncated);
+    assert!(!completed[0].is_error);
+    assert_no_spillover_files(&h);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Cancellation mid-stream
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cancelled_mid_stream_persists_partial_message_synthetic_result_and_keeps_history_valid() {
+    let (read_a, calls) = mock_read_tool("read_a", "should not run");
+    let mut h = harness(
+        Options::new(vec![
+            Script::stall(vec![
+                reasoning("hmm"),
+                text("partial "),
+                call_start("call_1", "read_a"),
+                call_args("call_1", r#"{"path":"a.tx"#),
+            ]),
+            Script::ok(vec![text("next"), done()]),
+        ])
+        .with_tools(vec![read_a]),
+    );
+
+    let runner = h.runner.clone();
+    let handle = tokio::spawn(async move { runner.run_turn("first").await });
+    h.wait_for(|event| matches!(event, AgentEvent::TextDelta { delta, .. } if delta == "partial "))
+        .await;
+
+    // While the stream is still stalled: exactly one provider call so far.
+    assert_eq!(h.requests().len(), 1);
+
+    h.cancel.cancel();
+    let outcome = handle
+        .await
+        .expect("run_turn task joins")
+        .expect("a cancelled turn returns Ok(TurnOutcome)");
+    h.drain_events();
+
+    assert_eq!(outcome.session_id, h.session_id);
+    assert_eq!(outcome.steps, 1);
+    assert_eq!(outcome.reason, TurnStopReason::Cancelled);
+    assert!(outcome.is_cancelled());
+    assert_eq!(outcome.final_text.as_deref(), Some("partial "));
+
+    assert!(
+        calls.lock().expect("calls lock").is_empty(),
+        "a tool call collected during a cancelled stream must not execute"
+    );
+    assert_eq!(
+        h.requests().len(),
+        1,
+        "no further provider call after cancel"
+    );
+    assert_eq!(h.provider.remaining_scripts(), 1);
+
+    let messages = h.messages();
+    assert_eq!(
+        messages.len(),
+        3,
+        "user, partial assistant, synthetic tool results"
+    );
+    assert_eq!(
+        messages.iter().map(|m| m.role).collect::<Vec<_>>(),
+        vec![Role::User, Role::Assistant, Role::Tool]
+    );
+    let partial = &messages[1];
+    assert_eq!(outcome.final_message_id, Some(partial.id));
+    assert_eq!(
+        partial.parts,
+        vec![
+            MessagePart::reasoning("hmm", None),
+            MessagePart::text("partial "),
+            MessagePart::tool_call("call_1", "read_a", Value::Null),
+            // No Usage chunk was seen, so no nil StepMeta is appended.
+        ]
+    );
+    assert_eq!(
+        messages[2].parts,
+        vec![MessagePart::tool_result(
+            "call_1",
+            "read_a",
+            "Cancelled by user",
+            true,
+            false
+        )]
+    );
+    assert_tool_calls_paired(&messages);
+
+    let events = h.events();
+    assert_eq!(
+        event_tags(events),
+        vec!["reasoning_delta", "text_delta", "turn_finished"],
+        "mid-stream cancellation emits no tool-call lifecycle events"
+    );
+    assert_eq!(reasoning_deltas(events), vec!["hmm"]);
+    assert_eq!(text_deltas(events), vec!["partial "]);
+    assert!(
+        errors(events).is_empty(),
+        "cancellation is not an error event"
+    );
+    assert_single_turn_finished(events, 1, TurnStopReason::Cancelled);
+
+    // The next turn loads the coherent history: the unmatched ToolCall from the
+    // cancelled turn is already paired with its synthetic ToolResult.
+    h.reset_cancel();
+    let second = h.run("second").await.expect("following turn succeeds");
+    assert_eq!(second.reason, TurnStopReason::Completed);
+    assert_eq!(second.steps, 1);
+    assert_eq!(second.final_text.as_deref(), Some("next"));
+
+    let requests = h.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "one new provider call for the second turn"
+    );
+    let second_messages = &requests[1].messages;
+    assert_eq!(second_messages.len(), 4);
+    assert_eq!(second_messages[0], messages[0]);
+    assert_eq!(second_messages[1], partial.clone());
+    assert_eq!(second_messages[2], messages[2].clone());
+    assert_eq!(second_messages[3].role, Role::User);
+    assert_eq!(second_messages[3].parts, vec![MessagePart::text("second")]);
+    assert_tool_calls_paired(second_messages);
+
+    let all_messages = h.messages();
+    assert_eq!(all_messages.len(), 5);
+    assert_eq!(
+        turn_finished(h.events()),
+        vec![
+            (1, TurnStopReason::Cancelled),
+            (1, TurnStopReason::Completed)
+        ]
+    );
+    assert_tool_calls_paired(&all_messages);
+    assert_no_spillover_files(&h);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Cancellation during tool execution
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cancelled_during_tool_execution_synthesizes_result_and_ends_cancelled() {
+    let started = Arc::new(Notify::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let tool: Arc<dyn Tool> = Arc::new(AwaitCancelTool {
+        name: "slow_tool",
+        paths: vec![PathBuf::from("/work/slow.txt")],
+        started: Arc::clone(&started),
+        calls: Arc::clone(&calls),
+    });
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![
+            call_start("call_1", "slow_tool"),
+            call_args("call_1", r#"{"path":"slow.txt"}"#),
+            done(),
+        ])])
+        .with_tools(vec![tool]),
+    );
+
+    let runner = h.runner.clone();
+    let handle = tokio::spawn(async move { runner.run_turn("go").await });
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("mock tool started");
+    h.cancel.cancel();
+    let outcome = handle
+        .await
+        .expect("run_turn task joins")
+        .expect("a cancelled turn returns Ok(TurnOutcome)");
+    h.drain_events();
+
+    assert_eq!(outcome.steps, 1);
+    assert_eq!(outcome.reason, TurnStopReason::Cancelled);
+    assert!(outcome.is_cancelled());
+    assert_eq!(outcome.final_text, None);
+    assert_eq!(h.requests().len(), 1);
+
+    let messages = h.messages();
+    assert_eq!(messages.len(), 3);
+    let assistant = &messages[1];
+    assert_eq!(outcome.final_message_id, Some(assistant.id));
+    assert_eq!(
+        assistant.parts,
+        vec![
+            MessagePart::tool_call("call_1", "slow_tool", json!({ "path": "slow.txt" })),
+            MessagePart::step_meta("test-model", 0, 0, 0, 0, 0.0),
+        ]
+    );
+    assert_eq!(
+        messages[2].parts,
+        vec![MessagePart::tool_result(
+            "call_1",
+            "slow_tool",
+            "Cancelled by user",
+            true,
+            false
+        )]
+    );
+    assert_tool_calls_paired(&messages);
+
+    let events = h.events();
+    assert_eq!(
+        event_tags(events),
+        vec![
+            "step_finished",
+            "tool_call_started",
+            "tool_call_completed",
+            "turn_finished",
+        ]
+    );
+    let completed = tool_completed(events);
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].call_id, "call_1");
+    assert_eq!(completed[0].name, "slow_tool");
+    assert_eq!(completed[0].output, "Cancelled by user");
+    assert!(completed[0].is_error);
+    assert!(!completed[0].truncated);
+    assert_eq!(completed[0].diff, None);
+    assert_eq!(completed[0].message_id, assistant.id);
+    assert!(errors(events).is_empty());
+    assert_single_turn_finished(events, 1, TurnStopReason::Cancelled);
+    assert_eq!(
+        *calls.lock().expect("calls lock"),
+        vec![json!({ "path": "slow.txt" })]
+    );
+    assert_eq!(h.provider.remaining_scripts(), 0);
+}
+
+#[tokio::test]
+async fn pre_cancelled_token_makes_no_provider_call_and_persists_nothing() {
+    let mut h = harness(Options::new(vec![Script::ok(vec![text("never"), done()])]));
+    h.cancel.cancel();
+
+    let outcome = h.run("ignored prompt").await.expect("cancelled is Ok");
+    assert_eq!(outcome.session_id, h.session_id);
+    assert_eq!(outcome.steps, 0);
+    assert_eq!(outcome.reason, TurnStopReason::Cancelled);
+    assert_eq!(outcome.final_text, None);
+    assert_eq!(outcome.final_message_id, None);
+
+    assert_eq!(
+        h.requests().len(),
+        0,
+        "pre-cancelled token must not call the provider"
+    );
+    assert_eq!(h.provider.remaining_scripts(), 1);
+    assert!(
+        h.messages().is_empty(),
+        "nothing is persisted for a pre-cancelled turn"
+    );
+    assert_eq!(event_tags(h.events()), vec!["turn_finished"]);
+    assert_single_turn_finished(h.events(), 0, TurnStopReason::Cancelled);
+}
+
+#[tokio::test]
+async fn cancelled_while_provider_is_opening_the_stream_ends_the_turn_promptly() {
+    let mut h = harness(Options::new(vec![
+        Script::PendingLaunch,
+        Script::ok(vec![text("after"), done()]),
+    ]));
+    let runner = h.runner.clone();
+    let handle = tokio::spawn(async move { runner.run_turn("first").await });
+
+    // Wait until the provider has received the request and is stuck opening the
+    // stream; then cancel while `provider.stream(..)` is still pending.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while h.requests().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "provider never received the request"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    h.cancel.cancel();
+    let outcome = handle
+        .await
+        .expect("run_turn task joins")
+        .expect("a cancelled turn returns Ok(TurnOutcome)");
+    h.drain_events();
+
+    assert_eq!(
+        outcome.steps, 1,
+        "the attempted provider call counts as a step"
+    );
+    assert_eq!(outcome.reason, TurnStopReason::Cancelled);
+    assert_eq!(outcome.final_text, None);
+    assert_eq!(outcome.final_message_id, None);
+    assert_eq!(h.requests().len(), 1);
+    assert_eq!(
+        h.provider.remaining_scripts(),
+        1,
+        "no further provider call after cancel"
+    );
+
+    let messages = h.messages();
+    assert_eq!(
+        messages.len(),
+        1,
+        "only the user prompt is persisted; no partial assistant"
+    );
+    assert_eq!(messages[0].role, Role::User);
+    assert_eq!(event_tags(h.events()), vec!["turn_finished"]);
+    assert_single_turn_finished(h.events(), 1, TurnStopReason::Cancelled);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Step budget
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn step_budget_stops_after_exactly_max_steps_provider_calls() {
+    let (read_a, calls) = mock_read_tool("read_a", "alpha");
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("call_1", "read_a"),
+                call_args("call_1", r#"{"path":"a"}"#),
+                done(),
+            ]),
+            Script::ok(vec![
+                call_start("call_2", "read_a"),
+                call_args("call_2", r#"{"path":"b"}"#),
+                done(),
+            ]),
+            Script::ok(vec![text("never requested"), done()]),
+        ])
+        .with_tools(vec![read_a])
+        .with_max_steps(2),
+    );
+
+    let outcome = h.run("loop forever").await.expect("max steps is Ok");
+    assert_eq!(outcome.reason, TurnStopReason::MaxSteps);
+    assert_eq!(outcome.steps, 2);
+    assert_eq!(outcome.final_text, None);
+
+    let requests = h.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "exactly max_steps_per_turn provider calls"
+    );
+    assert_eq!(
+        h.provider.remaining_scripts(),
+        1,
+        "the third scripted response must never be requested"
+    );
+    assert_eq!(calls.lock().expect("calls lock").len(), 2);
+
+    let messages = h.messages();
+    assert_eq!(
+        messages.iter().map(|m| m.role).collect::<Vec<_>>(),
+        vec![
+            Role::User,
+            Role::Assistant,
+            Role::Tool,
+            Role::Assistant,
+            Role::Tool
+        ]
+    );
+    assert_eq!(outcome.final_message_id, Some(messages[3].id));
+    assert_tool_calls_paired(&messages);
+    assert_eq!(
+        messages[2].parts,
+        vec![MessagePart::tool_result(
+            "call_1", "read_a", "alpha", false, false
+        )]
+    );
+    assert_eq!(
+        messages[4].parts,
+        vec![MessagePart::tool_result(
+            "call_2", "read_a", "alpha", false, false
+        )]
+    );
+
+    let events = h.events();
+    assert_eq!(step_finished(events).len(), 2);
+    assert_eq!(tool_started(events).len(), 2);
+    assert_eq!(tool_completed(events).len(), 2);
+    assert_eq!(
+        step_finished(events)
+            .iter()
+            .map(|step| step.step)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert!(errors(events).is_empty());
+    assert_single_turn_finished(events, 2, TurnStopReason::MaxSteps);
+    assert_no_spillover_files(&h);
+}
+
+#[tokio::test]
+async fn zero_step_budget_makes_no_provider_call() {
+    let mut h =
+        harness(Options::new(vec![Script::ok(vec![text("never"), done()])]).with_max_steps(0));
+    let outcome = h.run("do nothing").await.expect("zero budget is Ok");
+    assert_eq!(outcome.steps, 0);
+    assert_eq!(outcome.reason, TurnStopReason::MaxSteps);
+    assert_eq!(outcome.final_text, None);
+    assert_eq!(h.requests().len(), 0);
+    assert_eq!(h.provider.remaining_scripts(), 1);
+    let messages = h.messages();
+    assert_eq!(messages.len(), 1, "the user prompt is persisted");
+    assert_eq!(messages[0].role, Role::User);
+    assert_eq!(event_tags(h.events()), vec!["turn_finished"]);
+    assert_single_turn_finished(h.events(), 0, TurnStopReason::MaxSteps);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Concurrency and locking
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn read_only_tools_run_concurrently() {
+    let barrier = Arc::new(Barrier::new(2));
+    let calls_a = Arc::new(Mutex::new(Vec::new()));
+    let calls_b = Arc::new(Mutex::new(Vec::new()));
+    let tool_a: Arc<dyn Tool> = Arc::new(BarrierTool {
+        name: "read_a",
+        read_only: true,
+        paths: Vec::new(),
+        barrier: Arc::clone(&barrier),
+        output: "a output".to_owned(),
+        calls: Arc::clone(&calls_a),
+    });
+    let tool_b: Arc<dyn Tool> = Arc::new(BarrierTool {
+        name: "read_b",
+        read_only: true,
+        paths: Vec::new(),
+        barrier: Arc::clone(&barrier),
+        output: "b output".to_owned(),
+        calls: Arc::clone(&calls_b),
+    });
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("call_1", "read_a"),
+                call_args("call_1", "{}"),
+                call_start("call_2", "read_b"),
+                call_args("call_2", "{}"),
+                done(),
+            ]),
+            Script::ok(vec![text("both done"), done()]),
+        ])
+        .with_tools(vec![tool_a, tool_b]),
+    );
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), h.run("parallel reads"))
+        .await
+        .expect("read-only tools must run concurrently (barrier reached)")
+        .expect("turn succeeds");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.steps, 2);
+    assert_eq!(calls_a.lock().expect("calls a").len(), 1);
+    assert_eq!(calls_b.lock().expect("calls b").len(), 1);
+
+    let messages = h.messages();
+    assert_eq!(
+        messages[2].parts,
+        vec![
+            MessagePart::tool_result("call_1", "read_a", "a output", false, false),
+            MessagePart::tool_result("call_2", "read_b", "b output", false, false),
+        ],
+        "results stay in call order regardless of completion order"
+    );
+}
+
+#[tokio::test]
+async fn mutating_tools_on_the_same_path_are_serialized() {
+    let recorder = Arc::new(ConcurrencyRecorder::default());
+    let calls_a = Arc::new(Mutex::new(Vec::new()));
+    let calls_b = Arc::new(Mutex::new(Vec::new()));
+    let shared = PathBuf::from("/work/shared.txt");
+    let tool_a: Arc<dyn Tool> = Arc::new(SerializedTool {
+        name: "edit_a",
+        paths: vec![shared.clone()],
+        hold: Duration::from_millis(40),
+        recorder: Arc::clone(&recorder),
+        calls: Arc::clone(&calls_a),
+    });
+    let tool_b: Arc<dyn Tool> = Arc::new(SerializedTool {
+        name: "edit_b",
+        paths: vec![shared],
+        hold: Duration::from_millis(40),
+        recorder: Arc::clone(&recorder),
+        calls: Arc::clone(&calls_b),
+    });
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("call_1", "edit_a"),
+                call_args("call_1", r#"{"path":"shared.txt"}"#),
+                call_start("call_2", "edit_b"),
+                call_args("call_2", r#"{"path":"shared.txt"}"#),
+                done(),
+            ]),
+            Script::ok(vec![text("edited"), done()]),
+        ])
+        .with_tools(vec![tool_a, tool_b]),
+    );
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), h.run("edit shared"))
+        .await
+        .expect("same-path mutating tools must not deadlock")
+        .expect("turn succeeds");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(
+        recorder.max_active(),
+        1,
+        "two mutating calls on the same path must never overlap"
+    );
+    assert_eq!(recorder.entries(), vec!["edit_a", "edit_b"]);
+    assert_eq!(calls_a.lock().expect("calls a").len(), 1);
+    assert_eq!(calls_b.lock().expect("calls b").len(), 1);
+
+    let messages = h.messages();
+    assert_eq!(
+        messages[2].parts,
+        vec![
+            MessagePart::tool_result("call_1", "edit_a", "edit_a done", false, false),
+            MessagePart::tool_result("call_2", "edit_b", "edit_b done", false, false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn mutating_tools_on_different_paths_run_concurrently() {
+    let barrier = Arc::new(Barrier::new(2));
+    let calls_a = Arc::new(Mutex::new(Vec::new()));
+    let calls_b = Arc::new(Mutex::new(Vec::new()));
+    let tool_a: Arc<dyn Tool> = Arc::new(BarrierTool {
+        name: "edit_a",
+        read_only: false,
+        paths: vec![PathBuf::from("/work/a.txt")],
+        barrier: Arc::clone(&barrier),
+        output: "a edited".to_owned(),
+        calls: Arc::clone(&calls_a),
+    });
+    let tool_b: Arc<dyn Tool> = Arc::new(BarrierTool {
+        name: "edit_b",
+        read_only: false,
+        paths: vec![PathBuf::from("/work/b.txt")],
+        barrier: Arc::clone(&barrier),
+        output: "b edited".to_owned(),
+        calls: Arc::clone(&calls_b),
+    });
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("call_1", "edit_a"),
+                call_args("call_1", r#"{"path":"a.txt"}"#),
+                call_start("call_2", "edit_b"),
+                call_args("call_2", r#"{"path":"b.txt"}"#),
+                done(),
+            ]),
+            Script::ok(vec![text("edited"), done()]),
+        ])
+        .with_tools(vec![tool_a, tool_b]),
+    );
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), h.run("edit both"))
+        .await
+        .expect("mutating tools on different paths must run concurrently (barrier reached)")
+        .expect("turn succeeds");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(calls_a.lock().expect("calls a").len(), 1);
+    assert_eq!(calls_b.lock().expect("calls b").len(), 1);
+}
+
+#[tokio::test]
+async fn mutating_tools_without_affected_paths_share_the_global_mutation_lock() {
+    let recorder = Arc::new(ConcurrencyRecorder::default());
+    let calls_a = Arc::new(Mutex::new(Vec::new()));
+    let calls_b = Arc::new(Mutex::new(Vec::new()));
+    let tool_a: Arc<dyn Tool> = Arc::new(SerializedTool {
+        name: "shell_a",
+        paths: Vec::new(),
+        hold: Duration::from_millis(40),
+        recorder: Arc::clone(&recorder),
+        calls: Arc::clone(&calls_a),
+    });
+    let tool_b: Arc<dyn Tool> = Arc::new(SerializedTool {
+        name: "shell_b",
+        paths: Vec::new(),
+        hold: Duration::from_millis(40),
+        recorder: Arc::clone(&recorder),
+        calls: Arc::clone(&calls_b),
+    });
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("call_1", "shell_a"),
+                call_args("call_1", "{}"),
+                call_start("call_2", "shell_b"),
+                call_args("call_2", "{}"),
+                done(),
+            ]),
+            Script::ok(vec![text("ran"), done()]),
+        ])
+        .with_tools(vec![tool_a, tool_b]),
+    );
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), h.run("run shells"))
+        .await
+        .expect("global mutation lock must not deadlock")
+        .expect("turn succeeds");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(
+        recorder.max_active(),
+        1,
+        "tools without affected paths must share the global mutation lock"
+    );
+    assert_eq!(recorder.entries(), vec!["shell_a", "shell_b"]);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Spillover
+// ---------------------------------------------------------------------------
+
+fn oversized_output() -> String {
+    (0..300)
+        .map(|index| format!("line {index:04} {}", "x".repeat(180)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn spillover_truncates_oversized_output_writes_full_file_and_marks_truncated() {
+    let big = oversized_output();
+    assert_eq!(big.lines().count(), 300);
+    assert!(big.len() > MAX_TOOL_OUTPUT_BYTES);
+
+    let (tool, _calls) = mock_read_tool("big", &big);
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("call_1", "big"),
+                call_args("call_1", "{}"),
+                done(),
+            ]),
+            Script::ok(vec![text("done"), done()]),
+        ])
+        .with_tools(vec![tool]),
+    );
+
+    let outcome = h.run("read big output").await.expect("turn succeeds");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.steps, 2);
+
+    let messages = h.messages();
+    let tool_message = &messages[2];
+    let (call_id, name, output, is_error, truncated) = tool_result_of(tool_message);
+    assert_eq!(call_id, "call_1");
+    assert_eq!(name, "big");
+    assert!(!is_error);
+    assert!(truncated, "stored ToolResult must be marked truncated");
+    assert!(
+        output.lines().count() <= MAX_TOOL_OUTPUT_LINES,
+        "stored output obeys the line cap ({} lines)",
+        output.lines().count()
+    );
+    assert!(
+        output.len() <= MAX_TOOL_OUTPUT_BYTES,
+        "stored output obeys the byte cap ({} bytes)",
+        output.len()
+    );
+
+    let expected_path = h.output_dir.join("call_1.txt");
+    let expected_path_string = normalize_path(&expected_path);
+    assert!(
+        output.contains(&expected_path_string),
+        "truncated output must include the saved full-output path {expected_path_string}"
+    );
+    assert!(output.contains("output truncated"));
+    assert!(output.starts_with("line 0000 "), "head is preserved");
+    assert!(output.contains("line 0299 "), "tail is preserved");
+
+    let saved = std::fs::read_to_string(&expected_path).expect("full output file exists");
+    assert_eq!(
+        saved, big,
+        "the complete original output is written verbatim"
+    );
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&h.output_dir)
+        .expect("read output dir")
+        .map(|entry| entry.expect("dir entry").path())
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec![expected_path],
+        "only the spilled call writes a file"
+    );
+
+    let completed = tool_completed(h.events());
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].output, output);
+    assert!(completed[0].truncated);
+    assert!(!completed[0].is_error);
+    assert_eq!(completed[0].diff, None);
+}
+
+#[tokio::test]
+async fn spillover_failure_becomes_an_error_result() {
+    let scratch = TempDir::new("blocked-output");
+    let blocker = scratch.path().join("blocked");
+    std::fs::write(&blocker, b"a regular file, not a directory").expect("write blocker file");
+
+    let (tool, _calls) = mock_read_tool("big", &oversized_output());
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("call_1", "big"),
+                call_args("call_1", "{}"),
+                done(),
+            ]),
+            Script::ok(vec![text("continued"), done()]),
+        ])
+        .with_tools(vec![tool])
+        .with_tool_output_dir(blocker),
+    );
+
+    let outcome = h.run("spill failure").await.expect("turn still succeeds");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.steps, 2);
+    assert_eq!(outcome.final_text.as_deref(), Some("continued"));
+
+    let messages = h.messages();
+    let (_, _, output, is_error, truncated) = tool_result_of(&messages[2]);
+    assert!(is_error, "spillover failure becomes an error tool result");
+    assert!(!truncated);
+    assert!(
+        output.contains("failed to spill tool output to disk"),
+        "unexpected spillover error output: {output}"
+    );
+    assert!(output.len() <= MAX_TOOL_OUTPUT_BYTES);
+    let completed = tool_completed(h.events());
+    assert_eq!(completed.len(), 1);
+    assert!(completed[0].is_error);
+    assert_eq!(completed[0].output, output);
+    assert!(
+        errors(h.events()).is_empty(),
+        "a spillover failure is a tool error, not a fatal turn error"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 11. Provider errors
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn provider_error_mid_stream_emits_error_persists_partial_and_synthetic_results() {
+    let (read_a, calls) = mock_read_tool("read_a", "should not run");
+    let mut h = harness(
+        Options::new(vec![
+            Script::Items(vec![
+                Ok(text("partial ")),
+                Ok(call_start("call_1", "read_a")),
+                Ok(call_args("call_1", r#"{"path":"a.txt"}"#)),
+                Ok(usage_full(7, 3, 0, 0)),
+                Err(ProviderError::Stream {
+                    message: "connection reset by peer".to_owned(),
+                }),
+            ]),
+            Script::ok(vec![text("recovered"), done()]),
+        ])
+        .with_tools(vec![read_a]),
+    );
+
+    let error = h
+        .run("first")
+        .await
+        .expect_err("a provider error returns Err");
+    match error {
+        AgentError::Provider(ProviderError::Stream { message }) => {
+            assert_eq!(message, "connection reset by peer");
+        }
+        other => panic!("expected AgentError::Provider(Stream), got {other:?}"),
+    }
+
+    assert!(
+        calls.lock().expect("calls lock").is_empty(),
+        "tools collected from a failed stream must not execute"
+    );
+    assert_eq!(h.requests().len(), 1);
+
+    let messages = h.messages();
+    assert_eq!(
+        messages.len(),
+        3,
+        "user, partial assistant, synthetic tool results"
+    );
+    assert_eq!(
+        messages.iter().map(|m| m.role).collect::<Vec<_>>(),
+        vec![Role::User, Role::Assistant, Role::Tool]
+    );
+    let partial = &messages[1];
+    let expected_cost = (7.0 * 3.0 + 3.0 * 15.0) / 1_000_000.0;
+    assert_eq!(
+        partial.parts,
+        vec![
+            MessagePart::text("partial "),
+            MessagePart::tool_call("call_1", "read_a", json!({ "path": "a.txt" })),
+            MessagePart::step_meta("test-model", 7, 3, 0, 0, expected_cost),
+        ],
+        "partial assistant content plus StepMeta with the usage that was seen"
+    );
+    assert_eq!(
+        messages[2].parts,
+        vec![MessagePart::tool_result(
+            "call_1",
+            "read_a",
+            "Tool not executed because the provider stream failed: provider stream error: connection reset by peer",
+            true,
+            false
+        )]
+    );
+    assert_tool_calls_paired(&messages);
+
+    let events = h.events();
+    assert_eq!(
+        event_tags(events),
+        vec!["text_delta", "error", "turn_finished"]
+    );
+    assert_eq!(text_deltas(events), vec!["partial "]);
+    assert_eq!(
+        errors(events),
+        vec![(
+            Some(h.session_id),
+            "provider stream error: connection reset by peer".to_owned(),
+            true
+        )]
+    );
+    assert!(
+        step_finished(events).is_empty(),
+        "a failed step does not emit StepFinished"
+    );
+    assert_single_turn_finished(events, 1, TurnStopReason::Error);
+
+    // The next turn still sees coherent history and succeeds.
+    let second = h.run("second").await.expect("following turn succeeds");
+    assert_eq!(second.reason, TurnStopReason::Completed);
+    assert_eq!(second.steps, 1);
+    assert_eq!(second.final_text.as_deref(), Some("recovered"));
+    let requests = h.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].messages.len(), 4);
+    assert_eq!(requests[1].messages[1], partial.clone());
+    assert_eq!(requests[1].messages[2], messages[2].clone());
+    assert_eq!(requests[1].messages[3].role, Role::User);
+    assert_tool_calls_paired(&requests[1].messages);
+    assert_no_spillover_files(&h);
+}
+
+#[tokio::test]
+async fn provider_launch_error_returns_provider_error_without_partial_assistant() {
+    let mut h = harness(Options::new(vec![Script::launch_error(
+        ProviderError::Auth {
+            message: "invalid api key".to_owned(),
+        },
+    )]));
+
+    let error = h.run("hello").await.expect_err("launch error returns Err");
+    match error {
+        AgentError::Provider(ProviderError::Auth { message }) => {
+            assert_eq!(message, "invalid api key");
+        }
+        other => panic!("expected AgentError::Provider(Auth), got {other:?}"),
+    }
+
+    let messages = h.messages();
+    assert_eq!(messages.len(), 1, "only the user prompt is persisted");
+    assert_eq!(messages[0].role, Role::User);
+    assert_eq!(h.requests().len(), 1);
+
+    let events = h.events();
+    assert_eq!(event_tags(events), vec!["error", "turn_finished"]);
+    assert_eq!(
+        errors(events),
+        vec![(
+            Some(h.session_id),
+            "provider authentication failed: invalid api key".to_owned(),
+            true
+        )]
+    );
+    assert_single_turn_finished(events, 1, TurnStopReason::Error);
+}
+
+#[tokio::test]
+async fn stream_ending_without_done_is_a_provider_error() {
+    let mut h = harness(Options::new(vec![Script::ok(vec![text("cut off")])]));
+
+    let error = h
+        .run("hello")
+        .await
+        .expect_err("truncated stream returns Err");
+    match error {
+        AgentError::Provider(ProviderError::Stream { message }) => {
+            assert_eq!(message, "provider stream ended before a Done chunk");
+        }
+        other => panic!("expected AgentError::Provider(Stream), got {other:?}"),
+    }
+
+    let messages = h.messages();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(
+        messages[1].parts,
+        vec![MessagePart::text("cut off")],
+        "partial text is persisted without a nil StepMeta"
+    );
+    assert_eq!(h.requests().len(), 1);
+
+    let events = h.events();
+    assert_eq!(
+        event_tags(events),
+        vec!["text_delta", "error", "turn_finished"]
+    );
+    assert_eq!(
+        errors(events),
+        vec![(
+            Some(h.session_id),
+            "provider stream error: provider stream ended before a Done chunk".to_owned(),
+            true
+        )]
+    );
+    assert_single_turn_finished(events, 1, TurnStopReason::Error);
+}
+
+// ---------------------------------------------------------------------------
+// ToolContext wiring
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tool_context_is_wired_with_session_message_mode_workspace_cancel_and_permissions() {
+    let requester = Arc::new(RecordingRequester {
+        requests: Mutex::new(Vec::new()),
+        decision: PermissionDecision::Allow,
+    });
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let ctx_token = Arc::new(Mutex::new(None));
+    let probe: Arc<dyn Tool> = Arc::new(ContextProbeTool {
+        name: "probe",
+        snapshots: Arc::clone(&snapshots),
+        ctx_token: Arc::clone(&ctx_token),
+    });
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("call_1", "probe"),
+                call_args("call_1", r#"{"path":"probe.txt"}"#),
+                done(),
+            ]),
+            Script::ok(vec![text("ok"), done()]),
+        ])
+        .with_tools(vec![probe])
+        .with_mode(AgentMode::Plan)
+        .with_permission_requester(requester.clone()),
+    );
+
+    let outcome = h.run("probe the context").await.expect("turn succeeds");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    let messages = h.messages();
+    let assistant_id = messages[1].id;
+
+    let recorded = snapshots.lock().expect("snapshots lock");
+    assert_eq!(recorded.len(), 1);
+    let snapshot = &recorded[0];
+    assert_eq!(snapshot.session_id, h.session_id);
+    assert_eq!(snapshot.message_id, assistant_id);
+    assert_eq!(snapshot.call_id, "call_1");
+    assert_eq!(snapshot.workspace_root, h.workspace);
+    assert_eq!(snapshot.working_dir, h.workspace);
+    assert_eq!(snapshot.agent_mode, AgentMode::Plan);
+    assert!(!snapshot.cancelled);
+    assert_eq!(snapshot.permission, Ok(()));
+
+    // The permission request went through the configured requester.
+    let requests = requester.requests.lock().expect("requests lock");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].session_id, h.session_id);
+    assert_eq!(requests[0].action, PermissionAction::Read);
+    assert_eq!(requests[0].target, "probe.txt");
+    drop(requests);
+
+    // The tool context's cancel token is a clone of the shared token.
+    h.cancel.cancel();
+    let token = ctx_token
+        .lock()
+        .expect("ctx token lock")
+        .clone()
+        .expect("tool captured its cancel token");
+    assert!(
+        token.is_cancelled(),
+        "cancelling the runner token cancels the tool token"
+    );
+    assert!(h.runner.is_cancelled());
+}
+
+#[tokio::test]
+async fn denied_permission_becomes_an_error_tool_result() {
+    let requester = Arc::new(RecordingRequester {
+        requests: Mutex::new(Vec::new()),
+        decision: PermissionDecision::Deny,
+    });
+    let probe: Arc<dyn Tool> = Arc::new(ContextProbeTool {
+        name: "probe",
+        snapshots: Arc::new(Mutex::new(Vec::new())),
+        ctx_token: Arc::new(Mutex::new(None)),
+    });
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("call_1", "probe"),
+                call_args("call_1", "{}"),
+                done(),
+            ]),
+            Script::ok(vec![text("recovered"), done()]),
+        ])
+        .with_tools(vec![probe])
+        .with_permission_requester(requester),
+    );
+
+    let outcome = h.run("denied").await.expect("turn succeeds");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.steps, 2);
+    let messages = h.messages();
+    let (_, _, output, is_error, truncated) = tool_result_of(&messages[2]);
+    assert!(is_error);
+    assert!(!truncated);
+    assert_eq!(output, "permission denied for read on probe.txt");
+    assert!(errors(h.events()).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Configuration and storage failures
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn duplicate_tool_names_are_rejected_before_any_provider_call() {
+    let (first, _) = mock_read_tool("dup", "a");
+    let (second, _) = mock_read_tool("dup", "b");
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("never"), done()])]).with_tools(vec![first, second]),
+    );
+
+    let error = h
+        .run("hello")
+        .await
+        .expect_err("duplicate tool names are a config error");
+    match error {
+        AgentError::Config(message) => {
+            assert!(
+                message.contains("duplicate tool name `dup`"),
+                "unexpected config error: {message}"
+            );
+        }
+        other => panic!("expected AgentError::Config, got {other:?}"),
+    }
+    assert_eq!(h.requests().len(), 0);
+    assert_eq!(h.provider.remaining_scripts(), 1);
+    assert!(
+        h.messages().is_empty(),
+        "no prompt is saved for a config error"
+    );
+    let events = h.events();
+    assert_eq!(event_tags(events), vec!["error", "turn_finished"]);
+    let reported = errors(events);
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].0, Some(h.session_id));
+    assert!(reported[0].2, "config errors are fatal");
+    assert!(
+        reported[0]
+            .1
+            .starts_with("invalid agent configuration: duplicate tool name `dup`"),
+        "unexpected error message: {}",
+        reported[0].1
+    );
+    assert_single_turn_finished(events, 0, TurnStopReason::Error);
+}
+
+#[tokio::test]
+async fn mismatched_tool_definition_name_is_rejected_before_any_provider_call() {
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("never"), done()])])
+            .with_tools(vec![Arc::new(MismatchedDefinitionTool) as Arc<dyn Tool>]),
+    );
+
+    let error = h
+        .run("hello")
+        .await
+        .expect_err("definition mismatch is a config error");
+    match error {
+        AgentError::Config(message) => {
+            assert!(
+                message.contains("tool `good_name`"),
+                "unexpected: {message}"
+            );
+            assert!(message.contains("`other_name`"), "unexpected: {message}");
+            assert!(message.contains("definition"), "unexpected: {message}");
+        }
+        other => panic!("expected AgentError::Config, got {other:?}"),
+    }
+    assert_eq!(h.requests().len(), 0);
+    assert!(h.messages().is_empty());
+    let events = h.events();
+    assert_eq!(event_tags(events), vec!["error", "turn_finished"]);
+    assert_single_turn_finished(events, 0, TurnStopReason::Error);
+}
+
+#[tokio::test]
+async fn message_store_failures_map_to_typed_errors_and_finish_the_turn_as_error() {
+    // Save failure: the user prompt cannot be persisted.
+    let mut save_failing = harness(
+        Options::new(vec![Script::ok(vec![text("never"), done()])]).with_store(Arc::new(
+            FailingStore {
+                fail_load: false,
+                fail_save: true,
+            },
+        )),
+    );
+    let error = save_failing
+        .run("hello")
+        .await
+        .expect_err("save failure returns Err");
+    match error {
+        AgentError::Storage(message) => assert_eq!(message, "save failed"),
+        other => panic!("expected AgentError::Storage, got {other:?}"),
+    }
+    assert_eq!(save_failing.requests().len(), 0);
+    let events = save_failing.events();
+    assert_eq!(event_tags(events), vec!["error", "turn_finished"]);
+    assert_eq!(
+        errors(events),
+        vec![(
+            Some(save_failing.session_id),
+            "message store error: save failed".to_owned(),
+            true
+        )]
+    );
+    assert_single_turn_finished(events, 0, TurnStopReason::Error);
+
+    // Load failure: history cannot be read.
+    let mut load_failing = harness(
+        Options::new(vec![Script::ok(vec![text("never"), done()])]).with_store(Arc::new(
+            FailingStore {
+                fail_load: true,
+                fail_save: false,
+            },
+        )),
+    );
+    let error = load_failing
+        .run("hello")
+        .await
+        .expect_err("load failure returns Err");
+    match error {
+        AgentError::Storage(message) => assert_eq!(message, "load failed"),
+        other => panic!("expected AgentError::Storage, got {other:?}"),
+    }
+    assert_eq!(load_failing.requests().len(), 0);
+    let events = load_failing.events();
+    assert_eq!(event_tags(events), vec!["error", "turn_finished"]);
+    assert_eq!(
+        errors(events),
+        vec![(
+            Some(load_failing.session_id),
+            "message store error: load failed".to_owned(),
+            true
+        )]
+    );
+    assert_single_turn_finished(events, 0, TurnStopReason::Error);
+}
+
+// ---------------------------------------------------------------------------
+// Thread-safety and trait-object checks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn agent_runner_and_config_are_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<AgentRunner>();
+    assert_send_sync::<AgentRunnerConfig>();
+    assert_send_sync::<InMemoryMessageStore>();
+    assert_send_sync::<TurnOutcome>();
+    assert_send_sync::<AgentError>();
+
+    // The ready-made trait companions are usable as `dyn` trait objects.
+    let _tracker: Arc<dyn FileTracker> = Arc::new(NoopFileTracker);
+    let _snapshots: Arc<dyn SnapshotManager> = Arc::new(NoopSnapshotManager);
+    let _requester: Arc<dyn PermissionRequester> = Arc::new(AllowAllPermissionRequester);
+
+    // `AgentRunnerConfig::new` wires required fields and the 50-step default.
+    let store: Arc<dyn MessageStore> = Arc::new(InMemoryMessageStore::new());
+    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(Vec::new()));
+    let config = AgentRunnerConfig::new(Uuid::new_v4(), provider, default_model(), "system", store);
+    assert_eq!(config.max_steps_per_turn, DEFAULT_MAX_STEPS_PER_TURN);
+    assert_eq!(config.max_steps_per_turn, 50);
+    assert_eq!(config.mode, AgentMode::Build);
+    assert_eq!(config.temperature, None);
+    assert_eq!(config.reasoning_effort, None);
+    assert_eq!(config.tool_output_dir, None);
+    assert!(config.lsp_client.is_none());
+    let runner = AgentRunner::new(config);
+    assert_eq!(runner.config().model.id, "test-model");
+    assert!(!runner.is_cancelled());
+    runner.cancel();
+    assert!(runner.is_cancelled());
+    assert!(runner.cancel_token().is_cancelled());
+}
