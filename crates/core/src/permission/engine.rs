@@ -1,6 +1,622 @@
-//! PermissionEngine implementation (owned by T1.C2).
+//! `PermissionEngine`: globset rule evaluation and a single FIFO `Ask` queue.
 //!
-//! Phase 0 freezes only the contract types in `permission.rs`. T1.C2 adds the
-//! concrete `PermissionEngine` here: globset rule evaluation, global-deny
-//! precedence, a single FIFO `Ask` prompt queue, `PermissionRequested` /
-//! `PermissionResolved` events, cancellation and `AllowAlways` persistence.
+//! [`PermissionEngine`] is the concrete [`PermissionRequester`] used by tools.
+//! It evaluates [`PermissionRule`]s in order and resolves `Ask` outcomes
+//! through one serialized prompt queue so UI modals never collide.
+//!
+//! # Rule evaluation semantics
+//!
+//! Rules are ordered, and callers/config loaders are expected to append project
+//! rules after global rules. [`PermissionEngine::evaluate`] applies them as
+//! follows:
+//!
+//! 1. **Global `Deny` is absolute.** If *any* matching rule has
+//!    [`PermissionScope::Global`] and [`PermissionEffect::Deny`], the result is
+//!    `Deny`, regardless of where that rule appears in the list and regardless
+//!    of any project `Allow`/`Ask` rule. A project rule can never weaken an
+//!    explicit global deny.
+//! 2. **Otherwise the last matching rule wins.** Rules are evaluated in order
+//!    and later entries override earlier ones. Because project rules are
+//!    appended after global rules, project rules override global defaults
+//!    (except for rule 1).
+//! 3. **No matching rule means `Ask`.**
+//!
+//! [`PermissionRule::pattern`] is compiled with `globset` (default options, so
+//! `*` and `?` also match `/`; use `**` for recursive path patterns) and is
+//! matched against the `\`-to-`/`-normalized target (shell command string,
+//! normalized path, URL, ...). Invalid patterns are rejected when the engine is
+//! constructed or a rule is added; evaluation never panics.
+//!
+//! # Request flow
+//!
+//! [`PermissionRequester::request`] evaluates the request's action and target:
+//!
+//! * `Allow` resolves `Ok(PermissionDecision::Allow)` immediately and publishes
+//!   no events.
+//! * `Deny` resolves `Ok(PermissionDecision::Deny)` immediately and publishes
+//!   no events. Tools turn this into `ToolError::PermissionDenied`.
+//! * `Ask` depends on the engine's [`PermissionMode`]:
+//!   * [`PermissionMode::Interactive`]: the request enters the FIFO prompt
+//!     queue. Only the request at the head of the queue is presented:
+//!     [`AgentEvent::PermissionRequested`] is published, then the future waits
+//!     for [`PermissionEngine::respond`]. Once answered, the engine publishes
+//!     [`AgentEvent::PermissionResolved`] and only then promotes the next
+//!     queued request. Auto-approve and non-interactive modes never publish
+//!     prompt events because no prompt is shown.
+//!   * [`PermissionMode::AutoApprove`] (`--yes`): resolves
+//!     `Ok(PermissionDecision::Allow)` without waiting.
+//!   * [`PermissionMode::NonInteractive`]: resolves `Ok(PermissionDecision::Deny)`
+//!     without waiting, so an unattended run never hangs.
+//!
+//! # Responder API
+//!
+//! Use [`PermissionEngine::respond`] with the `id` carried by the
+//! `PermissionRequested` event. It returns `true` only when the id belongs to
+//! the currently presented request and the decision was delivered; unknown,
+//! not-yet-presented, already-resolved and already-claimed requests return
+//! `false`.
+//!
+//! # Cancellation and drop safety
+//!
+//! Dropping a pending `request` future (for example when a tool call is
+//! cancelled) removes it from the queue: a request that was never presented
+//! produces no events, and a request that was already presented publishes
+//! `PermissionResolved { decision: Deny }` so event consumers can close the
+//! prompt before the next request is presented. An optional
+//! [`CancellationToken`] supplied through
+//! [`PermissionEngine::with_cancellation_token`] cancels queued or presented
+//! requests, which resolves their futures with [`PermissionError::Cancelled`]
+//! and follows the same cleanup path.
+//!
+//! # `AllowAlways`
+//!
+//! When a responder answers [`PermissionDecision::AllowAlways`], the engine
+//! appends a project-scoped `Allow` rule whose pattern matches exactly the
+//! approved target (glob metacharacters in the target are escaped). The
+//! approval is applied in memory before `PermissionResolved` is published, so
+//! later evaluations and requests for the same action/target resolve as `Allow`
+//! (unless an absolute global `Deny` applies). An optional [`ApprovalHook`]
+//! supplied through [`PermissionEngine::with_approval_hook`] is then invoked
+//! best-effort to persist the approval; hook errors are ignored, the in-memory
+//! rule remains effective, and the decision is still reported as `AllowAlways`.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use async_trait::async_trait;
+use globset::{Glob, GlobMatcher};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::event::{AgentEvent, EventBus};
+use crate::path_util::normalize_path;
+use crate::permission::{
+    PermissionAction, PermissionDecision, PermissionEffect, PermissionError, PermissionRequest,
+    PermissionRequester, PermissionRule, PermissionScope,
+};
+
+/// How the engine settles `Ask` outcomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PermissionMode {
+    /// Present prompts on the engine's [`EventBus`] and wait for
+    /// [`PermissionEngine::respond`].
+    Interactive,
+    /// `--yes`: treat every `Ask` as `Allow` without prompting or emitting
+    /// events. Explicit `Deny` rules still win.
+    AutoApprove,
+    /// Non-interactive runs: treat every `Ask` as `Deny` immediately, never
+    /// hang, and never emit prompt events.
+    NonInteractive,
+}
+
+/// Best-effort persistence hook invoked for [`PermissionDecision::AllowAlways`].
+///
+/// The closure receives the original [`PermissionRequest`] and the project-scoped
+/// [`PermissionRule`] that was appended to the engine's rules. The rule's
+/// `pattern` is the normalized target with glob metacharacters escaped, so it
+/// matches exactly the approved target. It is invoked after the in-memory rule
+/// is installed and after `PermissionResolved` is published, but before
+/// [`PermissionEngine::respond`] returns.
+///
+/// Hook failures are ignored (best effort): the in-memory rule remains in force
+/// and the decision is still reported as `AllowAlways`. Implementations are
+/// responsible for their own logging/diagnostics and should avoid blocking the
+/// caller for long. The hook runs without engine locks held, so calling
+/// [`PermissionEngine::evaluate`] from it is safe.
+pub type ApprovalHook =
+    Arc<dyn Fn(&PermissionRequest, &PermissionRule) -> Result<(), PermissionError> + Send + Sync>;
+
+/// A [`PermissionRule`] with its compiled `globset` matcher.
+#[derive(Debug, Clone)]
+struct CompiledRule {
+    rule: PermissionRule,
+    matcher: GlobMatcher,
+}
+
+impl CompiledRule {
+    fn compile(rule: PermissionRule) -> Result<Self, PermissionError> {
+        let matcher = compile_pattern(&rule.pattern)?;
+        Ok(Self { rule, matcher })
+    }
+}
+
+/// A prompt waiting for its turn in the FIFO queue.
+struct QueuedPrompt {
+    request: PermissionRequest,
+    sender: oneshot::Sender<PermissionDecision>,
+}
+
+/// The prompt currently presented to responders.
+struct ActivePrompt {
+    request: PermissionRequest,
+    /// `None` once a responder has claimed the prompt by taking the sender.
+    sender: Option<oneshot::Sender<PermissionDecision>>,
+    /// `true` while a responder owns finalization of this prompt.
+    claimed: bool,
+}
+
+#[derive(Default)]
+struct QueueState {
+    waiting: VecDeque<QueuedPrompt>,
+    active: Option<ActivePrompt>,
+}
+
+/// Shared engine state that outlives borrowed `&self` in pending-request guards.
+struct EngineState {
+    rules: RwLock<Vec<CompiledRule>>,
+    queue: Mutex<QueueState>,
+    events: EventBus,
+}
+
+impl EngineState {
+    fn lock_queue(&self) -> MutexGuard<'_, QueueState> {
+        // A panic while the queue is locked would poison the mutex. Recover the
+        // inner value rather than panicking a second time in a Drop guard.
+        match self.queue.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn rules_read(&self) -> RwLockReadGuard<'_, Vec<CompiledRule>> {
+        match self.rules.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn rules_write(&self) -> RwLockWriteGuard<'_, Vec<CompiledRule>> {
+        match self.rules.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Present the next waiting request if no prompt is active and prompts are
+    /// still allowed.
+    ///
+    /// Must be called with the queue lock held. The active slot is populated
+    /// before `PermissionRequested` is published so a subscriber that reacts
+    /// immediately can already answer the prompt. When `allow_promotion` is
+    /// `false` (the cancellation token has fired) waiting requests are not
+    /// presented; their own futures observe the cancellation and remove
+    /// themselves from the queue.
+    fn promote_next_locked(&self, queue: &mut QueueState, allow_promotion: bool) {
+        if queue.active.is_some() || !allow_promotion {
+            return;
+        }
+        let Some(queued) = queue.waiting.pop_front() else {
+            return;
+        };
+        let request_for_event = queued.request.clone();
+        queue.active = Some(ActivePrompt {
+            request: queued.request,
+            sender: Some(queued.sender),
+            claimed: false,
+        });
+        self.events.publish(AgentEvent::PermissionRequested {
+            request: request_for_event,
+        });
+    }
+
+    /// Clean up a request whose future was dropped or cancelled.
+    ///
+    /// A queued prompt that was never presented is removed silently. A presented
+    /// prompt that no responder has claimed is withdrawn with a
+    /// `PermissionResolved { decision: Deny }` event so prompt observers do not
+    /// keep a modal open, and the next queued prompt is presented. If a
+    /// responder already claimed the prompt, that responder owns finalization
+    /// and this is a no-op.
+    fn abandon(&self, request_id: Uuid, allow_promotion: bool) {
+        let mut queue = self.lock_queue();
+        if let Some(position) = queue
+            .waiting
+            .iter()
+            .position(|queued| queued.request.id == request_id)
+        {
+            queue.waiting.remove(position);
+            return;
+        }
+        let is_active = queue
+            .active
+            .as_ref()
+            .is_some_and(|active| active.request.id == request_id);
+        if !is_active {
+            return;
+        }
+        let claimed = queue.active.as_ref().is_some_and(|active| active.claimed);
+        if claimed {
+            return;
+        }
+        queue.active = None;
+        self.events.publish(AgentEvent::PermissionResolved {
+            request_id,
+            decision: PermissionDecision::Deny,
+        });
+        self.promote_next_locked(&mut queue, allow_promotion);
+    }
+}
+
+/// Drop guard that withdraws a pending interactive request when its future is
+/// cancelled or dropped before a decision is delivered.
+struct PendingGuard {
+    state: Arc<EngineState>,
+    request_id: Uuid,
+    cancel: Option<CancellationToken>,
+    armed: bool,
+}
+
+impl PendingGuard {
+    fn new(state: Arc<EngineState>, request_id: Uuid, cancel: Option<CancellationToken>) -> Self {
+        Self {
+            state,
+            request_id,
+            cancel,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let cancelled = self
+                .cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled);
+            self.state.abandon(self.request_id, !cancelled);
+        }
+    }
+}
+
+/// Globset-backed permission engine with a single FIFO `Ask` prompt queue.
+///
+/// See the [module documentation](self) for evaluation precedence, request flow,
+/// responder usage, cancellation semantics and `AllowAlways` handling.
+pub struct PermissionEngine {
+    mode: PermissionMode,
+    cancel: Option<CancellationToken>,
+    approval_hook: Option<ApprovalHook>,
+    state: Arc<EngineState>,
+}
+
+impl fmt::Debug for PermissionEngine {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PermissionEngine")
+            .field("mode", &self.mode)
+            .field("rules", &self.rules())
+            .field("cancellable", &self.cancel.is_some())
+            .field("has_approval_hook", &self.approval_hook.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PermissionEngine {
+    /// Build an engine from ordered rules and a prompt mode.
+    ///
+    /// Rules are evaluated in the order given; append project rules after
+    /// global rules. Patterns are compiled eagerly, so an invalid glob returns
+    /// [`PermissionError::Other`] instead of panicking later.
+    pub fn new(
+        events: EventBus,
+        rules: impl IntoIterator<Item = PermissionRule>,
+        mode: PermissionMode,
+    ) -> Result<Self, PermissionError> {
+        let mut compiled = Vec::new();
+        for rule in rules {
+            compiled.push(CompiledRule::compile(rule)?);
+        }
+        Ok(Self {
+            mode,
+            cancel: None,
+            approval_hook: None,
+            state: Arc::new(EngineState {
+                rules: RwLock::new(compiled),
+                queue: Mutex::new(QueueState::default()),
+                events,
+            }),
+        })
+    }
+
+    /// Install a best-effort persistence hook for `AllowAlways` decisions.
+    pub fn with_approval_hook(mut self, hook: ApprovalHook) -> Self {
+        self.approval_hook = Some(hook);
+        self
+    }
+
+    /// Cancel queued and presented interactive requests when `token` fires.
+    ///
+    /// Cancelled requests resolve with [`PermissionError::Cancelled`] and are
+    /// removed from the FIFO queue like any other dropped future.
+    pub fn with_cancellation_token(mut self, token: CancellationToken) -> Self {
+        self.cancel = Some(token);
+        self
+    }
+
+    /// The mode this engine was constructed with.
+    pub fn mode(&self) -> PermissionMode {
+        self.mode
+    }
+
+    /// Evaluate `action` against `target` using the engine's current rules.
+    ///
+    /// The target is normalized to `/` separators before matching. The
+    /// returned effect is the one the engine would use to resolve a request:
+    /// any matching global `Deny` wins, otherwise the last matching rule wins,
+    /// otherwise [`PermissionEffect::Ask`]. See the [module documentation](self)
+    /// for the full precedence contract.
+    pub fn evaluate(&self, action: PermissionAction, target: &str) -> PermissionEffect {
+        let normalized = normalize_target(target);
+        evaluate_rules(&self.state.rules_read(), action, &normalized)
+    }
+
+    /// Snapshot of the engine's current rules in evaluation order, including
+    /// project `Allow` rules appended by `AllowAlways` decisions.
+    pub fn rules(&self) -> Vec<PermissionRule> {
+        self.state
+            .rules_read()
+            .iter()
+            .map(|compiled| compiled.rule.clone())
+            .collect()
+    }
+
+    /// Append a rule at the end of the evaluation order.
+    ///
+    /// Rules added later override earlier rules, except that a matching global
+    /// `Deny` always wins. Returns [`PermissionError::Other`] when the pattern
+    /// is not a valid glob.
+    pub fn add_rule(&self, rule: PermissionRule) -> Result<(), PermissionError> {
+        let compiled = CompiledRule::compile(rule)?;
+        self.state.rules_write().push(compiled);
+        Ok(())
+    }
+
+    /// Answer the currently presented prompt.
+    ///
+    /// Returns `true` when `request_id` names the presented request and
+    /// `decision` was delivered to the waiting [`PermissionRequester::request`]
+    /// future. Returns `false` for unknown ids, requests that are still queued
+    /// behind another prompt, requests that were already resolved or abandoned,
+    /// and duplicate answers to the same prompt.
+    ///
+    /// On success, an [`PermissionDecision::AllowAlways`] decision first
+    /// installs the in-memory project `Allow` rule; the engine then publishes
+    /// [`AgentEvent::PermissionResolved`] and promotes the next queued prompt,
+    /// and finally invokes the optional persistence hook best-effort before
+    /// returning. `AllowAlways` rules are therefore in force before
+    /// `PermissionResolved` is published.
+    pub async fn respond(&self, request_id: Uuid, decision: PermissionDecision) -> bool {
+        let claimed = {
+            let mut queue = self.state.lock_queue();
+            match queue.active.as_mut() {
+                Some(active) if active.request.id == request_id && !active.claimed => {
+                    let Some(sender) = active.sender.take() else {
+                        return false;
+                    };
+                    active.claimed = true;
+                    Some((sender, active.request.clone()))
+                }
+                _ => None,
+            }
+        };
+        let Some((sender, request)) = claimed else {
+            return false;
+        };
+
+        if sender.send(decision).is_err() {
+            // The waiting future (and its receiver) is gone. Finalize as a
+            // withdrawn prompt so the queue can move on, and report that the
+            // decision was not delivered.
+            self.finalize_claimed(request_id, PermissionDecision::Deny);
+            return false;
+        }
+
+        let mut approval: Option<PermissionRule> = None;
+        if decision == PermissionDecision::AllowAlways {
+            approval = self.install_allow_always_rule(&request);
+        }
+
+        self.finalize_claimed(request_id, decision);
+
+        if let (Some(rule), Some(hook)) = (approval, &self.approval_hook) {
+            // Best-effort persistence: a failing hook must not undo the
+            // in-memory approval or the delivered decision.
+            let _ = hook(&request, &rule);
+        }
+        true
+    }
+
+    /// Clear the active prompt, publish `PermissionResolved` and promote the
+    /// next queued prompt. Only the responder that claimed `request_id` calls
+    /// this.
+    fn finalize_claimed(&self, request_id: Uuid, decision: PermissionDecision) {
+        let mut queue = self.state.lock_queue();
+        let is_ours = queue
+            .active
+            .as_ref()
+            .is_some_and(|active| active.request.id == request_id && active.claimed);
+        if !is_ours {
+            return;
+        }
+        queue.active = None;
+        self.state.events.publish(AgentEvent::PermissionResolved {
+            request_id,
+            decision,
+        });
+        self.state
+            .promote_next_locked(&mut queue, !self.is_cancelled());
+    }
+
+    /// Whether the optional cancellation token has fired.
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+
+    /// Append a project `Allow` rule that matches exactly the normalized target.
+    fn install_allow_always_rule(&self, request: &PermissionRequest) -> Option<PermissionRule> {
+        let normalized = normalize_target(&request.target);
+        let rule = PermissionRule {
+            action: request.action,
+            pattern: escape_glob_literal(&normalized),
+            effect: PermissionEffect::Allow,
+            scope: PermissionScope::Project,
+        };
+        let compiled = match CompiledRule::compile(rule.clone()) {
+            Ok(compiled) => compiled,
+            // Escaping produces a valid glob for every input; if globset ever
+            // rejects it, leave the rules untouched instead of panicking.
+            Err(_) => return None,
+        };
+        self.state.rules_write().push(compiled);
+        Some(rule)
+    }
+
+    async fn enqueue_and_wait(
+        &self,
+        request: PermissionRequest,
+    ) -> Result<PermissionDecision, PermissionError> {
+        if self.is_cancelled() {
+            return Err(PermissionError::Cancelled);
+        }
+        let request_id = request.id;
+        let (sender, mut receiver) = oneshot::channel::<PermissionDecision>();
+        {
+            let mut queue = self.state.lock_queue();
+            let duplicate = queue
+                .active
+                .as_ref()
+                .is_some_and(|active| active.request.id == request_id)
+                || queue
+                    .waiting
+                    .iter()
+                    .any(|queued| queued.request.id == request_id);
+            if duplicate {
+                return Err(PermissionError::Other(format!(
+                    "duplicate permission request id {request_id}"
+                )));
+            }
+            queue.waiting.push_back(QueuedPrompt { request, sender });
+            self.state.promote_next_locked(&mut queue, true);
+        }
+
+        // From here on the guard removes this request from the queue if the
+        // future is dropped before a decision is delivered.
+        let mut guard = PendingGuard::new(Arc::clone(&self.state), request_id, self.cancel.clone());
+        let outcome = match &self.cancel {
+            Some(token) => {
+                tokio::select! {
+                    biased;
+                    () = token.cancelled() => Err(PermissionError::Cancelled),
+                    received = &mut receiver => received.map_err(|_| PermissionError::Cancelled),
+                }
+            }
+            None => receiver.await.map_err(|_| PermissionError::Cancelled),
+        };
+        if outcome.is_ok() {
+            guard.disarm();
+        }
+        outcome
+    }
+}
+
+#[async_trait]
+impl PermissionRequester for PermissionEngine {
+    async fn request(
+        &self,
+        request: PermissionRequest,
+    ) -> Result<PermissionDecision, PermissionError> {
+        match self.evaluate(request.action, &request.target) {
+            PermissionEffect::Allow => Ok(PermissionDecision::Allow),
+            PermissionEffect::Deny => Ok(PermissionDecision::Deny),
+            PermissionEffect::Ask => match self.mode {
+                PermissionMode::Interactive => self.enqueue_and_wait(request).await,
+                PermissionMode::AutoApprove => Ok(PermissionDecision::Allow),
+                PermissionMode::NonInteractive => Ok(PermissionDecision::Deny),
+            },
+        }
+    }
+}
+
+fn compile_pattern(pattern: &str) -> Result<GlobMatcher, PermissionError> {
+    Glob::new(pattern)
+        .map(|glob| glob.compile_matcher())
+        .map_err(|error| {
+            PermissionError::Other(format!("invalid permission pattern `{pattern}`: {error}"))
+        })
+}
+
+/// Normalize a permission target for matching: `\` becomes `/` on every OS.
+fn normalize_target(target: &str) -> String {
+    normalize_path(Path::new(target))
+}
+
+/// Evaluate already-compiled rules against a normalized target.
+fn evaluate_rules(
+    rules: &[CompiledRule],
+    action: PermissionAction,
+    normalized_target: &str,
+) -> PermissionEffect {
+    let mut last_match: Option<PermissionEffect> = None;
+    for compiled in rules {
+        if compiled.rule.action != action || !compiled.matcher.is_match(normalized_target) {
+            continue;
+        }
+        if compiled.rule.scope == PermissionScope::Global
+            && compiled.rule.effect == PermissionEffect::Deny
+        {
+            return PermissionEffect::Deny;
+        }
+        last_match = Some(compiled.rule.effect);
+    }
+    last_match.unwrap_or(PermissionEffect::Ask)
+}
+
+/// Escape glob metacharacters so `target` is matched literally.
+///
+/// Metacharacters are wrapped in single-character classes (`*` becomes `[*]`),
+/// which works with `globset` default options on every platform. Targets are
+/// normalized before escaping, so `\` never appears in the result.
+fn escape_glob_literal(target: &str) -> String {
+    let mut escaped = String::with_capacity(target.len() + 8);
+    for character in target.chars() {
+        match character {
+            '*' | '?' | '[' | ']' | '{' | '}' => {
+                escaped.push('[');
+                escaped.push(character);
+                escaped.push(']');
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
