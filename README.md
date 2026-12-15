@@ -110,6 +110,8 @@ Grab the latest installer from [GitHub Releases](https://github.com/iant4093/Tru
 
 The macOS app is ad-hoc signed, not Apple-notarized: on first launch, right-click TruongCode → **Open** (or allow it under **System Settings → Privacy & Security → Open Anyway**). The Windows installer is not Authenticode-signed, so SmartScreen may ask you to confirm via **More info → Run anyway**. Every release ships `SHA256SUMS`, and the desktop app can check the signed release feed and install later releases in place.
 
+**Desktop first run.** The workbench shares the CLI's config and auth. Give it a provider key — easiest with `opencode-rs auth set anthropic` (or set `ANTHROPIC_API_KEY` when launching from a shell) — and a default model in the workspace's `opencode.toml` (`default_model = "claude-sonnet-4-5"`) or in `~/.config/opencode-rs/config.toml`. If something is missing, the setup screen names it and retries in place without restarting.
+
 Requirements for building from source: **Rust 1.94 or newer** (CI pins 1.94.0), Git, a C toolchain (bundled SQLite), and **Node 22+** for the desktop app.
 
 **CLI + terminal UI**
