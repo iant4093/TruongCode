@@ -1220,6 +1220,17 @@
 }
 
 /* ---------------------------------------------------------------- markdown -- */
+/* In-progress assistant prose: plain text until the block completes, then the
+   sanitized MarkdownView renders the final answer once (no per-token re-parse). */
+.md-streaming {
+  min-width: 0;
+  color: var(--text-primary);
+  font-size: 13.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .md-body {
   min-width: 0;
   color: var(--text-primary);

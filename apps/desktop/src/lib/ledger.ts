@@ -248,6 +248,21 @@ export function turnHasTool(turns: readonly TurnView[], callId: string | null): 
   return turns.some((turn) => turn.tools.some((tool) => tool.callId === callId));
 }
 
+/**
+ * The selected tool call id when it belongs to this turn, otherwise `null`.
+ * `TurnCard` is memoized: passing the id only to its owning card keeps the
+ * other completed cards from re-rendering when the inspector selection changes.
+ */
+export function turnSelectedCallId(
+  turn: Pick<TurnView, 'tools'>,
+  callId: string | null,
+): string | null {
+  if (callId === null) {
+    return null;
+  }
+  return turn.tools.some((tool) => tool.callId === callId) ? callId : null;
+}
+
 /** Summed usage across every turn (header telemetry). */
 export function totalUsage(turns: readonly TurnView[]): TokenTotalsView {
   let totals = emptyTotals();

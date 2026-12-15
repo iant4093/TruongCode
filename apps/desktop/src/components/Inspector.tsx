@@ -1,7 +1,7 @@
 // Template slide-over inspector drawer. Shows the selected tool call (status,
 // duration, target summary, arguments, output and unified diff) followed by
 // the working plan, LSP diagnostics and workspace warnings.
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -92,7 +92,7 @@ export interface InspectorProps {
   onClose: () => void;
 }
 
-export function Inspector({ open, tool, todos, warnings, diagnostics, onClose }: InspectorProps) {
+function InspectorImpl({ open, tool, todos, warnings, diagnostics, onClose }: InspectorProps) {
   const [tab, setTab] = useState<InspectorTab>('output');
   const trackedCallId = useRef<string | null>(null);
   const trackedHadDiff = useRef(false);
@@ -358,3 +358,7 @@ export function Inspector({ open, tool, todos, warnings, diagnostics, onClose }:
     </div>
   );
 }
+
+/** Memoized: streaming text deltas do not change the inspector inputs. */
+export const Inspector = memo(InspectorImpl);
+Inspector.displayName = 'Inspector';

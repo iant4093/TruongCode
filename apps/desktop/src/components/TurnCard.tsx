@@ -2,7 +2,12 @@
 // response, tool strips, reasoning disclosure, a collapsed Markdown compaction
 // disclosure, response-level Copy, stop notices and usage. Mirrors the
 // TruongPhoto/TruongPaper chat layout conventions.
-import { useEffect, useMemo, useRef, useState } from 'react';
+//
+// Performance: the component is memoized and only the in-progress streaming
+// text tail renders as plain text (no marked + DOMPurify per token). Every
+// completed block renders through the sanitized MarkdownView exactly once, and
+// the final assistant answer is full Markdown as soon as the turn completes.
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronRight, Copy, Minimize2, X } from 'lucide-react';
 import { copyToClipboard } from '../lib/clipboard';
 import type { TurnView } from '../lib/ledger';
@@ -30,7 +35,16 @@ function ReasoningBlock({ text }: { text: string }) {
   );
 }
 
-export function TurnCard({
+/**
+ * In-progress streaming prose: a cheap plain-text tail with newlines preserved.
+ * Once the turn finishes (or another block/tool follows), the block switches to
+ * `MarkdownView`, so final answers are always fully rendered Markdown.
+ */
+function StreamingText({ text }: { text: string }) {
+  return <div className="md-streaming">{text}</div>;
+}
+
+function TurnCardImpl({
   turn,
   selectedCallId,
   onSelectTool,
@@ -49,9 +63,17 @@ export function TurnCard({
     turn.usage.inputTokens > 0 ||
     turn.usage.outputTokens > 0 ||
     turn.usage.costUsd > 0;
+  // Only the trailing text block of a still-streaming turn is in progress;
+  // earlier text blocks (before a tool/compaction/another message) are final
+  // and keep their MarkdownView while the turn streams on.
+  const lastFeedItem = feed[feed.length - 1];
+  const streamingTailId =
+    streaming && lastFeedItem?.kind === 'block' && lastFeedItem.block.kind === 'text'
+      ? lastFeedItem.block.id
+      : null;
   // Response-level copy: assistant prose only (reasoning, compaction summaries
   // and tool output stay out). No text → the action is not rendered.
-  const copyText = turnCopyText(turn);
+  const copyText = useMemo(() => turnCopyText(turn), [turn]);
   const canCopy = copyText.length > 0;
   const [copyState, setCopyState] = useState<CopyState>('idle');
   const copyTimer = useRef<number | null>(null);
@@ -159,6 +181,8 @@ export function TurnCard({
                           <MarkdownView text={item.block.summary} />
                         </div>
                       </details>
+                    ) : item.block.id === streamingTailId ? (
+                      <StreamingText key={item.block.id} text={item.block.text} />
                     ) : (
                       <MarkdownView key={item.block.id} text={item.block.text} />
                     )
@@ -249,3 +273,7 @@ export function TurnCard({
     </article>
   );
 }
+
+/** Memoized: completed turns keep their identity across streaming deltas. */
+export const TurnCard = memo(TurnCardImpl);
+TurnCard.displayName = 'TurnCard';

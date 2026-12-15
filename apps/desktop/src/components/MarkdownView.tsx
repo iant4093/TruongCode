@@ -67,3 +67,4 @@ const MarkdownViewImpl: FC<{ text: string }> = ({ text }) => {
 };
 
 export const MarkdownView = memo(MarkdownViewImpl);
+MarkdownView.displayName = 'MarkdownView';
