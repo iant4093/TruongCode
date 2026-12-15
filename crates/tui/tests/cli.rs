@@ -39,8 +39,10 @@ use opencode_storage::snapshots::GitSnapshotManager;
 use opencode_tui::cli::{
     AuthArgs, AuthCommand, Cli, CliMode, Command as CliCommand, RunArgs, SessionsArgs, UndoArgs,
 };
+use opencode_tui::model_prompt::{optimize_system_prompt, META_ADDENDUM, MUSE_EMBER_ADDENDUM};
 use opencode_tui::runtime::{
-    canonicalize_workspace, exit_code_for, PermissionTracker, Runtime, RuntimeOptions,
+    canonicalize_workspace, compose_system_prompt, exit_code_for, PermissionTracker, Runtime,
+    RuntimeOptions,
 };
 
 use support::{MockCassetteServer, RecordedRequest};
@@ -186,6 +188,31 @@ impl TestEnv {
              output_cost_per_mtok = 1.0\n"
         );
         std::fs::write(&self.models_path, catalog).expect("write custom models.toml");
+    }
+
+    /// Extend the custom catalog written by [`TestEnv::write_models`] with one
+    /// extra model id on the Anthropic provider (used to exercise model-aware
+    /// system prompt optimization over the mock SSE server).
+    fn write_models_with_extra_anthropic_model(&self, base_url: &str, model_id: &str) {
+        self.write_models(base_url);
+        let mut catalog =
+            std::fs::read_to_string(&self.models_path).expect("read custom models.toml");
+        if !catalog.ends_with('\n') {
+            catalog.push('\n');
+        }
+        catalog.push_str(&format!(
+            "\n[[models]]\n\
+             id = \"{model_id}\"\n\
+             provider = \"anthropic\"\n\
+             context_window = 200000\n\
+             max_output = 16384\n\
+             supports_thinking = false\n\
+             supports_caching = false\n\
+             input_cost_per_mtok = 1.0\n\
+             output_cost_per_mtok = 2.0\n"
+        ));
+        std::fs::write(&self.models_path, catalog)
+            .expect("write custom models.toml with extra model");
     }
 
     /// Write the project `opencode.toml`: test models, read/bash allow and the
@@ -1753,6 +1780,93 @@ async fn run_plan_mode_with_model_override_is_read_only() {
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].mode, AgentMode::Plan);
     assert_eq!(sessions[0].model_id, CHEAP_MODEL);
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 10b. Model-aware system prompt reaches the provider request (Muse Ember)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_with_muse_ember_sends_the_optimized_system_prompt() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_workspace_file("greeting.txt", ORIGINAL_GREETING);
+    env.write_workspace_file("AGENTS.md", &format!("{AGENTS_INSTRUCTIONS}\n"));
+    let server = MockCassetteServer::start(one_turn_cassette(&env)).await;
+    env.write_models_with_extra_anthropic_model(server.base_url(), "muse-ember-1.1");
+
+    let output = env
+        .run_cli(
+            &[
+                "run",
+                FIRST_PROMPT,
+                "--model",
+                "muse-ember-1.1",
+                "--yes",
+                "--json",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 0, "run --model muse-ember-1.1 --yes --json");
+    let events = parse_events(&stdout_of(&output));
+    match &events[0] {
+        AgentEvent::SessionCreated { model_id, .. } => {
+            assert_eq!(model_id, "muse-ember-1.1", "--model selects the Muse model");
+        }
+        other => panic!("first event must be SessionCreated, got {other:?}"),
+    }
+
+    let expected_instructions = format!(
+        "Instructions from: {}\n{}",
+        env.workspace.join("AGENTS.md").display(),
+        AGENTS_INSTRUCTIONS
+    );
+    let optimized_base = optimize_system_prompt(BUNDLED_SYSTEM_PROMPT, "muse-ember-1.1");
+    let expected_system = compose_system_prompt(&optimized_base, &expected_instructions);
+    let requests = server.recorded_requests();
+    assert!(
+        requests.len() >= 4,
+        "expected the four turn requests, got {}",
+        requests.len()
+    );
+    for request in requests.iter().take(4) {
+        let body = request.json();
+        assert_eq!(body["model"], "muse-ember-1.1");
+        let system = body["system"][0]["text"]
+            .as_str()
+            .expect("system prompt text");
+        assert_eq!(
+            system, expected_system,
+            "the provider request must carry the model-optimized prompt with AGENTS.md after the addenda"
+        );
+        assert_eq!(
+            system.matches(MUSE_EMBER_ADDENDUM.trim()).count(),
+            1,
+            "the Ember addendum must be sent exactly once"
+        );
+        assert_eq!(
+            system.matches(META_ADDENDUM.trim()).count(),
+            1,
+            "the Meta addendum must be sent exactly once"
+        );
+        let ember_position = system
+            .find(MUSE_EMBER_ADDENDUM.trim())
+            .expect("Ember addendum in the request");
+        let meta_position = system
+            .find(META_ADDENDUM.trim())
+            .expect("Meta addendum in the request");
+        let instructions_position = system
+            .find(&expected_instructions)
+            .expect("AGENTS.md instructions in the request");
+        assert!(
+            ember_position < meta_position && meta_position < instructions_position,
+            "order must be Ember addendum, Meta addendum, AGENTS.md instructions"
+        );
+    }
+    assert_eq!(server.remaining_turns(), 0);
     server.shutdown().await;
 }
 
