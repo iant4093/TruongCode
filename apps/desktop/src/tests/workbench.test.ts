@@ -1,0 +1,976 @@
+import { describe, expect, it } from 'vitest';
+import type { AgentEvent, PermissionRequest, TodoItem } from '../contract';
+import {
+  addNotice,
+  adoptSentSession,
+  applyAgentEvent,
+  beginOptimisticTurn,
+  commandFailed,
+  dismissAlert,
+  dismissLedgerNotice,
+  dismissPermission,
+  initialState,
+  pushAlert,
+  pushLedgerNotice,
+  rollbackOptimisticTurn,
+  selectTool,
+  selectedTool,
+  setCancelling,
+  setMode,
+  stateFromSessionDetail,
+  stateFromSnapshot,
+  streamingLabel,
+  type WorkbenchState,
+} from '../lib/workbench';
+import type { ToolStepView } from '../lib/ledger';
+import {
+  CHILD_SESSION_ID,
+  MESSAGE_ID,
+  MESSAGE_ID_2,
+  NOW,
+  SESSION_ID,
+  SESSION_ID_2,
+  assistantMessage,
+  model,
+  session,
+  snapshot,
+  stepMetaPart,
+  textPart,
+  toolCallPart,
+  toolMessage,
+  toolResultPart,
+  userMessage,
+} from './fixtures';
+
+const DIFF = ['--- a/src/lib.rs', '+++ b/src/lib.rs', '@@ -1 +1 @@', '-old', '+new', ''].join('\n');
+
+const USAGE = {
+  input_tokens: 100,
+  output_tokens: 20,
+  cache_read_tokens: 10,
+  cache_write_tokens: 5,
+};
+
+function baseState(): WorkbenchState {
+  return stateFromSnapshot(
+    snapshot({ messages: [], sessions: [session()], session: session() }),
+    undefined,
+    { fresh: true },
+  );
+}
+
+function apply(
+  state: WorkbenchState,
+  event: AgentEvent,
+  now: number = NOW,
+): WorkbenchState {
+  return applyAgentEvent(state, event, now);
+}
+
+function textDelta(delta: string, messageId = MESSAGE_ID, sessionId = SESSION_ID): AgentEvent {
+  return { type: 'text_delta', session_id: sessionId, message_id: messageId, delta };
+}
+
+function reasoningDelta(delta: string, messageId = MESSAGE_ID, sessionId = SESSION_ID): AgentEvent {
+  return { type: 'reasoning_delta', session_id: sessionId, message_id: messageId, delta };
+}
+
+function started(
+  callId: string,
+  name: string,
+  args: unknown,
+  messageId = MESSAGE_ID,
+  sessionId = SESSION_ID,
+): AgentEvent {
+  return {
+    type: 'tool_call_started',
+    session_id: sessionId,
+    message_id: messageId,
+    call_id: callId,
+    name,
+    arguments: args,
+  };
+}
+
+function completed(
+  callId: string,
+  name: string,
+  output: string,
+  options: { isError?: boolean; truncated?: boolean; diff?: string; messageId?: string } = {},
+): AgentEvent {
+  return {
+    type: 'tool_call_completed',
+    session_id: SESSION_ID,
+    message_id: options.messageId ?? MESSAGE_ID,
+    call_id: callId,
+    name,
+    output,
+    is_error: options.isError ?? false,
+    truncated: options.truncated ?? false,
+    ...(options.diff === undefined ? {} : { diff: options.diff }),
+  };
+}
+
+function stepFinished(step: number, usage = USAGE, cost = 0.01, messageId = MESSAGE_ID): AgentEvent {
+  return {
+    type: 'step_finished',
+    session_id: SESSION_ID,
+    message_id: messageId,
+    step,
+    model_id: 'claude-sonnet-4-5',
+    usage,
+    cost_usd: cost,
+  };
+}
+
+function finished(reason: 'completed' | 'max_steps' | 'cancelled' | 'error', steps = 1): AgentEvent {
+  return { type: 'turn_finished', session_id: SESSION_ID, steps, reason };
+}
+
+function permission(overrides: Partial<PermissionRequest> = {}): PermissionRequest {
+  return {
+    id: 'req-1',
+    session_id: SESSION_ID,
+    action: 'shell',
+    target: 'cargo test --workspace',
+    description: 'Run the test suite',
+    ...overrides,
+  };
+}
+
+describe('optimistic send lifecycle', () => {
+  it('adds a streaming request card and marks the workbench busy', () => {
+    const state = beginOptimisticTurn(baseState(), 'Fix the failing test', NOW);
+    expect(state.busy).toBe(true);
+    expect(state.cancelling).toBe(false);
+    expect(state.turns).toHaveLength(1);
+    expect(state.turns[0]).toMatchObject({
+      status: 'streaming',
+      request: { id: null, text: 'Fix the failing test', createdAt: NOW },
+      blocks: [],
+      tools: [],
+    });
+    expect(state.streamingTurnId).toBe(state.turns[0].id);
+  });
+
+  it('rolls back an optimistic turn when send_prompt rejects', () => {
+    const sending = beginOptimisticTurn(baseState(), 'Nope', NOW);
+    const rolledBack = rollbackOptimisticTurn(sending, sending.turns[0].id);
+    expect(rolledBack.turns).toEqual([]);
+    expect(rolledBack.busy).toBe(false);
+    expect(rolledBack.streamingTurnId).toBeNull();
+  });
+
+  it('adopts the session returned by send_prompt only when none is active', () => {
+    const empty = initialState();
+    const adopted = adoptSentSession(empty, SESSION_ID, NOW);
+    expect(adopted.activeSessionId).toBe(SESSION_ID);
+    expect(adopted.activeSession).toMatchObject({
+      id: SESSION_ID,
+      title: '',
+      mode: 'build',
+      model_id: '',
+    });
+    expect(adopted.sessions.map((entry) => entry.id)).toEqual([SESSION_ID]);
+
+    const switched = adoptSentSession(
+      stateFromSnapshot(snapshot({ session: session({ id: SESSION_ID_2 }), sessions: [session({ id: SESSION_ID_2 })] })),
+      SESSION_ID,
+    );
+    expect(switched.activeSessionId).toBe(SESSION_ID_2);
+  });
+});
+
+describe('session_created / session_updated events', () => {
+  it('adds and adopts a top-level session created on demand', () => {
+    const empty = stateFromSnapshot(snapshot({ session: null, sessions: [] }));
+    const state = apply(empty, {
+      type: 'session_created',
+      session_id: SESSION_ID,
+      parent_id: null,
+      title: '',
+      workspace_path: '/work/demo',
+      mode: 'plan',
+      model_id: 'claude-haiku-4-5',
+      created_at: NOW,
+    });
+    expect(state.activeSessionId).toBe(SESSION_ID);
+    expect(state.activeSession).toMatchObject({ id: SESSION_ID, mode: 'plan' });
+    expect(state.mode).toBe('plan');
+    expect(state.modelId).toBe('claude-haiku-4-5');
+    expect(state.sessions.map((entry) => entry.id)).toEqual([SESSION_ID]);
+  });
+
+  it('lists subagent child sessions nested under their parent without switching to them', () => {
+    let state = baseState();
+    state = apply(state, {
+      type: 'session_created',
+      session_id: CHILD_SESSION_ID,
+      parent_id: SESSION_ID,
+      title: '',
+      workspace_path: '/work/demo',
+      mode: 'explore',
+      model_id: 'claude-sonnet-4-5',
+      created_at: NOW,
+    });
+    expect(state.activeSessionId).toBe(SESSION_ID);
+    expect(state.mode).toBe('build');
+    // Newest-first storage order puts the freshly created child first; the
+    // rail nests it under its parent with `layoutSessions`.
+    expect(state.sessions.map((entry) => [entry.id, entry.parent_id, entry.mode])).toEqual([
+      [CHILD_SESSION_ID, SESSION_ID, 'explore'],
+      [SESSION_ID, null, 'build'],
+    ]);
+    // Child events must not leak into the active transcript.
+    state = apply(state, textDelta('child private thought', MESSAGE_ID, CHILD_SESSION_ID));
+    expect(state.turns).toEqual([]);
+  });
+
+  it('updates titles live from session_updated and moves the thread to the top', () => {
+    let state = stateFromSnapshot(
+      snapshot({
+        session: session({ id: SESSION_ID, updated_at: 1_000 }),
+        sessions: [
+          session({ id: SESSION_ID, updated_at: 1_000, title: '' }),
+          session({ id: SESSION_ID_2, updated_at: 2_000, title: 'Other' }),
+        ],
+      }),
+    );
+    state = apply(state, {
+      type: 'session_updated',
+      session_id: SESSION_ID,
+      title: '  Fix the ledger  ',
+      updated_at: 3_000,
+    });
+    expect(state.activeSession?.title).toBe('Fix the ledger');
+    expect(state.sessions[0]).toMatchObject({ id: SESSION_ID, title: 'Fix the ledger', updated_at: 3_000 });
+    expect(state.sessions[1].id).toBe(SESSION_ID_2);
+  });
+
+  it('ignores blank title updates but still bumps updated_at', () => {
+    let state = baseState();
+    state = apply(state, { type: 'session_updated', session_id: SESSION_ID, title: '   ', updated_at: NOW + 5 });
+    expect(state.activeSession?.title).toBe('Fix the failing test');
+    expect(state.activeSession?.updated_at).toBe(NOW + 5);
+  });
+});
+
+describe('streaming text and reasoning', () => {
+  it('accumulates deltas keyed by message id and preserves block order', () => {
+    let state = beginOptimisticTurn(baseState(), 'Explain', NOW);
+    state = apply(state, reasoningDelta('Think '), NOW + 1);
+    state = apply(state, reasoningDelta('hard.', MESSAGE_ID), NOW + 2);
+    state = apply(state, textDelta('Hello'), NOW + 3);
+    state = apply(state, textDelta(' world'), NOW + 4);
+    // A second message's text starts a new block instead of appending.
+    state = apply(state, textDelta('Second message.', MESSAGE_ID_2), NOW + 5);
+    state = apply(state, textDelta(' More.', MESSAGE_ID_2), NOW + 6);
+
+    const turn = state.turns[0];
+    expect(turn.blocks.map((block) => block.kind)).toEqual(['reasoning', 'text', 'text']);
+    expect(turn.blocks[0]).toMatchObject({ messageId: MESSAGE_ID, text: 'Think hard.' });
+    expect(turn.blocks[1]).toMatchObject({ messageId: MESSAGE_ID, text: 'Hello world' });
+    expect(turn.blocks[2]).toMatchObject({ messageId: MESSAGE_ID_2, text: 'Second message. More.' });
+    expect(turn.sequence).toBe(3);
+  });
+
+  it('creates a new block when the same message switches between text and reasoning', () => {
+    let state = beginOptimisticTurn(baseState(), 'Interleaved', NOW);
+    state = apply(state, textDelta('first'), NOW + 1);
+    state = apply(state, reasoningDelta('pause'), NOW + 2);
+    state = apply(state, textDelta('second'), NOW + 3);
+    const [turn] = state.turns;
+    expect(turn.blocks.map((block) => block.kind)).toEqual(['text', 'reasoning', 'text']);
+    expect(turn.blocks.map((block) => (block.kind === 'text' ? block.text : ''))).toEqual([
+      'first',
+      '',
+      'second',
+    ]);
+  });
+
+  it('ignores stale events from another session or late deltas after the turn ended', () => {
+    let state = beginOptimisticTurn(baseState(), 'Explain', NOW);
+    const before = state;
+    state = apply(state, textDelta('wrong session', MESSAGE_ID, SESSION_ID_2));
+    expect(state).toBe(before);
+    state = apply(state, finished('completed', 1), NOW + 5);
+    const afterFinish = state;
+    state = apply(state, textDelta('late delta'), NOW + 6);
+    expect(state).toBe(afterFinish);
+  });
+});
+
+describe('tool call timeline', () => {
+  it('tracks start, progress, completion, duration and diff keyed by call id', () => {
+    let state = beginOptimisticTurn(baseState(), 'Edit a file', NOW);
+    state = apply(
+      state,
+      started('call_1', 'edit', { path: 'src/lib.rs', old_string: 'a', new_string: 'b' }),
+      NOW + 10,
+    );
+    state = apply(
+      state,
+      { type: 'tool_call_progress', session_id: SESSION_ID, call_id: 'call_1', delta: 'working' },
+      NOW + 15,
+    );
+    state = apply(state, completed('call_1', 'edit', 'Edited src/lib.rs', { diff: DIFF }), NOW + 40);
+
+    const tool = state.turns[0].tools[0];
+    expect(tool).toMatchObject({
+      callId: 'call_1',
+      messageId: MESSAGE_ID,
+      name: 'edit',
+      status: 'completed',
+      output: 'Edited src/lib.rs',
+      isError: false,
+      truncated: false,
+      diff: DIFF,
+      durationMs: 30,
+      startedAt: NOW + 10,
+      finishedAt: NOW + 40,
+      progress: '',
+    });
+    expect(tool.arguments).toEqual({ path: 'src/lib.rs', old_string: 'a', new_string: 'b' });
+    expect(tool.argumentsText).toContain('"path": "src/lib.rs"');
+    expect(tool.seq).toBe(0);
+  });
+
+  it('records error results, truncation and an unknown-completion fallback card', () => {
+    let state = beginOptimisticTurn(baseState(), 'Run', NOW);
+    state = apply(state, started('call_err', 'bash', { command: 'false' }), NOW);
+    state = apply(
+      state,
+      completed('call_err', 'bash', 'exit status 1', { isError: true, truncated: true }),
+      NOW + 5,
+    );
+    state = apply(
+      state,
+      completed('call_ghost', 'read', 'orphan output', { diff: '\n', messageId: MESSAGE_ID_2 }),
+      NOW + 9,
+    );
+    const tools = state.turns[0].tools;
+    expect(tools[0]).toMatchObject({
+      status: 'error',
+      isError: true,
+      truncated: true,
+      output: 'exit status 1',
+      durationMs: 5,
+    });
+    expect(tools[1]).toMatchObject({
+      callId: 'call_ghost',
+      name: 'read',
+      status: 'completed',
+      output: 'orphan output',
+      diff: '\n',
+      durationMs: null,
+    });
+  });
+
+  it('deduplicates duplicate starts for a call id and ignores progress for unknown/complete calls', () => {
+    let state = beginOptimisticTurn(baseState(), 'Run', NOW);
+    state = apply(state, started('call_1', 'read', { path: 'a' }), NOW);
+    state = apply(state, started('call_1', 'read', { path: 'b' }), NOW + 1);
+    expect(state.turns[0].tools).toHaveLength(1);
+    expect(state.turns[0].tools[0].arguments).toEqual({ path: 'b' });
+    state = apply(
+      state,
+      { type: 'tool_call_progress', session_id: SESSION_ID, call_id: 'nope', delta: 'x' },
+      NOW + 2,
+    );
+    expect(state.turns[0].tools[0].progress).toBe('');
+    state = apply(
+      state,
+      { type: 'tool_call_progress', session_id: SESSION_ID, call_id: 'call_1', delta: 'partial' },
+      NOW + 3,
+    );
+    expect(state.turns[0].tools[0].progress).toBe('partial');
+    state = apply(state, completed('call_1', 'read', 'done'), NOW + 4);
+    state = apply(
+      state,
+      { type: 'tool_call_progress', session_id: SESSION_ID, call_id: 'call_1', delta: 'late' },
+      NOW + 5,
+    );
+    expect(state.turns[0].tools[0].progress).toBe('');
+    expect(state.turns[0].tools[0].output).toBe('done');
+  });
+
+  it('interleaves prose and tool strips in event order', () => {
+    let state = beginOptimisticTurn(baseState(), 'Fix it', NOW);
+    const third = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    state = apply(state, textDelta('Let me look.'), NOW + 1);
+    state = apply(state, started('call_read', 'read', { path: 'tests/a.rs' }), NOW + 2);
+    state = apply(state, completed('call_read', 'read', 'test source'), NOW + 3);
+    // Each provider step streams under its own assistant message id.
+    state = apply(state, textDelta('Now editing.', MESSAGE_ID_2), NOW + 4);
+    state = apply(
+      state,
+      started('call_edit', 'edit', { path: 'src/a.rs' }, MESSAGE_ID_2),
+      NOW + 5,
+    );
+    state = apply(
+      state,
+      completed('call_edit', 'edit', 'Edited', { diff: DIFF, messageId: MESSAGE_ID_2 }),
+      NOW + 6,
+    );
+    state = apply(state, textDelta('Done.', third), NOW + 7);
+
+    const feed = state.turns[0];
+    expect(feed.blocks.map((block) => (block.kind === 'text' ? block.text : ''))).toEqual([
+      'Let me look.',
+      'Now editing.',
+      'Done.',
+    ]);
+    expect(feed.tools.map((tool) => tool.name)).toEqual(['read', 'edit']);
+    expect(feed.tools.map((tool) => tool.seq)).toEqual([1, 3]);
+    expect(feed.blocks.map((block) => block.seq)).toEqual([0, 2, 4]);
+  });
+});
+
+describe('usage telemetry and turn_finished states', () => {
+  it('sums step usage and cost and tracks the highest step number', () => {
+    let state = beginOptimisticTurn(baseState(), 'Run twice', NOW);
+    state = apply(state, stepFinished(1, USAGE, 0.01), NOW + 10);
+    state = apply(
+      state,
+      stepFinished(
+        2,
+        { input_tokens: 50, output_tokens: 10, cache_read_tokens: 0, cache_write_tokens: 0 },
+        0.02,
+      ),
+      NOW + 20,
+    );
+    const turn = state.turns[0];
+    expect(turn.steps).toBe(2);
+    expect(turn.usage).toEqual({
+      inputTokens: 150,
+      outputTokens: 30,
+      cacheReadTokens: 10,
+      cacheWriteTokens: 5,
+      costUsd: 0.03,
+    });
+  });
+
+  it.each([
+    ['completed', 'success', 'Turn complete · 2 steps'],
+    ['max_steps', 'warning', 'Stopped at the step limit after 2 steps.'],
+    ['cancelled', 'warning', 'Stopped — partial transcript kept.'],
+    ['error', 'error', 'Turn ended with an error — see the transcript above.'],
+  ] as const)('applies distinct %s stop state and notice', (reason, kind, text) => {
+    let state = beginOptimisticTurn(baseState(), 'Do it', NOW);
+    state = apply(state, textDelta('partial'), NOW + 1);
+    state = apply(state, finished(reason, 2), NOW + 5);
+    const turn = state.turns[0];
+    expect(turn.status).toBe(reason);
+    expect(turn.finishedAt).toBe(NOW + 5);
+    expect(turn.steps).toBe(2);
+    expect(turn.notices).toHaveLength(1);
+    expect(turn.notices[0]).toMatchObject({ kind, text });
+    expect(state.busy).toBe(false);
+    expect(state.cancelling).toBe(false);
+    expect(state.streamingTurnId).toBeNull();
+    expect(state.announcement).toBe(text);
+  });
+
+  it('clears pending permissions on turn_finished and records a ledger notice when no turn exists', () => {
+    let state = baseState();
+    state = apply(state, { type: 'permission_requested', request: permission() });
+    expect(state.permissions).toHaveLength(1);
+    state = apply(state, finished('cancelled', 0), NOW + 5);
+    expect(state.permissions).toEqual([]);
+    expect(state.ledgerNotices.at(-1)).toMatchObject({
+      kind: 'warning',
+      text: 'Stopped — partial transcript kept.',
+    });
+  });
+
+  it('cancellation sets cancelling and the streaming label says Stopping…', () => {
+    let state = beginOptimisticTurn(baseState(), 'Do it', NOW);
+    expect(streamingLabel(state)).toBe('Waiting for the first token…');
+    state = apply(state, textDelta('partial'), NOW + 1);
+    expect(streamingLabel(state)).toBe('Responding…');
+    state = setCancelling(state, true);
+    expect(streamingLabel(state)).toBe('Stopping…');
+    state = apply(state, finished('cancelled', 1), NOW + 5);
+    expect(state.cancelling).toBe(false);
+    expect(streamingLabel(state)).toBe('');
+  });
+
+  it('derives streaming labels for reasoning and running tools', () => {
+    let state = beginOptimisticTurn(baseState(), 'Do it', NOW);
+    state = apply(state, reasoningDelta('thinking'), NOW + 1);
+    expect(streamingLabel(state)).toBe('Thinking…');
+    state = apply(state, started('call_1', 'bash', { command: 'cargo test' }), NOW + 2);
+    expect(streamingLabel(state)).toBe('Running bash…');
+    state = apply(state, completed('call_1', 'bash', 'ok'), NOW + 3);
+    state = apply(state, textDelta('answer'), NOW + 4);
+    expect(streamingLabel(state)).toBe('Responding…');
+  });
+});
+
+describe('errors, alerts and ledger notices', () => {
+  it('renders a fatal error both as a banner and inline in the active turn', () => {
+    let state = beginOptimisticTurn(baseState(), 'Do it', NOW);
+    state = apply(
+      state,
+      { type: 'error', session_id: SESSION_ID, message: 'provider exploded', fatal: true },
+      NOW + 1,
+    );
+    expect(state.alerts).toHaveLength(1);
+    expect(state.alerts[0]).toMatchObject({ kind: 'error', text: 'provider exploded' });
+    expect(state.turns[0].notices[0]).toMatchObject({ kind: 'error', text: 'provider exploded' });
+    expect(state.announcement).toBe('Error: provider exploded');
+  });
+
+  it('renders a non-fatal error inline only', () => {
+    let state = beginOptimisticTurn(baseState(), 'Do it', NOW);
+    state = apply(
+      state,
+      { type: 'error', session_id: SESSION_ID, message: 'MCP skipped', fatal: false },
+      NOW + 1,
+    );
+    expect(state.alerts).toEqual([]);
+    expect(state.turns[0].notices[0]).toMatchObject({ kind: 'warning', text: 'MCP skipped' });
+  });
+
+  it('accepts global errors and ignores errors for other sessions', () => {
+    let state = beginOptimisticTurn(baseState(), 'Do it', NOW);
+    state = apply(state, { type: 'error', session_id: SESSION_ID_2, message: 'other', fatal: true });
+    expect(state.turns[0].notices).toEqual([]);
+    expect(state.alerts).toEqual([]);
+    state = apply(state, { type: 'error', session_id: null, message: 'global oops', fatal: true });
+    expect(state.alerts[0].text).toBe('global oops');
+    expect(state.turns[0].notices[0].text).toBe('global oops');
+  });
+
+  it('shows command rejections as banner plus ledger notice and can dismiss them', () => {
+    let state = commandFailed(baseState(), 'prompt cannot be empty');
+    expect(state.alerts).toHaveLength(1);
+    expect(state.ledgerNotices).toHaveLength(1);
+    expect(state.ledgerNotices[0]).toMatchObject({ kind: 'error', text: 'prompt cannot be empty' });
+    state = dismissAlert(state, state.alerts[0].id);
+    state = dismissLedgerNotice(state, state.ledgerNotices[0].id);
+    expect(state.alerts).toEqual([]);
+    expect(state.ledgerNotices).toEqual([]);
+  });
+
+  it('dismisses unknown ids without changing state', () => {
+    const state = baseState();
+    expect(dismissAlert(state, 'nope')).toBe(state);
+    expect(dismissLedgerNotice(state, 'nope')).toBe(state);
+    expect(dismissPermission(state, 'nope')).toBe(state);
+  });
+});
+
+describe('permission queue', () => {
+  it('queues requests FIFO, deduplicates ids and dismisses on permission_resolved', () => {
+    let state = beginOptimisticTurn(baseState(), 'Run things', NOW);
+    const first = permission();
+    const second = permission({ id: 'req-2', action: 'edit', target: 'src/a.rs' });
+    state = apply(state, { type: 'permission_requested', request: first });
+    state = apply(state, { type: 'permission_requested', request: first });
+    expect(state.announcement).toBe('Permission requested: Shell cargo test --workspace');
+    state = apply(state, { type: 'permission_requested', request: second });
+    expect(state.permissions.map((entry) => entry.id)).toEqual(['req-1', 'req-2']);
+
+    state = apply(state, { type: 'permission_resolved', request_id: 'req-1', decision: 'allow' });
+    expect(state.permissions.map((entry) => entry.id)).toEqual(['req-2']);
+    expect(state.announcement).toBe('Permission allowed once.');
+    expect(state.turns[0].notices.at(-1)).toMatchObject({
+      kind: 'info',
+      text: 'Allowed once — Shell · cargo test --workspace',
+    });
+
+    state = apply(state, {
+      type: 'permission_resolved',
+      request_id: 'req-2',
+      decision: 'allow_always',
+    });
+    expect(state.permissions).toEqual([]);
+    expect(state.turns[0].notices.at(-1)).toMatchObject({
+      kind: 'info',
+      text: 'Always allowed — Edit · src/a.rs',
+    });
+    expect(state.announcement).toBe('Permission always allowed.');
+  });
+
+  it('records a denied warning notice and ignores unknown resolutions', () => {
+    let state = beginOptimisticTurn(baseState(), 'Run', NOW);
+    state = apply(state, {
+      type: 'permission_requested',
+      request: permission({ action: 'webfetch', target: 'https://example.com' }),
+    });
+    state = apply(state, { type: 'permission_resolved', request_id: 'req-1', decision: 'deny' });
+    expect(state.turns[0].notices.at(-1)).toMatchObject({
+      kind: 'warning',
+      text: 'Denied — Web fetch · https://example.com',
+    });
+    const before = state;
+    state = apply(state, { type: 'permission_resolved', request_id: 'ghost', decision: 'deny' });
+    expect(state.turns[0].notices).toEqual(before.turns[0].notices);
+    expect(state.announcement).toBe('Permission denied.');
+  });
+
+  it('dismisses one queued request by id', () => {
+    let state = baseState();
+    state = apply(state, { type: 'permission_requested', request: permission() });
+    state = apply(state, { type: 'permission_requested', request: permission({ id: 'req-2' }) });
+    state = dismissPermission(state, 'req-1');
+    expect(state.permissions.map((entry) => entry.id)).toEqual(['req-2']);
+  });
+});
+
+describe('todos, diagnostics and compaction events', () => {
+  it('stores todo lists and per-path diagnostics from events', () => {
+    let state = beginOptimisticTurn(baseState(), 'Plan', NOW);
+    const todos: TodoItem[] = [
+      { id: '1', content: 'Read tests', status: 'completed' },
+      { id: '2', content: 'Fix code', status: 'in_progress' },
+    ];
+    state = apply(state, { type: 'todo_list_updated', session_id: SESSION_ID, todos });
+    expect(state.todos).toEqual(todos);
+    const diagnostics = [
+      { path: 'src/a.rs', line: 3, column: 1, severity: 'error' as const, message: 'mismatch' },
+    ];
+    state = apply(state, {
+      type: 'diagnostics_updated',
+      session_id: SESSION_ID,
+      path: 'src/a.rs',
+      diagnostics,
+    });
+    expect(state.diagnostics['src/a.rs']).toEqual(diagnostics);
+    state = apply(state, {
+      type: 'diagnostics_updated',
+      session_id: SESSION_ID,
+      path: 'src/a.rs',
+      diagnostics: [],
+    });
+    expect(state.diagnostics['src/a.rs']).toEqual([]);
+  });
+
+  it('appends a compaction block in the current turn', () => {
+    let state = beginOptimisticTurn(baseState(), 'Long task', NOW);
+    state = apply(state, textDelta('first part'), NOW + 1);
+    state = apply(
+      state,
+      {
+        type: 'context_compacted',
+        session_id: SESSION_ID,
+        summary: 'Earlier work summarized.',
+        compacted_up_to_message_id: 'u1',
+      },
+      NOW + 2,
+    );
+    state = apply(state, textDelta('second part', MESSAGE_ID_2), NOW + 3);
+    expect(state.turns[0].blocks.map((block) => block.kind)).toEqual([
+      'text',
+      'compaction',
+      'text',
+    ]);
+    expect(state.turns[0].blocks[1]).toMatchObject({ summary: 'Earlier work summarized.' });
+  });
+});
+
+describe('snapshot resync', () => {
+  it('rebuilds a completed turn from persisted messages without duplicating content', () => {
+    let live = beginOptimisticTurn(baseState(), 'Fix it', NOW);
+    live = apply(live, textDelta('Hello'), NOW + 10);
+    live = apply(live, started('c1', 'edit', { path: 'src/lib.rs' }), NOW + 20);
+    live = apply(live, completed('c1', 'edit', 'Edited', { diff: DIFF }), NOW + 50);
+    live = apply(live, stepFinished(1, USAGE, 0.01), NOW + 60);
+    live = apply(live, textDelta('Done.', MESSAGE_ID_2), NOW + 70);
+    live = apply(live, finished('completed', 1), NOW + 80);
+
+    const persisted = [
+      userMessage('u1', 'Fix it'),
+      assistantMessage(MESSAGE_ID, [
+        textPart('Hello'),
+        toolCallPart('c1', 'edit', { path: 'src/lib.rs' }),
+        stepMetaPart({ ...USAGE, cost_usd: 0.01 }),
+      ]),
+      toolMessage('t1', [toolResultPart('c1', 'edit', 'Edited')]),
+      assistantMessage(MESSAGE_ID_2, [textPart('Done.')]),
+    ];
+    const resynced = stateFromSnapshot(
+      snapshot({ messages: persisted, sessions: [session()], session: session() }),
+      live,
+    );
+
+    expect(resynced.turns).toHaveLength(1);
+    const turn = resynced.turns[0];
+    expect(turn.id).toBe('turn-u1');
+    expect(turn.request).toEqual({ id: 'u1', text: 'Fix it', createdAt: NOW });
+    expect(turn.blocks.map((block) => (block.kind === 'text' ? block.text : ''))).toEqual([
+      'Hello',
+      'Done.',
+    ]);
+    expect(turn.tools).toHaveLength(1);
+    expect(turn.tools[0]).toMatchObject({
+      callId: 'c1',
+      status: 'completed',
+      output: 'Edited',
+      diff: DIFF,
+      durationMs: 30,
+    });
+    expect(turn.usage).toEqual({
+      inputTokens: 100,
+      outputTokens: 20,
+      cacheReadTokens: 10,
+      cacheWriteTokens: 5,
+      costUsd: 0.01,
+    });
+    expect(turn.steps).toBe(1);
+    expect(turn.status).toBe('completed');
+    expect(turn.notices.map((notice) => notice.text)).toEqual(['Turn complete · 1 step']);
+    expect(resynced.busy).toBe(false);
+    expect(resynced.streamingTurnId).toBeNull();
+  });
+
+  it('carries stop notices for cancelled and max_steps turns across resync', () => {
+    let live = beginOptimisticTurn(baseState(), 'Stop me', NOW);
+    live = apply(live, textDelta('partial'), NOW + 1);
+    live = apply(live, finished('cancelled', 1), NOW + 2);
+    const resynced = stateFromSnapshot(
+      snapshot({
+        messages: [
+          userMessage('u1', 'Stop me'),
+          assistantMessage(MESSAGE_ID, [textPart('partial')]),
+        ],
+      }),
+      live,
+    );
+    expect(resynced.turns[0].status).toBe('cancelled');
+    expect(resynced.turns[0].notices.map((notice) => notice.text)).toEqual([
+      'Stopped — partial transcript kept.',
+    ]);
+    // A second resync (e.g. window focus) must stay idempotent.
+    const again = stateFromSnapshot(snapshot({ messages: [userMessage('u1', 'Stop me'), assistantMessage(MESSAGE_ID, [textPart('partial')])] }), resynced);
+    expect(again.turns[0].notices).toHaveLength(1);
+    expect(again.turns[0].status).toBe('cancelled');
+  });
+
+  it('re-attaches a mid-turn resync to the rebuilt turn so deltas do not duplicate it', () => {
+    let live = beginOptimisticTurn(baseState(), 'Fix it', NOW);
+    live = apply(live, textDelta('Hel'), NOW + 1);
+
+    const resynced = stateFromSnapshot(
+      snapshot({
+        busy: true,
+        messages: [
+          userMessage('u1', 'Fix it'),
+          assistantMessage(MESSAGE_ID, [textPart('Hel')]),
+        ],
+        sessions: [session()],
+        session: session(),
+      }),
+      live,
+    );
+    expect(resynced.turns).toHaveLength(1);
+    expect(resynced.turns[0].id).toBe('turn-u1');
+    expect(resynced.turns[0].status).toBe('streaming');
+    expect(resynced.streamingTurnId).toBe('turn-u1');
+    expect(resynced.busy).toBe(true);
+
+    const continued = apply(resynced, textDelta('lo'), NOW + 2);
+    expect(continued.turns).toHaveLength(1);
+    expect(continued.turns[0].blocks[0]).toMatchObject({
+      kind: 'text',
+      text: 'Hello',
+      messageId: MESSAGE_ID,
+    });
+  });
+
+  it('keeps todos, diagnostics, alerts, notices and selected tool on a same-session resync', () => {
+    let live = beginOptimisticTurn(baseState(), 'Fix it', NOW);
+    live = apply(live, started('c1', 'edit', { path: 'src/lib.rs' }), NOW + 1);
+    live = apply(live, completed('c1', 'edit', 'Edited', { diff: DIFF }), NOW + 2);
+    live = apply(live, {
+      type: 'todo_list_updated',
+      session_id: SESSION_ID,
+      todos: [{ id: '1', content: 'Fix code', status: 'in_progress' }],
+    });
+    live = apply(live, {
+      type: 'diagnostics_updated',
+      session_id: SESSION_ID,
+      path: 'src/lib.rs',
+      diagnostics: [{ path: 'src/lib.rs', line: 1, column: 1, severity: 'warning', message: 'w' }],
+    });
+    live = pushAlert(live, 'info', 'heads up');
+    live = pushLedgerNotice(live, 'info', 'noted');
+    live = selectTool(live, 'c1');
+    expect(selectedTool(live)?.callId).toBe('c1');
+    live = apply(live, finished('completed', 1), NOW + 3);
+
+    const resynced = stateFromSnapshot(
+      snapshot({
+        messages: [
+          userMessage('u1', 'Fix it'),
+          assistantMessage(MESSAGE_ID, [toolCallPart('c1', 'edit', { path: 'src/lib.rs' })]),
+          toolMessage('t1', [toolResultPart('c1', 'edit', 'Edited')]),
+        ],
+      }),
+      live,
+    );
+    expect(resynced.todos).toHaveLength(1);
+    expect(resynced.diagnostics['src/lib.rs']).toHaveLength(1);
+    expect(resynced.alerts.map((alert) => alert.text)).toEqual(['heads up']);
+    expect(resynced.ledgerNotices.map((notice) => notice.text)).toEqual(['noted']);
+    expect(resynced.selectedToolCallId).toBe('c1');
+    expect(resynced.turns[0].tools[0].diff).toBe(DIFF);
+  });
+
+  it('clears transient extras on a fresh snapshot and maps workspace/model/mode fields', () => {
+    let live = beginOptimisticTurn(baseState(), 'Fix it', NOW);
+    live = apply(live, {
+      type: 'todo_list_updated',
+      session_id: SESSION_ID,
+      todos: [{ id: '1', content: 'x', status: 'pending' }],
+    });
+    live = pushAlert(live, 'error', 'old alert');
+    live = pushLedgerNotice(live, 'error', 'old notice');
+    live = selectTool(live, 'c1');
+
+    const fresh = stateFromSnapshot(
+      snapshot({
+        workspace_path: '/work/other',
+        model_id: 'gpt-4.1',
+        mode: 'plan',
+        session: session({ id: SESSION_ID_2, title: 'Other', mode: 'plan' }),
+        sessions: [session({ id: SESSION_ID_2, title: 'Other', updated_at: NOW })],
+        messages: [userMessage('u9', 'Hi', NOW, SESSION_ID_2)],
+        models: [model({ id: 'gpt-4.1' })],
+        warnings: ['MCP server `demo` was skipped'],
+      }),
+      live,
+      { fresh: true },
+    );
+    expect(fresh.workspacePath).toBe('/work/other');
+    expect(fresh.modelId).toBe('gpt-4.1');
+    expect(fresh.mode).toBe('plan');
+    expect(fresh.activeSessionId).toBe(SESSION_ID_2);
+    expect(fresh.warnings).toEqual(['MCP server `demo` was skipped']);
+    expect(fresh.models).toEqual([model({ id: 'gpt-4.1' })]);
+    expect(fresh.turns).toHaveLength(1);
+    expect(fresh.turns[0].request?.text).toBe('Hi');
+    expect(fresh.todos).toEqual([]);
+    expect(fresh.diagnostics).toEqual({});
+    expect(fresh.alerts).toEqual([]);
+    expect(fresh.ledgerNotices).toEqual([]);
+    expect(fresh.selectedToolCallId).toBeNull();
+    expect(fresh.permissions).toEqual([]);
+  });
+
+  it('drops a selection that no longer exists after resync', () => {
+    let live = selectTool(baseState(), 'does-not-exist');
+    live = stateFromSnapshot(
+      snapshot({ messages: [userMessage('u1', 'Hi'), assistantMessage(MESSAGE_ID, [textPart('Hello')])] }),
+      live,
+    );
+    expect(live.selectedToolCallId).toBeNull();
+  });
+});
+
+describe('session detail hydration', () => {
+  it('replaces transcript/session/mode/model and closes overlays on load_session', () => {
+    let state = beginOptimisticTurn(baseState(), 'Pending', NOW);
+    state = apply(state, textDelta('streaming'), NOW + 1);
+    state = apply(state, { type: 'permission_requested', request: permission() });
+    state = apply(state, {
+      type: 'todo_list_updated',
+      session_id: SESSION_ID,
+      todos: [{ id: '1', content: 'x', status: 'pending' }],
+    });
+    state = apply(state, {
+      type: 'diagnostics_updated',
+      session_id: SESSION_ID,
+      path: 'a.rs',
+      diagnostics: [],
+    });
+    state = commandFailed(state, 'previous failure');
+    state = setMode(state, 'plan');
+    state = selectTool(state, 'missing');
+
+    const detail = {
+      session: session({
+        id: SESSION_ID_2,
+        title: 'Older thread',
+        mode: 'build',
+        model_id: 'claude-haiku-4-5',
+        updated_at: NOW - 100,
+      }),
+      messages: [
+        userMessage('u1', 'Old prompt', NOW - 500, SESSION_ID_2),
+        assistantMessage(MESSAGE_ID, [textPart('Old answer')], NOW - 400, SESSION_ID_2),
+      ],
+      model_id: 'claude-haiku-4-5',
+      mode: 'build' as const,
+    };
+    const loaded = stateFromSessionDetail(state, detail);
+    expect(loaded.activeSessionId).toBe(SESSION_ID_2);
+    expect(loaded.activeSession?.title).toBe('Older thread');
+    expect(loaded.mode).toBe('build');
+    expect(loaded.modelId).toBe('claude-haiku-4-5');
+    expect(loaded.busy).toBe(false);
+    expect(loaded.streamingTurnId).toBeNull();
+    expect(loaded.turns).toHaveLength(1);
+    expect(loaded.turns[0].request?.text).toBe('Old prompt');
+    expect(loaded.permissions).toEqual([]);
+    expect(loaded.todos).toEqual([]);
+    expect(loaded.diagnostics).toEqual({});
+    expect(loaded.alerts).toEqual([]);
+    expect(loaded.ledgerNotices).toEqual([]);
+    expect(loaded.selectedToolCallId).toBeNull();
+    expect(loaded.sessions.map((entry) => entry.id)).toEqual([SESSION_ID_2, SESSION_ID]);
+    expect(loaded.announcement).toBe('Loaded Older thread.');
+  });
+
+  it('handles a brand-new empty session', () => {
+    const state = stateFromSessionDetail(baseState(), {
+      session: session({ id: SESSION_ID_2, title: '', mode: 'plan', model_id: 'claude-haiku-4-5' }),
+      messages: [],
+      model_id: 'claude-haiku-4-5',
+      mode: 'plan',
+    });
+    expect(state.turns).toEqual([]);
+    expect(state.mode).toBe('plan');
+    expect(state.modelId).toBe('claude-haiku-4-5');
+    expect(state.activeSessionId).toBe(SESSION_ID_2);
+  });
+});
+
+describe('mode, selection and notice helpers', () => {
+  it('setMode updates the effective mode, active session and rail badge', () => {
+    const state = setMode(baseState(), 'plan');
+    expect(state.mode).toBe('plan');
+    expect(state.activeSession?.mode).toBe('plan');
+    expect(state.sessions.find((entry) => entry.id === SESSION_ID)?.mode).toBe('plan');
+    expect(state.announcement).toBe('Mode set to plan.');
+  });
+
+  it('selectTool stores and clears the selected call id', () => {
+    let state = selectTool(baseState(), 'c1');
+    expect(state.selectedToolCallId).toBe('c1');
+    expect(selectedTool(state)).toBeNull();
+    state = selectTool(state, null);
+    expect(state.selectedToolCallId).toBeNull();
+  });
+
+  it('addNotice attaches to a specific turn when given and to the ledger otherwise', () => {
+    let state = beginOptimisticTurn(baseState(), 'Hi', NOW);
+    state = addNotice(state, state.turns[0].id, 'info', 'inline');
+    state = addNotice(state, null, 'info', 'global');
+    expect(state.turns[0].notices.map((notice) => notice.text)).toEqual(['inline']);
+    expect(state.ledgerNotices.map((notice) => notice.text)).toEqual(['global']);
+  });
+
+  it('allTools returns tools across turns in order', () => {
+    let state = beginOptimisticTurn(baseState(), 'One', NOW);
+    state = apply(state, started('a', 'read', {}), NOW + 1);
+    state = apply(state, finished('completed', 1), NOW + 2);
+    state = beginOptimisticTurn(state, 'Two', NOW + 3);
+    state = apply(state, started('b', 'bash', {}), NOW + 4);
+    expect(state.turns.flatMap((turn) => turn.tools.map((tool: ToolStepView) => tool.name))).toEqual([
+      'read',
+      'bash',
+    ]);
+  });
+});

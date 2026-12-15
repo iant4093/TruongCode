@@ -1,0 +1,577 @@
+// Ledger view model: how persisted messages and live runtime events become
+// "turns" (a request plus the assistant response, tool strip, usage and stop
+// notices).
+//
+// Everything here is a pure projection of Rust-owned data. The reducer in
+// `workbench.ts` appends live events to the same shape so a streaming turn and
+// a bootstrapped transcript render with the exact same components.
+
+import type {
+  LspDiagnostic,
+  MessageDto,
+  PermissionRequest,
+  TodoItem,
+  TokenUsage,
+  TurnStopReason,
+} from '../contract';
+import { prettyJson } from './format';
+
+export type NoticeKind = 'info' | 'success' | 'warning' | 'error';
+
+/** Dismissible/serialisable notice used for alerts and inline ledger notes. */
+export interface NoticeView {
+  id: string;
+  kind: NoticeKind;
+  text: string;
+}
+
+export type TurnStatus = 'streaming' | TurnStopReason;
+export type ToolStatus = 'running' | 'completed' | 'error';
+
+/** Accumulated token/cost telemetry (summed from `StepMeta` / `step_finished`). */
+export interface TokenTotalsView {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  costUsd: number;
+}
+
+export function emptyTotals(): TokenTotalsView {
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    costUsd: 0,
+  };
+}
+
+/** Add one step's usage + reported cost, returning a new totals object. */
+export function addUsage(
+  totals: TokenTotalsView,
+  usage: TokenUsage,
+  costUsd: number,
+): TokenTotalsView {
+  return {
+    inputTokens: totals.inputTokens + usage.input_tokens,
+    outputTokens: totals.outputTokens + usage.output_tokens,
+    cacheReadTokens: totals.cacheReadTokens + usage.cache_read_tokens,
+    cacheWriteTokens: totals.cacheWriteTokens + usage.cache_write_tokens,
+    costUsd: totals.costUsd + (Number.isFinite(costUsd) ? costUsd : 0),
+  };
+}
+
+/** One Markdown text segment emitted by an assistant message. */
+export interface TextBlock {
+  kind: 'text';
+  id: string;
+  seq: number;
+  messageId: string;
+  text: string;
+}
+
+/** One extended-thinking segment emitted by an assistant message. */
+export interface ReasoningBlock {
+  kind: 'reasoning';
+  id: string;
+  seq: number;
+  messageId: string;
+  text: string;
+}
+
+/** A context-compaction summary block. */
+export interface CompactionBlock {
+  kind: 'compaction';
+  id: string;
+  seq: number;
+  summary: string;
+}
+
+export type LedgerBlock = TextBlock | ReasoningBlock | CompactionBlock;
+
+/** One tool call, keyed by the provider `call_id` and message that issued it. */
+export interface ToolStepView {
+  callId: string;
+  messageId: string | null;
+  name: string;
+  arguments: unknown;
+  argumentsText: string;
+  status: ToolStatus;
+  /** Latest partial `tool_call_progress` text while running. */
+  progress: string;
+  output: string;
+  isError: boolean;
+  truncated: boolean;
+  /** Unified diff from `tool_call_completed`, when the tool produced one. */
+  diff: string | null;
+  durationMs: number | null;
+  /** Local receipt time of `tool_call_started` (ms) for live duration. */
+  startedAt: number | null;
+  finishedAt: number | null;
+  /** Ordering key within the turn so the feed can interleave prose and steps. */
+  seq: number;
+}
+
+export interface TurnRequest {
+  /** Persisted user message id (null for an optimistic send). */
+  id: string | null;
+  text: string;
+  createdAt: number | null;
+}
+
+/** One ledger card: a user request and everything the assistant did for it. */
+export interface TurnView {
+  id: string;
+  request: TurnRequest | null;
+  blocks: LedgerBlock[];
+  tools: ToolStepView[];
+  notices: NoticeView[];
+  usage: TokenTotalsView;
+  steps: number;
+  status: TurnStatus;
+  startedAt: number | null;
+  finishedAt: number | null;
+  /** Next value to hand out for `block.seq` / `tool.seq`. */
+  sequence: number;
+}
+
+/** Ordered feed inside a turn: individual blocks or a grouped tool strip. */
+export type TurnFeedItem =
+  | { kind: 'block'; block: LedgerBlock }
+  | { kind: 'tools'; tools: ToolStepView[] };
+
+/** Key for merging live tool extras (diff/duration) into a resynced tool. */
+export function toolKey(messageId: string | null, callId: string): string {
+  return `${messageId ?? ''}:${callId}`;
+}
+
+/** A blank turn (optimistic request or live event before any persisted row). */
+export function createTurn(
+  id: string,
+  request: TurnRequest | null,
+  startedAt: number | null,
+): TurnView {
+  return {
+    id,
+    request,
+    blocks: [],
+    tools: [],
+    notices: [],
+    usage: emptyTotals(),
+    steps: 0,
+    status: 'streaming',
+    startedAt,
+    finishedAt: null,
+    sequence: 0,
+  };
+}
+
+/**
+ * Build the ordered feed for a turn: blocks in sequence order, with each run
+ * of consecutive tool calls grouped into one timeline strip. This is what lets
+ * a multi-step turn read `text → tool strip → text → tool strip → final text`.
+ */
+export function turnFeed(turn: TurnView): TurnFeedItem[] {
+  type Entry =
+    | { seq: number; kind: 'block'; block: LedgerBlock }
+    | { seq: number; kind: 'tool'; tool: ToolStepView };
+  const entries: Entry[] = [
+    ...turn.blocks.map((block) => ({ seq: block.seq, kind: 'block' as const, block })),
+    ...turn.tools.map((tool) => ({ seq: tool.seq, kind: 'tool' as const, tool })),
+  ];
+  entries.sort((a, b) => a.seq - b.seq);
+  const items: TurnFeedItem[] = [];
+  for (const entry of entries) {
+    if (entry.kind === 'block') {
+      items.push({ kind: 'block', block: entry.block });
+      continue;
+    }
+    const previous = items[items.length - 1];
+    if (previous && previous.kind === 'tools') {
+      previous.tools.push(entry.tool);
+    } else {
+      items.push({ kind: 'tools', tools: [entry.tool] });
+    }
+  }
+  return items;
+}
+
+/** Whether any turn currently holds the given tool call. */
+export function turnHasTool(turns: readonly TurnView[], callId: string | null): boolean {
+  if (!callId) {
+    return false;
+  }
+  return turns.some((turn) => turn.tools.some((tool) => tool.callId === callId));
+}
+
+/** Summed usage across every turn (header telemetry). */
+export function totalUsage(turns: readonly TurnView[]): TokenTotalsView {
+  let totals = emptyTotals();
+  for (const turn of turns) {
+    totals = {
+      inputTokens: totals.inputTokens + turn.usage.inputTokens,
+      outputTokens: totals.outputTokens + turn.usage.outputTokens,
+      cacheReadTokens: totals.cacheReadTokens + turn.usage.cacheReadTokens,
+      cacheWriteTokens: totals.cacheWriteTokens + turn.usage.cacheWriteTokens,
+      costUsd: totals.costUsd + turn.usage.costUsd,
+    };
+  }
+  return totals;
+}
+
+/** Summed step count across every turn. */
+export function totalSteps(turns: readonly TurnView[]): number {
+  return turns.reduce((sum, turn) => sum + turn.steps, 0);
+}
+
+/** Flat map of live tool data (`diff`, timing, output) for resync merging. */
+export function collectToolExtras(turns: readonly TurnView[]): Map<string, ToolStepView> {
+  const map = new Map<string, ToolStepView>();
+  for (const turn of turns) {
+    for (const tool of turn.tools) {
+      map.set(toolKey(tool.messageId, tool.callId), tool);
+      map.set(toolKey(null, tool.callId), tool);
+      map.set(tool.callId, tool);
+    }
+  }
+  return map;
+}
+
+/** Distinct stop notice for `turn_finished.reason` (completed/max_steps/cancelled/error). */
+export function turnStopNotice(
+  reason: TurnStopReason,
+  steps: number,
+): { kind: NoticeKind; text: string } {
+  const stepLabel = `${steps} ${steps === 1 ? 'step' : 'steps'}`;
+  switch (reason) {
+    case 'completed':
+      return { kind: 'success', text: `Turn complete · ${stepLabel}` };
+    case 'max_steps':
+      return { kind: 'warning', text: `Stopped at the step limit after ${stepLabel}.` };
+    case 'cancelled':
+      return { kind: 'warning', text: 'Stopped — partial transcript kept.' };
+    case 'error':
+      return { kind: 'error', text: 'Turn ended with an error — see the transcript above.' };
+  }
+}
+
+interface ToolResultInfo {
+  name: string;
+  output: string;
+  isError: boolean;
+  truncated: boolean;
+}
+
+function appendBlockDraft(
+  turn: TurnView,
+  block:
+    | { kind: 'text' | 'reasoning'; messageId: string; text: string }
+    | { kind: 'compaction'; summary: string },
+): void {
+  if (block.kind !== 'compaction') {
+    const last = turn.blocks[turn.blocks.length - 1];
+    if (last && last.kind === block.kind && last.messageId === block.messageId) {
+      last.text += block.text;
+      return;
+    }
+  }
+  const seq = turn.sequence;
+  turn.sequence += 1;
+  if (block.kind === 'compaction') {
+    turn.blocks.push({ kind: 'compaction', id: `compaction-${seq}`, seq, summary: block.summary });
+  } else {
+    turn.blocks.push({
+      kind: block.kind,
+      id: `${block.messageId}:${block.kind}:${seq}`,
+      seq,
+      messageId: block.messageId,
+      text: block.text,
+    });
+  }
+}
+
+function addStepMetaDraft(
+  turn: TurnView,
+  part: Extract<MessageDto['parts'][number], { type: 'step_meta' }>,
+): void {
+  turn.usage = addUsage(
+    turn.usage,
+    {
+      input_tokens: part.input_tokens,
+      output_tokens: part.output_tokens,
+      cache_read_tokens: part.cache_read_tokens,
+      cache_write_tokens: part.cache_write_tokens,
+    },
+    part.cost_usd,
+  );
+  turn.steps += 1;
+}
+
+function upsertToolCallDraft(
+  turn: TurnView,
+  messageId: string,
+  part: Extract<MessageDto['parts'][number], { type: 'tool_call' }>,
+  results: ReadonlyMap<string, ToolResultInfo>,
+  lookupPrevious: (messageId: string | null, callId: string) => ToolStepView | undefined,
+): void {
+  const existing = turn.tools.find(
+    (tool) => tool.callId === part.call_id && tool.messageId === messageId,
+  );
+  if (existing) {
+    existing.name = part.name;
+    existing.arguments = part.arguments ?? null;
+    existing.argumentsText = prettyJson(part.arguments ?? null);
+    return;
+  }
+  const result = results.get(part.call_id);
+  const previous = lookupPrevious(messageId, part.call_id);
+  const seq = turn.sequence;
+  turn.sequence += 1;
+  turn.tools.push({
+    callId: part.call_id,
+    messageId,
+    name: part.name,
+    arguments: part.arguments ?? null,
+    argumentsText: prettyJson(part.arguments ?? null),
+    status: result ? (result.isError ? 'error' : 'completed') : (previous?.status ?? 'running'),
+    progress: '',
+    output: result ? result.output : (previous?.output ?? ''),
+    isError: result ? result.isError : (previous?.isError ?? false),
+    truncated: result ? result.truncated : (previous?.truncated ?? false),
+    diff: previous?.diff ?? null,
+    durationMs: previous?.durationMs ?? null,
+    startedAt: previous?.startedAt ?? null,
+    finishedAt: previous?.finishedAt ?? null,
+    seq,
+  });
+}
+
+function upsertToolResultDraft(
+  turn: TurnView,
+  part: Extract<MessageDto['parts'][number], { type: 'tool_result' }>,
+  lookupPrevious: (messageId: string | null, callId: string) => ToolStepView | undefined,
+): void {
+  const existing = turn.tools.find((tool) => tool.callId === part.call_id);
+  if (existing) {
+    existing.name = part.name || existing.name;
+    existing.status = part.is_error ? 'error' : 'completed';
+    existing.output = part.output;
+    existing.isError = part.is_error;
+    existing.truncated = part.truncated;
+    existing.progress = '';
+    return;
+  }
+  const previous = lookupPrevious(null, part.call_id);
+  const seq = turn.sequence;
+  turn.sequence += 1;
+  turn.tools.push({
+    callId: part.call_id,
+    messageId: previous?.messageId ?? null,
+    name: part.name,
+    arguments: previous?.arguments ?? null,
+    argumentsText: previous?.argumentsText ?? 'null',
+    status: part.is_error ? 'error' : 'completed',
+    progress: '',
+    output: part.output,
+    isError: part.is_error,
+    truncated: part.truncated,
+    diff: previous?.diff ?? null,
+    durationMs: previous?.durationMs ?? null,
+    startedAt: previous?.startedAt ?? null,
+    finishedAt: previous?.finishedAt ?? null,
+    seq,
+  });
+}
+
+/**
+ * Rebuild ledger turns from persisted messages (`bootstrap`, `load_session`).
+ *
+ * The stored transcript uses `Role::User` for prompts and compaction rows,
+ * `Role::Assistant` for text/reasoning/tool calls/step metadata and
+ * `Role::Tool` for results. `previousTools` lets a post-turn resync carry over
+ * live-only data (diff text and measured duration) that the frozen
+ * `tool_result` message part does not persist.
+ */
+export function buildTurnsFromMessages(
+  messages: readonly MessageDto[],
+  previousTools?: ReadonlyMap<string, ToolStepView>,
+): TurnView[] {
+  const results = new Map<string, ToolResultInfo>();
+  for (const message of messages) {
+    for (const part of message.parts) {
+      if (part.type === 'tool_result') {
+        results.set(part.call_id, {
+          name: part.name,
+          output: part.output,
+          isError: part.is_error,
+          truncated: part.truncated,
+        });
+      }
+    }
+  }
+
+  const lookupPrevious = (messageId: string | null, callId: string): ToolStepView | undefined => {
+    if (!previousTools) {
+      return undefined;
+    }
+    return (
+      previousTools.get(toolKey(messageId, callId)) ??
+      previousTools.get(toolKey(null, callId)) ??
+      previousTools.get(callId)
+    );
+  };
+
+  const turns: TurnView[] = [];
+  let current: TurnView | null = null;
+  const startTurn = (
+    id: string,
+    request: TurnRequest | null,
+    startedAt: number | null,
+  ): TurnView => {
+    const turn = createTurn(id, request, startedAt);
+    turn.status = 'completed';
+    turns.push(turn);
+    current = turn;
+    return turn;
+  };
+
+  for (const message of messages) {
+    if (message.role === 'system') {
+      continue;
+    }
+    if (message.role === 'user') {
+      const texts = message.parts.filter(
+        (part): part is Extract<MessageDto['parts'][number], { type: 'text' }> =>
+          part.type === 'text' && part.text.length > 0,
+      );
+      const compactions = message.parts.filter(
+        (part): part is Extract<MessageDto['parts'][number], { type: 'compaction' }> =>
+          part.type === 'compaction',
+      );
+      const stepMetas = message.parts.filter(
+        (part): part is Extract<MessageDto['parts'][number], { type: 'step_meta' }> =>
+          part.type === 'step_meta',
+      );
+      if (texts.length > 0) {
+        const request: TurnRequest = {
+          id: message.id,
+          text: texts.map((part) => part.text).join('\n\n'),
+          createdAt: message.created_at,
+        };
+        const turn = startTurn(`turn-${message.id}`, request, message.created_at);
+        for (const compaction of compactions) {
+          appendBlockDraft(turn, { kind: 'compaction', summary: compaction.summary });
+        }
+        for (const meta of stepMetas) {
+          addStepMetaDraft(turn, meta);
+        }
+      } else if (compactions.length > 0 || stepMetas.length > 0) {
+        const turn = current ?? startTurn(`turn-${message.id}`, null, message.created_at);
+        for (const compaction of compactions) {
+          appendBlockDraft(turn, { kind: 'compaction', summary: compaction.summary });
+        }
+        for (const meta of stepMetas) {
+          addStepMetaDraft(turn, meta);
+        }
+      }
+      continue;
+    }
+    if (message.role === 'assistant') {
+      const turn = current ?? startTurn(`turn-${message.id}`, null, message.created_at);
+      for (const part of message.parts) {
+        switch (part.type) {
+          case 'text':
+            if (part.text.length > 0) {
+              appendBlockDraft(turn, { kind: 'text', messageId: message.id, text: part.text });
+            }
+            break;
+          case 'reasoning':
+            if (part.text.length > 0) {
+              appendBlockDraft(turn, {
+                kind: 'reasoning',
+                messageId: message.id,
+                text: part.text,
+              });
+            }
+            break;
+          case 'tool_call':
+            upsertToolCallDraft(turn, message.id, part, results, lookupPrevious);
+            break;
+          case 'tool_result':
+            upsertToolResultDraft(turn, part, lookupPrevious);
+            break;
+          case 'compaction':
+            appendBlockDraft(turn, { kind: 'compaction', summary: part.summary });
+            break;
+          case 'step_meta':
+            addStepMetaDraft(turn, part);
+            break;
+        }
+      }
+      continue;
+    }
+    // Role::Tool — results and (rarely) step metadata for the current turn.
+    if (message.parts.length > 0) {
+      const turn = current ?? startTurn(`turn-${message.id}`, null, message.created_at);
+      for (const part of message.parts) {
+        switch (part.type) {
+          case 'tool_result':
+            upsertToolResultDraft(turn, part, lookupPrevious);
+            break;
+          case 'step_meta':
+            addStepMetaDraft(turn, part);
+            break;
+          case 'compaction':
+            appendBlockDraft(turn, { kind: 'compaction', summary: part.summary });
+            break;
+          default:
+            break;
+        }
+      }
+    }
+  }
+
+  return turns;
+}
+
+/** Diagnostic counters for the header chip and inspector section. */
+export interface DiagnosticCounts {
+  total: number;
+  errors: number;
+  warnings: number;
+}
+
+export function countDiagnostics(
+  diagnostics: Readonly<Record<string, LspDiagnostic[]>>,
+): DiagnosticCounts {
+  let total = 0;
+  let errors = 0;
+  let warnings = 0;
+  for (const list of Object.values(diagnostics)) {
+    for (const diagnostic of list) {
+      total += 1;
+      if (diagnostic.severity === 'error') {
+        errors += 1;
+      } else if (diagnostic.severity === 'warning') {
+        warnings += 1;
+      }
+    }
+  }
+  return { total, errors, warnings };
+}
+
+/** Working-plan progress for the inspector header. */
+export function todoProgress(todos: readonly TodoItem[]): { done: number; total: number } {
+  return {
+    done: todos.filter((todo) => todo.status === 'completed').length,
+    total: todos.length,
+  };
+}
+
+/** Pending permission requests are shown one at a time (FIFO). */
+export function currentPermission(
+  permissions: readonly PermissionRequest[],
+): PermissionRequest | null {
+  return permissions.length > 0 ? permissions[0] : null;
+}

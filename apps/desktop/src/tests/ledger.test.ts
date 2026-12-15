@@ -1,0 +1,428 @@
+import { describe, expect, it } from 'vitest';
+import type { TodoItem } from '../contract';
+import {
+  buildTurnsFromMessages,
+  collectToolExtras,
+  countDiagnostics,
+  currentPermission,
+  emptyTotals,
+  addUsage,
+  todoProgress,
+  toolKey,
+  totalSteps,
+  totalUsage,
+  turnFeed,
+  turnHasTool,
+  turnStopNotice,
+} from '../lib/ledger';
+import type { ToolStepView } from '../lib/ledger';
+import {
+  CHILD_SESSION_ID,
+  MESSAGE_ID,
+  MESSAGE_ID_2,
+  NOW,
+  SESSION_ID,
+  assistantMessage,
+  compactionPart,
+  reasoningPart,
+  stepMetaPart,
+  textPart,
+  toolCallPart,
+  toolMessage,
+  toolResultPart,
+  userMessage,
+} from './fixtures';
+
+describe('buildTurnsFromMessages', () => {
+  it('groups a multi-step turn, attaches tool results and sums step usage', () => {
+    const messages = [
+      userMessage('u1', 'Fix the failing test'),
+      assistantMessage(MESSAGE_ID, [
+        reasoningPart('Let me inspect the test first.'),
+        textPart('I will read the failing test.'),
+        toolCallPart('call_read', 'read', { path: 'tests/lib.rs' }),
+        toolCallPart('call_edit', 'edit', { path: 'src/lib.rs', old_string: 'a', new_string: 'b' }),
+        stepMetaPart(),
+      ]),
+      toolMessage('t1', [
+        toolResultPart('call_read', 'read', 'fn test() {}'),
+        toolResultPart('call_edit', 'edit', 'Edited src/lib.rs'),
+      ]),
+      assistantMessage(MESSAGE_ID_2, [
+        textPart('Updated the assertion.'),
+        stepMetaPart({
+          input_tokens: 150,
+          output_tokens: 30,
+          cache_read_tokens: 20,
+          cache_write_tokens: 5,
+          cost_usd: 0.002,
+        }),
+      ]),
+    ];
+
+    const turns = buildTurnsFromMessages(messages);
+    expect(turns).toHaveLength(1);
+    const turn = turns[0];
+    expect(turn.request).toEqual({ id: 'u1', text: 'Fix the failing test', createdAt: NOW });
+    expect(turn.status).toBe('completed');
+    expect(turn.blocks.map((block) => block.kind)).toEqual(['reasoning', 'text', 'text']);
+    expect(turn.blocks[0]).toMatchObject({
+      kind: 'reasoning',
+      messageId: MESSAGE_ID,
+      text: 'Let me inspect the test first.',
+    });
+    expect(turn.blocks[1]).toMatchObject({
+      kind: 'text',
+      messageId: MESSAGE_ID,
+      text: 'I will read the failing test.',
+    });
+    expect(turn.blocks[2]).toMatchObject({
+      kind: 'text',
+      messageId: MESSAGE_ID_2,
+      text: 'Updated the assertion.',
+    });
+
+    expect(turn.tools.map((tool) => [tool.callId, tool.name, tool.status])).toEqual([
+      ['call_read', 'read', 'completed'],
+      ['call_edit', 'edit', 'completed'],
+    ]);
+    expect(turn.tools[0].arguments).toEqual({ path: 'tests/lib.rs' });
+    expect(turn.tools[0].argumentsText).toContain('"path": "tests/lib.rs"');
+    expect(turn.tools[0].output).toBe('fn test() {}');
+    expect(turn.tools[1].output).toBe('Edited src/lib.rs');
+    expect(turn.tools.every((tool) => tool.diff === null)).toBe(true);
+
+    expect(turn.steps).toBe(2);
+    expect(turn.usage).toEqual({
+      inputTokens: 250,
+      outputTokens: 50,
+      cacheReadTokens: 30,
+      cacheWriteTokens: 10,
+      costUsd: 0.003,
+    });
+
+    // text → tool strip → text (the second assistant step follows its tool results)
+    const feed = turnFeed(turn);
+    expect(feed.map((item) => (item.kind === 'block' ? item.block.kind : item.tools.map((t) => t.name)))).toEqual([
+      'reasoning',
+      'text',
+      ['read', 'edit'],
+      'text',
+    ]);
+
+    expect(totalSteps(turns)).toBe(2);
+    expect(totalUsage(turns)).toEqual(turn.usage);
+    expect(turnHasTool(turns, 'call_edit')).toBe(true);
+    expect(turnHasTool(turns, 'missing')).toBe(false);
+    expect(turnHasTool(turns, null)).toBe(false);
+  });
+
+  it('marks tool errors, truncated output and unresolved running calls', () => {
+    const messages = [
+      userMessage('u1', 'Try it'),
+      assistantMessage(MESSAGE_ID, [
+        textPart('Running checks.'),
+        toolCallPart('call_err', 'bash', { command: 'false' }),
+        toolCallPart('call_trunc', 'read', { path: 'big.log' }),
+        toolCallPart('call_pending', 'grep', { pattern: 'x' }),
+      ]),
+      toolMessage('t1', [
+        toolResultPart('call_err', 'bash', 'exit status 1', true),
+        toolResultPart('call_trunc', 'read', 'x'.repeat(200), false, true),
+      ]),
+    ];
+    const [turn] = buildTurnsFromMessages(messages);
+    const byId = Object.fromEntries(turn.tools.map((tool) => [tool.callId, tool]));
+    expect(byId.call_err).toMatchObject({ status: 'error', isError: true, output: 'exit status 1' });
+    expect(byId.call_trunc).toMatchObject({ status: 'completed', truncated: true });
+    expect(byId.call_pending).toMatchObject({ status: 'running', output: '', isError: false });
+  });
+
+  it('creates a card for an orphaned tool result', () => {
+    const messages = [
+      userMessage('u1', 'Orphan'),
+      toolMessage('t1', [toolResultPart('ghost', 'read', 'some output', true)]),
+    ];
+    const [turn] = buildTurnsFromMessages(messages);
+    expect(turn.tools).toHaveLength(1);
+    expect(turn.tools[0]).toMatchObject({
+      callId: 'ghost',
+      name: 'read',
+      status: 'error',
+      output: 'some output',
+      isError: true,
+      arguments: null,
+    });
+  });
+
+  it('attaches compaction summaries to the current turn instead of starting a new one', () => {
+    const messages = [
+      userMessage('u1', 'Long task'),
+      assistantMessage(MESSAGE_ID, [textPart('First part.'), stepMetaPart()]),
+      {
+        id: 'compact-u',
+        session_id: SESSION_ID,
+        role: 'user' as const,
+        parts: [compactionPart('Earlier work summarized.')],
+        created_at: NOW + 5,
+      },
+      assistantMessage(MESSAGE_ID_2, [textPart('Second part.'), stepMetaPart()]),
+    ];
+    const turns = buildTurnsFromMessages(messages);
+    expect(turns).toHaveLength(1);
+    expect(turns[0].blocks.map((block) => block.kind)).toEqual(['text', 'compaction', 'text']);
+    expect(turns[0].blocks[1]).toMatchObject({
+      kind: 'compaction',
+      summary: 'Earlier work summarized.',
+    });
+    expect(turns[0].steps).toBe(2);
+  });
+
+  it('starts a new turn for each user prompt and skips system messages', () => {
+    const messages = [
+      {
+        id: 'sys',
+        session_id: SESSION_ID,
+        role: 'system' as const,
+        parts: [textPart('system prompt')],
+        created_at: NOW,
+      },
+      userMessage('u1', 'First question'),
+      assistantMessage(MESSAGE_ID, [textPart('First answer')]),
+      userMessage('u2', 'Second question', NOW + 10),
+      assistantMessage(MESSAGE_ID_2, [textPart('Second answer')], NOW + 11),
+    ];
+    const turns = buildTurnsFromMessages(messages);
+    expect(turns.map((turn) => turn.request?.text)).toEqual(['First question', 'Second question']);
+    expect(turns.map((turn) => turn.id)).toEqual(['turn-u1', 'turn-u2']);
+    expect(turns[1].blocks).toHaveLength(1);
+  });
+
+  it('handles history that begins mid-turn without a user message', () => {
+    const [turn] = buildTurnsFromMessages([
+      assistantMessage(MESSAGE_ID, [textPart('Partial history'), stepMetaPart()]),
+      toolMessage('t1', [toolResultPart('call_x', 'read', 'out')]),
+    ]);
+    expect(turn.request).toBeNull();
+    expect(turn.id).toBe(`turn-${MESSAGE_ID}`);
+    expect(turn.tools).toHaveLength(1);
+    expect(turn.steps).toBe(1);
+  });
+
+  it('merges live-only diff text and measured duration across a resync', () => {
+    const messages = [
+      userMessage('u1', 'Edit it'),
+      assistantMessage(MESSAGE_ID, [
+        textPart('Editing.'),
+        toolCallPart('call_edit', 'edit', { path: 'src/lib.rs' }),
+      ]),
+      toolMessage('t1', [toolResultPart('call_edit', 'edit', 'Edited src/lib.rs')]),
+    ];
+    const previous: ToolStepView[] = [
+      {
+        callId: 'call_edit',
+        messageId: MESSAGE_ID,
+        name: 'edit',
+        arguments: { path: 'src/lib.rs' },
+        argumentsText: '{\n  "path": "src/lib.rs"\n}',
+        status: 'completed',
+        progress: '',
+        output: 'stale live output',
+        isError: false,
+        truncated: false,
+        diff: '--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\n',
+        durationMs: 48,
+        startedAt: 1_000,
+        finishedAt: 1_048,
+        seq: 1,
+      },
+    ];
+    const extras = collectToolExtras([
+      {
+        id: 'turn-u1',
+        request: { id: 'u1', text: 'Edit it', createdAt: NOW },
+        blocks: [],
+        tools: previous,
+        notices: [],
+        usage: emptyTotals(),
+        steps: 0,
+        status: 'completed',
+        startedAt: NOW,
+        finishedAt: null,
+        sequence: 2,
+      },
+    ]);
+    expect(extras.get(toolKey(MESSAGE_ID, 'call_edit'))?.diff).toContain('--- a/src/lib.rs');
+    expect(extras.get('call_edit')?.diff).toContain('+++ b/src/lib.rs');
+
+    const [turn] = buildTurnsFromMessages(messages, extras);
+    const tool = turn.tools[0];
+    expect(tool.diff).toBe(previous[0].diff);
+    expect(tool.durationMs).toBe(48);
+    expect(tool.startedAt).toBe(1_000);
+    expect(tool.finishedAt).toBe(1_048);
+    // Persisted output/isError remain authoritative after the resync.
+    expect(tool.output).toBe('Edited src/lib.rs');
+    expect(tool.status).toBe('completed');
+    expect(turn.blocks.map((block) => block.kind)).toEqual(['text']);
+  });
+
+  it('falls back to the call id when a live tool was rekeyed to another message id', () => {
+    const messages = [
+      userMessage('u1', 'Edit it'),
+      assistantMessage(MESSAGE_ID, [toolCallPart('call_1', 'edit', { path: 'a' })]),
+      toolMessage('t1', [toolResultPart('call_1', 'edit', 'ok')]),
+    ];
+    const previous: ToolStepView[] = [
+      {
+        callId: 'call_1',
+        messageId: 'some-other-message',
+        name: 'edit',
+        arguments: null,
+        argumentsText: 'null',
+        status: 'completed',
+        progress: '',
+        output: '',
+        isError: false,
+        truncated: false,
+        diff: '--- a/other\n+++ b/other\n@@ -1 +1 @@\n-x\n+y\n',
+        durationMs: 10,
+        startedAt: 0,
+        finishedAt: 10,
+        seq: 0,
+      },
+    ];
+    // Live events key by message id, but collectToolExtras also records the
+    // bare call id so a rekeyed tool still keeps its live diff on resync.
+    const extras = collectToolExtras([
+      {
+        id: 'turn-u1',
+        request: null,
+        blocks: [],
+        tools: previous,
+        notices: [],
+        usage: emptyTotals(),
+        steps: 0,
+        status: 'completed',
+        startedAt: null,
+        finishedAt: null,
+        sequence: 1,
+      },
+    ]);
+    const [turn] = buildTurnsFromMessages(messages, extras);
+    // The fallback key is keyed by call id only when the message id is absent;
+    // collectToolExtras adds both forms, so a same-session resync still finds it.
+    expect(turn.tools[0].diff).toBe(previous[0].diff);
+    expect(turn.tools[0].messageId).toBe(MESSAGE_ID);
+  });
+});
+
+describe('telemetry and notice helpers', () => {
+  it('adds usage immutably', () => {
+    const base = emptyTotals();
+    const next = addUsage(
+      base,
+      { input_tokens: 10, output_tokens: 5, cache_read_tokens: 2, cache_write_tokens: 1 },
+      0.25,
+    );
+    expect(base).toEqual({
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      costUsd: 0,
+    });
+    expect(next).toEqual({
+      inputTokens: 10,
+      outputTokens: 5,
+      cacheReadTokens: 2,
+      cacheWriteTokens: 1,
+      costUsd: 0.25,
+    });
+    expect(addUsage(next, {
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+    }, Number.NaN).costUsd).toBe(0.25);
+  });
+
+  it('has a distinct notice for every turn stop reason', () => {
+    expect(turnStopNotice('completed', 1)).toEqual({
+      kind: 'success',
+      text: 'Turn complete · 1 step',
+    });
+    expect(turnStopNotice('completed', 3)).toEqual({
+      kind: 'success',
+      text: 'Turn complete · 3 steps',
+    });
+    expect(turnStopNotice('max_steps', 8)).toEqual({
+      kind: 'warning',
+      text: 'Stopped at the step limit after 8 steps.',
+    });
+    expect(turnStopNotice('cancelled', 2)).toEqual({
+      kind: 'warning',
+      text: 'Stopped — partial transcript kept.',
+    });
+    expect(turnStopNotice('error', 1)).toEqual({
+      kind: 'error',
+      text: 'Turn ended with an error — see the transcript above.',
+    });
+  });
+
+  it('counts diagnostics and todo progress', () => {
+    const counts = countDiagnostics({
+      'src/a.rs': [
+        {
+          path: 'src/a.rs',
+          line: 1,
+          column: 1,
+          severity: 'error',
+          message: 'bad',
+        },
+        {
+          path: 'src/a.rs',
+          line: 2,
+          column: 1,
+          severity: 'warning',
+          message: 'meh',
+        },
+      ],
+      'src/b.rs': [
+        {
+          path: 'src/b.rs',
+          line: 3,
+          column: 1,
+          severity: 'hint',
+          message: 'note',
+        },
+      ],
+      'src/c.rs': [],
+    });
+    expect(counts).toEqual({ total: 3, errors: 1, warnings: 1 });
+
+    const todos: TodoItem[] = [
+      { id: '1', content: 'Read', status: 'completed' },
+      { id: '2', content: 'Edit', status: 'in_progress' },
+      { id: '3', content: 'Test', status: 'pending' },
+      { id: '4', content: 'Drop', status: 'cancelled' },
+    ];
+    expect(todoProgress(todos)).toEqual({ done: 1, total: 4 });
+    expect(todoProgress([])).toEqual({ done: 0, total: 0 });
+  });
+
+  it('returns the head of the permission queue', () => {
+    const request = {
+      id: 'req-1',
+      session_id: SESSION_ID,
+      action: 'shell' as const,
+      target: 'cargo test',
+    };
+    expect(currentPermission([])).toBeNull();
+    expect(currentPermission([request])).toEqual(request);
+  });
+
+  it('keeps child session relationships available in fixtures', () => {
+    expect(CHILD_SESSION_ID).not.toBe(SESSION_ID);
+  });
+});
