@@ -179,7 +179,11 @@ async fn run_command(
     );
     let output = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
-    let reader = spawn_reader(master, Arc::clone(&output), Arc::clone(&stop));
+    // Keep the PTY master alive while the command runs: on Windows its
+    // ConPTY handle owns the console lifetime, and closing it is what lets a
+    // blocked reader observe EOF after the child has exited.
+    let reader = spawn_reader(master.as_ref(), Arc::clone(&output), Arc::clone(&stop));
+    let mut master = Some(master);
     let mut waiter = tokio::task::spawn_blocking(move || child.wait());
 
     let sleep = tokio::time::sleep(Duration::from_millis(timeout_ms));
@@ -191,6 +195,7 @@ async fn run_command(
             if tokio::time::timeout(REAP_GRACE, &mut waiter).await.is_ok() {
                 guard.disarm();
             }
+            close_master(&mut master);
             let _ = collect_output(reader, stop, output).await;
             Err(ToolError::Cancelled)
         }
@@ -199,21 +204,29 @@ async fn run_command(
             if tokio::time::timeout(REAP_GRACE, &mut waiter).await.is_ok() {
                 guard.disarm();
             }
+            close_master(&mut master);
             let raw = collect_output(reader, stop, output).await;
             Err(ToolError::Timeout(timeout_message(timeout_ms, &raw)))
         }
         joined = &mut waiter => match joined {
             Ok(Ok(status)) => {
                 guard.disarm();
+                close_master(&mut master);
                 let raw = collect_output(reader, stop, output).await;
                 Ok(tool_output(&raw, status.exit_code()))
             }
-            Ok(Err(error)) => Err(ToolError::Io(format!(
-                "failed to wait for command: {error}"
-            ))),
-            Err(error) => Err(ToolError::Other(format!(
-                "command waiter task failed: {error}"
-            ))),
+            Ok(Err(error)) => {
+                close_master(&mut master);
+                Err(ToolError::Io(format!(
+                    "failed to wait for command: {error}"
+                )))
+            }
+            Err(error) => {
+                close_master(&mut master);
+                Err(ToolError::Other(format!(
+                    "command waiter task failed: {error}"
+                )))
+            }
         },
     }
 }
@@ -335,22 +348,40 @@ async fn collect_output(
     std::mem::take(&mut *guard)
 }
 
+/// Release the PTY master's handles after the child is gone.
+///
+/// On Windows the `ConPtyMasterPty` owns the `HPCON`; while it stays alive the
+/// output pipe never reaches EOF and the blocking `read()` in the reader task
+/// would keep a Tokio blocking-pool thread stuck forever. Dropping the master
+/// closes the pseudo console so the reader observes EOF. On Unix the reader
+/// polls the borrowed raw descriptor and the master must stay alive instead.
+#[cfg(windows)]
+fn close_master(master: &mut Option<Box<dyn MasterPty + Send>>) {
+    let _ = master.take();
+}
+
+#[cfg(not(windows))]
+fn close_master(master: &mut Option<Box<dyn MasterPty + Send>>) {
+    let _ = master.as_ref();
+}
+
 /// Spawn the blocking PTY reader task.
 fn spawn_reader(
-    master: Box<dyn MasterPty + Send>,
+    master: &dyn MasterPty,
     output: Arc<Mutex<Vec<u8>>>,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
-    tokio::task::spawn_blocking(move || {
-        #[cfg(unix)]
-        {
-            if let Some(fd) = master.as_raw_fd() {
-                read_pty_unix(fd, &output, &stop);
-                return;
-            }
+    #[cfg(unix)]
+    {
+        if let Some(fd) = master.as_raw_fd() {
+            return tokio::task::spawn_blocking(move || read_pty_unix(fd, &output, &stop));
         }
-        read_pty_blocking(master, &output, &stop);
-    })
+    }
+    let reader = match master.try_clone_reader() {
+        Ok(reader) => reader,
+        Err(_) => return tokio::task::spawn_blocking(|| {}),
+    };
+    tokio::task::spawn_blocking(move || read_pty_blocking(reader, &output, &stop))
 }
 
 /// Append bytes to the shared output buffer.
@@ -365,14 +396,7 @@ fn append_output(output: &Mutex<Vec<u8>>, bytes: &[u8]) {
 /// (and on Windows, where `as_raw_fd` does not exist). The stop flag is
 /// checked between reads; a read already blocked is released by EOF once the
 /// child (or its Job Object) is gone.
-fn read_pty_blocking(
-    master: Box<dyn MasterPty + Send>,
-    output: &Mutex<Vec<u8>>,
-    stop: &AtomicBool,
-) {
-    let Ok(mut reader) = master.try_clone_reader() else {
-        return;
-    };
+fn read_pty_blocking(mut reader: Box<dyn Read + Send>, output: &Mutex<Vec<u8>>, stop: &AtomicBool) {
     let mut buffer = [0_u8; 8192];
     loop {
         if stop.load(Ordering::Relaxed) {
