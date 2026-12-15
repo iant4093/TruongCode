@@ -18,7 +18,7 @@ use tauri::State;
 use crate::app::AppRuntime;
 use crate::dto::{
     ComposerMenu, HomeOverview, ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto,
-    UndoResult, WorkspaceSnapshot,
+    SettingsOverview, UndoResult, WorkspaceSnapshot,
 };
 use crate::setup::SetupInfo;
 
@@ -73,6 +73,26 @@ pub async fn list_sessions(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<Sess
 #[tauri::command]
 pub async fn list_projects(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<ProjectDto>, String> {
     state.inner().list_projects().await
+}
+
+/// Settings overview: global config path, effective global permission settings
+/// and the read-only global MCP server list (T6.3).
+#[tauri::command]
+pub async fn get_settings_overview(
+    state: State<'_, Arc<AppRuntime>>,
+) -> Result<SettingsOverview, String> {
+    state.inner().settings_overview().await
+}
+
+/// Set one global permission action to allow/ask/deny; persists to the global
+/// config, applies to the live runtime and resolves with the refreshed overview.
+#[tauri::command]
+pub async fn set_permission(
+    state: State<'_, Arc<AppRuntime>>,
+    action: String,
+    effect: String,
+) -> Result<SettingsOverview, String> {
+    state.inner().set_permission(&action, &effect).await
 }
 
 /// Fork a session in the current workspace (optionally a specific session id);

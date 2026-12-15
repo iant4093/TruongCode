@@ -16,6 +16,7 @@ use opencode_core::message::{Message, MessagePart, Role};
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::PermissionAction;
 use opencode_core::permission::PermissionDecision;
+use opencode_core::permission::{PermissionEffect, PermissionScope};
 use opencode_core::provider::ReasoningEffort;
 use opencode_integrations::config::{load_config, ConfigPaths};
 use serde_json::{json, Value};
@@ -3224,6 +3225,536 @@ async fn workspace_relative_path_resolves_workspace_files_and_rejects_escapes() 
 }
 
 // ---------------------------------------------------------------------------
+// Settings: permissions + MCP overview (T6.3)
+// ---------------------------------------------------------------------------
+
+fn seed_settings_global_config(fixture: &WorkspaceFixture) {
+    std::fs::create_dir_all(
+        fixture
+            .paths
+            .global_config
+            .parent()
+            .expect("global config has a parent"),
+    )
+    .expect("create config dir");
+    std::fs::write(
+        &fixture.paths.global_config,
+        r#"reasoning_effort = "high"
+compaction_threshold = 0.70
+future_key = "keep-me"
+
+[permissions]
+read = "allow"
+edit = "allow"
+
+[permissions.glob]
+"**/*.rs" = "deny"
+
+[mcp.servers.demo]
+transport = "stdio"
+command = "demo-mcp"
+args = ["--stdio", "--verbose"]
+env = { DEMO_SECRET = "super-secret-env-value" }
+enabled = false
+
+[mcp.servers.remote]
+transport = "streamable_http"
+url = "https://mcp.example.test/sse"
+headers = { Authorization = "Bearer super-secret-header-token" }
+enabled = true
+"#,
+    )
+    .expect("seed global config");
+    // Project config: narrows global edit (allow → ask) and adds a project MCP
+    // server that must never be listed or auto-spawned.
+    let project =
+        std::fs::read_to_string(&fixture.paths.project_config).expect("read project config");
+    std::fs::write(
+        &fixture.paths.project_config,
+        format!(
+            "{project}\n[permissions]\nedit = \"ask\"\n\n[mcp.servers.project_only]\ntransport = \"stdio\"\ncommand = \"project-mcp\"\n"
+        ),
+    )
+    .expect("append project config");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_overview_reports_global_permissions_and_mcp_without_secrets_or_project_entries_and_set_permission_preserves_state(
+) {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    seed_settings_global_config(&fixture);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    let overview = runtime
+        .settings_overview()
+        .await
+        .expect("settings overview");
+    assert!(
+        overview.config_path.ends_with("config.toml"),
+        "{}",
+        overview.config_path
+    );
+    assert_eq!(
+        overview
+            .permissions
+            .iter()
+            .map(|row| row.action.as_str())
+            .collect::<Vec<_>>(),
+        vec!["read", "edit", "glob", "grep", "shell", "webfetch", "subagent"]
+    );
+    let by_action = |action: &str| {
+        overview
+            .permissions
+            .iter()
+            .find(|row| row.action == action)
+            .expect("permission row")
+    };
+    assert_eq!(by_action("read").effect, "allow");
+    assert!(!by_action("read").has_pattern_rules);
+    assert_eq!(
+        by_action("edit").effect,
+        "allow",
+        "overview reports the global setting, not the narrowed project rule"
+    );
+    assert!(!by_action("edit").has_pattern_rules);
+    let glob = by_action("glob");
+    assert_eq!(
+        glob.effect, "deny",
+        "uniform pattern table reports its effect"
+    );
+    assert!(glob.has_pattern_rules);
+    assert_eq!(glob.pattern_count, 1);
+    for action in ["grep", "shell", "webfetch", "subagent"] {
+        assert_eq!(
+            by_action(action).effect,
+            "ask",
+            "missing global rule → engine fallback ask"
+        );
+        assert!(!by_action(action).has_pattern_rules);
+    }
+    // MCP: global servers only, sorted, normalized transport, no project entry.
+    assert_eq!(overview.mcp_servers.len(), 2);
+    assert_eq!(overview.mcp_servers[0].name, "demo");
+    assert_eq!(overview.mcp_servers[0].transport, "stdio");
+    assert_eq!(
+        overview.mcp_servers[0].summary,
+        "demo-mcp --stdio --verbose"
+    );
+    assert!(!overview.mcp_servers[0].enabled);
+    assert_eq!(overview.mcp_servers[1].name, "remote");
+    assert_eq!(overview.mcp_servers[1].transport, "http");
+    assert_eq!(
+        overview.mcp_servers[1].summary,
+        "https://mcp.example.test/sse"
+    );
+    assert!(overview.mcp_servers[1].enabled);
+    assert!(overview
+        .mcp_servers
+        .iter()
+        .all(|server| server.name != "project_only"));
+    let wire = serde_json::to_string(&overview).expect("serialize overview");
+    for secret in [
+        "super-secret-env-value",
+        "super-secret-header-token",
+        "DEMO_SECRET",
+        "Authorization",
+        "project-mcp",
+    ] {
+        assert!(!wire.contains(secret), "overview leaked `{secret}`: {wire}");
+    }
+
+    // Create state that set_permission must preserve.
+    let created = runtime.new_session().await.expect("session");
+    let session_id = created.session.id;
+    runtime
+        .rename_session("Settings session")
+        .await
+        .expect("rename");
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        fixture
+            .paths
+            .data_dir
+            .join(opencode_tui::runtime::DB_FILENAME),
+    )
+    .expect("repo");
+    repo.append_message(&Message {
+        id: Uuid::new_v4(),
+        session_id,
+        role: Role::User,
+        parts: vec![MessagePart::Text {
+            text: "Keep this transcript".to_owned(),
+        }],
+        created_at: 1_700_000_000_000,
+    })
+    .expect("append message");
+    drop(repo);
+    let before = runtime.bootstrap().await.expect("bootstrap before");
+    let project_before =
+        std::fs::read_to_string(&fixture.paths.project_config).expect("project config before");
+
+    // "edit" is already globally allow with no pattern rules → no-op overview.
+    let noop = runtime
+        .set_permission("edit", "allow")
+        .await
+        .expect("no-op edit allow");
+    assert_eq!(
+        noop.permissions
+            .iter()
+            .find(|r| r.action == "edit")
+            .map(|r| r.effect.as_str()),
+        Some("allow")
+    );
+
+    // Replace the global edit rule with deny; preserve session/transcript/model/mode
+    // and every unrelated global/project key.
+    let updated = runtime
+        .set_permission("edit", "deny")
+        .await
+        .expect("set edit deny");
+    assert_eq!(
+        updated
+            .permissions
+            .iter()
+            .find(|r| r.action == "edit")
+            .map(|r| r.effect.as_str()),
+        Some("deny")
+    );
+    assert_eq!(
+        updated
+            .permissions
+            .iter()
+            .find(|r| r.action == "read")
+            .map(|r| r.effect.as_str()),
+        Some("allow")
+    );
+    assert_eq!(
+        updated
+            .permissions
+            .iter()
+            .find(|r| r.action == "glob")
+            .map(|r| r.effect.as_str()),
+        Some("deny")
+    );
+    assert_eq!(updated.mcp_servers.len(), 2, "MCP servers preserved");
+    let after = runtime.bootstrap().await.expect("bootstrap after");
+    assert_eq!(
+        after.session.as_ref().map(|session| session.id),
+        Some(session_id)
+    );
+    assert_eq!(
+        after.session.as_ref().map(|session| session.title.as_str()),
+        Some("Settings session")
+    );
+    assert_eq!(after.messages.len(), 1);
+    assert_eq!(after.messages[0].parts.len(), 1);
+    assert_eq!(after.model_id, before.model_id);
+    assert_eq!(after.mode, before.mode);
+    assert_eq!(after.reasoning_effort, before.reasoning_effort);
+    assert!(!after.busy);
+
+    let config_path = &fixture.paths.global_config;
+    let raw: toml::Table =
+        toml::from_str(&std::fs::read_to_string(config_path).expect("read config"))
+            .expect("parse config");
+    assert_eq!(
+        raw.get("reasoning_effort").and_then(toml::Value::as_str),
+        Some("high"),
+        "reasoning_effort preserved"
+    );
+    assert_eq!(
+        raw.get("compaction_threshold")
+            .and_then(toml::Value::as_float),
+        Some(0.70)
+    );
+    assert_eq!(
+        raw.get("future_key").and_then(toml::Value::as_str),
+        Some("keep-me")
+    );
+    let permissions = raw
+        .get("permissions")
+        .and_then(toml::Value::as_table)
+        .expect("permissions");
+    assert_eq!(
+        permissions.get("edit").and_then(toml::Value::as_str),
+        Some("deny")
+    );
+    assert_eq!(
+        permissions.get("read").and_then(toml::Value::as_str),
+        Some("allow")
+    );
+    assert!(
+        permissions
+            .get("glob")
+            .and_then(toml::Value::as_table)
+            .is_some(),
+        "glob pattern table preserved"
+    );
+    let mcp = raw
+        .get("mcp")
+        .and_then(toml::Value::as_table)
+        .expect("mcp preserved");
+    assert!(mcp.get("servers").and_then(toml::Value::as_table).is_some());
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).expect("project config after"),
+        project_before,
+        "set_permission must never touch project config"
+    );
+
+    // Project narrowing stays in the merged rules (global deny + project ask both
+    // present; the project rule can only narrow, never widen).
+    let merged = load_config(&fixture.paths).expect("merged config");
+    assert!(merged.permissions.iter().any(|rule| {
+        rule.scope == PermissionScope::Global
+            && rule.action == PermissionAction::Edit
+            && rule.effect == PermissionEffect::Deny
+    }));
+    assert!(merged.permissions.iter().any(|rule| {
+        rule.scope == PermissionScope::Project
+            && rule.action == PermissionAction::Edit
+            && rule.effect == PermissionEffect::Ask
+    }));
+
+    // Clearing shell's absent rule to deny writes a single string entry.
+    let shell = runtime
+        .set_permission("shell", "deny")
+        .await
+        .expect("set shell deny");
+    assert_eq!(
+        shell
+            .permissions
+            .iter()
+            .find(|r| r.action == "shell")
+            .map(|r| r.effect.as_str()),
+        Some("deny")
+    );
+    let after_shell = runtime.bootstrap().await.expect("bootstrap after shell");
+    assert_eq!(
+        after_shell.session.as_ref().map(|session| session.id),
+        Some(session_id)
+    );
+    assert_eq!(after_shell.messages.len(), 1);
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_permission_changes_live_permission_decisions_and_refuses_busy_or_invalid_requests() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("allowed.txt", "allowed\n")),
+        ScriptedTurn::new(text_turn("Allowed write done.")),
+        ScriptedTurn::new(write_tool_turn("denied.txt", "denied\n")),
+        ScriptedTurn::new(text_turn("Denied write done.")),
+        ScriptedTurn::new(write_tool_turn("asked.txt", "asked\n")),
+        ScriptedTurn::new(text_turn("Asked write done.")),
+        ScriptedTurn::delayed(text_turn("slow reply"), Duration::from_millis(600)),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    std::fs::create_dir_all(fixture.paths.global_config.parent().expect("config parent"))
+        .expect("config dir");
+    std::fs::write(
+        &fixture.paths.global_config,
+        "[permissions]\nedit = \"ask\"\n",
+    )
+    .expect("seed permissions");
+    let (runtime, sink) = start_runtime(&fixture).await;
+    runtime.new_session().await.expect("new session");
+
+    // 1) Allow: the write tool auto-runs, no permission prompt, file written.
+    runtime
+        .set_permission("edit", "allow")
+        .await
+        .expect("set edit allow");
+    runtime
+        .send_prompt("write allowed")
+        .await
+        .expect("send allow");
+    let after_allow = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(
+        fixture.workspace.join("allowed.txt").exists(),
+        "Allow runs silently without prompting"
+    );
+    assert!(
+        !sink
+            .events()
+            .iter()
+            .any(|event| matches!(event, AgentEvent::PermissionRequested { .. })),
+        "Allow must not raise a permission prompt"
+    );
+    let allowed_result = after_allow
+        .messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .find_map(|part| match part {
+            MessagePart::ToolResult {
+                output, is_error, ..
+            } => Some((output.clone(), *is_error)),
+            _ => None,
+        })
+        .expect("tool result for allowed write");
+    assert!(
+        !allowed_result.1,
+        "allowed write result is not an error: {allowed_result:?}"
+    );
+
+    // 2) Deny: the write tool is blocked (no prompt, no file, error tool result).
+    let before_deny = runtime.bootstrap().await.expect("bootstrap before deny");
+    let deny_overview = runtime
+        .set_permission("edit", "deny")
+        .await
+        .expect("set edit deny");
+    assert_eq!(
+        deny_overview
+            .permissions
+            .iter()
+            .find(|r| r.action == "edit")
+            .map(|r| r.effect.as_str()),
+        Some("deny")
+    );
+    let after_set_deny = runtime.bootstrap().await.expect("bootstrap after set deny");
+    assert_eq!(
+        after_set_deny.session.as_ref().map(|s| s.id),
+        before_deny.session.as_ref().map(|s| s.id),
+        "active session preserved"
+    );
+    assert_eq!(
+        after_set_deny.messages.len(),
+        before_deny.messages.len(),
+        "transcript preserved while changing rules"
+    );
+    let prompts_before_deny = sink
+        .events()
+        .iter()
+        .filter(|event| matches!(event, AgentEvent::PermissionRequested { .. }))
+        .count();
+    runtime
+        .send_prompt("write denied")
+        .await
+        .expect("send deny");
+    let after_deny = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(
+        !fixture.workspace.join("denied.txt").exists(),
+        "Deny blocks the write; no file created"
+    );
+    let denied_result = after_deny
+        .messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            MessagePart::ToolResult {
+                output, is_error, ..
+            } => Some((output.clone(), *is_error)),
+            _ => None,
+        })
+        .rfind(|(_, is_error)| *is_error)
+        .expect("denied tool result");
+    assert!(
+        denied_result.0.to_lowercase().contains("denied")
+            || denied_result.0.to_lowercase().contains("permission"),
+        "clean denial: {denied_result:?}"
+    );
+    let prompts_after_deny = sink
+        .events()
+        .iter()
+        .filter(|event| matches!(event, AgentEvent::PermissionRequested { .. }))
+        .count();
+    assert_eq!(
+        prompts_after_deny, prompts_before_deny,
+        "Deny must not raise a permission prompt"
+    );
+
+    // 3) Ask: a permission prompt is raised; answering Allow permits the write.
+    runtime
+        .set_permission("edit", "ask")
+        .await
+        .expect("set edit ask");
+    runtime.send_prompt("write asked").await.expect("send ask");
+    let requested = wait_for_event(
+        &sink,
+        |event| matches!(event, AgentEvent::PermissionRequested { .. }),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("Ask raises a permission prompt");
+    let request = match requested {
+        AgentEvent::PermissionRequested { request } => request,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    assert_eq!(request.action, PermissionAction::Edit);
+    let answered = runtime
+        .reply_permission(&request.id.to_string(), PermissionDecision::Allow)
+        .await
+        .expect("reply allow");
+    assert!(answered);
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(
+        fixture.workspace.join("asked.txt").exists(),
+        "answering Allow lets the write proceed"
+    );
+
+    // 4) Busy: changing permissions during a running turn is refused cleanly
+    // (no cancellation, config untouched).
+    runtime
+        .send_prompt("slow turn")
+        .await
+        .expect("start slow turn");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let busy_error = runtime
+        .set_permission("edit", "allow")
+        .await
+        .expect_err("busy permission change");
+    assert!(
+        busy_error.contains("while a turn is running"),
+        "{busy_error}"
+    );
+    let raw: toml::Table =
+        toml::from_str(&std::fs::read_to_string(&fixture.paths.global_config).expect("config"))
+            .expect("parse");
+    assert_eq!(
+        raw.get("permissions")
+            .and_then(toml::Value::as_table)
+            .and_then(|p| p.get("edit"))
+            .and_then(toml::Value::as_str),
+        Some("ask"),
+        "busy change leaves config untouched"
+    );
+    runtime.cancel_turn().await.expect("cancel slow turn");
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    // 5) Validation errors are clean and do not touch the config.
+    let bad_action = runtime
+        .set_permission("plugin", "allow")
+        .await
+        .expect_err("bad action");
+    assert!(
+        bad_action.contains("unknown permission action"),
+        "{bad_action}"
+    );
+    let bad_effect = runtime
+        .set_permission("edit", "always")
+        .await
+        .expect_err("bad effect");
+    assert!(
+        bad_effect.contains("unknown permission effect"),
+        "{bad_effect}"
+    );
+    let still_ask = runtime.settings_overview().await.expect("overview");
+    assert_eq!(
+        still_ask
+            .permissions
+            .iter()
+            .find(|r| r.action == "edit")
+            .map(|r| r.effect.as_str()),
+        Some("ask")
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
 // Undo + shutdown
 // ---------------------------------------------------------------------------
 
@@ -5377,6 +5908,172 @@ async fn fork_delete_and_workspace_relative_path_ipc_commands_are_registered_wit
             .contains("outside the workspace"),
         "{outside}"
     );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_the_documented_wire_shape(
+) {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    seed_settings_global_config(&fixture);
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // `get_settings_overview` (no args): config path + 7 permissions + 2 global MCP servers.
+    let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
+        .expect("get_settings_overview IPC ok");
+    let object = overview.as_object().expect("overview object");
+    assert_eq!(object.len(), 3, "exact overview keys: {object:?}");
+    assert!(object.contains_key("config_path"));
+    assert!(object.contains_key("permissions"));
+    assert!(object.contains_key("mcp_servers"));
+    let config_path = overview["config_path"].as_str().expect("config path");
+    assert!(config_path.ends_with("config.toml"), "{config_path}");
+    let permissions = overview["permissions"]
+        .as_array()
+        .expect("permissions array");
+    assert_eq!(permissions.len(), 7);
+    let edit = permissions
+        .iter()
+        .find(|row| row["action"] == "edit")
+        .expect("edit row");
+    assert_eq!(edit["effect"], "allow");
+    let edit_keys = edit.as_object().expect("edit row object");
+    assert_eq!(
+        edit_keys.len(),
+        4,
+        "exact permission row keys: {edit_keys:?}"
+    );
+    for key in ["action", "effect", "has_pattern_rules", "pattern_count"] {
+        assert!(
+            edit_keys.contains_key(key),
+            "missing permission key `{key}`"
+        );
+    }
+    let glob = permissions
+        .iter()
+        .find(|row| row["action"] == "glob")
+        .expect("glob row");
+    assert_eq!(glob["effect"], "deny");
+    assert_eq!(glob["has_pattern_rules"], true);
+    assert_eq!(glob["pattern_count"], 1);
+    let mcp = overview["mcp_servers"].as_array().expect("mcp array");
+    assert_eq!(mcp.len(), 2);
+    let names: Vec<&str> = mcp.iter().filter_map(|row| row["name"].as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["demo", "remote"],
+        "global only, project_only absent"
+    );
+    let demo_keys = mcp[0].as_object().expect("mcp row object");
+    assert_eq!(
+        demo_keys.len(),
+        4,
+        "exact mcp row keys (no env/headers): {demo_keys:?}"
+    );
+    for key in ["name", "transport", "summary", "enabled"] {
+        assert!(demo_keys.contains_key(key), "missing mcp key `{key}`");
+    }
+    let raw_overview = overview.to_string();
+    for secret in [
+        "super-secret",
+        "DEMO_SECRET",
+        "Authorization",
+        "project_only",
+        "project-mcp",
+    ] {
+        assert!(
+            !raw_overview.contains(secret),
+            "IPC overview leaked `{secret}`: {raw_overview}"
+        );
+    }
+
+    // `set_permission` takes `{ action, effect }`, persists globally, applies live
+    // and resolves with the refreshed overview.
+    let updated = invoke_ipc(
+        &webview,
+        "set_permission",
+        json!({"action": "edit", "effect": "deny"}),
+    )
+    .expect("set_permission IPC ok");
+    let edit_after = updated["permissions"]
+        .as_array()
+        .expect("permissions")
+        .iter()
+        .find(|row| row["action"] == "edit")
+        .expect("edit row");
+    assert_eq!(edit_after["effect"], "deny");
+    let read_after = updated["permissions"]
+        .as_array()
+        .expect("permissions")
+        .iter()
+        .find(|row| row["action"] == "read")
+        .expect("read row");
+    assert_eq!(read_after["effect"], "allow", "other actions preserved");
+    let raw: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+    )
+    .expect("parse config");
+    assert_eq!(
+        raw.get("permissions")
+            .and_then(toml::Value::as_table)
+            .and_then(|p| p.get("edit"))
+            .and_then(toml::Value::as_str),
+        Some("deny")
+    );
+    assert_eq!(
+        raw.get("reasoning_effort").and_then(toml::Value::as_str),
+        Some("high"),
+        "reasoning_effort preserved"
+    );
+
+    // Invalid action/effect reject cleanly and leave the overview unchanged.
+    let bad_action = invoke_ipc(
+        &webview,
+        "set_permission",
+        json!({"action": "plugin", "effect": "allow"}),
+    )
+    .expect_err("invalid action over IPC");
+    assert!(
+        bad_action
+            .as_str()
+            .unwrap_or_default()
+            .contains("unknown permission action"),
+        "{bad_action}"
+    );
+    let bad_effect = invoke_ipc(
+        &webview,
+        "set_permission",
+        json!({"action": "edit", "effect": "always"}),
+    )
+    .expect_err("invalid effect over IPC");
+    assert!(
+        bad_effect
+            .as_str()
+            .unwrap_or_default()
+            .contains("unknown permission effect"),
+        "{bad_effect}"
+    );
+    let after_errors =
+        invoke_ipc(&webview, "get_settings_overview", json!({})).expect("overview after errors");
+    let edit_still = after_errors["permissions"]
+        .as_array()
+        .expect("permissions")
+        .iter()
+        .find(|row| row["action"] == "edit")
+        .expect("edit row");
+    assert_eq!(edit_still["effect"], "deny");
 
     runtime.shutdown().await;
     provider.shutdown().await;
