@@ -27,6 +27,7 @@ const BASE: PaletteCommandInput = {
   mode: 'build',
   canPrevious: true,
   canNext: true,
+  canCycleVariant: true,
 };
 const commandInput = (overrides: Partial<PaletteCommandInput> = {}) => ({ ...BASE, ...overrides });
 
@@ -68,9 +69,10 @@ describe('paletteCommands', () => {
       'toggle-mode',
       'compact',
       'open-model',
+      'cycle-variant',
       'focus-composer',
     ]);
-    expect(commands).toHaveLength(17);
+    expect(commands).toHaveLength(18);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -81,6 +83,8 @@ describe('paletteCommands', () => {
     expect(byId['open-project']?.shortcut).toBe('⌘O');
     expect(byId.settings?.shortcut).toBe('⌘,');
     expect(byId['rename-session']?.shortcut).toBe('⌃R');
+    expect(byId['open-model']?.shortcut).toBe('⌘K');
+    expect(byId['cycle-variant']?.shortcut).toBe('⇧⌘D');
     expect(byId['export-session']?.shortcut).toBeUndefined();
     expect(byId['fork-session']?.label).toBe('Fork session');
     expect(byId['fork-session']?.shortcut).toBeUndefined();
@@ -95,6 +99,8 @@ describe('paletteCommands', () => {
     expect(win.find((c) => c.id === 'new-session')?.shortcut).toBe('Ctrl+T');
     expect(win.find((c) => c.id === 'previous-session')?.shortcut).toBe('Alt+↑');
     expect(win.find((c) => c.id === 'rename-session')?.shortcut).toBe('Ctrl+R');
+    expect(win.find((c) => c.id === 'open-model')?.shortcut).toBe('Ctrl+K');
+    expect(win.find((c) => c.id === 'cycle-variant')?.shortcut).toBe('Ctrl+Shift+D');
   });
 
   it('disables session-only commands when there is no active session, but keeps them visible', () => {
@@ -120,10 +126,24 @@ describe('paletteCommands', () => {
       'open-project',
       'settings',
       'open-model',
+      'cycle-variant',
       'focus-composer',
     ]) {
       expect(byId[id]?.disabled, id).toBeFalsy();
     }
+  });
+
+  it('disables the reasoning-variant cycle when the active model has no variants', () => {
+    const plain = Object.fromEntries(
+      paletteCommands(commandInput({ canCycleVariant: false })).map((c) => [c.id, c]),
+    );
+    expect(plain['cycle-variant']?.disabled).toBe(true);
+    expect(plain['cycle-variant']?.disabledReason).toBe('This model has no reasoning variants');
+    expect(plain['open-model']?.disabled).toBeFalsy();
+    const reasoning = Object.fromEntries(
+      paletteCommands(commandInput({ canCycleVariant: true })).map((c) => [c.id, c]),
+    );
+    expect(reasoning['cycle-variant']?.disabled).toBeFalsy();
   });
 
   it('disables turn-conflicting commands while busy and explains why; rename/export/inspector stay usable', () => {
@@ -190,6 +210,7 @@ describe('filterPaletteCommands', () => {
       'settings',
       'toggle-mode',
       'open-model',
+      'cycle-variant',
     ]);
     expect(filterPaletteCommands(commands, 'project').map((c) => c.id)).toEqual([
       'home',
@@ -265,13 +286,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(17);
+    expect(all.commands).toHaveLength(18);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(19);
+    expect(all.entries).toHaveLength(20);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[17]?.kind).toBe('session');
+    expect(all.entries[18]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[17] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[18] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([

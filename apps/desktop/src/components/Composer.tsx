@@ -207,6 +207,16 @@ function ComposerImpl({
     if (!showAgent) setAgentOpen(false);
   }, [showAgent]);
 
+  // Opening the model picker (mod+k / `/model` / palette / shortcut) owns the
+  // composer's overlays, so close the slash/@ popup and the "+" and agent
+  // menus instead of stacking a second popover under the dropdown.
+  useEffect(() => {
+    if (modelMenuSignal <= 0) return;
+    setDismissed(true);
+    setPlusOpen(false);
+    setAgentOpen(false);
+  }, [modelMenuSignal]);
+
   const trigger = useMemo(() => {
     if (dismissed || locked) return null;
     return detectComposerTrigger(value, caret);

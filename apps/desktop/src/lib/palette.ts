@@ -28,6 +28,7 @@ export type PaletteCommandId =
   | 'toggle-mode'
   | 'compact'
   | 'open-model'
+  | 'cycle-variant'
   | 'focus-composer';
 
 export interface PaletteCommand {
@@ -57,6 +58,8 @@ export interface PaletteCommandInput {
   /** True when alt+up / alt+down has a target session. */
   canPrevious: boolean;
   canNext: boolean;
+  /** True when the active model exposes more than Default (mod+shift+d has a target). */
+  canCycleVariant: boolean;
 }
 
 /**
@@ -65,7 +68,8 @@ export interface PaletteCommandInput {
  * jump around and keyboard navigation can skip them.
  */
 export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
-  const { hints, hasSession, busy, inspectorOpen, mode, canPrevious, canNext } = input;
+  const { hints, hasSession, busy, inspectorOpen, mode, canPrevious, canNext, canCycleVariant } =
+    input;
   const noSession = hasSession ? undefined : 'No active session';
   const busyReason = busy ? 'Unavailable while a turn is running' : undefined;
   const commands: PaletteCommand[] = [
@@ -192,6 +196,16 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       label: 'Open model menu',
       description: 'Switch the model for this workspace',
       keywords: ['model', 'llm', 'provider', 'switch'],
+      shortcut: hints.modelPicker,
+    },
+    {
+      id: 'cycle-variant',
+      label: 'Cycle reasoning variant',
+      description: 'Switch the active model to its next reasoning effort',
+      keywords: ['model', 'reasoning', 'effort', 'thinking', 'variant', 'cycle', 'next'],
+      shortcut: hints.cycleVariant,
+      disabled: !canCycleVariant,
+      disabledReason: canCycleVariant ? undefined : 'This model has no reasoning variants',
     },
     {
       id: 'focus-composer',

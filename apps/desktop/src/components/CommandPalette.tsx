@@ -15,6 +15,7 @@ import {
   Cpu,
   FileJson,
   FolderOpen,
+  Gauge,
   GitFork,
   Home,
   MessageSquare,
@@ -60,6 +61,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'toggle-mode': Compass,
   compact: Minimize2,
   'open-model': Cpu,
+  'cycle-variant': Gauge,
   'focus-composer': TextCursorInput,
 };
 

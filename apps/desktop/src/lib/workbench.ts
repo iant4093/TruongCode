@@ -441,6 +441,22 @@ export function setMode(state: WorkbenchState, mode: AgentMode): WorkbenchState 
   return { ...state, mode, activeSession, sessions, announcement: `Mode set to ${mode}.` };
 }
 
+/**
+ * Reasoning variant that follows `current` (null = Default) in catalog order,
+ * wrapping from the strongest effort back to Default. Non-reasoning models
+ * expose only Default and return null, so callers can no-op instead of
+ * pretending to cycle.
+ */
+export function nextReasoningVariant(
+  variants: readonly ReasoningVariant[],
+  current: ReasoningEffort | null,
+): ReasoningVariant | null {
+  if (variants.length <= 1) return null;
+  const currentId = current ?? 'default';
+  const index = variants.findIndex((variant) => variant.id === currentId);
+  return variants[(index + 1) % variants.length] ?? null;
+}
+
 // ---------------------------------------------------------------------------
 // Optimistic send + command transitions
 // ---------------------------------------------------------------------------

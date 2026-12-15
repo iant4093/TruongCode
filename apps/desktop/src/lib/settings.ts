@@ -282,7 +282,7 @@ export function shortcutGroups(isMac: boolean): ShortcutGroup[] {
       title: 'General',
       rows: [
         {
-          keys: [chord('⌘K', 'Ctrl+K'), chord('⇧⌘P', 'Ctrl+Shift+P')],
+          keys: [chord('⇧⌘P', 'Ctrl+Shift+P')],
           description: 'Open the command palette',
         },
         {
@@ -302,8 +302,12 @@ export function shortcutGroups(isMac: boolean): ShortcutGroup[] {
           description: 'Open the recent-project switcher',
         },
         {
-          keys: ['Esc'],
-          description: 'Close the palette or an open menu first; otherwise stop a running turn',
+          keys: [chord('⌘=', 'Ctrl+='), chord('⌘-', 'Ctrl+-'), chord('⌘0', 'Ctrl+0')],
+          description: 'Zoom in, out or reset the interface to 100%',
+        },
+        {
+          keys: ['Esc', 'Ctrl+G'],
+          description: 'Esc closes the palette or menu first; either stops a running turn',
         },
       ],
     },
@@ -327,6 +331,10 @@ export function shortcutGroups(isMac: boolean): ShortcutGroup[] {
           keys: [chord('⌃R', 'Ctrl+R')],
           description: 'Rename the current session',
         },
+        {
+          keys: [chord('⇧⌘A', 'Ctrl+Shift+A')],
+          description: 'Toggle auto-accept permissions (new prompts allow once)',
+        },
       ],
     },
     {
@@ -347,7 +355,7 @@ export function shortcutGroups(isMac: boolean): ShortcutGroup[] {
     {
       id: 'models',
       title: 'Models',
-      note: 'Reasoning variants are chosen from the button beside the model; there is no dedicated variant shortcut.',
+      note: 'Reasoning variants follow the model catalog (Default first); non-reasoning models expose only Default.',
       rows: [
         {
           keys: ['/model'],
@@ -355,7 +363,15 @@ export function shortcutGroups(isMac: boolean): ShortcutGroup[] {
         },
         {
           keys: [chord('⌘K', 'Ctrl+K')],
-          description: 'Command palette → “Open model menu” or “Cycle reasoning variant”',
+          description: 'Open the composer model picker from any view',
+        },
+        {
+          keys: [chord('⇧⌘D', 'Ctrl+Shift+D')],
+          description: 'Cycle the active model’s reasoning variant (wraps to Default)',
+        },
+        {
+          keys: [chord('⌘.', 'Ctrl+.'), chord('⇧⌘.', 'Ctrl+Shift+.')],
+          description: 'Toggle Build ↔ Plan mode (Explore stays read-only)',
         },
       ],
     },

@@ -10,6 +10,7 @@ import {
   dismissLedgerNotice,
   dismissPermission,
   initialState,
+  nextReasoningVariant,
   pushAlert,
   pushLedgerNotice,
   rollbackOptimisticTurn,
@@ -1031,5 +1032,21 @@ describe('reasoning variant state (T6.1)', () => {
     );
     expect(afterMode.reasoningEffort).toBe('high');
     expect(afterMode.mode).toBe('plan');
+  });
+
+  it('cycles reasoning variants in catalog order and wraps back to Default', () => {
+    const variants = [
+      { id: 'default' as const, label: 'Default' },
+      { id: 'low' as const, label: 'Low' },
+      { id: 'high' as const, label: 'High' },
+    ];
+    expect(nextReasoningVariant(variants, null)?.id).toBe('low');
+    expect(nextReasoningVariant(variants, 'low')?.id).toBe('high');
+    expect(nextReasoningVariant(variants, 'high')?.id).toBe('default');
+    // A stale/unknown effort safely restarts at Default.
+    expect(nextReasoningVariant(variants, 'xhigh')?.id).toBe('default');
+    // Non-reasoning models expose only Default (or nothing): no-op, never a fake cycle.
+    expect(nextReasoningVariant([{ id: 'default', label: 'Default' }], null)).toBeNull();
+    expect(nextReasoningVariant([], null)).toBeNull();
   });
 });

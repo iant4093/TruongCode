@@ -33,10 +33,14 @@ export interface ShortcutHints {
   projectSwitch: string;
   /** mod+o — open the recent-project switcher / folder dialog. */
   openProject: string;
-  /** mod+k — command palette. */
+  /** mod+shift+p — command palette. */
   palette: string;
-  /** mod+shift+p — command palette (second chord). */
-  paletteAlt: string;
+  /** mod+k — open/focus the composer model picker. */
+  modelPicker: string;
+  /** mod+shift+d — cycle the active model's reasoning variant. */
+  cycleVariant: string;
+  /** mod+. — toggle Build / Plan mode. */
+  cycleMode: string;
   /** alt+up — previous top-level session in this workspace. */
   previousSession: string;
   /** alt+down — next top-level session in this workspace. */
@@ -59,8 +63,10 @@ export function shortcutHints(isMac: boolean): ShortcutHints {
       settings: '⌘,',
       projectSwitch: '⇧⌘O',
       openProject: '⌘O',
-      palette: '⌘K',
-      paletteAlt: '⇧⌘P',
+      palette: '⇧⌘P',
+      modelPicker: '⌘K',
+      cycleVariant: '⇧⌘D',
+      cycleMode: '⌘.',
       previousSession: '⌥↑',
       nextSession: '⌥↓',
       rename: '⌃R',
@@ -73,8 +79,10 @@ export function shortcutHints(isMac: boolean): ShortcutHints {
     settings: 'Ctrl+,',
     projectSwitch: 'Ctrl+Shift+O',
     openProject: 'Ctrl+O',
-    palette: 'Ctrl+K',
-    paletteAlt: 'Ctrl+Shift+P',
+    palette: 'Ctrl+Shift+P',
+    modelPicker: 'Ctrl+K',
+    cycleVariant: 'Ctrl+Shift+D',
+    cycleMode: 'Ctrl+.',
     previousSession: 'Alt+↑',
     nextSession: 'Alt+↓',
     rename: 'Ctrl+R',
