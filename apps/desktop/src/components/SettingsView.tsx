@@ -5,7 +5,9 @@
 // — with vertical tablist/panel accessibility and roving focus. The right
 // column keeps the Settings heading + version. All controls are real: UI
 // preferences, model visibility, projects, providers, links and updates.
-import { useEffect, useRef, useState } from 'react';
+// T18: the active tab is controlled by App so the model picker's Manage models
+// / Connect provider footer actions can deep-link to Models / Providers.
+import { useEffect, useRef } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   ArrowLeft,
@@ -65,6 +67,8 @@ const SETTINGS_TAB_ICONS = {
 export function SettingsView({
   appVersion,
   phase,
+  activeTab,
+  onSelectTab,
   board,
   update,
   overview,
@@ -116,6 +120,9 @@ export function SettingsView({
 }: {
   appVersion: string | null;
   phase: ShellPhase;
+  /** Selected Settings tab (App-owned; picker footer deep links to models/providers). */
+  activeTab: SettingsTabId;
+  onSelectTab: (tab: SettingsTabId) => void;
   board: WorkbenchState;
   update: UpdateState;
   overview: SettingsOverview | null;
@@ -165,7 +172,6 @@ export function SettingsView({
   onRemoteTailscaleDisable: () => void;
   onRemoteTailscaleRefresh: () => void;
 }) {
-  const [activeTab, setActiveTab] = useState<SettingsTabId>('preferences');
   const rootRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const current = versionLabel(appVersion);
@@ -180,7 +186,7 @@ export function SettingsView({
   }, [activeTab]);
 
   function selectTab(next: SettingsTabId) {
-    setActiveTab(next);
+    onSelectTab(next);
   }
 
   function handleTabKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>, index: number) {

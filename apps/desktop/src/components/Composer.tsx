@@ -2,11 +2,15 @@
 // Send / Stop button, keyboard conventions (Enter sends, Shift+Enter newline,
 // Cmd/Ctrl+Enter sends), opencode-style `/` command and `@` workspace-file
 // popups, focus handling driven by `focusSignal`, and the composer-centric
-// toolbar: Build/Plan mode segmented control and the model dropdown live inside
-// the card, while the footer shows only the current project switcher plus
-// workspace path like OpenCode's `project ⌄ /path/to/project`. Keyboard hints
-// live in the textarea tooltip/aria instead of persistent footer chatter; the
-// footer's right side appears only while a turn is busy or the view is syncing.
+// toolbar: the optional Build/Plan agent dropdown, the model trigger (opens
+// the App-owned searchable model picker dialog) and the reasoning-variant
+// dropdown live inside the card, while the footer shows only the current
+// project switcher plus workspace path like OpenCode's `project ⌄ /path`.
+// Prompt history (T18): ArrowUp on the first line recalls older sent prompts
+// and ArrowDown on the last line walks forward again; multi-line caret
+// movement is never hijacked. Keyboard hints live in the textarea tooltip/aria
+// instead of persistent footer chatter; the footer's right side appears only
+// while a turn is busy or the view is syncing.
 import {
   memo,
   useCallback,
@@ -47,9 +51,10 @@ import {
   filterCommands,
   filterWorkspaceFiles,
 } from '../lib/composer';
+import { caretOnFirstLine, caretOnLastLine, type HistoryDirection } from '../lib/drafts';
 import { describeError } from '../lib/format';
 import { isTauri } from '../lib/tauri';
-import { modelDisplayLabel, modelOptions, workspaceBasename } from '../lib/view';
+import { modelDisplayLabel, workspaceBasename } from '../lib/view';
 import { Dropdown } from './Dropdown';
 import { PLUS_MENU_ID, PlusMenu, type PlusMenuAction } from './PlusMenu';
 import { PROJECT_MENU_ID } from './ProjectMenu';
@@ -85,8 +90,12 @@ function ComposerImpl({
   modelId,
   models,
   modelBusy,
-  onSelectModel,
-  modelMenuSignal,
+  modelPickerOpen,
+  onOpenModelPicker,
+  historyCount,
+  historyCursor,
+  historySignal,
+  onHistoryNavigate,
   reasoningEffort,
   reasoningVariants,
   reasoningPending,
@@ -122,9 +131,18 @@ function ComposerImpl({
   models: readonly ModelDto[];
   /** True while `set_model` is rebuilding the runtime. */
   modelBusy: boolean;
-  onSelectModel: (modelId: string) => void;
-  /** Monotonic `/model` signal that opens and focuses the composer model menu. */
-  modelMenuSignal: number;
+  /** True while the App-owned searchable model picker dialog is open. */
+  modelPickerOpen: boolean;
+  /** Open the searchable model picker dialog (composer model button click). */
+  onOpenModelPicker: () => void;
+  /** Number of sent prompts available for ArrowUp/ArrowDown recall. */
+  historyCount: number;
+  /** History cursor from the App: `null` = in-progress draft, 0 = newest prompt. */
+  historyCursor: number | null;
+  /** Bumped only on real history recall/restore, so typing never yanks the caret. */
+  historySignal: number;
+  /** Walk prompt history older/newer; the App swaps the draft and resets the caret. */
+  onHistoryNavigate: (direction: HistoryDirection) => void;
   /** Current reasoning variant for the active model (T6.1); null = Default. */
   reasoningEffort: ReasoningEffort | null;
   /** Selectable variants for the active model, `Default` first. */
@@ -182,14 +200,6 @@ function ComposerImpl({
     () => models.filter((model) => !hiddenModelIds.includes(model.id)),
     [models, hiddenModelIds],
   );
-  // `modelOptions` re-adds the active id when it is absent (for a clean
-  // trigger label); filter it back out when the user hid the active model so
-  // hidden models truly disappear from the picker while the trigger keeps its
-  // label. Selection itself is never cleared by hiding.
-  const modelChoices = useMemo(
-    () => modelOptions(models, modelId).filter(([id]) => !hiddenModelIds.includes(id)),
-    [models, modelId, hiddenModelIds],
-  );
   const projectName = workspaceBasename(workspacePath);
 
   // Close the compact agent menu on outside interaction; closing the pref
@@ -207,15 +217,15 @@ function ComposerImpl({
     if (!showAgent) setAgentOpen(false);
   }, [showAgent]);
 
-  // Opening the model picker (mod+k / `/model` / palette / shortcut) owns the
-  // composer's overlays, so close the slash/@ popup and the "+" and agent
-  // menus instead of stacking a second popover under the dropdown.
+  // Opening the App-owned model picker (mod+k / mod+' / `/model` / palette /
+  // composer button) owns the screen, so close the slash/@ popup and the "+"
+  // and agent menus instead of stacking popovers behind the modal dialog.
   useEffect(() => {
-    if (modelMenuSignal <= 0) return;
+    if (!modelPickerOpen) return;
     setDismissed(true);
     setPlusOpen(false);
     setAgentOpen(false);
-  }, [modelMenuSignal]);
+  }, [modelPickerOpen]);
 
   const trigger = useMemo(() => {
     if (dismissed || locked) return null;
@@ -324,6 +334,23 @@ function ComposerImpl({
       });
     }
   }, [focusSignal, resize]);
+
+  // After a prompt-history recall/restore, put the caret at the end of the
+  // swapped draft and close any stale slash/@ popup. Typing resets the App's
+  // history cursor without bumping this signal, so it never yanks the caret.
+  const appliedHistorySignal = useRef(historySignal);
+  useLayoutEffect(() => {
+    if (historySignal === appliedHistorySignal.current) return;
+    appliedHistorySignal.current = historySignal;
+    const textarea = textareaRef.current;
+    if (!textarea || textarea.disabled) return;
+    textarea.focus();
+    const end = textarea.value.length;
+    textarea.setSelectionRange(end, end);
+    setCaret(end);
+    setDismissed(false);
+    resize();
+  }, [historySignal, resize]);
 
   function syncCaret() {
     const textarea = textareaRef.current;
@@ -530,6 +557,42 @@ function ComposerImpl({
       }
     }
 
+    // Prompt history (T18): ArrowUp recalls older prompts only when the caret
+    // is on the first line (an empty composer included); ArrowDown moves
+    // forward only while browsing history and only from the last line. Inside
+    // multi-line text every other Up/Down keeps normal caret movement.
+    if (
+      (event.key === 'ArrowUp' || event.key === 'ArrowDown') &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.ctrlKey
+    ) {
+      const textarea = event.currentTarget;
+      const start = textarea.selectionStart ?? textarea.value.length;
+      const end = textarea.selectionEnd ?? textarea.value.length;
+      if (start === end) {
+        if (
+          event.key === 'ArrowUp' &&
+          historyCount > 0 &&
+          caretOnFirstLine(textarea.value, start)
+        ) {
+          event.preventDefault();
+          onHistoryNavigate('older');
+          return;
+        }
+        if (
+          event.key === 'ArrowDown' &&
+          historyCursor !== null &&
+          caretOnLastLine(textarea.value, start)
+        ) {
+          event.preventDefault();
+          onHistoryNavigate('newer');
+          return;
+        }
+      }
+    }
+
     if (event.key !== 'Enter') return;
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     const modifier = event.metaKey || event.ctrlKey;
@@ -723,17 +786,20 @@ function ComposerImpl({
                 Plan
               </span>
             ) : null}
-            <Dropdown
-              label="Model"
-              className="composer-model-dropdown"
-              value={modelId}
-              options={modelChoices}
-              triggerLabel={modelDisplayLabel(models, modelId)}
-              onChange={(next) => onSelectModel(next)}
-              disabled={modelBusy || locked || visibleModels.length === 0}
+            <button
+              type="button"
+              className="button composer-model-trigger"
+              aria-haspopup="dialog"
+              aria-expanded={modelPickerOpen}
+              aria-label={`Model: ${modelDisplayLabel(models, modelId)}`}
               title={modelId || 'No model selected'}
-              openSignal={modelMenuSignal}
-            />
+              data-testid="composer-model-button"
+              disabled={modelBusy || locked || visibleModels.length === 0}
+              onClick={onOpenModelPicker}
+            >
+              <span className="composer-model-label">{modelDisplayLabel(models, modelId)}</span>
+              <ChevronDown size={14} aria-hidden="true" />
+            </button>
             {reasoningVariants.length > 1 && (
               <Dropdown
                 label="Reasoning variant"
@@ -746,7 +812,7 @@ function ComposerImpl({
                 onChange={(next) =>
                   onReasoningEffort(next === 'default' ? null : (next as ReasoningEffort))
                 }
-                disabled={reasoningPending || modelBusy || locked}
+                disabled={reasoningPending || modelBusy || locked || modelPickerOpen}
                 title={
                   reasoningPending
                     ? 'Applying reasoning variant…'

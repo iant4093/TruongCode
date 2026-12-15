@@ -4,7 +4,8 @@
 // Show agent, spellcheck, auto-accept permissions, colour scheme (Dark / Light
 // / System), UI zoom (90–120%), reduce motion (System/On/Off), UI & code font
 // stacks, desktop notification toggles (Agent/Permissions/Errors), in-app
-// sound toggles (Agent/Permissions/Errors/Interface) and hidden model ids.
+// sound toggles (Agent/Permissions/Errors/Interface), hidden model ids and
+// the model picker's favourite ids (T18).
 // Backend config and permissions remain the source of truth for anything
 // security/model-related; nothing here is read by the Rust host.
 //
@@ -47,6 +48,8 @@ export interface UiPreferences {
   soundInterface: boolean;
   /** Model ids hidden from the composer model picker. */
   hiddenModels: string[];
+  /** Model ids starred in the searchable model picker (T18); shown as a Favourites section. */
+  favouriteModels: string[];
 }
 
 export const PREFS_STORAGE_KEY = 'truongcode.ui.preferences.v1';
@@ -68,6 +71,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   soundErrors: false,
   soundInterface: false,
   hiddenModels: [],
+  favouriteModels: [],
 };
 
 export const ZOOM_OPTIONS: ReadonlyArray<readonly [ZoomPercent, string]> = [
@@ -132,7 +136,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function normalizeHiddenModels(value: unknown): string[] {
+function normalizeModelIds(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   const seen = new Set<string>();
   const result: string[] = [];
@@ -153,10 +157,10 @@ function boolOr(value: unknown, fallback: boolean): boolean {
 /**
  * Validate arbitrary parsed JSON into preferences, falling back per field.
  * Unknown keys are ignored; unknown enum/zoom values fall back to defaults;
- * hiddenModels keeps only unique non-empty ids.
+ * hiddenModels / favouriteModels keep only unique non-empty ids.
  */
 export function parsePreferences(raw: unknown): UiPreferences {
-  if (!isRecord(raw)) return { ...DEFAULT_PREFERENCES, hiddenModels: [] };
+  if (!isRecord(raw)) return defaultPreferences();
   const zoomOk = ZOOM_OPTIONS.some(([value]) => value === raw.zoom);
   const schemeOk = raw.colorScheme === 'dark' || raw.colorScheme === 'light' || raw.colorScheme === 'system';
   const uiFontOk = UI_FONT_OPTIONS.some(([value]) => value === raw.uiFont);
@@ -180,8 +184,14 @@ export function parsePreferences(raw: unknown): UiPreferences {
     soundPermissions: boolOr(raw.soundPermissions, DEFAULT_PREFERENCES.soundPermissions),
     soundErrors: boolOr(raw.soundErrors, DEFAULT_PREFERENCES.soundErrors),
     soundInterface: boolOr(raw.soundInterface, DEFAULT_PREFERENCES.soundInterface),
-    hiddenModels: normalizeHiddenModels(raw.hiddenModels),
+    hiddenModels: normalizeModelIds(raw.hiddenModels),
+    favouriteModels: normalizeModelIds(raw.favouriteModels),
   };
+}
+
+/** A fresh copy of the defaults (arrays are never shared with callers). */
+export function defaultPreferences(): UiPreferences {
+  return { ...DEFAULT_PREFERENCES, hiddenModels: [], favouriteModels: [] };
 }
 
 /** Minimal storage surface so tests and non-browser callers can inject one. */
@@ -201,13 +211,13 @@ function defaultStorage(): PreferenceStorage | null {
 
 /** Load validated preferences from localStorage (defaults on missing/corrupt/errors). */
 export function loadPreferences(storage: PreferenceStorage | null = defaultStorage()): UiPreferences {
-  if (storage === null) return { ...DEFAULT_PREFERENCES, hiddenModels: [] };
+  if (storage === null) return defaultPreferences();
   try {
     const raw = storage.getItem(PREFS_STORAGE_KEY);
-    if (raw === null || raw.trim().length === 0) return { ...DEFAULT_PREFERENCES, hiddenModels: [] };
+    if (raw === null || raw.trim().length === 0) return defaultPreferences();
     return parsePreferences(JSON.parse(raw) as unknown);
   } catch {
-    return { ...DEFAULT_PREFERENCES, hiddenModels: [] };
+    return defaultPreferences();
   }
 }
 
@@ -296,6 +306,21 @@ export function toggleHiddenModel(hidden: readonly string[], modelId: string): s
   return hidden.includes(modelId)
     ? hidden.filter((id) => id !== modelId)
     : [...hidden, modelId];
+}
+
+/**
+ * Toggle one model's favourite star (T18); trims and ignores blank ids, keeps
+ * unknown ids intact, and appends new stars so older favourites stay first.
+ */
+export function toggleFavouriteModel(
+  favourites: readonly string[],
+  modelId: string,
+): string[] {
+  const id = modelId.trim();
+  if (id.length === 0) return favourites.slice();
+  return favourites.includes(id)
+    ? favourites.filter((entry) => entry !== id)
+    : [...favourites, id];
 }
 
 /** Description shown for the reduce-motion preference in Appearance. */

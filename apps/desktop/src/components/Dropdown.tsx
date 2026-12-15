@@ -1,7 +1,8 @@
 // Template glass dropdown (portaled menu, fixed positioning, keyboard support)
-// used for the model picker inside the composer toolbar. Its fixed portal and
-// shared placement helper flip the menu upward when the composer sits at the
-// bottom of the window, so the list stays fully in view at 940×640.
+// used for the reasoning-variant picker inside the composer toolbar (the model
+// picker is the searchable dialog in ModelPickerDialog.tsx). Its fixed portal
+// and shared placement helper flip the menu upward when the composer sits at
+// the bottom of the window, so the list stays fully in view at 940×640.
 import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
@@ -9,7 +10,7 @@ import { Check, ChevronDown } from 'lucide-react';
 import { placePopover } from '../lib/popover';
 
 // [value, label, optional group heading] — groups render as non-selectable
-// headings above the first option of each group (used by the model picker).
+// headings above the first option of each group.
 type Option<T> = readonly [value: T, label: string, group?: string];
 
 export function Dropdown<T extends string>({
@@ -35,9 +36,9 @@ export function Dropdown<T extends string>({
   /** Overrides the trigger text (e.g. `Provider / Friendly Model`); menu rows keep the short labels. */
   triggerLabel?: string;
   /**
-   * Monotonic signal that opens and focuses the menu when it changes (used by
-   * the composer's `/model` command). `0`/unchanged values do nothing, and a
-   * remount never reopens the menu on its own.
+   * Optional monotonic signal that opens and focuses the menu when it changes.
+   * `0`/unchanged values do nothing, and a remount never reopens the menu on
+   * its own.
    */
   openSignal?: number;
 }) {
