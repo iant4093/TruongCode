@@ -13,15 +13,13 @@ import type { UIEvent } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
-  BookOpen,
-  Bug,
   CheckCircle2,
   ChevronsUpDown,
   CircleAlert,
-  GitCompareArrows,
+  Folder,
   Info,
   Loader2,
-  Map as MapIcon,
+  MoreHorizontal,
   PanelRight,
   Undo2,
   X,
@@ -80,7 +78,7 @@ import { PermissionModal } from './components/PermissionModal';
 import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
 import { RenameSessionModal } from './components/RenameSessionModal';
 import { SearchView } from './components/SearchView';
-import { SessionMenu } from './components/SessionMenu';
+import { SESSION_MENU_ID, SessionMenu } from './components/SessionMenu';
 import { SettingsView } from './components/SettingsView';
 import { SetupView } from './components/SetupView';
 import { Sidebar } from './components/Sidebar';
@@ -115,12 +113,7 @@ import { permissionEffectLabel, permissionLabel } from './lib/settings';
 import type { SessionActionId } from './lib/sessionActions';
 import { copyToClipboard } from './lib/clipboard';
 import { isTauri } from './lib/tauri';
-import {
-  PROMPT_SUGGESTIONS,
-  shortcutHints,
-  workspaceBasename,
-  type AppView,
-} from './lib/view';
+import { shortcutHints, workspaceBasename, type AppView } from './lib/view';
 import {
   canCheckForUpdates,
   canInstallUpdate,
@@ -235,14 +228,7 @@ const nativeMacTitlebar =
   typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
 const windowsCaption = !nativeMacTitlebar && isWindowsPlatform();
 
-const PROMPT_ICONS: Record<string, typeof BookOpen> = {
-  'explain-repo': BookOpen,
-  'fix-test': Bug,
-  'review-diff': GitCompareArrows,
-  'map-feature': MapIcon,
-};
-
-const TOAST_ICONS: Record<ToastKind, typeof BookOpen> = {
+const TOAST_ICONS: Record<ToastKind, typeof Info> = {
   info: Info,
   success: CheckCircle2,
   warning: AlertTriangle,
@@ -1827,10 +1813,6 @@ export function App() {
     update((s) => ({ ...s, inspectorOpen: !s.inspectorOpen }));
   }, [update]);
 
-  function handleHint(prompt: string) {
-    update((s) => ({ ...s, draft: prompt, focusSignal: s.focusSignal + 1 }));
-  }
-
   const handleDraftChange = useCallback((next: string) => {
     update((s) => (s.draft === next ? s : { ...s, draft: next }));
   }, [update]);
@@ -2496,14 +2478,19 @@ export function App() {
     .filter(Boolean)
     .join(' ');
 
-  const header = (
-    <header className="workspace-header" data-tauri-drag-region>
-      <nav className="workspace-breadcrumb" aria-label="Breadcrumb" data-tauri-drag-region>
+  // In-panel active-session header (T8): small project icon + Project / Title
+  // breadcrumb + a ⋯ session-actions trigger at the left; run status, usage,
+  // undo and inspector stay at the right. No global top bar exists any more.
+  const sessionMenuOpenForActive =
+    board.activeSessionId !== null && state.sessionMenu?.sessionId === board.activeSessionId;
+  const sessionHeader = (
+    <header className="session-panel-header" data-tauri-drag-region>
+      <nav className="session-panel-crumb" aria-label="Breadcrumb" data-tauri-drag-region>
         {breadcrumb.project !== null ? (
           <>
             <button
               type="button"
-              className="workspace-crumb-project"
+              className="workspace-crumb-project session-crumb-project"
               aria-haspopup="menu"
               aria-expanded={projectMenuOpen}
               aria-controls={projectMenuOpen ? PROJECT_MENU_ID : undefined}
@@ -2512,6 +2499,7 @@ export function App() {
               disabled={projectSwitchLocked}
               onClick={(event) => openProjectMenu(event.currentTarget)}
             >
+              <Folder size={14} strokeWidth={1.7} aria-hidden="true" />
               <span className="workspace-crumb-project-name">{breadcrumb.project}</span>
               <ChevronsUpDown size={12} aria-hidden="true" />
             </button>
@@ -2519,7 +2507,7 @@ export function App() {
               /
             </span>
             <span
-              className="workspace-crumb-title"
+              className="workspace-crumb-title session-crumb-title"
               title={breadcrumb.title}
               aria-current="page"
               data-tauri-drag-region
@@ -2532,50 +2520,65 @@ export function App() {
             {breadcrumb.title}
           </span>
         )}
+        {board.activeSessionId !== null && (
+          <button
+            type="button"
+            className="icon-button session-header-actions"
+            aria-label={`Session actions for ${breadcrumb.title}`}
+            aria-haspopup="menu"
+            aria-expanded={sessionMenuOpenForActive}
+            aria-controls={sessionMenuOpenForActive ? SESSION_MENU_ID : undefined}
+            title="Session actions — rename, fork or delete"
+            disabled={state.resyncing || updateBusy}
+            onClick={(event) => {
+              if (board.activeSessionId !== null) {
+                openSessionMenu(board.activeSessionId, event.currentTarget);
+              }
+            }}
+          >
+            <MoreHorizontal size={16} strokeWidth={1.8} aria-hidden="true" />
+          </button>
+        )}
       </nav>
-      <div className="workspace-controls">
+      <div className="session-panel-controls">
         {runBadge !== null && (
           <span
-            className={`topbar-status topbar-status-${runBadge.tone}`}
+            className={`session-status session-status-${runBadge.tone}`}
             title={statusText || undefined}
           >
             {runBadge.spinning && <Loader2 size={11} className="spin" aria-hidden="true" />}
             {runBadge.label}
           </span>
         )}
-        {state.phase === 'ready' && (state.view === 'workbench' || state.view === 'settings') && (
-          <>
-            {state.view === 'workbench' && board.mode === 'explore' && (
-              <Badge tone="info" title="Subagent sessions run read-only in Explore mode">
-                Explore
-              </Badge>
-            )}
-            {usageVisible && (
-              <span className="topbar-usage tabular" title={usageTitle}>
-                {formatTokens(totalTokens)}
-                <span className="topbar-usage-sep" aria-hidden="true">
-                  ·
-                </span>
-                {formatCost(telemetry.costUsd)}
-              </span>
-            )}
-            {diagnosticsCount.total > 0 && (
-              <Badge
-                tone={diagnosticsCount.errors > 0 ? 'warn' : 'muted'}
-                title={`LSP diagnostics: ${diagnosticsCount.errors} errors, ${diagnosticsCount.warnings} warnings`}
-              >
-                {diagnosticsCount.total} diag
-              </Badge>
-            )}
-            {board.warnings.length > 0 && (
-              <Badge tone="warn" title={board.warnings.join('\n')}>
-                {pluralize(board.warnings.length, 'warning')}
-              </Badge>
-            )}
-          </>
+        {board.mode === 'explore' && (
+          <Badge tone="info" title="Subagent sessions run read-only in Explore mode">
+            Explore
+          </Badge>
+        )}
+        {usageVisible && (
+          <span className="session-usage tabular" title={usageTitle}>
+            {formatTokens(totalTokens)}
+            <span className="session-usage-sep" aria-hidden="true">
+              ·
+            </span>
+            {formatCost(telemetry.costUsd)}
+          </span>
+        )}
+        {diagnosticsCount.total > 0 && (
+          <Badge
+            tone={diagnosticsCount.errors > 0 ? 'warn' : 'muted'}
+            title={`LSP diagnostics: ${diagnosticsCount.errors} errors, ${diagnosticsCount.warnings} warnings`}
+          >
+            {diagnosticsCount.total} diag
+          </Badge>
+        )}
+        {board.warnings.length > 0 && (
+          <Badge tone="warn" title={board.warnings.join('\n')}>
+            {pluralize(board.warnings.length, 'warning')}
+          </Badge>
         )}
         {workbenchActionsVisible && (
-          <div className="workspace-actions" role="group" aria-label="Session actions">
+          <div className="session-header-actions-group" role="group" aria-label="Session actions">
             <button
               type="button"
               className="icon-button topbar-action"
@@ -2616,7 +2619,6 @@ export function App() {
           </div>
         )}
       </div>
-      {isTauri() && windowsCaption && <WindowsCaptionButtons />}
     </header>
   );
 
@@ -2629,6 +2631,14 @@ export function App() {
           <div className="empty-state-description">
             Starting the in-process Rust runtime and reading the workspace catalog.
           </div>
+          <button
+            type="button"
+            className="button button-quiet loading-settings-link"
+            onClick={handleOpenSettings}
+            title="Open Settings & updates while the runtime starts"
+          >
+            Settings &amp; updates
+          </button>
         </div>
       </div>
     </div>
@@ -2694,6 +2704,47 @@ export function App() {
 
   const emptyThread = turns.length === 0;
 
+  const composerDock = (
+    <div className="composer-dock">
+      <div className="view-content">
+        <Composer
+          value={state.draft}
+          onChange={handleDraftChange}
+          busy={board.busy}
+          cancelling={board.cancelling}
+          statusText={statusText}
+          canSend={canSend}
+          locked={state.resyncing}
+          focusSignal={state.focusSignal}
+          mode={board.mode}
+          modePending={state.modePending}
+          onMode={onModeStable}
+          modelId={board.modelId}
+          models={board.models}
+          modelBusy={state.switchingModel}
+          onSelectModel={onSelectModelStable}
+          modelMenuSignal={state.modelMenuSignal}
+          reasoningEffort={board.reasoningEffort}
+          reasoningVariants={board.reasoningVariants}
+          reasoningPending={state.switchingEffort}
+          onReasoningEffort={onReasoningEffortStable}
+          onAttachError={onAttachErrorStable}
+          workspacePath={board.workspacePath}
+          projectMenuOpen={projectMenuOpen}
+          projectDisabled={projectSwitchLocked}
+          onOpenProjectMenu={onOpenProjectMenuStable}
+          commands={composerCommands}
+          files={composerFiles}
+          onCommand={onComposerCommandStable}
+          onMenuOpen={handleComposerMenuOpen}
+          onSend={onSendStable}
+          onCancel={onCancelStable}
+          showProjectRow={emptyThread}
+        />
+      </div>
+    </div>
+  );
+
   const workbenchView = (
     <div className={`workspace-body${state.inspectorOpen ? ' with-inspector' : ''}`}>
       <div className="content-viewport workbench-viewport">
@@ -2717,109 +2768,60 @@ export function App() {
           )}
 
           {emptyThread ? (
-            <section className="workbench-empty" aria-labelledby="empty-title">
-              <img className="empty-mark" src="/app-icon.png" width={34} height={34} alt="" />
-              <h1 className="empty-heading" id="empty-title">
-                What are we building?
-              </h1>
-              <div className="prompt-chips" role="group" aria-label="Suggested prompts">
-                {PROMPT_SUGGESTIONS.map((suggestion) => {
-                  const Icon = PROMPT_ICONS[suggestion.id] ?? BookOpen;
-                  return (
-                    <button
-                      key={suggestion.id}
-                      type="button"
-                      className="prompt-chip"
-                      title={suggestion.description}
-                      onClick={() => handleHint(suggestion.prompt)}
-                    >
-                      <Icon size={13} aria-hidden="true" />
-                      <span>{suggestion.label}</span>
-                    </button>
-                  );
-                })}
+            <section className="new-thread-stage" aria-label="New thread">
+              <div className="new-thread-inner">
+                <div className="new-thread-wordmark" aria-hidden="true">
+                  truongcode
+                </div>
+                {composerDock}
+                {ledgerNotices !== null && (
+                  <div className="view-content empty-notices">{ledgerNotices}</div>
+                )}
               </div>
             </section>
           ) : (
-            <div className="workbench-scroll-wrap">
-              <div
-                ref={scrollerRef}
-                className="workbench-scroll"
-                onScroll={handleScroll}
-                tabIndex={0}
-                role="region"
-                aria-label="Conversation transcript"
-              >
-                <div className="view-content transcript-content" ref={scrollContentRef}>
-                  <div className="turns">
-                    {turns.map((turn) => (
-                      <TurnCard
-                        key={turn.id}
-                        turn={turn}
-                        selectedCallId={turnSelectedCallId(turn, board.selectedToolCallId)}
-                        onSelectTool={handleSelectTool}
-                      />
-                    ))}
+            <>
+              {sessionHeader}
+              <div className="workbench-scroll-wrap">
+                <div
+                  ref={scrollerRef}
+                  className="workbench-scroll"
+                  onScroll={handleScroll}
+                  tabIndex={0}
+                  role="region"
+                  aria-label="Conversation transcript"
+                >
+                  <div className="view-content transcript-content" ref={scrollContentRef}>
+                    <div className="turns">
+                      {turns.map((turn) => (
+                        <TurnCard
+                          key={turn.id}
+                          turn={turn}
+                          selectedCallId={turnSelectedCallId(turn, board.selectedToolCallId)}
+                          onSelectTool={handleSelectTool}
+                        />
+                      ))}
+                    </div>
+                    {ledgerNotices}
                   </div>
-                  {ledgerNotices}
                 </div>
+
+                {state.showJump && (
+                  <button
+                    type="button"
+                    className="button jump-latest"
+                    onClick={jumpToLatest}
+                    aria-label="Jump to the latest message"
+                  >
+                    <ArrowDown size={14} aria-hidden="true" />
+                    Jump to latest
+                  </button>
+                )}
               </div>
 
-              {state.showJump && (
-                <button
-                  type="button"
-                  className="button jump-latest"
-                  onClick={jumpToLatest}
-                  aria-label="Jump to the latest message"
-                >
-                  <ArrowDown size={14} aria-hidden="true" />
-                  Jump to latest
-                </button>
-              )}
-            </div>
+              {composerDock}
+            </>
           )}
-
-          {emptyThread && ledgerNotices !== null && (
-            <div className="view-content empty-notices">{ledgerNotices}</div>
-          )}
-
-          <div className="composer-dock">
-            <div className="view-content">
-              <Composer
-                value={state.draft}
-                onChange={handleDraftChange}
-                busy={board.busy}
-                cancelling={board.cancelling}
-                statusText={statusText}
-                canSend={canSend}
-                locked={state.resyncing}
-                focusSignal={state.focusSignal}
-                mode={board.mode}
-                modePending={state.modePending}
-                onMode={onModeStable}
-                modelId={board.modelId}
-                models={board.models}
-                modelBusy={state.switchingModel}
-                onSelectModel={onSelectModelStable}
-                modelMenuSignal={state.modelMenuSignal}
-                reasoningEffort={board.reasoningEffort}
-                reasoningVariants={board.reasoningVariants}
-                reasoningPending={state.switchingEffort}
-                onReasoningEffort={onReasoningEffortStable}
-                onAttachError={onAttachErrorStable}
-                workspacePath={board.workspacePath}
-                projectMenuOpen={projectMenuOpen}
-                projectDisabled={projectSwitchLocked}
-                onOpenProjectMenu={onOpenProjectMenuStable}
-                commands={composerCommands}
-                files={composerFiles}
-                onCommand={onComposerCommandStable}
-                onMenuOpen={handleComposerMenuOpen}
-                onSend={onSendStable}
-                onCancel={onCancelStable}
-              />
-            </div>
-          </div>
         </div>
       </div>
 
@@ -2856,6 +2858,7 @@ export function App() {
       onOpenSession={(sessionId) => void handleOpenSession(sessionId)}
       onSearch={handleOpenSearch}
       onRetry={() => void refreshHomeOverview(true)}
+      onOpenSettings={onOpenSettingsStable}
     />
   );
 
@@ -2913,8 +2916,13 @@ export function App() {
           onOpenSessionMenu={onOpenSessionMenuStable}
         />
 
-        <main className="workspace">
-          {header}
+        <main className="workspace panel-shell">
+          <div className="panel-drag-strip" data-tauri-drag-region aria-hidden="true" />
+          {isTauri() && windowsCaption && (
+            <div className="windows-captions-layer">
+              <WindowsCaptionButtons />
+            </div>
+          )}
           {body}
         </main>
       </div>

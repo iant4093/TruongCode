@@ -1,17 +1,21 @@
-// OpenCode-style Home view: a quiet two-column overview on one surface — the
-// used Projects list on the left and recent top-level sessions across every
-// project on the right (grouped Today / Older) — with a global search field at
-// the top and a New session action at the top-right. No cards or dashboards:
-// rows are quiet, hoverable, keyboard-accessible buttons.
+// OpenCode-style Home (T8): no page heading or top bar — two quiet columns in
+// the rounded main panel. Left: plain Projects rows (icon + name, quiet
+// current marker), a small open-folder icon beside the heading, then Settings
+// and Help links. Right: the sessions search field + New session at the top,
+// followed by Today / Older recents (title + muted project inline; the
+// relative time stays in the tooltip). Search submits to the Search view.
 import { useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Folder, FolderOpen, Plus, Search } from 'lucide-react';
+import { CircleHelp, ExternalLink, Folder, FolderOpen, Plus, Search, Settings as SettingsIcon } from 'lucide-react';
 import type { HomeOverview } from '../contract';
 import { groupSessionRecents } from '../lib/home';
 import { sameProjectPath } from '../lib/projects';
-import { projectMenuMeta, projectSessionLabel } from '../lib/projects';
+import { openExternalUrl } from '../lib/tauri';
 import { SessionResultRow } from './SessionResultRow';
 import { Spinner } from './ui';
+
+/** Repo README — allowed by the existing shell:allow-open GitHub scope. */
+const HELP_URL = 'https://github.com/iant4093/TruongCode/blob/main/README.md';
 
 export function HomeView({
   overview,
@@ -21,13 +25,13 @@ export function HomeView({
   pendingSessionId,
   projectDisabled,
   newSessionShortcut,
-  searchShortcut,
   onCreateSession,
   onOpenProject,
   onOpenFolder,
   onOpenSession,
   onSearch,
   onRetry,
+  onOpenSettings,
 }: {
   overview: HomeOverview | null;
   loading: boolean;
@@ -36,7 +40,8 @@ export function HomeView({
   pendingSessionId: string | null;
   projectDisabled: boolean;
   newSessionShortcut: string;
-  searchShortcut: string;
+  /** Kept for shell compatibility; the search field no longer shows a kbd hint. */
+  searchShortcut?: string;
   onCreateSession: () => void;
   onOpenProject: (path: string) => void;
   onOpenFolder: () => void;
@@ -44,12 +49,15 @@ export function HomeView({
   /** Open the dedicated Search sessions view with this query. */
   onSearch: (query: string) => void;
   onRetry: () => void;
+  /** Open Settings (moved from the sidebar footer into Home's Projects column). */
+  onOpenSettings: () => void;
 }) {
   const [query, setQuery] = useState('');
   const [now] = useState(() => Date.now());
   const projects = overview?.projects ?? [];
   const sessions = overview?.sessions ?? [];
-  const current = currentWorkspacePath.trim().length > 0 ? currentWorkspacePath : (overview?.workspace_path ?? '');
+  const current =
+    currentWorkspacePath.trim().length > 0 ? currentWorkspacePath : (overview?.workspace_path ?? '');
   const groups = useMemo(
     () => groupSessionRecents(sessions, now).filter((group) => group.sessions.length > 0),
     [sessions, now],
@@ -64,55 +72,6 @@ export function HomeView({
   return (
     <div className="content-viewport home-viewport">
       <div className="view-content home-content">
-        <div className="home-head">
-          <h1 className="home-title">Home</h1>
-          <button
-            type="button"
-            className="button button-primary home-new"
-            onClick={onCreateSession}
-            title={`New session (${newSessionShortcut})`}
-          >
-            <Plus size={14} aria-hidden="true" />
-            New session
-          </button>
-        </div>
-
-        <form className="home-search" role="search" onSubmit={submitSearch}>
-          <Search size={15} className="home-search-icon" aria-hidden="true" />
-          <input
-            type="search"
-            className="home-search-input"
-            placeholder="Search sessions…"
-            aria-label="Search sessions"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape' && query.length > 0) {
-                event.preventDefault();
-                event.stopPropagation();
-                setQuery('');
-              }
-            }}
-            autoComplete="off"
-            spellCheck={false}
-            enterKeyHint="search"
-          />
-          {query.length > 0 ? (
-            <button
-              type="button"
-              className="home-search-submit"
-              onClick={() => onSearch(query)}
-              title="Search all sessions"
-            >
-              Search
-            </button>
-          ) : (
-            <kbd className="home-search-kbd" aria-hidden="true">
-              {searchShortcut}
-            </kbd>
-          )}
-        </form>
-
         {error !== null && (
           <div className="home-error error-banner" role="alert">
             <span>Could not load Home: {error}</span>
@@ -129,13 +88,25 @@ export function HomeView({
           </div>
         ) : (
           <div className="home-columns">
-            <section className="home-projects" aria-labelledby="home-projects-title">
-              <h2 id="home-projects-title" className="home-section-title">
-                Projects
-              </h2>
+            <aside className="home-projects" aria-labelledby="home-projects-title">
+              <div className="home-section-head">
+                <h2 id="home-projects-title" className="home-section-title">
+                  Projects
+                </h2>
+                <button
+                  type="button"
+                  className="icon-button home-add-project"
+                  onClick={onOpenFolder}
+                  disabled={projectDisabled}
+                  aria-label="Open folder…"
+                  title="Open a folder as a project…"
+                >
+                  <FolderOpen size={15} strokeWidth={1.7} aria-hidden="true" />
+                </button>
+              </div>
               {projects.length === 0 ? (
                 <p className="home-empty">
-                  No projects yet. Open a folder to start your first workspace.
+                  No projects yet. Use the folder button to open your first workspace.
                 </p>
               ) : (
                 <ul className="home-project-list">
@@ -148,50 +119,85 @@ export function HomeView({
                           className={`home-project-row${isCurrent ? ' is-current' : ''}`}
                           onClick={() => onOpenProject(project.path)}
                           disabled={projectDisabled}
-                          title={project.path}
+                          title={`${project.path} · ${project.session_count} session${
+                            project.session_count === 1 ? '' : 's'
+                          }`}
                           aria-current={isCurrent ? 'true' : undefined}
                         >
                           <span className="home-project-icon" aria-hidden="true">
-                            <Folder size={15} strokeWidth={1.7} />
+                            <Folder size={14} strokeWidth={1.7} />
                           </span>
-                          <span className="home-project-copy">
-                            <span className="home-project-name-row">
-                              <span className="home-project-name">{project.name}</span>
-                              {isCurrent && <span className="home-project-current">Current</span>}
-                            </span>
-                            <span className="home-project-path mono">{project.path}</span>
-                          </span>
-                          <span className="home-project-count">
-                            {project.session_count > 0
-                              ? projectMenuMeta(
-                                  { sessionCount: project.session_count, updatedAt: project.updated_at },
-                                  now,
-                                )
-                              : projectSessionLabel(project.session_count)}
-                          </span>
+                          <span className="home-project-name">{project.name}</span>
+                          {isCurrent && <span className="home-project-current">Current</span>}
                         </button>
                       </li>
                     );
                   })}
                 </ul>
               )}
-              <button
-                type="button"
-                className="home-project-row home-open-folder"
-                onClick={onOpenFolder}
-                disabled={projectDisabled}
-              >
-                <span className="home-project-icon" aria-hidden="true">
-                  <FolderOpen size={15} strokeWidth={1.7} />
-                </span>
-                <span className="home-project-copy">
-                  <span className="home-project-name">Open folder…</span>
-                </span>
-              </button>
-            </section>
+              <div className="home-links" role="group" aria-label="Application">
+                <button type="button" className="home-link-row" onClick={onOpenSettings}>
+                  <SettingsIcon size={15} strokeWidth={1.7} aria-hidden="true" />
+                  <span>Settings</span>
+                </button>
+                <button
+                  type="button"
+                  className="home-link-row"
+                  onClick={() => void openExternalUrl(HELP_URL)}
+                  title="Open the TruongCode README on GitHub"
+                >
+                  <CircleHelp size={15} strokeWidth={1.7} aria-hidden="true" />
+                  <span>Help</span>
+                  <ExternalLink size={11} aria-hidden="true" className="home-link-external" />
+                </button>
+              </div>
+            </aside>
 
             <section className="home-recents" aria-labelledby="home-recents-title">
-              <h2 id="home-recents-title" className="home-section-title">
+              <div className="home-recents-head">
+                <form className="home-search" role="search" onSubmit={submitSearch}>
+                  <Search size={15} className="home-search-icon" aria-hidden="true" />
+                  <input
+                    type="search"
+                    className="home-search-input"
+                    placeholder="Search sessions"
+                    aria-label="Search sessions"
+                    value={query}
+                    onChange={(event) => setQuery(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Escape' && query.length > 0) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        setQuery('');
+                      }
+                    }}
+                    autoComplete="off"
+                    spellCheck={false}
+                    enterKeyHint="search"
+                  />
+                  {query.length > 0 && (
+                    <button
+                      type="button"
+                      className="home-search-submit"
+                      onClick={() => onSearch(query)}
+                      title="Search all sessions"
+                    >
+                      Search
+                    </button>
+                  )}
+                </form>
+                <button
+                  type="button"
+                  className="home-new"
+                  onClick={onCreateSession}
+                  disabled={projectDisabled}
+                  title={`New session (${newSessionShortcut})`}
+                >
+                  <Plus size={14} aria-hidden="true" />
+                  New session
+                </button>
+              </div>
+              <h2 id="home-recents-title" className="sr-only">
                 Recent sessions
               </h2>
               {sessions.length === 0 ? (
