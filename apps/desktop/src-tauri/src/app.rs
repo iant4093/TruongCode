@@ -39,6 +39,7 @@
 //! held for short bookkeeping sections, and the rebuild/shutdown waits happen
 //! after it has been released.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -62,8 +63,8 @@ use uuid::Uuid;
 
 use crate::bridge::{spawn_event_bridge, BridgeHandle, EventSink};
 use crate::dto::{
-    ComposerCommand, ComposerMenu, MessageDto, ModelDto, SendPromptResult, SessionDetail,
-    SessionDto, UndoResult, WorkspaceSnapshot,
+    project_name, ComposerCommand, ComposerMenu, MessageDto, ModelDto, ProjectDto,
+    SendPromptResult, SessionDetail, SessionDto, UndoResult, WorkspaceSnapshot,
 };
 use crate::setup::{
     apply_onboarding_config, build_setup_info, persist_default_model, read_global_config,
@@ -406,6 +407,20 @@ impl AppRuntime {
     pub async fn list_sessions(&self) -> Result<Vec<SessionDto>, String> {
         let runtime = self.require_runtime().await?;
         workspace_sessions(&runtime)
+    }
+
+    /// Recent projects for the project switcher.
+    ///
+    /// Derived from every session in the database grouped by `workspace_path`:
+    /// * `session_count` counts top-level sessions (subagent children excluded);
+    /// * `updated_at` is the newest session update in the workspace;
+    /// * non-current workspaces whose directory no longer exists are omitted;
+    /// * the active workspace is always included (even with zero sessions and
+    ///   even if its directory has since disappeared) and pinned first; the
+    ///   remaining projects sort by `updated_at` descending, then path.
+    pub async fn list_projects(&self) -> Result<Vec<ProjectDto>, String> {
+        let runtime = self.require_runtime().await?;
+        workspace_projects(&runtime)
     }
 
     /// Models in the loaded catalog.
@@ -1233,6 +1248,60 @@ fn workspace_sessions(runtime: &Runtime) -> Result<Vec<SessionDto>, String> {
         .filter(|session| session.workspace_path == runtime.workspace_key)
         .map(SessionDto::from)
         .collect())
+}
+
+/// Group persisted sessions into recent-project entries for the active
+/// workspace (`runtime.workspace_key`), ordered deterministically.
+fn workspace_projects(runtime: &Runtime) -> Result<Vec<ProjectDto>, String> {
+    let sessions = runtime
+        .repository
+        .list_sessions()
+        .map_err(|error| format!("failed to list projects: {error}"))?;
+    Ok(projects_from_sessions(&sessions, &runtime.workspace_key))
+}
+
+/// Pure grouping/sort step behind [`AppRuntime::list_projects`].
+///
+/// Every persisted session contributes to its workspace group: top-level
+/// sessions increment `session_count` and any session can bump `updated_at`.
+/// The active workspace is always present; every other group survives only
+/// while its directory still exists on disk.
+fn projects_from_sessions(sessions: &[SessionRecord], current: &str) -> Vec<ProjectDto> {
+    #[derive(Clone, Copy, Default)]
+    struct ProjectAccumulator {
+        session_count: u32,
+        updated_at: i64,
+    }
+
+    let mut grouped: BTreeMap<String, ProjectAccumulator> = BTreeMap::new();
+    for session in sessions {
+        let entry = grouped.entry(session.workspace_path.clone()).or_default();
+        if session.parent_id.is_none() {
+            entry.session_count = entry.session_count.saturating_add(1);
+        }
+        entry.updated_at = entry.updated_at.max(session.updated_at);
+    }
+    grouped.entry(current.to_owned()).or_default();
+
+    let mut projects: Vec<ProjectDto> = grouped
+        .into_iter()
+        .filter(|(path, _)| path == current || Path::new(path).is_dir())
+        .map(|(path, entry)| ProjectDto {
+            name: project_name(&path),
+            path,
+            session_count: entry.session_count,
+            updated_at: entry.updated_at,
+        })
+        .collect();
+    projects.sort_by(|left, right| {
+        let left_current = left.path == current;
+        let right_current = right.path == current;
+        right_current
+            .cmp(&left_current)
+            .then_with(|| right.updated_at.cmp(&left.updated_at))
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    projects
 }
 
 /// Every catalog model in declaration order.

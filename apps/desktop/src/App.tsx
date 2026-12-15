@@ -16,6 +16,7 @@ import {
   BookOpen,
   Bug,
   CheckCircle2,
+  ChevronsUpDown,
   CircleAlert,
   GitCompareArrows,
   Info,
@@ -33,6 +34,7 @@ import {
   getAppVersion,
   getComposerMenu,
   installNativeUpdate,
+  listProjects,
   listenAgentEvents,
   listenUpdateProgress,
   loadSession,
@@ -50,14 +52,15 @@ import {
   type ComposerMenu,
   type PermissionDecision,
   type PermissionRequest,
+  type ProjectDto,
   type UpdateProgress,
   type WorkspaceSnapshot,
 } from './contract';
 import { Composer } from './components/Composer';
-import { Dropdown } from './components/Dropdown';
 import { Inspector } from './components/Inspector';
 import { NoticeBanner } from './components/Notice';
 import { PermissionModal } from './components/PermissionModal';
+import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
 import { SettingsView } from './components/SettingsView';
 import { SetupView } from './components/SetupView';
 import { Sidebar } from './components/Sidebar';
@@ -68,7 +71,7 @@ import {
   isWindowsPlatform,
 } from './components/WindowControls';
 import { WorkspaceModal } from './components/WorkspaceModal';
-import { Badge, SegmentedControl, ViewHeader } from './components/ui';
+import { Badge, ViewHeader } from './components/ui';
 import type { NoticeKind } from './lib/ledger';
 import { countDiagnostics, currentPermission, totalUsage, turnHasTool } from './lib/ledger';
 import {
@@ -79,12 +82,11 @@ import {
   pluralize,
 } from './lib/format';
 import { buildDesktopCommands, commandPrefill } from './lib/composer';
+import { sameProjectPath, shellBreadcrumb } from './lib/projects';
 import { sessionTitle } from './lib/sessions';
 import { isTauri } from './lib/tauri';
 import {
   PROMPT_SUGGESTIONS,
-  modelOptions,
-  viewTitle,
   workspaceBasename,
   type AppView,
 } from './lib/view';
@@ -140,6 +142,10 @@ interface AppState {
   searchFocusSignal: number;
   /** Host slash commands + workspace files for the composer popups. */
   composerMenu: ComposerMenu | null;
+  /** Recent projects from session history for the shared project switcher. */
+  projects: ProjectDto[];
+  /** Trigger element of the open recent-project menu (null when closed). */
+  projectMenuAnchor: HTMLElement | null;
   /** Monotonic signal that opens/focuses the model dropdown (`/model`). */
   modelMenuSignal: number;
   /** True while `compact_now` is summarizing the active session. */
@@ -200,6 +206,8 @@ function initialAppState(): AppState {
     focusSignal: 0,
     searchFocusSignal: 0,
     composerMenu: null,
+    projects: [],
+    projectMenuAnchor: null,
     modelMenuSignal: 0,
     compacting: false,
     inspectorOpen: !narrow,
@@ -291,6 +299,7 @@ export function App() {
         resyncing: false,
       }));
       lastResyncAtRef.current = Date.now();
+      void refreshProjects(true);
     } catch (reason) {
       update((s) => ({
         ...s,
@@ -329,6 +338,28 @@ export function App() {
   const handleComposerMenuOpen = useCallback(() => {
     void refreshComposerMenu();
   }, []);
+
+  // --- Recent projects (project switcher) ---------------------------------
+  // Best-effort: a failed refresh keeps the previous list, and the menu always
+  // synthesizes the current workspace so switching can never be blocked. Stale
+  // responses from an older request are dropped by sequence number.
+  const projectsAtRef = useRef(0);
+  const projectRequestSeqRef = useRef(0);
+  async function refreshProjects(force = false): Promise<void> {
+    if (ref.current.phase !== 'ready') return;
+    const now = Date.now();
+    if (!force && now - projectsAtRef.current < 1500) return;
+    projectsAtRef.current = now;
+    const seq = (projectRequestSeqRef.current += 1);
+    try {
+      const projects = await listProjects();
+      if (seq !== projectRequestSeqRef.current) return;
+      update((s) => (s.phase === 'ready' ? { ...s, projects } : s));
+    } catch {
+      // Keep the previous list; the menu still shows the current project and
+      // `Open folder…`, so a failed refresh never blocks switching.
+    }
+  }
 
   function handleWindowFocus() {
     const cur = ref.current;
@@ -414,6 +445,13 @@ export function App() {
 
     update((s) => ({ ...s, board: nextBoard, inspectorOpen: nextInspector }));
 
+    // Title generation (and only title generation) emits `session_updated`;
+    // refresh the project menu so its relative-time/session-count metadata
+    // tracks the renamed or newly active thread.
+    if (event.type === 'session_updated' && typeof event.title === 'string') {
+      void refreshProjects(true);
+    }
+
     if (event.type === 'turn_finished') {
       // The bridge drops events on broadcast lag; bootstrap rebuilds the final
       // transcript, sessions and telemetry and clears optimistic streaming.
@@ -433,6 +471,7 @@ export function App() {
         phase: 'ready',
         focusSignal: s.focusSignal + 1,
       }));
+      void refreshProjects(true);
     } catch (reason) {
       update((s) => ({
         ...s,
@@ -463,6 +502,7 @@ export function App() {
       composerMenu: null,
       focusSignal: s.focusSignal + 1,
     }));
+    void refreshProjects(true);
     pushToast(
       'success',
       reconfigured ? 'Setup saved — your new model is active.' : "You're all set — start a thread.",
@@ -551,6 +591,9 @@ export function App() {
         board: setMode(s.board, effective),
         modePending: false,
       }));
+      // Mode switches update the active session row; keep recent-project
+      // last-used metadata in step when the host bumps `updated_at`.
+      void refreshProjects(true);
     } catch (reason) {
       update((s) => ({
         ...s,
@@ -579,6 +622,7 @@ export function App() {
         switchingModel: false,
       }));
       lastResyncAtRef.current = Date.now();
+      void refreshProjects(true);
       pushToast('success', `Model switched to ${modelDisplayName(snapshot.model_id)}.`);
     } catch (reason) {
       update((s) => ({
@@ -612,6 +656,7 @@ export function App() {
         showJump: false,
         focusSignal: s.focusSignal + 1,
       }));
+      void refreshProjects(true);
     } catch (reason) {
       update((s) => ({
         ...s,
@@ -662,7 +707,57 @@ export function App() {
     }
   }
 
-  // --- Workspace -----------------------------------------------------------
+  // --- Project switcher / workspace ---------------------------------------
+  // One shared recent-project menu serves the sidebar header, the composer
+  // footer and the top-bar breadcrumb; the anchor element decides placement.
+  function openProjectMenu(anchor: HTMLElement) {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.setupReconfigure ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    if (cur.projectMenuAnchor === anchor) {
+      update((s) => ({ ...s, projectMenuAnchor: null }));
+      return;
+    }
+    update((s) => ({ ...s, projectMenuAnchor: anchor }));
+    void refreshProjects(true);
+  }
+
+  function closeProjectMenu() {
+    update((s) => (s.projectMenuAnchor === null ? s : { ...s, projectMenuAnchor: null }));
+  }
+
+  function handleSelectProject(path: string) {
+    const cur = ref.current;
+    closeProjectMenu();
+    if (
+      cur.workspaceBusy ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    // Selecting the project that is already open only closes the menu and
+    // returns focus to the composer (same as clicking the active session).
+    if (sameProjectPath(path, cur.board.workspacePath)) {
+      update((s) => ({ ...s, focusSignal: s.focusSignal + 1 }));
+      return;
+    }
+    void submitWorkspace(path);
+  }
+
+  function handleOpenFolderFromMenu() {
+    closeProjectMenu();
+    openWorkspaceDialog();
+  }
+
   function openWorkspaceDialog() {
     const cur = ref.current;
     if (
@@ -709,6 +804,7 @@ export function App() {
         composerMenu: null,
         focusSignal: s.focusSignal + 1,
       }));
+      void refreshProjects(true);
       pushToast('success', `Opened ${workspaceBasename(snapshot.workspace_path)}.`);
     } catch (reason) {
       const message = describeError(reason);
@@ -717,6 +813,9 @@ export function App() {
         workspaceBusy: false,
         workspaceError: message,
         board: pushAlert(s.board, 'error', `Could not open workspace: ${message}`),
+        // A switch picked from the project menu has no dialog to return focus
+        // to; put focus back in the composer. A modal switch keeps its focus.
+        focusSignal: s.workspaceOpen ? s.focusSignal : s.focusSignal + 1,
       }));
     }
   }
@@ -1007,7 +1106,12 @@ export function App() {
   // --- View switching ------------------------------------------------------
   function handleOpenSettings() {
     if (isUpdateInFlight(ref.current.update.phase)) return;
-    update((s) => ({ ...s, view: 'settings', setupReconfigure: false }));
+    update((s) => ({
+      ...s,
+      view: 'settings',
+      setupReconfigure: false,
+      projectMenuAnchor: null,
+    }));
   }
 
   function handleOpenWorkbench() {
@@ -1076,7 +1180,11 @@ export function App() {
         return;
       }
       event.preventDefault();
-      update((s) => ({ ...s, searchFocusSignal: s.searchFocusSignal + 1 }));
+      update((s) => ({
+        ...s,
+        searchFocusSignal: s.searchFocusSignal + 1,
+        projectMenuAnchor: null,
+      }));
       return;
     }
 
@@ -1091,6 +1199,7 @@ export function App() {
       return;
     }
     event.preventDefault();
+    update((s) => (s.projectMenuAnchor === null ? s : { ...s, projectMenuAnchor: null }));
     void handleNewSession();
   }
 
@@ -1110,6 +1219,21 @@ export function App() {
   const statusText = streamingLabel(board);
   const modalOpen = permissionRequest !== null || state.workspaceOpen;
   const updateBusy = isUpdateInFlight(state.update.phase);
+  const breadcrumb = shellBreadcrumb({
+    view: state.view,
+    ready: state.phase === 'ready',
+    setupReconfigure: state.setupReconfigure,
+    workspacePath: board.workspacePath,
+    sessionTitle: activeTitle,
+  });
+  const projectMenuOpen = state.projectMenuAnchor !== null;
+  const projectSwitchLocked =
+    state.phase !== 'ready' ||
+    state.setupReconfigure ||
+    state.pendingSessionId !== null ||
+    state.resyncing ||
+    updateBusy ||
+    board.workspacePath.trim().length === 0;
   const canSend =
     state.phase === 'ready' &&
     !board.busy &&
@@ -1117,10 +1241,6 @@ export function App() {
     permissionRequest === null &&
     state.draft.trim().length > 0;
   const totalTokens = telemetry.inputTokens + telemetry.outputTokens;
-  const modelChoices = useMemo(
-    () => modelOptions(board.models, board.modelId),
-    [board.models, board.modelId],
-  );
   const composerCommands = useMemo(
     () => buildDesktopCommands(state.composerMenu),
     [state.composerMenu],
@@ -1239,6 +1359,14 @@ export function App() {
     lastPermissionIdRef.current = permissionId;
   }, [permissionId, update]);
 
+  // The project switcher is a popover, not a modal: close it whenever a real
+  // dialog takes focus so it can never sit above the workspace/permission
+  // dialogs (which make the app frame inert).
+  useEffect(() => {
+    if (!state.workspaceOpen && permissionId === null) return;
+    update((s) => (s.projectMenuAnchor === null ? s : { ...s, projectMenuAnchor: null }));
+  }, [state.workspaceOpen, permissionId, update]);
+
   actionsRef.current = {
     loadInitial,
     refreshAppVersion,
@@ -1329,9 +1457,41 @@ export function App() {
 
   const header = (
     <header className="workspace-header" data-tauri-drag-region>
-      <span className="workspace-title" data-tauri-drag-region>
-        {viewTitle(state.view)}
-      </span>
+      <nav className="workspace-breadcrumb" aria-label="Breadcrumb" data-tauri-drag-region>
+        {breadcrumb.project !== null ? (
+          <>
+            <button
+              type="button"
+              className="workspace-crumb-project"
+              aria-haspopup="menu"
+              aria-expanded={projectMenuOpen}
+              aria-controls={projectMenuOpen ? PROJECT_MENU_ID : undefined}
+              aria-label={`Switch project. Current project: ${breadcrumb.project}`}
+              title={`${board.workspacePath} — switch project`}
+              disabled={projectSwitchLocked}
+              onClick={(event) => openProjectMenu(event.currentTarget)}
+            >
+              <span className="workspace-crumb-project-name">{breadcrumb.project}</span>
+              <ChevronsUpDown size={12} aria-hidden="true" />
+            </button>
+            <span className="workspace-crumb-separator" aria-hidden="true">
+              /
+            </span>
+            <span
+              className="workspace-crumb-title"
+              title={breadcrumb.title}
+              aria-current="page"
+              data-tauri-drag-region
+            >
+              {breadcrumb.title}
+            </span>
+          </>
+        ) : (
+          <span className="workspace-title" data-tauri-drag-region>
+            {breadcrumb.title}
+          </span>
+        )}
+      </nav>
       <div className="workspace-controls">
         <Badge tone={runBadge.tone} title={statusText || undefined}>
           {runBadge.spinning && <Loader2 size={11} className="spin" aria-hidden="true" />}
@@ -1371,32 +1531,11 @@ export function App() {
 
   const workbenchHeaderActions = (
     <>
-      {board.mode === 'explore' ? (
+      {board.mode === 'explore' && (
         <Badge tone="info" title="Subagent sessions run read-only in Explore mode">
           Explore
         </Badge>
-      ) : (
-        <SegmentedControl
-          label="Agent mode"
-          value={board.mode}
-          options={[
-            ['build', 'Build'],
-            ['plan', 'Plan'],
-          ] as const}
-          disabled={state.modePending || state.resyncing}
-          onChange={(next) => void handleMode(next)}
-        />
       )}
-      <Dropdown
-        label="Model"
-        className="model-dropdown"
-        value={board.modelId}
-        options={modelChoices}
-        onChange={(modelId) => void handleSelectModel(modelId)}
-        disabled={state.switchingModel || state.resyncing || board.models.length === 0}
-        title={board.modelId || 'No model selected'}
-        openSignal={state.modelMenuSignal}
-      />
       <button
         type="button"
         className="button"
@@ -1606,6 +1745,18 @@ export function App() {
                 canSend={canSend}
                 locked={state.resyncing}
                 focusSignal={state.focusSignal}
+                mode={board.mode}
+                modePending={state.modePending}
+                onMode={(next) => void handleMode(next)}
+                modelId={board.modelId}
+                models={board.models}
+                modelBusy={state.switchingModel}
+                onSelectModel={(modelId) => void handleSelectModel(modelId)}
+                modelMenuSignal={state.modelMenuSignal}
+                workspacePath={board.workspacePath}
+                projectMenuOpen={projectMenuOpen}
+                projectDisabled={projectSwitchLocked}
+                onOpenProjectMenu={openProjectMenu}
                 commands={composerCommands}
                 files={composerFiles}
                 onCommand={handleComposerCommand}
@@ -1652,9 +1803,11 @@ export function App() {
           locked={updateBusy || state.setupReconfigure}
           appVersion={state.appVersion}
           searchFocusSignal={state.searchFocusSignal}
+          projectMenuOpen={projectMenuOpen}
+          projectDisabled={projectSwitchLocked}
           onNewSession={() => void handleNewSession()}
           onSelectSession={(sessionId) => void handleSelectSession(sessionId)}
-          onOpenWorkspace={openWorkspaceDialog}
+          onOpenProjectMenu={openProjectMenu}
           onOpenSettings={handleOpenSettings}
         />
 
@@ -1663,6 +1816,18 @@ export function App() {
           {body}
         </main>
       </div>
+
+      {projectMenuOpen && state.projectMenuAnchor && state.phase === 'ready' && !state.setupReconfigure && (
+        <ProjectMenu
+          anchor={state.projectMenuAnchor}
+          currentPath={board.workspacePath}
+          projects={state.projects}
+          locked={projectSwitchLocked}
+          onSelect={handleSelectProject}
+          onOpenFolder={handleOpenFolderFromMenu}
+          onClose={closeProjectMenu}
+        />
+      )}
 
       {state.workspaceOpen && (
         <WorkspaceModal

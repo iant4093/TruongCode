@@ -17,7 +17,7 @@ use tauri::State;
 
 use crate::app::AppRuntime;
 use crate::dto::{
-    ComposerMenu, ModelDto, SendPromptResult, SessionDetail, SessionDto, UndoResult,
+    ComposerMenu, ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto, UndoResult,
     WorkspaceSnapshot,
 };
 use crate::setup::SetupInfo;
@@ -67,6 +67,12 @@ pub async fn switch_mode(
 #[tauri::command]
 pub async fn list_sessions(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<SessionDto>, String> {
     state.inner().list_sessions().await
+}
+
+/// Recent projects derived from session history plus the active workspace.
+#[tauri::command]
+pub async fn list_projects(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<ProjectDto>, String> {
+    state.inner().list_projects().await
 }
 
 /// Built-in + custom slash commands and `@` workspace files for the composer.

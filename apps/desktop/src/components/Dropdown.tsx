@@ -1,9 +1,12 @@
 // Template glass dropdown (portaled menu, fixed positioning, keyboard support)
-// used for the model picker in the workbench header.
+// used for the model picker inside the composer toolbar. Its fixed portal and
+// shared placement helper flip the menu upward when the composer sits at the
+// bottom of the window, so the list stays fully in view at 940×640.
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown } from 'lucide-react';
+import { placePopover } from '../lib/popover';
 
 type Option<T> = readonly [value: T, label: string];
 
@@ -71,19 +74,20 @@ export function Dropdown<T extends string>({
     const place = () => {
       const rect = trigger.current?.getBoundingClientRect();
       if (!rect) return;
-      const inset = 8;
-      const gap = 5;
-      const below = window.innerHeight - rect.bottom - inset - gap;
-      const above = rect.top - inset - gap;
-      const upwards = below < Math.min(options.length * 34 + 12, 240) && above > below;
-      const width = Math.min(window.innerWidth - 2 * inset, Math.max(172, rect.width));
+      const placement = placePopover(
+        rect,
+        { width: window.innerWidth, height: window.innerHeight },
+        {
+          minWidth: 172,
+          maxHeight: 256,
+          estimatedHeight: Math.min(options.length * 34 + 12, 240),
+        },
+      );
       setPosition({
-        left: Math.max(inset, Math.min(rect.left, window.innerWidth - width - inset)),
-        width,
-        maxHeight: Math.max(0, Math.min(256, upwards ? above : below)),
-        ...(upwards
-          ? { bottom: window.innerHeight - rect.top + gap }
-          : { top: rect.bottom + gap }),
+        left: placement.left,
+        width: placement.width,
+        maxHeight: placement.maxHeight,
+        ...(placement.side === 'up' ? { bottom: placement.bottom } : { top: placement.top }),
       });
     };
     place();
