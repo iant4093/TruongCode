@@ -932,15 +932,35 @@
     return !!(data && typeof data === 'object' && data.snapshot && typeof data.snapshot === 'object' && !Array.isArray(data.snapshot));
   }
 
+  function pickField(obj, camel, snake) {
+    if (!obj || typeof obj !== 'object') return undefined;
+    return obj[camel] !== undefined ? obj[camel] : obj[snake];
+  }
+
+  function normalizeSession(s) {
+    if (!s || typeof s !== 'object') return null;
+    return {
+      id: s.id,
+      parentId: pickField(s, 'parentId', 'parent_id') != null && pickField(s, 'parentId', 'parent_id') !== '' ? String(pickField(s, 'parentId', 'parent_id')) : null,
+      title: s.title != null ? String(s.title) : '',
+      mode: s.mode != null ? String(s.mode) : 'build',
+      modelId: s.modelId !== undefined ? s.modelId : (s.model_id != null ? s.model_id : ''),
+      workspacePath: s.workspacePath !== undefined ? s.workspacePath : (s.workspace_path != null ? s.workspace_path : ''),
+      createdAt: Number(s.createdAt !== undefined ? s.createdAt : (s.created_at != null ? s.created_at : 0)) || 0,
+      updatedAt: Number(s.updatedAt !== undefined ? s.updatedAt : (s.updated_at != null ? s.updated_at : 0)) || 0,
+    };
+  }
+
   function buildState(raw) {
     var snapRaw = raw && raw.snapshot && typeof raw.snapshot === 'object' ? raw.snapshot : {};
     var homeRaw = raw && raw.home && typeof raw.home === 'object' ? raw.home : {};
     var snapshot = Object.assign({}, snapRaw);
-    snapshot.session = snapRaw.session && typeof snapRaw.session === 'object' ? snapRaw.session : null;
-    snapshot.sessions = Array.isArray(snapRaw.sessions) ? snapRaw.sessions : [];
+    snapshot.session = snapRaw.session && typeof snapRaw.session === 'object' ? normalizeSession(snapRaw.session) : null;
+    snapshot.sessions = Array.isArray(snapRaw.sessions) ? snapRaw.sessions.map(normalizeSession).filter(Boolean) : [];
     snapshot.messages = Array.isArray(snapRaw.messages) ? snapRaw.messages : [];
     snapshot.models = Array.isArray(snapRaw.models) ? snapRaw.models : [];
-    snapshot.reasoningVariants = Array.isArray(snapRaw.reasoningVariants) ? snapRaw.reasoningVariants.filter(function (v) {
+    var rawVariants = pickField(snapRaw, 'reasoningVariants', 'reasoning_variants');
+    snapshot.reasoningVariants = Array.isArray(rawVariants) ? rawVariants.filter(function (v) {
       return v && typeof v === 'object' && v.id != null;
     }) : [];
     snapshot.warnings = Array.isArray(snapRaw.warnings) ? snapRaw.warnings.filter(function (w) {
@@ -948,11 +968,12 @@
     }) : [];
     snapshot.busy = !!snapRaw.busy;
     snapshot.mode = str(snapRaw.mode, 'build');
-    snapshot.modelId = str(snapRaw.modelId);
-    snapshot.workspacePath = str(snapRaw.workspacePath);
-    snapshot.reasoningEffort = snapRaw.reasoningEffort == null ? null : String(snapRaw.reasoningEffort);
+    snapshot.modelId = str(pickField(snapRaw, 'modelId', 'model_id'));
+    snapshot.workspacePath = str(pickField(snapRaw, 'workspacePath', 'workspace_path'));
+    var rawEffort = pickField(snapRaw, 'reasoningEffort', 'reasoning_effort');
+    snapshot.reasoningEffort = rawEffort == null ? null : String(rawEffort);
     var home = Object.assign({}, homeRaw);
-    home.workspacePath = str(homeRaw.workspacePath, snapshot.workspacePath);
+    home.workspacePath = str(pickField(homeRaw, 'workspacePath', 'workspace_path'), snapshot.workspacePath);
     home.projects = Array.isArray(homeRaw.projects) ? homeRaw.projects.filter(function (p) {
       return p && typeof p === 'object';
     }) : [];
@@ -1065,8 +1086,8 @@
       projects.push({
         path: path,
         name: str(p.name).trim() || baseName(path) || 'Workspace',
-        sessionCount: clampInt(p.sessionCount, 0, 0, 100000),
-        updatedAt: finiteNumber(p.updatedAt, 0),
+        sessionCount: clampInt(pickField(p, 'sessionCount', 'session_count'), 0, 0, 100000),
+        updatedAt: finiteNumber(pickField(p, 'updatedAt', 'updated_at'), 0),
       });
     });
     if (!projects.length && workspacePath) {
@@ -1090,14 +1111,15 @@
     var sessions = [];
     rawSessions.forEach(function (s) {
       if (!s || s.id == null) return;
-      var wsPath = str(s.workspacePath) || workspacePath;
+      var wsPath = str(pickField(s, 'workspacePath', 'workspace_path')) || workspacePath;
+      var sParent = pickField(s, 'parentId', 'parent_id');
       sessions.push({
         id: String(s.id),
-        parentId: s.parentId != null && s.parentId !== '' ? String(s.parentId) : null,
+        parentId: sParent != null && sParent !== '' ? String(sParent) : null,
         title: str(s.title).trim() || 'Untitled session',
         mode: str(s.mode, 'build'),
         workspacePath: wsPath,
-        updatedAt: finiteNumber(s.updatedAt, 0),
+        updatedAt: finiteNumber(pickField(s, 'updatedAt', 'updated_at'), 0),
         projectName: nameByPath[wsPath] || baseName(wsPath) || 'Workspace',
       });
     });
