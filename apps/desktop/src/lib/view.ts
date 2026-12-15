@@ -161,6 +161,13 @@ const PROVIDER_LABELS: Record<string, string> = {
   deepseek: 'DeepSeek',
   mistral: 'Mistral',
   xai: 'xAI',
+  openrouter: 'OpenRouter',
+  opencode: 'OpenCode',
+  groq: 'Groq',
+  togetherai: 'Together AI',
+  fireworks: 'Fireworks AI',
+  cerebras: 'Cerebras',
+  vercel: 'Vercel AI Gateway',
 };
 
 /**

@@ -218,6 +218,8 @@ impl ScriptedTurn {
 struct MockProvider {
     base_url: String,
     requests: Arc<Mutex<Vec<String>>>,
+    /// Raw HTTP request heads (incl. Authorization) for header assertions (T16).
+    request_heads: Arc<Mutex<Vec<String>>>,
     task: JoinHandle<()>,
 }
 
@@ -229,10 +231,17 @@ impl MockProvider {
         let address = listener.local_addr().expect("mock provider address");
         let turns = Arc::new(Mutex::new(VecDeque::from(turns)));
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let task = tokio::spawn(accept_connections(listener, turns, Arc::clone(&requests)));
+        let request_heads = Arc::new(Mutex::new(Vec::new()));
+        let task = tokio::spawn(accept_connections(
+            listener,
+            turns,
+            Arc::clone(&requests),
+            Arc::clone(&request_heads),
+        ));
         Self {
             base_url: format!("http://{address}"),
             requests,
+            request_heads,
             task,
         }
     }
@@ -251,6 +260,13 @@ impl MockProvider {
         }
     }
 
+    fn request_heads(&self) -> Vec<String> {
+        match self.request_heads.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
     async fn shutdown(self) {
         self.task.abort();
         let _ = self.task.await;
@@ -261,6 +277,7 @@ async fn accept_connections(
     listener: TcpListener,
     turns: Arc<Mutex<VecDeque<ScriptedTurn>>>,
     requests: Arc<Mutex<Vec<String>>>,
+    request_heads: Arc<Mutex<Vec<String>>>,
 ) {
     loop {
         let Ok((stream, _peer)) = listener.accept().await else {
@@ -268,8 +285,9 @@ async fn accept_connections(
         };
         let turns = Arc::clone(&turns);
         let requests = Arc::clone(&requests);
+        let request_heads = Arc::clone(&request_heads);
         tokio::spawn(async move {
-            let _ = serve_connection(stream, turns, requests).await;
+            let _ = serve_connection(stream, turns, requests, request_heads).await;
         });
     }
 }
@@ -278,12 +296,16 @@ async fn serve_connection(
     mut stream: TcpStream,
     turns: Arc<Mutex<VecDeque<ScriptedTurn>>>,
     requests: Arc<Mutex<Vec<String>>>,
+    request_heads: Arc<Mutex<Vec<String>>>,
 ) -> std::io::Result<()> {
-    let Some(body) = read_request(&mut stream).await? else {
+    let Some((head, body)) = read_request(&mut stream).await? else {
         return Ok(());
     };
     if let Ok(mut guard) = requests.lock() {
         guard.push(body.clone());
+    }
+    if let Ok(mut guard) = request_heads.lock() {
+        guard.push(head);
     }
     let turn = if body.contains("You create short titles") {
         Some(ScriptedTurn::new(text_turn("Mock session title")))
@@ -324,7 +346,7 @@ async fn serve_connection(
     Ok(())
 }
 
-async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<String>> {
+async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<(String, String)>> {
     let mut buffer: Vec<u8> = Vec::new();
     let mut scratch = [0u8; 4096];
     let header_end = loop {
@@ -361,7 +383,7 @@ async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<String>>
         body.extend_from_slice(&scratch[..read]);
     }
     body.truncate(content_length);
-    Ok(Some(String::from_utf8_lossy(&body).into_owned()))
+    Ok(Some((head, String::from_utf8_lossy(&body).into_owned())))
 }
 
 // ---------------------------------------------------------------------------
@@ -508,6 +530,16 @@ struct SetupFixture {
 
 impl SetupFixture {
     fn new(base_url: &str) -> Self {
+        Self::build(base_url, false)
+    }
+
+    /// Fixture whose catalog also contains the bundled `opencode` free-models
+    /// provider with a zero-cost `big-pickle` model (T16 runtime test).
+    fn with_opencode(base_url: &str) -> Self {
+        Self::build(base_url, true)
+    }
+
+    fn build(base_url: &str, with_opencode: bool) -> Self {
         let root = TempDir::new().expect("create temp root");
         let workspace = root.path().join("workspace");
         let config_home = root.path().join("config-home");
@@ -557,6 +589,14 @@ impl SetupFixture {
              input_cost_per_mtok = 1.0\n\
              output_cost_per_mtok = 4.0\n"
         );
+        let catalog = if with_opencode {
+            let extra = format!(
+                "\n[[providers]]\nid = \"opencode\"\nkind = \"openai_compat\"\nbase_url = \"{base}/v1\"\napi_key_env = \"OPENCODE_API_KEY\"\n\n[[models]]\nid = \"big-pickle\"\nprovider = \"opencode\"\ncontext_window = 200000\nmax_output = 32000\nsupports_thinking = false\nsupports_caching = false\ninput_cost_per_mtok = 0.0\noutput_cost_per_mtok = 0.0\n"
+            );
+            format!("{catalog}{extra}")
+        } else {
+            catalog
+        };
         std::fs::write(&models_path, catalog).expect("write models.toml");
         let paths = ConfigPaths::from_roots(&config_home, &data_home, &workspace)
             .with_model_catalog(&models_path);
@@ -7408,7 +7448,7 @@ async fn complete_setup_with_custom_provider_saves_user_catalog_and_runs_the_cus
     assert_eq!(custom.models[0].context_window, 65_536);
     assert!(!custom.models[0].reasoning);
     assert_eq!(custom.key_source, KeySource::Stored);
-    assert_eq!(info.providers.len(), 14, "13 bundled + 1 custom");
+    assert_eq!(info.providers.len(), 15, "14 bundled + 1 custom");
     assert_eq!(info.preferred_provider.as_deref(), Some("ollama"));
 
     // The live runtime actually uses the custom OpenAI-compatible endpoint.
@@ -7471,7 +7511,7 @@ async fn complete_setup_with_custom_provider_saves_user_catalog_and_runs_the_cus
         .setup_info()
         .await
         .expect("setup info after second custom");
-    assert_eq!(info.providers.len(), 15, "13 bundled + 2 custom");
+    assert_eq!(info.providers.len(), 16, "14 bundled + 2 custom");
     assert_eq!(info.preferred_provider.as_deref(), Some("my-gateway"));
     let after_second = runtime.bootstrap().await.expect("bootstrap");
     assert_eq!(after_second.model_id, "gw-model");
@@ -7541,7 +7581,7 @@ async fn complete_setup_ipc_accepts_the_camel_case_custom_provider_payload() {
     assert_eq!(custom["models"][0]["context_window"], 65_536);
     assert_eq!(custom["models"][0]["reasoning"], false);
     assert_eq!(custom["models"][1]["id"], "qwen2.5-coder:32b");
-    assert_eq!(providers.len(), 14);
+    assert_eq!(providers.len(), 15);
     // Bundled provider rows carry key_required: true and are not marked custom.
     let anthropic = providers
         .iter()
@@ -7573,6 +7613,89 @@ async fn complete_setup_ipc_accepts_the_camel_case_custom_provider_payload() {
         "unexpected IPC error: {error}"
     );
 
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ===========================================================================
+// T16 — OpenCode free-models gateway: key-free complete_setup + public key
+// ===========================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn complete_setup_opencode_free_needs_no_key_and_runtime_sends_bearer_public() {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(text_turn("Free reply."))]).await;
+    let fixture = SetupFixture::with_opencode(&provider.base_url);
+    let sink = Arc::new(RecordingSink::new());
+    let event_sink: Arc<dyn EventSink> = sink.clone();
+    let runtime = AppRuntime::start(fixture.options(), event_sink).await;
+
+    // Onboarding: keyless opencode provider is offered with key_required=false
+    // and zero-cost models flagged `free`.
+    let info = runtime.setup_info().await.expect("setup info");
+    let opencode = info
+        .providers
+        .iter()
+        .find(|p| p.id == "opencode")
+        .expect("opencode setup provider");
+    assert!(!opencode.key_required);
+    assert_eq!(opencode.key_source, crate::setup::KeySource::Missing);
+    assert_eq!(opencode.recommended_model, "big-pickle");
+    assert!(opencode.models.iter().all(|model| model.free));
+    assert_eq!(opencode.models[0].label, "Big Pickle");
+
+    // No key, no env key: complete_setup succeeds for the free model, writes
+    // default_model, and does NOT write a fake key into auth.toml.
+    let snapshot = runtime
+        .complete_setup("opencode", "big-pickle", None, &fixture.workspace_arg())
+        .await
+        .expect("keyless opencode setup succeeds");
+    assert_eq!(snapshot.model_id, "big-pickle");
+    assert_eq!(
+        snapshot.workspace_path,
+        opencode_core::normalize_path(&fixture.canonical_workspace())
+    );
+    assert!(snapshot.models.iter().any(|model| model.id == "big-pickle"));
+    assert_eq!(
+        fixture
+            .auth()
+            .stored_api_key("opencode")
+            .expect("read auth"),
+        None,
+        "public fallback must not be persisted as a saved key"
+    );
+    let config = std::fs::read_to_string(&fixture.paths.global_config).expect("config written");
+    assert!(
+        config.contains("default_model = \"big-pickle\""),
+        "config: {config}"
+    );
+
+    // A real turn reaches the OpenAI-compatible provider with the public key as
+    // `Authorization: Bearer public` (runtime auth fallback, T16).
+    runtime
+        .send_prompt("Say hello to the free model")
+        .await
+        .expect("prompt accepted");
+    let mut waited = 0u32;
+    while provider.request_count() == 0 && waited < 100 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        waited += 1;
+    }
+    assert!(
+        provider.request_count() >= 1,
+        "mock provider saw the turn request"
+    );
+    let heads = provider.request_heads();
+    assert!(
+        heads.iter().any(|head| head
+            .to_ascii_lowercase()
+            .contains("authorization: bearer public")),
+        "expected Authorization: Bearer public, heads: {heads:?}"
+    );
+    let bodies = provider.requests();
+    assert!(
+        bodies.iter().any(|body| body.contains("big-pickle")),
+        "request body must name the free catalog model: {bodies:?}"
+    );
     runtime.shutdown().await;
     provider.shutdown().await;
 }

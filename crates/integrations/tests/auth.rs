@@ -482,3 +482,71 @@ fn error_path(error: &ConfigError) -> Option<&Path> {
         _ => None,
     }
 }
+
+#[test]
+fn opencode_resolves_public_key_without_config_but_real_keys_take_precedence() {
+    let fixture = Fixture::new();
+    let catalog = load_model_catalog(None).expect("bundled catalog");
+
+    // No env, no stored key → the OpenCode public gateway key.
+    let key = fixture
+        .store
+        .resolve_provider_key_with_env(&catalog, "opencode", no_env)
+        .expect("opencode public fallback");
+    assert_eq!(key, "public");
+
+    // The fallback is scoped strictly to opencode: other providers still fail.
+    let error = fixture
+        .store
+        .resolve_provider_key_with_env(&catalog, "anthropic", no_env)
+        .expect_err("anthropic still requires a key");
+    assert!(
+        matches!(error, ConfigError::MissingApiKey(ref missing) if missing.provider_id == "anthropic")
+    );
+
+    // A real OPENCODE_API_KEY environment value wins over the public fallback.
+    let key = fixture
+        .store
+        .resolve_provider_key_with_env(&catalog, "opencode", |name| {
+            (name == "OPENCODE_API_KEY").then(|| "sk-env-opencode".to_owned())
+        })
+        .expect("env key");
+    assert_eq!(key, "sk-env-opencode");
+
+    // A stored key wins over the public fallback too (env absent).
+    fixture
+        .store
+        .save_api_key("opencode", "sk-stored-opencode")
+        .expect("save stored opencode key");
+    let key = fixture
+        .store
+        .resolve_provider_key_with_env(&catalog, "opencode", no_env)
+        .expect("stored key");
+    assert_eq!(key, "sk-stored-opencode");
+    // An empty/blank env value is ignored → stored key still used.
+    let key = fixture
+        .store
+        .resolve_provider_key_with_env(&catalog, "opencode", |_| Some("   ".to_owned()))
+        .expect("blank env falls through");
+    assert_eq!(key, "sk-stored-opencode");
+}
+
+#[test]
+fn public_fallback_never_applies_to_other_bundled_providers() {
+    let fixture = Fixture::new();
+    let catalog = load_model_catalog(None).expect("bundled catalog");
+    for id in [
+        "anthropic",
+        "openai",
+        "google",
+        "openrouter",
+        "meta",
+        "deepseek",
+        "groq",
+    ] {
+        let result = fixture
+            .store
+            .resolve_provider_key_with_env(&catalog, id, no_env);
+        assert!(result.is_err(), "{id} must not get the public fallback key");
+    }
+}

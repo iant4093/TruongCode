@@ -136,6 +136,42 @@ export function shortModelName(modelId: string): string {
   return slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
 }
 
+/**
+ * Curated friendly labels for free-tier model ids (T16) — OpenRouter free
+ * models + the OpenCode public-gateway free models. Kept in sync with
+ * `free_model_label` in `apps/desktop/src-tauri/src/setup.rs`; raw ids stay in
+ * data/tooltips. Unknown ids fall through to the generic token logic below.
+ */
+export const FREE_MODEL_LABELS: Record<string, string> = {
+  // OpenCode public gateway (free models, no key needed)
+  'big-pickle': 'Big Pickle',
+  'muse-ember-1.1-free': 'Muse Ember 1.1 Free',
+  'deepseek-v4.1-flash-free': 'DeepSeek V4.1 Flash Free',
+  'mimo-v2.6-flash-free': 'MiMo V2.6 Flash Free',
+  'nemotron-3.5-super-vl-free': 'Nemotron 3.5 Super VL Free',
+  'nemotron-3.5-lightning-free': 'Nemotron 3.5 Lightning Free',
+  'hy4-flash-free': 'Hy4 Flash Free',
+  'iceman-free': 'Iceman Free',
+  'subq-savant-1.4-free': 'SubQ Savant 1.4 Free',
+  'flint-v1.1-free': 'Flint 1.1 Free',
+  // OpenRouter free tier
+  'meta/muse-ember-1.1:free': 'Muse Ember 1.1 Free',
+  'openrouter/free': 'OpenRouter Free',
+  'scaledown/toolcall-fast:free': 'Toolcall Fast (free)',
+  'scaledown/toolcall:free': 'Toolcall (free)',
+  '~recursive/flint-latest:free': 'Flint Latest (free)',
+  'recursive/flint-v1.1:free': 'Flint 1.1 (free)',
+  'liquid/lfm-3-1.7b:free': 'LFM 3 1.7B (free)',
+  'nvidia/nemotron-3.5-super-vl:free': 'Nemotron 3.5 Super VL (free)',
+  '~z-ai/glm-latest:free': 'GLM Latest (free)',
+  'z-ai/glm-5.3:free': 'GLM 5.3 (free)',
+  'nvidia/nemotron-3.5-lightning:free': 'Nemotron 3.5 Lightning (free)',
+  'nvidia/nemotron-3-ultra-550b-a55b:free': 'Nemotron 3 Ultra 550B A55B (free)',
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free': 'Nemotron 3 Nano Omni 30B A3B (free)',
+  'google/gemma-4-26b-a4b-it:free': 'Gemma 4 26B A4B (free)',
+  'google/gemma-4-31b-it:free': 'Gemma 4 31B (free)',
+};
+
 /** Words whose friendly spelling differs from plain capitalization. */
 const MODEL_WORD_LABELS: Record<string, string> = {
   gpt: 'GPT',
@@ -175,6 +211,10 @@ function modelTokenLabel(token: string): string {
  * adjacent bare version numbers joined by dots.
  */
 export function modelDisplayName(modelId: string): string {
+  const curated = FREE_MODEL_LABELS[modelId.trim()];
+  if (curated) {
+    return curated;
+  }
   const raw = shortModelName(modelId);
   if (raw.length === 0) {
     return 'Unknown model';

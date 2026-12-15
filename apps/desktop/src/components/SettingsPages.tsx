@@ -842,7 +842,11 @@ export function ProvidersPanel({
                         <div className="settings-provider-name-line">
                           <span className="settings-provider-name">{provider.label}</span>
                           {provider.custom && <Badge>Custom</Badge>}
-                          {!provider.key_required && <Badge>Key optional</Badge>}
+                          {!provider.key_required && (
+                            <Badge>
+                              {provider.id === 'opencode' ? 'Free models' : 'Key optional'}
+                            </Badge>
+                          )}
                           <Badge tone="ok">Connected</Badge>
                         </div>
                         <div className="muted settings-provider-desc">
@@ -886,6 +890,11 @@ export function ProvidersPanel({
                         <div className="muted settings-provider-desc">
                           {provider.description} · {providerModelCount(provider)}
                         </div>
+                        {!provider.key_required && (
+                          <div className="muted settings-provider-desc">
+                            {providerKeySourceLabel(provider)}
+                          </div>
+                        )}
                       </div>
                       <button
                         type="button"
