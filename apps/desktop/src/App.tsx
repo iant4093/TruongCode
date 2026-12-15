@@ -29,7 +29,9 @@ import {
   bootstrap,
   cancelTurn,
   checkUpdateFeed,
+  compactNow,
   getAppVersion,
+  getComposerMenu,
   installNativeUpdate,
   listenAgentEvents,
   listenUpdateProgress,
@@ -44,6 +46,8 @@ import {
   undoSnapshot,
   type AgentEvent,
   type AgentMode,
+  type ComposerCommand,
+  type ComposerMenu,
   type PermissionDecision,
   type PermissionRequest,
   type UpdateProgress,
@@ -66,14 +70,15 @@ import {
 import { WorkspaceModal } from './components/WorkspaceModal';
 import { Badge, SegmentedControl, ViewHeader } from './components/ui';
 import type { NoticeKind } from './lib/ledger';
-import { countDiagnostics, currentPermission, totalUsage } from './lib/ledger';
+import { countDiagnostics, currentPermission, totalUsage, turnHasTool } from './lib/ledger';
 import {
   describeError,
   formatCost,
   formatTokens,
+  modelDisplayName,
   pluralize,
-  shortModelName,
 } from './lib/format';
+import { buildDesktopCommands, commandPrefill } from './lib/composer';
 import { sessionTitle } from './lib/sessions';
 import { isTauri } from './lib/tauri';
 import {
@@ -131,6 +136,12 @@ interface AppState {
   setupReconfigure: boolean;
   draft: string;
   focusSignal: number;
+  /** Host slash commands + workspace files for the composer popups. */
+  composerMenu: ComposerMenu | null;
+  /** Monotonic signal that opens/focuses the model dropdown (`/model`). */
+  modelMenuSignal: number;
+  /** True while `compact_now` is summarizing the active session. */
+  compacting: boolean;
   inspectorOpen: boolean;
   narrow: boolean;
   workspaceOpen: boolean;
@@ -166,6 +177,9 @@ const TOAST_ICONS: Record<ToastKind, typeof BookOpen> = {
   error: CircleAlert,
 };
 
+/** Stable empty `@` file list while the composer menu is loading. */
+const NO_FILES: readonly string[] = [];
+
 function initialNarrow(): boolean {
   return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
     ? window.matchMedia('(max-width: 1259px)').matches
@@ -182,6 +196,9 @@ function initialAppState(): AppState {
     setupReconfigure: false,
     draft: '',
     focusSignal: 0,
+    composerMenu: null,
+    modelMenuSignal: 0,
+    compacting: false,
     inspectorOpen: !narrow,
     narrow,
     workspaceOpen: false,
@@ -290,6 +307,26 @@ export function App() {
     }
   }
 
+  // --- Composer menu (slash commands + @ workspace files) ------------------
+  // The menu is additive: when the host cannot list files (for example while
+  // the runtime is unavailable) the composer keeps its local built-in commands.
+  const composerMenuAtRef = useRef(0);
+  async function refreshComposerMenu(force = false): Promise<void> {
+    if (ref.current.phase !== 'ready') return;
+    const now = Date.now();
+    if (!force && now - composerMenuAtRef.current < 1500) return;
+    composerMenuAtRef.current = now;
+    try {
+      const menu = await getComposerMenu();
+      update((s) => (s.phase === 'ready' ? { ...s, composerMenu: menu } : s));
+    } catch {
+      // Keep the previous menu (or the frontend fallback commands).
+    }
+  }
+  const handleComposerMenuOpen = useCallback(() => {
+    void refreshComposerMenu();
+  }, []);
+
   function handleWindowFocus() {
     const cur = ref.current;
     const modalOpenNow =
@@ -358,10 +395,14 @@ export function App() {
       event.type === 'tool_call_completed' &&
       event.diff &&
       event.diff.trim().length > 0 &&
-      nextBoard.selectedToolCallId === null
+      // Ignore stale/child-session events that never reached the visible
+      // transcript: only follow a diff that actually belongs to this board.
+      turnHasTool(nextBoard.turns, event.call_id)
     ) {
-      // Surface the first diff automatically; on narrow windows select it but
-      // leave the inspector drawer closed until the user opens it.
+      // Follow the newest completed diff so the inspector never sticks on a
+      // previous turn's edit. A manual tool selection is preserved until the
+      // next diff lands; on narrow windows select it but leave the inspector
+      // drawer closed until the user opens it.
       nextBoard = selectTool(nextBoard, event.call_id);
       if (!ref.current.narrow) {
         nextInspector = true;
@@ -416,6 +457,7 @@ export function App() {
       inspectorOpen: !s.narrow,
       followLatest: true,
       showJump: false,
+      composerMenu: null,
       focusSignal: s.focusSignal + 1,
     }));
     pushToast(
@@ -534,7 +576,7 @@ export function App() {
         switchingModel: false,
       }));
       lastResyncAtRef.current = Date.now();
-      pushToast('success', `Model switched to ${shortModelName(snapshot.model_id)}.`);
+      pushToast('success', `Model switched to ${modelDisplayName(snapshot.model_id)}.`);
     } catch (reason) {
       update((s) => ({
         ...s,
@@ -661,6 +703,7 @@ export function App() {
         inspectorOpen: !s.narrow,
         followLatest: true,
         showJump: false,
+        composerMenu: null,
         focusSignal: s.focusSignal + 1,
       }));
       pushToast('success', `Opened ${workspaceBasename(snapshot.workspace_path)}.`);
@@ -769,6 +812,34 @@ export function App() {
     }
   }
 
+  // `/compact`: the host summarizes the active session and emits
+  // `ContextCompacted`; resync right after so the transcript shows the notice.
+  // Busy/no-session/refusal messages come straight from the backend.
+  async function handleCompact() {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.compacting ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    update((s) => ({ ...s, compacting: true }));
+    try {
+      const compacted = await compactNow();
+      await resync();
+      pushToast(
+        compacted ? 'success' : 'info',
+        compacted ? 'Context compacted' : 'Nothing to compact',
+      );
+    } catch (reason) {
+      pushToast('error', describeError(reason));
+    } finally {
+      update((s) => ({ ...s, compacting: false }));
+    }
+  }
+
   async function handlePermissionDecision(
     request: PermissionRequest,
     decision: PermissionDecision,
@@ -829,6 +900,86 @@ export function App() {
     update((s) => (s.draft === next ? s : { ...s, draft: next }));
   }
 
+  // Single top-level dispatcher for `/` commands selected from the composer
+  // popup. Custom `.opencode/commands` templates and `/review` + `/init`
+  // prefill the draft (never send); direct commands clear the slash text, bump
+  // focus and delegate to the existing handlers so backend logic is not
+  // duplicated. Mutating commands stay guarded while busy/locked and explain
+  // why with a toast.
+  function handleComposerCommand(command: ComposerCommand) {
+    const cur = ref.current;
+    if (cur.phase !== 'ready') return;
+    const name = command.name.trim().toLowerCase();
+    // Custom command templates and prompt-prefill commands fill the composer
+    // and focus it; nothing runs until the user sends.
+    const template = command.template ?? commandPrefill(name);
+    if (template !== null) {
+      update((s) => ({ ...s, draft: template, focusSignal: s.focusSignal + 1 }));
+      return;
+    }
+    // Direct commands consume the slash text and keep the composer focused.
+    const resetDraft = () =>
+      update((s) => ({ ...s, draft: '', focusSignal: s.focusSignal + 1 }));
+    if (isUpdateInFlight(cur.update.phase)) {
+      resetDraft();
+      pushToast('warning', 'An update is installing — commands are unavailable until it finishes.');
+      return;
+    }
+    resetDraft();
+    switch (name) {
+      case 'plan':
+      case 'build':
+        if (cur.board.mode === name || cur.modePending) return;
+        void handleMode(name);
+        return;
+      case 'compact':
+        void handleCompact();
+        return;
+      case 'undo':
+        if (cur.board.busy) {
+          pushToast(
+            'warning',
+            'Cannot undo while a turn is running; wait for it to finish or cancel it.',
+          );
+          return;
+        }
+        if (cur.board.activeSessionId === null) {
+          pushToast('info', 'Nothing to undo yet — start a conversation first.');
+          return;
+        }
+        if (cur.undoing || cur.resyncing) {
+          pushToast('info', 'Another workspace update is in progress; try again in a moment.');
+          return;
+        }
+        void handleUndo();
+        return;
+      case 'new':
+      case 'clear':
+        if (cur.pendingSessionId !== null || cur.resyncing) {
+          pushToast('info', 'Another session change is in progress; try again in a moment.');
+          return;
+        }
+        void handleNewSession();
+        return;
+      case 'settings':
+        handleOpenSettings();
+        return;
+      case 'model':
+        if (cur.switchingModel || cur.resyncing) {
+          pushToast('info', 'The model is busy switching; try again in a moment.');
+          return;
+        }
+        if (cur.board.models.length === 0) {
+          pushToast('warning', 'No models are available in this workspace.');
+          return;
+        }
+        update((s) => ({ ...s, modelMenuSignal: s.modelMenuSignal + 1 }));
+        return;
+      default:
+        return;
+    }
+  }
+
   // --- Scroll / follow -----------------------------------------------------
   function handleScroll(event: UIEvent<HTMLDivElement>) {
     const el = event.currentTarget;
@@ -864,6 +1015,7 @@ export function App() {
       setupReconfigure: false,
       followLatest: true,
       showJump: false,
+      focusSignal: s.focusSignal + 1,
     }));
   }
 
@@ -947,6 +1099,11 @@ export function App() {
     () => modelOptions(board.models, board.modelId),
     [board.models, board.modelId],
   );
+  const composerCommands = useMemo(
+    () => buildDesktopCommands(state.composerMenu),
+    [state.composerMenu],
+  );
+  const composerFiles = state.composerMenu?.files ?? NO_FILES;
 
   const contentRevision = useMemo(
     () =>
@@ -985,6 +1142,15 @@ export function App() {
               : { label: 'Idle', tone: 'ok', spinning: false };
 
   // --- Effects -------------------------------------------------------------
+  // Load the composer menu (built-in + custom slash commands and workspace
+  // files) when the runtime becomes ready and whenever the workspace or model
+  // is rebuilt. Popup opens also refresh it (debounced in refreshComposerMenu).
+  useEffect(() => {
+    if (state.phase !== 'ready') return;
+    composerMenuAtRef.current = 0;
+    void refreshComposerMenu(true);
+  }, [state.phase, board.workspacePath, board.modelId]);
+
   useEffect(() => {
     if (!isTauri()) return;
     ensureWindowStateWatcher();
@@ -1207,6 +1373,7 @@ export function App() {
         onChange={(modelId) => void handleSelectModel(modelId)}
         disabled={state.switchingModel || state.resyncing || board.models.length === 0}
         title={board.modelId || 'No model selected'}
+        openSignal={state.modelMenuSignal}
       />
       <button
         type="button"
@@ -1417,6 +1584,10 @@ export function App() {
                 canSend={canSend}
                 locked={state.resyncing}
                 focusSignal={state.focusSignal}
+                commands={composerCommands}
+                files={composerFiles}
+                onCommand={handleComposerCommand}
+                onMenuOpen={handleComposerMenuOpen}
                 onSend={() => void handleSend()}
                 onCancel={() => void handleCancel()}
               />

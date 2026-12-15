@@ -136,6 +136,87 @@ export function shortModelName(modelId: string): string {
   return slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
 }
 
+/** Words whose friendly spelling differs from plain capitalization. */
+const MODEL_WORD_LABELS: Record<string, string> = {
+  gpt: 'GPT',
+  chatgpt: 'ChatGPT',
+  deepseek: 'DeepSeek',
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  ai: 'AI',
+  glm: 'GLM',
+};
+
+function modelTokenLabel(token: string): string {
+  const known = MODEL_WORD_LABELS[token];
+  if (known) return known;
+  // Bare numbers and dotted versions (`4`, `4.1`, `20241022`) stay as-is.
+  if (/^\d+(?:\.\d+)*$/.test(token)) return token;
+  // Size suffixes read as units (`70b` → `70B`, `8b` → `8B`) while model
+  // qualifiers such as GPT-4o keep their lowercase letter.
+  const suffixed = /^(\d+(?:\.\d+)*)([a-z])$/.exec(token);
+  if (suffixed) {
+    const digits = suffixed[1] ?? '';
+    const suffix = suffixed[2] ?? '';
+    return `${digits}${['b', 'm', 'k'].includes(suffix) ? suffix.toUpperCase() : suffix}`;
+  }
+  // Letter+digit tokens (`qwen3`, `o3`, `r1`, `v2`) already carry a version.
+  return `${token.charAt(0).toUpperCase()}${token.slice(1)}`;
+}
+
+/**
+ * Friendly display name for a model id, e.g. `claude-sonnet-4-5` →
+ * `Claude Sonnet 4.5`, `gpt-4.1` → `GPT-4.1`, `muse-ember-1.1` → `Muse Ember
+ * 1.1`. Provider namespaces are dropped first, so `anthropic/claude-sonnet-4-5`
+ * reads the same as the bare id.
+ *
+ * Raw ids stay in the data, tooltips (`title`) and `shortModelName`; this is
+ * only for visible labels. Unknown ids fall back to capitalized tokens with
+ * adjacent bare version numbers joined by dots.
+ */
+export function modelDisplayName(modelId: string): string {
+  const raw = shortModelName(modelId);
+  if (raw.length === 0) {
+    return 'Unknown model';
+  }
+  const tokens = raw
+    .toLowerCase()
+    .split(/[-_\s:]+/)
+    .filter((token) => token.length > 0);
+  const parts: string[] = [];
+  let index = 0;
+  while (index < tokens.length) {
+    const token = tokens[index] ?? '';
+    const next = tokens[index + 1];
+    // `claude-sonnet-4-5` → `4.5`, `claude-3-5-sonnet` → `3.5`: adjacent bare
+    // numbers are one dotted version unless the second looks like a date.
+    if (
+      /^\d+$/.test(token) &&
+      next !== undefined &&
+      /^\d+$/.test(next) &&
+      next.length < 4
+    ) {
+      parts.push(`${token}.${next}`);
+      index += 2;
+      continue;
+    }
+    parts.push(modelTokenLabel(token));
+    index += 1;
+  }
+  let label = '';
+  for (const part of parts) {
+    if (label.length === 0) {
+      label = part;
+    } else if (label === 'GPT' && /^\d/.test(part)) {
+      // OpenAI keeps a hyphen between the family and version: `GPT-4.1`.
+      label = `${label}-${part}`;
+    } else {
+      label = `${label} ${part}`;
+    }
+  }
+  return label.length > 0 ? label : 'Unknown model';
+}
+
 /** Compact context-window label: `200k`, `1M`, `8k`. */
 export function formatContextWindow(tokens: number): string {
   const value = Number.isFinite(tokens) ? Math.max(0, tokens) : 0;

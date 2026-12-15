@@ -54,6 +54,7 @@ use opencode_storage::repository::{NewSession, SessionRecord};
 use opencode_tui::runtime::{
     canonicalize_workspace, config_paths, Runtime, RuntimeError, RuntimeOptions,
 };
+use opencode_tui::tui::completions::{collect_commands, list_workspace_files, MAX_WORKSPACE_FILES};
 use opencode_tui::tui::undo_last_snapshot;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -61,8 +62,8 @@ use uuid::Uuid;
 
 use crate::bridge::{spawn_event_bridge, BridgeHandle, EventSink};
 use crate::dto::{
-    MessageDto, ModelDto, SendPromptResult, SessionDetail, SessionDto, UndoResult,
-    WorkspaceSnapshot,
+    ComposerCommand, ComposerMenu, MessageDto, ModelDto, SendPromptResult, SessionDetail,
+    SessionDto, UndoResult, WorkspaceSnapshot,
 };
 use crate::setup::{
     apply_onboarding_config, build_setup_info, read_global_config, serialize_global_config,
@@ -755,6 +756,92 @@ impl AppRuntime {
         self.end_transition().await;
         result?;
         self.snapshot().await
+    }
+
+    /// Slash commands and `@` workspace files for the desktop composer menu.
+    ///
+    /// Reuses the terminal UI's command registry: the seven built-ins (in
+    /// palette order), then custom `.opencode/commands/*.md` templates from the
+    /// live runtime's loaded config, then up to [`MAX_WORKSPACE_FILES`]
+    /// normalized workspace-relative paths (`.gitignore`-aware). The frontend
+    /// merges these with its desktop-only commands and renders the popup.
+    /// Returns the stored clean error when no runtime is available (for example
+    /// during setup, where the composer is not shown).
+    pub async fn composer_menu(&self) -> Result<ComposerMenu, String> {
+        let runtime = self.require_runtime().await?;
+        let commands = collect_commands(&runtime.loaded.commands)
+            .into_iter()
+            .map(|command| ComposerCommand {
+                builtin: command.is_builtin(),
+                name: command.name,
+                description: command.description,
+                hint: command.hint,
+                template: command.template,
+            })
+            .collect();
+        let files = list_workspace_files(&runtime.workspace_root, MAX_WORKSPACE_FILES);
+        Ok(ComposerMenu { commands, files })
+    }
+
+    /// Compact the active session's conversation history now (`/compact`).
+    ///
+    /// Refused while a turn is running (`"Cannot compact while a turn is
+    /// running; wait for it to finish or cancel it."`) and before any session
+    /// exists (`"Start a conversation before compacting."`). Reuses the active
+    /// runner, or builds a fresh one from the session when the previous runner
+    /// was cancelled, then calls [`AgentRunner::compact_now`] and returns
+    /// whether a new summary was written (`false` when there was nothing left
+    /// to compact). The runtime emits `ContextCompacted`, so the frontend
+    /// resyncs with `bootstrap` to show the compaction notice.
+    ///
+    /// The transition flag is held while the summarizer call runs so a
+    /// concurrent `send_prompt`/lifecycle command cannot interleave with it.
+    pub async fn compact_now(&self) -> Result<bool, String> {
+        let runner = {
+            let mut state = self.inner.lock().await;
+            if state.retired {
+                return Err("the TruongCode runtime has been shut down".to_owned());
+            }
+            if state.transitioning {
+                return Err(
+                    "another workspace operation is in progress; try again in a moment".to_owned(),
+                );
+            }
+            if state.busy {
+                return Err(
+                    "Cannot compact while a turn is running; wait for it to finish or cancel it."
+                        .to_owned(),
+                );
+            }
+            let runtime = match &state.runtime {
+                Some(runtime) => Arc::clone(runtime),
+                None => return Err(state.unavailable_error()),
+            };
+            let session = match state.session.clone() {
+                Some(session) => session,
+                None => return Err("Start a conversation before compacting.".to_owned()),
+            };
+            let runner = match state.runner.clone().filter(|runner| !runner.is_cancelled()) {
+                Some(runner) => runner,
+                None => {
+                    let fresh = runtime.runner_for(&session);
+                    if fresh.mode() != state.mode {
+                        fresh.set_mode(state.mode);
+                    }
+                    let fresh = Arc::new(fresh);
+                    state.runner = Some(Arc::clone(&fresh));
+                    fresh
+                }
+            };
+            state.transitioning = true;
+            runner
+        };
+        let result = runner.compact_now().await;
+        self.inner.lock().await.transitioning = false;
+        match result {
+            Ok(outcome) => Ok(outcome.is_some()),
+            Err(error) => Err(format!("Could not compact the context: {error}")),
+        }
     }
 
     /// Restore the latest hidden-directory snapshot of the active session (or

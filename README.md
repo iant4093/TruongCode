@@ -39,6 +39,12 @@ The desktop studio in the shared **Codex Dark** theme — neutral-gray surfaces,
     </td>
   </tr>
   <tr>
+    <td colspan="2" valign="top">
+      <img src="docs/screenshots/composer-menu.webp" width="100%" alt="TruongCode desktop workbench with the composer slash-command menu open above the input, listing /plan, /build, /compact, /undo, /new, /review, /init and /settings, friendly Muse Ember 1.1 model labels and a clean tool strip">
+      <p align="center"><sub><b>Composer</b> · opencode-style <code>/</code> commands and <code>@</code> workspace context, friendly model names and a quiet tool strip</sub></p>
+    </td>
+  </tr>
+  <tr>
     <td width="50%" valign="top">
       <img src="docs/screenshots/start-a-thread.webp" width="100%" alt="TruongCode empty workbench with a Start a thread empty state, four prompt suggestions and the session sidebar">
       <p align="center"><sub><b>Start a Thread</b> · template empty state with prompt suggestions that fill the composer</sub></p>
@@ -83,7 +89,7 @@ The desktop studio in the shared **Codex Dark** theme — neutral-gray surfaces,
 - Modes: Build, Plan (read-only), Explore (read-only subagent); runtime mode switching
 - Built-in read-only `subagent` tool running a cheap Explore child session with inherited cancellation and summary-only return
 - Auto-compaction at 0.80 context usage and explicit `compact_now`; todo list survives compaction
-- Non-blocking async session titling using the cheap explore model, with a 60-character prompt fallback
+- Non-blocking async session titling using the cheap explore model, with a reasoning-model-safe 1024-token title budget and a 60-character prompt fallback
 
 **Built-in tools (11)**
 
@@ -103,10 +109,12 @@ The desktop studio in the shared **Codex Dark** theme — neutral-gray surfaces,
 - Shared Codex Dark studio shell from the TruongTemplate `theme.css`: 208px sidebar, 51px workspace header, neutral-gray surface ladder, monochrome primary actions and quiet semantic status pills; native macOS overlay titlebar with traffic lights and frameless Windows with 46×32 caption buttons; responsive down to the 960×640 minimum window (window minimum 940×620)
 - Guided first-run onboarding inside the shared shell: choose **Anthropic (Claude)** or **OpenAI (GPT)** from template `.selectable-card` providers (quiet **Recommended** / **Key detected** badges), then connect in one card — password field with show/hide and a **Get an API key** console link (or a detected environment / saved key with optional **Change key**), a model dropdown preselected to the recommended (or already configured) model, and an editable workspace prefilled with the default folder plus a native **Browse folder…** picker. **Start using TruongCode** saves the key and global config and opens the workbench with no config files, terminal commands or restart; failures stay inline with fields preserved, and unusual startup errors live in collapsed technical details with a readable fallback card and Retry. The same guided flow can be reopened from Settings → Model & provider to switch providers, rotate an API key, choose another default model or change workspace.
 - Session sidebar with New session, scrollable session history (subagent children nested), and a bottom workspace/runtime status card; Settings view reachable while loading, in setup and when ready
-- Workbench transcript: streaming Markdown via `marked` + DOMPurify allowlist, lazy Shiki highlighting with copy buttons, reasoning disclosure, compaction notices, grouped tool rows with status/duration and expandable previews, per-turn notices and usage
-- Slide-over inspector drawer: selected tool status, duration and target, arguments, output/error and unified diff with add/remove line tints; working plan progress, LSP diagnostics and workspace warnings
+- OpenCode-style composer: the `Ask anything, / for commands, @ for context…` placeholder opens a compact Codex Dark popup directly above the input — `/` lists slash commands (filtered by name and description), `@` fuzzy-matches workspace files at the caret (case-insensitive substring first, then subsequence ranking). Arrow keys cycle, `Enter`/`Tab` select without sending, `Esc` or clicking away closes, mouse selection keeps focus, the menu renders at most 8 rows in a 280px scrollable surface and fits the 940×640 minimum window. Built-ins are `/plan`, `/build`, `/compact`, `/undo`, `/new`, `/review`, `/init`, `/settings` and `/model`, plus custom `.opencode/commands/*.md` templates: direct commands reuse the existing handlers, while `/review`, `/init` and custom templates only fill the editable draft. `/compact` calls `compact_now`, resyncs and surfaces the compaction notice; `/model` opens and focuses the model dropdown; the new-session alias `/clear` and the TUI-only `/sessions` stay out of the desktop menu.
+- Friendly model names (`Muse Ember 1.1`, `Claude Sonnet 4.5`, `GPT-4.1`) in the header model dropdown, sidebar Model row, Settings badges and model-switch toast; raw catalog ids stay in option values and `title` tooltips (`shortModelName` remains the raw helper)
+- Workbench transcript: streaming Markdown via `marked` + DOMPurify allowlist, lazy Shiki highlighting with copy buttons, reasoning disclosure, compaction notices, grouped tool rows with status/duration and expandable previews (`todowrite` working-plan updates fold away into one quiet `Working plan updated` line while the plan stays in the inspector), per-turn notices and usage
+- Slide-over inspector drawer: selected tool status, duration and target, arguments, output/error and unified diff with add/remove line tints; it auto-follows the newest completed diff (including later turns) while manual tool selections are kept until the next diff lands; working plan progress, LSP diagnostics and workspace warnings
 - Permission alertdialog (allow once / always allow / deny, focus-trapped, `y`/`a`/`n`/`Esc`), session switching, new session, Build/Plan segmented control, model dropdown, undo, and a workspace dialog with a native folder picker
-- Thin invoke commands (`send_prompt`, `cancel_turn`, `reply_permission`, `switch_mode`, `list_sessions`, `undo_snapshot`, `get_setup_info`, `complete_setup` and bootstrap/session/model/workspace helpers) with all business logic in the in-process Rust `AppRuntime`; AgentEvents forwarded on the `agent-event` channel — zero sidecar
+- Thin invoke commands (`send_prompt`, `cancel_turn`, `reply_permission`, `switch_mode`, `list_sessions`, `undo_snapshot`, `get_composer_menu`, `compact_now`, `get_setup_info`, `complete_setup` and bootstrap/session/model/workspace helpers) with all business logic in the in-process Rust `AppRuntime`; AgentEvents forwarded on the `agent-event` channel — zero sidecar
 - In-app updates from signed GitHub Releases in Settings: update feed check, release notes, inline restart confirmation, throttled download progress, signature-verified install and Dock-safe relaunch; external links go through the shell plugin with `shell:allow-open` scoped to the Releases URL plus the Anthropic and OpenAI API-key consoles (never raw `updater`/`process` permissions), and native folder selection goes through `tauri-plugin-dialog` with only `dialog:allow-open` granted
 
 ## Install
@@ -178,16 +186,16 @@ The repository follows [TruongTemplate](https://github.com/iant4093/TruongTempla
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked                     # 540 tests
+cargo test --workspace --locked                     # 547 tests
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
 cd apps/desktop
-npm test                                            # 204 Vitest tests
+npm test                                            # 237 Vitest tests
 npm run check                                       # tsc --noEmit
 npm run build
 ```
 
-Provider cassette tests, the headless read→edit→bash→undo→compact gate, tool/storage/permission/snapshot suites, the full CLI and TUI state/render suites, and the Tauri runtime/IPC tests are all deterministic and offline.
+Provider cassette tests, the headless read→edit→bash→undo→compact gate, tool/storage/permission/snapshot suites, the full CLI and TUI state/render suites, the Tauri runtime/IPC tests (including `get_composer_menu`, `compact_now`, and the desktop composer/`@file`/model-label helpers) are all deterministic and offline.
 
 ## CI and releases
 

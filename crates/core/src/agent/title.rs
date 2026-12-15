@@ -53,7 +53,15 @@ const TITLE_INPUT_MAX_CHARS: usize = 2_000;
 
 /// Maximum output tokens requested for a title (clamped to the model's
 /// `max_output`).
-const TITLE_MAX_TOKENS: u32 = 64;
+///
+/// Reasoning models spend tokens thinking before they emit visible text
+/// (Muse Ember 1.1 burns roughly 500 reasoning tokens on this prompt), so a
+/// small budget like 64 leaves them with nothing to answer: the stream ends
+/// with empty text and titling falls back to the first prompt characters.
+/// 1024 tokens gives thinking models enough headroom to reach the short title
+/// the system prompt asks for while keeping the call cheap; non-reasoning
+/// models stop at the title itself.
+const TITLE_MAX_TOKENS: u32 = 1024;
 
 /// System instruction sent to the title model.
 const TITLE_SYSTEM_PROMPT: &str = "You create short titles for coding-assistant conversations. Reply with only \
@@ -220,6 +228,15 @@ mod tests {
         let title = fallback_title(&mixed);
         assert_eq!(title.chars().count(), TITLE_FALLBACK_CHARS);
         assert!(title.starts_with("first line bbbbb"));
+    }
+
+    #[test]
+    fn title_budget_leaves_headroom_for_reasoning_models() {
+        // Reasoning models (for example Muse Ember 1.1) spend hundreds of
+        // tokens thinking before emitting visible text. The old 64-token
+        // budget ended the stream with empty text and fell back to the first
+        // 60 prompt characters; 1024 tokens lets them reach the short title.
+        assert_eq!(TITLE_MAX_TOKENS, 1024);
     }
 
     #[test]

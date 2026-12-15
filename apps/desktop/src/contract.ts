@@ -166,6 +166,32 @@ export interface UndoResult {
 }
 
 // ---------------------------------------------------------------------------
+// Desktop composer menu + `/compact` (T3.7) — `get_composer_menu` / `compact_now`
+// ---------------------------------------------------------------------------
+
+/** One slash-command entry: a host built-in or a `.opencode/commands/*.md` template. */
+export interface ComposerCommand {
+  /** Command name without the leading slash. */
+  name: string;
+  /** One-line description shown in the composer popup. */
+  description: string;
+  /** Optional argument hint from command frontmatter. */
+  hint: string | null;
+  /** Prompt template body for custom commands; null for built-ins. */
+  template: string | null;
+  /** True for built-in commands, false for workspace command templates. */
+  builtin: boolean;
+}
+
+/** Composer autocomplete payload: slash commands plus `@` workspace files. */
+export interface ComposerMenu {
+  /** Built-in commands first, then custom `.opencode/commands` entries. */
+  commands: ComposerCommand[];
+  /** Normalized workspace-relative file paths, sorted and capped by the host. */
+  files: string[];
+}
+
+// ---------------------------------------------------------------------------
 // Guided first-run setup (T3.6) — `get_setup_info` / `complete_setup`
 // ---------------------------------------------------------------------------
 
@@ -434,6 +460,25 @@ export async function pickWorkspaceDirectory(): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * Built-in + custom slash commands and `@` workspace files for the composer
+ * menu. Reuses the terminal UI's command registry and `.gitignore`-aware file
+ * walker; rejects with the clean startup error when no runtime is available.
+ */
+export function getComposerMenu(): Promise<ComposerMenu> {
+  return invoke<ComposerMenu>('get_composer_menu');
+}
+
+/**
+ * Compact the active session's conversation context now (`/compact`).
+ * Resolves to `true` when a new summary was written and `false` when there was
+ * nothing left to compact; rejects with a clean string while a turn is running
+ * or before a session exists. Call `bootstrap()` afterwards to show the notice.
+ */
+export function compactNow(): Promise<boolean> {
+  return invoke<boolean>('compact_now');
 }
 
 /** Restore the latest snapshot of the active (or given) session. Pass `null` for the active session. */

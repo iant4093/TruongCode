@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import type { WorkbenchState } from '../lib/workbench';
 import { totalUsage } from '../lib/ledger';
-import { formatCost, formatTokens, modeLabel, shortModelName } from '../lib/format';
+import { formatCost, formatTokens, modeLabel, modelDisplayName } from '../lib/format';
 import { layoutSessions, sessionTitle } from '../lib/sessions';
 import {
   sessionMeta,
@@ -177,7 +177,7 @@ export function Sidebar({
               className="resource-value"
               title={board.modelId || 'No model selected'}
             >
-              {board.modelId ? shortModelName(board.modelId) : '—'}
+              {board.modelId ? modelDisplayName(board.modelId) : '—'}
             </span>
           </div>
           <div className="resource-row">

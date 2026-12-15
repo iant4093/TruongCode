@@ -17,7 +17,8 @@ use tauri::State;
 
 use crate::app::AppRuntime;
 use crate::dto::{
-    ModelDto, SendPromptResult, SessionDetail, SessionDto, UndoResult, WorkspaceSnapshot,
+    ComposerMenu, ModelDto, SendPromptResult, SessionDetail, SessionDto, UndoResult,
+    WorkspaceSnapshot,
 };
 use crate::setup::SetupInfo;
 
@@ -66,6 +67,21 @@ pub async fn switch_mode(
 #[tauri::command]
 pub async fn list_sessions(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<SessionDto>, String> {
     state.inner().list_sessions().await
+}
+
+/// Built-in + custom slash commands and `@` workspace files for the composer.
+#[tauri::command]
+pub async fn get_composer_menu(state: State<'_, Arc<AppRuntime>>) -> Result<ComposerMenu, String> {
+    state.inner().composer_menu().await
+}
+
+/// Compact the active session's conversation context now (`/compact`).
+/// Resolves to `true` when a new summary was written and `false` when there was
+/// nothing left to compact; rejects with a clean error while a turn is running
+/// or before a session exists.
+#[tauri::command]
+pub async fn compact_now(state: State<'_, Arc<AppRuntime>>) -> Result<bool, String> {
+    state.inner().compact_now().await
 }
 
 /// Restore the latest snapshot of the active (or given) session.

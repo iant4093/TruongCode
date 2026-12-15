@@ -172,6 +172,35 @@ pub struct UndoResult {
     pub restored_files: Vec<String>,
 }
 
+/// One entry of the desktop composer's `/` command menu.
+///
+/// Built-in commands (`builtin: true`) carry no template; custom commands
+/// loaded from `.opencode/commands/*.md` carry the Markdown body as
+/// `template` so the composer can prefill the draft without sending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposerCommand {
+    /// Command name without the leading slash.
+    pub name: String,
+    /// One-line description shown in the popup.
+    pub description: String,
+    /// Optional argument hint from command frontmatter.
+    pub hint: Option<String>,
+    /// Prompt template body for custom commands; `None` for built-ins.
+    pub template: Option<String>,
+    /// Whether the command is built in (as opposed to a workspace template).
+    pub builtin: bool,
+}
+
+/// Complete composer autocomplete payload returned by `get_composer_menu`:
+/// slash commands plus `@` workspace files (normalized relative paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposerMenu {
+    /// Built-in commands first, then custom `.opencode/commands` entries.
+    pub commands: Vec<ComposerCommand>,
+    /// Workspace files for `@` mentions, sorted and capped by the host.
+    pub files: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,6 +362,55 @@ mod tests {
                 "restored_files": ["src/main.rs"],
             })
         );
+    }
+
+    #[test]
+    fn composer_menu_serializes_the_documented_fields() {
+        let menu = ComposerMenu {
+            commands: vec![
+                ComposerCommand {
+                    name: "plan".to_owned(),
+                    description: "Switch to PLAN mode (read-only)".to_owned(),
+                    hint: None,
+                    template: None,
+                    builtin: true,
+                },
+                ComposerCommand {
+                    name: "review".to_owned(),
+                    description: "Review the pending diff".to_owned(),
+                    hint: Some("<focus>".to_owned()),
+                    template: Some("Review this diff carefully: $ARGUMENTS".to_owned()),
+                    builtin: false,
+                },
+            ],
+            files: vec!["README.md".to_owned(), "src/main.rs".to_owned()],
+        };
+        let value = serde_json::to_value(&menu).expect("serialize composer menu");
+        assert_eq!(
+            value,
+            json!({
+                "commands": [
+                    {
+                        "name": "plan",
+                        "description": "Switch to PLAN mode (read-only)",
+                        "hint": null,
+                        "template": null,
+                        "builtin": true,
+                    },
+                    {
+                        "name": "review",
+                        "description": "Review the pending diff",
+                        "hint": "<focus>",
+                        "template": "Review this diff carefully: $ARGUMENTS",
+                        "builtin": false,
+                    },
+                ],
+                "files": ["README.md", "src/main.rs"],
+            })
+        );
+        let round_trip: ComposerMenu =
+            serde_json::from_value(value).expect("deserialize composer menu");
+        assert_eq!(round_trip, menu);
     }
 
     #[test]

@@ -16,6 +16,7 @@ export function Dropdown<T extends string>({
   className = '',
   disabled = false,
   title,
+  openSignal,
 }: {
   label: string;
   value: T;
@@ -25,10 +26,17 @@ export function Dropdown<T extends string>({
   className?: string;
   disabled?: boolean;
   title?: string;
+  /**
+   * Monotonic signal that opens and focuses the menu when it changes (used by
+   * the composer's `/model` command). `0`/unchanged values do nothing, and a
+   * remount never reopens the menu on its own.
+   */
+  openSignal?: number;
 }) {
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLUListElement>(null);
+  const appliedOpenSignal = useRef(openSignal ?? 0);
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const [position, setPosition] = useState<CSSProperties>({});
@@ -39,6 +47,17 @@ export function Dropdown<T extends string>({
       setOpen(false);
     }
   }, [disabled, open]);
+
+  useEffect(() => {
+    if (openSignal === undefined || openSignal === appliedOpenSignal.current) return;
+    appliedOpenSignal.current = openSignal;
+    if (openSignal <= 0 || disabled || options.length === 0) return;
+    setActive(Math.max(0, selected));
+    setOpen(true);
+    // Run after the composer's focus microtask so `/model` really leaves
+    // focus on the dropdown trigger.
+    window.setTimeout(() => trigger.current?.focus(), 0);
+  }, [openSignal, disabled, options.length, selected]);
 
   const choose = (index: number) => {
     const option = options[index];

@@ -7,6 +7,8 @@ import {
   currentPermission,
   emptyTotals,
   addUsage,
+  isHiddenOnlyToolStrip,
+  isTimelineHiddenTool,
   todoProgress,
   toolKey,
   totalSteps,
@@ -14,6 +16,7 @@ import {
   turnFeed,
   turnHasTool,
   turnStopNotice,
+  visibleToolRows,
 } from '../lib/ledger';
 import type { ToolStepView } from '../lib/ledger';
 import {
@@ -424,5 +427,52 @@ describe('telemetry and notice helpers', () => {
 
   it('keeps child session relationships available in fixtures', () => {
     expect(CHILD_SESSION_ID).not.toBe(SESSION_ID);
+  });
+});
+
+describe('visibleToolRows (todowrite noise)', () => {
+  const turn = buildTurnsFromMessages([
+    userMessage('u1', 'Plan and read the README'),
+    assistantMessage(MESSAGE_ID, [
+      toolCallPart('call_todo_1', 'todowrite', {
+        todos: [{ id: '1', content: 'Read the README', status: 'in_progress' }],
+      }),
+      toolCallPart('call_read', 'read', { path: 'README.md' }),
+      toolCallPart('call_todo_2', 'todowrite', {
+        todos: [{ id: '1', content: 'Read the README', status: 'completed' }],
+      }),
+    ]),
+    toolMessage('t1', [
+      toolResultPart('call_todo_1', 'todowrite', 'Working plan updated'),
+      toolResultPart('call_read', 'read', '# README'),
+      toolResultPart('call_todo_2', 'todowrite', 'Working plan updated'),
+    ]),
+  ])[0];
+
+  it('hides todowrite rows from the visible timeline and its count', () => {
+    expect(turn.tools.map((tool) => tool.name)).toEqual(['todowrite', 'read', 'todowrite']);
+    expect(visibleToolRows(turn.tools).map((tool) => tool.callId)).toEqual(['call_read']);
+    expect(visibleToolRows(turn.tools)).toHaveLength(1);
+    expect(isTimelineHiddenTool('todoWrite')).toBe(true);
+    expect(isTimelineHiddenTool(' todowrite ')).toBe(true);
+    expect(isTimelineHiddenTool('read')).toBe(false);
+  });
+
+  it('keeps todowrite in the underlying turn so plan and inspector state stay intact', () => {
+    expect(turn.tools.some((tool) => tool.callId === 'call_todo_1')).toBe(true);
+    expect(turnHasTool([turn], 'call_todo_1')).toBe(true);
+    expect(turnHasTool([turn], 'call_read')).toBe(true);
+    expect(isHiddenOnlyToolStrip(turn.tools)).toBe(false);
+    // The grouped feed still carries every tool; only the component filters.
+    const toolsItem = turnFeed(turn).find((item) => item.kind === 'tools');
+    expect(toolsItem?.kind === 'tools' ? toolsItem.tools : []).toHaveLength(3);
+  });
+
+  it('detects a strip that only updated the working plan', () => {
+    const todosOnly = turn.tools.filter((tool) => isTimelineHiddenTool(tool.name));
+    expect(visibleToolRows(todosOnly)).toEqual([]);
+    expect(isHiddenOnlyToolStrip(todosOnly)).toBe(true);
+    expect(isHiddenOnlyToolStrip([])).toBe(false);
+    expect(isHiddenOnlyToolStrip(turn.tools.filter((tool) => tool.name === 'read'))).toBe(false);
   });
 });
