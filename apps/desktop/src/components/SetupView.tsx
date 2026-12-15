@@ -668,8 +668,8 @@ export function SetupView({
             />
             <p className="muted onboarding-hint">
               {modelId === selected.recommended_model
-                ? 'Recommended for this provider — you can switch models any time from the workbench header.'
-                : 'You can switch models any time from the workbench header.'}
+                ? 'Recommended for this provider — you can switch models any time from the composer.'
+                : 'You can switch models any time from the composer.'}
             </p>
           </section>
 
@@ -730,7 +730,7 @@ export function SetupView({
 
           <div className="onboarding-actions">
             <span className="muted onboarding-actions-note">
-              You can switch models any time from the workbench header.
+              You can switch models any time from the composer.
             </span>
             <button
               type="submit"

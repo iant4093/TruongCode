@@ -38,12 +38,12 @@ pub use app::{AppRuntime, DesktopOptions, WORKSPACE_ENV_VAR};
 pub use bridge::{EventSink, TauriEventSink, AGENT_EVENT_NAME};
 pub use commands::{
     bootstrap, cancel_turn, compact_now, complete_setup, get_composer_menu, get_setup_info,
-    list_models, list_sessions, load_session, new_session, open_workspace, reply_permission,
-    send_prompt, set_model, switch_mode, undo_snapshot,
+    list_models, list_projects, list_sessions, load_session, new_session, open_workspace,
+    reply_permission, send_prompt, set_model, switch_mode, undo_snapshot,
 };
 pub use dto::{
-    ComposerCommand, ComposerMenu, MessageDto, ModelDto, SendPromptResult, SessionDetail,
-    SessionDto, UndoResult, WorkspaceSnapshot,
+    ComposerCommand, ComposerMenu, MessageDto, ModelDto, ProjectDto, SendPromptResult,
+    SessionDetail, SessionDto, UndoResult, WorkspaceSnapshot,
 };
 pub use setup::{KeySource, SetupInfo, SetupModel, SetupProvider};
 pub use updater::{
@@ -139,6 +139,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             reply_permission,
             switch_mode,
             list_sessions,
+            list_projects,
             undo_snapshot,
             new_session,
             load_session,

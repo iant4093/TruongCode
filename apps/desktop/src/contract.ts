@@ -102,6 +102,24 @@ export interface SessionDto {
   updated_at: number;
 }
 
+/**
+ * One recent project (workspace) in the project switcher (T4.1).
+ *
+ * Derived by the host from every persisted session grouped by workspace path,
+ * plus the active workspace. `session_count` counts top-level sessions only;
+ * `updated_at` is the newest session update in that workspace (epoch ms).
+ */
+export interface ProjectDto {
+  /** Normalized (`/`) canonical workspace path; also the grouping key. */
+  path: string;
+  /** Display name: the final path component (for example `tc-work`). */
+  name: string;
+  /** Number of top-level sessions in the workspace (subagent children excluded). */
+  session_count: number;
+  /** Most recent session update in the workspace, Unix epoch milliseconds. */
+  updated_at: number;
+}
+
 export interface MessageDto {
   id: string;
   session_id: string;
@@ -390,6 +408,15 @@ export function switchMode(mode: AgentMode): Promise<AgentMode> {
 
 export function listSessions(): Promise<SessionDto[]> {
   return invoke<SessionDto[]>('list_sessions');
+}
+
+/**
+ * Recent projects for the project switcher: workspaces discovered from session
+ * history (existing directories only), with the active workspace included even
+ * with zero sessions and pinned first.
+ */
+export function listProjects(): Promise<ProjectDto[]> {
+  return invoke<ProjectDto[]>('list_projects');
 }
 
 export function listModels(): Promise<ModelDto[]> {

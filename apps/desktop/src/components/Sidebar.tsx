@@ -1,10 +1,15 @@
-// Template Codex Dark sidebar: brand, New session action, scrollable session
-// list (nested subagent children) with an opencode-style title search
-// (Cmd/Ctrl+K), the bottom workspace/runtime status card and the Settings nav
-// item. macOS gets a drag spacer for the overlay titlebar.
+// Template Codex Dark sidebar, OpenCode-style: brand, a compact current-project
+// switcher (opens the shared recent-project menu), New session, scrollable
+// session list (nested subagent children) with title search (Cmd/Ctrl+K), and a
+// quiet Settings + version footer. The old bottom-left workspace/runtime/model
+// resource card is gone: project lives here + in the composer, model/mode in
+// the composer, and status/tokens in the top bar. macOS gets a drag spacer for
+// the overlay titlebar.
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ChevronsUpDown,
   CornerDownRight,
+  Folder,
   Loader2,
   MessageSquare,
   Plus,
@@ -13,16 +18,11 @@ import {
   X,
 } from 'lucide-react';
 import type { WorkbenchState } from '../lib/workbench';
-import { totalUsage } from '../lib/ledger';
-import { formatCost, formatTokens, modeLabel, modelDisplayName } from '../lib/format';
 import { filterSessionRows, layoutSessions, sessionTitle } from '../lib/sessions';
-import {
-  sessionMeta,
-  workspaceBasename,
-  type AppView,
-} from '../lib/view';
+import { sessionMeta, workspaceBasename, type AppView } from '../lib/view';
 import { versionLabel } from '../lib/update';
 import { isTauri } from '../lib/tauri';
+import { PROJECT_MENU_ID } from './ProjectMenu';
 
 export type ShellPhase = 'loading' | 'setup' | 'ready';
 
@@ -41,9 +41,11 @@ export function Sidebar({
   locked,
   appVersion,
   searchFocusSignal,
+  projectMenuOpen,
+  projectDisabled,
   onNewSession,
   onSelectSession,
-  onOpenWorkspace,
+  onOpenProjectMenu,
   onOpenSettings,
 }: {
   view: AppView;
@@ -56,9 +58,14 @@ export function Sidebar({
   appVersion: string | null;
   /** Monotonic signal from Cmd/Ctrl+K: focus and select the session search field. */
   searchFocusSignal: number;
+  /** True while the shared recent-project menu is open. */
+  projectMenuOpen: boolean;
+  /** True while sync/switch/update state blocks switching projects. */
+  projectDisabled: boolean;
   onNewSession: () => void;
   onSelectSession: (sessionId: string) => void;
-  onOpenWorkspace: () => void;
+  /** Open the shared recent-project menu anchored to the sidebar switcher. */
+  onOpenProjectMenu: (anchor: HTMLElement) => void;
   onOpenSettings: () => void;
 }) {
   const [now, setNow] = useState(() => Date.now());
@@ -74,11 +81,11 @@ export function Sidebar({
 
   const rows = useMemo(() => layoutSessions(board.sessions), [board.sessions]);
   const visibleRows = useMemo(() => filterSessionRows(rows, query), [rows, query]);
-  const telemetry = useMemo(() => totalUsage(board.turns), [board.turns]);
   const pending = pendingSessionId !== null || resyncing;
   const ready = phase === 'ready';
   const versionText = versionLabel(appVersion);
-  const canOpenWorkspace = phase !== 'loading' && pendingSessionId === null && !resyncing;
+  const projectName = workspaceBasename(board.workspacePath);
+  const canSwitchProject = ready && !projectDisabled && board.workspacePath.trim().length > 0;
   const showSearch = rows.length > 0;
   const filtering = query.trim().length > 0;
 
@@ -128,15 +135,8 @@ export function Sidebar({
     onNewSession();
   }
 
-  const runtime =
-    phase === 'ready'
-      ? { label: board.busy ? 'Running' : 'Connected', dot: 'is-connected' }
-      : phase === 'setup'
-        ? { label: 'Get started', dot: 'is-warn' }
-        : { label: 'Starting…', dot: '' };
-
   return (
-    <aside className="app-sidebar" aria-label="Workspace and sessions">
+    <aside className="app-sidebar" aria-label="Projects and sessions">
       {isTauri() && nativeMacTitlebar && (
         <div className="sidebar-titlebar" data-tauri-drag-region />
       )}
@@ -146,6 +146,24 @@ export function Sidebar({
       </div>
 
       <nav aria-label="Primary navigation" className="sidebar-nav">
+        {ready && (
+          <button
+            type="button"
+            className="project-switcher sidebar-project-switcher"
+            aria-haspopup="menu"
+            aria-expanded={projectMenuOpen}
+            aria-controls={projectMenuOpen ? PROJECT_MENU_ID : undefined}
+            aria-label={`Switch project. Current project: ${projectName}`}
+            title={board.workspacePath ? `${board.workspacePath} — switch project` : 'No workspace'}
+            disabled={!canSwitchProject}
+            onClick={(event) => onOpenProjectMenu(event.currentTarget)}
+          >
+            <Folder size={15} strokeWidth={1.7} aria-hidden="true" />
+            <span className="project-switcher-name">{projectName}</span>
+            <ChevronsUpDown size={13} aria-hidden="true" />
+          </button>
+        )}
+
         <button
           type="button"
           className="nav-item new-session-item"
@@ -260,63 +278,19 @@ export function Sidebar({
           )}
         </div>
 
-        <button
-          type="button"
-          className="sidebar-resources"
-          onClick={onOpenWorkspace}
-          disabled={!canOpenWorkspace || locked}
-          aria-label={`Open another workspace. Current workspace: ${board.workspacePath || 'none'}`}
-          title="Open another workspace"
-        >
-          <div className="resource-row">
-            <span>Workspace</span>
-            <span className="resource-value" title={board.workspacePath || 'No workspace'}>
-              {workspaceBasename(board.workspacePath)}
-            </span>
-          </div>
-          <div className="resource-row">
-            <span>Runtime</span>
-            <span className="resource-value resource-runtime">
-              <span className={`ws-dot ${runtime.dot}`.trim()} aria-hidden="true" />
-              <span>{runtime.label}</span>
-            </span>
-          </div>
-          <div className="resource-row">
-            <span>Mode</span>
-            <span>{ready ? modeLabel(board.mode) : '—'}</span>
-          </div>
-          <div className="resource-row">
-            <span>Model</span>
-            <span
-              className="resource-value"
-              title={board.modelId || 'No model selected'}
-            >
-              {board.modelId ? modelDisplayName(board.modelId) : '—'}
-            </span>
-          </div>
-          <div className="resource-row">
-            <span>Tokens</span>
-            <span className="tabular">
-              {ready
-                ? `${formatTokens(telemetry.inputTokens + telemetry.outputTokens)} · ${formatCost(
-                    telemetry.costUsd,
-                  )}`
-                : '—'}
-            </span>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          className={`nav-item${view === 'settings' ? ' is-active' : ''}`}
-          aria-current={view === 'settings' ? 'page' : undefined}
-          disabled={locked && view !== 'settings'}
-          onClick={onOpenSettings}
-        >
-          <SettingsIcon size={16} strokeWidth={1.6} aria-hidden="true" />
-          <span>Settings</span>
-          {versionText && <span className="nav-item-aside">{versionText}</span>}
-        </button>
+        <div className="sidebar-footer">
+          <button
+            type="button"
+            className={`nav-item${view === 'settings' ? ' is-active' : ''}`}
+            aria-current={view === 'settings' ? 'page' : undefined}
+            disabled={locked && view !== 'settings'}
+            onClick={onOpenSettings}
+          >
+            <SettingsIcon size={16} strokeWidth={1.6} aria-hidden="true" />
+            <span>Settings</span>
+            {versionText && <span className="nav-item-aside">{versionText}</span>}
+          </button>
+        </div>
       </nav>
     </aside>
   );

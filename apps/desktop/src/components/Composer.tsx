@@ -1,7 +1,10 @@
 // Composer docked at the bottom of the workbench column: auto-growing textarea,
 // Send / Stop button, keyboard conventions (Enter sends, Shift+Enter newline,
 // Cmd/Ctrl+Enter sends), opencode-style `/` command and `@` workspace-file
-// popups, and focus handling driven by `focusSignal`.
+// popups, focus handling driven by `focusSignal`, and (T4.1) the composer-
+// centric toolbar: Build/Plan mode segmented control and the model dropdown
+// live inside the card, while the footer shows the current project switcher
+// plus workspace path like OpenCode's `project ⌄ /path/to/project`.
 import {
   useCallback,
   useEffect,
@@ -12,8 +15,8 @@ import {
   useState,
 } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
-import { FileText, Send, Square, Terminal } from 'lucide-react';
-import type { ComposerCommand } from '../contract';
+import { ChevronsUpDown, FileText, Folder, Send, Square, Terminal } from 'lucide-react';
+import type { AgentMode, ComposerCommand, ModelDto } from '../contract';
 import {
   COMPOSER_PLACEHOLDER,
   MAX_COMPOSER_ITEMS,
@@ -22,10 +25,18 @@ import {
   filterCommands,
   filterWorkspaceFiles,
 } from '../lib/composer';
-import { Spinner } from './ui';
+import { modelOptions, workspaceBasename } from '../lib/view';
+import { Dropdown } from './Dropdown';
+import { PROJECT_MENU_ID } from './ProjectMenu';
+import { SegmentedControl, Spinner } from './ui';
 
 const MIN_HEIGHT = 46;
 const MAX_HEIGHT = 192;
+
+const MODE_OPTIONS = [
+  ['build', 'Build'],
+  ['plan', 'Plan'],
+] as const;
 
 type PopupItem =
   | { kind: 'command'; command: ComposerCommand }
@@ -42,6 +53,18 @@ export function Composer({
   focusSignal,
   commands,
   files,
+  mode,
+  modePending,
+  onMode,
+  modelId,
+  models,
+  modelBusy,
+  onSelectModel,
+  modelMenuSignal,
+  workspacePath,
+  projectMenuOpen,
+  projectDisabled,
+  onOpenProjectMenu,
   onCommand,
   onMenuOpen,
   onSend,
@@ -55,6 +78,24 @@ export function Composer({
   canSend: boolean;
   locked: boolean;
   focusSignal: number;
+  /** Active agent mode; `explore` (subagent) is read-only and shows no toggle. */
+  mode: AgentMode;
+  /** True while `switch_mode` is in flight. */
+  modePending: boolean;
+  onMode: (next: AgentMode) => void;
+  modelId: string;
+  models: readonly ModelDto[];
+  /** True while `set_model` is rebuilding the runtime. */
+  modelBusy: boolean;
+  onSelectModel: (modelId: string) => void;
+  /** Monotonic `/model` signal that opens and focuses the composer model menu. */
+  modelMenuSignal: number;
+  workspacePath: string;
+  /** True while the shared recent-project menu is open. */
+  projectMenuOpen: boolean;
+  projectDisabled: boolean;
+  /** Open the shared recent-project menu anchored to the project button. */
+  onOpenProjectMenu: (anchor: HTMLElement) => void;
   /** Desktop command list (built-ins merged with custom `.opencode/commands`). */
   commands: readonly ComposerCommand[];
   /** Workspace-relative files offered for `@` context mentions. */
@@ -73,6 +114,8 @@ export function Composer({
   const [caret, setCaret] = useState(value.length);
   const [dismissed, setDismissed] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
+  const modelChoices = useMemo(() => modelOptions(models, modelId), [models, modelId]);
+  const projectName = workspaceBasename(workspacePath);
 
   const trigger = useMemo(() => {
     if (dismissed || locked) return null;
@@ -333,51 +376,106 @@ export function Composer({
           onClick={syncCaret}
           disabled={locked}
         />
-        <div className="composer-actions">
-          {busy ? (
-            <button
-              type="button"
-              className="button button-danger-quiet composer-stop"
-              onClick={onCancel}
-              disabled={cancelling}
-            >
-              {cancelling ? (
-                <Spinner size={13} />
-              ) : (
-                <Square size={11} fill="currentColor" aria-hidden="true" />
-              )}
-              {cancelling ? 'Stopping…' : 'Stop'}
-            </button>
-          ) : (
-            <button
-              type="submit"
-              className="button button-primary composer-send"
-              disabled={!canSend || locked}
-            >
-              <Send size={13} aria-hidden="true" />
-              Send
-            </button>
-          )}
+        <div className="composer-toolbar">
+          <div className="composer-toolbar-main">
+            {mode === 'explore' ? (
+              <span
+                className="composer-readonly-note"
+                title="Subagent sessions run read-only in Explore mode"
+              >
+                Read-only
+              </span>
+            ) : (
+              <SegmentedControl
+                label="Agent mode"
+                value={mode === 'plan' ? 'plan' : 'build'}
+                options={MODE_OPTIONS}
+                disabled={modePending || locked}
+                onChange={(next) => onMode(next)}
+              />
+            )}
+            <Dropdown
+              label="Model"
+              className="composer-model-dropdown"
+              value={modelId}
+              options={modelChoices}
+              onChange={(next) => onSelectModel(next)}
+              disabled={modelBusy || locked || models.length === 0}
+              title={modelId || 'No model selected'}
+              openSignal={modelMenuSignal}
+            />
+          </div>
+          <div className="composer-actions">
+            {busy ? (
+              <button
+                type="button"
+                className="button button-danger-quiet composer-stop"
+                onClick={onCancel}
+                disabled={cancelling}
+              >
+                {cancelling ? (
+                  <Spinner size={13} />
+                ) : (
+                  <Square size={11} fill="currentColor" aria-hidden="true" />
+                )}
+                {cancelling ? 'Stopping…' : 'Stop'}
+              </button>
+            ) : (
+              <button
+                type="submit"
+                className="button button-primary composer-send"
+                disabled={!canSend || locked}
+              >
+                <Send size={13} aria-hidden="true" />
+                Send
+              </button>
+            )}
+          </div>
         </div>
       </form>
       <div className="composer-meta">
-        <span className="composer-status" role="status" aria-live="polite">
-          {busy ? (
-            <>
-              <span className="pulse-dot" aria-hidden="true" />
-              {statusText || 'Working…'}
-            </>
-          ) : locked ? (
-            'Refreshing workspace state…'
-          ) : (
-            'Enter sends · Shift+Enter newline'
-          )}
-        </span>
-        <span className="composer-shortcut">
-          {busy
-            ? 'Stop cancels the active turn'
-            : '⌘/Ctrl+Enter sends'}
-        </span>
+        <div className="composer-project">
+          <button
+            type="button"
+            className="project-switcher composer-project-switcher"
+            aria-haspopup="menu"
+            aria-expanded={projectMenuOpen}
+            aria-controls={projectMenuOpen ? PROJECT_MENU_ID : undefined}
+            aria-label={`Switch project. Current project: ${projectName}`}
+            title={workspacePath || 'No workspace'}
+            disabled={projectDisabled || workspacePath.trim().length === 0}
+            onClick={(event) => onOpenProjectMenu(event.currentTarget)}
+          >
+            <Folder size={13} strokeWidth={1.7} aria-hidden="true" />
+            <span className="project-switcher-name">{projectName}</span>
+            <ChevronsUpDown size={12} aria-hidden="true" />
+          </button>
+          <span
+            className="composer-workspace-path mono"
+            title={workspacePath || 'No workspace'}
+          >
+            {workspacePath || 'No workspace'}
+          </span>
+        </div>
+        <div className="composer-meta-aside">
+          <span className="composer-status" role="status" aria-live="polite">
+            {busy ? (
+              <>
+                <span className="pulse-dot" aria-hidden="true" />
+                {statusText || 'Working…'}
+              </>
+            ) : locked ? (
+              'Refreshing workspace state…'
+            ) : (
+              'Enter sends · Shift+Enter newline'
+            )}
+          </span>
+          <span className="composer-shortcut">
+            {busy
+              ? 'Stop cancels the active turn'
+              : '⌘/Ctrl+Enter sends'}
+          </span>
+        </div>
       </div>
     </div>
   );

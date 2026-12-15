@@ -46,6 +46,44 @@ impl From<&SessionRecord> for SessionDto {
     }
 }
 
+/// One recent project (workspace) in the desktop project switcher.
+///
+/// Derived from the sessions table, grouped by `workspace_path`, plus the
+/// active workspace. `updated_at` is the most recent session update in the
+/// workspace (`0` when the current workspace has no sessions yet).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectDto {
+    /// Normalized (`/`) canonical workspace path; the grouping key.
+    pub path: String,
+    /// Final path component for display (for example `tc-work`).
+    pub name: String,
+    /// Number of top-level sessions in the workspace (subagent children excluded).
+    pub session_count: u32,
+    /// Most recent session update in the workspace, Unix epoch milliseconds.
+    pub updated_at: i64,
+}
+
+/// Human-readable display name for a workspace path: its final component,
+/// tolerating `/` and `\` separators and trailing separators. Filesystem roots
+/// (`/`, `C:\`) keep the raw path because they have no basename.
+pub fn project_name(path: &str) -> String {
+    let raw = path.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    let bytes = trimmed.as_bytes();
+    let drive_root = bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if trimmed.is_empty() || drive_root {
+        return raw.to_owned();
+    }
+    trimmed
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| raw.to_owned())
+}
+
 /// One stored transcript message.
 ///
 /// `parts` uses the frozen [`MessagePart`] JSON (internally tagged with
@@ -362,6 +400,40 @@ mod tests {
                 "restored_files": ["src/main.rs"],
             })
         );
+    }
+
+    #[test]
+    fn project_dto_serializes_the_documented_fields() {
+        let dto = ProjectDto {
+            path: "/work/tc-work".to_owned(),
+            name: project_name("/work/tc-work"),
+            session_count: 3,
+            updated_at: 1_700_000_000_000,
+        };
+        let value = serde_json::to_value(&dto).expect("serialize project dto");
+        assert_eq!(
+            value,
+            json!({
+                "path": "/work/tc-work",
+                "name": "tc-work",
+                "session_count": 3,
+                "updated_at": 1700000000000_i64,
+            })
+        );
+        let round_trip: ProjectDto =
+            serde_json::from_value(value).expect("deserialize project dto");
+        assert_eq!(round_trip, dto);
+    }
+
+    #[test]
+    fn project_name_uses_the_final_path_component_and_keeps_roots() {
+        assert_eq!(project_name("/work/tc-work"), "tc-work");
+        assert_eq!(project_name("/work/tc-work/"), "tc-work");
+        assert_eq!(project_name("C:\\work\\demo\\"), "demo");
+        assert_eq!(project_name("/"), "/");
+        assert_eq!(project_name("C:\\"), "C:\\");
+        assert_eq!(project_name(""), "");
+        assert_eq!(project_name("   "), "");
     }
 
     #[test]

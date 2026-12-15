@@ -1446,6 +1446,167 @@ async fn load_session_restores_messages_and_open_workspace_switches_projects() {
 }
 
 // ---------------------------------------------------------------------------
+// Project switcher (`list_projects`)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_projects_groups_sessions_with_counts_order_current_and_stale_exclusion() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    // Workspace A is the startup workspace: two top-level sessions.
+    let a_first = runtime.new_session().await.expect("first session in A");
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    runtime.new_session().await.expect("second session in A");
+    let a_snapshot = runtime.bootstrap().await.expect("bootstrap workspace A");
+    let a_path = a_snapshot.workspace_path.clone();
+
+    // Workspace B gets one top-level session, then C gets one after it.
+    let workspace_b = fixture.add_workspace("workspace-b");
+    let b_snapshot = runtime
+        .open_workspace(&workspace_b.to_string_lossy())
+        .await
+        .expect("open workspace B");
+    let b_key = b_snapshot.workspace_path.clone();
+    runtime.new_session().await.expect("session in B");
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    let workspace_c = fixture.add_workspace("workspace-c");
+    let c_snapshot = runtime
+        .open_workspace(&workspace_c.to_string_lossy())
+        .await
+        .expect("open workspace C");
+    let c_key = c_snapshot.workspace_path.clone();
+    runtime.new_session().await.expect("session in C");
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // Back to A: a third top-level session makes A the most recently used
+    // non-current workspace.
+    runtime
+        .open_workspace(&fixture.workspace.to_string_lossy())
+        .await
+        .expect("re-open workspace A");
+    runtime.new_session().await.expect("third session in A");
+
+    // Open the shared SQLite database directly to seed history that the
+    // runtime itself cannot create: a subagent child session and sessions for
+    // workspaces that were never opened in this test.
+    let db_path = fixture
+        .paths
+        .data_dir
+        .join(opencode_tui::runtime::DB_FILENAME);
+    let repository = opencode_storage::repository::SqliteRepository::open(&db_path)
+        .expect("open shared repository");
+
+    // A child session in A bumps A's recency but is not a top-level session.
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let child = repository
+        .create_session(
+            &opencode_storage::repository::NewSession::new(a_path.as_str(), TEST_MODEL)
+                .with_parent_id(a_first.session.id),
+        )
+        .expect("child session in A");
+
+    // Workspace D exists on disk and only surfaces through session history.
+    let workspace_d = fixture.add_workspace("workspace-d");
+    let d_key = opencode_core::normalize_path(
+        &opencode_tui::runtime::canonicalize_workspace(&workspace_d)
+            .expect("canonicalize workspace D"),
+    );
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let d_session = repository
+        .create_session(&opencode_storage::repository::NewSession::new(
+            d_key.as_str(),
+            TEST_MODEL,
+        ))
+        .expect("session in D");
+
+    // Stale workspace: a session was recorded but the directory is gone.
+    let workspace_stale = fixture.add_workspace("workspace-stale");
+    let stale_key = opencode_core::normalize_path(
+        &opencode_tui::runtime::canonicalize_workspace(&workspace_stale)
+            .expect("canonicalize stale workspace"),
+    );
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    repository
+        .create_session(&opencode_storage::repository::NewSession::new(
+            stale_key.as_str(),
+            TEST_MODEL,
+        ))
+        .expect("session in stale workspace");
+    std::fs::remove_dir_all(&workspace_stale).expect("remove stale workspace");
+    drop(repository);
+
+    // E is an existing empty workspace opened as the current project: it must
+    // appear even with zero sessions and is pinned first.
+    let workspace_e = fixture.add_workspace("workspace-e");
+    let e_snapshot = runtime
+        .open_workspace(&workspace_e.to_string_lossy())
+        .await
+        .expect("open workspace E");
+    assert!(e_snapshot.sessions.is_empty());
+    let e_key = e_snapshot.workspace_path.clone();
+
+    let projects = runtime.list_projects().await.expect("list projects");
+    let summary: Vec<(&str, u32)> = projects
+        .iter()
+        .map(|project| (project.path.as_str(), project.session_count))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (e_key.as_str(), 0),
+            (d_key.as_str(), 1),
+            (a_path.as_str(), 3),
+            (c_key.as_str(), 1),
+            (b_key.as_str(), 1),
+        ],
+        "current first, then newest used; stale hidden; child sessions excluded from counts"
+    );
+    let names: Vec<&str> = projects
+        .iter()
+        .map(|project| project.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "workspace-e",
+            "workspace-d",
+            "workspace",
+            "workspace-c",
+            "workspace-b",
+        ]
+    );
+    assert!(
+        projects.iter().all(|project| project.path != stale_key),
+        "stale workspace path must be excluded: {projects:?}"
+    );
+    // `updated_at` follows the newest session in the workspace, including the
+    // child session in A; D is newer than A's child, so D sorts before A.
+    assert_eq!(projects[1].updated_at, d_session.updated_at);
+    assert_eq!(projects[2].updated_at, child.updated_at);
+    assert!(projects[2].updated_at > projects[3].updated_at);
+    assert!(projects[3].updated_at > projects[4].updated_at);
+
+    // The current workspace stays listed even if its directory disappears.
+    std::fs::remove_dir_all(&workspace_e).expect("remove current workspace directory");
+    let after = runtime
+        .list_projects()
+        .await
+        .expect("list projects after removing current directory");
+    assert_eq!(after[0].path, e_key);
+    assert_eq!(after[0].session_count, 0);
+    assert!(
+        after.iter().all(|project| project.path != stale_key),
+        "stale workspace path must stay excluded: {after:?}"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
 // Undo + shutdown
 // ---------------------------------------------------------------------------
 
@@ -2989,6 +3150,86 @@ async fn composer_and_compact_ipc_commands_are_registered_with_the_documented_wi
         error.as_str(),
         Some("Start a conversation before compacting.")
     );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_projects_ipc_command_is_registered_with_the_documented_wire_shape() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // The current workspace appears even before any session exists.
+    let initial = invoke_ipc(&webview, "list_projects", json!({})).expect("list_projects IPC ok");
+    let initial = initial.as_array().expect("projects array");
+    assert_eq!(initial.len(), 1);
+    assert!(
+        initial[0]["path"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("/workspace"),
+        "current workspace path: {initial:?}"
+    );
+    assert_eq!(initial[0]["name"], "workspace");
+    assert_eq!(initial[0]["session_count"], 0);
+    assert_eq!(initial[0]["updated_at"], 0);
+
+    // A session in the current workspace is counted once; opening a second
+    // workspace adds it behind the current project.
+    invoke_ipc(&webview, "new_session", json!({})).expect("new_session IPC ok");
+    let second = fixture.add_workspace("workspace-two");
+    let opened = invoke_ipc(
+        &webview,
+        "open_workspace",
+        json!({"path": second.to_string_lossy()}),
+    )
+    .expect("open_workspace IPC ok");
+    let second_key = opened["workspace_path"]
+        .as_str()
+        .expect("second workspace path")
+        .to_owned();
+    invoke_ipc(&webview, "new_session", json!({})).expect("new_session IPC ok");
+
+    let listed = invoke_ipc(&webview, "list_projects", json!({})).expect("list_projects IPC ok");
+    let projects = listed.as_array().expect("projects array");
+    assert_eq!(projects.len(), 2);
+    assert_eq!(projects[0]["path"], second_key.as_str());
+    assert_eq!(projects[0]["name"], "workspace-two");
+    assert_eq!(projects[0]["session_count"], 1);
+    assert!(
+        projects[0]["updated_at"].as_i64().is_some_and(|ts| ts > 0),
+        "updated_at is epoch milliseconds: {listed}"
+    );
+    let object = projects[0].as_object().expect("project object");
+    assert_eq!(
+        object.len(),
+        4,
+        "exactly the documented project fields: {object:?}"
+    );
+    for key in ["path", "name", "session_count", "updated_at"] {
+        assert!(
+            object.contains_key(key),
+            "missing project key `{key}`: {object:?}"
+        );
+    }
+    assert!(
+        object.get("workspace_path").is_none(),
+        "project DTO must not leak the session-only workspace_path key"
+    );
+    assert_eq!(projects[1]["name"], "workspace");
+    assert_eq!(projects[1]["session_count"], 1);
+    assert_ne!(projects[1]["path"], second_key.as_str());
 
     runtime.shutdown().await;
     provider.shutdown().await;
