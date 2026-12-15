@@ -357,7 +357,7 @@ cargo test --workspace --locked                     # 642 tests
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
 cd apps/desktop
-npm test                                            # 403 Vitest tests
+npm test                                            # 413 Vitest tests
 npm run check                                       # tsc --noEmit
 npm run build
 ```
