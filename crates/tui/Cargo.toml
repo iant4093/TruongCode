@@ -20,8 +20,10 @@ opencode-tools = { path = "../tools" }
 anyhow.workspace = true
 async-trait.workspace = true
 clap.workspace = true
-crossterm.workspace = true
+crossterm = { workspace = true, features = ["event-stream"] }
 directories.workspace = true
+futures.workspace = true
+ignore.workspace = true
 ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true

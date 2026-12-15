@@ -1,51 +1,74 @@
-//! Interactive TUI entry seam.
+//! Interactive Ratatui workbench for `opencode-rs`.
 //!
-//! T2.E1 owns the CLI, the shared runtime and the headless `run` mode; the
-//! interactive Ratatui screens are added by **T2.E2**. This module is the
-//! deliberately small seam between them:
+//! This module is the entry point for the interactive TUI and the parent of its
+//! implementation submodules:
 //!
-//! * [`TuiOptions`] carries the launch parameters resolved by the CLI
-//!   ([`workspace_root`](TuiOptions::workspace_root), optional model override,
-//!   initial agent mode) and converts them into [`RuntimeOptions`] with
-//!   [`PermissionMode::Interactive`] through [`TuiOptions::runtime_options`];
-//! * [`run_tui`] is the single entry point the `tui` subcommand (and a bare
-//!   `opencode-rs` invocation) calls. In T2.E1 it prints
-//!   [`TUI_PLACEHOLDER_MESSAGE`] to stderr and returns
-//!   [`TUI_PLACEHOLDER_EXIT_CODE`] without touching the terminal; T2.E2 replaces
-//!   this body with the real Ratatui event loop.
+//! * [`state`] — terminal-free [`state::AppState`]: transcript entries, tool
+//!   cards, token/cost totals, composer, overlays, permission modal and the
+//!   [`AgentEvent`](opencode_core::event::AgentEvent) reducer;
+//! * [`input`] — pure key/mouse handling returning [`state::Effect`]s plus the
+//!   documented keymap ([`input::KEY_BINDINGS`]);
+//! * [`markdown`] — safe Markdown, `syntect` code highlighting, colored
+//!   unified diffs and width-aware wrapping;
+//! * [`render`] — the Ratatui layout: status rail, scrollable transcript,
+//!   collapsible tool cards, multi-line composer, footer hints, completion
+//!   popups, permission modal and pickers;
+//! * [`terminal`] — raw mode / alternate screen / mouse capture lifecycle with
+//!   a panic hook and an idempotent RAII [`terminal::TerminalGuard`];
+//! * [`completions`] — slash-command registry, `@file` fuzzy matcher and
+//!   `.gitignore`-aware workspace file listing;
+//! * [`theme`] — the original "copper tide" palette;
+//! * `app` — the async event loop executing effects against the shared
+//!   [`crate::runtime::Runtime`].
 //!
-//! # How T2.E2 should fill this seam
+//! # Runtime seam
 //!
-//! 1. Build the shared runtime from [`TuiOptions::runtime_options`] with
-//!    `Runtime::build`; surface MCP `Failed` outcomes as warnings.
-//! 2. Subscribe to `runtime.events` **before** calling `runtime.create_session`
-//!    so the `SessionCreated` event is delivered to the UI.
-//! 3. Create a runner with `runtime.runner_for(&session)`. For a new prompt,
-//!    call `runner.run_turn(prompt)` in a task while rendering events and
-//!    answering `AgentEvent::PermissionRequested` through
-//!    `runtime.permission_engine.respond(request.id, decision)`
-//!    (`PermissionDecision::AllowAlways` persists through the runtime's
-//!    approval hook).
-//! 4. Map turn completion / denials / cancellation to exit codes with
-//!    `runtime::exit_code_for(&outcome, runtime.permission_tracker.is_denied())`,
-//!    and call `runtime.shutdown().await` before returning.
-//! 5. Keep tracing logs on the file sink installed by the CLI; never write
-//!    logs to the terminal.
+//! 1. [`TuiOptions::runtime_options`] builds [`RuntimeOptions`] with
+//!    `PermissionMode::Interactive` (same workspace/mode/model, optional
+//!    explicit config paths and snapshot state root for tests/embeds).
+//! 2. `Runtime::build` wires providers, tools, permissions, SQLite, snapshots,
+//!    LSP and MCP; MCP `Failed`/`Disabled` outcomes are printed as short stderr
+//!    warnings **before** the alternate screen is entered.
+//! 3. The event receiver subscribes to `runtime.events` **before**
+//!    `create_session`, then the host listens to crossterm input, runtime
+//!    events and background turn/compaction results in one Tokio `select!`.
+//! 4. Prompts run in `runner.run_turn(prompt)` on a background task; streamed
+//!    deltas, tool cards, `StepFinished` usage/cost and permission prompts are
+//!    folded into [`state::AppState`]. Permission modals answer through
+//!    `runtime.permission_engine.respond(id, decision)`.
+//! 5. Turn outcomes map to exit codes with
+//!    [`crate::runtime::exit_code_for`] (plus the runtime's denial tracker);
+//!    `run_tui` returns the exit code derived from the last finished turn
+//!    (`0` before any turn). `runtime.shutdown().await` reaps MCP/LSP children
+//!    on every exit path, and the terminal guard restores raw mode, the
+//!    alternate screen, mouse capture and the cursor even on a panic.
+//!
+//! Tracing logs stay on the file sink installed by the CLI; the TUI never
+//! writes logs to stdout.
 
 use std::path::PathBuf;
 
 use thiserror::Error;
+use uuid::Uuid;
 
+use opencode_core::file_tracker::FileTracker;
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::engine::PermissionMode;
+use opencode_core::snapshot::SnapshotManager;
+use opencode_integrations::config::ConfigPaths;
+use opencode_storage::repository::StorageError;
 
-use crate::runtime::{RuntimeError, RuntimeOptions};
+use crate::runtime::{Runtime, RuntimeError, RuntimeOptions};
 
-/// Stderr message printed by the T2.E1 placeholder entry point.
-pub const TUI_PLACEHOLDER_MESSAGE: &str = "opencode-rs: the interactive TUI is added in T2.E2; use `opencode-rs run \"<prompt>\"` for a headless run.";
+pub mod completions;
+pub mod input;
+pub mod markdown;
+pub mod render;
+pub mod state;
+pub mod terminal;
+pub mod theme;
 
-/// Exit code returned by the placeholder until T2.E2 replaces it.
-pub const TUI_PLACEHOLDER_EXIT_CODE: i32 = 1;
+mod app;
 
 /// Launch parameters for the interactive TUI.
 #[derive(Debug, Clone)]
@@ -56,6 +79,12 @@ pub struct TuiOptions {
     pub mode: AgentMode,
     /// Optional model id override (`--model`).
     pub model: Option<String>,
+    /// Explicit config/auth roots (tests and embedders). `None` resolves them
+    /// from the process environment.
+    paths: Option<ConfigPaths>,
+    /// Explicit snapshot state root (tests and embedders). `None` uses the
+    /// default `${XDG_STATE_HOME:-~/.local/state}`.
+    state_root: Option<PathBuf>,
 }
 
 impl TuiOptions {
@@ -65,6 +94,8 @@ impl TuiOptions {
             workspace_root: workspace_root.into(),
             mode: AgentMode::Build,
             model: None,
+            paths: None,
+            state_root: None,
         }
     }
 
@@ -80,6 +111,18 @@ impl TuiOptions {
         self
     }
 
+    /// Use explicit config/auth roots instead of the process environment.
+    pub fn with_paths(mut self, paths: ConfigPaths) -> Self {
+        self.paths = Some(paths);
+        self
+    }
+
+    /// Use an explicit snapshot state root instead of `XDG_STATE_HOME`.
+    pub fn with_state_root(mut self, state_root: impl Into<PathBuf>) -> Self {
+        self.state_root = Some(state_root.into());
+        self
+    }
+
     /// Runtime options for an interactive session: same workspace/mode/model,
     /// but [`PermissionMode::Interactive`] so `Ask` prompts reach the UI modal
     /// instead of being denied.
@@ -89,6 +132,12 @@ impl TuiOptions {
             .with_permission_mode(PermissionMode::Interactive);
         if let Some(model) = &self.model {
             options = options.with_model(model.clone());
+        }
+        if let Some(paths) = &self.paths {
+            options = options.with_paths(paths.clone());
+        }
+        if let Some(state_root) = &self.state_root {
+            options = options.with_state_root(state_root.clone());
         }
         options
     }
@@ -105,16 +154,115 @@ pub enum TuiError {
     Io(#[from] std::io::Error),
 }
 
+/// Result of [`undo_last_snapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoOutcome {
+    /// Snapshot row that was restored.
+    pub snapshot_id: Uuid,
+    /// Workspace-relative files recorded in the snapshot.
+    pub files: Vec<String>,
+}
+
+/// Failure of [`undo_last_snapshot`].
+#[derive(Debug, Error)]
+pub enum UndoError {
+    /// The session has no recorded snapshot yet.
+    #[error("nothing to undo for this session yet — run a turn that edits a file first")]
+    NoSnapshot,
+    /// Reading the snapshot table failed.
+    #[error("failed to read snapshots: {0}")]
+    Storage(#[from] StorageError),
+    /// Restoring the hidden-directory snapshot failed.
+    #[error("failed to restore the snapshot: {0}")]
+    Snapshot(#[from] opencode_core::snapshot::SnapshotError),
+}
+
+/// Restore the latest hidden-directory snapshot for `session_id` through the
+/// runtime's snapshot manager and clear the shared file-freshness tracker so
+/// later edits must re-read restored files.
+///
+/// This is the exact operation bound to `Ctrl+U`, `/undo` and the undo command:
+/// it never touches the workspace's own `.git` (the snapshot manager uses its
+/// hidden bare directory under the state root). The TUI maps the result to an
+/// inline notice; tests can exercise it directly against a real [`Runtime`].
+pub async fn undo_last_snapshot(
+    runtime: &Runtime,
+    session_id: Uuid,
+) -> Result<UndoOutcome, UndoError> {
+    let snapshot = runtime
+        .repository
+        .latest_snapshot(session_id)?
+        .ok_or(UndoError::NoSnapshot)?;
+    runtime.snapshot_manager.restore(snapshot.id).await?;
+    runtime.file_tracker.clear();
+    Ok(UndoOutcome {
+        snapshot_id: snapshot.id,
+        files: snapshot.files,
+    })
+}
+
 /// Entry point for the interactive terminal UI.
 ///
-/// T2.E1 ships only this documented placeholder: it writes
-/// [`TUI_PLACEHOLDER_MESSAGE`] to stderr and returns
-/// [`TUI_PLACEHOLDER_EXIT_CODE`] (a non-zero exit code) without initializing
-/// the terminal. T2.E2 replaces the body with the Ratatui event loop described
-/// in the [module documentation](self); the signature and [`TuiOptions`] are
-/// the seam contract with the CLI.
+/// Installs the terminal-restoring panic hook, builds the shared runtime
+/// (reporting MCP startup warnings on stderr before the alt screen), opens the
+/// real Crossterm-backed Ratatui terminal and runs the event loop until the
+/// user quits (idle double-tap `Esc` / `Ctrl+C`).
+///
+/// Returns the exit code derived from the last finished turn via
+/// [`crate::runtime::exit_code_for`] (`0` when no turn has finished yet).
+/// Every return path — success, runtime error, terminal I/O error or panic —
+/// restores raw mode, the alternate screen, mouse capture and the cursor, and
+/// shuts down MCP/LSP children.
 pub async fn run_tui(options: TuiOptions) -> Result<i32, TuiError> {
-    let _ = options;
-    eprintln!("{TUI_PLACEHOLDER_MESSAGE}");
-    Ok(TUI_PLACEHOLDER_EXIT_CODE)
+    terminal::install_panic_hook();
+    let runtime = Runtime::build(options.runtime_options()).await?;
+    app::report_mcp_outcomes(&runtime);
+    let host = app::Host::new(runtime, options)?;
+    let (guard, terminal) = terminal::enter_terminal()?;
+    let result = host.run(terminal).await;
+    drop(guard);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_options_are_interactive_and_keep_seam_fields() {
+        let options = TuiOptions::new("/tmp/demo-workspace")
+            .with_mode(AgentMode::Plan)
+            .with_model("test-model");
+        let runtime_options = options.runtime_options();
+        assert_eq!(
+            runtime_options.workspace_root,
+            PathBuf::from("/tmp/demo-workspace")
+        );
+        assert_eq!(runtime_options.mode, AgentMode::Plan);
+        assert_eq!(runtime_options.model.as_deref(), Some("test-model"));
+        assert_eq!(runtime_options.permission_mode, PermissionMode::Interactive);
+    }
+
+    #[test]
+    fn runtime_options_forward_paths_and_state_root() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config_home = root.path().join("config");
+        let data_home = root.path().join("data");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let paths = ConfigPaths::from_roots(&config_home, &data_home, &workspace);
+        let state_root = root.path().join("state");
+        let options = TuiOptions::new(&workspace)
+            .with_paths(paths.clone())
+            .with_state_root(&state_root);
+        let runtime_options = options.runtime_options();
+        assert_eq!(
+            runtime_options.paths.as_ref().map(|p| &p.data_dir),
+            Some(&paths.data_dir)
+        );
+        assert_eq!(
+            runtime_options.state_root.as_deref(),
+            Some(state_root.as_path())
+        );
+    }
 }

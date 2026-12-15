@@ -1,0 +1,1638 @@
+//! Deterministic integration tests for the T2.E2 Ratatui interface.
+//!
+//! No real terminal, TTY, network or API key is required:
+//!
+//! * rendering runs against `ratatui::backend::TestBackend` and inspects the
+//!   cell buffer (text + colors);
+//! * the event reducer and key handling are pure state transitions;
+//! * the permission modal is wired to a real `PermissionEngine` over an
+//!   `EventBus`, proving `y` / `a` / `n` / `Esc` reach the right decision path;
+//! * `undo_last_snapshot` runs against a real `Runtime` with SQLite and the
+//!   hidden-directory snapshot manager in private temp roots.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Position;
+use ratatui::style::Color;
+use ratatui::Terminal;
+use tempfile::TempDir;
+use uuid::Uuid;
+
+use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
+use opencode_core::file_tracker::FileTracker;
+use opencode_core::mode::AgentMode;
+use opencode_core::model::ModelSpec;
+use opencode_core::permission::engine::{PermissionEngine, PermissionMode};
+use opencode_core::permission::{
+    PermissionAction, PermissionDecision, PermissionEffect, PermissionError, PermissionRequest,
+    PermissionRequester,
+};
+use opencode_core::snapshot::SnapshotManager;
+use opencode_integrations::config::ConfigPaths;
+use opencode_storage::repository::SessionRecord;
+use opencode_tui::runtime::{Runtime, RuntimeOptions};
+use opencode_tui::tui::completions::{
+    builtin_commands, filter_files, fuzzy_match, list_workspace_files, SlashCommand,
+    MAX_WORKSPACE_FILES,
+};
+use opencode_tui::tui::input::KEY_BINDINGS;
+use opencode_tui::tui::markdown;
+use opencode_tui::tui::render;
+use opencode_tui::tui::state::{
+    AppState, Effect, NoticeKind, Overlay, PermissionModal, ToolStatus, TranscriptEntry,
+};
+use opencode_tui::tui::terminal::TerminalGuard;
+use opencode_tui::tui::theme::Theme;
+use opencode_tui::tui::{undo_last_snapshot, UndoError};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn model_spec(id: &str) -> ModelSpec {
+    ModelSpec {
+        id: id.to_owned(),
+        provider: "anthropic".to_owned(),
+        context_window: 200_000,
+        max_output: 16_384,
+        supports_thinking: false,
+        supports_caching: false,
+        input_cost_per_mtok: 1.0,
+        output_cost_per_mtok: 2.0,
+    }
+}
+
+fn press(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn press_mod(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(code, modifiers)
+}
+
+fn ctrl(ch: char) -> KeyEvent {
+    press_mod(KeyCode::Char(ch), KeyModifiers::CONTROL)
+}
+
+fn type_text(state: &mut AppState, text: &str, now: Instant) {
+    for ch in text.chars() {
+        state.handle_key(press(KeyCode::Char(ch)), now);
+    }
+}
+
+/// Base state with a model catalog, slash palette and workspace files.
+fn dashboard_state() -> AppState {
+    let session = Uuid::new_v4();
+    let mut state = AppState::new("/tmp/opencode-workbench")
+        .with_mode(AgentMode::Build)
+        .with_model("test-model")
+        .with_catalog(vec![model_spec("test-model"), model_spec("other-model")])
+        .with_commands(builtin_commands())
+        .with_workspace_files(vec![
+            "README.md".to_owned(),
+            "crates/tui/src/main.rs".to_owned(),
+            "crates/tui/src/render.rs".to_owned(),
+            "crates/tui/src/tui.rs".to_owned(),
+        ]);
+    state.session_id = Some(session);
+    state.session_title = "Fix the greeting".to_owned();
+    state
+}
+
+/// State populated through the same key/event paths the live app uses: a sent
+/// prompt, streamed reasoning + Markdown, an edit tool card with a unified
+/// diff, one `StepFinished` and `TurnFinished`.
+fn populated_state() -> AppState {
+    let mut state = dashboard_state();
+    let session = state.session_id.expect("session id");
+    let now = Instant::now();
+    type_text(&mut state, "Please update greeting.txt", now);
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert_eq!(
+        effects,
+        vec![Effect::SendPrompt("Please update greeting.txt".to_owned())]
+    );
+    let message = Uuid::new_v4();
+    state.apply_event(&AgentEvent::ReasoningDelta {
+        session_id: session,
+        message_id: message,
+        delta: "The user wants a friendlier greeting.".to_owned(),
+    });
+    state.apply_event(&AgentEvent::TextDelta {
+        session_id: session,
+        message_id: message,
+        delta: "## Plan\n\nI will edit `greeting.txt`.\n\n".to_owned(),
+    });
+    state.apply_event(&AgentEvent::TextDelta {
+        session_id: session,
+        message_id: message,
+        delta: "- Keep it short\n- Run the check".to_owned(),
+    });
+    state.apply_event(&AgentEvent::ToolCallStarted {
+        session_id: session,
+        message_id: message,
+        call_id: "call-1".to_owned(),
+        name: "edit".to_owned(),
+        arguments: serde_json::json!({"path": "greeting.txt"}),
+    });
+    state.apply_event(&AgentEvent::ToolCallProgress {
+        session_id: session,
+        call_id: "call-1".to_owned(),
+        delta: "applying patch".to_owned(),
+    });
+    state.apply_event(&AgentEvent::ToolCallCompleted {
+        session_id: session,
+        message_id: message,
+        call_id: "call-1".to_owned(),
+        name: "edit".to_owned(),
+        output: "edited greeting.txt".to_owned(),
+        is_error: false,
+        truncated: false,
+        diff: Some(
+            "--- a/greeting.txt\n+++ b/greeting.txt\n@@ -1,2 +1,2 @@\n-hello world\n+hello friend\n"
+                .to_owned(),
+        ),
+    });
+    state.apply_event(&AgentEvent::StepFinished {
+        session_id: session,
+        message_id: message,
+        step: 1,
+        model_id: "test-model".to_owned(),
+        usage: opencode_core::message::TokenUsage {
+            input_tokens: 100,
+            output_tokens: 20,
+            ..Default::default()
+        },
+        cost_usd: 0.0042,
+    });
+    state.apply_event(&AgentEvent::TurnFinished {
+        session_id: session,
+        steps: 1,
+        reason: TurnStopReason::Completed,
+    });
+    state
+}
+
+fn render_at(state: &AppState, width: u16, height: u16) -> Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, state))
+        .expect("draw test frame");
+    terminal.backend().buffer().clone()
+}
+
+fn render_with_cursor(state: &AppState, width: u16, height: u16) -> (Buffer, bool, Position) {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, state))
+        .expect("draw test frame");
+    let backend = terminal.backend();
+    (
+        backend.buffer().clone(),
+        backend.cursor_visible(),
+        backend.cursor_position(),
+    )
+}
+
+fn buffer_text(buffer: &Buffer) -> String {
+    let mut out = String::new();
+    for y in 0..buffer.area.height {
+        let mut line = String::new();
+        for x in 0..buffer.area.width {
+            if let Some(cell) = buffer.cell((x, y)) {
+                line.push_str(cell.symbol());
+            }
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+fn assert_contains(text: &str, needles: &[&str], context: &str) {
+    for needle in needles {
+        assert!(
+            text.contains(needle),
+            "{context}: expected rendered text to contain {needle:?}\n--- rendered ---\n{text}"
+        );
+    }
+}
+
+/// Find the first cell with `symbol` on a row whose text contains `row_contains`.
+fn find_cell(buffer: &Buffer, row_contains: &str, symbol: &str) -> Option<(Color, Color)> {
+    for y in 0..buffer.area.height {
+        let mut row = String::new();
+        for x in 0..buffer.area.width {
+            if let Some(cell) = buffer.cell((x, y)) {
+                row.push_str(cell.symbol());
+            }
+        }
+        if !row.contains(row_contains) {
+            continue;
+        }
+        for x in 0..buffer.area.width {
+            if let Some(cell) = buffer.cell((x, y)) {
+                if cell.symbol() == symbol {
+                    return Some((cell.fg, cell.bg));
+                }
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// 1. Rendering with TestBackend
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dashboard_render_shows_status_transcript_cards_and_footer() {
+    let state = populated_state();
+    let buffer = render_at(&state, 150, 40);
+    let text = buffer_text(&buffer);
+    assert_contains(
+        &text,
+        &[
+            "opencode-rs",
+            "BUILD",
+            "test-model",
+            "tok 120",
+            "$0.0042",
+            "opencode-workbench",
+            "Fix the greeting",
+            "you",
+            "Please update greeting.txt",
+            "thinking",
+            "The user wants a friendlier greeting.",
+            "assistant",
+            "Plan",
+            "I will edit greeting.txt.",
+            "Keep it short",
+            "Run the check",
+            "edit",
+            "greeting.txt",
+            "hello friend",
+            "hello world",
+            "Turn complete · 1 step",
+            "prompt",
+            "Ask opencode-rs",
+            "Tab",
+            "Enter",
+            "Shift+Enter",
+            "Ctrl+N",
+            "Ctrl+L",
+            "Ctrl+U",
+            "help",
+            "quit",
+        ],
+        "populated dashboard",
+    );
+
+    // Diff rows are tinted full-width: additions green, removals red.
+    let theme = Theme::default();
+    assert_eq!(
+        find_cell(&buffer, "+hello friend", "+"),
+        Some((theme.diff_add, theme.diff_add_bg)),
+        "added diff line should use the green diff colors"
+    );
+    assert_eq!(
+        find_cell(&buffer, "-hello world", "-"),
+        Some((theme.diff_remove, theme.diff_remove_bg)),
+        "removed diff line should use the red diff colors"
+    );
+
+    // PLAN mode badge.
+    let mut plan_state = populated_state();
+    plan_state.mode = AgentMode::Plan;
+    let plan_text = buffer_text(&render_at(&plan_state, 150, 40));
+    assert_contains(&plan_text, &["PLAN", "test-model"], "plan mode status");
+}
+
+#[test]
+fn empty_state_renders_welcome_workspace_model_and_hints() {
+    let mut state = AppState::new("/tmp/opencode-workbench")
+        .with_mode(AgentMode::Plan)
+        .with_model("test-model")
+        .with_commands(builtin_commands());
+    state.session_id = Some(Uuid::new_v4());
+    let buffer = render_at(&state, 140, 32);
+    let text = buffer_text(&buffer);
+    assert_contains(
+        &text,
+        &[
+            "opencode-rs",
+            "local coding workbench",
+            "/tmp/opencode-workbench",
+            "test-model",
+            "PLAN",
+            "Start with a prompt",
+            "/plan",
+            "/model",
+            "/sessions",
+            "@file",
+            "?",
+            "Tab",
+            "Enter",
+            "Ctrl+N",
+        ],
+        "empty state welcome",
+    );
+}
+
+#[test]
+fn very_small_terminals_do_not_panic_in_any_overlay_state() {
+    let mut typed = dashboard_state();
+    type_text(&mut typed, "hello world\nsecond line", Instant::now());
+    let mut slash = dashboard_state();
+    type_text(&mut slash, "/pl", Instant::now());
+    let mut files = dashboard_state();
+    type_text(&mut files, "read @tui", Instant::now());
+    let mut models = dashboard_state();
+    models.open_models();
+    let mut sessions = dashboard_state();
+    sessions.open_sessions(vec![session_record(
+        Uuid::new_v4(),
+        "A session",
+        AgentMode::Build,
+    )]);
+    let mut help = dashboard_state();
+    help.open_help();
+    let mut modal = dashboard_state();
+    modal.pending_permission = Some(PermissionModal {
+        request: PermissionRequest {
+            id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            action: PermissionAction::Edit,
+            target: "greeting.txt".to_owned(),
+            description: None,
+        },
+        answered: None,
+    });
+    let mut busy = populated_state();
+    busy.busy = true;
+    busy.cancelling = true;
+    busy.follow_latest = false;
+    busy.scroll_back = 40;
+    busy.quit_armed = true;
+
+    let states = [typed, slash, files, models, sessions, help, modal, busy];
+    for state in &states {
+        for (width, height) in [
+            (1u16, 1u16),
+            (2, 2),
+            (4, 2),
+            (5, 3),
+            (8, 4),
+            (12, 5),
+            (20, 6),
+            (30, 8),
+            (40, 10),
+            (60, 15),
+        ] {
+            let buffer = render_at(state, width, height);
+            assert_eq!(buffer.area.width, width);
+            assert_eq!(buffer.area.height, height);
+        }
+    }
+    // A tiny frame is still allowed to show the status rail's brand.
+    let tiny = render_at(&states[0], 20, 3);
+    assert!(buffer_text(&tiny).contains("opencode"));
+}
+
+#[test]
+fn busy_scrolled_and_quit_states_render_indicators() {
+    let mut state = dashboard_state();
+    state.busy = true;
+    let busy_text = buffer_text(&render_at(&state, 140, 24));
+    assert_contains(
+        &busy_text,
+        &["running", "running…", "cancel turn"],
+        "busy state",
+    );
+
+    state.cancelling = true;
+    let cancelling_text = buffer_text(&render_at(&state, 140, 24));
+    assert_contains(
+        &cancelling_text,
+        &["cancelling", "cancelling…"],
+        "cancelling state",
+    );
+
+    state.busy = false;
+    state.cancelling = false;
+    state.follow_latest = false;
+    state.scroll_back = 12;
+    let scrolled_text = buffer_text(&render_at(&state, 140, 24));
+    assert_contains(&scrolled_text, &["▲ scrolled"], "scrolled state");
+
+    state.quit_armed = true;
+    let quit_text = buffer_text(&render_at(&state, 140, 24));
+    assert_contains(
+        &quit_text,
+        &["Esc again to quit", "again to quit"],
+        "quit armed state",
+    );
+
+    state.quit_armed = false;
+    state.last_stop = Some(TurnStopReason::Error);
+    let error_text = buffer_text(&render_at(&state, 140, 24));
+    assert_contains(&error_text, &["error"], "error status");
+}
+
+// ---------------------------------------------------------------------------
+// 2. Event reducer
+// ---------------------------------------------------------------------------
+
+#[test]
+fn event_reducer_streams_text_reasoning_tools_usage_and_turn_end() {
+    let mut state = AppState::new("/tmp/opencode-workbench").with_model("test-model");
+    let session = Uuid::new_v4();
+    state.session_id = Some(session);
+    state.busy = true;
+    let message = Uuid::new_v4();
+
+    state.apply_event(&AgentEvent::TextDelta {
+        session_id: session,
+        message_id: message,
+        delta: "Hel".to_owned(),
+    });
+    state.apply_event(&AgentEvent::TextDelta {
+        session_id: session,
+        message_id: message,
+        delta: "lo".to_owned(),
+    });
+    match &state.transcript[0] {
+        TranscriptEntry::Assistant { text, .. } => assert_eq!(text, "Hello"),
+        other => panic!("expected assistant entry, got {other:?}"),
+    }
+
+    state.apply_event(&AgentEvent::ReasoningDelta {
+        session_id: session,
+        message_id: message,
+        delta: "step by step".to_owned(),
+    });
+    match &state.transcript[1] {
+        TranscriptEntry::Reasoning { text, .. } => assert_eq!(text, "step by step"),
+        other => panic!("expected reasoning entry, got {other:?}"),
+    }
+
+    state.apply_event(&AgentEvent::ToolCallStarted {
+        session_id: session,
+        message_id: message,
+        call_id: "c1".to_owned(),
+        name: "edit".to_owned(),
+        arguments: serde_json::json!({"path": "greeting.txt"}),
+    });
+    state.apply_event(&AgentEvent::ToolCallProgress {
+        session_id: session,
+        call_id: "c1".to_owned(),
+        delta: "patching".to_owned(),
+    });
+    {
+        let card = state.tool_card(0).expect("running card");
+        assert_eq!(card.status, ToolStatus::Running);
+        assert_eq!(card.progress, "patching");
+        assert!(!card.expanded);
+    }
+    state.apply_event(&AgentEvent::ToolCallCompleted {
+        session_id: session,
+        message_id: message,
+        call_id: "c1".to_owned(),
+        name: "edit".to_owned(),
+        output: "ok".to_owned(),
+        is_error: false,
+        truncated: false,
+        diff: Some("@@ -1 +1 @@\n-old\n+new".to_owned()),
+    });
+    {
+        let card = state.tool_card(0).expect("completed card");
+        assert_eq!(card.status, ToolStatus::Completed);
+        assert!(card.expanded, "diff cards expand");
+        assert_eq!(card.output, "ok");
+        assert!(card.diff.is_some());
+        assert!(card.duration_ms.is_some());
+    }
+
+    state.apply_event(&AgentEvent::StepFinished {
+        session_id: session,
+        message_id: message,
+        step: 1,
+        model_id: "test-model".to_owned(),
+        usage: opencode_core::message::TokenUsage {
+            input_tokens: 70,
+            output_tokens: 30,
+            cache_read_tokens: 4,
+            cache_write_tokens: 2,
+        },
+        cost_usd: 0.0123,
+    });
+    let totals = state.tokens;
+    assert_eq!(totals.input_tokens, 70);
+    assert_eq!(totals.output_tokens, 30);
+    assert_eq!(totals.cache_read_tokens, 4);
+    assert_eq!(totals.cache_write_tokens, 2);
+    assert_eq!(totals.tokens(), 100);
+    assert!((totals.cost_usd - 0.0123).abs() < 1e-12);
+    assert_eq!(state.transcript.len(), 3);
+
+    state.apply_event(&AgentEvent::TurnFinished {
+        session_id: session,
+        steps: 1,
+        reason: TurnStopReason::Completed,
+    });
+    assert!(!state.busy, "TurnFinished ends busy");
+    assert_eq!(state.last_stop, Some(TurnStopReason::Completed));
+    assert!(matches!(
+        state.transcript.last(),
+        Some(TranscriptEntry::Notice {
+            kind: NoticeKind::Success,
+            ..
+        })
+    ));
+
+    // Rendering the reducer state keeps status, usage and diff colors.
+    let buffer = render_at(&state, 120, 36);
+    let text = buffer_text(&buffer);
+    assert_contains(
+        &text,
+        &[
+            "tok 100",
+            "$0.0123",
+            "ready",
+            "edit",
+            "greeting.txt",
+            "+new",
+            "-old",
+        ],
+        "reducer state render",
+    );
+    let theme = Theme::default();
+    assert_eq!(
+        find_cell(&buffer, "+new", "+"),
+        Some((theme.diff_add, theme.diff_add_bg))
+    );
+    assert_eq!(
+        find_cell(&buffer, "-old", "-"),
+        Some((theme.diff_remove, theme.diff_remove_bg))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Key handling
+// ---------------------------------------------------------------------------
+
+#[test]
+fn keyboard_shortcuts_cover_mode_send_newline_cancel_and_double_tap_quit() {
+    let mut state = dashboard_state();
+    let now = Instant::now();
+
+    // Tab toggles BUILD <-> PLAN.
+    assert_eq!(
+        state.handle_key(press(KeyCode::Tab), now),
+        vec![Effect::SetMode(AgentMode::Plan)]
+    );
+    assert_eq!(state.mode, AgentMode::Plan);
+    assert_eq!(
+        state.handle_key(press(KeyCode::Tab), now),
+        vec![Effect::SetMode(AgentMode::Build)]
+    );
+
+    // Multi-line composer: Enter sends, Shift/Alt+Enter insert newlines.
+    type_text(&mut state, "line one", now);
+    state.handle_key(press_mod(KeyCode::Enter, KeyModifiers::SHIFT), now);
+    type_text(&mut state, "line two", now);
+    state.handle_key(press_mod(KeyCode::Enter, KeyModifiers::ALT), now);
+    type_text(&mut state, "line three", now);
+    assert_eq!(state.composer.text(), "line one\nline two\nline three");
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert_eq!(
+        effects,
+        vec![Effect::SendPrompt(
+            "line one\nline two\nline three".to_owned()
+        )]
+    );
+    assert!(state.composer.is_empty());
+    assert!(state.busy);
+    assert!(matches!(
+        state.transcript.last(),
+        Some(TranscriptEntry::User { text }) if text == "line one\nline two\nline three"
+    ));
+
+    // Esc while busy cancels and never quits.
+    assert_eq!(
+        state.handle_key(press(KeyCode::Esc), now),
+        vec![Effect::CancelTurn]
+    );
+    assert!(state.cancelling);
+    assert!(!state.quit_armed);
+    assert_eq!(state.handle_key(ctrl('c'), now), vec![Effect::CancelTurn]);
+    state.apply_event(&AgentEvent::TurnFinished {
+        session_id: state.session_id.expect("session"),
+        steps: 0,
+        reason: TurnStopReason::Cancelled,
+    });
+    assert!(!state.busy);
+
+    // Idle double-tap within the window quits; after it expires a new pair is needed.
+    let first = Instant::now();
+    assert!(state.handle_key(press(KeyCode::Esc), first).is_empty());
+    assert!(state.quit_armed);
+    let late = first + Duration::from_millis(1_500);
+    assert!(state.handle_key(press(KeyCode::Esc), late).is_empty());
+    assert_eq!(
+        state.handle_key(press(KeyCode::Esc), late + Duration::from_millis(100)),
+        vec![Effect::Quit]
+    );
+    assert!(!state.quit_armed);
+}
+
+#[test]
+fn keyboard_shortcuts_cover_new_session_sessions_undo_history_and_cards() {
+    let now = Instant::now();
+
+    let mut state = dashboard_state();
+    assert_eq!(state.handle_key(ctrl('n'), now), vec![Effect::NewSession]);
+    assert_eq!(state.handle_key(ctrl('l'), now), vec![Effect::OpenSessions]);
+    assert_eq!(state.handle_key(ctrl('r'), now), vec![Effect::OpenSessions]);
+    assert_eq!(state.handle_key(ctrl('u'), now), vec![Effect::Undo]);
+
+    // Undo is refused while a turn is active (no effect, inline notice).
+    state.busy = true;
+    assert!(state.handle_key(ctrl('u'), now).is_empty());
+    assert!(state.transcript.iter().any(|entry| matches!(
+        entry,
+        TranscriptEntry::Notice {
+            kind: NoticeKind::Warning,
+            ..
+        }
+    )));
+    state.busy = false;
+
+    // `?` opens help; Esc closes it without touching prompt text.
+    state.composer.set_text("");
+    assert!(state.handle_key(key_char('?'), now).is_empty());
+    assert!(matches!(state.overlay, Overlay::Help));
+    assert!(state.handle_key(press(KeyCode::Esc), now).is_empty());
+    assert!(matches!(state.overlay, Overlay::None));
+    assert!(!state.quit_armed);
+
+    // Prompt history with Up / Down on a non-empty composer.
+    state.composer.set_text("first prompt");
+    assert_eq!(
+        state.handle_key(press(KeyCode::Enter), now),
+        vec![Effect::SendPrompt("first prompt".to_owned())]
+    );
+    state.apply_event(&AgentEvent::TurnFinished {
+        session_id: state.session_id.expect("session"),
+        steps: 1,
+        reason: TurnStopReason::Completed,
+    });
+    type_text(&mut state, "draft", now);
+    state.handle_key(press(KeyCode::Up), now);
+    assert_eq!(state.composer.text(), "first prompt");
+    state.handle_key(press(KeyCode::Down), now);
+    assert_eq!(state.composer.text(), "draft");
+    state.composer.clear();
+
+    // Tool-card selection and collapse (empty composer).
+    let mut cards = dashboard_state();
+    for (call_id, name) in [("c1", "read"), ("c2", "edit")] {
+        cards.apply_event(&AgentEvent::ToolCallStarted {
+            session_id: cards.session_id.expect("session"),
+            message_id: Uuid::new_v4(),
+            call_id: call_id.to_owned(),
+            name: name.to_owned(),
+            arguments: serde_json::json!({"path": "greeting.txt"}),
+        });
+    }
+    cards.handle_key(press(KeyCode::Up), now);
+    assert_eq!(cards.selected_tool, Some(1));
+    cards.handle_key(press(KeyCode::Enter), now);
+    assert!(cards.tool_card(1).expect("card").expanded);
+    cards.handle_key(press(KeyCode::Char('t')), now);
+    assert!(!cards.tool_card(1).expect("card").expanded);
+    cards.handle_key(ctrl('o'), now);
+    assert!(cards.tool_card(1).expect("card").expanded);
+    // Typing `t` with text in the composer stays text.
+    cards.composer.set_text("note");
+    cards.handle_key(press(KeyCode::Char('t')), now);
+    assert_eq!(cards.composer.text(), "notet");
+}
+
+fn key_char(ch: char) -> KeyEvent {
+    press(KeyCode::Char(ch))
+}
+
+// ---------------------------------------------------------------------------
+// 4. Slash palette + model picker + help
+// ---------------------------------------------------------------------------
+
+#[test]
+fn slash_palette_lists_builtins_filters_and_runs_each_command() {
+    let mut state = dashboard_state().with_commands({
+        let mut commands = builtin_commands();
+        commands.push(SlashCommand::custom(
+            "review",
+            "Review the pending diff",
+            "Review this diff carefully: $ARGUMENTS",
+        ));
+        commands
+    });
+    let names: Vec<&str> = state
+        .commands
+        .iter()
+        .map(|command| command.name.as_str())
+        .collect();
+    for expected in [
+        "plan", "build", "compact", "undo", "clear", "model", "sessions",
+    ] {
+        assert!(names.contains(&expected), "builtin {expected} missing");
+    }
+    let now = Instant::now();
+
+    // `/` opens the full palette; the popup renders every built-in.
+    state.handle_key(press(KeyCode::Char('/')), now);
+    match &state.overlay {
+        Overlay::Slash {
+            query,
+            selected,
+            matches,
+        } => {
+            assert_eq!(query, "");
+            assert_eq!(*selected, 0);
+            assert_eq!(matches.len(), state.commands.len());
+        }
+        other => panic!("expected slash popup, got {other:?}"),
+    }
+    let popup = buffer_text(&render_at(&state, 130, 34));
+    assert_contains(
+        &popup,
+        &[
+            "commands",
+            "/plan",
+            "/build",
+            "/compact",
+            "/undo",
+            "/clear",
+            "/model",
+            "/sessions",
+            "/review",
+            "Review the pending diff",
+        ],
+        "slash popup",
+    );
+
+    // Typing filters; Enter executes `/plan` and switches mode.
+    type_text(&mut state, "pl", now);
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert_eq!(effects, vec![Effect::SetMode(AgentMode::Plan)]);
+    assert_eq!(state.mode, AgentMode::Plan);
+    assert!(state.composer.is_empty());
+    assert!(matches!(state.overlay, Overlay::None));
+
+    // `/build` switches back.
+    type_text(&mut state, "/build", now);
+    assert_eq!(
+        state.handle_key(press(KeyCode::Enter), now),
+        vec![Effect::SetMode(AgentMode::Build)]
+    );
+    assert_eq!(state.mode, AgentMode::Build);
+
+    // `/compact`, `/undo`, `/clear`, `/sessions` map to their effects.
+    for (text, expected) in [
+        ("/compact", Effect::Compact),
+        ("/undo", Effect::Undo),
+        ("/clear", Effect::NewSession),
+        ("/sessions", Effect::OpenSessions),
+    ] {
+        state.composer.clear();
+        type_text(&mut state, text, now);
+        let effects = state.handle_key(press(KeyCode::Enter), now);
+        assert_eq!(effects, vec![expected], "command {text}");
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    // `/model` opens the picker listing every catalog model; Down + Enter
+    // selects the other one.
+    state.composer.clear();
+    type_text(&mut state, "/model", now);
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    match &state.overlay {
+        Overlay::Model { selected } => {
+            assert_eq!(*selected, 0);
+            assert_eq!(state.catalog_models.len(), 2);
+        }
+        other => panic!("expected model picker, got {other:?}"),
+    }
+    let picker = buffer_text(&render_at(&state, 110, 30));
+    assert_contains(
+        &picker,
+        &[
+            "switch model",
+            "test-model",
+            "other-model",
+            "anthropic",
+            "current",
+        ],
+        "model picker",
+    );
+    state.handle_key(press(KeyCode::Down), now);
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert_eq!(effects, vec![Effect::SwitchModel("other-model".to_owned())]);
+    assert!(matches!(state.overlay, Overlay::None));
+
+    // A custom command loads its template into the composer for editing.
+    state.composer.clear();
+    type_text(&mut state, "/review", now);
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    assert_eq!(
+        state.composer.text(),
+        "Review this diff carefully: $ARGUMENTS"
+    );
+    assert!(matches!(state.overlay, Overlay::None));
+}
+
+#[test]
+fn model_picker_session_switcher_and_help_overlays_render_and_select() {
+    let now = Instant::now();
+
+    // Model picker.
+    let mut state = dashboard_state();
+    state.open_models();
+    let picker = buffer_text(&render_at(&state, 110, 30));
+    assert_contains(
+        &picker,
+        &["switch model", "test-model", "other-model", "current"],
+        "model picker",
+    );
+    state.handle_key(press(KeyCode::Esc), now);
+    assert!(matches!(state.overlay, Overlay::None));
+
+    // Session switcher: newest first, current marked, select returns LoadSession.
+    let current = state.session_id.expect("session");
+    let newer = session_record(Uuid::new_v4(), "Newest task", AgentMode::Plan);
+    let older = session_record(current, "Current task", AgentMode::Build);
+    state.open_sessions(vec![newer.clone(), older.clone()]);
+    let sessions = buffer_text(&render_at(&state, 130, 30));
+    assert_contains(
+        &sessions,
+        &[
+            "sessions · newest first",
+            "Newest task",
+            "Current task",
+            "[PLAN]",
+            "[BUILD]",
+            "test-model",
+            "current",
+        ],
+        "session switcher",
+    );
+    state.handle_key(press(KeyCode::Down), now);
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert_eq!(effects, vec![Effect::LoadSession(older.id)]);
+    assert!(matches!(state.overlay, Overlay::None));
+
+    // Help overlay lists the keymap and slash commands; Esc closes.
+    state.open_help();
+    let help = buffer_text(&render_at(&state, 150, 48));
+    assert_contains(
+        &help,
+        &[
+            "help · keymap & commands",
+            "Keymap",
+            "Slash commands",
+            "Ctrl+N",
+            "Ctrl+L",
+            "Ctrl+U",
+            "Permission modal",
+            "/plan",
+            "/sessions",
+            "Press Esc to close",
+        ],
+        "help overlay",
+    );
+    assert!(state.handle_key(press(KeyCode::Esc), now).is_empty());
+    assert!(matches!(state.overlay, Overlay::None));
+    for (key, _) in KEY_BINDINGS {
+        assert!(!key.is_empty());
+    }
+    let key_labels: Vec<&str> = KEY_BINDINGS.iter().map(|(key, _)| *key).collect();
+    for expected in [
+        "Tab",
+        "Enter",
+        "Shift+Enter / Alt+Enter",
+        "Esc / Ctrl+C",
+        "Ctrl+N",
+        "Ctrl+L / Ctrl+R",
+        "Ctrl+U",
+        "?",
+    ] {
+        assert!(
+            key_labels.contains(&expected),
+            "missing keymap entry {expected}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. @file fuzzy completion
+// ---------------------------------------------------------------------------
+
+#[test]
+fn at_file_popup_filters_ranks_and_inserts_paths() {
+    let mut state = dashboard_state();
+    let now = Instant::now();
+
+    // Pure matcher and ranking helpers.
+    assert!(fuzzy_match("render", "crates/tui/src/render.rs").is_some());
+    assert!(fuzzy_match("zzzz", "crates/tui/src/render.rs").is_none());
+    let files: Vec<String> = ["src/main.rs", "crates/tui/src/main.rs", "README.md"]
+        .iter()
+        .map(|path| (*path).to_owned())
+        .collect();
+    let ranked = filter_files(&files, "main", 8);
+    assert_eq!(ranked.first().map(|m| m.path.as_str()), Some("src/main.rs"));
+    assert_eq!(ranked.len(), 2);
+
+    // Typing `@render` opens the popup with one fuzzy match and renders it.
+    type_text(&mut state, "read @render", now);
+    match &state.overlay {
+        Overlay::Files {
+            query,
+            selected,
+            matches,
+            token_start,
+        } => {
+            assert_eq!(query, "render");
+            assert_eq!(*selected, 0);
+            assert_eq!(*token_start, 5);
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].path, "crates/tui/src/render.rs");
+        }
+        other => panic!("expected file popup, got {other:?}"),
+    }
+    let popup = buffer_text(&render_at(&state, 120, 32));
+    assert_contains(
+        &popup,
+        &["@render", "crates/tui/src/render.rs", "insert path"],
+        "file popup",
+    );
+
+    // Enter accepts and replaces the @token with the path + trailing space.
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert!(effects.is_empty());
+    assert_eq!(state.composer.text(), "read crates/tui/src/render.rs ");
+    assert!(matches!(state.overlay, Overlay::None));
+
+    // Multiple matches: Down moves the selection and Tab inserts the chosen one.
+    state.composer.set_text("open @tui");
+    state.refresh_completion_overlay();
+    let (selected_before, expected_path) = match &state.overlay {
+        Overlay::Files {
+            selected, matches, ..
+        } => {
+            assert!(matches.len() >= 2, "expected several tui matches");
+            (*selected, matches[0].path.clone())
+        }
+        other => panic!("expected file popup, got {other:?}"),
+    };
+    assert_eq!(selected_before, 0);
+    state.handle_key(press(KeyCode::Down), now);
+    let expected_second = match &state.overlay {
+        Overlay::Files {
+            selected, matches, ..
+        } => {
+            assert_eq!(*selected, 1);
+            matches[1].path.clone()
+        }
+        other => panic!("expected file popup, got {other:?}"),
+    };
+    assert_ne!(expected_path, expected_second);
+    assert!(state.handle_key(press(KeyCode::Tab), now).is_empty());
+    assert_eq!(state.composer.text(), format!("open {expected_second} "));
+    assert!(matches!(state.overlay, Overlay::None));
+
+    // Esc closes the popup and leaves the typed token intact.
+    state.composer.set_text("look @main");
+    state.refresh_completion_overlay();
+    assert!(matches!(state.overlay, Overlay::Files { .. }));
+    state.handle_key(press(KeyCode::Esc), now);
+    assert!(matches!(state.overlay, Overlay::None));
+    assert_eq!(state.composer.text(), "look @main");
+    assert!(!state.quit_armed, "Esc closing a popup must not arm quit");
+}
+
+#[test]
+fn workspace_file_listing_respects_gitignore_and_limit() {
+    let root = TempDir::new().expect("tempdir");
+    let workspace = root.path();
+    std::fs::create_dir_all(workspace.join("src")).expect("mkdir src");
+    std::fs::create_dir_all(workspace.join("target")).expect("mkdir target");
+    std::fs::write(workspace.join("src/main.rs"), "fn main() {}").expect("write");
+    std::fs::write(workspace.join("README.md"), "# demo").expect("write");
+    std::fs::write(workspace.join("target/ignored.txt"), "").expect("write");
+    std::fs::write(workspace.join(".gitignore"), "target/\n").expect("write");
+    let files = list_workspace_files(workspace, MAX_WORKSPACE_FILES);
+    assert!(files.contains(&"src/main.rs".to_owned()));
+    assert!(files.contains(&"README.md".to_owned()));
+    assert!(!files.iter().any(|path| path.starts_with("target/")));
+    assert_eq!(list_workspace_files(workspace, 1).len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Permission modal against a real PermissionEngine
+// ---------------------------------------------------------------------------
+
+fn spawn_permission(
+    engine: &Arc<PermissionEngine>,
+    request: PermissionRequest,
+) -> tokio::task::JoinHandle<Result<PermissionDecision, PermissionError>> {
+    let engine = Arc::clone(engine);
+    tokio::spawn(async move { engine.request(request).await })
+}
+
+async fn next_permission_request(
+    events: &mut tokio::sync::broadcast::Receiver<AgentEvent>,
+) -> PermissionRequest {
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("permission event before timeout")
+            .expect("event on the bus");
+        if let AgentEvent::PermissionRequested { request } = event {
+            return request;
+        }
+    }
+}
+
+async fn next_permission_resolved(
+    events: &mut tokio::sync::broadcast::Receiver<AgentEvent>,
+) -> (Uuid, PermissionDecision) {
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("permission resolved before timeout")
+            .expect("event on the bus");
+        if let AgentEvent::PermissionResolved {
+            request_id,
+            decision,
+        } = event
+        {
+            return (request_id, decision);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_modal_renders_isolates_keys_and_answers_the_engine() {
+    let bus = EventBus::new(64);
+    let mut events = bus.subscribe();
+    let engine = Arc::new(
+        PermissionEngine::new(bus.clone(), Vec::new(), PermissionMode::Interactive)
+            .expect("interactive permission engine"),
+    );
+    let mut state = dashboard_state();
+    let session = state.session_id.expect("session id");
+    state.busy = true;
+
+    let request = PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: session,
+        action: PermissionAction::Shell,
+        target: "cargo test --lib".to_owned(),
+        description: Some("Run the test suite".to_owned()),
+    };
+    let pending = spawn_permission(&engine, request.clone());
+    let presented = next_permission_request(&mut events).await;
+    assert_eq!(presented.id, request.id);
+    state.apply_event(&AgentEvent::PermissionRequested {
+        request: presented.clone(),
+    });
+    assert!(state.pending_permission.is_some());
+
+    // Modal rendering: action, target, description and the three choices.
+    let modal = buffer_text(&render_at(&state, 120, 36));
+    assert_contains(
+        &modal,
+        &[
+            "permission required",
+            "SHELL",
+            "cargo test --lib",
+            "Run the test suite",
+            "allow once",
+            "allow always",
+            "deny",
+        ],
+        "permission modal",
+    );
+    assert!(modal.contains("y") && modal.contains("a") && modal.contains("n / Esc"));
+
+    // While the modal is open, keys never reach the composer, mode or quit.
+    let now = Instant::now();
+    for ch in "hello world".chars() {
+        let effects = state.handle_key(press(KeyCode::Char(ch)), now);
+        assert!(effects.is_empty(), "typing must be swallowed by the modal");
+    }
+    assert!(state.composer.is_empty());
+    assert!(state.handle_key(press(KeyCode::Tab), now).is_empty());
+    assert_eq!(state.mode, AgentMode::Build);
+    assert!(!state.quit_armed);
+    assert!(state.pending_permission.is_some());
+
+    // `a` -> AllowAlways through PermissionEngine::respond.
+    let effects = state.handle_key(press(KeyCode::Char('a')), now);
+    let (request_id, decision) = match effects.as_slice() {
+        [Effect::AnswerPermission {
+            request_id,
+            decision,
+        }] => (*request_id, *decision),
+        other => panic!("unexpected effects: {other:?}"),
+    };
+    assert_eq!(request_id, request.id);
+    assert_eq!(decision, PermissionDecision::AllowAlways);
+    // Answered modal shows a pending state and ignores repeat keys.
+    assert!(state.handle_key(press(KeyCode::Char('n')), now).is_empty());
+    let answered_text = buffer_text(&render_at(&state, 120, 36));
+    assert_contains(
+        &answered_text,
+        &["answered: allow always"],
+        "answered modal",
+    );
+    assert!(engine.respond(request_id, decision).await);
+    assert_eq!(
+        pending
+            .await
+            .expect("join pending permission")
+            .expect("decision"),
+        PermissionDecision::AllowAlways
+    );
+    let (resolved_id, resolved_decision) = next_permission_resolved(&mut events).await;
+    assert_eq!((resolved_id, resolved_decision), (request.id, decision));
+    state.apply_event(&AgentEvent::PermissionResolved {
+        request_id: resolved_id,
+        decision: resolved_decision,
+    });
+    assert!(state.pending_permission.is_none());
+    // AllowAlways installed a project-scoped allow rule for this exact target.
+    assert_eq!(
+        engine.evaluate(PermissionAction::Shell, "cargo test --lib"),
+        PermissionEffect::Allow
+    );
+    let no_modal = buffer_text(&render_at(&state, 120, 36));
+    assert!(!no_modal.contains("permission required"));
+
+    // `y` -> Allow (this occurrence only).
+    let request2 = PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: session,
+        action: PermissionAction::Edit,
+        target: "greeting.txt".to_owned(),
+        description: None,
+    };
+    let pending2 = spawn_permission(&engine, request2.clone());
+    let presented2 = next_permission_request(&mut events).await;
+    state.apply_event(&AgentEvent::PermissionRequested {
+        request: presented2.clone(),
+    });
+    let effects = state.handle_key(press(KeyCode::Char('y')), now);
+    let (id2, decision2) = match effects.as_slice() {
+        [Effect::AnswerPermission {
+            request_id,
+            decision,
+        }] => (*request_id, *decision),
+        other => panic!("unexpected effects: {other:?}"),
+    };
+    assert_eq!((id2, decision2), (request2.id, PermissionDecision::Allow));
+    assert!(engine.respond(id2, decision2).await);
+    assert_eq!(
+        pending2.await.expect("join").expect("decision"),
+        PermissionDecision::Allow
+    );
+    let (resolved2, decision2) = next_permission_resolved(&mut events).await;
+    state.apply_event(&AgentEvent::PermissionResolved {
+        request_id: resolved2,
+        decision: decision2,
+    });
+    assert!(state.pending_permission.is_none());
+
+    // `n` -> Deny.
+    let request3 = PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: session,
+        action: PermissionAction::Edit,
+        target: "other.txt".to_owned(),
+        description: None,
+    };
+    let pending3 = spawn_permission(&engine, request3.clone());
+    let presented3 = next_permission_request(&mut events).await;
+    state.apply_event(&AgentEvent::PermissionRequested {
+        request: presented3.clone(),
+    });
+    let effects = state.handle_key(press(KeyCode::Char('n')), now);
+    let (id3, decision3) = match effects.as_slice() {
+        [Effect::AnswerPermission {
+            request_id,
+            decision,
+        }] => (*request_id, *decision),
+        other => panic!("unexpected effects: {other:?}"),
+    };
+    assert_eq!((id3, decision3), (request3.id, PermissionDecision::Deny));
+    assert!(engine.respond(id3, decision3).await);
+    assert_eq!(
+        pending3.await.expect("join").expect("decision"),
+        PermissionDecision::Deny
+    );
+    let (resolved3, decision3) = next_permission_resolved(&mut events).await;
+    state.apply_event(&AgentEvent::PermissionResolved {
+        request_id: resolved3,
+        decision: decision3,
+    });
+    assert!(state.pending_permission.is_none());
+
+    // Esc -> Deny as well.
+    let request4 = PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: session,
+        action: PermissionAction::Webfetch,
+        target: "https://example.com/docs".to_owned(),
+        description: None,
+    };
+    let pending4 = spawn_permission(&engine, request4.clone());
+    let presented4 = next_permission_request(&mut events).await;
+    state.apply_event(&AgentEvent::PermissionRequested {
+        request: presented4.clone(),
+    });
+    let effects = state.handle_key(press(KeyCode::Esc), now);
+    let (id4, decision4) = match effects.as_slice() {
+        [Effect::AnswerPermission {
+            request_id,
+            decision,
+        }] => (*request_id, *decision),
+        other => panic!("unexpected effects: {other:?}"),
+    };
+    assert_eq!((id4, decision4), (request4.id, PermissionDecision::Deny));
+    assert!(engine.respond(id4, decision4).await);
+    assert_eq!(
+        pending4.await.expect("join").expect("decision"),
+        PermissionDecision::Deny
+    );
+    let (resolved4, decision4) = next_permission_resolved(&mut events).await;
+    state.apply_event(&AgentEvent::PermissionResolved {
+        request_id: resolved4,
+        decision: decision4,
+    });
+    assert!(state.pending_permission.is_none());
+
+    // A request id that is no longer active is handled gracefully.
+    let lost = Uuid::new_v4();
+    state.permission_response_lost(lost);
+    assert!(state.pending_permission.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 7. Markdown / diff / wrapping helpers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn markdown_diff_and_code_highlight_helpers_behave() {
+    let theme = Theme::default();
+
+    // Unified diff colors: additions green, removals red, hunks mint.
+    let diff = "--- a/greeting.txt\n+++ b/greeting.txt\n@@ -1,2 +1,2 @@\n-hello old\n+hello new\n unchanged";
+    let lines = markdown::render_diff(diff, 60, &theme);
+    let all: String = lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_contains(
+        &all,
+        &["+hello new", "-hello old", "@@ -1,2 +1,2 @@"],
+        "diff text",
+    );
+    let added_span = lines
+        .iter()
+        .flat_map(|line| line.spans.iter())
+        .find(|span| span.content.contains("hello new"))
+        .expect("added span");
+    assert_eq!(added_span.style.fg, Some(theme.diff_add));
+    assert_eq!(added_span.style.bg, Some(theme.diff_add_bg));
+    let removed_span = lines
+        .iter()
+        .flat_map(|line| line.spans.iter())
+        .find(|span| span.content.contains("hello old"))
+        .expect("removed span");
+    assert_eq!(removed_span.style.fg, Some(theme.diff_remove));
+    assert_eq!(removed_span.style.bg, Some(theme.diff_remove_bg));
+    let hunk_span = lines
+        .iter()
+        .flat_map(|line| line.spans.iter())
+        .find(|span| span.content.contains("@@"))
+        .expect("hunk span");
+    assert_eq!(hunk_span.style.fg, Some(theme.diff_hunk));
+
+    // Long lines wrap in diffs and prose.
+    let long_diff = format!("+{}", "q".repeat(90));
+    let wrapped = markdown::render_diff(&long_diff, 24, &theme);
+    assert!(wrapped.len() > 1);
+    assert!(wrapped.iter().all(|line| line.width() <= 24));
+    let long_prose = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+    let prose = markdown::render_markdown(long_prose, 20, &theme);
+    assert!(prose.len() > 1);
+    assert!(prose.iter().all(|line| line.width() <= 20));
+
+    // Fenced code highlighting does not panic and keeps the code text; a
+    // diff fence routes through the colored diff renderer.
+    let markdown_text = "## Heading\n\n- item with `inline`\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\n```diff\n-old\n+new\n```\n";
+    let rendered = markdown::render_markdown(markdown_text, 72, &theme);
+    let rendered_text: String = rendered
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_contains(
+        &rendered_text,
+        &[
+            "Heading",
+            "item with inline",
+            "fn main()",
+            "println!",
+            "+new",
+            "-old",
+        ],
+        "markdown helpers",
+    );
+    let diff_fence_added = rendered
+        .iter()
+        .flat_map(|line| line.spans.iter())
+        .find(|span| span.content.contains("+new"))
+        .expect("diff fence span");
+    assert_eq!(diff_fence_added.style.fg, Some(theme.diff_add));
+
+    // Highlighting unknown languages and an unclosed fence still renders.
+    let _ = markdown::render_markdown("```nope\nx = 1\n```", 40, &theme);
+    let _ = markdown::render_markdown("```\nunclosed", 40, &theme);
+    let _ = markdown::highlight_code_lines("fn x() {}", Some("rust"), &theme);
+
+    // ANSI escapes in tool output are stripped before reaching the buffer.
+    let mut state = dashboard_state();
+    state.apply_event(&AgentEvent::ToolCallStarted {
+        session_id: state.session_id.expect("session"),
+        message_id: Uuid::new_v4(),
+        call_id: "c".to_owned(),
+        name: "bash".to_owned(),
+        arguments: serde_json::json!({"command": "echo"}),
+    });
+    state.apply_event(&AgentEvent::ToolCallCompleted {
+        session_id: state.session_id.expect("session"),
+        message_id: Uuid::new_v4(),
+        call_id: "c".to_owned(),
+        name: "bash".to_owned(),
+        output: "\u{1b}[31mred\u{1b}[0m output".to_owned(),
+        is_error: true,
+        truncated: false,
+        diff: None,
+    });
+    let buffer = render_at(&state, 100, 24);
+    let text = buffer_text(&buffer);
+    assert_contains(&text, &["[31mred[0m output"], "sanitized tool output");
+    assert!(!text.contains('\u{1b}'));
+}
+
+// ---------------------------------------------------------------------------
+// 8. Composer layout + cursor
+// ---------------------------------------------------------------------------
+
+#[test]
+fn composer_multiline_layout_places_the_cursor_and_wraps_long_input() {
+    let mut state = dashboard_state();
+    let now = Instant::now();
+    type_text(&mut state, "first line", now);
+    state.handle_key(press_mod(KeyCode::Enter, KeyModifiers::SHIFT), now);
+    type_text(&mut state, "second line", now);
+    let buffer = render_at(&state, 80, 24);
+    let text = buffer_text(&buffer);
+    assert_contains(
+        &text,
+        &["first line", "second line", "prompt"],
+        "multiline composer",
+    );
+
+    // Layout for 80x24: status 1 + transcript 18 + composer 4 (2 rows + border)
+    // + footer 1. The inner composer starts at x=1,y=20; the cursor sits after
+    // "second line" on the second inner row.
+    let (_, visible, position) = render_with_cursor(&state, 80, 24);
+    assert!(visible, "cursor should be visible while editing");
+    assert_eq!(position, Position { x: 12, y: 21 });
+
+    // Long single-line input hard-wraps inside the composer box (does not panic).
+    state.composer.set_text(&"x".repeat(90));
+    let wrapped = render_at(&state, 80, 24);
+    let wrapped_text = buffer_text(&wrapped);
+    assert!(
+        wrapped_text.contains(&"x".repeat(30)),
+        "long input wrapped into rows"
+    );
+    let (_, visible, position) = render_with_cursor(&state, 80, 24);
+    assert!(visible);
+    assert!(position.x < 80 && position.y < 24);
+
+    // While a popup is open the terminal cursor is hidden.
+    state.composer.set_text("/");
+    state.refresh_completion_overlay();
+    let (_, visible, _) = render_with_cursor(&state, 80, 24);
+    assert!(!visible, "cursor hidden while a popup owns the keyboard");
+}
+
+// ---------------------------------------------------------------------------
+// 9. Terminal guard (panic-restore helper)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn terminal_guard_restores_exactly_once_on_drop_and_explicit_restore() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    {
+        let mut guard = TerminalGuard::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(!guard.is_restored());
+        guard.restore();
+        assert!(guard.is_restored());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    {
+        let _guard = TerminalGuard::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Undo against a real Runtime
+// ---------------------------------------------------------------------------
+
+fn session_record(id: Uuid, title: &str, mode: AgentMode) -> SessionRecord {
+    SessionRecord {
+        id,
+        parent_id: None,
+        title: title.to_owned(),
+        workspace_path: "/tmp/opencode-workbench".to_owned(),
+        mode,
+        model_id: "test-model".to_owned(),
+        created_at: 1,
+        updated_at: 2,
+    }
+}
+
+async fn temp_runtime() -> (TempDir, Runtime) {
+    let root = TempDir::new().expect("temp root");
+    let workspace = root.path().join("workspace");
+    let config_home = root.path().join("config-home");
+    let data_home = root.path().join("data-home");
+    let state_home = root.path().join("state-home");
+    for dir in [&workspace, &config_home, &data_home, &state_home] {
+        std::fs::create_dir_all(dir).expect("create temp dir");
+    }
+    let models_path = root.path().join("models.toml");
+    std::fs::write(
+        &models_path,
+        "[[providers]]\n\
+         id = \"anthropic\"\n\
+         kind = \"anthropic\"\n\
+         base_url = \"http://127.0.0.1:9\"\n\
+         api_key_env = \"ANTHROPIC_API_KEY\"\n\n\
+         [[models]]\n\
+         id = \"test-model\"\n\
+         provider = \"anthropic\"\n\
+         context_window = 200000\n\
+         max_output = 16384\n\
+         input_cost_per_mtok = 1.0\n\
+         output_cost_per_mtok = 2.0\n",
+    )
+    .expect("write models.toml");
+    std::fs::write(
+        workspace.join("opencode.toml"),
+        "default_model = \"test-model\"\n\n\
+         [agents.build]\n\
+         model = \"test-model\"\n\n\
+         [agents.plan]\n\
+         model = \"test-model\"\n\n\
+         [agents.explore]\n\
+         model = \"test-model\"\n",
+    )
+    .expect("write opencode.toml");
+    let paths = ConfigPaths::from_roots(&config_home, &data_home, &workspace)
+        .with_model_catalog(&models_path);
+    paths
+        .auth_store()
+        .save_api_key("anthropic", "tui-test-key")
+        .expect("seed temp auth");
+    let runtime = Runtime::build(
+        RuntimeOptions::new(&workspace)
+            .with_paths(paths)
+            .with_state_root(&state_home)
+            .with_permission_mode(PermissionMode::Interactive),
+    )
+    .await
+    .expect("build temp runtime");
+    (root, runtime)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_last_snapshot_restores_the_workspace_through_the_runtime() {
+    let (_root, runtime) = temp_runtime().await;
+    let file = runtime.workspace_root.join("greeting.txt");
+    std::fs::write(&file, "hello before\n").expect("write file");
+
+    let session = runtime.create_session().expect("create session");
+    let snapshot = runtime
+        .snapshot_manager
+        .snapshot(session.id, Uuid::new_v4(), std::slice::from_ref(&file))
+        .await
+        .expect("capture snapshot");
+    assert_eq!(snapshot.files, vec!["greeting.txt".to_owned()]);
+
+    // Simulate a completed edit and a tracker entry that is now stale.
+    std::fs::write(&file, "hello after\n").expect("modify file");
+    runtime.file_tracker.record(&file, "stale-hash");
+    assert!(runtime.file_tracker.get(&file).is_some());
+
+    let outcome = undo_last_snapshot(&runtime, session.id)
+        .await
+        .expect("undo succeeds");
+    assert_eq!(outcome.snapshot_id, snapshot.id);
+    assert_eq!(outcome.files, vec!["greeting.txt".to_owned()]);
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("read restored file"),
+        "hello before\n",
+        "undo restores the file captured before the edit"
+    );
+    assert!(
+        runtime.file_tracker.get(&file).is_none(),
+        "the shared file tracker is cleared after undo"
+    );
+
+    // The workspace's own `.git` was never created or touched.
+    assert!(!runtime.workspace_root.join(".git").exists());
+
+    // A session with no snapshot yields the typed NoSnapshot error.
+    let other = runtime.create_session().expect("second session");
+    match undo_last_snapshot(&runtime, other.id).await {
+        Err(UndoError::NoSnapshot) => {}
+        other_result => panic!("expected NoSnapshot, got {other_result:?}"),
+    }
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_and_session_records_round_trip_against_sqlite() {
+    let (_root, runtime) = temp_runtime().await;
+    let session = runtime.create_session().expect("create session");
+    let messages = vec![opencode_core::message::Message::text(
+        session.id,
+        opencode_core::message::Role::User,
+        "hello from history",
+        1,
+    )];
+    let record = runtime
+        .repository
+        .get_session(session.id)
+        .expect("get")
+        .expect("row");
+    let mut state = dashboard_state();
+    state.begin_session(&record, &messages);
+    assert_eq!(state.session_id, Some(session.id));
+    assert_eq!(state.transcript.len(), 1);
+    assert!(matches!(
+        &state.transcript[0],
+        TranscriptEntry::User { text } if text == "hello from history"
+    ));
+    let buffer = render_at(&state, 120, 24);
+    assert_contains(
+        &buffer_text(&buffer),
+        &["hello from history", "test-model", "BUILD"],
+        "loaded session render",
+    );
+    runtime.shutdown().await;
+}

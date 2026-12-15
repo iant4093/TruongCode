@@ -1,0 +1,2022 @@
+//! Terminal-free application state, event reducer and overlays.
+//!
+//! [`AppState`] is the single source of truth the renderer draws and the key
+//! handler mutates. It intentionally knows nothing about the terminal or the
+//! async runtime: [`AppState::apply_event`] folds [`AgentEvent`]s into the
+//! transcript/tool cards/token totals/permission modal, and the key handler
+//! returns [`Effect`] values that the async host executes against the
+//! `Runtime` (send a prompt, cancel, switch mode/model/session, undo, compact,
+//! answer a permission prompt).
+//!
+//! This split is what makes the whole UI deterministic to test with
+//! `ratatui::backend::TestBackend` and directly-constructed key events.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use uuid::Uuid;
+
+use opencode_core::event::{AgentEvent, TurnStopReason};
+use opencode_core::message::{Message, MessagePart, Role, TokenUsage};
+use opencode_core::mode::AgentMode;
+use opencode_core::model::ModelSpec;
+use opencode_core::permission::{PermissionDecision, PermissionRequest};
+use opencode_core::todo::TodoItem;
+use opencode_storage::repository::SessionRecord;
+
+use crate::tui::completions::{
+    builtin_commands, filter_files, filter_slash_commands, BuiltinCommand, FileMatch, SlashCommand,
+    SlashCommandKind, MAX_COMPLETION_ITEMS,
+};
+
+/// How long the second Esc / Ctrl+C press may follow the first to quit.
+pub const INTERRUPT_WINDOW: Duration = Duration::from_millis(900);
+
+/// Lines scrolled per PageUp / PageDown press.
+pub const PAGE_LINES: usize = 10;
+
+/// Lines scrolled per mouse-wheel notch.
+pub const MOUSE_SCROLL_LINES: usize = 3;
+
+/// Maximum number of composer rows kept visible before scrolling internally.
+pub const MAX_COMPOSER_ROWS: usize = 5;
+
+/// One user-visible action the async host must perform against the runtime.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    /// Run a turn with the given prompt on the current runner/session.
+    SendPrompt(String),
+    /// Call `runner.cancel()` for the active turn.
+    CancelTurn,
+    /// Leave the TUI (idle double-tap Esc / Ctrl+C).
+    Quit,
+    /// Apply a mode switch (`runner.set_mode` also persists it).
+    SetMode(AgentMode),
+    /// Create a fresh session and clear the transcript.
+    NewSession,
+    /// Load the session list and open the switcher overlay.
+    OpenSessions,
+    /// Switch to an existing session and load its messages.
+    LoadSession(Uuid),
+    /// Restore the latest snapshot for the current session.
+    Undo,
+    /// Run `runner.compact_now()` for the current session.
+    Compact,
+    /// Rebuild the runtime/runner with another catalog model.
+    SwitchModel(String),
+    /// Answer a permission prompt through `PermissionEngine::respond`.
+    AnswerPermission {
+        /// Request id carried by `PermissionRequested`.
+        request_id: Uuid,
+        /// `Allow`, `AllowAlways` or `Deny`.
+        decision: PermissionDecision,
+    },
+}
+
+/// Visual severity of a transcript notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// Neutral information.
+    Info,
+    /// Completed action / successful turn.
+    Success,
+    /// Non-fatal warning or cancellation.
+    Warning,
+    /// Error.
+    Error,
+}
+
+/// Lifecycle of one tool card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolStatus {
+    /// Tool call started, waiting for completion.
+    Running,
+    /// Tool call completed without an error.
+    Completed,
+    /// Tool call completed with `is_error = true`.
+    Error,
+}
+
+/// One collapsible tool-call card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCard {
+    /// Provider tool-call id.
+    pub call_id: String,
+    /// Tool name (`read`, `edit`, `bash`, ...).
+    pub name: String,
+    /// Raw JSON arguments as emitted in `ToolCallStarted`.
+    pub arguments: Value,
+    /// Current lifecycle status.
+    pub status: ToolStatus,
+    /// Latest `ToolCallProgress` text (cleared on completion).
+    pub progress: String,
+    /// Final tool output (or partial progress text when running).
+    pub output: String,
+    /// Optional unified diff emitted by mutating tools.
+    pub diff: Option<String>,
+    /// Whether the tool reported an error.
+    pub is_error: bool,
+    /// Whether the tool output was truncated by the runtime.
+    pub truncated: bool,
+    /// Whether the card body is currently expanded.
+    pub expanded: bool,
+    /// Wall-clock duration measured from `ToolCallStarted` to completion.
+    pub duration_ms: Option<u64>,
+    /// Local receipt time of `ToolCallStarted` (for the running spinner).
+    pub started_at: Option<Instant>,
+}
+
+impl ToolCard {
+    /// Build a running card for a `ToolCallStarted` event.
+    pub fn new(call_id: impl Into<String>, name: impl Into<String>, arguments: Value) -> Self {
+        Self {
+            call_id: call_id.into(),
+            name: name.into(),
+            arguments,
+            status: ToolStatus::Running,
+            progress: String::new(),
+            output: String::new(),
+            diff: None,
+            is_error: false,
+            truncated: false,
+            expanded: false,
+            duration_ms: None,
+            started_at: None,
+        }
+    }
+
+    /// One-line argument summary shown next to the tool name.
+    pub fn arguments_summary(&self) -> String {
+        match &self.arguments {
+            Value::Null => String::new(),
+            other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_owned()),
+        }
+    }
+
+    /// Elapsed milliseconds since the call started, or the recorded duration.
+    pub fn elapsed_ms(&self, now: Instant) -> Option<u64> {
+        self.duration_ms.or_else(|| {
+            self.started_at.map(|started| {
+                u64::try_from(now.saturating_duration_since(started).as_millis())
+                    .unwrap_or(u64::MAX)
+            })
+        })
+    }
+}
+
+/// One entry of the scrollable transcript.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TranscriptEntry {
+    /// A prompt sent by the user.
+    User {
+        /// Prompt text as submitted.
+        text: String,
+    },
+    /// Assistant Markdown (streamed or loaded from history).
+    Assistant {
+        /// Provider message id the deltas belong to.
+        message_id: Uuid,
+        /// Accumulated Markdown text.
+        text: String,
+    },
+    /// Extended-thinking / reasoning block for a message.
+    Reasoning {
+        /// Provider message id the deltas belong to.
+        message_id: Uuid,
+        /// Accumulated reasoning text.
+        text: String,
+    },
+    /// Collapsible tool card.
+    Tool(Box<ToolCard>),
+    /// Inline notice (errors, cancellation, undo outcome, ...).
+    Notice {
+        /// Severity / icon.
+        kind: NoticeKind,
+        /// Notice text.
+        text: String,
+    },
+    /// A context-compaction summary block.
+    Compaction {
+        /// Summary text emitted by `ContextCompacted`.
+        summary: String,
+    },
+}
+
+/// Accumulated token usage and cost, summed from `StepFinished` events and
+/// persisted `StepMeta` parts when a session is loaded.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TokenTotals {
+    /// Non-cached input tokens.
+    pub input_tokens: u64,
+    /// Output tokens (including reasoning where the provider reports it).
+    pub output_tokens: u64,
+    /// Cache-read input tokens.
+    pub cache_read_tokens: u64,
+    /// Cache-write input tokens.
+    pub cache_write_tokens: u64,
+    /// Summed cost in USD.
+    pub cost_usd: f64,
+    /// Number of provider steps observed.
+    pub steps: u32,
+}
+
+impl TokenTotals {
+    /// Add one step's usage and reported cost.
+    pub fn add_usage(&mut self, usage: &TokenUsage, cost_usd: f64) {
+        self.input_tokens = self
+            .input_tokens
+            .saturating_add(u64::from(usage.input_tokens));
+        self.output_tokens = self
+            .output_tokens
+            .saturating_add(u64::from(usage.output_tokens));
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(u64::from(usage.cache_read_tokens));
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(u64::from(usage.cache_write_tokens));
+        self.cost_usd += cost_usd;
+        self.steps = self.steps.saturating_add(1);
+    }
+
+    /// Fold one persisted `MessagePart::StepMeta` into the totals.
+    pub fn add_step_meta(&mut self, part: &MessagePart) {
+        if let MessagePart::StepMeta {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            cost_usd,
+            ..
+        } = part
+        {
+            let usage = TokenUsage {
+                input_tokens: *input_tokens,
+                output_tokens: *output_tokens,
+                cache_read_tokens: *cache_read_tokens,
+                cache_write_tokens: *cache_write_tokens,
+            };
+            self.add_usage(&usage, *cost_usd);
+        }
+    }
+
+    /// Token count shown in the status rail (`input + output`).
+    pub fn tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+}
+
+/// Format a token count compactly (`999`, `1.2k`, `3.4M`).
+pub fn format_tokens(tokens: u64) -> String {
+    if tokens < 1_000 {
+        tokens.to_string()
+    } else if tokens < 1_000_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    }
+}
+
+/// Multi-line prompt composer with cursor and prompt history.
+#[derive(Debug, Clone, Default)]
+pub struct Composer {
+    chars: Vec<char>,
+    cursor: usize,
+    history: Vec<String>,
+    history_pos: Option<usize>,
+    draft: String,
+}
+
+impl Composer {
+    /// Current text.
+    pub fn text(&self) -> String {
+        self.chars.iter().collect()
+    }
+
+    /// Raw characters (used by the renderer for cursor layout).
+    pub fn chars(&self) -> &[char] {
+        &self.chars
+    }
+
+    /// Cursor position as a char index into [`Composer::chars`].
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// Whether the composer is empty.
+    pub fn is_empty(&self) -> bool {
+        self.chars.is_empty()
+    }
+
+    /// Replace the whole text and put the cursor at the end.
+    pub fn set_text(&mut self, text: &str) {
+        self.chars = text.chars().collect();
+        self.cursor = self.chars.len();
+        self.history_pos = None;
+    }
+
+    /// Clear the text, draft and history cursor (history itself is kept).
+    pub fn clear(&mut self) {
+        self.chars.clear();
+        self.cursor = 0;
+        self.history_pos = None;
+        self.draft.clear();
+    }
+
+    /// Insert one character at the cursor.
+    pub fn insert_char(&mut self, ch: char) {
+        self.chars.insert(self.cursor, ch);
+        self.cursor += 1;
+        self.history_pos = None;
+    }
+
+    /// Insert a string at the cursor.
+    pub fn insert_str(&mut self, text: &str) {
+        let inserted: Vec<char> = text.chars().collect();
+        let count = inserted.len();
+        self.chars.splice(self.cursor..self.cursor, inserted);
+        self.cursor += count;
+        self.history_pos = None;
+    }
+
+    /// Delete the character before the cursor; returns whether anything changed.
+    pub fn backspace(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        self.cursor -= 1;
+        self.chars.remove(self.cursor);
+        self.history_pos = None;
+        true
+    }
+
+    /// Delete the character at the cursor; returns whether anything changed.
+    pub fn delete(&mut self) -> bool {
+        if self.cursor >= self.chars.len() {
+            return false;
+        }
+        self.chars.remove(self.cursor);
+        self.history_pos = None;
+        true
+    }
+
+    /// Move the cursor one character left.
+    pub fn move_left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    /// Move the cursor one character right.
+    pub fn move_right(&mut self) {
+        if self.cursor < self.chars.len() {
+            self.cursor += 1;
+        }
+    }
+
+    /// Move the cursor to the start of the current line.
+    pub fn home(&mut self) {
+        self.cursor = self.chars[..self.cursor]
+            .iter()
+            .rposition(|&ch| ch == '\n')
+            .map_or(0, |index| index + 1);
+    }
+
+    /// Move the cursor to the end of the current line.
+    pub fn end(&mut self) {
+        self.cursor = self.chars[self.cursor..]
+            .iter()
+            .position(|&ch| ch == '\n')
+            .map_or(self.chars.len(), |index| self.cursor + index);
+    }
+
+    /// Replace a char range with `replacement`, placing the cursor after it.
+    pub fn replace_token(&mut self, start: usize, end: usize, replacement: &str) {
+        let len = self.chars.len();
+        let start = start.min(len);
+        let end = end.min(len).max(start);
+        let inserted: Vec<char> = replacement.chars().collect();
+        let count = inserted.len();
+        self.chars.splice(start..end, inserted);
+        self.cursor = start + count;
+        self.history_pos = None;
+    }
+
+    /// Take the trimmed prompt out of the composer, recording it in history.
+    /// Returns `None` when the composer is blank.
+    pub fn take_prompt(&mut self) -> Option<String> {
+        let raw = self.text();
+        let prompt = raw.trim().to_owned();
+        if prompt.is_empty() {
+            return None;
+        }
+        if self.history.last().map(String::as_str) != Some(prompt.as_str()) {
+            self.history.push(prompt.clone());
+        }
+        self.clear();
+        Some(prompt)
+    }
+
+    /// Previous history entry, preserving the in-progress draft.
+    pub fn history_prev(&mut self) -> bool {
+        if self.history.is_empty() {
+            return false;
+        }
+        match self.history_pos {
+            None => {
+                self.draft = self.text();
+                let position = self.history.len() - 1;
+                self.history_pos = Some(position);
+                self.chars = self.history[position].chars().collect();
+                self.cursor = self.chars.len();
+                true
+            }
+            Some(position) if position > 0 => {
+                let next = position - 1;
+                self.history_pos = Some(next);
+                self.chars = self.history[next].chars().collect();
+                self.cursor = self.chars.len();
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    /// Next history entry; past the newest entry restores the saved draft.
+    pub fn history_next(&mut self) -> bool {
+        let Some(position) = self.history_pos else {
+            return false;
+        };
+        if position + 1 < self.history.len() {
+            let next = position + 1;
+            self.history_pos = Some(next);
+            self.chars = self.history[next].chars().collect();
+            self.cursor = self.chars.len();
+        } else {
+            self.history_pos = None;
+            self.chars = self.draft.chars().collect();
+            self.cursor = self.chars.len();
+        }
+        true
+    }
+
+    /// Prompt history (oldest first).
+    pub fn history(&self) -> &[String] {
+        &self.history
+    }
+}
+
+/// Pending permission prompt presented as a centered modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionModal {
+    /// Request to present and answer.
+    pub request: PermissionRequest,
+    /// Set once the user chose an answer; further keys are ignored until the
+    /// engine's `PermissionResolved` event closes the modal.
+    pub answered: Option<PermissionDecision>,
+}
+
+/// Popup / overlay currently shown above the composer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Overlay {
+    /// No popup.
+    None,
+    /// Slash-command palette filtered by `query`.
+    Slash {
+        /// Text typed after the leading `/`.
+        query: String,
+        /// Selected index into `matches`.
+        selected: usize,
+        /// Indices into [`AppState::commands`].
+        matches: Vec<usize>,
+    },
+    /// `@file` fuzzy completion popup.
+    Files {
+        /// Text typed after `@`.
+        query: String,
+        /// Selected index into `matches`.
+        selected: usize,
+        /// Ranked workspace files.
+        matches: Vec<FileMatch>,
+        /// Char index in the composer where the `@token` starts.
+        token_start: usize,
+    },
+    /// Model picker listing [`AppState::catalog_models`].
+    Model {
+        /// Selected index into `catalog_models`.
+        selected: usize,
+    },
+    /// Session switcher listing persisted sessions, newest first.
+    Sessions {
+        /// Sessions loaded from the repository.
+        sessions: Vec<SessionRecord>,
+        /// Selected index into `sessions`.
+        selected: usize,
+    },
+    /// Full keymap + slash command help.
+    Help,
+}
+
+impl Overlay {
+    /// Whether no overlay is open.
+    pub fn is_none(&self) -> bool {
+        matches!(self, Overlay::None)
+    }
+
+    /// Whether this overlay is a completion popup driven by composer text
+    /// (as opposed to a modal picker).
+    pub fn is_completion(&self) -> bool {
+        matches!(self, Overlay::Slash { .. } | Overlay::Files { .. })
+    }
+
+    /// Whether this overlay consumes all keys (modal picker / help).
+    pub fn is_modal(&self) -> bool {
+        matches!(
+            self,
+            Overlay::Model { .. } | Overlay::Sessions { .. } | Overlay::Help
+        )
+    }
+}
+
+/// Complete TUI state (transcript, composer, overlays, modal, status).
+#[derive(Debug)]
+pub struct AppState {
+    /// Workspace root the session operates in.
+    pub workspace_root: PathBuf,
+    /// Workspace directory name shown in the status rail.
+    pub workspace_name: String,
+    /// Active session id (`None` only before the host attaches a session).
+    pub session_id: Option<Uuid>,
+    /// Session title (empty until the runner names it).
+    pub session_title: String,
+    /// Live agent mode for the active runner.
+    pub mode: AgentMode,
+    /// Active model catalog id.
+    pub model_id: String,
+    /// All catalog models offered by the `/model` picker.
+    pub catalog_models: Vec<ModelSpec>,
+    /// Slash-command palette (built-ins + loaded custom commands).
+    pub commands: Vec<SlashCommand>,
+    /// Workspace files indexed for `@file` completion.
+    pub workspace_files: Vec<String>,
+    /// Summed token usage and cost for the active session.
+    pub tokens: TokenTotals,
+    /// Whether a turn (or explicit compaction) is running.
+    pub busy: bool,
+    /// Whether cancellation was requested for the running turn.
+    pub cancelling: bool,
+    /// Animation tick (spinner frame) incremented by the host.
+    pub tick: u64,
+    /// Exit code derived from the last completed turn.
+    pub last_exit_code: i32,
+    /// Last error message shown inline, if any.
+    pub last_error: Option<String>,
+    /// Why the last turn stopped.
+    pub last_stop: Option<TurnStopReason>,
+    /// Whether the `TurnFinished` event for the current turn was observed.
+    pub turn_finished_seen: bool,
+    /// Scrollable transcript entries.
+    pub transcript: Vec<TranscriptEntry>,
+    /// Whether the transcript sticks to the latest line.
+    pub follow_latest: bool,
+    /// Lines scrolled above the latest line when `follow_latest` is false.
+    pub scroll_back: usize,
+    /// Selected tool-card ordinal, if any.
+    pub selected_tool: Option<usize>,
+    /// Active popup/overlay.
+    pub overlay: Overlay,
+    /// Permission modal currently shown.
+    pub pending_permission: Option<PermissionModal>,
+    /// Permission requests queued behind the modal (engine is FIFO; normally empty).
+    pub permission_backlog: VecDeque<PermissionRequest>,
+    /// Latest todo list from `TodoListUpdated`.
+    pub todos: Vec<TodoItem>,
+    /// Diagnostic counts per normalized path from `DiagnosticsUpdated`.
+    pub diagnostics: BTreeMap<String, usize>,
+    /// Multi-line prompt composer.
+    pub composer: Composer,
+    /// First press time of an idle Esc / Ctrl+C double-tap.
+    pub last_interrupt_at: Option<Instant>,
+    /// Whether the next Esc / Ctrl+C press quits.
+    pub quit_armed: bool,
+    /// Message id of the assistant text currently being streamed.
+    pub stream_assistant: Option<Uuid>,
+    /// Message id of the reasoning block currently being streamed.
+    pub stream_reasoning: Option<Uuid>,
+}
+
+impl AppState {
+    /// Create empty state for a workspace with the built-in slash palette.
+    pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
+        let workspace_root = workspace_root.into();
+        let workspace_name = workspace_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| workspace_root.display().to_string());
+        Self {
+            workspace_root,
+            workspace_name,
+            session_id: None,
+            session_title: String::new(),
+            mode: AgentMode::Build,
+            model_id: String::new(),
+            catalog_models: Vec::new(),
+            commands: builtin_commands(),
+            workspace_files: Vec::new(),
+            tokens: TokenTotals::default(),
+            busy: false,
+            cancelling: false,
+            tick: 0,
+            last_exit_code: 0,
+            last_error: None,
+            last_stop: None,
+            turn_finished_seen: true,
+            transcript: Vec::new(),
+            follow_latest: true,
+            scroll_back: 0,
+            selected_tool: None,
+            overlay: Overlay::None,
+            pending_permission: None,
+            permission_backlog: VecDeque::new(),
+            todos: Vec::new(),
+            diagnostics: BTreeMap::new(),
+            composer: Composer::default(),
+            last_interrupt_at: None,
+            quit_armed: false,
+            stream_assistant: None,
+            stream_reasoning: None,
+        }
+    }
+
+    /// Set the initial mode.
+    pub fn with_mode(mut self, mode: AgentMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Set the active model id.
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model_id = model.into();
+        self
+    }
+
+    /// Set the catalog models offered by the model picker.
+    pub fn with_catalog(mut self, models: Vec<ModelSpec>) -> Self {
+        self.catalog_models = models;
+        self
+    }
+
+    /// Replace the slash-command palette.
+    pub fn with_commands(mut self, commands: Vec<SlashCommand>) -> Self {
+        self.commands = commands;
+        self
+    }
+
+    /// Set the workspace files indexed for `@file` completion.
+    pub fn with_workspace_files(mut self, files: Vec<String>) -> Self {
+        self.workspace_files = files;
+        self
+    }
+
+    /// Set the active mode and return the effect the host must apply.
+    pub fn set_mode(&mut self, mode: AgentMode) -> Vec<Effect> {
+        if self.mode == mode {
+            return Vec::new();
+        }
+        self.mode = mode;
+        vec![Effect::SetMode(mode)]
+    }
+
+    /// Toggle BUILD <-> PLAN (EXPLORE falls back to BUILD).
+    pub fn toggle_mode(&mut self) -> Vec<Effect> {
+        let next = match self.mode {
+            AgentMode::Build => AgentMode::Plan,
+            AgentMode::Plan => AgentMode::Build,
+            AgentMode::Explore => AgentMode::Build,
+        };
+        self.set_mode(next)
+    }
+
+    /// Record the active model after a successful runtime rebuild.
+    pub fn set_model(&mut self, model_id: &str) {
+        self.model_id = model_id.to_owned();
+    }
+
+    /// Reset per-session state and load `messages` into the transcript.
+    ///
+    /// Used for startup, `/clear`, Ctrl+N and Ctrl+L session switches. The
+    /// prompt history survives session switches; the composer draft does not.
+    pub fn begin_session(&mut self, session: &SessionRecord, messages: &[Message]) {
+        self.session_id = Some(session.id);
+        self.session_title = session.title.clone();
+        self.mode = session.mode;
+        self.transcript.clear();
+        self.tokens = TokenTotals::default();
+        self.busy = false;
+        self.cancelling = false;
+        self.last_error = None;
+        self.last_stop = None;
+        self.turn_finished_seen = true;
+        self.follow_latest = true;
+        self.scroll_back = 0;
+        self.selected_tool = None;
+        self.overlay = Overlay::None;
+        self.pending_permission = None;
+        self.permission_backlog.clear();
+        self.todos.clear();
+        self.diagnostics.clear();
+        self.stream_assistant = None;
+        self.stream_reasoning = None;
+        self.last_interrupt_at = None;
+        self.quit_armed = false;
+        self.composer.clear();
+        self.load_messages(messages);
+    }
+
+    /// Rebuild transcript entries, tool cards and token totals from persisted
+    /// messages (session switch / initial history load).
+    pub fn load_messages(&mut self, messages: &[Message]) {
+        let mut results: HashMap<String, (String, String, bool, bool)> = HashMap::new();
+        for message in messages {
+            for part in &message.parts {
+                if let MessagePart::ToolResult {
+                    call_id,
+                    name,
+                    output,
+                    is_error,
+                    truncated,
+                } = part
+                {
+                    results.insert(
+                        call_id.clone(),
+                        (name.clone(), output.clone(), *is_error, *truncated),
+                    );
+                }
+            }
+        }
+        let mut seen_calls: HashSet<String> = HashSet::new();
+        for message in messages {
+            match message.role {
+                Role::User => {
+                    for part in &message.parts {
+                        match part {
+                            MessagePart::Text { text } => {
+                                if !text.is_empty() {
+                                    self.transcript
+                                        .push(TranscriptEntry::User { text: text.clone() });
+                                }
+                            }
+                            MessagePart::Compaction { summary, .. } => {
+                                self.transcript.push(TranscriptEntry::Compaction {
+                                    summary: summary.clone(),
+                                });
+                            }
+                            MessagePart::StepMeta { .. } => self.tokens.add_step_meta(part),
+                            _ => {}
+                        }
+                    }
+                }
+                Role::Assistant => {
+                    for part in &message.parts {
+                        match part {
+                            MessagePart::Text { text } => {
+                                push_or_append_text(&mut self.transcript, message.id, text)
+                            }
+                            MessagePart::Reasoning { text, .. } => {
+                                push_or_append_reasoning(&mut self.transcript, message.id, text)
+                            }
+                            MessagePart::ToolCall {
+                                call_id,
+                                name,
+                                arguments,
+                            } => {
+                                seen_calls.insert(call_id.clone());
+                                let mut card =
+                                    ToolCard::new(call_id.clone(), name.clone(), arguments.clone());
+                                if let Some((_, output, is_error, truncated)) = results.get(call_id)
+                                {
+                                    card.status = if *is_error {
+                                        ToolStatus::Error
+                                    } else {
+                                        ToolStatus::Completed
+                                    };
+                                    card.output = output.clone();
+                                    card.is_error = *is_error;
+                                    card.truncated = *truncated;
+                                    card.expanded = *is_error;
+                                }
+                                self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
+                            }
+                            MessagePart::ToolResult {
+                                call_id,
+                                name,
+                                output,
+                                is_error,
+                                truncated,
+                            } => {
+                                if !seen_calls.contains(call_id) {
+                                    let mut card =
+                                        ToolCard::new(call_id.clone(), name.clone(), Value::Null);
+                                    card.status = if *is_error {
+                                        ToolStatus::Error
+                                    } else {
+                                        ToolStatus::Completed
+                                    };
+                                    card.output = output.clone();
+                                    card.is_error = *is_error;
+                                    card.truncated = *truncated;
+                                    card.expanded = *is_error;
+                                    self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
+                                }
+                            }
+                            MessagePart::Compaction { summary, .. } => {
+                                self.transcript.push(TranscriptEntry::Compaction {
+                                    summary: summary.clone(),
+                                });
+                            }
+                            MessagePart::StepMeta { .. } => self.tokens.add_step_meta(part),
+                        }
+                    }
+                }
+                Role::Tool => {
+                    for part in &message.parts {
+                        if let MessagePart::StepMeta { .. } = part {
+                            self.tokens.add_step_meta(part);
+                        }
+                    }
+                }
+                Role::System => {}
+            }
+        }
+        self.stream_assistant = None;
+        self.stream_reasoning = None;
+        self.selected_tool = None;
+        self.follow_latest = true;
+        self.scroll_back = 0;
+    }
+
+    /// Fold one [`AgentEvent`] into the state.
+    ///
+    /// Events whose session id differs from the active session are ignored so
+    /// a cancelled background turn can never leak into a newly selected
+    /// session. Events without a session id (`PermissionResolved`, global
+    /// `Error`) are always considered.
+    pub fn apply_event(&mut self, event: &AgentEvent) {
+        if let (Some(current), Some(event_session)) = (self.session_id, event_session(event)) {
+            if current != event_session {
+                return;
+            }
+        }
+        match event {
+            AgentEvent::SessionCreated {
+                session_id,
+                title,
+                mode,
+                model_id,
+                ..
+            } => {
+                if self.session_id.is_none() {
+                    self.session_id = Some(*session_id);
+                    if !title.is_empty() {
+                        self.session_title = title.clone();
+                    }
+                    self.mode = *mode;
+                    if !model_id.is_empty() {
+                        self.model_id = model_id.clone();
+                    }
+                }
+            }
+            AgentEvent::SessionUpdated { title, .. } => {
+                if let Some(title) = title {
+                    if !title.trim().is_empty() {
+                        self.session_title = title.clone();
+                    }
+                }
+            }
+            AgentEvent::TextDelta {
+                message_id, delta, ..
+            } => {
+                self.stream_reasoning = None;
+                self.stream_assistant = Some(*message_id);
+                push_or_append_text(&mut self.transcript, *message_id, delta);
+            }
+            AgentEvent::ReasoningDelta {
+                message_id, delta, ..
+            } => {
+                self.stream_assistant = None;
+                self.stream_reasoning = Some(*message_id);
+                push_or_append_reasoning(&mut self.transcript, *message_id, delta);
+            }
+            AgentEvent::ToolCallStarted {
+                call_id,
+                name,
+                arguments,
+                ..
+            } => {
+                self.stream_assistant = None;
+                self.stream_reasoning = None;
+                let mut card = ToolCard::new(call_id.clone(), name.clone(), arguments.clone());
+                card.started_at = Some(Instant::now());
+                self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
+            }
+            AgentEvent::ToolCallProgress { call_id, delta, .. } => {
+                if let Some(card) = self.tool_card_mut(call_id) {
+                    if card.status == ToolStatus::Running {
+                        card.progress.push_str(delta);
+                    }
+                }
+            }
+            AgentEvent::ToolCallCompleted {
+                call_id,
+                name,
+                output,
+                is_error,
+                truncated,
+                diff,
+                ..
+            } => {
+                if self.tool_card_mut(call_id).is_none() {
+                    self.transcript
+                        .push(TranscriptEntry::Tool(Box::new(ToolCard::new(
+                            call_id.clone(),
+                            name.clone(),
+                            Value::Null,
+                        ))));
+                }
+                let now = Instant::now();
+                if let Some(card) = self.tool_card_mut(call_id) {
+                    card.name = name.clone();
+                    card.status = if *is_error {
+                        ToolStatus::Error
+                    } else {
+                        ToolStatus::Completed
+                    };
+                    card.output = output.clone();
+                    card.diff = diff.clone();
+                    card.is_error = *is_error;
+                    card.truncated = *truncated;
+                    card.expanded = *is_error || diff.is_some();
+                    card.progress.clear();
+                    card.duration_ms = card.started_at.map(|started| {
+                        u64::try_from(now.saturating_duration_since(started).as_millis())
+                            .unwrap_or(u64::MAX)
+                    });
+                }
+            }
+            AgentEvent::PermissionRequested { request } => {
+                if self.pending_permission.is_none() {
+                    self.pending_permission = Some(PermissionModal {
+                        request: request.clone(),
+                        answered: None,
+                    });
+                } else {
+                    self.permission_backlog.push_back(request.clone());
+                }
+            }
+            AgentEvent::PermissionResolved { request_id, .. } => {
+                let matches_pending = self
+                    .pending_permission
+                    .as_ref()
+                    .is_some_and(|modal| modal.request.id == *request_id);
+                if matches_pending {
+                    self.pending_permission = None;
+                    self.promote_permission_backlog();
+                } else if let Some(position) = self
+                    .permission_backlog
+                    .iter()
+                    .position(|queued| queued.id == *request_id)
+                {
+                    self.permission_backlog.remove(position);
+                }
+            }
+            AgentEvent::DiagnosticsUpdated {
+                path, diagnostics, ..
+            } => {
+                self.diagnostics.insert(path.clone(), diagnostics.len());
+            }
+            AgentEvent::ContextCompacted { summary, .. } => {
+                self.transcript.push(TranscriptEntry::Compaction {
+                    summary: summary.clone(),
+                });
+                self.stream_assistant = None;
+                self.stream_reasoning = None;
+            }
+            AgentEvent::TodoListUpdated { todos, .. } => {
+                self.todos = todos.clone();
+            }
+            AgentEvent::StepFinished {
+                usage, cost_usd, ..
+            } => {
+                self.tokens.add_usage(usage, *cost_usd);
+            }
+            AgentEvent::TurnFinished { steps, reason, .. } => {
+                self.busy = false;
+                self.cancelling = false;
+                self.turn_finished_seen = true;
+                self.last_stop = Some(*reason);
+                self.stream_assistant = None;
+                self.stream_reasoning = None;
+                match reason {
+                    TurnStopReason::Completed => {
+                        let noun = if *steps == 1 { "step" } else { "steps" };
+                        self.push_notice(
+                            NoticeKind::Success,
+                            format!("Turn complete · {} {noun}", steps),
+                        );
+                    }
+                    TurnStopReason::MaxSteps => {
+                        self.push_notice(
+                            NoticeKind::Warning,
+                            format!("Stopped at the step limit after {} steps", steps),
+                        );
+                    }
+                    TurnStopReason::Cancelled => {
+                        self.push_notice(
+                            NoticeKind::Warning,
+                            "Turn cancelled — partial transcript kept",
+                        );
+                    }
+                    TurnStopReason::Error => {
+                        let already_reported = matches!(
+                            self.transcript.last(),
+                            Some(TranscriptEntry::Notice {
+                                kind: NoticeKind::Error,
+                                ..
+                            })
+                        );
+                        if !already_reported {
+                            self.push_notice(
+                                NoticeKind::Error,
+                                "Turn ended with an error — see the transcript above",
+                            );
+                        }
+                    }
+                }
+            }
+            AgentEvent::Error { message, fatal, .. } => {
+                self.last_error = Some(message.clone());
+                let text = if *fatal {
+                    format!("Error: {message}")
+                } else {
+                    format!("Warning: {message}")
+                };
+                let kind = if *fatal {
+                    NoticeKind::Error
+                } else {
+                    NoticeKind::Warning
+                };
+                self.push_notice(kind, text);
+            }
+        }
+    }
+
+    /// Append an inline notice to the transcript.
+    pub fn push_notice(&mut self, kind: NoticeKind, text: impl Into<String>) {
+        self.transcript.push(TranscriptEntry::Notice {
+            kind,
+            text: text.into(),
+        });
+    }
+
+    /// Whether an error notice was appended at or after `mark`.
+    pub fn has_error_notice_since(&self, mark: usize) -> bool {
+        self.transcript
+            .iter()
+            .skip(mark.min(self.transcript.len()))
+            .any(|entry| {
+                matches!(
+                    entry,
+                    TranscriptEntry::Notice {
+                        kind: NoticeKind::Error,
+                        ..
+                    }
+                )
+            })
+    }
+
+    /// Synthetic completion used when the turn task finished but its
+    /// `TurnFinished` event was not observed (for example after a lagged bus).
+    pub fn finish_turn_from_outcome(&mut self, outcome: &opencode_core::agent::TurnOutcome) {
+        let event = AgentEvent::TurnFinished {
+            session_id: outcome.session_id,
+            steps: outcome.steps,
+            reason: outcome.reason,
+        };
+        self.apply_event(&event);
+    }
+
+    /// Finish the active turn after a fatal `AgentError` that came back from
+    /// the runner without a `TurnFinished` event.
+    pub fn finish_turn_with_error(&mut self, message: &str) {
+        self.busy = false;
+        self.cancelling = false;
+        self.turn_finished_seen = true;
+        self.stream_assistant = None;
+        self.stream_reasoning = None;
+        self.last_stop = Some(TurnStopReason::Error);
+        self.last_error = Some(message.to_owned());
+        self.push_notice(NoticeKind::Error, format!("Turn failed: {message}"));
+    }
+
+    /// Enter the busy state for an explicit `/compact` run.
+    pub fn begin_compaction(&mut self) -> bool {
+        if self.busy {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Cannot compact while a turn is running",
+            );
+            return false;
+        }
+        self.busy = true;
+        self.cancelling = false;
+        self.last_stop = None;
+        self.turn_finished_seen = false;
+        self.push_notice(NoticeKind::Info, "Compacting context…");
+        true
+    }
+
+    /// Clear the modal after `PermissionEngine::respond` reported that the
+    /// request was no longer active, so the UI cannot get stuck.
+    pub fn permission_response_lost(&mut self, request_id: Uuid) {
+        let matches_pending = self
+            .pending_permission
+            .as_ref()
+            .is_some_and(|modal| modal.request.id == request_id);
+        if matches_pending {
+            self.pending_permission = None;
+            self.promote_permission_backlog();
+            self.push_notice(
+                NoticeKind::Warning,
+                "That permission prompt was already resolved; nothing to answer.",
+            );
+        }
+    }
+
+    fn promote_permission_backlog(&mut self) {
+        if self.pending_permission.is_none() {
+            if let Some(next) = self.permission_backlog.pop_front() {
+                self.pending_permission = Some(PermissionModal {
+                    request: next,
+                    answered: None,
+                });
+            }
+        }
+    }
+
+    /// Count of tool cards in the transcript.
+    pub fn tool_count(&self) -> usize {
+        self.transcript
+            .iter()
+            .filter(|entry| matches!(entry, TranscriptEntry::Tool(_)))
+            .count()
+    }
+
+    fn tool_card_mut(&mut self, call_id: &str) -> Option<&mut ToolCard> {
+        self.transcript
+            .iter_mut()
+            .rev()
+            .find_map(|entry| match entry {
+                TranscriptEntry::Tool(card) if card.call_id == call_id => Some(card.as_mut()),
+                _ => None,
+            })
+    }
+
+    /// Borrow the tool card with the given ordinal (transcript order).
+    pub fn tool_card(&self, ordinal: usize) -> Option<&ToolCard> {
+        self.transcript
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::Tool(card) => Some(card.as_ref()),
+                _ => None,
+            })
+            .nth(ordinal)
+    }
+
+    fn tool_card_at_mut(&mut self, ordinal: usize) -> Option<&mut ToolCard> {
+        self.transcript
+            .iter_mut()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::Tool(card) => Some(card.as_mut()),
+                _ => None,
+            })
+            .nth(ordinal)
+    }
+
+    /// Toggle the expanded state of a tool card and select it.
+    pub fn toggle_tool_card(&mut self, ordinal: usize) -> bool {
+        let Some(card) = self.tool_card_at_mut(ordinal) else {
+            return false;
+        };
+        card.expanded = !card.expanded;
+        self.selected_tool = Some(ordinal);
+        true
+    }
+
+    /// Toggle the newest tool card (the `t` shortcut).
+    pub fn toggle_latest_tool(&mut self) -> bool {
+        let count = self.tool_count();
+        if count == 0 {
+            return false;
+        }
+        self.toggle_tool_card(count - 1)
+    }
+
+    /// Select the previous (older) tool card, wrapping to the newest from none.
+    pub fn select_prev_tool(&mut self) {
+        let count = self.tool_count();
+        if count == 0 {
+            self.selected_tool = None;
+            return;
+        }
+        let next = match self.selected_tool {
+            None => count - 1,
+            Some(index) => index.saturating_sub(1).min(count - 1),
+        };
+        self.selected_tool = Some(next);
+    }
+
+    /// Select the next (newer) tool card, stopping at the newest.
+    pub fn select_next_tool(&mut self) {
+        let count = self.tool_count();
+        if count == 0 {
+            self.selected_tool = None;
+            return;
+        }
+        let next = match self.selected_tool {
+            None => count - 1,
+            Some(index) => (index + 1).min(count - 1),
+        };
+        self.selected_tool = Some(next);
+    }
+
+    /// Scroll the transcript up by `lines`, disabling follow-latest.
+    pub fn scroll_up(&mut self, lines: usize) {
+        self.follow_latest = false;
+        self.scroll_back = self.scroll_back.saturating_add(lines);
+        self.selected_tool = None;
+    }
+
+    /// Scroll the transcript down by `lines`, re-enabling follow-latest at the bottom.
+    pub fn scroll_down(&mut self, lines: usize) {
+        self.scroll_back = self.scroll_back.saturating_sub(lines);
+        self.selected_tool = None;
+        if self.scroll_back == 0 {
+            self.follow_latest = true;
+        }
+    }
+
+    /// Page up by [`PAGE_LINES`].
+    pub fn scroll_page_up(&mut self) {
+        self.scroll_up(PAGE_LINES);
+    }
+
+    /// Page down by [`PAGE_LINES`].
+    pub fn scroll_page_down(&mut self) {
+        self.scroll_down(PAGE_LINES);
+    }
+
+    /// Re-enable follow-latest and jump to the bottom.
+    pub fn follow_latest(&mut self) {
+        self.follow_latest = true;
+        self.scroll_back = 0;
+    }
+
+    /// Open the model picker (from `/model`).
+    pub fn open_models(&mut self) {
+        self.reset_interrupt();
+        if self.catalog_models.is_empty() {
+            self.push_notice(
+                NoticeKind::Warning,
+                "No models are available in the loaded catalog",
+            );
+            return;
+        }
+        let selected = self
+            .catalog_models
+            .iter()
+            .position(|model| model.id == self.model_id)
+            .unwrap_or(0);
+        self.overlay = Overlay::Model { selected };
+    }
+
+    /// Open the session switcher with sessions already loaded (newest first).
+    pub fn open_sessions(&mut self, sessions: Vec<SessionRecord>) {
+        self.reset_interrupt();
+        self.overlay = Overlay::Sessions {
+            sessions,
+            selected: 0,
+        };
+    }
+
+    /// Open the help overlay.
+    pub fn open_help(&mut self) {
+        self.reset_interrupt();
+        self.overlay = Overlay::Help;
+    }
+
+    /// Close any popup/overlay and reset the idle double-tap state.
+    pub fn close_overlay(&mut self) {
+        self.overlay = Overlay::None;
+        self.reset_interrupt();
+    }
+
+    /// Clear the idle double-tap state.
+    pub fn reset_interrupt(&mut self) {
+        self.last_interrupt_at = None;
+        self.quit_armed = false;
+    }
+
+    /// Move the selected row of the active popup/picker by `delta` rows,
+    /// wrapping around the ends.
+    pub fn move_overlay_selection(&mut self, delta: isize) {
+        match &mut self.overlay {
+            Overlay::Slash {
+                selected, matches, ..
+            } => {
+                let len = matches.len();
+                *selected = wrap_index(*selected, len, delta);
+            }
+            Overlay::Files {
+                selected, matches, ..
+            } => {
+                let len = matches.len();
+                *selected = wrap_index(*selected, len, delta);
+            }
+            Overlay::Model { selected } => {
+                let len = self.catalog_models.len();
+                *selected = wrap_index(*selected, len, delta);
+            }
+            Overlay::Sessions {
+                selected, sessions, ..
+            } => {
+                let len = sessions.len();
+                *selected = wrap_index(*selected, len, delta);
+            }
+            Overlay::Help | Overlay::None => {}
+        }
+    }
+
+    /// Activate the selected row of the active overlay, returning the effects
+    /// it triggers (running a command, switching model/session, inserting a
+    /// completed file path).
+    pub fn accept_overlay_selection(&mut self) -> Vec<Effect> {
+        let overlay = self.overlay.clone();
+        match overlay {
+            Overlay::Slash {
+                selected, matches, ..
+            } => match matches.get(selected).copied() {
+                Some(command_index) => self.select_slash_command(command_index),
+                None => Vec::new(),
+            },
+            Overlay::Files {
+                selected,
+                matches,
+                token_start,
+                ..
+            } => {
+                let Some(file) = matches.get(selected) else {
+                    return Vec::new();
+                };
+                let replacement = format!("{} ", file.path);
+                let end = self.composer.cursor().min(self.composer.chars().len());
+                self.composer
+                    .replace_token(token_start.min(end), end, &replacement);
+                self.overlay = Overlay::None;
+                Vec::new()
+            }
+            Overlay::Model { selected } => {
+                self.overlay = Overlay::None;
+                self.catalog_models
+                    .get(selected)
+                    .map(|model| Effect::SwitchModel(model.id.clone()))
+                    .into_iter()
+                    .collect()
+            }
+            Overlay::Sessions {
+                sessions, selected, ..
+            } => {
+                self.overlay = Overlay::None;
+                sessions
+                    .get(selected)
+                    .map(|session| Effect::LoadSession(session.id))
+                    .into_iter()
+                    .collect()
+            }
+            Overlay::Help | Overlay::None => Vec::new(),
+        }
+    }
+
+    /// Execute (or load the template of) one slash command by palette index.
+    pub fn select_slash_command(&mut self, command_index: usize) -> Vec<Effect> {
+        let Some(command) = self.commands.get(command_index).cloned() else {
+            return Vec::new();
+        };
+        self.overlay = Overlay::None;
+        match command.kind {
+            SlashCommandKind::Builtin(builtin) => {
+                self.composer.clear();
+                match builtin {
+                    BuiltinCommand::Plan => self.set_mode(AgentMode::Plan),
+                    BuiltinCommand::Build => self.set_mode(AgentMode::Build),
+                    BuiltinCommand::Compact => {
+                        if self.busy {
+                            self.push_notice(
+                                NoticeKind::Warning,
+                                "Cannot compact while a turn is running",
+                            );
+                            Vec::new()
+                        } else {
+                            vec![Effect::Compact]
+                        }
+                    }
+                    BuiltinCommand::Undo => {
+                        if self.busy {
+                            self.push_notice(
+                                NoticeKind::Warning,
+                                "Cannot undo while a turn is running",
+                            );
+                            Vec::new()
+                        } else {
+                            vec![Effect::Undo]
+                        }
+                    }
+                    BuiltinCommand::Clear => vec![Effect::NewSession],
+                    BuiltinCommand::Model => {
+                        self.open_models();
+                        Vec::new()
+                    }
+                    BuiltinCommand::Sessions => vec![Effect::OpenSessions],
+                }
+            }
+            SlashCommandKind::Custom => {
+                if let Some(template) = command.template {
+                    self.composer.set_text(&template);
+                    self.refresh_completion_overlay();
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// Recompute the slash / `@file` completion popup from composer text.
+    ///
+    /// Modal overlays (model picker, session switcher, help) are preserved.
+    /// Called after every composer edit or cursor move.
+    pub fn refresh_completion_overlay(&mut self) {
+        if self.overlay.is_modal() {
+            return;
+        }
+        if let Some((query, matches)) = self.slash_query() {
+            self.overlay = Overlay::Slash {
+                query,
+                selected: 0,
+                matches,
+            };
+            return;
+        }
+        if let Some((token_start, query, matches)) = self.file_query() {
+            self.overlay = Overlay::Files {
+                query,
+                selected: 0,
+                matches,
+                token_start,
+            };
+            return;
+        }
+        self.overlay = Overlay::None;
+    }
+
+    fn slash_query(&self) -> Option<(String, Vec<usize>)> {
+        let chars = self.composer.chars();
+        let cursor = self.composer.cursor().min(chars.len());
+        if cursor == 0 || chars.first() != Some(&'/') {
+            return None;
+        }
+        let prefix = &chars[..cursor];
+        if prefix.iter().any(|ch| ch.is_whitespace()) {
+            return None;
+        }
+        let query: String = prefix[1..].iter().collect();
+        let matches = filter_slash_commands(&self.commands, &query);
+        Some((query, matches))
+    }
+
+    fn file_query(&self) -> Option<(usize, String, Vec<FileMatch>)> {
+        let chars = self.composer.chars();
+        let cursor = self.composer.cursor().min(chars.len());
+        if cursor == 0 {
+            return None;
+        }
+        let mut start = cursor;
+        while start > 0 && !chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        if start >= cursor || chars.get(start) != Some(&'@') {
+            return None;
+        }
+        let query: String = chars[start + 1..cursor].iter().collect();
+        let matches = filter_files(&self.workspace_files, &query, MAX_COMPLETION_ITEMS);
+        Some((start, query, matches))
+    }
+}
+
+fn wrap_index(selected: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let current = selected.min(len - 1);
+    if delta < 0 {
+        let steps = delta.unsigned_abs();
+        (current + len - (steps % len)) % len
+    } else {
+        let steps = usize::try_from(delta).unwrap_or(0);
+        (current + steps % len) % len
+    }
+}
+
+fn push_or_append_text(transcript: &mut Vec<TranscriptEntry>, message_id: Uuid, delta: &str) {
+    if let Some(TranscriptEntry::Assistant {
+        message_id: existing_id,
+        text,
+    }) = transcript.last_mut()
+    {
+        if *existing_id == message_id {
+            text.push_str(delta);
+            return;
+        }
+    }
+    transcript.push(TranscriptEntry::Assistant {
+        message_id,
+        text: delta.to_owned(),
+    });
+}
+
+fn push_or_append_reasoning(transcript: &mut Vec<TranscriptEntry>, message_id: Uuid, delta: &str) {
+    if let Some(TranscriptEntry::Reasoning {
+        message_id: existing_id,
+        text,
+    }) = transcript.last_mut()
+    {
+        if *existing_id == message_id {
+            text.push_str(delta);
+            return;
+        }
+    }
+    transcript.push(TranscriptEntry::Reasoning {
+        message_id,
+        text: delta.to_owned(),
+    });
+}
+
+fn event_session(event: &AgentEvent) -> Option<Uuid> {
+    match event {
+        AgentEvent::SessionCreated { session_id, .. }
+        | AgentEvent::SessionUpdated { session_id, .. }
+        | AgentEvent::TextDelta { session_id, .. }
+        | AgentEvent::ReasoningDelta { session_id, .. }
+        | AgentEvent::ToolCallStarted { session_id, .. }
+        | AgentEvent::ToolCallProgress { session_id, .. }
+        | AgentEvent::ToolCallCompleted { session_id, .. }
+        | AgentEvent::DiagnosticsUpdated { session_id, .. }
+        | AgentEvent::ContextCompacted { session_id, .. }
+        | AgentEvent::TodoListUpdated { session_id, .. }
+        | AgentEvent::StepFinished { session_id, .. }
+        | AgentEvent::TurnFinished { session_id, .. } => Some(*session_id),
+        AgentEvent::PermissionRequested { request } => Some(request.session_id),
+        AgentEvent::PermissionResolved { .. } => None,
+        AgentEvent::Error { session_id, .. } => *session_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opencode_core::permission::PermissionAction;
+
+    fn state_for(session: Uuid) -> AppState {
+        let mut state = AppState::new("/tmp/demo-workspace").with_model("test-model");
+        state.session_id = Some(session);
+        state
+    }
+
+    #[test]
+    fn text_delta_streaming_appends_to_one_assistant_entry() {
+        let session = Uuid::new_v4();
+        let message = Uuid::new_v4();
+        let mut state = state_for(session);
+        state.apply_event(&AgentEvent::TextDelta {
+            session_id: session,
+            message_id: message,
+            delta: "Hello".to_owned(),
+        });
+        state.apply_event(&AgentEvent::TextDelta {
+            session_id: session,
+            message_id: message,
+            delta: ", world".to_owned(),
+        });
+        assert_eq!(state.transcript.len(), 1);
+        match &state.transcript[0] {
+            TranscriptEntry::Assistant { text, .. } => assert_eq!(text, "Hello, world"),
+            other => panic!("expected assistant entry, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reasoning_then_text_produces_separate_ordered_entries() {
+        let session = Uuid::new_v4();
+        let message = Uuid::new_v4();
+        let mut state = state_for(session);
+        state.apply_event(&AgentEvent::ReasoningDelta {
+            session_id: session,
+            message_id: message,
+            delta: "thinking".to_owned(),
+        });
+        state.apply_event(&AgentEvent::TextDelta {
+            session_id: session,
+            message_id: message,
+            delta: "answer".to_owned(),
+        });
+        state.apply_event(&AgentEvent::TextDelta {
+            session_id: session,
+            message_id: message,
+            delta: "!".to_owned(),
+        });
+        assert_eq!(state.transcript.len(), 2);
+        assert!(
+            matches!(&state.transcript[0], TranscriptEntry::Reasoning { text, .. } if text == "thinking")
+        );
+        assert!(
+            matches!(&state.transcript[1], TranscriptEntry::Assistant { text, .. } if text == "answer!")
+        );
+    }
+
+    #[test]
+    fn tool_events_build_and_update_a_tool_card() {
+        let session = Uuid::new_v4();
+        let mut state = state_for(session);
+        state.apply_event(&AgentEvent::ToolCallStarted {
+            session_id: session,
+            message_id: Uuid::new_v4(),
+            call_id: "call-1".to_owned(),
+            name: "edit".to_owned(),
+            arguments: serde_json::json!({"path": "greeting.txt"}),
+        });
+        assert_eq!(state.tool_count(), 1);
+        let card = state.tool_card(0).expect("card");
+        assert_eq!(card.status, ToolStatus::Running);
+        assert!(!card.expanded);
+
+        state.apply_event(&AgentEvent::ToolCallProgress {
+            session_id: session,
+            call_id: "call-1".to_owned(),
+            delta: "working".to_owned(),
+        });
+        state.apply_event(&AgentEvent::ToolCallProgress {
+            session_id: session,
+            call_id: "call-1".to_owned(),
+            delta: "…".to_owned(),
+        });
+        let card = state.tool_card(0).expect("card");
+        assert_eq!(card.progress, "working…");
+
+        state.apply_event(&AgentEvent::ToolCallCompleted {
+            session_id: session,
+            message_id: Uuid::new_v4(),
+            call_id: "call-1".to_owned(),
+            name: "edit".to_owned(),
+            output: "updated greeting.txt".to_owned(),
+            is_error: false,
+            truncated: false,
+            diff: Some("@@ -1 +1 @@\n-old\n+new".to_owned()),
+        });
+        let card = state.tool_card(0).expect("card");
+        assert_eq!(card.status, ToolStatus::Completed);
+        assert!(card.expanded, "diff cards expand by default");
+        assert_eq!(card.output, "updated greeting.txt");
+        assert!(card.diff.is_some());
+        assert!(card.duration_ms.is_some());
+    }
+
+    #[test]
+    fn failed_tool_card_expands_and_marks_error() {
+        let session = Uuid::new_v4();
+        let mut state = state_for(session);
+        state.apply_event(&AgentEvent::ToolCallStarted {
+            session_id: session,
+            message_id: Uuid::new_v4(),
+            call_id: "c".to_owned(),
+            name: "bash".to_owned(),
+            arguments: serde_json::json!({"command": "false"}),
+        });
+        state.apply_event(&AgentEvent::ToolCallCompleted {
+            session_id: session,
+            message_id: Uuid::new_v4(),
+            call_id: "c".to_owned(),
+            name: "bash".to_owned(),
+            output: "exit status 1".to_owned(),
+            is_error: true,
+            truncated: false,
+            diff: None,
+        });
+        let card = state.tool_card(0).expect("card");
+        assert_eq!(card.status, ToolStatus::Error);
+        assert!(card.is_error);
+        assert!(card.expanded);
+    }
+
+    #[test]
+    fn step_finished_accumulates_usage_and_cost() {
+        let session = Uuid::new_v4();
+        let mut state = state_for(session);
+        state.apply_event(&AgentEvent::StepFinished {
+            session_id: session,
+            message_id: Uuid::new_v4(),
+            step: 1,
+            model_id: "test-model".to_owned(),
+            usage: TokenUsage {
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_read_tokens: 5,
+                cache_write_tokens: 3,
+            },
+            cost_usd: 0.0042,
+        });
+        state.apply_event(&AgentEvent::StepFinished {
+            session_id: session,
+            message_id: Uuid::new_v4(),
+            step: 2,
+            model_id: "test-model".to_owned(),
+            usage: TokenUsage {
+                input_tokens: 40,
+                output_tokens: 10,
+                ..TokenUsage::default()
+            },
+            cost_usd: 0.001,
+        });
+        assert_eq!(state.tokens.input_tokens, 140);
+        assert_eq!(state.tokens.output_tokens, 30);
+        assert_eq!(state.tokens.cache_read_tokens, 5);
+        assert_eq!(state.tokens.cache_write_tokens, 3);
+        assert_eq!(state.tokens.tokens(), 170);
+        assert!((state.tokens.cost_usd - 0.0052).abs() < 1e-12);
+        assert_eq!(format_tokens(state.tokens.tokens()), "170");
+    }
+
+    #[test]
+    fn turn_finished_ends_busy_and_records_reason() {
+        let session = Uuid::new_v4();
+        let mut state = state_for(session);
+        state.busy = true;
+        state.apply_event(&AgentEvent::TurnFinished {
+            session_id: session,
+            steps: 2,
+            reason: TurnStopReason::Completed,
+        });
+        assert!(!state.busy);
+        assert!(!state.cancelling);
+        assert_eq!(state.last_stop, Some(TurnStopReason::Completed));
+        assert!(state.transcript.iter().any(|entry| matches!(
+            entry,
+            TranscriptEntry::Notice {
+                kind: NoticeKind::Success,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn events_from_another_session_are_ignored() {
+        let session = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let mut state = state_for(session);
+        state.apply_event(&AgentEvent::TextDelta {
+            session_id: other,
+            message_id: Uuid::new_v4(),
+            delta: "leak".to_owned(),
+        });
+        state.apply_event(&AgentEvent::TurnFinished {
+            session_id: other,
+            steps: 1,
+            reason: TurnStopReason::Error,
+        });
+        assert!(state.transcript.is_empty());
+        assert_eq!(state.last_stop, None);
+    }
+
+    #[test]
+    fn permission_requested_and_resolved_drive_the_modal_queue() {
+        let session = Uuid::new_v4();
+        let mut state = state_for(session);
+        let first = PermissionRequest {
+            id: Uuid::new_v4(),
+            session_id: session,
+            action: PermissionAction::Edit,
+            target: "greeting.txt".to_owned(),
+            description: Some("write the file".to_owned()),
+        };
+        let second = PermissionRequest {
+            id: Uuid::new_v4(),
+            session_id: session,
+            action: PermissionAction::Shell,
+            target: "cargo test".to_owned(),
+            description: None,
+        };
+        state.apply_event(&AgentEvent::PermissionRequested {
+            request: first.clone(),
+        });
+        state.apply_event(&AgentEvent::PermissionRequested {
+            request: second.clone(),
+        });
+        assert_eq!(
+            state
+                .pending_permission
+                .as_ref()
+                .map(|modal| modal.request.id),
+            Some(first.id)
+        );
+        assert_eq!(state.permission_backlog.len(), 1);
+        state.apply_event(&AgentEvent::PermissionResolved {
+            request_id: first.id,
+            decision: PermissionDecision::Allow,
+        });
+        assert_eq!(
+            state
+                .pending_permission
+                .as_ref()
+                .map(|modal| modal.request.id),
+            Some(second.id)
+        );
+        assert!(state.permission_backlog.is_empty());
+        state.apply_event(&AgentEvent::PermissionResolved {
+            request_id: Uuid::new_v4(),
+            decision: PermissionDecision::Deny,
+        });
+        assert!(
+            state.pending_permission.is_some(),
+            "unknown ids are ignored"
+        );
+    }
+
+    #[test]
+    fn loading_messages_rebuilds_transcript_cards_and_totals() {
+        let session = Uuid::new_v4();
+        let messages = vec![
+            Message::text(session, Role::User, "hello there", 1),
+            Message::new(
+                session,
+                Role::Assistant,
+                vec![
+                    MessagePart::reasoning("let me think", None),
+                    MessagePart::text("I will edit the file."),
+                    MessagePart::tool_call("call-1", "edit", serde_json::json!({"path": "a.txt"})),
+                    MessagePart::step_meta("test-model", 100, 20, 0, 0, 0.01),
+                ],
+                2,
+            ),
+            Message::new(
+                session,
+                Role::Tool,
+                vec![MessagePart::tool_result(
+                    "call-1", "edit", "applied", false, false,
+                )],
+                3,
+            ),
+            Message::new(
+                session,
+                Role::Assistant,
+                vec![
+                    MessagePart::text("Done."),
+                    MessagePart::step_meta("test-model", 10, 5, 0, 0, 0.002),
+                ],
+                4,
+            ),
+        ];
+        let mut state = state_for(Uuid::new_v4());
+        let record = SessionRecord {
+            id: session,
+            parent_id: None,
+            title: "Loaded session".to_owned(),
+            workspace_path: "/tmp/demo-workspace".to_owned(),
+            mode: AgentMode::Plan,
+            model_id: "test-model".to_owned(),
+            created_at: 1,
+            updated_at: 2,
+        };
+        state.begin_session(&record, &messages);
+        assert_eq!(state.session_id, Some(session));
+        assert_eq!(state.session_title, "Loaded session");
+        assert_eq!(state.mode, AgentMode::Plan);
+        assert_eq!(state.transcript.len(), 5);
+        assert!(
+            matches!(&state.transcript[0], TranscriptEntry::User { text } if text == "hello there")
+        );
+        assert!(
+            matches!(&state.transcript[1], TranscriptEntry::Reasoning { text, .. } if text == "let me think")
+        );
+        assert!(
+            matches!(&state.transcript[2], TranscriptEntry::Assistant { text, .. } if text == "I will edit the file.")
+        );
+        match &state.transcript[3] {
+            TranscriptEntry::Tool(card) => {
+                assert_eq!(card.call_id, "call-1");
+                assert_eq!(card.status, ToolStatus::Completed);
+                assert_eq!(card.output, "applied");
+            }
+            other => panic!("expected tool card, got {other:?}"),
+        }
+        assert!(
+            matches!(&state.transcript[4], TranscriptEntry::Assistant { text, .. } if text == "Done.")
+        );
+        assert_eq!(state.tokens.input_tokens, 110);
+        assert_eq!(state.tokens.output_tokens, 25);
+        assert!((state.tokens.cost_usd - 0.012).abs() < 1e-12);
+    }
+
+    #[test]
+    fn composer_editing_history_and_prompt_take() {
+        let mut composer = Composer::default();
+        composer.insert_str("hello\nworld");
+        composer.home();
+        assert_eq!(composer.cursor(), 6);
+        composer.move_left();
+        composer.move_left();
+        assert_eq!(composer.cursor(), 4);
+        composer.insert_char('!');
+        assert_eq!(composer.text(), "hell!o\nworld");
+        composer.end();
+        assert_eq!(composer.cursor(), 6, "End moves to the end of this line");
+        composer.backspace();
+        assert_eq!(composer.text(), "hell!\nworld");
+        composer.delete();
+        assert_eq!(composer.text(), "hell!world");
+        composer.set_text("  first prompt  ");
+        assert_eq!(composer.take_prompt().as_deref(), Some("first prompt"));
+        assert!(composer.is_empty());
+        composer.set_text("draft");
+        composer.history_prev();
+        assert_eq!(composer.text(), "first prompt");
+        composer.history_next();
+        assert_eq!(composer.text(), "draft");
+        assert_eq!(composer.history(), ["first prompt"]);
+        composer.set_text("   ");
+        assert_eq!(composer.take_prompt(), None);
+    }
+
+    #[test]
+    fn slash_and_file_popup_filters_and_token_insertion() {
+        let mut state = AppState::new("/tmp/demo-workspace")
+            .with_model("test-model")
+            .with_workspace_files(vec![
+                "crates/tui/src/main.rs".to_owned(),
+                "crates/tui/src/render.rs".to_owned(),
+                "README.md".to_owned(),
+            ]);
+        state.composer.set_text("/");
+        state.refresh_completion_overlay();
+        match &state.overlay {
+            Overlay::Slash {
+                query,
+                matches,
+                selected,
+            } => {
+                assert_eq!(query, "");
+                assert_eq!(matches.len(), state.commands.len());
+                assert_eq!(*selected, 0);
+            }
+            other => panic!("expected slash popup, got {other:?}"),
+        }
+        state.composer.insert_str("pl");
+        state.refresh_completion_overlay();
+        match &state.overlay {
+            Overlay::Slash { matches, .. } => {
+                assert_eq!(matches.first().copied(), Some(0));
+            }
+            other => panic!("expected slash popup, got {other:?}"),
+        }
+        let effects = state.accept_overlay_selection();
+        assert_eq!(effects, vec![Effect::SetMode(AgentMode::Plan)]);
+        assert_eq!(state.mode, AgentMode::Plan);
+        assert!(state.composer.is_empty());
+
+        state.composer.set_text("read @tui/re");
+        state.refresh_completion_overlay();
+        let selected_path = match &state.overlay {
+            Overlay::Files {
+                matches,
+                token_start,
+                ..
+            } => {
+                assert_eq!(*token_start, 5);
+                assert!(matches.iter().any(|m| m.path.ends_with("render.rs")));
+                matches[0].path.clone()
+            }
+            other => panic!("expected file popup, got {other:?}"),
+        };
+        let effects = state.accept_overlay_selection();
+        assert!(effects.is_empty());
+        assert_eq!(state.composer.text(), format!("read {selected_path} "));
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+}
