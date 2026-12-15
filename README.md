@@ -102,6 +102,9 @@ The desktop studio in the shared **Codex Dark** theme — neutral-gray surfaces,
 - Built-in read-only `subagent` tool running a cheap Explore child session with inherited cancellation and summary-only return
 - Auto-compaction at 0.80 context usage and explicit `compact_now`; todo list survives compaction
 - Non-blocking async session titling using the cheap explore model, with a reasoning-model-safe 2048-token title budget, a 30-second detached timeout and a 60-character prompt fallback
+- Model-aware system prompts mirroring OpenCode's optimizer: Muse Ember ids get the concise scope/final-answer addendum after the first line plus the Meta truthfulness/tool-use addendum, other Muse ids get the Meta addendum, non-Muse ids are unchanged, and AGENTS.md instructions always come last
+- Workspace containment security layer: every file/search/write tool canonicalizes through `crates/tools/src/path_guard.rs`, rejects `../`, absolute and symlink escapes outside the workspace, snapshot restore never writes through symlinks, `webfetch` blocks automatic redirects, shell workdirs are workspace-contained, compound commands need explicit shell approval, bash output is capped at 2 MiB, and MCP/shell children get provider `*_API_KEY` env vars scrubbed
+- Performance at scale: directory-diverse bounded `@` workspace index (plus a server-side `search_workspace_files` ranker), first-snapshot full seed followed by path-scoped incremental snapshots, single-JOIN message loading, SQL workspace-filtered session lists with an index, WAL + `synchronous=NORMAL`, and coalesced streaming deltas with plain-text streaming tails and memoized transcript components (8 KB stream main-thread cost ~1.3 s → ~0.27 s)
 
 **Built-in tools (11)**
 
@@ -111,10 +114,10 @@ The desktop studio in the shared **Codex Dark** theme — neutral-gray surfaces,
 
 - SQLite repository for sessions, messages/parts, permission approvals and snapshots
 - Hidden-directory Git snapshots for multi-step undo in non-Git workspaces; never touches the user's `.git`
-- PermissionEngine: globset rules with global-deny precedence, single FIFO prompt queue, auto-approve/non-interactive modes, persisted `AllowAlways`
+- PermissionEngine: globset rules with global-deny precedence and project rules that can only narrow (project-scope `Allow` is dropped; project `Ask`/`Deny` still apply), shell prefix allowlists do not cover compound commands, single FIFO prompt queue, auto-approve/non-interactive modes, persisted `AllowAlways`
 - Lazy LSP diagnostics over stdio (`.rs`/`.ts`/`.py`), 500 ms post-change wait, silent when the server binary is absent
-- MCP client: stdio + Streamable HTTP, 10 s startup timeout, parallel connections, `<server>_<tool>` namespacing exposed as normal tools
-- Two-layer config (`~/.config/opencode-rs/config.toml` + `./opencode.toml`), model catalog, AGENTS.md/commands/skills/system-prompt loaders
+- MCP client: stdio + Streamable HTTP, 10 s startup timeout, parallel connections, `<server>_<tool>` namespacing exposed as normal tools; servers load only from the trusted global config (project `opencode.toml` MCP entries are ignored and cannot override global servers) and stdio children get provider `*_API_KEY` env vars scrubbed
+- Two-layer config (`~/.config/opencode-rs/config.toml` + `./opencode.toml`), model catalog, AGENTS.md/commands/skills/system-prompt loaders: project permissions may narrow globals only, project MCP servers are ignored for workspace trust, and project model/mode defaults or `.opencode/system_prompt.md` overrides are still supported
 
 **Desktop studio — Tauri 2 + React 19 + TruongTemplate Codex Dark**
 
@@ -125,7 +128,7 @@ The desktop studio in the shared **Codex Dark** theme — neutral-gray surfaces,
 - Session sidebar with the top project switcher, New session (⌘N), an opencode-style **Search sessions…** field under the **Sessions** label (⌘K / Ctrl K focuses and selects it; trimmed, case-insensitive title filter; a matching parent keeps its nested subagent children and a matching child stays visible even when its parent does not match; live result count, clear **×** or `Esc`, friendly `No sessions match “…”` empty state; hidden until there are sessions and cleared on a new session, workspace switch or empty list), scrollable session history (subagent children nested), and only a quiet Settings + version footer; Settings view reachable while loading, in setup and when ready
 - OpenCode-style composer: the `Ask anything, / for commands, @ for context…` placeholder opens a compact Codex Dark popup directly above the input — `/` lists slash commands (filtered by name and description), `@` fuzzy-matches workspace files at the caret (case-insensitive substring first, then subsequence ranking). Arrow keys cycle, `Enter`/`Tab` select without sending, `Esc` or clicking away closes, mouse selection keeps focus, the menu renders up to 10 rows in a 330px scrollable surface — all nine built-in desktop commands (through `/model`) plus a custom command stay visible on a bare `/` without scrolling, and the popup still fits the 940×640 minimum window above the composer. Built-ins are `/plan`, `/build`, `/compact`, `/undo`, `/new`, `/review`, `/init`, `/settings` and `/model`, plus custom `.opencode/commands/*.md` templates: direct commands reuse the existing handlers, while `/review`, `/init` and custom templates only fill the editable draft. `/compact` calls `compact_now`, resyncs and surfaces the compaction notice; `/model` opens and focuses the composer model dropdown; the new-session alias `/clear` and the TUI-only `/sessions` stay out of the desktop menu.
 - Friendly model names (`Muse Ember 1.1`, `Claude Sonnet 4.5`, `GPT-4.1`) in the composer model dropdown, Settings badges and model-switch toast; raw catalog ids stay in option values and `title` tooltips (`shortModelName` remains the raw helper). Picking a model from the composer or `/model` is remembered: it updates the active session and is saved as the global `default_model`, so new sessions and the next launch start on the same model (a project-level `opencode.toml` default still takes precedence).
-- Workbench transcript: streaming Markdown via `marked` + DOMPurify allowlist, lazy Shiki highlighting with copy buttons, reasoning disclosure, context-compaction summaries rendered as sanitized Markdown inside a default-collapsed **Context compacted** `<details>` disclosure (`View summary` / `Hide summary`, keyboard-operable, capped at 340px and scrollable, raw HTML kept inert), a response-level **Copy** action under each assistant answer (copies only the assistant `text` blocks joined with a blank line — reasoning, compaction summaries and tool output excluded — with Copied/check or Copy failed feedback for ~1.6s and a hidden-textarea fallback when the Clipboard API is unavailable; hidden when a turn has no prose), grouped tool rows with status/duration and expandable previews (`todowrite` working-plan updates fold away into one quiet `Working plan updated` line while the plan stays in the inspector), per-turn notices and usage
+- Workbench transcript: streaming text appears incrementally as plain text (coalesced ~20 updates/s) and is rendered through the sanitized Markdown pipeline once the block completes, avoiding per-token marked+DOMPurify re-parses; completed Markdown uses `marked` + DOMPurify allowlist, lazy Shiki highlighting with copy buttons, reasoning disclosure, context-compaction summaries rendered as sanitized Markdown inside a default-collapsed **Context compacted** `<details>` disclosure (`View summary` / `Hide summary`, keyboard-operable, capped at 340px and scrollable, raw HTML kept inert), a response-level **Copy** action under each assistant answer (copies only the assistant `text` blocks joined with a blank line — reasoning, compaction summaries and tool output excluded — with Copied/check or Copy failed feedback for ~1.6s and a hidden-textarea fallback when the Clipboard API is unavailable; hidden when a turn has no prose), grouped tool rows with status/duration and expandable previews (`todowrite` working-plan updates fold away into one quiet `Working plan updated` line while the plan stays in the inspector), per-turn notices and usage
 - Slide-over inspector drawer: selected tool status, duration and target, arguments, output/error and unified diff with add/remove line tints; it auto-follows the newest completed diff (including later turns) while manual tool selections are kept until the next diff lands; working plan progress, LSP diagnostics and workspace warnings
 - Permission alertdialog (allow once / always allow / deny, focus-trapped, `y`/`a`/`n`/`Esc`), session switching, new session, composer Build/Plan segmented control and model dropdown, undo, and a workspace dialog with a native folder picker
 - Thin invoke commands (`send_prompt`, `cancel_turn`, `reply_permission`, `switch_mode`, `list_sessions`, `list_projects`, `undo_snapshot`, `get_composer_menu`, `compact_now`, `get_setup_info`, `complete_setup` and bootstrap/session/model/workspace helpers) with all business logic in the in-process Rust `AppRuntime`; AgentEvents forwarded on the `agent-event` channel — zero sidecar
@@ -200,16 +203,42 @@ The repository follows [TruongTemplate](https://github.com/iant4093/TruongTempla
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked                     # 552 tests
+cargo test --workspace --locked                     # 602 tests
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
 cd apps/desktop
-npm test                                            # 284 Vitest tests
+npm test                                            # 301 Vitest tests
 npm run check                                       # tsc --noEmit
 npm run build
 ```
 
-Provider cassette tests, the headless read→edit→bash→undo→compact gate, tool/storage/permission/snapshot suites, the full CLI and TUI state/render suites, the Tauri runtime/IPC tests (including `list_projects`, `get_composer_menu`, `compact_now`, and the desktop session-search, composer/`@file`, project-menu/popover, model-label, turn-copy and clipboard helpers) are all deterministic and offline.
+Provider cassette tests, the headless read→edit→bash→undo→compact gate, tool/storage/permission/snapshot suites, the full CLI and TUI state/render suites, and the Tauri runtime/IPC tests (including `list_projects`, `get_composer_menu`, `compact_now`, the streaming delta coalescer, workspace-index coverage, snapshot staging/message JOIN performance, security containment regressions, and the desktop session-search, composer/`@file`, project-menu/popover, model-label, turn-copy and clipboard helpers) are all deterministic and offline.
+
+## Evaluations and audits
+
+**Harness comparison — Muse Ember 1.1, 2026-12-15.** A hidden-grader benchmark ran 8 independent coding tasks × 2 trials × both harnesses (32 fresh-workspace CLI runs; paired A/B, same model, isolated XDG/state; shared host; 300 s per-run cap). Tasks covered bugfix, multi-file feature, debug/test loop, refactor, security fix, spec implementation, long-context repo change and read-only comprehension.
+
+| Metric (2 trials/task) | TruongCode | OpenCode |
+|---|---:|---:|
+| Graded task success | **16/16** | **16/16** |
+| Finished within 300 s cap | 14/16 | **16/16** |
+| Median wall time | 20.4 s | 20.0 s |
+| Mean wall time | 53.8 s | **28.7 s** |
+| Median total tokens / run | **44.5k** | 74.2k |
+| Median tool calls / run | **11.5** | 13.5 |
+| Out-of-scope discipline failures | 1 (README in debug task) | 1 (same task) |
+
+TruongCode matched graded correctness and used 39% fewer tokens with fewer tool calls; it was faster on 4/8 tasks and within noise (~4%) on refactor, but slower on feature/spec tasks and hit the 300 s cap on both `security-safeio` trials — the edits already passed all 9 hidden tests, the model was still exploring `fnmatch` edge cases when killed. After adding the Muse prompt addendum parity, a single retrial of that same task on main finished in **130 s**, 9/9 hidden tests, 15 steps / 20 tool calls and 18.5k completion tokens (vs ~40–43k). OpenCode's new desktop sessions default to the `max` reasoning variant while TruongCode currently uses the provider's default chat-completions effort; the primary table compares OpenCode's CLI default variant. Full raw results/reports are in the local `TASKS.md` history and `/tmp/tc-eval-lab/reports` during the audit session.
+
+**General performance & scalability** (Apple M3 Max, release builds; before/after same-host probes):
+
+- **Startup/footprint:** CLI cold start ~6–8 ms vs OpenCode ~45 ms; desktop app bundle **19 MB** and idle ~117 MB RSS vs OpenCode's 762 MB Electron app and ~720 MB summed RSS.
+- **Workspace `@` index:** bounded, directory-diverse selection now returns files from `apps/`, `crates/`, `docs/`, `src/` and `tests/` (before, a 10k-file repo returned 200/200 files from `apps/desktop` only); 500/2k/10k/50k tracked files = **4.5/4.9/9.5/20.5 ms**, and the `search_workspace_files` ranker gives exact deep matches (10k: ~11–14 ms).
+- **Snapshots:** first snapshot still seeds the full tree; later snapshots stage only touched paths. Incremental single-file edit on 10k files went **44.5 → 24.6 ms**; a cold seed is ~4.5 s.
+- **SQLite:** message loading is a single LEFT JOIN (2k messages/4k parts: **13.3 → 5.6 ms** on 1k DB, **14.7 → 6.8 ms** on 5k); session lists use `WHERE workspace_path` + an idempotent index (0.68 ms for 1k matching rows at 5k sessions); WAL + `synchronous=NORMAL` cut appends **0.54 → 0.085 ms**.
+- **Streaming UI:** coalesced deltas + plain-text streaming tails + memoized cards cut an 8 KB stream's main-thread cost **1298 → 268 ms** (4.85×) and 16 KB **3833 → 652 ms** (5.9×); React commits for an 8 KB stream fell from 521 to 58, with no long tasks. Final Markdown, code copy and sanitization are unchanged at block completion.
+
+**Security & supply chain.** An independent adversarial audit found 1 critical, 3 high, 4 medium, 7 low and 3 info findings. The critical/high issues and key mediums are fixed and regression-tested: project `opencode.toml` can no longer auto-spawn MCP servers or override trusted global ones; project permissions are narrowing-only; all file/search/write tools canonicalize through `path_guard` and reject `../`, absolute and symlink escapes; snapshot restore never writes through symlinks; `webfetch` blocks automatic redirects; shell allowlists no longer cover compound commands, workdirs are contained, provider `*_API_KEY` env vars are scrubbed from shell/MCP children and bash output is capped at 2 MiB. Verified before/after: a malicious project MCP marker no longer executes on runtime open, and a real `read /etc/hosts` tool call via Muse returns *“path resolves outside the workspace”* with no host content. `cargo audit` and `npm audit` report 0 vulnerabilities (5 unmaintained transitive warnings noted), and gitleaks found no secrets. Remaining hardening items: Apple notarization, loopback/private-IP SSRF policy for explicitly allowed fetches, 0600 data-at-rest/spill permissions, Markdown link routing through the shell allowlist, `affected_paths` CWD consistency — listed in the audit report.
 
 ## CI and releases
 
