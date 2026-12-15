@@ -137,6 +137,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         // `dialog:allow-open` is granted in `capabilities/default.json`; raw
         // save/message dialog commands stay out of the WebView.
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             send_prompt,

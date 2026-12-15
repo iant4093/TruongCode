@@ -54,6 +54,15 @@ describe('UI preference defaults', () => {
       colorScheme: 'dark',
       zoom: 100,
       reduceMotion: 'system',
+      uiFont: 'system',
+      codeFont: 'system',
+      notifyAgent: true,
+      notifyPermissions: true,
+      notifyErrors: false,
+      soundAgent: true,
+      soundPermissions: true,
+      soundErrors: false,
+      soundInterface: false,
       hiddenModels: [],
     });
     expect(ZOOM_OPTIONS.map(([value]) => value)).toEqual([90, 100, 110, 120]);
@@ -69,13 +78,14 @@ describe('preference validation', () => {
       showAgent: 'yes',
       spellcheck: false,
       autoAcceptPermissions: true,
-      colorScheme: 'light',
+      colorScheme: 'blue',
       zoom: 137,
       reduceMotion: 'sometimes',
       hiddenModels: ['a', ' a ', '', 42, 'b', 'b', null],
       unknown: true,
     });
     expect(parsed).toEqual({
+      ...DEFAULT_PREFERENCES,
       showAgent: false,
       spellcheck: false,
       autoAcceptPermissions: true,
@@ -97,6 +107,7 @@ describe('preference validation', () => {
       hiddenModels: ['gpt-6.3-astra'],
     });
     expect(parsed).toEqual<UiPreferences>({
+      ...DEFAULT_PREFERENCES,
       showAgent: true,
       spellcheck: false,
       autoAcceptPermissions: true,
@@ -106,6 +117,12 @@ describe('preference validation', () => {
       hiddenModels: ['gpt-6.3-astra'],
     });
     expect(parsePreferences({ zoom: 90, reduceMotion: 'off' })).toMatchObject({ zoom: 90, reduceMotion: 'off' });
+    // Light is a real scheme now (T10); invalid schemes still fall back to dark.
+    expect(parsePreferences({ colorScheme: 'light' }).colorScheme).toBe('light');
+    expect(parsePreferences({ colorScheme: 'neon' }).colorScheme).toBe('dark');
+    expect(parsePreferences({ uiFont: 'serif', codeFont: 'courier' })).toMatchObject({ uiFont: 'serif', codeFont: 'courier' });
+    expect(parsePreferences({ uiFont: 'comic-sans', codeFont: 'papyrus' })).toMatchObject({ uiFont: 'system', codeFont: 'system' });
+    expect(parsePreferences({ notifyAgent: false, notifyErrors: true, soundInterface: true })).toMatchObject({ notifyAgent: false, notifyErrors: true, soundInterface: true });
   });
 });
 
@@ -179,6 +196,37 @@ describe('document application: zoom, reduce motion, colour scheme', () => {
     expect(reduceMotionDescription('system')).toContain('system reduced-motion');
     expect(reduceMotionDescription('on')).toContain('disabled across the whole app');
     expect(reduceMotionDescription('off')).toContain('enabled');
+  });
+});
+
+describe('fonts + light scheme application (T10)', () => {
+  function fakeRoot() {
+    const props = new Map<string, string>();
+    return {
+      style: { setProperty: (name: string, value: string) => props.set(name, value) },
+      dataset: {} as Record<string, string>,
+      props,
+    };
+  }
+
+  it('maps light/system colour schemes and sets --font-sans / --font-mono stacks', () => {
+    const root = fakeRoot();
+    applyPreferencesToDocument(
+      { zoom: 100, reduceMotion: 'system', colorScheme: 'light', uiFont: 'serif', codeFont: 'courier' },
+      root as unknown as HTMLElement,
+    );
+    expect(root.dataset.colorScheme).toBe('light');
+    expect(root.dataset.zoom).toBe('100');
+    expect(root.props.get('--font-sans')).toContain('Georgia');
+    expect(root.props.get('--font-mono')).toContain('Courier New');
+    applyPreferencesToDocument(
+      { zoom: 100, reduceMotion: 'system', colorScheme: 'system' },
+      root as unknown as HTMLElement,
+    );
+    expect(root.dataset.colorScheme).toBe('system');
+    // Defaults: system stacks mirror the theme's original variables.
+    expect(root.props.get('--font-sans')).toContain('-apple-system');
+    expect(root.props.get('--font-mono')).toContain('ui-monospace');
   });
 });
 

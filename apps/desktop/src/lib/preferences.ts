@@ -1,22 +1,23 @@
-// Typed, validated UI preferences persisted in localStorage (T9).
+// Typed, validated UI preferences persisted in localStorage (T9 + T10).
 //
-// These are presentation-only settings that must apply immediately and survive
-// restarts: Show agent (compact composer agent dropdown), spellcheck,
-// auto-accept permissions, colour scheme (Dark/System — both resolve to Dark in
-// this build), UI zoom (90–120%), reduce motion (System/On/Off) and the set of
-// models hidden from the model picker. The backend config/permissions remain the
-// source of truth for everything security- or model-related; nothing here is
-// read by the Rust host.
+// Presentation-only settings that apply immediately and survive restarts:
+// Show agent, spellcheck, auto-accept permissions, colour scheme (Dark / Light
+// / System), UI zoom (90–120%), reduce motion (System/On/Off), UI & code font
+// stacks, desktop notification toggles (Agent/Permissions/Errors), in-app
+// sound toggles (Agent/Permissions/Errors/Interface) and hidden model ids.
+// Backend config and permissions remain the source of truth for anything
+// security/model-related; nothing here is read by the Rust host.
 //
-// Storage is defensive: a missing/corrupt/partial value falls back to defaults
-// field by field, and a failing storage backend (private mode, quota) never
-// breaks the app.
+// Storage is defensive: a missing/corrupt/partial value falls back field by
+// field, and a failing storage backend never breaks the app.
 
 import type { ModelDto } from '../contract';
 
-export type ColorSchemePref = 'dark' | 'system';
+export type ColorSchemePref = 'dark' | 'light' | 'system';
 export type ReduceMotionPref = 'system' | 'on' | 'off';
 export type ZoomPercent = 90 | 100 | 110 | 120;
+export type UiFontId = 'system' | 'sans' | 'serif';
+export type CodeFontId = 'system' | 'menlo' | 'sfmono' | 'consolas' | 'courier';
 
 export interface UiPreferences {
   /** Show the compact Build/Plan agent dropdown in the composer (OpenCode default OFF). */
@@ -25,12 +26,25 @@ export interface UiPreferences {
   spellcheck: boolean;
   /** Auto-answer incoming permission prompts with allow-once (default OFF). Global Deny rules stay absolute. */
   autoAcceptPermissions: boolean;
-  /** Dark (default) or System (currently resolves to Dark; no light theme in this build). */
+  /** Dark (default), Light, or System (follows prefers-color-scheme live). */
   colorScheme: ColorSchemePref;
-  /** Whole-UI zoom percentage. */
+  /** Whole-shell zoom percentage. */
   zoom: ZoomPercent;
   /** System follows prefers-reduced-motion; On disables animations app-wide; Off allows them. */
   reduceMotion: ReduceMotionPref;
+  /** Interface font stack (System/Sans/Serif). */
+  uiFont: UiFontId;
+  /** Code font stack (System Mono/Menlo/SF Mono/Consolas/Courier New). */
+  codeFont: CodeFontId;
+  /** Desktop notification toggles — only fire while the app is unfocused/hidden. */
+  notifyAgent: boolean;
+  notifyPermissions: boolean;
+  notifyErrors: boolean;
+  /** In-app synthesized chimes (Web Audio) per event. */
+  soundAgent: boolean;
+  soundPermissions: boolean;
+  soundErrors: boolean;
+  soundInterface: boolean;
   /** Model ids hidden from the composer model picker. */
   hiddenModels: string[];
 }
@@ -44,6 +58,15 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   colorScheme: 'dark',
   zoom: 100,
   reduceMotion: 'system',
+  uiFont: 'system',
+  codeFont: 'system',
+  notifyAgent: true,
+  notifyPermissions: true,
+  notifyErrors: false,
+  soundAgent: true,
+  soundPermissions: true,
+  soundErrors: false,
+  soundInterface: false,
   hiddenModels: [],
 };
 
@@ -62,11 +85,48 @@ export const REDUCE_MOTION_OPTIONS: ReadonlyArray<readonly [ReduceMotionPref, st
 
 export const COLOR_SCHEME_OPTIONS: ReadonlyArray<readonly [ColorSchemePref, string]> = [
   ['dark', 'Dark'],
+  ['light', 'Light'],
   ['system', 'System'],
 ];
 
 export const COLOR_SCHEME_NOTE =
-  'System currently resolves to Dark — a light scheme is not available in this build.';
+  'Dark and Light are the bundled TruongCode schemes; System follows your OS appearance live.';
+
+export const UI_FONT_OPTIONS: ReadonlyArray<readonly [UiFontId, string]> = [
+  ['system', 'System'],
+  ['sans', 'Sans'],
+  ['serif', 'Serif'],
+];
+
+export const UI_FONT_STACKS: Record<UiFontId, string> = {
+  system: "-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+  sans: "'Helvetica Neue', Helvetica, Arial, sans-serif",
+  serif: "Georgia, 'Times New Roman', Times, serif",
+};
+
+export const CODE_FONT_OPTIONS: ReadonlyArray<readonly [CodeFontId, string]> = [
+  ['system', 'System Mono'],
+  ['menlo', 'Menlo'],
+  ['sfmono', 'SF Mono'],
+  ['consolas', 'Consolas'],
+  ['courier', 'Courier New'],
+];
+
+export const CODE_FONT_STACKS: Record<CodeFontId, string> = {
+  system: 'ui-monospace, SFMono-Regular, Consolas, monospace',
+  menlo: "Menlo, Monaco, 'Courier New', monospace",
+  sfmono: "'SF Mono', ui-monospace, Menlo, monospace",
+  consolas: "Consolas, 'Courier New', monospace",
+  courier: "'Courier New', Courier, monospace",
+};
+
+export function uiFontStack(id: UiFontId): string {
+  return UI_FONT_STACKS[id];
+}
+
+export function codeFontStack(id: CodeFontId): string {
+  return CODE_FONT_STACKS[id];
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -86,28 +146,40 @@ function normalizeHiddenModels(value: unknown): string[] {
   return result;
 }
 
+function boolOr(value: unknown, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback;
+}
+
 /**
  * Validate arbitrary parsed JSON into preferences, falling back per field.
- * Unknown keys are ignored; an unknown zoom becomes 100, unknown enum values
- * fall back to the defaults, and hiddenModels keeps only unique non-empty ids.
+ * Unknown keys are ignored; unknown enum/zoom values fall back to defaults;
+ * hiddenModels keeps only unique non-empty ids.
  */
 export function parsePreferences(raw: unknown): UiPreferences {
   if (!isRecord(raw)) return { ...DEFAULT_PREFERENCES, hiddenModels: [] };
   const zoomOk = ZOOM_OPTIONS.some(([value]) => value === raw.zoom);
+  const schemeOk = raw.colorScheme === 'dark' || raw.colorScheme === 'light' || raw.colorScheme === 'system';
+  const uiFontOk = UI_FONT_OPTIONS.some(([value]) => value === raw.uiFont);
+  const codeFontOk = CODE_FONT_OPTIONS.some(([value]) => value === raw.codeFont);
   return {
-    showAgent: typeof raw.showAgent === 'boolean' ? raw.showAgent : DEFAULT_PREFERENCES.showAgent,
-    spellcheck:
-      typeof raw.spellcheck === 'boolean' ? raw.spellcheck : DEFAULT_PREFERENCES.spellcheck,
-    autoAcceptPermissions:
-      typeof raw.autoAcceptPermissions === 'boolean'
-        ? raw.autoAcceptPermissions
-        : DEFAULT_PREFERENCES.autoAcceptPermissions,
-    colorScheme: raw.colorScheme === 'system' ? 'system' : 'dark',
+    showAgent: boolOr(raw.showAgent, DEFAULT_PREFERENCES.showAgent),
+    spellcheck: boolOr(raw.spellcheck, DEFAULT_PREFERENCES.spellcheck),
+    autoAcceptPermissions: boolOr(raw.autoAcceptPermissions, DEFAULT_PREFERENCES.autoAcceptPermissions),
+    colorScheme: schemeOk ? (raw.colorScheme as ColorSchemePref) : DEFAULT_PREFERENCES.colorScheme,
     zoom: zoomOk ? (raw.zoom as ZoomPercent) : DEFAULT_PREFERENCES.zoom,
     reduceMotion:
       raw.reduceMotion === 'on' || raw.reduceMotion === 'off' || raw.reduceMotion === 'system'
         ? raw.reduceMotion
         : DEFAULT_PREFERENCES.reduceMotion,
+    uiFont: uiFontOk ? (raw.uiFont as UiFontId) : DEFAULT_PREFERENCES.uiFont,
+    codeFont: codeFontOk ? (raw.codeFont as CodeFontId) : DEFAULT_PREFERENCES.codeFont,
+    notifyAgent: boolOr(raw.notifyAgent, DEFAULT_PREFERENCES.notifyAgent),
+    notifyPermissions: boolOr(raw.notifyPermissions, DEFAULT_PREFERENCES.notifyPermissions),
+    notifyErrors: boolOr(raw.notifyErrors, DEFAULT_PREFERENCES.notifyErrors),
+    soundAgent: boolOr(raw.soundAgent, DEFAULT_PREFERENCES.soundAgent),
+    soundPermissions: boolOr(raw.soundPermissions, DEFAULT_PREFERENCES.soundPermissions),
+    soundErrors: boolOr(raw.soundErrors, DEFAULT_PREFERENCES.soundErrors),
+    soundInterface: boolOr(raw.soundInterface, DEFAULT_PREFERENCES.soundInterface),
     hiddenModels: normalizeHiddenModels(raw.hiddenModels),
   };
 }
@@ -153,21 +225,44 @@ export function savePreferences(
   }
 }
 
+export interface DocumentPreferenceInput
+  extends Pick<UiPreferences, 'zoom' | 'reduceMotion' | 'colorScheme'> {
+  uiFont?: UiFontId;
+  codeFont?: CodeFontId;
+}
+
 /**
- * Apply the document-level preferences: `--ui-zoom` (consumed by #root CSS),
- * `data-reduce-motion` (System/On/Off), `data-color-scheme` (Dark/System) and
- * the matching `data-zoom`. Safe to call repeatedly and in non-browser tests.
+ * Apply document-level preferences: `--ui-zoom` (consumed by the app-frame CSS),
+ * `data-reduce-motion` (System/On/Off), `data-color-scheme`
+ * (dark/light/system), `--font-sans` + `--font-mono` stacks, and `data-zoom`.
+ * Safe to call repeatedly and in non-browser tests.
  */
 export function applyPreferencesToDocument(
-  prefs: Pick<UiPreferences, 'zoom' | 'reduceMotion' | 'colorScheme'>,
+  prefs: DocumentPreferenceInput,
   root: HTMLElement | null = typeof document === 'undefined' ? null : document.documentElement,
 ): void {
   if (root === null) return;
   const scale = prefs.zoom / 100;
   root.style.setProperty('--ui-zoom', String(scale));
+  root.style.setProperty('--font-sans', uiFontStack(prefs.uiFont ?? 'system'));
+  root.style.setProperty('--font-mono', codeFontStack(prefs.codeFont ?? 'system'));
   root.dataset.zoom = String(prefs.zoom);
   root.dataset.reduceMotion = prefs.reduceMotion;
   root.dataset.colorScheme = prefs.colorScheme;
+  // Resolve System against the OS preference so the CSS only needs one
+  // `html[data-resolved-scheme='light']` branch; App re-applies this on
+  // matchMedia change so a live OS switch repaints immediately.
+  let prefersLight = false;
+  try {
+    prefersLight =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-color-scheme: light)').matches;
+  } catch {
+    prefersLight = false;
+  }
+  root.dataset.resolvedScheme =
+    prefs.colorScheme === 'system' ? (prefersLight ? 'light' : 'dark') : prefs.colorScheme;
 }
 
 /** True when `modelId` is hidden from the picker. */

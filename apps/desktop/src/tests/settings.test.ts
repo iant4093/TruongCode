@@ -28,6 +28,7 @@ describe('settings tabs', () => {
     expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual([
       'preferences',
       'appearance',
+      'notifications',
       'shortcuts',
       'providers',
       'models',
@@ -39,6 +40,7 @@ describe('settings tabs', () => {
     expect(SETTINGS_TABS.map((tab) => tab.label)).toEqual([
       'Preferences',
       'Appearance',
+      'Notifications',
       'Shortcuts',
       'Providers',
       'Models',
@@ -47,9 +49,10 @@ describe('settings tabs', () => {
       'Permissions',
       'MCP servers',
     ]);
-    // No fake pages for unimplemented OpenCode categories.
+    // Notifications is real (T10); no fake pages for unimplemented categories.
     const ids = SETTINGS_TABS.map((tab) => tab.id) as string[];
-    for (const omitted of ['notifications', 'extensions', 'worktrees', 'server', 'pairing', 'browser', 'experimental']) {
+    expect(ids.indexOf('notifications')).toBe(ids.indexOf('appearance') + 1);
+    for (const omitted of ['extensions', 'worktrees', 'server', 'pairing', 'browser', 'experimental', 'questions']) {
       expect(ids).not.toContain(omitted);
     }
   });
