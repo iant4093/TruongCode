@@ -15,7 +15,7 @@ use opencode_core::event::{AgentEvent, TurnStopReason};
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::PermissionAction;
 use opencode_core::permission::PermissionDecision;
-use opencode_integrations::config::ConfigPaths;
+use opencode_integrations::config::{load_config, ConfigPaths};
 use serde_json::{json, Value};
 use tauri::ipc::{CallbackFn, InvokeBody};
 use tauri::test::{
@@ -34,6 +34,7 @@ use crate::app::{AppRuntime, DesktopOptions};
 use crate::bridge::test_support::{wait_for_event, RecordingSink};
 use crate::bridge::{EventSink, TauriEventSink};
 use crate::dto::WorkspaceSnapshot;
+use crate::setup::KeySource;
 
 /// Provider env var name used by the test catalog; unique so the host
 /// environment cannot accidentally supply a key.
@@ -455,6 +456,112 @@ fn write_project_config(workspace: &Path) {
          model = \"{CHEAP_MODEL}\"\n"
     );
     std::fs::write(workspace.join("opencode.toml"), config).expect("write opencode.toml");
+}
+
+// ---------------------------------------------------------------------------
+// Guided-setup fixture (no project config, two providers, unique env vars)
+// ---------------------------------------------------------------------------
+
+/// Provider env var names used by the setup catalog; unique so the host
+/// environment cannot accidentally supply a key to these tests.
+const SETUP_ANTHROPIC_ENV: &str = "TRUONGCODE_DESKTOP_SETUP_TEST_ANTHROPIC_KEY";
+const SETUP_OPENAI_ENV: &str = "TRUONGCODE_DESKTOP_SETUP_TEST_OPENAI_KEY";
+const SETUP_OPENAI_MODEL: &str = "gpt-setup-test";
+
+/// A brand-new user's machine: an empty workspace with **no** `opencode.toml`
+/// and no global config, pointed at a two-provider catalog whose keys only
+/// come from the explicit auth file or a pasted key.
+struct SetupFixture {
+    _root: TempDir,
+    workspace: PathBuf,
+    paths: ConfigPaths,
+    state_root: PathBuf,
+}
+
+impl SetupFixture {
+    fn new(base_url: &str) -> Self {
+        let root = TempDir::new().expect("create temp root");
+        let workspace = root.path().join("workspace");
+        let config_home = root.path().join("config-home");
+        let data_home = root.path().join("data-home");
+        let state_root = root.path().join("state-home");
+        for dir in [&workspace, &config_home, &data_home, &state_root] {
+            std::fs::create_dir_all(dir).expect("create temp directory");
+        }
+        let models_path = root.path().join("models.toml");
+        let base = base_url.trim_end_matches('/');
+        let catalog = format!(
+            "[[providers]]\n\
+             id = \"anthropic\"\n\
+             kind = \"anthropic\"\n\
+             base_url = \"{base}\"\n\
+             api_key_env = \"{SETUP_ANTHROPIC_ENV}\"\n\n\
+             [[providers]]\n\
+             id = \"openai\"\n\
+             kind = \"openai_compat\"\n\
+             base_url = \"{base}/v1\"\n\
+             api_key_env = \"{SETUP_OPENAI_ENV}\"\n\n\
+             [[models]]\n\
+             id = \"{TEST_MODEL}\"\n\
+             provider = \"anthropic\"\n\
+             context_window = 200000\n\
+             max_output = 16384\n\
+             supports_thinking = false\n\
+             supports_caching = false\n\
+             input_cost_per_mtok = 1.0\n\
+             output_cost_per_mtok = 2.0\n\n\
+             [[models]]\n\
+             id = \"{CHEAP_MODEL}\"\n\
+             provider = \"anthropic\"\n\
+             context_window = 100000\n\
+             max_output = 8192\n\
+             supports_thinking = false\n\
+             supports_caching = false\n\
+             input_cost_per_mtok = 0.5\n\
+             output_cost_per_mtok = 1.0\n\n\
+             [[models]]\n\
+             id = \"{SETUP_OPENAI_MODEL}\"\n\
+             provider = \"openai\"\n\
+             context_window = 128000\n\
+             max_output = 8192\n\
+             supports_thinking = false\n\
+             supports_caching = false\n\
+             input_cost_per_mtok = 1.0\n\
+             output_cost_per_mtok = 4.0\n"
+        );
+        std::fs::write(&models_path, catalog).expect("write models.toml");
+        let paths = ConfigPaths::from_roots(&config_home, &data_home, &workspace)
+            .with_model_catalog(&models_path);
+        Self {
+            _root: root,
+            workspace,
+            paths,
+            state_root,
+        }
+    }
+
+    fn options(&self) -> DesktopOptions {
+        DesktopOptions::for_workspace(&self.workspace)
+            .with_paths(self.paths.clone())
+            .with_state_root(&self.state_root)
+    }
+
+    fn auth(&self) -> opencode_integrations::config::AuthStore {
+        self.paths.auth_store()
+    }
+
+    fn workspace_arg(&self) -> String {
+        self.workspace.to_string_lossy().into_owned()
+    }
+
+    fn canonical_workspace(&self) -> PathBuf {
+        opencode_tui::runtime::canonicalize_workspace(&self.workspace)
+            .expect("canonicalize setup workspace")
+    }
+
+    fn global_config(&self) -> Option<String> {
+        std::fs::read_to_string(&self.paths.global_config).ok()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1792,6 +1899,758 @@ async fn updater_ipc_commands_are_registered_and_report_unavailable_feed() {
     assert!(
         runtime.try_lock_update().is_some(),
         "a failed install must not leave the update lock held"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Guided first-run onboarding: setup info, complete_setup and IPC
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_info_reports_workspace_models_and_key_detection() {
+    let fixture = SetupFixture::new("http://127.0.0.1:9");
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
+
+    // Startup failed (no key yet), but setup info still describes everything a
+    // brand-new user needs: workspace, provider cards, models and key state.
+    let info = runtime.setup_info().await.expect("setup info before key");
+    assert_eq!(
+        info.workspace_path,
+        fixture.canonical_workspace().display().to_string()
+    );
+    assert_eq!(info.configured_model, None);
+    assert_eq!(info.preferred_provider.as_deref(), Some("anthropic"));
+    let ids: Vec<&str> = info.providers.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, ["anthropic", "openai"]);
+
+    let anthropic = &info.providers[0];
+    assert_eq!(anthropic.label, "Anthropic (Claude)");
+    assert!(anthropic
+        .description
+        .contains("Claude Sonnet and Haiku models"));
+    assert_eq!(anthropic.env_var, SETUP_ANTHROPIC_ENV);
+    assert_eq!(anthropic.key_source, KeySource::Missing);
+    assert_eq!(
+        anthropic.key_url.as_deref(),
+        Some("https://console.anthropic.com/settings/keys")
+    );
+    assert_eq!(anthropic.key_placeholder, "sk-ant-…");
+    assert_eq!(anthropic.recommended_model, TEST_MODEL);
+    assert_eq!(
+        anthropic
+            .models
+            .iter()
+            .map(|model| (model.id.as_str(), model.context_window))
+            .collect::<Vec<_>>(),
+        [(TEST_MODEL, 200_000), (CHEAP_MODEL, 100_000)]
+    );
+
+    let openai = &info.providers[1];
+    assert_eq!(openai.label, "OpenAI (GPT)");
+    assert_eq!(openai.env_var, SETUP_OPENAI_ENV);
+    assert_eq!(openai.key_source, KeySource::Missing);
+    assert_eq!(
+        openai.key_url.as_deref(),
+        Some("https://platform.openai.com/api-keys")
+    );
+    assert_eq!(openai.key_placeholder, "sk-…");
+    assert_eq!(openai.recommended_model, SETUP_OPENAI_MODEL);
+    assert_eq!(openai.models.len(), 1);
+    assert_eq!(openai.models[0].context_window, 128_000);
+
+    // A stored key is detected on the next call and becomes the preferred
+    // provider (no configured model yet), without restarting the runtime.
+    fixture
+        .auth()
+        .save_api_key("openai", "sk-openai-stored")
+        .expect("store openai key");
+    let info = runtime
+        .setup_info()
+        .await
+        .expect("setup info after stored key");
+    assert_eq!(info.providers[0].key_source, KeySource::Missing);
+    assert_eq!(info.providers[1].key_source, KeySource::Stored);
+    assert_eq!(info.preferred_provider.as_deref(), Some("openai"));
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_info_prefers_the_configured_provider_and_uses_the_live_runtime_workspace() {
+    let fixture = SetupFixture::new("http://127.0.0.1:9");
+    fixture
+        .auth()
+        .save_api_key("anthropic", "sk-ant-live")
+        .expect("store anthropic key");
+    fixture
+        .auth()
+        .save_api_key("openai", "sk-openai-live")
+        .expect("store openai key");
+    std::fs::create_dir_all(&fixture.paths.global_config_dir).expect("create config dir");
+    std::fs::write(
+        &fixture.paths.global_config,
+        format!("default_model = \"{SETUP_OPENAI_MODEL}\"\n"),
+    )
+    .expect("write global config");
+
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
+
+    // The live runtime selects the configured OpenAI model, so setup info
+    // reports that model's provider (not the first catalog provider).
+    let info = runtime
+        .setup_info()
+        .await
+        .expect("setup info with live runtime");
+    assert_eq!(
+        info.workspace_path,
+        fixture.canonical_workspace().display().to_string()
+    );
+    assert_eq!(info.configured_model.as_deref(), Some(SETUP_OPENAI_MODEL));
+    assert_eq!(info.preferred_provider.as_deref(), Some("openai"));
+    assert!(info
+        .providers
+        .iter()
+        .all(|provider| provider.key_source == KeySource::Stored));
+
+    // After opening another workspace, setup info follows the live runtime.
+    let other = fixture
+        .workspace
+        .parent()
+        .expect("workspace parent")
+        .join("other-workspace");
+    std::fs::create_dir_all(&other).expect("create other workspace");
+    let opened = runtime
+        .open_workspace(other.to_str().expect("other workspace utf8"))
+        .await
+        .expect("open second workspace");
+    let other_canonical = other.canonicalize().expect("canonical other workspace");
+    let info = runtime
+        .setup_info()
+        .await
+        .expect("setup info after open_workspace");
+    assert_eq!(info.workspace_path, other_canonical.display().to_string());
+    assert_eq!(
+        opened.workspace_path,
+        opencode_core::normalize_path(&other_canonical)
+    );
+    assert_eq!(info.configured_model.as_deref(), Some(SETUP_OPENAI_MODEL));
+    assert_eq!(info.preferred_provider.as_deref(), Some("openai"));
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn complete_setup_saves_auth_and_config_and_opens_a_ready_workbench() {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(text_turn("Setup works."))]).await;
+    let fixture = SetupFixture::new(&provider.base_url);
+    let sink = Arc::new(RecordingSink::new());
+    let event_sink: Arc<dyn EventSink> = sink.clone();
+    let runtime = AppRuntime::start(fixture.options(), event_sink).await;
+
+    // Before onboarding, bootstrap fails cleanly: a brand-new config has no
+    // default model yet (and no key), so setup is required.
+    let startup_error = runtime.bootstrap().await.expect_err("setup blocks startup");
+    assert!(
+        startup_error.contains("no model configured for `build` mode"),
+        "unexpected startup error: {startup_error}"
+    );
+
+    let snapshot = runtime
+        .complete_setup(
+            "anthropic",
+            CHEAP_MODEL,
+            Some("  sk-ant-setup-key  "),
+            &fixture.workspace_arg(),
+        )
+        .await
+        .expect("complete setup");
+    assert_eq!(snapshot.model_id, CHEAP_MODEL);
+    assert_eq!(
+        snapshot.workspace_path,
+        opencode_core::normalize_path(&fixture.canonical_workspace())
+    );
+    assert_eq!(snapshot.mode, AgentMode::Build);
+    assert!(!snapshot.busy);
+    assert!(snapshot.session.is_none());
+    assert!(snapshot.sessions.is_empty());
+    assert!(snapshot.models.iter().any(|model| model.id == CHEAP_MODEL));
+
+    // Auth: trimmed key saved, file stays private (0600 on Unix).
+    assert_eq!(
+        fixture
+            .auth()
+            .stored_api_key("anthropic")
+            .expect("read stored key")
+            .as_deref(),
+        Some("sk-ant-setup-key")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&fixture.paths.auth_file)
+            .expect("auth metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "auth.toml must stay 0600");
+    }
+
+    // Global config: chosen default model plus read-only onboarding defaults;
+    // edit/shell/webfetch stay at their safe `ask` default.
+    let global = fixture.global_config().expect("global config written");
+    let parsed: toml::Table = global.parse().expect("global config parses");
+    assert_eq!(
+        parsed.get("default_model").and_then(toml::Value::as_str),
+        Some(CHEAP_MODEL)
+    );
+    let permissions = parsed
+        .get("permissions")
+        .and_then(toml::Value::as_table)
+        .expect("permissions table");
+    assert_eq!(permissions.len(), 4);
+    for action in ["read", "glob", "grep", "subagent"] {
+        assert_eq!(
+            permissions.get(action).and_then(toml::Value::as_str),
+            Some("allow"),
+            "expected `{action} = allow`"
+        );
+    }
+    for action in ["edit", "shell", "webfetch"] {
+        assert!(!permissions.contains_key(action), "unexpected `{action}`");
+    }
+    let effective = load_config(&fixture.paths).expect("load effective config");
+    assert_eq!(effective.default_model.as_deref(), Some(CHEAP_MODEL));
+    assert_eq!(effective.permission_rules().len(), 4);
+
+    // Setup info reflects the saved key and chosen model immediately.
+    let info = runtime.setup_info().await.expect("setup info after setup");
+    assert_eq!(info.providers[0].key_source, KeySource::Stored);
+    assert_eq!(info.configured_model.as_deref(), Some(CHEAP_MODEL));
+    assert_eq!(info.preferred_provider.as_deref(), Some("anthropic"));
+
+    // bootstrap works without restart, and a prompt uses the saved key + model.
+    let ready = runtime.bootstrap().await.expect("bootstrap after setup");
+    assert_eq!(ready.model_id, CHEAP_MODEL);
+    assert_eq!(ready.workspace_path, snapshot.workspace_path);
+    let sent = runtime
+        .send_prompt("Say hi")
+        .await
+        .expect("send prompt after setup");
+    let finished = wait_for_turn_finished(&sink, sent.session_id, EVENT_TIMEOUT).await;
+    assert!(
+        matches!(
+            finished,
+            AgentEvent::TurnFinished {
+                reason: TurnStopReason::Completed,
+                ..
+            }
+        ),
+        "unexpected turn finish: {finished:?}"
+    );
+    let after_turn = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(after_turn.model_id, CHEAP_MODEL);
+    assert!(after_turn.messages.len() >= 2, "turn messages persisted");
+    assert!(
+        provider
+            .requests()
+            .iter()
+            .any(|body| body.contains(CHEAP_MODEL)),
+        "the provider request must use the selected model"
+    );
+
+    // A fresh runtime (next app launch) also selects the saved model + key.
+    runtime.shutdown().await;
+    let restarted_sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let restarted = AppRuntime::start(fixture.options(), restarted_sink).await;
+    let restarted_snapshot = restarted
+        .bootstrap()
+        .await
+        .expect("restart resolves the saved model and key");
+    assert_eq!(restarted_snapshot.model_id, CHEAP_MODEL);
+    assert_eq!(restarted_snapshot.workspace_path, snapshot.workspace_path);
+    restarted.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn complete_setup_merges_global_config_and_preserves_existing_permissions() {
+    let fixture = SetupFixture::new("http://127.0.0.1:9");
+    std::fs::create_dir_all(&fixture.paths.global_config_dir).expect("create config dir");
+    let existing = "compaction_threshold = 0.6\n\
+                    max_steps_per_turn = 12\n\n\
+                    [agents.explore]\n\
+                    model = \"cheap-model\"\n\n\
+                    [permissions]\n\
+                    edit = \"allow\"\n\
+                    shell = \"deny\"\n";
+    std::fs::write(&fixture.paths.global_config, existing).expect("write existing config");
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
+
+    let snapshot = runtime
+        .complete_setup(
+            "anthropic",
+            TEST_MODEL,
+            Some("sk-ant-existing-config"),
+            &fixture.workspace_arg(),
+        )
+        .await
+        .expect("complete setup over existing config");
+    assert_eq!(snapshot.model_id, TEST_MODEL);
+
+    let global = fixture.global_config().expect("global config still exists");
+    let parsed: toml::Table = global.parse().expect("merged config parses");
+    assert_eq!(
+        parsed.get("default_model").and_then(toml::Value::as_str),
+        Some(TEST_MODEL)
+    );
+    assert_eq!(
+        parsed
+            .get("compaction_threshold")
+            .and_then(toml::Value::as_float),
+        Some(0.6)
+    );
+    assert_eq!(
+        parsed
+            .get("max_steps_per_turn")
+            .and_then(toml::Value::as_integer),
+        Some(12)
+    );
+    let permissions = parsed
+        .get("permissions")
+        .and_then(toml::Value::as_table)
+        .expect("existing permissions kept");
+    assert_eq!(permissions.len(), 2);
+    assert_eq!(
+        permissions.get("edit").and_then(toml::Value::as_str),
+        Some("allow")
+    );
+    assert_eq!(
+        permissions.get("shell").and_then(toml::Value::as_str),
+        Some("deny")
+    );
+    // No onboarding defaults were added on top of an existing permission table.
+    for action in ["read", "glob", "grep", "subagent"] {
+        assert!(!permissions.contains_key(action), "unexpected `{action}`");
+    }
+    let agents = parsed
+        .get("agents")
+        .and_then(toml::Value::as_table)
+        .expect("agents preserved");
+    assert_eq!(
+        agents
+            .get("explore")
+            .and_then(toml::Value::as_table)
+            .and_then(|explore| explore.get("model"))
+            .and_then(toml::Value::as_str),
+        Some(CHEAP_MODEL)
+    );
+
+    let effective = load_config(&fixture.paths).expect("load effective config");
+    assert_eq!(effective.default_model.as_deref(), Some(TEST_MODEL));
+    assert_eq!(
+        effective.model_id_for_mode(AgentMode::Explore),
+        Some(CHEAP_MODEL)
+    );
+    assert_eq!(effective.permission_rules().len(), 2);
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn complete_setup_rejects_invalid_input_without_writing_auth_or_config() {
+    let fixture = SetupFixture::new("http://127.0.0.1:9");
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
+    let workspace = fixture.workspace_arg();
+    let missing = fixture
+        .workspace
+        .parent()
+        .expect("workspace parent")
+        .join("missing-workspace");
+    let missing = missing.to_string_lossy().into_owned();
+
+    // Invalid workspace: rejected before any write, even with a pasted key.
+    let error = runtime
+        .complete_setup("anthropic", TEST_MODEL, Some("sk-never-saved"), &missing)
+        .await
+        .expect_err("missing workspace rejected");
+    assert!(error.contains("Cannot open workspace"), "error: {error}");
+    assert!(!fixture.paths.auth_file.exists(), "no auth.toml written");
+    assert!(
+        !fixture.paths.global_config.exists(),
+        "no config.toml written"
+    );
+
+    // Unknown provider, unknown model and a model from the other provider.
+    let error = runtime
+        .complete_setup("acme", TEST_MODEL, Some("sk-never-saved"), &workspace)
+        .await
+        .expect_err("unknown provider rejected");
+    assert!(error.contains("Unknown provider `acme`"), "error: {error}");
+    let error = runtime
+        .complete_setup(
+            "anthropic",
+            "missing-model",
+            Some("sk-never-saved"),
+            &workspace,
+        )
+        .await
+        .expect_err("unknown model rejected");
+    assert!(error.contains("not in the model catalog"), "error: {error}");
+    let error = runtime
+        .complete_setup(
+            "anthropic",
+            SETUP_OPENAI_MODEL,
+            Some("sk-never-saved"),
+            &workspace,
+        )
+        .await
+        .expect_err("cross-provider model rejected");
+    assert!(
+        error.contains("not available for Anthropic"),
+        "error: {error}"
+    );
+
+    // Missing key (omitted or blank): readable inline prompt, nothing written.
+    let error = runtime
+        .complete_setup("anthropic", TEST_MODEL, None, &workspace)
+        .await
+        .expect_err("missing key rejected");
+    assert_eq!(error, "Paste your Anthropic API key to continue.");
+    let error = runtime
+        .complete_setup("anthropic", TEST_MODEL, Some("   "), &workspace)
+        .await
+        .expect_err("blank key rejected");
+    assert_eq!(error, "Paste your Anthropic API key to continue.");
+    assert!(!fixture.paths.auth_file.exists(), "no auth.toml written");
+    assert!(
+        !fixture.paths.global_config.exists(),
+        "no config.toml written"
+    );
+
+    // A malformed existing config is never overwritten or destroyed, and the
+    // key is not saved before the config is known to be valid.
+    std::fs::create_dir_all(&fixture.paths.global_config_dir).expect("create config dir");
+    std::fs::write(&fixture.paths.global_config, "default_model = [\n").expect("write config");
+    let error = runtime
+        .complete_setup("anthropic", TEST_MODEL, Some("sk-never-saved"), &workspace)
+        .await
+        .expect_err("malformed config rejected");
+    assert!(
+        error.contains("Could not read your current configuration"),
+        "error: {error}"
+    );
+    assert!(
+        !fixture.paths.auth_file.exists(),
+        "auth untouched on malformed config"
+    );
+    assert_eq!(
+        fixture.global_config().as_deref(),
+        Some("default_model = [\n"),
+        "malformed config must be preserved byte-for-byte"
+    );
+
+    // Rejected attempts leave the runtime usable: a valid call still succeeds.
+    std::fs::remove_file(&fixture.paths.global_config).expect("remove malformed config");
+    let snapshot = runtime
+        .complete_setup("anthropic", TEST_MODEL, Some("  sk-valid  "), &workspace)
+        .await
+        .expect("valid setup after rejected attempts");
+    assert_eq!(snapshot.model_id, TEST_MODEL);
+    assert_eq!(
+        fixture
+            .auth()
+            .stored_api_key("anthropic")
+            .expect("stored key")
+            .as_deref(),
+        Some("sk-valid")
+    );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn complete_setup_reuses_a_stored_key_and_rotates_it_when_a_new_key_is_pasted() {
+    let fixture = SetupFixture::new("http://127.0.0.1:9");
+    fixture
+        .auth()
+        .save_api_key("anthropic", "sk-ant-stored")
+        .expect("seed stored key");
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
+
+    // Stored auth is detected as soon as the app opens; no retyping needed.
+    let info = runtime.setup_info().await.expect("setup info");
+    assert_eq!(info.providers[0].key_source, KeySource::Stored);
+    assert_eq!(info.preferred_provider.as_deref(), Some("anthropic"));
+
+    // One-click-ish: no key argument reuses the saved key.
+    let snapshot = runtime
+        .complete_setup("anthropic", TEST_MODEL, None, &fixture.workspace_arg())
+        .await
+        .expect("stored key setup");
+    assert_eq!(snapshot.model_id, TEST_MODEL);
+    assert_eq!(
+        fixture
+            .auth()
+            .stored_api_key("anthropic")
+            .expect("stored key")
+            .as_deref(),
+        Some("sk-ant-stored")
+    );
+    let parsed: toml::Table = fixture
+        .global_config()
+        .expect("config written")
+        .parse()
+        .expect("config parses");
+    assert_eq!(
+        parsed.get("default_model").and_then(toml::Value::as_str),
+        Some(TEST_MODEL)
+    );
+
+    // Changing key + model while a runtime is already running rebuilds it with
+    // the newly selected model and rotates the saved key.
+    let snapshot = runtime
+        .complete_setup(
+            "anthropic",
+            CHEAP_MODEL,
+            Some("  sk-ant-rotated  "),
+            &fixture.workspace_arg(),
+        )
+        .await
+        .expect("reconfigure with rotated key");
+    assert_eq!(snapshot.model_id, CHEAP_MODEL);
+    assert_eq!(
+        fixture
+            .auth()
+            .stored_api_key("anthropic")
+            .expect("stored key")
+            .as_deref(),
+        Some("sk-ant-rotated")
+    );
+    let parsed: toml::Table = fixture
+        .global_config()
+        .expect("config exists")
+        .parse()
+        .expect("config parses");
+    assert_eq!(
+        parsed.get("default_model").and_then(toml::Value::as_str),
+        Some(CHEAP_MODEL)
+    );
+    let ready = runtime.bootstrap().await.expect("bootstrap after rotation");
+    assert_eq!(ready.model_id, CHEAP_MODEL);
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn setup_ipc_commands_are_registered_with_the_documented_wire_shape() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = SetupFixture::new(&provider.base_url);
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // `get_setup_info` is registered and returns snake_case DTO fields.
+    let info = invoke_ipc(&webview, "get_setup_info", json!({})).expect("get_setup_info IPC");
+    assert_eq!(
+        info["workspace_path"],
+        fixture.canonical_workspace().display().to_string()
+    );
+    assert!(info["configured_model"].is_null());
+    assert_eq!(info["preferred_provider"], "anthropic");
+    assert_eq!(info["providers"][0]["id"], "anthropic");
+    assert_eq!(info["providers"][0]["label"], "Anthropic (Claude)");
+    assert_eq!(info["providers"][0]["env_var"], SETUP_ANTHROPIC_ENV);
+    assert_eq!(info["providers"][0]["key_source"], "missing");
+    assert_eq!(
+        info["providers"][0]["key_url"],
+        "https://console.anthropic.com/settings/keys"
+    );
+    assert_eq!(info["providers"][0]["key_placeholder"], "sk-ant-…");
+    assert_eq!(info["providers"][0]["recommended_model"], TEST_MODEL);
+    assert_eq!(info["providers"][0]["models"][0]["id"], TEST_MODEL);
+    assert_eq!(info["providers"][0]["models"][1]["id"], CHEAP_MODEL);
+    assert_eq!(info["providers"][1]["label"], "OpenAI (GPT)");
+    assert_eq!(info["providers"][1]["env_var"], SETUP_OPENAI_ENV);
+    assert_eq!(info["providers"][1]["key_source"], "missing");
+
+    // A missing key (camelCase `apiKey` omitted/null) rejects with the inline
+    // message and leaves auth + config untouched.
+    let error = invoke_ipc(
+        &webview,
+        "complete_setup",
+        json!({
+            "provider": "anthropic",
+            "model": TEST_MODEL,
+            "apiKey": null,
+            "workspace": fixture.workspace_arg(),
+        }),
+    )
+    .expect_err("missing key must reject over IPC");
+    assert_eq!(
+        error.as_str(),
+        Some("Paste your Anthropic API key to continue.")
+    );
+    assert!(!fixture.paths.auth_file.exists());
+    assert!(!fixture.paths.global_config.exists());
+
+    // The documented camelCase args save auth + global config and return the
+    // same WorkspaceSnapshot shape as `bootstrap`/`open_workspace`.
+    let snapshot = invoke_ipc(
+        &webview,
+        "complete_setup",
+        json!({
+            "provider": "anthropic",
+            "model": CHEAP_MODEL,
+            "apiKey": "sk-ipc-setup-key",
+            "workspace": fixture.workspace_arg(),
+        }),
+    )
+    .expect("complete_setup IPC ok");
+    assert_eq!(snapshot["model_id"], CHEAP_MODEL);
+    assert_eq!(
+        snapshot["workspace_path"],
+        opencode_core::normalize_path(&fixture.canonical_workspace())
+    );
+    assert_eq!(snapshot["mode"], "build");
+    assert_eq!(snapshot["busy"], false);
+    for key in [
+        "workspace_path",
+        "model_id",
+        "mode",
+        "busy",
+        "session",
+        "sessions",
+        "messages",
+        "models",
+        "warnings",
+    ] {
+        assert!(snapshot.get(key).is_some(), "missing snapshot key `{key}`");
+    }
+    assert_eq!(
+        fixture
+            .auth()
+            .stored_api_key("anthropic")
+            .expect("stored key")
+            .as_deref(),
+        Some("sk-ipc-setup-key")
+    );
+
+    // Key detection and configured model update on the next setup-info call.
+    let info = invoke_ipc(&webview, "get_setup_info", json!({})).expect("get_setup_info after");
+    assert_eq!(info["providers"][0]["key_source"], "stored");
+    assert_eq!(info["configured_model"], CHEAP_MODEL);
+    assert_eq!(info["preferred_provider"], "anthropic");
+
+    // bootstrap now succeeds through the same IPC channel without a restart.
+    let boot = invoke_ipc(&webview, "bootstrap", json!({})).expect("bootstrap after onboarding");
+    assert_eq!(boot["model_id"], CHEAP_MODEL);
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn complete_setup_cancels_an_active_turn_and_opens_the_chosen_model() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::delayed(text_turn("never delivered"), Duration::from_secs(2)),
+        ScriptedTurn::new(text_turn("after setup")),
+    ])
+    .await;
+    let fixture = SetupFixture::new(&provider.base_url);
+    fixture
+        .auth()
+        .save_api_key("anthropic", "sk-ant-existing")
+        .expect("seed stored key");
+    std::fs::create_dir_all(&fixture.paths.global_config_dir).expect("create config dir");
+    std::fs::write(
+        &fixture.paths.global_config,
+        format!("default_model = \"{TEST_MODEL}\"\n"),
+    )
+    .expect("write global config");
+    let sink = Arc::new(RecordingSink::new());
+    let event_sink: Arc<dyn EventSink> = sink.clone();
+    let runtime = AppRuntime::start(fixture.options(), event_sink).await;
+
+    // A turn is streaming when the user finishes onboarding.
+    let busy = runtime.bootstrap().await.expect("startup with stored key");
+    assert_eq!(busy.model_id, TEST_MODEL);
+    runtime
+        .send_prompt("cancel me")
+        .await
+        .expect("prompt accepted");
+    wait_for_requests(&provider, 1, EVENT_TIMEOUT).await;
+
+    // complete_setup reuses the open_workspace transition: cancel + join the
+    // active turn, then rebuild with the chosen model and open the workspace.
+    let snapshot = runtime
+        .complete_setup(
+            "anthropic",
+            CHEAP_MODEL,
+            Some("sk-ant-new"),
+            &fixture.workspace_arg(),
+        )
+        .await
+        .expect("complete setup while a turn is running");
+    assert_eq!(snapshot.model_id, CHEAP_MODEL);
+    assert!(
+        !snapshot.busy,
+        "the cancelled turn must not leave the new runtime busy"
+    );
+    assert!(snapshot.session.is_none(), "the old session is detached");
+    let events = sink.events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentEvent::TurnFinished {
+                reason: TurnStopReason::Cancelled,
+                ..
+            }
+        )),
+        "the active turn was cancelled"
+    );
+    assert_eq!(
+        fixture
+            .auth()
+            .stored_api_key("anthropic")
+            .expect("stored key")
+            .as_deref(),
+        Some("sk-ant-new")
+    );
+
+    // The rebuilt runtime is fully usable: the next prompt runs on the new model.
+    let sent = runtime
+        .send_prompt("after setup")
+        .await
+        .expect("prompt after setup accepted");
+    let finished = wait_for_turn_finished(&sink, sent.session_id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(idle.model_id, CHEAP_MODEL);
+    let requests = provider.requests();
+    assert!(
+        requests.iter().any(|body| body.contains(CHEAP_MODEL)),
+        "the follow-up turn uses the newly selected model"
     );
 
     runtime.shutdown().await;

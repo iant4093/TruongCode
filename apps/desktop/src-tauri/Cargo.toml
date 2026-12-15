@@ -23,6 +23,7 @@ tauri = { workspace = true, features = ["macos-private-api"] }
 tauri-plugin-updater.workspace = true
 tauri-plugin-process.workspace = true
 tauri-plugin-shell.workspace = true
+tauri-plugin-dialog.workspace = true
 opencode-core = { path = "../../../crates/core" }
 opencode-integrations = { path = "../../../crates/integrations" }
 opencode-storage = { path = "../../../crates/storage" }
@@ -30,6 +31,7 @@ opencode-tui = { path = "../../../crates/tui" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 

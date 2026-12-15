@@ -6,6 +6,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getVersion } from '@tauri-apps/api/app';
+import { isTauri } from './lib/tauri';
 import { normalizeUpdateFeed, normalizeUpdateProgress } from './lib/update';
 
 /** Tauri event name carrying every `AgentEvent` emitted by the runtime event bus. */
@@ -162,6 +163,58 @@ export interface UndoResult {
   session_id: string;
   snapshot_id: string;
   restored_files: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Guided first-run setup (T3.6) — `get_setup_info` / `complete_setup`
+// ---------------------------------------------------------------------------
+
+/** Where a provider's API key currently comes from. Environment wins. */
+export type KeySource = 'environment' | 'stored' | 'missing';
+
+/** One model offered by a provider in the onboarding model picker. */
+export interface SetupModel {
+  id: string;
+  label: string;
+  context_window: number;
+}
+
+/** One provider card / connect page in the onboarding flow. */
+export interface SetupProvider {
+  id: string;
+  label: string;
+  description: string;
+  /** Provider env var consulted before the auth file, e.g. `ANTHROPIC_API_KEY`. */
+  env_var: string;
+  key_source: KeySource;
+  /** Console page for creating a key, when known. */
+  key_url: string | null;
+  key_placeholder: string;
+  /** First catalog model for this provider; the default selection. */
+  recommended_model: string;
+  models: SetupModel[];
+}
+
+/**
+ * Returned by `get_setup_info`. Works before the runtime starts (startup
+ * failed) and while it is running; malformed config/auth rejects with a clean
+ * string that the onboarding fallback card renders.
+ */
+export interface SetupInfo {
+  /** Live runtime workspace when ready, else the app's canonical startup workspace. */
+  workspace_path: string;
+  configured_model: string | null;
+  preferred_provider: string | null;
+  providers: SetupProvider[];
+}
+
+/** Arguments for `complete_setup` (Tauri camelCase JS keys; responses stay snake_case). */
+export interface CompleteSetupArgs {
+  provider: string;
+  model: string;
+  /** New key to save; `null` reuses a detected environment or stored key. */
+  apiKey: string | null;
+  workspace: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -335,6 +388,52 @@ export function setModel(modelId: string): Promise<WorkspaceSnapshot> {
 /** Rebuild the runtime for another project directory. `path` is an absolute directory path. */
 export function openWorkspace(path: string): Promise<WorkspaceSnapshot> {
   return invoke<WorkspaceSnapshot>('open_workspace', { path });
+}
+
+// ---------------------------------------------------------------------------
+// Guided first-run setup commands
+// ---------------------------------------------------------------------------
+
+/** Providers/models, workspace to prefill and key detection for onboarding. */
+export function getSetupInfo(): Promise<SetupInfo> {
+  return invoke<SetupInfo>('get_setup_info');
+}
+
+/**
+ * Finish onboarding in one call: saves a pasted key (when given) and the
+ * chosen model + safe default permissions in the global config, then opens the
+ * workspace with that model. Returns the ready `WorkspaceSnapshot`.
+ */
+export function completeSetup(args: CompleteSetupArgs): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('complete_setup', {
+    provider: args.provider,
+    model: args.model,
+    apiKey: args.apiKey,
+    workspace: args.workspace,
+  });
+}
+
+/**
+ * Native folder picker via `tauri-plugin-dialog` (capability grants only
+ * `dialog:allow-open`). Resolves to the chosen directory, or `null` when the
+ * user cancels or when running outside Tauri (plain browser preview) — callers
+ * keep the editable path field either way.
+ */
+export async function pickWorkspaceDirectory(): Promise<string | null> {
+  if (!isTauri()) {
+    return null;
+  }
+  try {
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      title: 'Choose a workspace folder',
+    });
+    return typeof selected === 'string' && selected.trim().length > 0 ? selected : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Restore the latest snapshot of the active (or given) session. Pass `null` for the active session. */

@@ -37,7 +37,7 @@ export function SettingsView({
   const inFlight = isUpdateInFlight(update.phase);
   const runtimeTone = phase === 'ready' ? 'ok' : phase === 'setup' ? 'warn' : 'muted';
   const runtimeLabel =
-    phase === 'ready' ? 'Connected' : phase === 'setup' ? 'Setup required' : 'Starting…';
+    phase === 'ready' ? 'Connected' : phase === 'setup' ? 'Get started' : 'Starting…';
 
   return (
     <div className="settings-view">
@@ -119,7 +119,7 @@ export function SettingsView({
             )}
             {phase === 'setup' && (
               <span className="muted">
-                Finish setup in the workbench before starting a session; updates stay available
+                Connect a provider in the workbench to start a session; updates stay available
                 here.
               </span>
             )}

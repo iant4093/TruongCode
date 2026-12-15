@@ -48,10 +48,12 @@ use opencode_core::agent::AgentRunner;
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::engine::PermissionMode;
 use opencode_core::permission::PermissionDecision;
-use opencode_integrations::config::{ConfigError, ConfigPaths};
+use opencode_integrations::config::{catalog_for, load_config, ConfigError, ConfigPaths};
 use opencode_integrations::mcp::McpServerOutcome;
 use opencode_storage::repository::{NewSession, SessionRecord};
-use opencode_tui::runtime::{canonicalize_workspace, Runtime, RuntimeError, RuntimeOptions};
+use opencode_tui::runtime::{
+    canonicalize_workspace, config_paths, Runtime, RuntimeError, RuntimeOptions,
+};
 use opencode_tui::tui::undo_last_snapshot;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -61,6 +63,10 @@ use crate::bridge::{spawn_event_bridge, BridgeHandle, EventSink};
 use crate::dto::{
     MessageDto, ModelDto, SendPromptResult, SessionDetail, SessionDto, UndoResult,
     WorkspaceSnapshot,
+};
+use crate::setup::{
+    apply_onboarding_config, build_setup_info, read_global_config, serialize_global_config,
+    validate_api_key, validate_provider_model, validate_workspace, write_global_config, SetupInfo,
 };
 use crate::updater::UpdateLockGuard;
 
@@ -635,25 +641,115 @@ impl AppRuntime {
                 )
             };
             let runtime = self.build_preferred(&workspace, preferred, mode).await?;
-            let (new_runtime, new_bridge) = self.adopt_runtime(runtime);
-            let (old_runtime, old_bridge) = {
-                let mut state = self.inner.lock().await;
-                if state.retired {
-                    drop(state);
-                    retire_runtime(Some(new_bridge), Some(new_runtime)).await;
-                    return Err("the TruongCode runtime has been shut down".to_owned());
-                }
-                let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
-                let old_bridge = state.bridge.replace(new_bridge);
-                state.session = None;
-                state.runner = None;
-                state.turn_task = None;
-                state.busy = false;
-                state.startup_error = None;
-                (old_runtime, old_bridge)
-            };
-            retire_runtime(old_bridge, old_runtime).await;
-            Ok(())
+            self.install_runtime(runtime).await
+        }
+        .await;
+        self.end_transition().await;
+        result?;
+        self.snapshot().await
+    }
+
+    /// Describe the guided first-run setup: providers/models from the loaded
+    /// catalog, the workspace to prefill, the configured build model and where
+    /// each provider's API key currently comes from.
+    ///
+    /// Works before the runtime starts (after a startup failure) and while it
+    /// is running, so a future "change setup" entry point can reuse it. When a
+    /// runtime is live its workspace and config paths are used; otherwise the
+    /// injected [`DesktopOptions::paths`] (relocated for the startup workspace)
+    /// or the environment-derived paths are resolved the same way the runtime
+    /// builder resolves them.
+    pub async fn setup_info(&self) -> Result<SetupInfo, String> {
+        let active = {
+            let state = self.inner.lock().await;
+            if state.retired {
+                return Err("the TruongCode runtime has been shut down".to_owned());
+            }
+            state
+                .runtime
+                .as_ref()
+                .map(|runtime| (runtime.workspace_root.clone(), runtime.loaded.paths.clone()))
+        };
+        let (workspace, paths) = match active {
+            Some((workspace, paths)) => (workspace, paths),
+            None => {
+                let startup = startup_workspace(&self.options);
+                // Canonicalize an existing startup workspace so the prefilled
+                // path matches the canonical path `complete_setup` reports;
+                // fall back to the raw path when it does not resolve yet.
+                let workspace = canonicalize_workspace(&startup).unwrap_or(startup);
+                let paths = self.paths_for(&workspace)?;
+                (workspace, paths)
+            }
+        };
+        build_setup_info(&paths, &workspace, |name| std::env::var(name).ok())
+    }
+
+    /// Complete guided onboarding in one step: validate everything, save the
+    /// pasted key when given, update the global config, then open the chosen
+    /// workspace with the chosen model — all without restarting the app.
+    ///
+    /// Validation is read-only and runs before any transition or write: an
+    /// invalid workspace, unknown provider/model, malformed config/auth file or
+    /// missing key leaves both `auth.toml` and `config.toml` untouched. The
+    /// key is only saved when `api_key` is non-empty after trimming; otherwise
+    /// an environment or already stored key must exist. The global config
+    /// keeps every existing key and permission rule: `default_model` is set to
+    /// the chosen model and, only when no `[permissions]` table exists, the
+    /// safe read-only onboarding defaults are added.
+    ///
+    /// The workspace transition cancels and waits for any active turn exactly
+    /// like [`AppRuntime::open_workspace`], then builds a fresh runtime with
+    /// the explicit chosen model, replaces the bridge, clears the startup error
+    /// and retires the old runtime. On success the same [`WorkspaceSnapshot`]
+    /// as `open_workspace`/`bootstrap` is returned. If the build fails after
+    /// the files were written, the clean error is returned and the previous
+    /// runtime/startup error are left in place; retrying is safe.
+    pub async fn complete_setup(
+        &self,
+        provider: &str,
+        model: &str,
+        api_key: Option<&str>,
+        workspace: &str,
+    ) -> Result<WorkspaceSnapshot, String> {
+        // --- read-only validation: nothing is written on any error here -----
+        let workspace_path = validate_workspace(workspace)?;
+        let paths = self.paths_for(&workspace_path)?;
+        let catalog = catalog_for(&paths)
+            .map_err(|error| format!("Could not load the model catalog: {error}"))?;
+        let (provider_spec, model_spec) = validate_provider_model(&catalog, provider, model)?;
+        let provider_id = provider_spec.id.clone();
+        let model_id = model_spec.id.clone();
+        let pasted_key = validate_api_key(&paths.auth_store(), provider_spec, api_key)?;
+        // Load the effective config (validates TOML and semantics) and read the
+        // raw global table before writing, so a malformed existing file is
+        // never silently overwritten.
+        load_config(&paths).map_err(|error| {
+            format!(
+                "Could not read your current configuration: {error}. Fix or remove the file, then retry."
+            )
+        })?;
+        let mut global_config = read_global_config(&paths.global_config)?;
+        apply_onboarding_config(&mut global_config, &model_id);
+        let serialized = serialize_global_config(&global_config)?;
+
+        self.begin_transition().await?;
+        let result: Result<(), String> = async {
+            if self.inner.lock().await.retired {
+                return Err("the TruongCode runtime has been shut down".to_owned());
+            }
+            let auth = paths.auth_store();
+            if let Some(key) = &pasted_key {
+                auth.save_api_key(&provider_id, key)
+                    .map_err(|error| format!("Could not save your API key: {error}"))?;
+            }
+            write_global_config(&paths.global_config, &serialized)?;
+            let mode = self.inner.lock().await.mode;
+            let runtime =
+                build_runtime(&self.options, &workspace_path, Some(model_id.clone()), mode)
+                    .await
+                    .map_err(|error| startup_error_message(&workspace_path, &error))?;
+            self.install_runtime(runtime).await
         }
         .await;
         self.end_transition().await;
@@ -816,21 +912,7 @@ impl AppRuntime {
                 )
             };
             let runtime = self.build_preferred(&workspace, preferred, mode).await?;
-            let (new_runtime, new_bridge) = self.adopt_runtime(runtime);
-            let old_bridge = {
-                let mut state = self.inner.lock().await;
-                if state.retired {
-                    drop(state);
-                    retire_runtime(Some(new_bridge), Some(new_runtime)).await;
-                    return Err("the TruongCode runtime has been shut down".to_owned());
-                }
-                state.runtime = Some(new_runtime);
-                state.bridge.replace(new_bridge)
-            };
-            if let Some(old_bridge) = old_bridge {
-                old_bridge.stop().await;
-            }
-            Ok(())
+            self.install_runtime(runtime).await
         }
         .await;
         {
@@ -842,6 +924,49 @@ impl AppRuntime {
             state.transitioning = false;
         }
         result
+    }
+
+    /// Install a freshly built runtime as the active workspace runtime: adopt
+    /// its event bridge, swap it in, clear the previous session/runner/turn and
+    /// the stored startup error, then retire the old runtime so its bridge and
+    /// MCP/LSP children stop.
+    ///
+    /// The caller must hold the transition flag (see
+    /// [`AppRuntime::begin_transition`]) so no turn or concurrent lifecycle
+    /// command can race the swap. A runtime that was already retired while the
+    /// rebuild ran is shut down instead of being installed.
+    async fn install_runtime(&self, runtime: Runtime) -> Result<(), String> {
+        let (new_runtime, new_bridge) = self.adopt_runtime(runtime);
+        let (old_runtime, old_bridge) = {
+            let mut state = self.inner.lock().await;
+            if state.retired {
+                drop(state);
+                retire_runtime(Some(new_bridge), Some(new_runtime)).await;
+                return Err("the TruongCode runtime has been shut down".to_owned());
+            }
+            let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
+            let old_bridge = state.bridge.replace(new_bridge);
+            state.session = None;
+            state.runner = None;
+            state.turn_task = None;
+            state.busy = false;
+            state.startup_error = None;
+            (old_runtime, old_bridge)
+        };
+        retire_runtime(old_bridge, old_runtime).await;
+        Ok(())
+    }
+
+    /// Resolve config/auth/catalog paths for `workspace_root`: the injected
+    /// [`DesktopOptions::paths`] relocated to the workspace (tests and
+    /// embedders), or the environment-derived paths with the catalog override,
+    /// matching [`build_runtime`].
+    fn paths_for(&self, workspace_root: &Path) -> Result<ConfigPaths, String> {
+        match &self.options.paths {
+            Some(paths) => Ok(relocated_paths(paths, workspace_root)),
+            None => config_paths(workspace_root)
+                .map_err(|error| format!("Could not resolve the config paths: {error}")),
+        }
     }
 
     /// Build a runtime for `workspace_root`, keeping the preferred model when

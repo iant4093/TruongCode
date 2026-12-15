@@ -19,6 +19,7 @@ use crate::app::AppRuntime;
 use crate::dto::{
     ModelDto, SendPromptResult, SessionDetail, SessionDto, UndoResult, WorkspaceSnapshot,
 };
+use crate::setup::SetupInfo;
 
 /// Runtime snapshot for initial load and for recovering from a startup error.
 #[tauri::command]
@@ -113,4 +114,27 @@ pub async fn open_workspace(
     path: String,
 ) -> Result<WorkspaceSnapshot, String> {
     state.inner().open_workspace(&path).await
+}
+
+/// Provider/model choices, prefilled workspace and key detection for guided
+/// first-run setup. Rejects with a clean string when config/auth cannot load.
+#[tauri::command]
+pub async fn get_setup_info(state: State<'_, Arc<AppRuntime>>) -> Result<SetupInfo, String> {
+    state.inner().setup_info().await
+}
+
+/// Save the chosen key (when pasted) and global config, then open the chosen
+/// workspace with the chosen model and return the ready `WorkspaceSnapshot`.
+#[tauri::command]
+pub async fn complete_setup(
+    state: State<'_, Arc<AppRuntime>>,
+    provider: String,
+    model: String,
+    api_key: Option<String>,
+    workspace: String,
+) -> Result<WorkspaceSnapshot, String> {
+    state
+        .inner()
+        .complete_setup(&provider, &model, api_key.as_deref(), &workspace)
+        .await
 }

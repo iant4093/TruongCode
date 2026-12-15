@@ -68,10 +68,15 @@ commit it. Every change in this repo must stay consistent with these conventions
   `TruongTemplate/styling/codex-dark/theme.css`; put workbench-only layout in
   `src/styles/workbench.css` using its tokens and classes. Do **not** reintroduce Svelte, a
   bespoke desktop visual language, or Copper Tide desktop styling/terms. The Ratatui terminal UI
-  keeps its own original **Copper Tide** theme. External links use the template `openExternalUrl`
-  helper (shell plugin with `shell:allow-open` scoped to the GitHub Releases URL); raw
-  `updater`/`process` permissions stay out of the WebView. Copy only the template files you need;
-  never add the template as a submodule.
+  keeps its own original **Copper Tide** theme. First-run setup is guided onboarding inside that
+  shell (provider cards → key/model/workspace → **Start using TruongCode**), driven by the model
+  catalog through `get_setup_info`/`complete_setup`; keep manual config/CLI instructions out of
+  the primary flow and keep raw startup errors in collapsed technical details. External links use
+  the template `openExternalUrl` helper (shell plugin with `shell:allow-open` scoped to the GitHub
+  Releases URL plus the Anthropic and OpenAI API-key console pages used by onboarding); raw
+  `updater`/`process` permissions stay out of the WebView. Native folder selection uses
+  `tauri-plugin-dialog` with only `dialog:allow-open` granted. Copy only the template files you
+  need; never add the template as a submodule.
 * The template is a reference, not a dependency: copy only the files you need and never add it as
   a submodule.
 
