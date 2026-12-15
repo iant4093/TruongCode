@@ -138,7 +138,7 @@ Install a release, or build from source with `npm run app:dev` / `npm run app:bu
 | Storage | SQLite via `rusqlite` (bundled), hidden-directory Git snapshots |
 | Terminal UI | `ratatui`, `crossterm`, `clap`, `syntect` |
 | Integrations | `lsp-types` JSON-RPC over stdio, MCP stdio + Streamable HTTP client, `toml`, `directories` |
-| Desktop | Tauri 2, Svelte 5, TypeScript, Vite, Shiki, marked, DOMPurify, Vitest |
+| Desktop | Tauri 2 + signed updater, Svelte 5, TypeScript, Vite, Shiki, marked, DOMPurify, Vitest |
 | Delivery | GitHub Actions on macOS + Windows (Node 22 + Rust 1.94), Dependabot, SHA-pinned Actions |
 
 ## Build locally
@@ -172,7 +172,7 @@ cargo test --workspace --locked                     # 517 tests
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
 cd apps/desktop
-npm test                                            # 116 Vitest tests
+npm test                                            # 168 Vitest tests
 npm run check                                       # svelte-check
 npm run build
 ```
