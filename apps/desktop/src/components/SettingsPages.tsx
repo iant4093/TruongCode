@@ -19,15 +19,20 @@ import { modelDisplayLabel, providerLabel } from '../lib/view';
 import { sameProjectPath } from '../lib/projects';
 import { openExternalUrl } from '../lib/tauri';
 import {
+  CODE_FONT_OPTIONS,
   COLOR_SCHEME_NOTE,
   COLOR_SCHEME_OPTIONS,
   REDUCE_MOTION_OPTIONS,
+  UI_FONT_OPTIONS,
   ZOOM_OPTIONS,
   modelVisibilityCounts,
   reduceMotionDescription,
+  type CodeFontId,
+  type UiFontId,
   type UiPreferences,
   type ZoomPercent,
 } from '../lib/preferences';
+import { SOUND_TOGGLES } from '../lib/sounds';
 import {
   filterSetupProviders,
   groupModelsByProvider,
@@ -287,7 +292,7 @@ export function AppearancePanel({
       <div className="card settings-pref-card" role="group" aria-label="Appearance">
         <Row
           title="Color scheme"
-          description={`Choose between the built-in Dark scheme and following the system. ${COLOR_SCHEME_NOTE}`}
+          description={COLOR_SCHEME_NOTE}
         >
           <SegmentedControl
             label="Color scheme"
@@ -298,9 +303,43 @@ export function AppearancePanel({
         </Row>
         <Row
           title="Theme"
-          description="TruongCode Dark — the bundled Codex Dark surface. Other themes are not available in this build."
+          description="TruongCode — the bundled Codex-style surface. Dark and Light follow the color scheme above; other theme presets are not available in this build."
         >
-          <span className="settings-static-value">TruongCode Dark</span>
+          <span className="settings-static-value">TruongCode Dark / Light</span>
+        </Row>
+        <Row
+          title="UI Font"
+          description="Font stack used for the interface text. Options map to fonts installed on your system; missing fonts fall back naturally."
+        >
+          <select
+            className="settings-select"
+            aria-label="UI Font"
+            value={preferences.uiFont}
+            onChange={(event) => onChangePreferences({ uiFont: event.target.value as UiFontId })}
+          >
+            {UI_FONT_OPTIONS.map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </Row>
+        <Row
+          title="Code Font"
+          description="Font stack used for code blocks, inline code and monospace paths. Falls back naturally when a font is absent."
+        >
+          <select
+            className="settings-select"
+            aria-label="Code Font"
+            value={preferences.codeFont}
+            onChange={(event) => onChangePreferences({ codeFont: event.target.value as CodeFontId })}
+          >
+            {CODE_FONT_OPTIONS.map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
         </Row>
         <Row
           title="Zoom"
@@ -326,10 +365,14 @@ export function AppearancePanel({
         </Row>
       </div>
       <p className="settings-footnote">
-        Zoom scales the app shell (sidebar, panel, composer and inline composer popups) from 90% to
-        120%; floating menus and dialogs stay at their normal size so they always fit the window.
-        Reduce motion “On” disables animations and transitions everywhere; “Off” allows them even
-        when your system prefers reduced motion.
+        Color scheme switches the shell, sidebar, panel, workbench, Home, Settings, menus, dialogs,
+        toasts, onboarding, inline code and diffs between the bundled Dark and Light palettes;
+        fenced code blocks keep the dark Shiki syntax surface in both schemes. System follows your
+        OS appearance live. Font choices apply immediately via the interface and mono CSS
+        variables. Zoom scales the app shell (sidebar, panel, composer and inline composer popups)
+        from 90% to 120%; floating menus and dialogs stay at their normal size so they always fit
+        the window. Reduce motion “On” disables animations and transitions everywhere; “Off”
+        allows them even when your system prefers reduced motion.
       </p>
     </section>
   );
@@ -868,6 +911,129 @@ export function ProvidersPanel({
           </p>
         </>
       )}
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Notifications (T10)
+// ---------------------------------------------------------------------------
+
+const NOTIFICATION_ROWS: ReadonlyArray<{
+  key: 'notifyAgent' | 'notifyPermissions' | 'notifyErrors';
+  label: string;
+  description: string;
+}> = [
+  {
+    key: 'notifyAgent',
+    label: 'Agent',
+    description: 'Show a system notification when the agent is complete or needs attention.',
+  },
+  {
+    key: 'notifyPermissions',
+    label: 'Permissions',
+    description: 'Show a system notification when a permission is required.',
+  },
+  {
+    key: 'notifyErrors',
+    label: 'Errors',
+    description: 'Show a system notification when an error occurs.',
+  },
+];
+
+export function NotificationsPanel({
+  preferences,
+  onChangePreferences,
+  permission,
+  onRequestPermission,
+}: {
+  preferences: UiPreferences;
+  onChangePreferences: (patch: Partial<UiPreferences>) => void;
+  permission: 'unknown' | 'granted' | 'denied' | 'unsupported';
+  onRequestPermission: () => void;
+}) {
+  return (
+    <section aria-labelledby="settings-notifications-title">
+      <div className="settings-page-head">
+        <div>
+          <h3 id="settings-notifications-title" className="settings-page-title">
+            Notifications
+          </h3>
+          <p className="muted settings-page-sub">
+            Choose when to receive desktop notifications and hear sounds. Desktop notifications
+            only fire while TruongCode is unfocused or hidden — never for a turn you are watching.
+          </p>
+        </div>
+      </div>
+
+      <h4 className="settings-section-heading settings-group-first">Desktop notifications</h4>
+      <div className="card settings-pref-card" role="group" aria-label="Desktop notifications">
+        {NOTIFICATION_ROWS.map((row) => (
+          <Row key={row.key} title={row.label} description={row.description}>
+            <ToggleSwitch
+              checked={preferences[row.key]}
+              onChange={(next) => onChangePreferences({ [row.key]: next })}
+              label={`Desktop notification: ${row.label}`}
+            />
+          </Row>
+        ))}
+      </div>
+
+      {permission === 'denied' ? (
+        <div className="settings-notify-status is-warn" role="status">
+          <div className="settings-notify-status-copy">
+            <strong>Desktop notifications are blocked.</strong> Allow notifications for TruongCode
+            in your system notification settings, then retry. Until then, no OS notifications are
+            sent; in-app sounds and the permission dialog keep working.
+          </div>
+          <button type="button" className="button" onClick={onRequestPermission}>
+            Retry permission
+          </button>
+        </div>
+      ) : permission === 'unsupported' ? (
+        <div className="settings-notify-status is-warn" role="status">
+          <div className="settings-notify-status-copy">
+            <strong>Desktop notifications aren&apos;t available in this environment.</strong> The
+            operating system or browser did not provide a notification API; the toggles are saved
+            and will apply where notifications are supported. In-app sounds still work.
+          </div>
+        </div>
+      ) : permission === 'granted' ? (
+        <div className="settings-notify-status is-ok" role="status">
+          <div className="settings-notify-status-copy">
+            <strong>OS permission granted.</strong> Notifications appear when the app is unfocused
+            or hidden. They include only the app name, event type and a short sanitized session
+            title or tool label — never prompts, arguments or credentials.
+          </div>
+        </div>
+      ) : (
+        <div className="settings-notify-status" role="status">
+          <div className="settings-notify-status-copy">
+            <strong>OS permission is requested when you enable a desktop notification.</strong>{' '}
+            Desktop notifications only fire while TruongCode is unfocused or hidden, and only for
+            the event types enabled above. They include only the app name, event type and a short
+            sanitized session title or tool label — never prompts, arguments or credentials.
+          </div>
+        </div>
+      )}
+
+      <h4 className="settings-section-heading">Sound effects</h4>
+      <div className="card settings-pref-card" role="group" aria-label="Sound effects">
+        {SOUND_TOGGLES.map((row) => (
+          <Row key={row.kind} title={row.label} description={row.description}>
+            <ToggleSwitch
+              checked={preferences[row.key]}
+              onChange={(next) => onChangePreferences({ [row.key]: next })}
+              label={`Sound effect: ${row.label}`}
+            />
+          </Row>
+        ))}
+      </div>
+      <p className="settings-footnote">
+        Sounds are short, quiet chimes synthesized in-app with the Web Audio API (no sound packs
+        or files). Notification and sound toggles persist on this device. Questions notifications
+        are not shown — there is no questions surface in this build.
+      </p>
     </section>
   );
 }

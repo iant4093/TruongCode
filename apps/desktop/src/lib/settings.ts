@@ -10,6 +10,7 @@ import { modelDisplayLabel, providerLabel } from './view';
 export type SettingsTabId =
   | 'preferences'
   | 'appearance'
+  | 'notifications'
   | 'shortcuts'
   | 'providers'
   | 'models'
@@ -24,15 +25,17 @@ export interface SettingsTab {
 }
 
 /**
- * Settings nav in OpenCode's order (T9): Preferences, Appearance, Shortcuts,
- * Providers, Models, Projects, About, then our advanced Permissions and MCP
- * servers pages (T6.3). Unimplemented OpenCode categories (Notifications,
- * Extensions, Worktrees, Server, Pairing, Browser, Experimental) are omitted
- * rather than faked.
+ * Settings nav in OpenCode's order (T9 + T10): Preferences, Appearance,
+ * Notifications, Shortcuts, Providers, Models, Projects, About, then our
+ * advanced Permissions and MCP servers pages (T6.3). Unimplemented OpenCode
+ * categories (Extensions, Worktrees, Server, Pairing, Browser, Experimental)
+ * are omitted rather than faked; Notifications only exposes real toggles for
+ * this app's events (no Questions, no named sound packs).
  */
 export const SETTINGS_TABS: readonly SettingsTab[] = [
   { id: 'preferences', label: 'Preferences' },
   { id: 'appearance', label: 'Appearance' },
+  { id: 'notifications', label: 'Notifications' },
   { id: 'shortcuts', label: 'Shortcuts' },
   { id: 'providers', label: 'Providers' },
   { id: 'models', label: 'Models' },

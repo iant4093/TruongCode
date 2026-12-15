@@ -9,6 +9,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   ArrowLeft,
+  Bell,
   Boxes,
   Folder,
   Info,
@@ -36,6 +37,7 @@ import {
   AboutPanel,
   AppearancePanel,
   ModelsPanel,
+  NotificationsPanel,
   PreferencesPanel,
   ProjectsPanel,
   ProvidersPanel,
@@ -45,6 +47,7 @@ import { Spinner } from './ui';
 const SETTINGS_TAB_ICONS = {
   preferences: SlidersHorizontal,
   appearance: Palette,
+  notifications: Bell,
   shortcuts: Keyboard,
   providers: Plug,
   models: Boxes,
@@ -66,6 +69,8 @@ export function SettingsView({
   permissionError,
   preferences,
   onChangePreferences,
+  notificationsPermission,
+  onRequestNotificationPermission,
   onToggleModelVisibility,
   onShowAllModels,
   setupInfo,
@@ -101,6 +106,8 @@ export function SettingsView({
   permissionError: string | null;
   preferences: UiPreferences;
   onChangePreferences: (patch: Partial<UiPreferences>) => void;
+  notificationsPermission: 'unknown' | 'granted' | 'denied' | 'unsupported';
+  onRequestNotificationPermission: () => void;
   onToggleModelVisibility: (modelId: string) => void;
   onShowAllModels: () => void;
   setupInfo: SetupInfo | null;
@@ -239,6 +246,15 @@ export function SettingsView({
             <AppearancePanel
               preferences={preferences}
               onChangePreferences={onChangePreferences}
+            />
+          )}
+
+          {activeTab === 'notifications' && (
+            <NotificationsPanel
+              preferences={preferences}
+              onChangePreferences={onChangePreferences}
+              permission={notificationsPermission}
+              onRequestPermission={onRequestNotificationPermission}
             />
           )}
 

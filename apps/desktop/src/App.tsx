@@ -112,6 +112,18 @@ import { sameProjectPath, shellBreadcrumb } from './lib/projects';
 import { adjacentSessionId, sessionTitle } from './lib/sessions';
 import { paletteCommands, type PaletteCommandId } from './lib/palette';
 import { permissionEffectLabel, permissionLabel } from './lib/settings';
+import { permissionActionLabel } from './lib/permission';
+import {
+  ensureNotificationPermission,
+  sendDesktopNotification,
+} from './lib/nativeNotify';
+import {
+  isErrorStopReason,
+  shouldSendDesktopNotification,
+  type DesktopNotificationKind,
+  type NotificationContext,
+} from './lib/notifications';
+import { playUiSound, soundEnabled, type UiSoundKind } from './lib/sounds';
 import {
   applyPreferencesToDocument,
   loadPreferences,
@@ -201,6 +213,8 @@ interface AppState {
   /** Settings → Projects: add-project picker/open state + inline error. */
   settingsProjectAdding: boolean;
   settingsProjectError: string | null;
+  /** OS notification permission as last observed/requested (T10). */
+  notificationsPermission: 'unknown' | 'granted' | 'denied' | 'unsupported';
   /** App-wide command palette (mod+k / mod+shift+p). */
   paletteOpen: boolean;
   /** Rename session dialog (Ctrl+R, palette, `/rename`). */
@@ -300,6 +314,7 @@ function initialAppState(): AppState {
     settingsSetupError: null,
     settingsProjectAdding: false,
     settingsProjectError: null,
+    notificationsPermission: 'unknown',
     paletteOpen: false,
     renameOpen: false,
     renameBusy: false,
@@ -343,6 +358,14 @@ export function App() {
   }, []);
 
   // --- DOM / bookkeeping refs ---------------------------------------------
+  // Window focus is tracked from window focus/blur events (not just
+  // document.hasFocus at send time) so unfocused desktop notifications and
+  // sounds behave predictably; initial state reflects the real window.
+  const windowFocusedRef = useRef(
+    typeof document === 'undefined' ? true : document.hasFocus(),
+  );
+  const wasEmptyThreadRef = useRef(false);
+  const lastErrorNotifyAtRef = useRef(0);
   const scrollerRef = useRef<HTMLDivElement>(null);
   const scrollContentRef = useRef<HTMLDivElement>(null);
   const reducedMotionRef = useRef(false);
@@ -555,10 +578,80 @@ export function App() {
   // Persist + apply UI preferences immediately (localStorage, T9). The store
   // is presentation-only; nothing security-related is read from it here.
   function updatePreferences(patch: Partial<UiPreferences>) {
-    const next: UiPreferences = { ...ref.current.preferences, ...patch };
+    const prev = ref.current.preferences;
+    const next: UiPreferences = { ...prev, ...patch };
+    const enablingDesktopNotification =
+      (patch.notifyAgent === true && !prev.notifyAgent) ||
+      (patch.notifyPermissions === true && !prev.notifyPermissions) ||
+      (patch.notifyErrors === true && !prev.notifyErrors);
     savePreferences(next);
     applyPreferencesToDocument(next);
     update((s) => ({ ...s, preferences: next }));
+    // Ask for OS permission the first time a desktop notification toggle is
+    // switched on (never on app start); denial is reflected inline on the
+    // Notifications page instead of repeated prompts.
+    if (enablingDesktopNotification) void requestNotificationPermission();
+  }
+
+  // --- Notifications + sound gating (T10) ----------------------------------
+  async function requestNotificationPermission(): Promise<void> {
+    const result = await ensureNotificationPermission();
+    update((s) =>
+      s.notificationsPermission === result ? s : { ...s, notificationsPermission: result },
+    );
+  }
+
+  async function notifyDesktop(
+    kind: DesktopNotificationKind,
+    context: NotificationContext,
+  ): Promise<void> {
+    // Once the OS/browser denied permission, stop trying (and never re-prompt)
+    // on every event; Settings offers an explicit Retry, and enabling a
+    // notification toggle asks again.
+    if (ref.current.notificationsPermission === 'denied') return;
+    const result = await sendDesktopNotification(kind, context);
+    if (result.status === 'sent') {
+      update((s) =>
+        s.notificationsPermission === 'granted' ? s : { ...s, notificationsPermission: 'granted' },
+      );
+    } else if (result.status === 'denied') {
+      update((s) =>
+        s.notificationsPermission === 'denied' ? s : { ...s, notificationsPermission: 'denied' },
+      );
+    } else if (result.status === 'unsupported') {
+      update((s) =>
+        s.notificationsPermission === 'unsupported'
+          ? s
+          : { ...s, notificationsPermission: 'unsupported' },
+      );
+    }
+  }
+
+  /** Send an OS notification only when the kind is enabled AND the app is away. */
+  function maybeNotifyDesktop(kind: DesktopNotificationKind, context: NotificationContext): void {
+    const cur = ref.current;
+    const hidden = typeof document !== 'undefined' && document.hidden;
+    if (
+      !shouldSendDesktopNotification({
+        kind,
+        prefs: cur.preferences,
+        windowFocused: windowFocusedRef.current,
+        documentHidden: hidden,
+      })
+    ) {
+      return;
+    }
+    void notifyDesktop(kind, context);
+  }
+
+  /** Play the in-app chime when the user enabled it for this event. */
+  function maybePlaySound(kind: UiSoundKind): void {
+    if (soundEnabled(ref.current.preferences, kind)) playUiSound(kind);
+  }
+
+  function activeSessionTitle(): string {
+    const title = ref.current.board.activeSession?.title?.trim();
+    return title && title.length > 0 ? title : 'Untitled session';
   }
 
   function handleToggleModelVisibility(modelId: string) {
@@ -762,6 +855,11 @@ export function App() {
           });
         return;
       }
+      // Real prompt (not auto-accepted): subtle chime while focused; an OS
+      // notification only when the app is unfocused/hidden and Permissions
+      // notifications are enabled. Bodies never include the full target.
+      maybePlaySound('permissions');
+      maybeNotifyDesktop('permissions', { toolLabel: permissionActionLabel(request.action) });
       // One modal owns focus: close the workspace dialog, back out of an
       // unconfirmed update restart, dismiss the palette / rename dialog / project
       // menu and bring the workbench into view if the user is in Settings.
@@ -812,9 +910,39 @@ export function App() {
     }
 
     if (event.type === 'turn_finished') {
+      // Notifications: only for the active session, and cancellation stays
+      // silent. Completed turns use Agent; error / max-steps use Errors.
+      if (event.session_id === cur.board.activeSessionId) {
+        if (event.reason === 'completed') {
+          maybePlaySound('agent');
+          maybeNotifyDesktop('agent', { sessionTitle: activeSessionTitle() });
+        } else if (isErrorStopReason(event.reason)) {
+          const now = Date.now();
+          if (now - lastErrorNotifyAtRef.current > 1500) {
+            lastErrorNotifyAtRef.current = now;
+            maybePlaySound('errors');
+            maybeNotifyDesktop('errors', { sessionTitle: activeSessionTitle() });
+          }
+        }
+      }
       // The bridge drops events on broadcast lag; bootstrap rebuilds the final
       // transcript, sessions and telemetry and clears optimistic streaming.
       void resync();
+    }
+
+    // Fatal error events can arrive without a follow-up turn_finished; notify
+    // Errors once (de-duplicated against an error stop reason arriving next).
+    if (
+      event.type === 'error' &&
+      event.fatal &&
+      (event.session_id === null || event.session_id === cur.board.activeSessionId)
+    ) {
+      const now = Date.now();
+      if (now - lastErrorNotifyAtRef.current > 1500) {
+        lastErrorNotifyAtRef.current = now;
+        maybePlaySound('errors');
+        maybeNotifyDesktop('errors', { sessionTitle: activeSessionTitle() });
+      }
     }
   }
 
@@ -2555,9 +2683,29 @@ export function App() {
     mediaQuery.addEventListener('change', applyNarrow);
 
     const onKeydown = (event: KeyboardEvent) => actionsRef.current.handleKeydown(event);
-    const onFocus = () => actionsRef.current.handleWindowFocus();
+    const onFocus = () => {
+      windowFocusedRef.current = true;
+      actionsRef.current.handleWindowFocus();
+    };
+    const onBlur = () => {
+      windowFocusedRef.current = false;
+    };
+    const onVisibilityForNotify = () => {
+      if (typeof document !== 'undefined' && document.hidden) windowFocusedRef.current = false;
+    };
+    // System colour scheme follows the OS live (resolvedScheme attr drives CSS).
+    const schemeQuery =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: light)')
+        : null;
+    const onSchemeChange = () => {
+      applyPreferencesToDocument(ref.current.preferences);
+    };
+    schemeQuery?.addEventListener?.('change', onSchemeChange);
     window.addEventListener('keydown', onKeydown);
     window.addEventListener('focus', onFocus);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibilityForNotify);
     // Tab visibility: flush buffered deltas when the tab hides (animation
     // frames pause) and when it returns (background timers may be throttled).
     // The 50 ms fallback timer still covers a hidden tab on its own.
@@ -2601,8 +2749,11 @@ export function App() {
     return () => {
       disposed = true;
       mediaQuery.removeEventListener('change', applyNarrow);
+      schemeQuery?.removeEventListener?.('change', onSchemeChange);
       window.removeEventListener('keydown', onKeydown);
       window.removeEventListener('focus', onFocus);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibilityForNotify);
       document.removeEventListener('visibilitychange', onVisibility);
       unlisten?.();
       unlistenUpdates?.();
@@ -2615,6 +2766,19 @@ export function App() {
       toastTimersRef.current.clear();
     };
   }, [update]);
+
+  // Interface chime: play only when the new-thread wordmark newly appears
+  // (entering the workbench on an empty draft), never on every update; the
+  // preference is read at trigger time so toggling it elsewhere doesn't chime.
+  useEffect(() => {
+    const cur = ref.current;
+    const isNew =
+      cur.phase === 'ready' && cur.view === 'workbench' && cur.board.turns.length === 0;
+    if (isNew && !wasEmptyThreadRef.current && cur.preferences.soundInterface) {
+      playUiSound('interface');
+    }
+    wasEmptyThreadRef.current = isNew;
+  }, [state.phase, state.view, state.board.turns.length]);
 
   // --- Render --------------------------------------------------------------
   const frameClass = [
@@ -2818,6 +2982,8 @@ export function App() {
         permissionError={state.permissionError}
         preferences={state.preferences}
         onChangePreferences={updatePreferences}
+        notificationsPermission={state.notificationsPermission}
+        onRequestNotificationPermission={() => void requestNotificationPermission()}
         onToggleModelVisibility={handleToggleModelVisibility}
         onShowAllModels={handleShowAllModels}
         setupInfo={state.settingsSetup}
