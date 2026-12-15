@@ -125,9 +125,16 @@ impl OpenAiCompatProvider {
         if matches!(status, 401 | 403) {
             ProviderError::Auth { message }
         } else if status == 429 {
-            ProviderError::RateLimited {
-                message,
-                retry_after,
+            if is_free_usage_limit(status, &excerpt) {
+                // The OpenCode public gateway sends a long Retry-After (about an
+                // hour) for its free-usage quota. Retrying would make the turn
+                // appear hung, so surface the actionable refusal immediately.
+                ProviderError::Other(message)
+            } else {
+                ProviderError::RateLimited {
+                    message,
+                    retry_after,
+                }
             }
         } else {
             ProviderError::Http {
@@ -1004,10 +1011,13 @@ fn redact_secret(text: &str, secret: &str) -> String {
 /// usage limit reached. …"}}`. That raw body is replaced with one actionable
 /// sentence; every other error excerpt is returned unchanged (including
 /// OpenRouter's 429 bodies), so existing error behaviour stays intact.
-pub fn friendly_error_message(status: u16, excerpt: &str) -> String {
-    if status == 429
+fn is_free_usage_limit(status: u16, excerpt: &str) -> bool {
+    status == 429
         && (excerpt.contains("FreeUsageLimitError") || excerpt.contains("Free usage limit reached"))
-    {
+}
+
+pub fn friendly_error_message(status: u16, excerpt: &str) -> String {
+    if is_free_usage_limit(status, excerpt) {
         return "OpenCode free usage limit reached. Free models are rate-limited by OpenCode — wait for the limit to reset, add an OpenCode API key, or use another provider such as OpenRouter free models.".to_owned();
     }
     excerpt.to_owned()
@@ -1079,7 +1089,11 @@ mod reasoning_wire_tests {
 
 #[cfg(test)]
 mod free_limit_error_tests {
-    use super::friendly_error_message;
+    use std::time::Duration;
+
+    use opencode_core::provider::ProviderError;
+
+    use super::{friendly_error_message, is_free_usage_limit};
 
     const FREE_LIMIT_BODY: &str = r#"{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go"}}"#;
 
@@ -1105,5 +1119,21 @@ mod free_limit_error_tests {
         );
         assert_eq!(friendly_error_message(400, "bad request"), "bad request");
         assert_eq!(friendly_error_message(429, ""), "");
+    }
+
+    #[test]
+    fn free_usage_limit_429_is_not_retryable_but_other_429s_are() {
+        assert!(is_free_usage_limit(429, FREE_LIMIT_BODY));
+        assert!(!is_free_usage_limit(
+            429,
+            r#"{"error":{"message":"temporarily rate-limited"}}"#
+        ));
+        assert!(!is_free_usage_limit(500, FREE_LIMIT_BODY));
+        // Other 429s remain RateLimited and retryable.
+        assert!(ProviderError::RateLimited {
+            message: "normal".to_owned(),
+            retry_after: Some(Duration::from_secs(1)),
+        }
+        .is_retryable());
     }
 }
