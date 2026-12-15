@@ -15,9 +15,10 @@
 //! # Lifecycle
 //!
 //! `run` builds the host, starts the runtime in `setup` (subscribing to the
-//! event bus and spawning the bridge before any session exists), registers the
-//! invoke handler and, on [`tauri::RunEvent::Exit`], cancels any active turn
-//! and awaits [`AppRuntime::shutdown`] so LSP/MCP children stop.
+//! event bus and spawning the bridge before any session exists), creates the
+//! single `main` window with the shared TruongTemplate window chrome, registers
+//! the invoke handler and, on [`tauri::RunEvent::Exit`], cancels any active
+//! turn and awaits [`AppRuntime::shutdown`] so LSP/MCP children stop.
 //!
 //! The signed-release updater commands live in [`updater`]: they serialize
 //! installs behind an atomic lock, emit throttled download progress and call
@@ -66,6 +67,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let runtime =
                 tauri::async_runtime::block_on(AppRuntime::start(DesktopOptions::default(), sink));
             app.manage(Arc::new(runtime));
+            create_main_window(app)?;
             Ok(())
         })
         .build(tauri::generate_context!())?;
@@ -79,6 +81,38 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Create the single `main` window with the TruongTemplate Codex Dark chrome.
+///
+/// `tauri.conf.json` intentionally declares an empty `windows` list: building
+/// the window here lets macOS use the native overlay titlebar (traffic lights
+/// over the sidebar drag spacer) and Windows use a frameless, transparent
+/// window with the custom 46×32 caption buttons rendered by
+/// `src/components/WindowControls.tsx`. There is no tray, so closing the window
+/// ends the app and [`AppRuntime::shutdown`] runs on `RunEvent::Exit`.
+fn create_main_window<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+) -> Result<tauri::WebviewWindow<R>, tauri::Error> {
+    let builder =
+        tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
+            .title("TruongCode")
+            .inner_size(1280.0, 820.0)
+            .min_inner_size(940.0, 620.0)
+            .decorations(!cfg!(target_os = "windows"))
+            .transparent(cfg!(target_os = "windows"))
+            .shadow(true)
+            .center()
+            .theme(Some(tauri::Theme::Dark));
+
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .background_color(tauri::window::Color(0x20, 0x20, 0x20, 0xFF))
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .traffic_light_position(tauri::LogicalPosition::new(20.0, 18.0));
+
+    builder.build()
+}
+
 /// Register the desktop invoke commands on a Tauri builder.
 ///
 /// Parameterized over the Tauri runtime so the same command table can be
@@ -90,6 +124,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         // downloads, installs and relaunches go through the two commands below.
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_shell::init())
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             send_prompt,

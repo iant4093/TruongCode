@@ -1,10 +1,13 @@
 import { defineConfig } from 'vitest/config';
-import { svelte, vitePreprocess } from '@sveltejs/vite-plugin-svelte';
+import react from '@vitejs/plugin-react';
 
 // Tauri dev server: the desktop host loads `devUrl` from `src-tauri/tauri.conf.json`.
 // Keep the port fixed (strictPort) so the host and the dev server never drift apart.
 export default defineConfig({
-  plugins: [svelte({ preprocess: vitePreprocess() })],
+  plugins: [react()],
+  // Reuse the shared README/in-app app icon from the repository root instead
+  // of duplicating the PNG under apps/desktop.
+  publicDir: '../../public',
   clearScreen: false,
   envPrefix: ['VITE_', 'TAURI_ENV_'],
   server: {

@@ -1,4 +1,4 @@
-// Pure update-UX state and formatting for the Copper Tide release dialog.
+// Pure update-UX state and formatting for the TruongCode Settings updates card.
 //
 // The native updater (T3.3) owns downloading, signature verification, restart
 // and the install lock. Everything here is deterministic view logic: wire

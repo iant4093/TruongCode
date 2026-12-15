@@ -1,4 +1,4 @@
-// Workbench state reducer for the Copper Tide desktop UI.
+// Workbench state reducer for the TruongCode desktop UI.
 //
 // Rust owns the agent loop, permissions, sessions, snapshots and token
 // accounting. This module is a pure *projection*: it folds `AgentEvent`s into
@@ -6,7 +6,7 @@
 // `bootstrap` / `load_session` snapshots so the UI can always resync.
 //
 // Design rules:
-//  * Every state transition returns a new object (Svelte 5 `$state` friendly).
+//  * Every state transition returns a new object (React state friendly).
 //  * Events are routed by session id. Stale events from a previous turn or a
 //    subagent child session never leak into the visible transcript.
 //  * `turn_finished` clears optimistic streaming state; the host then calls

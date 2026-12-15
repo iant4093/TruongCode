@@ -19,9 +19,10 @@ path = "src/main.rs"
 tauri-build.workspace = true
 
 [dependencies]
-tauri.workspace = true
+tauri = { workspace = true, features = ["macos-private-api"] }
 tauri-plugin-updater.workspace = true
 tauri-plugin-process.workspace = true
+tauri-plugin-shell.workspace = true
 opencode-core = { path = "../../../crates/core" }
 opencode-integrations = { path = "../../../crates/integrations" }
 opencode-storage = { path = "../../../crates/storage" }

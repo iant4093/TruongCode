@@ -38,7 +38,6 @@ const LANGUAGE_LOADERS = [
   () => import('@shikijs/langs/sql'),
   () => import('@shikijs/langs/go'),
   () => import('@shikijs/langs/diff'),
-  () => import('@shikijs/langs/svelte'),
 ] as const;
 
 /** Fenced languages rendered as plain escaped text without Shiki. */
