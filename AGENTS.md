@@ -20,9 +20,11 @@ frozen API documentation is the rustdoc in `crates/core`.
 | `crates/storage` | SQLite persistence + hidden-dir Git snapshot undo manager |
 | `crates/integrations` | LSP diagnostics, MCP client, 2-layer config, AGENTS.md & skills loader |
 | `crates/tui` | Ratatui TUI + Clap CLI binary `opencode-rs` |
+| `apps/desktop` | Tauri 2 host (`src-tauri`) + Svelte 5 Copper Tide desktop UI (`src`) |
 | `config/models.toml` | Data-driven model catalog (limits, pricing, capabilities) |
 | `config/system_prompt.md` | Runtime-loaded default system prompt |
 | `tests/cassettes/` | Shared recorded SSE JSONL fixtures for provider/E2E replay tests |
+| `docs/screenshots/` | Desktop workbench screenshots referenced by the README |
 
 `../opencode-ref/` is a **read-only** shallow clone of `anomalyco/opencode` used strictly for
 behavioral reference. Never edit it, never commit it, and never translate TypeScript/Effect
