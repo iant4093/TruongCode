@@ -25,7 +25,6 @@ use portable_pty::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 /// Default command timeout in milliseconds when `timeout_ms` is omitted.
@@ -330,17 +329,21 @@ fn normalize_newlines(input: &str) -> String {
 
 /// Wait for the PTY reader to finish draining, stopping it if a lingering
 /// process keeps the slave side open after the child has gone.
+struct ReaderTask {
+    done: tokio::sync::oneshot::Receiver<()>,
+}
+
 async fn collect_output(
-    mut reader: JoinHandle<()>,
+    mut reader: ReaderTask,
     stop: Arc<AtomicBool>,
     output: Arc<Mutex<Vec<u8>>>,
 ) -> Vec<u8> {
-    if tokio::time::timeout(READER_GRACE, &mut reader)
+    if tokio::time::timeout(READER_GRACE, &mut reader.done)
         .await
         .is_err()
     {
         stop.store(true, Ordering::Relaxed);
-        let _ = tokio::time::timeout(READER_STOP_GRACE, &mut reader).await;
+        let _ = tokio::time::timeout(READER_STOP_GRACE, &mut reader.done).await;
     }
     let mut guard = output
         .lock()
@@ -365,23 +368,46 @@ fn close_master(master: &mut Option<Box<dyn MasterPty + Send>>) {
     let _ = master.as_ref();
 }
 
-/// Spawn the blocking PTY reader task.
+/// Spawn the blocking PTY reader on an owned OS thread.
+///
+/// This deliberately does **not** use `tokio::task::spawn_blocking`: a Windows
+/// ConPTY read can stay blocked after the child is gone (depending on driver
+/// and console-host timing), and a stuck Tokio blocking-pool task makes
+/// `Runtime::drop` wait forever when the CLI exits. An owned detached thread
+/// cannot hold up runtime shutdown; `ReaderTask::done` lets the async caller
+/// stop waiting after the bounded grace period either way.
 fn spawn_reader(
     master: &dyn MasterPty,
     output: Arc<Mutex<Vec<u8>>>,
     stop: Arc<AtomicBool>,
-) -> JoinHandle<()> {
+) -> ReaderTask {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     #[cfg(unix)]
     {
         if let Some(fd) = master.as_raw_fd() {
-            return tokio::task::spawn_blocking(move || read_pty_unix(fd, &output, &stop));
+            let _ = std::thread::Builder::new()
+                .name("opencode-pty-reader".to_owned())
+                .spawn(move || {
+                    read_pty_unix(fd, &output, &stop);
+                    let _ = done_tx.send(());
+                });
+            return ReaderTask { done: done_rx };
         }
     }
     let reader = match master.try_clone_reader() {
         Ok(reader) => reader,
-        Err(_) => return tokio::task::spawn_blocking(|| {}),
+        Err(_) => {
+            let _ = done_tx.send(());
+            return ReaderTask { done: done_rx };
+        }
     };
-    tokio::task::spawn_blocking(move || read_pty_blocking(reader, &output, &stop))
+    let _ = std::thread::Builder::new()
+        .name("opencode-pty-reader".to_owned())
+        .spawn(move || {
+            read_pty_blocking(reader, &output, &stop);
+            let _ = done_tx.send(());
+        });
+    ReaderTask { done: done_rx }
 }
 
 /// Append bytes to the shared output buffer.
