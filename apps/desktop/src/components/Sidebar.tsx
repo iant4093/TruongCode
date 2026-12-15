@@ -17,6 +17,7 @@ import {
   Loader2,
   MessageSquare,
   MoreHorizontal,
+  Pin,
   Plus,
   Search,
 } from 'lucide-react';
@@ -44,6 +45,7 @@ function SidebarImpl({
   view,
   phase,
   sessions,
+  pinnedIds,
   activeSessionId,
   workspacePath,
   pendingSessionId,
@@ -62,6 +64,8 @@ function SidebarImpl({
   view: AppView;
   phase: ShellPhase;
   sessions: readonly SessionDto[];
+  /** Pinned top-level session ids (T20): shown first with a small pin icon. */
+  pinnedIds: readonly string[];
   activeSessionId: string | null;
   workspacePath: string;
   pendingSessionId: string | null;
@@ -89,7 +93,7 @@ function SidebarImpl({
   /** Open the row action menu (Rename / Fork / Delete) anchored to its ⋯ button. */
   onOpenSessionMenu: (sessionId: string, anchor: HTMLElement) => void;
 }) {
-  const rows = useMemo(() => layoutSessions(sessions), [sessions]);
+  const rows = useMemo(() => layoutSessions(sessions, pinnedIds), [sessions, pinnedIds]);
   const pending = pendingSessionId !== null || resyncing;
   const ready = phase === 'ready';
   const projectName = workspaceBasename(workspacePath);
@@ -197,6 +201,7 @@ function SidebarImpl({
               const loading = row.session.id === pendingSessionId;
               const title = sessionTitle(row.session);
               const menuOpen = sessionMenuId === row.session.id;
+              const pinned = !row.isChild && pinnedIds.includes(row.session.id);
               return (
                 <div
                   key={row.session.id}
@@ -208,7 +213,9 @@ function SidebarImpl({
                       row.isChild ? ' is-child' : ''
                     }${loading ? ' is-loading' : ''}`}
                     aria-current={active ? 'true' : undefined}
-                    title={`${title} — ${loading ? 'Opening…' : sessionMeta(row.session)}`}
+                    title={`${title}${pinned ? ' · Pinned' : ''} — ${
+                      loading ? 'Opening…' : sessionMeta(row.session)
+                    }`}
                     disabled={!ready || pending || locked}
                     onClick={() => onSelectSession(row.session.id)}
                   >
@@ -222,6 +229,11 @@ function SidebarImpl({
                       )}
                     </span>
                     <span className="session-row-title">{title}</span>
+                    {pinned && (
+                      <span className="session-row-pin" aria-hidden="true" title="Pinned">
+                        <Pin size={11} strokeWidth={1.8} />
+                      </span>
+                    )}
                   </button>
                   <button
                     type="button"

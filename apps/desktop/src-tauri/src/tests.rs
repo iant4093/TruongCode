@@ -2234,7 +2234,7 @@ async fn export_session_json_is_pretty_deterministic_and_round_trips_messages() 
     let (runtime, _sink) = start_runtime(&fixture).await;
 
     let none = runtime
-        .export_session_json()
+        .export_session_json(None)
         .await
         .expect_err("export with no active session");
     assert!(
@@ -2283,8 +2283,8 @@ async fn export_session_json_is_pretty_deterministic_and_round_trips_messages() 
         .expect("append assistant message");
     drop(repository);
 
-    let first = runtime.export_session_json().await.expect("export #1");
-    let second = runtime.export_session_json().await.expect("export #2");
+    let first = runtime.export_session_json(None).await.expect("export #1");
+    let second = runtime.export_session_json(None).await.expect("export #2");
     assert_eq!(first, second, "export is deterministic (no exported_at)");
     assert!(
         first.contains("\n  \"session\": {"),
@@ -2320,7 +2320,7 @@ async fn export_session_json_is_pretty_deterministic_and_round_trips_messages() 
         .await
         .expect("rename before export");
     let after = runtime
-        .export_session_json()
+        .export_session_json(None)
         .await
         .expect("export after rename");
     let after_value: serde_json::Value = serde_json::from_str(&after).expect("valid JSON");
@@ -2328,6 +2328,253 @@ async fn export_session_json_is_pretty_deterministic_and_round_trips_messages() 
     assert_eq!(after_value["session"]["mode"], "build");
     assert_eq!(after_value["messages"].as_array().map(Vec::len), Some(2));
     assert_eq!(after_value["workspace_path"], workspace_path);
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[test]
+fn write_session_export_file_validates_payload_paths_and_writes_atomically() {
+    use crate::export_file::{write_session_export_file, MAX_SESSION_EXPORT_BYTES};
+
+    let dir = TempDir::new().expect("temp export dir");
+    let root = dir.path();
+    let payload = serde_json::to_string_pretty(&json!({
+        "session": {"id": "session-1", "title": "Export me"},
+        "workspace_path": "/work/demo",
+        "messages": []
+    }))
+    .expect("serialize payload");
+
+    // No extension → `.json` appended; contents are byte-exact and no temp
+    // file is left behind.
+    let no_extension = root.join("thread export");
+    let saved = write_session_export_file(no_extension.to_str().expect("utf-8 path"), &payload)
+        .expect("write export without extension");
+    assert_eq!(saved, root.join("thread export.json"));
+    assert_eq!(
+        std::fs::read_to_string(&saved).expect("read saved export"),
+        payload
+    );
+    let names: Vec<String> = std::fs::read_dir(root)
+        .expect("read export dir")
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(names, vec!["thread export.json"]);
+
+    // An explicit `.json` target replaces the existing file atomically.
+    let replacement = r#"{"session":{"id":"session-2"},"messages":[]}"#.to_owned();
+    let saved_again = write_session_export_file(saved.to_str().expect("utf-8 path"), &replacement)
+        .expect("replace existing export");
+    assert_eq!(saved_again, saved);
+    assert_eq!(
+        std::fs::read_to_string(&saved).expect("read replaced export"),
+        replacement
+    );
+    assert_eq!(
+        std::fs::read_dir(root).expect("read export dir").count(),
+        1,
+        "temp files are cleaned up"
+    );
+
+    // Upper-case `.JSON` is accepted as-is.
+    let upper = root.join("UPPER.JSON");
+    assert_eq!(
+        write_session_export_file(upper.to_str().expect("utf-8 path"), &payload)
+            .expect("uppercase extension"),
+        upper
+    );
+
+    // Relative paths, foreign extensions and directory targets are rejected.
+    let relative = write_session_export_file("relative.json", &payload).expect_err("relative");
+    assert!(relative.contains("absolute"), "{relative}");
+    let foreign_extension = write_session_export_file(
+        root.join("notes.txt").to_str().expect("utf-8 path"),
+        &payload,
+    )
+    .expect_err("non-json extension");
+    assert!(
+        foreign_extension.contains(".json file"),
+        "{foreign_extension}"
+    );
+    let directory_target = root.join("folder.json");
+    std::fs::create_dir(&directory_target).expect("create target directory");
+    let directory_error =
+        write_session_export_file(directory_target.to_str().expect("utf-8 path"), &payload)
+            .expect_err("directory target");
+    assert!(
+        directory_error.contains("is a directory"),
+        "{directory_error}"
+    );
+    assert!(
+        directory_target.is_dir(),
+        "directory target must be untouched"
+    );
+
+    // Missing parent and a file-as-parent are clean errors.
+    let missing_parent = root.join("missing").join("export.json");
+    let missing_error =
+        write_session_export_file(missing_parent.to_str().expect("utf-8 path"), &payload)
+            .expect_err("missing parent");
+    assert!(missing_error.contains("does not exist"), "{missing_error}");
+    let blocker = root.join("blocker");
+    std::fs::write(&blocker, "not a folder").expect("write blocker");
+    let blocker_child = blocker.join("export.json");
+    let blocker_error =
+        write_session_export_file(blocker_child.to_str().expect("utf-8 path"), &payload)
+            .expect_err("file parent");
+    assert!(blocker_error.contains("is not a folder"), "{blocker_error}");
+
+    // Bad payloads never touch an existing export.
+    let existing = root.join("existing.json");
+    std::fs::write(&existing, "original").expect("seed existing export");
+    let existing_str = existing.to_str().expect("utf-8 path").to_owned();
+    let empty = write_session_export_file(&existing_str, "   ").expect_err("empty payload");
+    assert!(empty.contains("empty"), "{empty}");
+    let invalid = write_session_export_file(&existing_str, "{not json").expect_err("invalid json");
+    assert!(invalid.contains("not valid JSON"), "{invalid}");
+    let oversized_payload = format!("{{\"blob\":\"{}\"}}", "a".repeat(MAX_SESSION_EXPORT_BYTES));
+    let oversized =
+        write_session_export_file(&existing_str, &oversized_payload).expect_err("oversized");
+    assert!(oversized.contains("too large"), "{oversized}");
+    assert_eq!(
+        std::fs::read_to_string(&existing).expect("read existing export"),
+        "original",
+        "failed writes leave the previous export intact"
+    );
+    let empty_path = write_session_export_file("  ", &payload).expect_err("empty path");
+    assert!(empty_path.contains("file path"), "{empty_path}");
+}
+
+#[test]
+fn capabilities_grant_open_and_save_dialogs_only() {
+    let raw = include_str!("../capabilities/default.json");
+    let parsed: serde_json::Value = serde_json::from_str(raw).expect("valid capability JSON");
+    let permissions: Vec<&str> = parsed["permissions"]
+        .as_array()
+        .expect("permissions array")
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+    assert!(
+        permissions.contains(&"dialog:allow-open"),
+        "{permissions:?}"
+    );
+    assert!(
+        permissions.contains(&"dialog:allow-save"),
+        "{permissions:?}"
+    );
+    for denied in [
+        "dialog:default",
+        "dialog:allow-message",
+        "dialog:allow-ask",
+        "dialog:allow-confirm",
+        "fs:default",
+        "fs:allow-write-text-file",
+        "fs:allow-read-text-file",
+        "shell:allow-execute",
+        "shell:default",
+        "updater:default",
+        "process:default",
+    ] {
+        assert!(
+            !permissions.contains(&denied),
+            "capabilities must not grant `{denied}`: {permissions:?}"
+        );
+    }
+    assert!(
+        !permissions
+            .iter()
+            .any(|permission| permission.starts_with("fs:")),
+        "no generic fs plugin capability may be granted: {permissions:?}"
+    );
+    assert_eq!(parsed["windows"], json!(["main"]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_session_json_can_target_a_workspace_session_and_rejects_foreign_ids() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    let first = runtime.new_session().await.expect("first session");
+    runtime
+        .rename_session("First thread")
+        .await
+        .expect("rename first");
+    let second = runtime.new_session().await.expect("second session");
+    runtime
+        .rename_session("Second thread")
+        .await
+        .expect("rename second");
+    assert_ne!(first.session.id, second.session.id);
+
+    // Active export stays the default.
+    let active: serde_json::Value = serde_json::from_str(
+        &runtime
+            .export_session_json(None)
+            .await
+            .expect("active export"),
+    )
+    .expect("parse active export");
+    assert_eq!(active["session"]["id"], second.session.id.to_string());
+    assert_eq!(active["session"]["title"], "Second thread");
+
+    // An explicit id exports a non-active thread without switching the active one.
+    let target = runtime
+        .export_session_json(Some(&first.session.id.to_string()))
+        .await
+        .expect("export first by id");
+    let target_value: serde_json::Value =
+        serde_json::from_str(&target).expect("parse target export");
+    assert_eq!(target_value["session"]["id"], first.session.id.to_string());
+    assert_eq!(target_value["session"]["title"], "First thread");
+    assert_eq!(target_value["messages"].as_array().map(Vec::len), Some(0));
+    let still_active = runtime.bootstrap().await.expect("bootstrap");
+    assert_eq!(
+        still_active.session.map(|session| session.id),
+        Some(second.session.id)
+    );
+
+    let unknown = runtime
+        .export_session_json(Some(&Uuid::new_v4().to_string()))
+        .await
+        .expect_err("unknown export id");
+    assert!(unknown.contains("was not found"), "{unknown}");
+    let malformed = runtime
+        .export_session_json(Some("not-a-uuid"))
+        .await
+        .expect_err("malformed export id");
+    assert!(malformed.contains("invalid session id"), "{malformed}");
+
+    // A session from another workspace is never exported.
+    let db_path = fixture
+        .paths
+        .data_dir
+        .join(opencode_tui::runtime::DB_FILENAME);
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("open repo");
+    let foreign = repository
+        .create_session(
+            &opencode_storage::repository::NewSession::new("/somewhere/else", TEST_MODEL)
+                .with_title("Foreign export"),
+        )
+        .expect("foreign session");
+    drop(repository);
+    let rejected = runtime
+        .export_session_json(Some(&foreign.id.to_string()))
+        .await
+        .expect_err("cross-workspace export");
+    assert!(
+        rejected.contains("belongs to a different workspace"),
+        "{rejected}"
+    );
 
     runtime.shutdown().await;
     provider.shutdown().await;
@@ -6638,6 +6885,85 @@ async fn rename_and_export_ipc_commands_are_registered_with_the_documented_wire_
     assert_eq!(parsed["session"]["title"], "Renamed over IPC");
     assert_eq!(parsed["workspace_path"], still["workspace_path"]);
     assert!(parsed["messages"].is_array());
+
+    // `export_session_json` also accepts an explicit workspace session id, and
+    // the wire shape for the active export (no argument) is unchanged.
+    let targeted = invoke_ipc(
+        &webview,
+        "export_session_json",
+        json!({"sessionId": session_id}),
+    )
+    .expect("targeted export over IPC");
+    assert_eq!(
+        targeted.as_str(),
+        Some(json_text),
+        "explicit active id matches the default export"
+    );
+    let bad_id = invoke_ipc(
+        &webview,
+        "export_session_json",
+        json!({"sessionId": "not-a-uuid"}),
+    )
+    .expect_err("malformed export id over IPC");
+    assert!(
+        bad_id
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid session id"),
+        "malformed-id payload: {bad_id}"
+    );
+
+    // `write_session_export` persists the payload and resolves with the final
+    // path (`.json` appended when the save picker omitted the extension).
+    let export_dir = TempDir::new().expect("temp export dir");
+    let chosen = export_dir.path().join("ipc-export");
+    let chosen_str = chosen.to_str().expect("utf-8 path").to_owned();
+    let saved = invoke_ipc(
+        &webview,
+        "write_session_export",
+        json!({"path": chosen_str, "json": json_text}),
+    )
+    .expect("write export over IPC");
+    let saved_path = saved.as_str().expect("saved path string").to_owned();
+    assert_eq!(
+        PathBuf::from(&saved_path),
+        export_dir.path().join("ipc-export.json")
+    );
+    let written = std::fs::read_to_string(&saved_path).expect("read written export");
+    assert_eq!(written, json_text);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&written).expect("written export parses"),
+        parsed
+    );
+
+    // Invalid paths and payloads reject cleanly over IPC and leave the file alone.
+    let relative = invoke_ipc(
+        &webview,
+        "write_session_export",
+        json!({"path": "relative.json", "json": json_text}),
+    )
+    .expect_err("relative export path over IPC");
+    assert!(
+        relative.as_str().unwrap_or_default().contains("absolute"),
+        "relative-path payload: {relative}"
+    );
+    let bad_json = invoke_ipc(
+        &webview,
+        "write_session_export",
+        json!({"path": saved_path, "json": "not json"}),
+    )
+    .expect_err("invalid export payload over IPC");
+    assert!(
+        bad_json
+            .as_str()
+            .unwrap_or_default()
+            .contains("not valid JSON"),
+        "invalid-payload error: {bad_json}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&saved_path).expect("read export after rejected writes"),
+        json_text
+    );
 
     runtime.shutdown().await;
     provider.shutdown().await;

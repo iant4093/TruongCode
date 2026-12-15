@@ -10,6 +10,7 @@ import { CircleHelp, ExternalLink, Folder, FolderOpen, Plus, Search, Settings as
 import type { HomeOverview } from '../contract';
 import { groupSessionRecents } from '../lib/home';
 import { sameProjectPath } from '../lib/projects';
+import { excludeArchived } from '../lib/sessionState';
 import { openExternalUrl } from '../lib/tauri';
 import { SessionResultRow } from './SessionResultRow';
 import { Spinner } from './ui';
@@ -32,6 +33,8 @@ export function HomeView({
   onSearch,
   onRetry,
   onOpenSettings,
+  pinnedIds = [],
+  archivedIds = [],
 }: {
   overview: HomeOverview | null;
   loading: boolean;
@@ -51,16 +54,22 @@ export function HomeView({
   onRetry: () => void;
   /** Open Settings (moved from the sidebar footer into Home's Projects column). */
   onOpenSettings: () => void;
+  /** Pinned session ids (T20): pinned threads sort first in Today/Older. */
+  pinnedIds?: readonly string[];
+  /** Archived session ids (T20): hidden from Home recents. */
+  archivedIds?: readonly string[];
 }) {
   const [query, setQuery] = useState('');
   const [now] = useState(() => Date.now());
   const projects = overview?.projects ?? [];
-  const sessions = overview?.sessions ?? [];
+  const allSessions = overview?.sessions ?? [];
+  const sessions = useMemo(() => excludeArchived(allSessions, archivedIds), [allSessions, archivedIds]);
   const current =
     currentWorkspacePath.trim().length > 0 ? currentWorkspacePath : (overview?.workspace_path ?? '');
   const groups = useMemo(
-    () => groupSessionRecents(sessions, now).filter((group) => group.sessions.length > 0),
-    [sessions, now],
+    () =>
+      groupSessionRecents(sessions, now, 8, pinnedIds).filter((group) => group.sessions.length > 0),
+    [sessions, now, pinnedIds],
   );
   const initialLoading = loading && overview === null;
 
@@ -200,9 +209,13 @@ export function HomeView({
               <h2 id="home-recents-title" className="sr-only">
                 Recent sessions
               </h2>
-              {sessions.length === 0 ? (
+              {allSessions.length === 0 ? (
                 <p className="home-empty">
                   No sessions yet. Start a thread and it will show up here.
+                </p>
+              ) : sessions.length === 0 ? (
+                <p className="home-empty">
+                  All sessions are archived. Open Search sessions → Show archived to restore one.
                 </p>
               ) : groups.length === 0 ? (
                 <p className="home-empty">No recent sessions.</p>
@@ -217,6 +230,7 @@ export function HomeView({
                           session={session}
                           now={now}
                           loading={pendingSessionId === session.id}
+                          pinned={pinnedIds.includes(session.id)}
                           onOpen={onOpenSession}
                         />
                       ))}

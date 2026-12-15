@@ -47,6 +47,7 @@ import {
   newSession,
   openSessionAnywhere,
   openWorkspace,
+  pickSessionExportPath,
   renameSession,
   pickWorkspaceDirectory,
   replyPermission,
@@ -60,6 +61,7 @@ import {
   switchMode,
   undoSnapshot,
   upsertMcpServer,
+  writeSessionExport,
   type AgentEvent,
   type AgentMode,
   type ComposerCommand,
@@ -168,6 +170,21 @@ import {
   type HistoryDirection,
 } from './lib/drafts';
 import type { SessionActionId } from './lib/sessionActions';
+import {
+  defaultSessionExportPath,
+  sessionExportSavedToast,
+} from './lib/sessionExport';
+import {
+  excludeArchived,
+  filterVisibleSessions,
+  isSessionArchived,
+  isSessionPinned,
+  loadSessionState,
+  saveSessionState,
+  toggleArchived,
+  togglePinned,
+  type SessionUiState,
+} from './lib/sessionState';
 import { copyToClipboard } from './lib/clipboard';
 import { isTauri } from './lib/tauri';
 import { providerLabel, shortcutHints, workspaceBasename, type AppView } from './lib/view';
@@ -252,6 +269,8 @@ interface AppState {
   titleModelError: string | null;
   /** Persisted UI preferences (T9): Show agent, spellcheck, auto-accept, appearance, hidden models. */
   preferences: UiPreferences;
+  /** Local session UI overlay (T20): pinned + archived ids, persisted in localStorage. */
+  sessionUi: SessionUiState;
   /** Settings → Providers: live setup info (connected vs available providers). */
   settingsSetup: SetupInfo | null;
   settingsSetupLoading: boolean;
@@ -343,6 +362,7 @@ function initialAppState(): AppState {
   // scheme are in effect on the very first paint (no flash).
   const preferences = loadPreferences();
   applyPreferencesToDocument(preferences);
+  const sessionUi = loadSessionState();
   return {
     phase: 'loading',
     view: 'workbench',
@@ -367,6 +387,7 @@ function initialAppState(): AppState {
     titleModelPending: false,
     titleModelError: null,
     preferences,
+    sessionUi,
     settingsSetup: null,
     settingsSetupLoading: false,
     settingsSetupError: null,
@@ -1786,20 +1807,100 @@ export function App() {
     }
   }
 
+  /** Copy one session value to the clipboard and toast success/failure. */
+  async function copySessionValue(value: string, success: string, failure: string) {
+    const copied = await copyToClipboard(value);
+    pushToast(copied ? 'success' : 'error', copied ? success : failure);
+  }
+
   function handleSessionAction(action: SessionActionId) {
     const menu = ref.current.sessionMenu;
     if (menu === null) return;
     const sessionId = menu.sessionId;
+    const board = ref.current.board;
+    const session =
+      board.sessions.find((entry) => entry.id === sessionId) ??
+      (board.activeSession?.id === sessionId ? board.activeSession : null);
     closeSessionMenu(false);
-    if (action === 'rename') {
-      void handleSessionMenuRename(sessionId);
-      return;
+    switch (action) {
+      case 'rename':
+        void handleSessionMenuRename(sessionId);
+        return;
+      case 'fork':
+        void handleForkSession(sessionId);
+        return;
+      case 'pin':
+        handleTogglePinned(sessionId);
+        return;
+      case 'archive':
+        handleToggleArchived(sessionId);
+        return;
+      case 'copy-id':
+        void copySessionValue(
+          sessionId,
+          'Session ID copied.',
+          'Could not copy the session ID to the clipboard.',
+        );
+        return;
+      case 'copy-title':
+        void copySessionValue(
+          sessionTitle(session),
+          'Session title copied.',
+          'Could not copy the session title to the clipboard.',
+        );
+        return;
+      case 'copy-project': {
+        const projectPath = ref.current.board.workspacePath;
+        if (projectPath.trim().length === 0) {
+          pushToast('error', 'There is no project path to copy.');
+          return;
+        }
+        void copySessionValue(
+          projectPath,
+          'Project path copied.',
+          'Could not copy the project path to the clipboard.',
+        );
+        return;
+      }
+      case 'save-json':
+        void handleSaveSessionExport(sessionId);
+        return;
+      default:
+        handleOpenDelete(sessionId);
     }
-    if (action === 'fork') {
-      void handleForkSession(sessionId);
-      return;
-    }
-    handleOpenDelete(sessionId);
+  }
+
+  /** Persist the local pin/archive overlay (presentation-only localStorage, T20). */
+  function commitSessionUi(next: SessionUiState) {
+    saveSessionState(next);
+    update((s) => ({ ...s, sessionUi: next }));
+  }
+
+  function handleTogglePinned(sessionId: string) {
+    const cur = ref.current;
+    const nowPinned = !isSessionPinned(cur.sessionUi, sessionId);
+    commitSessionUi(togglePinned(cur.sessionUi, sessionId));
+    pushToast('success', nowPinned ? 'Session pinned.' : 'Session unpinned.');
+  }
+
+  function handleToggleArchived(sessionId: string) {
+    const cur = ref.current;
+    const nowArchived = !isSessionArchived(cur.sessionUi, sessionId);
+    commitSessionUi(toggleArchived(cur.sessionUi, sessionId));
+    pushToast(
+      'success',
+      nowArchived
+        ? 'Session archived. Restore it from Search sessions → Show archived.'
+        : 'Session unarchived.',
+    );
+  }
+
+  /** Search → Show archived → Unarchive: restore a hidden session. */
+  function handleUnarchiveSession(sessionId: string) {
+    const cur = ref.current;
+    if (!isSessionArchived(cur.sessionUi, sessionId)) return;
+    commitSessionUi(toggleArchived(cur.sessionUi, sessionId));
+    pushToast('success', 'Session unarchived.');
   }
 
   // Rename targets the active session through the existing modal. For a
@@ -2266,9 +2367,10 @@ export function App() {
       case 'previous-session':
       case 'next-session': {
         const target = adjacentSessionId(
-          cur.board.sessions,
+          filterVisibleSessions(cur.board.sessions, cur.sessionUi, cur.board.activeSessionId),
           cur.board.activeSessionId,
           id === 'previous-session' ? 'previous' : 'next',
+          cur.sessionUi.pinned,
         );
         if (target === null || target === cur.board.activeSessionId) return;
         void handleSelectSession(target, { focusComposer: false });
@@ -2285,6 +2387,9 @@ export function App() {
         return;
       case 'export-session':
         void handleExportSession();
+        return;
+      case 'save-session-export':
+        void handleSaveSessionExport();
         return;
       case 'fork-session': {
         const target = cur.board.activeSessionId;
@@ -2399,6 +2504,36 @@ export function App() {
       pushToast('success', 'Session JSON copied to clipboard');
     } catch (reason) {
       pushToast('error', `Could not export the session: ${describeError(reason)}`);
+    }
+  }
+
+  /**
+   * Save a session's deterministic JSON export to a real file (T20): fetch the
+   * export for the active thread (or the row that opened the menu), ask the
+   * native save picker (default `<workspace>/<sanitized-title>.json`), then
+   * atomically write through `write_session_export`. Cancelling the picker is a
+   * silent no-op; failures toast cleanly. Clipboard export is unchanged.
+   */
+  async function handleSaveSessionExport(sessionId?: string) {
+    const cur = ref.current;
+    const targetId = sessionId ?? cur.board.activeSessionId;
+    if (targetId === null) {
+      pushToast('info', 'Start a conversation before exporting.');
+      return;
+    }
+    const session =
+      cur.board.sessions.find((entry) => entry.id === targetId) ??
+      (cur.board.activeSession?.id === targetId ? cur.board.activeSession : null);
+    try {
+      const json = await exportSessionJson(targetId);
+      const selected = await pickSessionExportPath(
+        defaultSessionExportPath(cur.board.workspacePath, sessionTitle(session)),
+      );
+      if (selected === null) return;
+      const savedPath = await writeSessionExport(selected, json);
+      pushToast('success', sessionExportSavedToast(savedPath));
+    } catch (reason) {
+      pushToast('error', `Could not save the session JSON: ${describeError(reason)}`);
     }
   }
 
@@ -3088,9 +3223,10 @@ export function App() {
         return;
       }
       const nextId = adjacentSessionId(
-        cur.board.sessions,
+        filterVisibleSessions(cur.board.sessions, cur.sessionUi, cur.board.activeSessionId),
         cur.board.activeSessionId,
         event.key === 'ArrowUp' ? 'previous' : 'next',
+        cur.sessionUi.pinned,
       );
       if (nextId === null) return;
       event.preventDefault();
@@ -3291,6 +3427,19 @@ export function App() {
 
   // --- Derived view state --------------------------------------------------
   const board = state.board;
+  // Sidebar-visible sessions (T20): archived threads (and children of archived
+  // parents) are hidden, except the active one which stays visible until the
+  // user switches away; pinned threads sort first in the rail navigation too.
+  const visibleSessions = filterVisibleSessions(
+    board.sessions,
+    state.sessionUi,
+    board.activeSessionId,
+  );
+  // Palette "Recent sessions": archived threads are hidden; pinned sort first.
+  const paletteSessions = excludeArchived(
+    state.overview?.sessions ?? NO_SESSIONS,
+    state.sessionUi.archived,
+  );
   const turns = board.turns;
   const telemetry = useMemo(() => totalUsage(turns), [turns]);
   const diagnosticsCount = countDiagnostics(board.diagnostics);
@@ -3334,8 +3483,12 @@ export function App() {
     busy: board.busy,
     inspectorOpen: state.inspectorOpen,
     mode: board.mode,
-    canPrevious: adjacentSessionId(board.sessions, board.activeSessionId, 'previous') !== null,
-    canNext: adjacentSessionId(board.sessions, board.activeSessionId, 'next') !== null,
+    canPrevious:
+      adjacentSessionId(visibleSessions, board.activeSessionId, 'previous', state.sessionUi.pinned) !==
+      null,
+    canNext:
+      adjacentSessionId(visibleSessions, board.activeSessionId, 'next', state.sessionUi.pinned) !==
+      null,
     canCycleVariant: board.reasoningVariants.length > 1,
   });
   const projectSwitchLocked =
@@ -4033,6 +4186,8 @@ export function App() {
       onSearch={handleOpenSearch}
       onRetry={() => void refreshHomeOverview(true)}
       onOpenSettings={onOpenSettingsStable}
+      pinnedIds={state.sessionUi.pinned}
+      archivedIds={state.sessionUi.archived}
     />
   );
 
@@ -4045,7 +4200,10 @@ export function App() {
       focusSignal={state.searchFocusSignal}
       pendingSessionId={state.pendingSessionId}
       searchShortcut={SHORTCUTS.search}
+      pinnedIds={state.sessionUi.pinned}
+      archivedIds={state.sessionUi.archived}
       onOpenSession={(sessionId) => void handleOpenSession(sessionId)}
+      onUnarchive={handleUnarchiveSession}
       onRetry={() => void refreshHomeOverview(true)}
     />
   );
@@ -4071,7 +4229,8 @@ export function App() {
         <Sidebar
           view={state.view}
           phase={state.phase}
-          sessions={board.sessions}
+          sessions={visibleSessions}
+          pinnedIds={state.sessionUi.pinned}
           activeSessionId={board.activeSessionId}
           workspacePath={board.workspacePath}
           pendingSessionId={state.pendingSessionId}
@@ -4137,6 +4296,8 @@ export function App() {
           anchor={state.sessionMenu.anchor}
           session={sessionMenuSession}
           isActive={board.activeSessionId === sessionMenuSession.id}
+          pinned={isSessionPinned(state.sessionUi, sessionMenuSession.id)}
+          archived={isSessionArchived(state.sessionUi, sessionMenuSession.id)}
           onClose={(restoreFocus) => closeSessionMenu(restoreFocus)}
           onAction={(action) => handleSessionAction(action)}
         />
@@ -4158,7 +4319,8 @@ export function App() {
       {state.paletteOpen && state.phase === 'ready' && !state.setupReconfigure && (
         <CommandPalette
           commands={paletteCommandList}
-          sessions={state.overview?.sessions ?? NO_SESSIONS}
+          sessions={paletteSessions}
+          pinnedIds={state.sessionUi.pinned}
           onDismiss={() => closePalette(true)}
           onCommand={runPaletteCommand}
           onOpenSession={(sessionId) => {

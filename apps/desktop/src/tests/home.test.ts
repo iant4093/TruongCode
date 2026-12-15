@@ -126,6 +126,28 @@ describe('groupSessionRecents (Today / Older)', () => {
       { key: 'older', label: 'Older', sessions: [] },
     ]);
   });
+
+  it('sorts pinned threads first within each Today/Older group (T20)', () => {
+    const todayNewest = session({ id: 'today-newest', title: 'Today newest', updated_at: NOW - 60_000 });
+    const todayOlder = session({ id: 'today-older', title: 'Today older', updated_at: NOW - 2 * HOUR });
+    const yesterday = session({
+      id: 'yesterday',
+      title: 'Yesterday',
+      updated_at: startOfLocalDay(NOW) - 60_000,
+    });
+    const lastWeek = session({ id: 'last-week', title: 'Last week', updated_at: NOW - 7 * DAY });
+    const groups = groupSessionRecents([lastWeek, yesterday, todayOlder, todayNewest], NOW, 8, [
+      'today-older',
+      'last-week',
+    ]);
+    expect(groups[0]?.sessions.map((s) => s.title)).toEqual(['Today older', 'Today newest']);
+    expect(groups[1]?.sessions.map((s) => s.title)).toEqual(['Last week', 'Yesterday']);
+    // Without pinned ids the original newest-first order is unchanged.
+    expect(groupSessionRecents([todayNewest, todayOlder], NOW).map((g) => g.sessions[0]?.id)).toEqual([
+      'today-newest',
+      undefined,
+    ]);
+  });
 });
 
 describe('searchHomeSessions (global title search)', () => {
@@ -157,5 +179,17 @@ describe('searchHomeSessions (global title search)', () => {
 
   it('returns an empty list when nothing matches', () => {
     expect(searchHomeSessions(sessions, 'zzz-no-match')).toEqual([]);
+  });
+
+  it('sorts pinned sessions first for empty and matching queries (T20)', () => {
+    expect(searchHomeSessions(sessions, '', ['d']).map((s) => s.id)).toEqual([
+      'd',
+      'b',
+      'c',
+      'a',
+    ]);
+    expect(searchHomeSessions(sessions, 'session', ['d']).map((s) => s.id)).toEqual(['d', 'a']);
+    // Without pins the newest-first order is untouched.
+    expect(searchHomeSessions(sessions, '', []).map((s) => s.id)).toEqual(['b', 'c', 'a', 'd']);
   });
 });

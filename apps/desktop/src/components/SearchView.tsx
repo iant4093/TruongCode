@@ -1,11 +1,14 @@
 // Dedicated global Search sessions view: a large autofocused input that filters
 // top-level sessions across every project by title (case-insensitive), with a
 // result count, clear button, no-results state and cross-workspace opening.
-// When the query is empty it shows every recent session (newest first).
+// When the query is empty it shows every recent session (newest first, pinned
+// first). T20: archived sessions are hidden by default; a "Show archived (N)"
+// toggle includes them with an Archived badge and an Unarchive action.
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Search, X } from 'lucide-react';
+import { Archive, Search, X } from 'lucide-react';
 import type { HomeSession } from '../contract';
 import { searchHomeSessions } from '../lib/home';
+import { excludeArchived } from '../lib/sessionState';
 import { SessionResultRow } from './SessionResultRow';
 import { Spinner } from './ui';
 
@@ -17,7 +20,10 @@ export function SearchView({
   focusSignal,
   pendingSessionId,
   searchShortcut,
+  pinnedIds = [],
+  archivedIds = [],
   onOpenSession,
+  onUnarchive,
   onRetry,
 }: {
   sessions: readonly HomeSession[];
@@ -28,10 +34,17 @@ export function SearchView({
   focusSignal: number;
   pendingSessionId: string | null;
   searchShortcut: string;
+  /** Pinned session ids (T20): pinned threads sort first. */
+  pinnedIds?: readonly string[];
+  /** Archived session ids (T20): hidden unless "Show archived" is on. */
+  archivedIds?: readonly string[];
   onOpenSession: (sessionId: string) => void;
+  /** Restore an archived session from a "Show archived" result row. */
+  onUnarchive: (sessionId: string) => void;
   onRetry: () => void;
 }) {
   const [query, setQuery] = useState(initialQuery);
+  const [showArchived, setShowArchived] = useState(false);
   const [now] = useState(() => Date.now());
   const inputRef = useRef<HTMLInputElement>(null);
   const appliedSignal = useRef<number | null>(null);
@@ -51,9 +64,22 @@ export function SearchView({
   }, [focusSignal, initialQuery]);
 
   const filtering = query.trim().length > 0;
-  const results = useMemo(() => searchHomeSessions(sessions, query), [sessions, query]);
+  const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
+  const archivedCount = useMemo(
+    () => sessions.filter((session) => archivedSet.has(session.id)).length,
+    [sessions, archivedSet],
+  );
+  const candidates = useMemo(
+    () => (showArchived ? [...sessions] : excludeArchived(sessions, archivedIds)),
+    [sessions, archivedIds, showArchived],
+  );
+  const results = useMemo(
+    () => searchHomeSessions(candidates, query, pinnedIds),
+    [candidates, query, pinnedIds],
+  );
   const initialLoading = loading && sessions.length === 0;
   const trimmed = query.trim();
+  const allArchivedHidden = !showArchived && archivedCount > 0 && candidates.length === 0;
 
   return (
     <div className="content-viewport search-viewport">
@@ -123,24 +149,53 @@ export function SearchView({
           <p className="search-empty">No sessions yet. Start a thread and it will show up here.</p>
         ) : (
           <>
-            <div className="search-summary" role="status" aria-live="polite">
-              {filtering
-                ? results.length === 0
-                  ? `No sessions match “${trimmed}”`
-                  : `${results.length} ${results.length === 1 ? 'session' : 'sessions'} matching “${trimmed}”`
-                : `${results.length} ${results.length === 1 ? 'session' : 'sessions'} across all projects`}
+            <div className="search-tools">
+              <div className="search-summary" role="status" aria-live="polite">
+                {filtering
+                  ? results.length === 0
+                    ? `No sessions match “${trimmed}”`
+                    : `${results.length} ${results.length === 1 ? 'session' : 'sessions'} matching “${trimmed}”`
+                  : `${results.length} ${results.length === 1 ? 'session' : 'sessions'} across all projects${
+                      showArchived && archivedCount > 0 ? ' (including archived)' : ''
+                    }`}
+              </div>
+              <button
+                type="button"
+                className="search-archived-toggle"
+                aria-pressed={showArchived}
+                title="Include archived sessions in results"
+                onClick={() => setShowArchived((current) => !current)}
+              >
+                <Archive size={12} aria-hidden="true" />
+                <span>Show archived</span>
+                <span className="search-archived-count">({archivedCount})</span>
+              </button>
             </div>
             {results.length === 0 ? (
-              <div className="search-no-results">
-                <p className="search-no-results-title">No sessions match “{trimmed}”</p>
-                <p className="search-no-results-hint">
-                  Search looks at session titles across every project. Try a different word or clear
-                  the search to see recent sessions.
-                </p>
-                <button type="button" className="button" onClick={() => setQuery('')}>
-                  Clear search
-                </button>
-              </div>
+              allArchivedHidden ? (
+                <div className="search-no-results">
+                  <p className="search-no-results-title">All sessions are archived</p>
+                  <p className="search-no-results-hint">
+                    Turn on “Show archived” to see archived sessions and restore them here.
+                  </p>
+                </div>
+              ) : (
+                <div className="search-no-results">
+                  <p className="search-no-results-title">No sessions match “{trimmed}”</p>
+                  <p className="search-no-results-hint">
+                    Search looks at session titles across every project. Try a different word or
+                    clear the search to see recent sessions.
+                    {archivedCount > 0 && !showArchived
+                      ? ` ${archivedCount} archived ${
+                          archivedCount === 1 ? 'session is' : 'sessions are'
+                        } hidden — turn on “Show archived” to include them.`
+                      : ''}
+                  </p>
+                  <button type="button" className="button" onClick={() => setQuery('')}>
+                    Clear search
+                  </button>
+                </div>
+              )
             ) : (
               <div
                 className="search-results"
@@ -153,7 +208,10 @@ export function SearchView({
                       session={session}
                       now={now}
                       loading={pendingSessionId === session.id}
+                      archived={archivedSet.has(session.id)}
+                      pinned={pinnedIds.includes(session.id)}
                       onOpen={onOpenSession}
+                      onUnarchive={onUnarchive}
                     />
                   </div>
                 ))}

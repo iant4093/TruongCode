@@ -28,6 +28,7 @@ pub mod app;
 pub mod bridge;
 pub mod commands;
 pub mod dto;
+pub mod export_file;
 pub mod remote;
 pub mod settings;
 pub mod setup;
@@ -39,13 +40,14 @@ mod tests;
 pub use app::{AppRuntime, DesktopOptions, WORKSPACE_ENV_VAR};
 pub use bridge::{EventSink, TauriEventSink, AGENT_EVENT_NAME};
 pub use commands::{
+AD
     add_permission_rule, bootstrap, cancel_turn, compact_now, complete_setup, delete_mcp_server,
     delete_session, export_session_json, fork_session, get_composer_menu, get_home_overview,
     get_settings_overview, get_setup_info, list_models, list_projects, list_sessions, load_session,
     new_session, open_session_anywhere, open_workspace, remove_permission_rule, rename_session,
     reply_permission, send_prompt, set_mcp_server_enabled, set_model, set_permission,
     set_reasoning_effort, set_title_model, switch_mode, undo_snapshot, upsert_mcp_server,
-    workspace_relative_path,
+    workspace_relative_path, write_session_export,
 };
 pub use dto::{
     ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto, McpServerSettingDto, MessageDto,
@@ -151,9 +153,12 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_shell::init())
-        // Native folder picker for onboarding and the workspace dialog. Only
-        // `dialog:allow-open` is granted in `capabilities/default.json`; raw
-        // save/message dialog commands stay out of the WebView.
+        // Native folder/file pickers for onboarding, the workspace dialog and
+        // composer attach, plus the export save picker. Only
+        // `dialog:allow-open` and `dialog:allow-save` are granted in
+        // `capabilities/default.json`; message/ask/confirm dialog commands stay
+        // out of the WebView, and the Rust `write_session_export` command (not
+        // a generic fs plugin) performs the actual file write.
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![
@@ -168,6 +173,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             open_session_anywhere,
             rename_session,
             export_session_json,
+            write_session_export,
             set_reasoning_effort,
             fork_session,
             delete_session,

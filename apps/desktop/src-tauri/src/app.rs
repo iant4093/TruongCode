@@ -73,6 +73,7 @@ use crate::dto::{
     MessageDto, ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto, SessionExport,
     SettingsOverview, UndoResult, WorkspaceSnapshot,
 };
+use crate::export_file::write_session_export_file;
 use crate::settings::{
     add_permission_rule, apply_mcp_server, apply_permission, apply_title_model,
     build_settings_overview, canonical_action, canonical_effect, permission_setting,
@@ -709,17 +710,42 @@ impl AppRuntime {
         self.snapshot().await
     }
 
-    /// Export the active session as pretty-printed, deterministic JSON:
-    /// session metadata, normalized workspace path and every stored message
-    /// with its parts (reusing the transcript DTOs). No wall-clock
-    /// `exported_at` is added, so exporting an unchanged session twice yields
-    /// byte-identical JSON.
-    pub async fn export_session_json(&self) -> Result<String, String> {
-        let session = {
-            let state = self.inner.lock().await;
-            state.session.clone()
-        }
-        .ok_or_else(|| "Start a conversation before exporting.".to_owned())?;
+    /// Export a session as pretty-printed, deterministic JSON: session
+    /// metadata, normalized workspace path and every stored message with its
+    /// parts (reusing the transcript DTOs). `session_id` selects any session in
+    /// the current workspace (T20: the row menu can export a non-active
+    /// thread); `None` exports the active session. No wall-clock `exported_at`
+    /// is added, so exporting an unchanged session twice yields byte-identical
+    /// JSON.
+    pub async fn export_session_json(&self, session_id: Option<&str>) -> Result<String, String> {
+        let explicit = match session_id {
+            Some(raw) => Some(parse_session_id(raw)?),
+            None => None,
+        };
+        let session = match explicit {
+            Some(id) => {
+                let runtime = self.require_runtime().await?;
+                let session = runtime
+                    .repository
+                    .get_session(id)
+                    .map_err(|error| format!("failed to load session `{id}`: {error}"))?
+                    .ok_or_else(|| format!("session `{id}` was not found"))?;
+                if session.workspace_path != runtime.workspace_key {
+                    return Err(format!(
+                        "session `{}` belongs to a different workspace (`{}`)",
+                        session.id, session.workspace_path
+                    ));
+                }
+                session
+            }
+            None => {
+                let state = self.inner.lock().await;
+                state
+                    .session
+                    .clone()
+                    .ok_or_else(|| "Start a conversation before exporting.".to_owned())?
+            }
+        };
         let runtime = self.require_runtime().await?;
         let messages = runtime
             .repository
@@ -737,6 +763,18 @@ impl AppRuntime {
         };
         serde_json::to_string_pretty(&export)
             .map_err(|error| format!("failed to serialize session export: {error}"))
+    }
+
+    /// Write a session export payload to a user-selected file path (T20).
+    ///
+    /// The frontend passes the JSON string returned by
+    /// [`Self::export_session_json`]; [`crate::export_file`] validates the
+    /// absolute `.json` destination and payload, then atomically replaces the
+    /// file. Resolves with the final path (with `.json` appended when the
+    /// save picker omitted the extension).
+    pub async fn write_session_export(&self, path: &str, json: &str) -> Result<String, String> {
+        let saved = write_session_export_file(path, json)?;
+        Ok(saved.to_string_lossy().into_owned())
     }
 
     /// Fork a session (T6.2): create a new top-level session in the same
