@@ -146,7 +146,10 @@ impl FakeServerIo {
                 .await
                 .expect("fake server chunk write");
             self.stream.flush().await.expect("fake server chunk flush");
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            // Yield instead of sleeping: Tokio's 1 ms timer is coarse on
+            // Windows (~15 ms), which made the chunked fixture outlast the
+            // client's 500 ms diagnostics wait.
+            tokio::task::yield_now().await;
         }
     }
 
