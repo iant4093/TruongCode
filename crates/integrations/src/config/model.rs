@@ -2,8 +2,10 @@
 //!
 //! The catalog has the shape of `config/models.toml` (parsed into the frozen
 //! [`opencode_core::ModelCatalog`] type). By default the compiled-in bundled
-//! catalog ([`BUNDLED_MODELS_TOML`]) is used; [`ConfigPaths::model_catalog`]
-//! can point at an external file instead.
+//! catalog ([`BUNDLED_MODELS_TOML`]) is merged with the user overlay at
+//! `<global config dir>/models.toml` (custom providers/models, T7); an explicit
+//! [`ConfigPaths::model_catalog`] override (`OPENCODE_RS_MODELS`) replaces the
+//! whole catalog and ignores the overlay, matching the previous semantics.
 
 use std::path::{Path, PathBuf};
 
@@ -58,9 +60,69 @@ pub fn load_model_catalog(path: Option<&Path>) -> Result<ModelCatalog, ConfigErr
     }
 }
 
-/// Load the catalog configured by `paths` (bundled unless an override is set).
+/// Merge a user overlay catalog over the bundled base catalog (T7).
+///
+/// * providers are appended in overlay order; an overlay provider with the
+///   same id **replaces** the base provider in place (base order preserved);
+/// * models are merged by id: an overlay model with the same id replaces the
+///   base model in place, new models are appended after the base models.
+///
+/// This lets user-defined custom providers (and overrides of bundled models)
+/// flow into onboarding, the composer model picker and the runtime resolver.
+pub fn merge_model_catalogs(base: &ModelCatalog, overlay: &ModelCatalog) -> ModelCatalog {
+    let mut providers = base.providers.clone();
+    for provider in &overlay.providers {
+        if let Some(existing) = providers.iter_mut().find(|entry| entry.id == provider.id) {
+            *existing = provider.clone();
+        } else {
+            providers.push(provider.clone());
+        }
+    }
+    let mut models = base.models.clone();
+    for model in &overlay.models {
+        if let Some(existing) = models.iter_mut().find(|entry| entry.id == model.id) {
+            *existing = model.clone();
+        } else {
+            models.push(model.clone());
+        }
+    }
+    ModelCatalog { providers, models }
+}
+
+/// Load the user overlay `models.toml` next to the global config, if present.
+/// A missing file is `Ok(None)`; malformed TOML carries the user file's path.
+fn load_user_catalog(path: &Path) -> Result<Option<ModelCatalog>, ConfigError> {
+    match std::fs::read_to_string(path) {
+        Ok(source) => toml::from_str(&source)
+            .map(Some)
+            .map_err(|error| ConfigError::Parse {
+                path: path.to_path_buf(),
+                message: error.to_string(),
+            }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Load the catalog configured by `paths`.
+///
+/// An explicit [`ConfigPaths::model_catalog`] override replaces the bundled
+/// catalog (and ignores the user overlay). Otherwise the compiled-in bundled
+/// catalog is merged with `<global config dir>/models.toml` when that overlay
+/// exists. A malformed overlay is a clean [`ConfigError::Parse`] naming the
+/// user file; absent overlays leave the bundled catalog untouched.
 pub fn catalog_for(paths: &ConfigPaths) -> Result<ModelCatalog, ConfigError> {
-    load_model_catalog(paths.model_catalog.as_deref())
+    if let Some(explicit) = paths.model_catalog.as_deref() {
+        return load_model_catalog(Some(explicit));
+    }
+    let bundled = load_model_catalog(None)?;
+    match load_user_catalog(&paths.user_model_catalog())? {
+        Some(overlay) => Ok(merge_model_catalogs(&bundled, &overlay)),
+        None => Ok(bundled),
+    }
 }
 
 /// Resolve `model_id` to its catalog model and provider entries.

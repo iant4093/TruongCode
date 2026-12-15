@@ -49,6 +49,7 @@ pub use dto::{
     ModelDto, PermissionSettingDto, ProjectDto, ReasoningVariantDto, SendPromptResult,
     SessionDetail, SessionDto, SessionExport, SettingsOverview, UndoResult, WorkspaceSnapshot,
 };
+pub use setup::CustomProviderInput;
 pub use setup::{KeySource, SetupInfo, SetupModel, SetupProvider};
 pub use updater::{
     check_update_feed, install_native_update, UpdateFeedStatus, UPDATE_PROGRESS_EVENT,

@@ -13,9 +13,9 @@ use opencode_core::{
     AgentMode, EventBus, PermissionAction, PermissionEffect, PermissionRule, PermissionScope,
 };
 use opencode_integrations::config::{
-    load_config, load_model_catalog, parse_model_catalog, Config, ConfigError, ConfigLoader,
-    ConfigPaths, LoadedConfig, SystemPromptSource, BUNDLED_MODELS_TOML, BUNDLED_SYSTEM_PROMPT,
-    DEFAULT_COMPACTION_THRESHOLD, DEFAULT_MAX_STEPS_PER_TURN,
+    catalog_for, load_config, load_model_catalog, parse_model_catalog, resolve_model, Config,
+    ConfigError, ConfigLoader, ConfigPaths, LoadedConfig, SystemPromptSource, BUNDLED_MODELS_TOML,
+    BUNDLED_SYSTEM_PROMPT, DEFAULT_COMPACTION_THRESHOLD, DEFAULT_MAX_STEPS_PER_TURN,
 };
 use opencode_integrations::mcp::McpTransport;
 use tempfile::TempDir;
@@ -237,8 +237,8 @@ fn missing_config_files_use_documented_defaults() {
     assert_eq!(loaded.system_prompt.content, BUNDLED_SYSTEM_PROMPT);
     assert_eq!(loaded.system_prompt.source, SystemPromptSource::Bundled);
     assert_eq!(loaded.system_prompt.path, None);
-    assert_eq!(loaded.catalog.providers.len(), 3);
-    assert_eq!(loaded.catalog.models.len(), 4);
+    assert_eq!(loaded.catalog.providers.len(), 13);
+    assert_eq!(loaded.catalog.models.len(), 80);
     assert_eq!(
         loaded
             .catalog
@@ -264,21 +264,99 @@ fn bundled_model_catalog_parses_and_matches_the_bundled_source() {
         .iter()
         .map(|provider| provider.id.as_str())
         .collect();
-    assert_eq!(provider_ids, ["anthropic", "openai", "meta"]);
+    assert_eq!(
+        provider_ids,
+        [
+            "anthropic",
+            "openai",
+            "google",
+            "openrouter",
+            "meta",
+            "deepseek",
+            "xai",
+            "groq",
+            "mistral",
+            "togetherai",
+            "fireworks",
+            "cerebras",
+            "vercel"
+        ]
+    );
     let model_ids: Vec<&str> = catalog
         .models
         .iter()
         .map(|model| model.id.as_str())
         .collect();
+    assert_eq!(model_ids.len(), 80);
+    let unique: std::collections::BTreeSet<&str> = model_ids.iter().copied().collect();
     assert_eq!(
-        model_ids,
-        [
-            "claude-sonnet-4-5",
-            "claude-haiku-4-5",
-            "gpt-4.1",
-            "muse-ember-1.1"
-        ]
+        unique.len(),
+        model_ids.len(),
+        "bundled model ids are globally unique"
     );
+    for legacy in [
+        "claude-sonnet-4-5",
+        "claude-haiku-4-5",
+        "gpt-4.1",
+        "muse-ember-1.1",
+    ] {
+        assert!(
+            catalog.model(legacy).is_some(),
+            "legacy model {legacy} kept"
+        );
+    }
+    for provider in &catalog.providers {
+        assert!(
+            catalog
+                .models
+                .iter()
+                .any(|model| model.provider == provider.id),
+            "provider {} has models",
+            provider.id
+        );
+        assert!(
+            catalog
+                .models
+                .iter()
+                .filter(|model| model.provider == provider.id)
+                .all(|model| {
+                    model.context_window > 0
+                        && model.max_output > 0
+                        && model.max_output <= model.context_window
+                }),
+            "provider {} model limits are sane",
+            provider.id
+        );
+    }
+    assert_eq!(
+        catalog
+            .provider("google")
+            .expect("google provider")
+            .base_url,
+        "https://generativelanguage.googleapis.com/v1beta/openai/"
+    );
+    assert_eq!(
+        catalog.provider("openrouter").expect("openrouter").base_url,
+        "https://openrouter.ai/api/v1"
+    );
+    assert_eq!(
+        catalog.provider("vercel").expect("vercel").base_url,
+        "https://ai-gateway.vercel.sh/v1"
+    );
+    assert_eq!(
+        catalog.provider("deepseek").expect("deepseek").api_key_env,
+        "DEEPSEEK_API_KEY"
+    );
+    // Reasoning/tool-capable current flagships are first per provider.
+    assert_eq!(catalog.models[0].id, "claude-fable-5-2");
+    let fable = catalog.model("claude-fable-5-2").expect("fable");
+    assert!(fable.supports_thinking);
+    assert_eq!(fable.context_window, 1_000_000);
+    assert_eq!(
+        catalog.model("muse-ember-1.1").expect("muse").provider,
+        "meta"
+    );
+    assert!(catalog.model("meta/muse-ember-1.1:free").is_some());
     let sonnet = catalog.model("claude-sonnet-4-5").expect("sonnet model");
     assert_eq!(sonnet.provider, "anthropic");
     assert_eq!(sonnet.context_window, 200_000);
@@ -1323,4 +1401,175 @@ fn invalid_reasoning_effort_is_a_clean_config_error() {
         }
         other => panic!("expected ConfigError::Invalid, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// T7: user model-catalog overlay (`<global config dir>/models.toml`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn user_model_catalog_overlay_merges_custom_providers_and_overrides_and_resolves_through_load() {
+    let fixture = Fixture::new();
+    let paths = fixture.paths.clone();
+    std::fs::create_dir_all(&paths.global_config_dir).expect("create config dir");
+    write_file(
+        &paths.user_model_catalog(),
+        r#"
+[[providers]]
+id = "ollama"
+kind = "openai_compat"
+base_url = "http://localhost:11434/v1"
+api_key_env = "OLLAMA_API_KEY"
+
+[[models]]
+id = "llama3.1:8b"
+provider = "ollama"
+context_window = 128000
+max_output = 16384
+
+[[providers]]
+id = "google"
+kind = "openai_compat"
+base_url = "https://overlay.example.test/v1"
+api_key_env = "OVERLAY_GOOGLE_KEY"
+
+[[models]]
+id = "gemini-custom"
+provider = "google"
+context_window = 64000
+max_output = 8192
+supports_thinking = true
+"#,
+    );
+    let bundled = load_model_catalog(None).expect("bundled catalog");
+    let catalog = catalog_for(&paths).expect("merged catalog");
+    assert_eq!(
+        catalog.providers.len(),
+        bundled.providers.len() + 1,
+        "one new custom provider appended"
+    );
+    assert_eq!(
+        catalog
+            .provider("ollama")
+            .expect("ollama provider")
+            .base_url,
+        "http://localhost:11434/v1"
+    );
+    assert_eq!(
+        catalog.provider("ollama").expect("ollama provider").kind,
+        opencode_core::ProviderKind::OpenAiCompat
+    );
+    // Overlay provider overrides the bundled provider in place (same position).
+    let google_index = catalog
+        .providers
+        .iter()
+        .position(|p| p.id == "google")
+        .expect("google");
+    assert_eq!(google_index, 2, "google keeps its bundled slot");
+    assert_eq!(
+        catalog.provider("google").expect("google").base_url,
+        "https://overlay.example.test/v1"
+    );
+    assert_eq!(
+        catalog
+            .model("gemini-custom")
+            .expect("custom gemini")
+            .provider,
+        "google"
+    );
+    // Custom model appended, resolves to its provider.
+    assert_eq!(
+        catalog.model("llama3.1:8b").expect("llama model").provider,
+        "ollama"
+    );
+    let resolved = resolve_model(&catalog, "llama3.1:8b").expect("resolve custom model");
+    assert_eq!(resolved.provider.id, "ollama");
+    assert_eq!(resolved.model.context_window, 128_000);
+    // Bundled models remain untouched unless overridden.
+    assert!(catalog.model("claude-fable-5-2").is_some());
+    // The loader (system prompt/model resolver path) sees the merged catalog.
+    let loaded = ConfigLoader::new(paths.clone())
+        .load()
+        .expect("config loader");
+    assert!(loaded.catalog.provider("ollama").is_some());
+    assert!(loaded.catalog.model("llama3.1:8b").is_some());
+}
+
+#[test]
+fn user_model_catalog_model_override_replaces_by_id_and_malformed_overlay_is_a_clean_error() {
+    let fixture = Fixture::new();
+    let paths = fixture.paths.clone();
+    std::fs::create_dir_all(&paths.global_config_dir).expect("create config dir");
+    // Override an existing bundled model by id: the overlay entry wins.
+    write_file(
+        &paths.user_model_catalog(),
+        r#"
+[[models]]
+id = "gpt-4.1"
+provider = "openai"
+context_window = 7777
+max_output = 1024
+"#,
+    );
+    let catalog = catalog_for(&paths).expect("merged catalog");
+    assert_eq!(
+        catalog.model("gpt-4.1").expect("gpt-4.1").context_window,
+        7777
+    );
+    assert_eq!(
+        catalog.models.len(),
+        80,
+        "overriding does not add a duplicate model"
+    );
+
+    // Malformed overlay: clean ConfigError::Parse naming the user file.
+    write_file(&paths.user_model_catalog(), "[[models]]\nid = 42\n");
+    let error = catalog_for(&paths).expect_err("malformed overlay");
+    match error {
+        ConfigError::Parse { path, .. } => assert_eq!(path, paths.user_model_catalog()),
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn external_model_catalog_override_ignores_the_user_overlay() {
+    let fixture = Fixture::new();
+    let paths = fixture.paths.clone();
+    std::fs::create_dir_all(&paths.global_config_dir).expect("create config dir");
+    write_file(
+        &paths.user_model_catalog(),
+        r#"
+[[providers]]
+id = "overlay-only"
+kind = "openai_compat"
+base_url = "http://localhost:1234/v1"
+api_key_env = "OVERLAY_ONLY_KEY"
+"#,
+    );
+    let explicit = fixture.dir.path().join("explicit-models.toml");
+    write_file(
+        &explicit,
+        r#"
+[[providers]]
+id = "explicit"
+kind = "openai_compat"
+base_url = "https://explicit.example.test/v1"
+api_key_env = "EXPLICIT_KEY"
+
+[[models]]
+id = "explicit-model"
+provider = "explicit"
+context_window = 32000
+max_output = 4096
+"#,
+    );
+    let overridden = paths.with_model_catalog(&explicit);
+    let catalog = catalog_for(&overridden).expect("explicit catalog");
+    assert_eq!(catalog.providers.len(), 1);
+    assert_eq!(catalog.providers[0].id, "explicit");
+    assert!(
+        catalog.provider("overlay-only").is_none(),
+        "explicit override replaces everything"
+    );
+    assert!(catalog.provider("anthropic").is_none());
 }

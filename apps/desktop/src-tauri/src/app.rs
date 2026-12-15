@@ -51,7 +51,9 @@ use opencode_core::mode::AgentMode;
 use opencode_core::permission::engine::PermissionMode;
 use opencode_core::permission::PermissionDecision;
 use opencode_core::provider::ReasoningEffort;
-use opencode_integrations::config::{catalog_for, load_config, ConfigError, ConfigPaths};
+use opencode_integrations::config::{
+    catalog_for, load_config, load_model_catalog, ConfigError, ConfigPaths,
+};
 use opencode_integrations::mcp::McpServerOutcome;
 use opencode_storage::repository::{NewSession, SessionRecord};
 use opencode_tui::runtime::{
@@ -75,8 +77,9 @@ use crate::settings::{
 };
 use crate::setup::{
     apply_onboarding_config, build_setup_info, persist_default_model, persist_reasoning_effort,
-    read_global_config, restore_global_config, serialize_global_config, validate_api_key,
-    validate_provider_model, validate_workspace, write_global_config, SetupInfo,
+    prepare_custom_provider, read_global_config, restore_global_config, restore_text_file,
+    serialize_global_config, validate_api_key, validate_provider_model, validate_workspace,
+    write_global_config, CustomProviderInput, SetupInfo, CUSTOM_LOCAL_KEY_PLACEHOLDER,
 };
 use crate::updater::UpdateLockGuard;
 
@@ -1392,44 +1395,140 @@ impl AppRuntime {
         api_key: Option<&str>,
         workspace: &str,
     ) -> Result<WorkspaceSnapshot, String> {
+        self.complete_setup_with_custom(provider, model, api_key, workspace, None)
+            .await
+    }
+
+    /// Extended `complete_setup` (T7) that can also save a **custom
+    /// OpenAI-compatible provider** into the user catalog before opening the
+    /// workspace.
+    ///
+    /// `custom_provider` carries `{ id, baseUrl, apiKey?, modelIds,
+    /// contextWindow? }` (camelCase over IPC). Validation runs before any
+    /// write: workspace, custom provider fields (slug id, http/https base URL,
+    /// non-empty unique model ids, context window), provider/model membership
+    /// and the API key (required for bundled hosted providers, optional for
+    /// custom providers — a local placeholder key is stored when blank so
+    /// keyless local servers work). The prepared user `models.toml` preserves
+    /// every existing custom provider/model and replaces only this custom
+    /// provider id; bundled providers cannot be shadowed. Writes are
+    /// best-effort rolled back if the runtime build fails, and the previous
+    /// runtime/startup error stay in place. Returns the ready snapshot.
+    pub async fn complete_setup_with_custom(
+        &self,
+        provider: &str,
+        model: &str,
+        api_key: Option<&str>,
+        workspace: &str,
+        custom_provider: Option<CustomProviderInput>,
+    ) -> Result<WorkspaceSnapshot, String> {
         // --- read-only validation: nothing is written on any error here -----
         let workspace_path = validate_workspace(workspace)?;
         let paths = self.paths_for(&workspace_path)?;
-        let catalog = catalog_for(&paths)
-            .map_err(|error| format!("Could not load the model catalog: {error}"))?;
+        let bundled = load_model_catalog(None)
+            .map_err(|error| format!("Could not load the bundled model catalog: {error}"))?;
+        let prepared_custom = match &custom_provider {
+            Some(input) => Some(prepare_custom_provider(&paths, &bundled, input)?),
+            None => None,
+        };
+        let catalog = match &prepared_custom {
+            Some(prepared) => prepared.catalog.clone(),
+            None => catalog_for(&paths)
+                .map_err(|error| format!("Could not load the model catalog: {error}"))?,
+        };
         let (provider_spec, model_spec) = validate_provider_model(&catalog, provider, model)?;
+        if let Some(prepared) = &prepared_custom {
+            if provider_spec.id != prepared.id {
+                return Err(format!(
+                    "The custom provider must be used with its own ID `{}`.",
+                    prepared.id
+                ));
+            }
+        }
         let provider_id = provider_spec.id.clone();
         let model_id = model_spec.id.clone();
-        let pasted_key = validate_api_key(&paths.auth_store(), provider_spec, api_key)?;
-        // Load the effective config (validates TOML and semantics) and read the
-        // raw global table before writing, so a malformed existing file is
-        // never silently overwritten.
-        load_config(&paths).map_err(|error| {
-            format!(
-                "Could not read your current configuration: {error}. Fix or remove the file, then retry."
-            )
-        })?;
+        let custom_active = prepared_custom
+            .as_ref()
+            .is_some_and(|prepared| prepared.id == provider_id);
+        let pasted_key = api_key
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                custom_provider
+                    .as_ref()
+                    .and_then(|input| input.api_key.as_deref())
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty())
+                    .map(str::to_owned)
+            });
+        let pasted_key = validate_api_key(
+            &paths.auth_store(),
+            provider_spec,
+            pasted_key.as_deref(),
+            !custom_active,
+        )?;
+        // The non-custom path keeps its existing semantic validation before
+        // writing. The custom path validates the raw config TOML and lets the
+        // runtime build validate config semantics after the user catalog is
+        // written (rolled back on failure), so replacing an existing custom
+        // provider whose models were the old default_model still works.
+        if custom_provider.is_none() {
+            load_config(&paths).map_err(|error| {
+                format!(
+                    "Could not read your current configuration: {error}. Fix or remove the file, then retry."
+                )
+            })?;
+        }
         let mut global_config = read_global_config(&paths.global_config)?;
         apply_onboarding_config(&mut global_config, &model_id);
         let serialized = serialize_global_config(&global_config)?;
+        let previous_global = std::fs::read_to_string(&paths.global_config).ok();
+        let previous_auth = std::fs::read_to_string(&paths.auth_file).ok();
+        let user_catalog_path = paths.user_model_catalog();
+        let previous_user_catalog = std::fs::read_to_string(&user_catalog_path).ok();
 
         self.begin_transition().await?;
         let result: Result<(), String> = async {
             if self.inner.lock().await.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
             }
-            let auth = paths.auth_store();
-            if let Some(key) = &pasted_key {
-                auth.save_api_key(&provider_id, key)
-                    .map_err(|error| format!("Could not save your API key: {error}"))?;
+            let write_result: Result<(), String> = async {
+                let auth = paths.auth_store();
+                if let Some(key) = &pasted_key {
+                    auth.save_api_key(&provider_id, key)
+                        .map_err(|error| format!("Could not save your API key: {error}"))?;
+                } else if custom_active {
+                    let has_key = auth
+                        .has_api_key_with_env(provider_spec, |name| std::env::var(name).ok())
+                        .map_err(|error| format!("Could not read your saved API key: {error}"))?;
+                    if !has_key {
+                        auth.save_api_key(&provider_id, CUSTOM_LOCAL_KEY_PLACEHOLDER)
+                            .map_err(|error| {
+                                format!("Could not save the local key placeholder: {error}")
+                            })?;
+                    }
+                }
+                if let Some(prepared) = &prepared_custom {
+                    write_global_config(&user_catalog_path, &prepared.serialized)?;
+                }
+                write_global_config(&paths.global_config, &serialized)?;
+                let mode = self.inner.lock().await.mode;
+                let runtime =
+                    build_runtime(&self.options, &workspace_path, Some(model_id.clone()), mode)
+                        .await
+                        .map_err(|error| startup_error_message(&workspace_path, &error))?;
+                self.install_runtime(runtime).await
             }
-            write_global_config(&paths.global_config, &serialized)?;
-            let mode = self.inner.lock().await.mode;
-            let runtime =
-                build_runtime(&self.options, &workspace_path, Some(model_id.clone()), mode)
-                    .await
-                    .map_err(|error| startup_error_message(&workspace_path, &error))?;
-            self.install_runtime(runtime).await
+            .await;
+            if write_result.is_err() {
+                // Best-effort rollback of every file touched above so a failed
+                // runtime build never leaves a half-applied custom provider.
+                let _ = restore_text_file(&user_catalog_path, previous_user_catalog.as_deref());
+                let _ = restore_global_config(&paths.global_config, previous_global.as_deref());
+                let _ = restore_text_file(&paths.auth_file, previous_auth.as_deref());
+            }
+            write_result
         }
         .await;
         self.end_transition().await;

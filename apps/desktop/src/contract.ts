@@ -280,6 +280,8 @@ export interface SetupModel {
   id: string;
   label: string;
   context_window: number;
+  /** True when the model exposes reasoning variants (badge in the picker). */
+  reasoning: boolean;
 }
 
 /** One provider card / connect page in the onboarding flow. */
@@ -296,6 +298,10 @@ export interface SetupProvider {
   /** First catalog model for this provider; the default selection. */
   recommended_model: string;
   models: SetupModel[];
+  /** False only for custom providers whose API key is optional (local servers). */
+  key_required: boolean;
+  /** True for user-defined custom providers from the user model catalog. */
+  custom: boolean;
 }
 
 /**
@@ -311,6 +317,22 @@ export interface SetupInfo {
   providers: SetupProvider[];
 }
 
+/**
+ * Custom OpenAI-compatible provider saved into the user model catalog (T7).
+ * `id` is a lowercase slug that must not collide with a bundled provider; the
+ * first model becomes the default. The base URL must be http/https (localhost
+ * allowed); `apiKey` may be omitted for local servers (a local placeholder key
+ * is stored so keyless endpoints work through the normal auth path).
+ */
+export interface CustomProviderInput {
+  id: string;
+  baseUrl: string;
+  apiKey: string | null;
+  modelIds: string[];
+  /** Default 128000 tokens when omitted. */
+  contextWindow?: number | null;
+}
+
 /** Arguments for `complete_setup` (Tauri camelCase JS keys; responses stay snake_case). */
 export interface CompleteSetupArgs {
   provider: string;
@@ -318,6 +340,8 @@ export interface CompleteSetupArgs {
   /** New key to save; `null` reuses a detected environment or stored key. */
   apiKey: string | null;
   workspace: string;
+  /** Present only when saving a custom OpenAI-compatible provider (T7). */
+  customProvider?: CustomProviderInput | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -656,6 +680,7 @@ export function completeSetup(args: CompleteSetupArgs): Promise<WorkspaceSnapsho
     model: args.model,
     apiKey: args.apiKey,
     workspace: args.workspace,
+    customProvider: args.customProvider ?? null,
   });
 }
 

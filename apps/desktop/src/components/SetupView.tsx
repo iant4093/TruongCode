@@ -1,72 +1,125 @@
 // Guided first-run onboarding shown inside the regular desktop shell when
-// `bootstrap()` reports that TruongCode is not configured yet.
-//
-// Two small steps — pick a provider, then connect it — get a brand-new user to
-// a working workbench with no config files or terminal commands: paste (or
-// reuse a detected) API key, choose a model, choose a folder, and Start. The
-// backend saves the key + global config and opens the workspace in one call,
-// so the app transitions straight to the workbench without a restart.
-//
-// The raw startup error is never the hero: it lives in a collapsed "Technical
-// details" disclosure, and a readable fallback card handles setup-info load
-// failures (for example a malformed existing config).
+// `bootstrap()` reports that TruongCode is not configured yet (T7 — OpenCode
+// style). Three steps:
+//   1. Provider browser — search the expanded catalog, popular rows first,
+//      show all providers, or jump to a custom OpenAI-compatible endpoint.
+//   2. Connect — existing API-key flow (env/stored/change/get key) plus a
+//      searchable model picker with context + reasoning badges.
+//   3. Workspace — folder input/picker + summary + Start.
+// Custom providers open their own short form and then continue to the
+// workspace step; `complete_setup` saves the user catalog + key + global config
+// and opens the workspace in one call, without a restart.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  Boxes,
   Check,
   CircleAlert,
+  Cloud,
+  Cpu,
   ExternalLink,
   Eye,
   EyeOff,
+  Flame,
   FolderOpen,
+  Gauge,
+  Gem,
+  Globe,
   KeyRound,
+  Plug,
   RefreshCw,
+  Search,
+  Server,
   Settings as SettingsIcon,
   ShieldCheck,
   Sparkles,
+  Wind,
+  X,
   Zap,
 } from 'lucide-react';
 import {
   completeSetup,
   getSetupInfo,
   pickWorkspaceDirectory,
+  type CustomProviderInput,
   type SetupInfo,
+  type SetupModel,
   type SetupProvider,
   type WorkspaceSnapshot,
 } from '../contract';
 import {
   CONNECT_STEP_EYEBROW,
+  CUSTOM_PROVIDER_LABEL,
+  CUSTOM_STEP_EYEBROW,
+  EMPTY_CUSTOM_PROVIDER_DRAFT,
+  POPULAR_HEADING,
   PROVIDER_STEP_EYEBROW,
   RECOMMENDED_LABEL,
   START_BUSY_LABEL,
   START_LABEL,
+  WORKSPACE_STEP_EYEBROW,
   buildCompleteSetupRequest,
+  buildCustomSetupRequest,
   canChangeStoredKey,
   canKeepStoredKey,
   connectHeading,
+  filterModels,
+  formatContextWindow,
   initialModelFor,
   initialProviderId,
   keyDetectedLabel,
   keyInputNeeded,
   keyStatusFor,
-  modelOptionsFor,
+  keySummaryFor,
+  modelCountLabel,
+  providerBrowser,
   providerById,
-  providerChoices,
+  providerShortName,
   validateApiKey,
+  validateCustomProvider,
   validateWorkspacePath,
+  type CustomProviderDraft,
+  type CustomProviderErrors,
   type OnboardingStep,
+  type ProviderChoice,
 } from '../lib/onboarding';
 import { describeError } from '../lib/format';
 import { openExternalUrl } from '../lib/tauri';
-import { Dropdown } from './Dropdown';
 import { Spinner } from './ui';
 
-function ProviderMark({ providerId, small = false }: { providerId: string; small?: boolean }) {
-  const Icon = providerId === 'openai' ? Zap : providerId === 'anthropic' ? Sparkles : KeyRound;
+const PROVIDER_ICONS: Record<string, typeof Sparkles> = {
+  anthropic: Sparkles,
+  openai: Zap,
+  google: Gem,
+  openrouter: Globe,
+  meta: KeyRound,
+  deepseek: Cpu,
+  xai: Wind,
+  groq: Gauge,
+  mistral: Flame,
+  togetherai: Boxes,
+  fireworks: Flame,
+  cerebras: Cpu,
+  vercel: Cloud,
+};
+
+function ProviderMark({
+  providerId,
+  custom = false,
+  small = false,
+}: {
+  providerId: string;
+  custom?: boolean;
+  small?: boolean;
+}) {
+  const Icon = custom ? Server : (PROVIDER_ICONS[providerId] ?? Plug);
   return (
-    <span className={`provider-mark${small ? ' is-small' : ''}`} aria-hidden="true">
+    <span
+      className={`provider-mark${small ? ' is-small' : ''}${custom ? ' is-custom' : ''}`}
+      aria-hidden="true"
+    >
       <Icon size={small ? 15 : 18} strokeWidth={1.7} />
     </span>
   );
@@ -118,6 +171,105 @@ function Footer({
   );
 }
 
+function ProviderRow({
+  choice,
+  onChoose,
+  autoFocus,
+}: {
+  choice: ProviderChoice;
+  onChoose: (provider: SetupProvider) => void;
+  autoFocus?: boolean;
+}) {
+  const { provider, recommended, keyDetected } = choice;
+  const detected = keyDetectedLabel(provider);
+  return (
+    <button
+      type="button"
+      className={`provider-row${recommended ? ' is-recommended' : ''}`}
+      onClick={() => onChoose(provider)}
+      aria-label={`${provider.label}${recommended ? ' — recommended' : ''}${
+        keyDetected ? ' — key detected' : ''
+      }. ${provider.description}. Continue`}
+      data-provider={provider.id}
+      autoFocus={autoFocus}
+    >
+      <ProviderMark providerId={provider.id} custom={provider.custom} />
+      <span className="provider-row-copy">
+        <span className="provider-row-name-line">
+          <span className="provider-row-name">{provider.label}</span>
+          {recommended && <span className="badge provider-badge">{RECOMMENDED_LABEL}</span>}
+          {detected !== null && (
+            <span className="badge badge-ok provider-badge">
+              <Check size={11} aria-hidden="true" />
+              {detected}
+            </span>
+          )}
+          {provider.custom && <span className="badge provider-badge">Custom</span>}
+        </span>
+        <span className="provider-row-desc">{provider.description}</span>
+        <span className={`provider-row-hint${keyDetected ? ' is-ready' : ''}`}>
+          {keyDetected ? (
+            <>
+              <Check size={12} aria-hidden="true" />
+              Key ready — no retyping needed
+            </>
+          ) : provider.custom && !provider.key_required ? (
+            <>
+              <KeyRound size={12} aria-hidden="true" />
+              API key optional · {provider.models.length} model{provider.models.length === 1 ? '' : 's'}
+            </>
+          ) : (
+            <>
+              <KeyRound size={12} aria-hidden="true" />
+              {provider.env_var} · {provider.models.length} model{provider.models.length === 1 ? '' : 's'}
+            </>
+          )}
+        </span>
+      </span>
+      <span className="provider-row-cta" aria-hidden="true">
+        <ArrowRight size={15} />
+      </span>
+    </button>
+  );
+}
+
+function ModelOption({
+  model,
+  selected,
+  recommended,
+  onSelect,
+}: {
+  model: SetupModel;
+  selected: boolean;
+  recommended: boolean;
+  onSelect: () => void;
+}) {
+  const context = formatContextWindow(model.context_window);
+  return (
+    <button
+      type="button"
+      role="option"
+      aria-selected={selected}
+      className={`onboarding-model-option${selected ? ' is-selected' : ''}`}
+      onClick={onSelect}
+      data-model={model.id}
+    >
+      <span className={`onboarding-model-check${selected ? ' is-on' : ''}`} aria-hidden="true">
+        {selected && <Check size={12} strokeWidth={2.4} />}
+      </span>
+      <span className="onboarding-model-copy">
+        <span className="onboarding-model-name">{model.label}</span>
+        {model.id !== model.label && <span className="onboarding-model-id mono">{model.id}</span>}
+      </span>
+      <span className="onboarding-model-badges">
+        {recommended && <span className="badge provider-badge">Recommended</span>}
+        {model.reasoning && <span className="badge onboarding-reasoning-badge">Reasoning</span>}
+        {context.length > 0 && <span className="badge onboarding-context-badge">{context} context</span>}
+      </span>
+    </button>
+  );
+}
+
 export function SetupView({
   startupError,
   onReady,
@@ -152,13 +304,28 @@ export function SetupView({
   const [busy, setBusy] = useState(false);
   const [browsing, setBrowsing] = useState(false);
 
+  const [providerQuery, setProviderQuery] = useState('');
+  const [showAllProviders, setShowAllProviders] = useState(false);
+  const [modelQuery, setModelQuery] = useState('');
+
+  const [customDraft, setCustomDraft] = useState<CustomProviderDraft>(EMPTY_CUSTOM_PROVIDER_DRAFT);
+  const [customErrors, setCustomErrors] = useState<CustomProviderErrors>({});
+  const [customInput, setCustomInput] = useState<CustomProviderInput | null>(null);
+  const [customActive, setCustomActive] = useState(false);
+
   const [keyError, setKeyError] = useState<string | null>(null);
+  const [modelError, setModelError] = useState<string | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const headingRef = useRef<HTMLHeadingElement>(null);
   const keyInputRef = useRef<HTMLInputElement>(null);
   const workspaceInputRef = useRef<HTMLInputElement>(null);
+  const customIdRef = useRef<HTMLInputElement>(null);
+  const customUrlRef = useRef<HTMLInputElement>(null);
+  const customModelsRef = useRef<HTMLTextAreaElement>(null);
+  const customContextRef = useRef<HTMLInputElement>(null);
+  const providerSearchRef = useRef<HTMLInputElement>(null);
 
   // Initial load: fetch setup info, prefill the workspace and preselect the
   // backend-preferred provider. Retry bumps `attempt` and re-runs this effect.
@@ -177,9 +344,17 @@ export function SetupView({
         setChanging(false);
         setShowKey(false);
         setKeyError(null);
+        setModelError(null);
         setWorkspaceError(null);
         setSubmitError(null);
         setStep('provider');
+        setProviderQuery('');
+        setShowAllProviders(false);
+        setModelQuery('');
+        setCustomDraft(EMPTY_CUSTOM_PROVIDER_DRAFT);
+        setCustomErrors({});
+        setCustomInput(null);
+        setCustomActive(false);
         setLoading(false);
       })
       .catch((reason: unknown) => {
@@ -196,15 +371,15 @@ export function SetupView({
   const provider = info === null ? null : providerById(info, providerId);
   const preferredProviderId = info === null ? null : initialProviderId(info);
   const hasProviders = info !== null && info.providers.length > 0;
-  const activeStep: OnboardingStep = step === 'connect' && provider !== null ? 'connect' : 'provider';
+  const providerForStep = customActive ? null : provider;
 
-  // Move focus to the connect heading after picking a provider so keyboard and
+  // Move focus to the step heading after navigating so keyboard and
   // screen-reader users land at the top of the new step.
   useEffect(() => {
-    if (activeStep === 'connect') {
+    if (step !== 'provider') {
       headingRef.current?.focus();
     }
-  }, [activeStep]);
+  }, [step]);
 
   // Best-effort refresh after a failed submit so key detection stays accurate
   // (for example, the key was saved but the runtime build failed). Fields and
@@ -225,28 +400,52 @@ export function SetupView({
     }
   }, [providerId]);
 
+  function clearTransientErrors() {
+    setKeyError(null);
+    setModelError(null);
+    setWorkspaceError(null);
+    setSubmitError(null);
+  }
+
   function chooseProvider(next: SetupProvider) {
     if (busy) return;
     setProviderId(next.id);
     setModelId(initialModelFor(next, info?.configured_model ?? null));
+    setModelQuery('');
     setApiKey('');
     setChanging(false);
     setShowKey(false);
-    setKeyError(null);
-    setWorkspaceError(null);
-    setSubmitError(null);
+    setCustomActive(false);
+    setCustomInput(null);
+    clearTransientErrors();
     setStep('connect');
+  }
+
+  function openCustomForm() {
+    if (busy) return;
+    setCustomActive(false);
+    setCustomErrors({});
+    setSubmitError(null);
+    setWorkspaceError(null);
+    setStep('custom');
   }
 
   function backToProviders() {
     if (busy) return;
     setStep('provider');
+    setCustomActive(false);
     setApiKey('');
     setChanging(false);
     setShowKey(false);
-    setKeyError(null);
-    setWorkspaceError(null);
-    setSubmitError(null);
+    setModelQuery('');
+    clearTransientErrors();
+  }
+
+  function backFromConnect() {
+    if (busy) return;
+    setStep('provider');
+    setModelQuery('');
+    clearTransientErrors();
   }
 
   function keepStoredKey() {
@@ -274,32 +473,97 @@ export function SetupView({
     setAttempt((count) => count + 1);
   }
 
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  function continueFromConnect() {
     if (busy || provider === null) return;
-
+    const keyRequired = provider.key_required !== false;
     const needsKey = keyInputNeeded(provider, changing);
-    const nextKeyError = validateApiKey(apiKey, needsKey, provider.label);
-    const nextWorkspaceError = validateWorkspacePath(workspace);
+    const nextKeyError = validateApiKey(apiKey, needsKey, provider.label, keyRequired);
+    const nextModelError =
+      provider.models.some((model) => model.id === modelId) || provider.models.length === 0
+        ? null
+        : 'Choose a model to continue.';
     setKeyError(nextKeyError);
-    setWorkspaceError(nextWorkspaceError);
+    setModelError(nextModelError);
     setSubmitError(null);
-    if (nextKeyError !== null || nextWorkspaceError !== null) {
-      if (nextKeyError !== null) {
-        keyInputRef.current?.focus();
-      } else {
-        workspaceInputRef.current?.focus();
-      }
+    if (nextKeyError !== null) {
+      keyInputRef.current?.focus();
       return;
     }
+    if (nextModelError !== null) return;
+    setStep('workspace');
+  }
 
-    const request = buildCompleteSetupRequest({
-      provider,
-      model: modelId,
-      workspace,
-      apiKey,
-      changing,
-    });
+  function continueFromCustom() {
+    if (busy || info === null) return;
+    const bundledIds = info.providers.filter((entry) => !entry.custom).map((entry) => entry.id);
+    const result = validateCustomProvider(customDraft, bundledIds);
+    setCustomErrors(result.errors);
+    setSubmitError(null);
+    if (result.input === null) {
+      if (result.errors.id) customIdRef.current?.focus();
+      else if (result.errors.baseUrl) customUrlRef.current?.focus();
+      else if (result.errors.modelIds) customModelsRef.current?.focus();
+      else if (result.errors.contextWindow) customContextRef.current?.focus();
+      return;
+    }
+    setCustomInput(result.input);
+    setCustomActive(true);
+    setWorkspaceError(null);
+    setStep('workspace');
+  }
+
+  function backFromWorkspace() {
+    if (busy) return;
+    setSubmitError(null);
+    setWorkspaceError(null);
+    setStep(customActive ? 'custom' : 'connect');
+  }
+
+  function patchCustom(field: keyof CustomProviderDraft, value: string) {
+    setCustomDraft((draft) => ({ ...draft, [field]: value }));
+    const errorField: keyof CustomProviderErrors | null =
+      field === 'id'
+        ? 'id'
+        : field === 'baseUrl'
+          ? 'baseUrl'
+          : field === 'modelIdsText'
+            ? 'modelIds'
+            : field === 'contextWindowText'
+              ? 'contextWindow'
+              : null;
+    if (errorField !== null && customErrors[errorField] !== undefined) {
+      setCustomErrors((errors) => ({ ...errors, [errorField]: undefined }));
+    }
+    if (submitError !== null) setSubmitError(null);
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy) return;
+    const nextWorkspaceError = validateWorkspacePath(workspace);
+    setWorkspaceError(nextWorkspaceError);
+    setSubmitError(null);
+    if (nextWorkspaceError !== null) {
+      workspaceInputRef.current?.focus();
+      return;
+    }
+    let request;
+    if (customActive) {
+      if (customInput === null) {
+        setSubmitError('The custom provider details are missing. Go back and review them.');
+        return;
+      }
+      request = buildCustomSetupRequest(customInput, workspace);
+    } else {
+      if (provider === null) return;
+      request = buildCompleteSetupRequest({
+        provider,
+        model: modelId,
+        workspace,
+        apiKey,
+        changing,
+      });
+    }
     setBusy(true);
     try {
       const snapshot = await completeSetup(request);
@@ -307,7 +571,7 @@ export function SetupView({
     } catch (reason) {
       setSubmitError(describeError(reason));
       setBusy(false);
-      void refreshInfo();
+      if (!customActive) void refreshInfo();
     }
   }
 
@@ -378,95 +642,707 @@ export function SetupView({
     );
   }
 
-  // --- Step 1: choose a provider --------------------------------------------
-  if (activeStep === 'provider') {
+  // --- Step 1: provider browser ---------------------------------------------
+  if (step === 'provider' || (step === 'connect' && provider === null)) {
+    const browser = providerBrowser(info, providerQuery);
+    const searching = browser.hasQuery;
     return (
-      <div className="onboarding-view">
+      <div className="onboarding-view onboarding-provider-view">
         <header className="onboarding-head">
           <span className="onboarding-eyebrow">
-            {reconfigure ? 'MODEL & PROVIDER · STEP 1 OF 2' : PROVIDER_STEP_EYEBROW}
+            {reconfigure ? 'MODEL & PROVIDER · STEP 1 OF 3' : PROVIDER_STEP_EYEBROW}
           </span>
           <h2>{reconfigure ? 'Update your provider' : 'Welcome to TruongCode'}</h2>
           <p className="onboarding-subtitle">
             {reconfigure
-              ? 'Switch providers, rotate a key, or pick a different default model.'
-              : "Pick a provider and paste a key — we'll handle the config."}
+              ? 'Switch providers, rotate a key, or pick a different default model — search the catalog or connect a custom endpoint.'
+              : 'Choose a provider — browse the popular ones, search the full catalog, or connect any OpenAI-compatible endpoint.'}
           </p>
         </header>
 
-        <div className="grid-2 provider-grid" role="group" aria-label="Providers">
-          {providerChoices(info).map(({ provider: choice, recommended, keyDetected }) => {
-            const detected = keyDetectedLabel(choice);
-            return (
+        <div className="onboarding-provider-toolbar">
+          <div className="onboarding-search-field">
+            <Search size={15} aria-hidden="true" className="onboarding-search-icon" />
+            <input
+              ref={providerSearchRef}
+              id="onboarding-provider-search"
+              type="search"
+              className="text-input onboarding-provider-search"
+              placeholder="Search providers…"
+              aria-label="Search providers"
+              value={providerQuery}
+              onChange={(event) => {
+                setProviderQuery(event.target.value);
+                if (showAllProviders) setShowAllProviders(false);
+              }}
+              autoComplete="off"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              disabled={busy}
+            />
+            {providerQuery.length > 0 && (
               <button
-                key={choice.id}
                 type="button"
-                className="selectable-card provider-card"
-                onClick={() => chooseProvider(choice)}
-                aria-label={`${choice.label}${recommended ? ' — recommended' : ''}${
-                  keyDetected ? ' — key detected' : ''
-                }. Continue`}
-                autoFocus={choice.id === preferredProviderId}
+                className="icon-button onboarding-search-clear"
+                onClick={() => {
+                  setProviderQuery('');
+                  providerSearchRef.current?.focus();
+                }}
+                aria-label="Clear provider search"
+                title="Clear provider search"
+                disabled={busy}
               >
-                <span className="provider-card-top">
-                  <ProviderMark providerId={choice.id} />
-                  <span className="provider-card-copy">
-                    <span className="provider-card-name-row">
-                      <span className="provider-card-name">{choice.label}</span>
-                      {recommended && (
-                        <span className="badge provider-badge">{RECOMMENDED_LABEL}</span>
-                      )}
-                      {detected !== null && (
-                        <span className="badge badge-ok provider-badge">
-                          <Check size={11} aria-hidden="true" />
-                          {detected}
-                        </span>
-                      )}
-                    </span>
-                    <span className="provider-card-desc">{choice.description}</span>
-                  </span>
-                </span>
-                <span className="provider-card-foot">
-                  <span className={`provider-key-hint${keyDetected ? ' is-ready' : ''}`}>
-                    {keyDetected ? (
-                      <>
-                        <Check size={13} aria-hidden="true" />
-                        Key ready — no retyping needed
-                      </>
-                    ) : (
-                      <>
-                        <KeyRound size={13} aria-hidden="true" />
-                        Have an API key handy
-                      </>
-                    )}
-                  </span>
-                  <span className="provider-card-cta">
-                    Continue
-                    <ArrowRight size={14} aria-hidden="true" />
-                  </span>
-                </span>
+                <X size={14} aria-hidden="true" />
               </button>
-            );
-          })}
+            )}
+          </div>
+          <span className="onboarding-provider-count muted" aria-live="polite">
+            {searching
+              ? `${browser.matching.length} of ${browser.total} providers`
+              : `${browser.total} providers · search or scroll`}
+          </span>
         </div>
 
+        {searching ? (
+          browser.matching.length === 0 ? (
+            <div className="card onboarding-provider-empty">
+              <div className="card-body stack-sm">
+                <div className="onboarding-provider-empty-title">
+                  No providers match &ldquo;{providerQuery.trim()}&rdquo;
+                </div>
+                <p className="muted">
+                  Try a provider name, model family or protocol (for example OpenRouter, Gemini,
+                  Groq), or connect a custom endpoint below.
+                </p>
+                <div>
+                  <button
+                    type="button"
+                    className="button"
+                    onClick={() => {
+                      setProviderQuery('');
+                      providerSearchRef.current?.focus();
+                    }}
+                  >
+                    Clear search
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <section className="onboarding-provider-section" aria-labelledby="onboarding-search-results">
+              <div className="onboarding-section-label" id="onboarding-search-results">
+                Providers <span className="muted">({browser.matching.length})</span>
+              </div>
+              <div className="onboarding-provider-grid" role="group" aria-label="Provider search results">
+                {browser.popular.map((choice, index) => (
+                  <ProviderRow
+                    key={choice.provider.id}
+                    choice={choice}
+                    onChoose={chooseProvider}
+                    autoFocus={index === 0}
+                  />
+                ))}
+              </div>
+            </section>
+          )
+        ) : (
+          <>
+            <section className="onboarding-provider-section" aria-labelledby="onboarding-popular-title">
+              <div className="onboarding-section-label" id="onboarding-popular-title">
+                {POPULAR_HEADING}
+              </div>
+              <div className="onboarding-provider-grid" role="group" aria-label="Popular providers">
+                {browser.popular.map((choice, index) => (
+                  <ProviderRow
+                    key={choice.provider.id}
+                    choice={choice}
+                    onChoose={chooseProvider}
+                    autoFocus={choice.provider.id === preferredProviderId && index === 0}
+                  />
+                ))}
+              </div>
+            </section>
+            {showAllProviders && browser.others.length > 0 && (
+              <section className="onboarding-provider-section" aria-labelledby="onboarding-more-title">
+                <div className="onboarding-section-label" id="onboarding-more-title">
+                  More providers
+                </div>
+                <div className="onboarding-provider-grid" role="group" aria-label="More providers">
+                  {browser.others.map((choice) => (
+                    <ProviderRow key={choice.provider.id} choice={choice} onChoose={chooseProvider} />
+                  ))}
+                </div>
+              </section>
+            )}
+          </>
+        )}
+
+        {!searching && browser.others.length > 0 && (
+          <div className="onboarding-show-all-row">
+            <button
+              type="button"
+              className="button onboarding-show-all"
+              aria-expanded={showAllProviders}
+              aria-controls="onboarding-more-title"
+              onClick={() => setShowAllProviders((visible) => !visible)}
+              disabled={busy}
+            >
+              {showAllProviders
+                ? 'Show fewer providers'
+                : `Show all providers (${browser.total})`}
+            </button>
+          </div>
+        )}
+
+        <button
+          type="button"
+          className="onboarding-custom-cta"
+          onClick={openCustomForm}
+          disabled={busy}
+          data-action="custom-provider"
+        >
+          <ProviderMark providerId="custom" custom />
+          <span className="onboarding-custom-copy">
+            <span className="onboarding-custom-title">{CUSTOM_PROVIDER_LABEL}</span>
+            <span className="onboarding-custom-desc">
+              Ollama, LM Studio, vLLM or any hosted gateway — bring your own base URL and model
+              IDs.
+            </span>
+          </span>
+          <ArrowRight size={15} aria-hidden="true" />
+        </button>
+
         <p className="muted onboarding-note">
-          One key, one model, one folder. Everything stays local to this device.
+          One key, one model, one folder. Everything stays local to this device — your API key is
+          saved only in your local credentials file.
         </p>
 
-        <Footer
-          startupError={startupError}
-          onOpenSettings={onOpenSettings}
-          onCancel={onCancel}
-        />
+        <Footer startupError={startupError} onOpenSettings={onOpenSettings} onCancel={onCancel} />
       </div>
     );
   }
 
-  // --- Step 2: connect the chosen provider ----------------------------------
-  const selected = provider;
-  if (selected === null) {
-    // Defensive: setup info changed underneath the selection; render step 1.
+  // --- Custom provider form -------------------------------------------------
+  if (step === 'custom') {
+    const bundledIds = info.providers.filter((entry) => !entry.custom).map((entry) => entry.id);
+    const normalizedId = customDraft.id.trim()
+      ? validateCustomProvider(customDraft, bundledIds).normalizedId
+      : '';
+    const existingCustom = info.providers.some(
+      (entry) => entry.custom && entry.id === normalizedId,
+    );
+    return (
+      <div className="onboarding-view onboarding-custom-view">
+        <button
+          type="button"
+          className="button button-quiet onboarding-back"
+          onClick={backToProviders}
+          disabled={busy}
+        >
+          <ArrowLeft size={14} aria-hidden="true" />
+          Providers
+        </button>
+        <header className="onboarding-head">
+          <span className="onboarding-eyebrow">
+            {reconfigure ? 'MODEL & PROVIDER · CUSTOM' : CUSTOM_STEP_EYEBROW}
+          </span>
+          <h2 id="onboarding-custom-heading" ref={headingRef} tabIndex={-1}>
+            Custom OpenAI-compatible provider
+          </h2>
+          <p className="onboarding-subtitle">
+            Connect any OpenAI-compatible endpoint — local (Ollama, LM Studio) or hosted. Saved to
+            your user <code>models.toml</code> and available everywhere models are picked.
+          </p>
+        </header>
+        <form
+          className="card onboarding-card"
+          onSubmit={(event) => {
+            event.preventDefault();
+            continueFromCustom();
+          }}
+          noValidate
+          aria-labelledby="onboarding-custom-heading"
+        >
+          <div className="card-body onboarding-card-body">
+            <section className="onboarding-section">
+              <label className="onboarding-label" htmlFor="onboarding-custom-id">
+                Provider ID
+              </label>
+              <input
+                ref={customIdRef}
+                id="onboarding-custom-id"
+                className="text-input"
+                type="text"
+                value={customDraft.id}
+                onChange={(event) => patchCustom('id', event.target.value)}
+                placeholder="ollama"
+                autoComplete="off"
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
+                disabled={busy}
+                aria-invalid={customErrors.id ? 'true' : undefined}
+                aria-describedby="onboarding-custom-id-hint"
+              />
+              <p id="onboarding-custom-id-hint" className="muted onboarding-hint">
+                A lowercase slug like <code>ollama</code> or <code>my-gateway</code>; built-in IDs
+                are reserved.
+                {normalizedId && normalizedId !== customDraft.id.trim() && (
+                  <> Saved as <code>{normalizedId}</code>.</>
+                )}{' '}
+                Reusing an existing custom ID replaces it.
+                {existingCustom && (
+                  <> <strong>This updates your existing custom provider `{normalizedId}`.</strong></>
+                )}
+              </p>
+              {customErrors.id && (
+                <p className="onboarding-field-error" role="alert">
+                  {customErrors.id}
+                </p>
+              )}
+            </section>
+
+            <section className="onboarding-section">
+              <label className="onboarding-label" htmlFor="onboarding-custom-url">
+                Base URL
+              </label>
+              <input
+                ref={customUrlRef}
+                id="onboarding-custom-url"
+                className="text-input"
+                type="url"
+                value={customDraft.baseUrl}
+                onChange={(event) => patchCustom('baseUrl', event.target.value)}
+                placeholder="http://localhost:11434/v1"
+                spellCheck={false}
+                autoComplete="off"
+                autoCapitalize="off"
+                autoCorrect="off"
+                disabled={busy}
+                aria-invalid={customErrors.baseUrl ? 'true' : undefined}
+                aria-describedby="onboarding-custom-url-hint"
+              />
+              <p id="onboarding-custom-url-hint" className="muted onboarding-hint">
+                The OpenAI-compatible API root, usually ending in <code>/v1</code>. http(s) and
+                localhost are allowed.
+              </p>
+              {customErrors.baseUrl && (
+                <p className="onboarding-field-error" role="alert">
+                  {customErrors.baseUrl}
+                </p>
+              )}
+            </section>
+
+            <section className="onboarding-section">
+              <div className="onboarding-field-head">
+                <label className="onboarding-label" htmlFor="onboarding-custom-key">
+                  API key <span className="muted">(optional)</span>
+                </label>
+              </div>
+              <div className="onboarding-key-input-row">
+                <input
+                  id="onboarding-custom-key"
+                  className="text-input onboarding-key-input"
+                  type={showKey ? 'text' : 'password'}
+                  value={customDraft.apiKey}
+                  onChange={(event) => patchCustom('apiKey', event.target.value)}
+                  placeholder="Leave blank for local servers"
+                  autoComplete="off"
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  disabled={busy}
+                  aria-describedby="onboarding-custom-key-hint"
+                />
+                <button
+                  type="button"
+                  className="icon-button onboarding-key-toggle"
+                  onClick={() => setShowKey((visible) => !visible)}
+                  aria-label={showKey ? 'Hide API key' : 'Show API key'}
+                  aria-pressed={showKey}
+                  title={showKey ? 'Hide API key' : 'Show API key'}
+                  disabled={busy}
+                >
+                  {showKey ? <EyeOff size={15} aria-hidden="true" /> : <Eye size={15} aria-hidden="true" />}
+                </button>
+              </div>
+              <p id="onboarding-custom-key-hint" className="muted onboarding-hint">
+                Optional for local servers — leave blank and a local placeholder key is stored.
+                Hosted endpoints usually need a real key.
+              </p>
+            </section>
+
+            <section className="onboarding-section">
+              <label className="onboarding-label" htmlFor="onboarding-custom-models">
+                Model IDs
+              </label>
+              <textarea
+                ref={customModelsRef}
+                id="onboarding-custom-models"
+                className="text-input onboarding-custom-models"
+                rows={3}
+                value={customDraft.modelIdsText}
+                onChange={(event) => patchCustom('modelIdsText', event.target.value)}
+                placeholder={'llama3.1:8b\nqwen2.5-coder:32b'}
+                spellCheck={false}
+                autoComplete="off"
+                autoCapitalize="off"
+                autoCorrect="off"
+                disabled={busy}
+                aria-invalid={customErrors.modelIds ? 'true' : undefined}
+                aria-describedby="onboarding-custom-models-hint"
+              />
+              <p id="onboarding-custom-models-hint" className="muted onboarding-hint">
+                Comma or newline separated; the first model becomes the default (exact IDs your
+                endpoint expects).
+              </p>
+              {customErrors.modelIds && (
+                <p className="onboarding-field-error" role="alert">
+                  {customErrors.modelIds}
+                </p>
+              )}
+            </section>
+
+            <section className="onboarding-section">
+              <label className="onboarding-label" htmlFor="onboarding-custom-context">
+                Context window <span className="muted">(optional)</span>
+              </label>
+              <input
+                ref={customContextRef}
+                id="onboarding-custom-context"
+                className="text-input onboarding-custom-context"
+                type="text"
+                inputMode="numeric"
+                value={customDraft.contextWindowText}
+                onChange={(event) => patchCustom('contextWindowText', event.target.value)}
+                placeholder="128000"
+                autoComplete="off"
+                disabled={busy}
+                aria-invalid={customErrors.contextWindow ? 'true' : undefined}
+                aria-describedby="onboarding-custom-context-hint"
+              />
+              <p id="onboarding-custom-context-hint" className="muted onboarding-hint">
+                Optional — defaults to <code>128000</code> tokens for every model of this provider.
+              </p>
+              {customErrors.contextWindow && (
+                <p className="onboarding-field-error" role="alert">
+                  {customErrors.contextWindow}
+                </p>
+              )}
+            </section>
+
+            <div className="onboarding-actions">
+              <span className="muted onboarding-actions-note">
+                Nothing is saved until you press Start on the workspace step.
+              </span>
+              <button type="submit" className="button button-primary onboarding-start" disabled={busy}>
+                Continue to workspace
+                <ArrowRight size={14} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        </form>
+        <Footer startupError={startupError} onOpenSettings={onOpenSettings} onCancel={onCancel} />
+      </div>
+    );
+  }
+
+  // --- Step 2: connect the chosen provider (key + searchable model picker) --
+  if (step === 'connect' && providerForStep !== null) {
+    const selected = providerForStep;
+    const needsKey = keyInputNeeded(selected, changing);
+    const keyStatus = keyStatusFor(selected, changing);
+    const keyRequired = selected.key_required !== false;
+    const modelResults = filterModels(selected, modelQuery);
+    const selectedModel = selected.models.find((model) => model.id === modelId) ?? null;
+
+    return (
+      <div className="onboarding-view">
+        <button
+          type="button"
+          className="button button-quiet onboarding-back"
+          onClick={backFromConnect}
+          disabled={busy}
+        >
+          <ArrowLeft size={14} aria-hidden="true" />
+          Providers
+        </button>
+
+        <header className="onboarding-head onboarding-connect-head">
+          <span className="onboarding-eyebrow">
+            {reconfigure ? 'MODEL & PROVIDER · STEP 2 OF 3' : CONNECT_STEP_EYEBROW}
+          </span>
+          <div className="onboarding-title-row">
+            <ProviderMark providerId={selected.id} custom={selected.custom} small />
+            <h2 id="onboarding-connect-heading" ref={headingRef} tabIndex={-1}>
+              {connectHeading(selected)}
+            </h2>
+          </div>
+          <p className="onboarding-subtitle">
+            {keyRequired
+              ? 'Paste your API key (or use a detected one) and search the model list — everything else is handled for you.'
+              : 'This custom provider can run without a key. Optionally add one and pick a model to continue.'}
+          </p>
+        </header>
+
+        <form
+          className="card onboarding-card"
+          onSubmit={(event) => {
+            event.preventDefault();
+            continueFromConnect();
+          }}
+          noValidate
+          aria-labelledby="onboarding-connect-heading"
+        >
+          <div className="card-body onboarding-card-body">
+            <section className="onboarding-section">
+              <div className="onboarding-field-head">
+                {needsKey ? (
+                  <label className="onboarding-label" htmlFor="onboarding-api-key">
+                    API key{!keyRequired && <span className="muted"> (optional)</span>}
+                  </label>
+                ) : (
+                  <span className="onboarding-label">API key</span>
+                )}
+                {needsKey && selected.key_url !== null && (
+                  <button
+                    type="button"
+                    className="button button-quiet onboarding-link"
+                    onClick={() => {
+                      if (selected.key_url !== null) {
+                        void openExternalUrl(selected.key_url);
+                      }
+                    }}
+                    disabled={busy}
+                  >
+                    Get an API key
+                    <ExternalLink size={12} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+
+              {keyStatus.kind === 'environment' && (
+                <>
+                  <div className="ok-banner onboarding-key-banner" role="status">
+                    <Check size={14} aria-hidden="true" />
+                    <span>{keyStatus.message}</span>
+                  </div>
+                  {keyStatus.detail !== null && (
+                    <p className="muted onboarding-hint">{keyStatus.detail}</p>
+                  )}
+                </>
+              )}
+
+              {keyStatus.kind === 'stored' && (
+                <div className="onboarding-key-row">
+                  <div className="onboarding-key-summary">
+                    <span className="onboarding-key-check" aria-hidden="true">
+                      <Check size={14} />
+                    </span>
+                    <div>
+                      <div className="onboarding-key-title">{keyStatus.message}</div>
+                      {keyStatus.detail !== null && (
+                        <div className="muted onboarding-key-detail">{keyStatus.detail}</div>
+                      )}
+                    </div>
+                  </div>
+                  {canChangeStoredKey(selected, changing) && (
+                    <button
+                      type="button"
+                      className="button"
+                      onClick={() => {
+                        setChanging(true);
+                        setApiKey('');
+                        setShowKey(false);
+                        setKeyError(null);
+                      }}
+                      disabled={busy}
+                    >
+                      Change key
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {needsKey && (
+                <>
+                  <div className="onboarding-key-input-row">
+                    <input
+                      ref={keyInputRef}
+                      id="onboarding-api-key"
+                      className="text-input onboarding-key-input"
+                      type={showKey ? 'text' : 'password'}
+                      value={apiKey}
+                      onChange={(event) => {
+                        setApiKey(event.target.value);
+                        if (keyError !== null) setKeyError(null);
+                      }}
+                      placeholder={selected.key_placeholder}
+                      autoComplete="off"
+                      autoCapitalize="off"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      disabled={busy}
+                      aria-invalid={keyError !== null ? 'true' : undefined}
+                      aria-describedby="onboarding-key-hint"
+                    />
+                    <button
+                      type="button"
+                      className="icon-button onboarding-key-toggle"
+                      onClick={() => setShowKey((visible) => !visible)}
+                      aria-label={showKey ? 'Hide API key' : 'Show API key'}
+                      aria-pressed={showKey}
+                      title={showKey ? 'Hide API key' : 'Show API key'}
+                      disabled={busy}
+                    >
+                      {showKey ? (
+                        <EyeOff size={15} aria-hidden="true" />
+                      ) : (
+                        <Eye size={15} aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+                  <div className="onboarding-hint-row">
+                    <p id="onboarding-key-hint" className="muted onboarding-hint">
+                      {changing
+                        ? 'Paste a new key to replace the one saved on this device.'
+                        : keyRequired
+                          ? 'Saved to your local credentials file — it never leaves this device.'
+                          : 'Optional: leave blank for local servers; a local placeholder key is stored.'}
+                    </p>
+                    {canKeepStoredKey(selected, changing) && (
+                      <button
+                        type="button"
+                        className="button button-quiet onboarding-link"
+                        onClick={keepStoredKey}
+                        disabled={busy}
+                      >
+                        Use saved key
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
+
+              {keyError !== null && (
+                <p className="onboarding-field-error" role="alert">
+                  {keyError}
+                </p>
+              )}
+            </section>
+
+            <section className="onboarding-section onboarding-model-section">
+              <div className="onboarding-model-head">
+                <span className="onboarding-label" id="onboarding-model-label">
+                  Model
+                </span>
+                <span className="onboarding-model-count" aria-live="polite">
+                  {modelCountLabel(selected.models.length, modelResults.length)}
+                </span>
+              </div>
+              <div className="onboarding-search-field onboarding-model-search-field">
+                <Search size={15} aria-hidden="true" className="onboarding-search-icon" />
+                <input
+                  id="onboarding-model-search"
+                  type="search"
+                  className="text-input onboarding-model-search"
+                  placeholder="Search models by name or ID…"
+                  aria-label="Search models"
+                  value={modelQuery}
+                  onChange={(event) => {
+                    setModelQuery(event.target.value);
+                    if (modelError !== null) setModelError(null);
+                  }}
+                  autoComplete="off"
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  disabled={busy}
+                />
+                {modelQuery.length > 0 && (
+                  <button
+                    type="button"
+                    className="icon-button onboarding-search-clear"
+                    onClick={() => setModelQuery('')}
+                    aria-label="Clear model search"
+                    title="Clear model search"
+                    disabled={busy}
+                  >
+                    <X size={14} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+              {modelResults.length === 0 ? (
+                <div className="onboarding-model-empty">
+                  <p className="muted">
+                    No models match &ldquo;{modelQuery.trim()}&rdquo; for {providerShortName(selected.label)}.
+                  </p>
+                  <button
+                    type="button"
+                    className="button"
+                    onClick={() => setModelQuery('')}
+                  >
+                    Clear search
+                  </button>
+                </div>
+              ) : (
+                <div
+                  className="onboarding-model-list"
+                  role="listbox"
+                  aria-label="Models"
+                  id="onboarding-model-label"
+                >
+                  {modelResults.map((model) => (
+                    <ModelOption
+                      key={model.id}
+                      model={model}
+                      selected={model.id === modelId}
+                      recommended={model.id === selected.recommended_model}
+                      onSelect={() => {
+                        setModelId(model.id);
+                        if (modelError !== null) setModelError(null);
+                      }}
+                    />
+                  ))}
+                </div>
+              )}
+              {modelError !== null && (
+                <p className="onboarding-field-error" role="alert">
+                  {modelError}
+                </p>
+              )}
+              <p className="muted onboarding-hint onboarding-model-hint">
+                {selectedModel !== null && selectedModel.id === selected.recommended_model
+                  ? 'Recommended for this provider — you can switch models any time from the composer.'
+                  : 'You can switch models any time from the composer.'}
+              </p>
+            </section>
+
+            <div className="onboarding-actions">
+              <span className="muted onboarding-actions-note">
+                Step 2 of 3 · Nothing is saved until you press Start.
+              </span>
+              <button
+                type="submit"
+                className="button button-primary onboarding-start"
+                disabled={busy || selected.models.length === 0}
+              >
+                Continue to workspace
+                <ArrowRight size={14} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        </form>
+
+        <Footer startupError={startupError} onOpenSettings={onOpenSettings} onCancel={onCancel} />
+      </div>
+    );
+  }
+
+  // --- Step 3: workspace + summary + Start ----------------------------------
+  const workspaceProvider = customActive ? null : provider;
+  if ((!customActive && workspaceProvider === null) || (customActive && customInput === null)) {
     return (
       <div className="onboarding-view">
         <div className="card onboarding-loading" role="status">
@@ -476,206 +1352,79 @@ export function SetupView({
       </div>
     );
   }
-
-  const needsKey = keyInputNeeded(selected, changing);
-  const keyStatus = keyStatusFor(selected, changing);
-  const modelChoices = modelOptionsFor(selected);
-  const selectedModel = selected.models.find((model) => model.id === modelId) ?? null;
-  const heading = connectHeading(selected);
+  const summaryProvider = customActive ? customInput?.id ?? 'Custom provider' : workspaceProvider!.label;
+  const summaryModelMeta = customActive
+    ? `${customInput?.modelIds[0] ?? ''} · ${formatContextWindow(customInput?.contextWindow ?? 128_000)} context · Custom OpenAI-compatible`
+    : (() => {
+        const found = workspaceProvider!.models.find((model) => model.id === modelId);
+        if (found === null || found === undefined) return modelId;
+        const context = formatContextWindow(found.context_window);
+        return `${found.label}${context ? ` · ${context} context` : ''}${found.reasoning ? ' · Reasoning' : ''}`;
+      })();
+  const summaryKey = customActive
+    ? customInput?.apiKey
+      ? 'Key ready to save'
+      : 'No key needed — local placeholder stored'
+    : keySummaryFor(workspaceProvider!, apiKey, changing);
 
   return (
-    <div className="onboarding-view">
+    <div className="onboarding-view onboarding-workspace-view">
       <button
         type="button"
         className="button button-quiet onboarding-back"
-        onClick={backToProviders}
+        onClick={backFromWorkspace}
         disabled={busy}
       >
         <ArrowLeft size={14} aria-hidden="true" />
-        Providers
+        {customActive ? 'Custom provider' : 'Key & model'}
       </button>
 
-      <header className="onboarding-head onboarding-connect-head">
+      <header className="onboarding-head onboarding-workspace-head">
         <span className="onboarding-eyebrow">
-          {reconfigure ? 'MODEL & PROVIDER · STEP 2 OF 2' : CONNECT_STEP_EYEBROW}
+          {reconfigure ? 'MODEL & PROVIDER · STEP 3 OF 3' : WORKSPACE_STEP_EYEBROW}
         </span>
-        <div className="onboarding-title-row">
-          <ProviderMark providerId={selected.id} small />
-          <h2 id="onboarding-connect-heading" ref={headingRef} tabIndex={-1}>
-            {heading}
-          </h2>
-        </div>
+        <h2 id="onboarding-workspace-heading" ref={headingRef} tabIndex={-1}>
+          Choose your workspace
+        </h2>
         <p className="onboarding-subtitle">
-          Paste your API key and pick a model — everything else is handled for you.
+          Sessions, snapshots and agent files stay in this folder. You can switch folders later.
         </p>
       </header>
+
+      <div className="card onboarding-summary" aria-label="Setup summary">
+        <div className="card-body onboarding-summary-body">
+          <ProviderMark
+            providerId={customActive ? 'custom' : workspaceProvider!.id}
+            custom={customActive || workspaceProvider?.custom === true}
+            small
+          />
+          <div className="onboarding-summary-copy">
+            <div className="onboarding-summary-provider">
+              {summaryProvider}
+              {customActive && <span className="badge provider-badge">Custom</span>}
+              {!customActive && workspaceProvider!.key_required === false && (
+                <span className="badge provider-badge">Key optional</span>
+              )}
+            </div>
+            <div className="onboarding-summary-model">{summaryModelMeta}</div>
+          </div>
+          <span className="onboarding-summary-key muted">
+            <KeyRound size={12} aria-hidden="true" />
+            {summaryKey}
+          </span>
+        </div>
+      </div>
 
       <form
         className="card onboarding-card"
         onSubmit={submit}
         noValidate
-        aria-labelledby="onboarding-connect-heading"
+        aria-labelledby="onboarding-workspace-heading"
       >
         <div className="card-body onboarding-card-body">
           <section className="onboarding-section">
-            <div className="onboarding-field-head">
-              {needsKey ? (
-                <label className="onboarding-label" htmlFor="onboarding-api-key">
-                  API key
-                </label>
-              ) : (
-                <span className="onboarding-label">API key</span>
-              )}
-              {needsKey && selected.key_url !== null && (
-                <button
-                  type="button"
-                  className="button button-quiet onboarding-link"
-                  onClick={() => {
-                    if (selected.key_url !== null) {
-                      void openExternalUrl(selected.key_url);
-                    }
-                  }}
-                  disabled={busy}
-                >
-                  Get an API key
-                  <ExternalLink size={12} aria-hidden="true" />
-                </button>
-              )}
-            </div>
-
-            {keyStatus.kind === 'environment' && (
-              <>
-                <div className="ok-banner onboarding-key-banner" role="status">
-                  <Check size={14} aria-hidden="true" />
-                  <span>{keyStatus.message}</span>
-                </div>
-                {keyStatus.detail !== null && (
-                  <p className="muted onboarding-hint">{keyStatus.detail}</p>
-                )}
-              </>
-            )}
-
-            {keyStatus.kind === 'stored' && (
-              <div className="onboarding-key-row">
-                <div className="onboarding-key-summary">
-                  <span className="onboarding-key-check" aria-hidden="true">
-                    <Check size={14} />
-                  </span>
-                  <div>
-                    <div className="onboarding-key-title">{keyStatus.message}</div>
-                    {keyStatus.detail !== null && (
-                      <div className="muted onboarding-key-detail">{keyStatus.detail}</div>
-                    )}
-                  </div>
-                </div>
-                {canChangeStoredKey(selected, changing) && (
-                  <button
-                    type="button"
-                    className="button"
-                    onClick={() => {
-                      setChanging(true);
-                      setApiKey('');
-                      setShowKey(false);
-                      setKeyError(null);
-                    }}
-                    disabled={busy}
-                  >
-                    Change key
-                  </button>
-                )}
-              </div>
-            )}
-
-            {needsKey && (
-              <>
-                <div className="onboarding-key-input-row">
-                  <input
-                    ref={keyInputRef}
-                    id="onboarding-api-key"
-                    className="text-input onboarding-key-input"
-                    type={showKey ? 'text' : 'password'}
-                    value={apiKey}
-                    onChange={(event) => {
-                      setApiKey(event.target.value);
-                      if (keyError !== null) setKeyError(null);
-                    }}
-                    placeholder={selected.key_placeholder}
-                    autoComplete="off"
-                    autoCapitalize="off"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    disabled={busy}
-                    aria-invalid={keyError !== null ? 'true' : undefined}
-                    aria-describedby="onboarding-key-hint"
-                  />
-                  <button
-                    type="button"
-                    className="icon-button onboarding-key-toggle"
-                    onClick={() => setShowKey((visible) => !visible)}
-                    aria-label={showKey ? 'Hide API key' : 'Show API key'}
-                    aria-pressed={showKey}
-                    title={showKey ? 'Hide API key' : 'Show API key'}
-                    disabled={busy}
-                  >
-                    {showKey ? (
-                      <EyeOff size={15} aria-hidden="true" />
-                    ) : (
-                      <Eye size={15} aria-hidden="true" />
-                    )}
-                  </button>
-                </div>
-                <div className="onboarding-hint-row">
-                  <p id="onboarding-key-hint" className="muted onboarding-hint">
-                    {changing
-                      ? 'Paste a new key to replace the one saved on this device.'
-                      : 'Saved to your local credentials file — it never leaves this device.'}
-                  </p>
-                  {canKeepStoredKey(selected, changing) && (
-                    <button
-                      type="button"
-                      className="button button-quiet onboarding-link"
-                      onClick={keepStoredKey}
-                      disabled={busy}
-                    >
-                      Use saved key
-                    </button>
-                  )}
-                </div>
-              </>
-            )}
-
-            {keyError !== null && (
-              <p className="onboarding-field-error" role="alert">
-                {keyError}
-              </p>
-            )}
-          </section>
-
-          <section className="onboarding-section">
-            <div className="onboarding-field-head">
-              <span className="onboarding-label" id="onboarding-model-label">
-                Model
-              </span>
-            </div>
-            <Dropdown
-              label="Model"
-              className="onboarding-dropdown"
-              value={modelId}
-              options={modelChoices}
-              onChange={setModelId}
-              disabled={busy || modelChoices.length === 0}
-              title={selectedModel?.label ?? modelId}
-            />
-            <p className="muted onboarding-hint">
-              {modelId === selected.recommended_model
-                ? 'Recommended for this provider — you can switch models any time from the composer.'
-                : 'You can switch models any time from the composer.'}
-            </p>
-          </section>
-
-          <section className="onboarding-section">
             <label className="onboarding-label" htmlFor="onboarding-workspace">
-              Workspace
+              Workspace folder
             </label>
             <div className="onboarding-workspace-row">
               <input
@@ -712,7 +1461,8 @@ export function SetupView({
               </button>
             </div>
             <p id="onboarding-workspace-hint" className="muted onboarding-hint">
-              Sessions and snapshots stay in this folder.
+              Sessions and snapshots stay in this folder. The folder must already exist and be
+              readable.
             </p>
             {workspaceError !== null && (
               <p className="onboarding-field-error" role="alert">
@@ -749,11 +1499,7 @@ export function SetupView({
         </div>
       </form>
 
-      <Footer
-        startupError={startupError}
-        onOpenSettings={onOpenSettings}
-        onCancel={onCancel}
-      />
+      <Footer startupError={startupError} onOpenSettings={onOpenSettings} onCancel={onCancel} />
     </div>
   );
 }

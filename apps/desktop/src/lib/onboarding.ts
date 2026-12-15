@@ -1,4 +1,4 @@
-// Pure presentation and validation helpers for guided first-run onboarding.
+// Pure presentation and validation helpers for guided first-run onboarding (T7).
 //
 // No DOM and no Tauri access: `components/SetupView.tsx` maps these decisions
 // onto the template's Codex Dark primitives and `src/tests/onboarding.test.ts`
@@ -6,15 +6,15 @@
 // source of truth for what is in the catalog, which keys exist and whether a
 // workspace exists; these helpers only choose what to show and what to send.
 
-import type { SetupInfo, SetupModel, SetupProvider } from '../contract';
+import type { CustomProviderInput, SetupInfo, SetupModel, SetupProvider } from '../contract';
 
-/** The onboarding flow has exactly two simple steps. */
-export type OnboardingStep = 'provider' | 'connect';
+/** The onboarding flow: provider browser → connect/model → workspace (or custom provider). */
+export type OnboardingStep = 'provider' | 'connect' | 'workspace' | 'custom';
 
-/** One provider card: the catalog choice plus the quiet badges it shows. */
+/** One provider row: the catalog choice plus the quiet badges it shows. */
 export interface ProviderChoice {
   provider: SetupProvider;
-  /** The first catalog provider is the recommended default. */
+  /** Only the first catalog provider is marked Recommended. */
   recommended: boolean;
   /** A key already exists in the environment or on this device. */
   keyDetected: boolean;
@@ -22,19 +22,77 @@ export interface ProviderChoice {
 
 export const KEY_DETECTED_LABEL = 'Key detected';
 export const RECOMMENDED_LABEL = 'Recommended';
-export const PROVIDER_STEP_EYEBROW = 'First-run setup · Step 1 of 2';
-export const CONNECT_STEP_EYEBROW = 'First-run setup · Step 2 of 2';
+export const CUSTOM_PROVIDER_LABEL = 'Custom OpenAI-compatible provider…';
+export const PROVIDER_STEP_EYEBROW = 'First-run setup · Step 1 of 3';
+export const CONNECT_STEP_EYEBROW = 'First-run setup · Step 2 of 3';
+export const WORKSPACE_STEP_EYEBROW = 'First-run setup · Step 3 of 3';
+export const CUSTOM_STEP_EYEBROW = 'First-run setup · Custom provider';
 export const SETUP_BADGE_LABEL = 'Get started';
 export const START_LABEL = 'Start using TruongCode';
 export const START_BUSY_LABEL = 'Setting things up…';
+export const POPULAR_HEADING = 'Popular providers';
 
-/** Provider cards in catalog order, with recommended/key-detected badges. */
+/**
+ * Providers shown in the "Popular providers" section (in catalog order).
+ * Any provider with a detected key is surfaced there too; the rest live behind
+ * "Show all providers (N)" or search.
+ */
+export const POPULAR_PROVIDER_IDS: readonly string[] = [
+  'anthropic',
+  'openai',
+  'google',
+  'openrouter',
+  'meta',
+  'deepseek',
+  'xai',
+  'groq',
+];
+
+/** Provider rows in catalog order, with recommended/key-detected badges. */
 export function providerChoices(info: SetupInfo): ProviderChoice[] {
   return info.providers.map((provider, index) => ({
     provider,
     recommended: index === 0,
     keyDetected: provider.key_source !== 'missing',
   }));
+}
+
+export interface ProviderBrowser {
+  /** Rows for the "Popular providers" section (search results when querying). */
+  popular: ProviderChoice[];
+  /** Remaining rows revealed by "Show all providers (N)" (empty while querying). */
+  others: ProviderChoice[];
+  /** Every matching row in catalog order. */
+  matching: ProviderChoice[];
+  total: number;
+  hasQuery: boolean;
+}
+
+/**
+ * Search/group providers OpenCode-style: a "Popular providers" section with
+ * key-detected providers surfaced first, the remainder behind "Show all
+ * providers (N)", and a flat search result over id/name/description when the
+ * query is non-empty. `recommended` stays on the first catalog provider only.
+ */
+export function providerBrowser(info: SetupInfo, query: string): ProviderBrowser {
+  const all = providerChoices(info);
+  const needle = query.trim().toLowerCase();
+  if (needle.length > 0) {
+    const matching = all.filter(({ provider }) =>
+      `${provider.id} ${provider.label} ${provider.description}`.toLowerCase().includes(needle),
+    );
+    return { popular: matching, others: [], matching, total: all.length, hasQuery: true };
+  }
+  const isPopular = (choice: ProviderChoice) =>
+    choice.keyDetected || POPULAR_PROVIDER_IDS.includes(choice.provider.id);
+  const popularRaw = all.filter(isPopular);
+  // Surfacing detected-key providers first makes the "one-click-ish" path obvious.
+  const popular = [
+    ...popularRaw.filter((choice) => choice.keyDetected),
+    ...popularRaw.filter((choice) => !choice.keyDetected),
+  ];
+  const others = all.filter((choice) => !isPopular(choice));
+  return { popular, others, matching: all, total: all.length, hasQuery: false };
 }
 
 /**
@@ -101,6 +159,23 @@ export function modelOptionsFor(provider: SetupProvider): Array<readonly [string
   return provider.models.map((model) => [model.id, modelOptionLabel(model)] as const);
 }
 
+/** Search a provider's models by friendly label or raw id (case-insensitive). */
+export function filterModels(provider: SetupProvider, query: string): SetupModel[] {
+  const needle = query.trim().toLowerCase();
+  if (needle.length === 0) {
+    return provider.models;
+  }
+  return provider.models.filter((model) =>
+    `${model.label} ${model.id}`.toLowerCase().includes(needle),
+  );
+}
+
+/** Visible model count copy: `10 models` or `2 of 10 models`. */
+export function modelCountLabel(total: number, shown: number): string {
+  const noun = total === 1 ? 'model' : 'models';
+  return shown === total ? `${total} ${noun}` : `${shown} of ${total} ${noun}`;
+}
+
 /**
  * Default model for a provider: the configured build model when it belongs to
  * this provider, else the provider's recommended model, else its first model.
@@ -117,7 +192,7 @@ export function initialModelFor(provider: SetupProvider, configuredModel: string
   return provider.models[0]?.id ?? '';
 }
 
-/** Quiet badge text on a provider card; null when no key is detected. */
+/** Quiet badge text on a provider row; null when no key is detected. */
 export function keyDetectedLabel(provider: SetupProvider): string | null {
   return provider.key_source === 'missing' ? null : KEY_DETECTED_LABEL;
 }
@@ -153,8 +228,18 @@ export function keyStatusFor(provider: SetupProvider, changing: boolean): KeySta
   return { kind: 'input', message: '', detail: null };
 }
 
-/** True when the password input must be shown (missing or changing a saved key). */
+/**
+ * True when the password input must be shown (missing or changing a saved key).
+ * Optional-key custom providers still show the (optional) input when no key is
+ * detected, so a local server can be used without one.
+ */
 export function keyInputNeeded(provider: SetupProvider, changing: boolean): boolean {
+  if (!provider.key_required) {
+    if (provider.key_source === 'environment') {
+      return false;
+    }
+    return !(provider.key_source === 'stored' && !changing);
+  }
   if (provider.key_source === 'missing') {
     return true;
   }
@@ -172,12 +257,17 @@ export function canKeepStoredKey(provider: SetupProvider, changing: boolean): bo
 }
 
 /** Inline API-key validation; only required when the input is actually shown. */
-export function validateApiKey(value: string, needed: boolean, providerLabel: string): string | null {
+export function validateApiKey(
+  value: string,
+  needed: boolean,
+  providerLabel: string,
+  required = true,
+): string | null {
   if (!needed) {
     return null;
   }
   if (value.trim().length === 0) {
-    return `Paste your ${providerShortName(providerLabel)} API key to continue.`;
+    return required ? `Paste your ${providerShortName(providerLabel)} API key to continue.` : null;
   }
   return null;
 }
@@ -190,12 +280,34 @@ export function validateWorkspacePath(value: string): string | null {
   return null;
 }
 
+/** One-line key summary for the workspace step. */
+export function keySummaryFor(
+  provider: SetupProvider,
+  apiKey: string,
+  changing: boolean,
+): string {
+  if (provider.key_source === 'environment' && !(changing && apiKey.trim().length > 0)) {
+    return `Using ${provider.env_var} from your environment`;
+  }
+  if (provider.key_source === 'stored' && !changing) {
+    return 'Key saved on this device';
+  }
+  if (apiKey.trim().length > 0) {
+    return 'Key ready to save';
+  }
+  if (!provider.key_required) {
+    return 'No key needed — local endpoint';
+  }
+  return 'Key saved on this device';
+}
+
 /** Payload for `completeSetup` (camelCase command args, snake_case response). */
 export interface CompleteSetupRequest {
   provider: string;
   model: string;
   apiKey: string | null;
   workspace: string;
+  customProvider?: CustomProviderInput | null;
 }
 
 /**
@@ -222,5 +334,160 @@ export function buildCompleteSetupRequest({
     model: model.trim(),
     apiKey: needsInput ? apiKey.trim() : null,
     workspace: workspace.trim(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Custom OpenAI-compatible provider (T7)
+// ---------------------------------------------------------------------------
+
+export interface CustomProviderDraft {
+  id: string;
+  baseUrl: string;
+  apiKey: string;
+  modelIdsText: string;
+  contextWindowText: string;
+}
+
+export const EMPTY_CUSTOM_PROVIDER_DRAFT: CustomProviderDraft = {
+  id: '',
+  baseUrl: '',
+  apiKey: '',
+  modelIdsText: '',
+  contextWindowText: '',
+};
+
+export interface CustomProviderErrors {
+  id?: string;
+  baseUrl?: string;
+  modelIds?: string;
+  contextWindow?: string;
+}
+
+export interface CustomProviderValidation {
+  /** Field errors keyed by field; empty object when the draft is valid. */
+  errors: CustomProviderErrors;
+  /** Normalized payload, present only when there are no errors. */
+  input: CustomProviderInput | null;
+  /** Normalized lowercase provider id (for collision hints/preview). */
+  normalizedId: string;
+  /** Parsed model ids in input order (deduplicated), even if other fields failed. */
+  modelIds: string[];
+}
+
+/** Normalize a provider ID into a lowercase slug usable in `[mcp.servers]`-style ids. */
+export function slugifyProviderId(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s]+/g, '-')
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '');
+}
+
+/** Parse comma/newline separated model IDs into a trimmed, de-duplicated list. */
+export function parseModelIds(text: string): string[] {
+  const ids: string[] = [];
+  for (const part of text.split(/[\n,]+/)) {
+    const id = part.trim();
+    if (id.length > 0 && !ids.includes(id)) {
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
+/**
+ * Validate the custom provider form client-side (the host validates again and
+ * is authoritative). `bundledIds` are the built-in provider ids that must not
+ * be shadowed; an existing custom id replaces that custom provider's entry.
+ */
+export function validateCustomProvider(
+  draft: CustomProviderDraft,
+  bundledIds: readonly string[],
+): CustomProviderValidation {
+  const errors: CustomProviderErrors = {};
+  const normalizedId = slugifyProviderId(draft.id);
+  const modelIds = parseModelIds(draft.modelIdsText);
+
+  if (normalizedId.length === 0) {
+    errors.id = 'Enter a provider ID, for example `ollama` or `my-gateway`.';
+  } else if (normalizedId.length > 40) {
+    errors.id = 'Provider ID must be 40 characters or fewer.';
+  } else if (bundledIds.includes(normalizedId)) {
+    errors.id = `\`${normalizedId}\` is a built-in provider. Choose a different ID.`;
+  }
+
+  const baseUrl = draft.baseUrl.trim().replace(/\/+$/, '');
+  if (baseUrl.length === 0) {
+    errors.baseUrl = 'Enter the base URL, for example `http://localhost:11434/v1`.';
+  } else if (/\s/.test(baseUrl) || !/^https?:\/\//i.test(baseUrl)) {
+    errors.baseUrl = 'The base URL must start with `http://` or `https://` and contain no spaces.';
+  } else {
+    try {
+      const parsed = new URL(baseUrl);
+      const host = parsed.hostname;
+      const hostOk =
+        host === 'localhost' || host.includes('.') || host.startsWith('[') || /^\d+\.\d+\.\d+\.\d+$/.test(host);
+      if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !hostOk) {
+        errors.baseUrl =
+          'Enter a full base URL with a host, for example `http://localhost:11434/v1` or `https://api.example.com/v1`.';
+      }
+    } catch {
+      errors.baseUrl = 'Enter a valid base URL such as `http://localhost:11434/v1`.';
+    }
+  }
+
+  if (modelIds.length === 0) {
+    errors.modelIds = 'Enter at least one model ID, for example `llama3.1:8b`.';
+  } else if (modelIds.length > 64) {
+    errors.modelIds = 'Add at most 64 models per custom provider.';
+  } else {
+    const bad = modelIds.find((id) => id.length > 200 || /[\s,]/.test(id));
+    if (bad !== undefined) {
+      errors.modelIds = `Model ID \`${bad.slice(0, 40)}\` cannot contain spaces, commas or control characters.`;
+    }
+  }
+
+  let contextWindow: number | null = null;
+  const contextText = draft.contextWindowText.trim();
+  if (contextText.length > 0) {
+    if (!/^\d+$/.test(contextText)) {
+      errors.contextWindow = 'Context window must be a whole number between 1,024 and 10,000,000.';
+    } else {
+      const parsed = Number.parseInt(contextText, 10);
+      if (!Number.isFinite(parsed) || parsed < 1024 || parsed > 10_000_000) {
+        errors.contextWindow = 'Context window must be a whole number between 1,024 and 10,000,000.';
+      } else {
+        contextWindow = parsed;
+      }
+    }
+  }
+
+  const valid = Object.keys(errors).length === 0;
+  const input: CustomProviderInput | null = valid
+    ? {
+        id: normalizedId,
+        baseUrl,
+        apiKey: draft.apiKey.trim().length > 0 ? draft.apiKey.trim() : null,
+        modelIds,
+        contextWindow,
+      }
+    : null;
+  return { errors, input, normalizedId, modelIds };
+}
+
+/** Build the `complete_setup` payload for a validated custom provider. */
+export function buildCustomSetupRequest(
+  input: CustomProviderInput,
+  workspace: string,
+): CompleteSetupRequest {
+  return {
+    provider: input.id,
+    model: input.modelIds[0] ?? '',
+    apiKey: input.apiKey ?? null,
+    workspace: workspace.trim(),
+    customProvider: input,
   };
 }

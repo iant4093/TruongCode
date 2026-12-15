@@ -37,7 +37,7 @@
   },
   "plugins": {
     "shell": {
-      "open": "^(?:https://github\\.com/iant4093/TruongCode(?:/[A-Za-z0-9\\-_~%][A-Za-z0-9\\-._~%#?=&]*)*/?|https://console\\.anthropic\\.com/settings/keys|https://platform\\.openai\\.com/api-keys)$"
+      "open": "^(?:https://github\\.com/iant4093/TruongCode(?:/[A-Za-z0-9\\-_~%][A-Za-z0-9\\-._~%#?=&]*)*/?|https://console\\.anthropic\\.com/settings/keys|https://platform\\.openai\\.com/api-keys|https://aistudio\\.google\\.com/apikey|https://openrouter\\.ai/keys|https://console\\.groq\\.com/keys|https://console\\.x\\.ai/|https://platform\\.deepseek\\.com/api_keys|https://console\\.mistral\\.ai/api-keys|https://api\\.together\\.ai/settings/api-keys|https://fireworks\\.ai/account/api-keys|https://cloud\\.cerebras\\.ai/|https://vercel\\.com/account/settings/ai-gateway)$"
     },
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDFFMEM5Mzk1Rjc1RUJCOEYKUldTUHUxNzNsWk1NSHUxUUhoT2VYSFF4WkRUSDhGbGtjd1V5V3pxV1pZN3pYdXhnSTh3TSthNWwK",

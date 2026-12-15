@@ -36,6 +36,18 @@ use serde::{Deserialize, Serialize};
 use super::error::{ConfigError, MissingApiKey};
 use super::fs_util::read_optional_text;
 
+/// Additional environment variables accepted for a provider (T7). The catalog
+/// carries one canonical `api_key_env`; Google's Gemini key is commonly set as
+/// `GOOGLE_API_KEY` as well as `GEMINI_API_KEY`, and Meta's console uses
+/// `META_MODEL_API_KEY` alongside `META_API_KEY`.
+pub fn provider_key_env_aliases(provider_id: &str) -> &'static [&'static str] {
+    match provider_id {
+        "google" => &["GOOGLE_API_KEY"],
+        "meta" => &["META_MODEL_API_KEY"],
+        _ => &[],
+    }
+}
+
 /// Keychain service name used by the optional, explicit opt-in OS keychain
 /// fallback.
 pub const KEYCHAIN_SERVICE: &str = "opencode-rs";
@@ -151,6 +163,14 @@ impl AuthStore {
             .filter(|key| !key.is_empty())
         {
             return Ok(key);
+        }
+        for alias in provider_key_env_aliases(&provider.id) {
+            if let Some(key) = env(alias)
+                .map(|value| value.trim().to_owned())
+                .filter(|key| !key.is_empty())
+            {
+                return Ok(key);
+            }
         }
         if let Some(key) = self.stored_api_key(&provider.id)? {
             return Ok(key);

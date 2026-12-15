@@ -5,26 +5,39 @@ import { describe, expect, it } from 'vitest';
 import type { SetupInfo, SetupProvider } from '../contract';
 import {
   CONNECT_STEP_EYEBROW,
+  CUSTOM_STEP_EYEBROW,
+  EMPTY_CUSTOM_PROVIDER_DRAFT,
   KEY_DETECTED_LABEL,
+  POPULAR_PROVIDER_IDS,
   PROVIDER_STEP_EYEBROW,
   RECOMMENDED_LABEL,
+  WORKSPACE_STEP_EYEBROW,
   buildCompleteSetupRequest,
+  buildCustomSetupRequest,
   canChangeStoredKey,
   canKeepStoredKey,
   connectHeading,
+  filterModels,
   formatContextWindow,
   initialModelFor,
   initialProviderId,
   keyDetectedLabel,
   keyInputNeeded,
   keyStatusFor,
+  keySummaryFor,
+  modelCountLabel,
   modelOptionLabel,
   modelOptionsFor,
+  parseModelIds,
+  providerBrowser,
   providerById,
   providerChoices,
   providerShortName,
+  slugifyProviderId,
   validateApiKey,
+  validateCustomProvider,
   validateWorkspacePath,
+  type CustomProviderDraft,
 } from '../lib/onboarding';
 
 function anthropic(overrides: Partial<SetupProvider> = {}): SetupProvider {
@@ -38,9 +51,11 @@ function anthropic(overrides: Partial<SetupProvider> = {}): SetupProvider {
     key_placeholder: 'sk-ant-…',
     recommended_model: 'claude-sonnet-4-5',
     models: [
-      { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', context_window: 200_000 },
-      { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5', context_window: 200_000 },
+      { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', context_window: 200_000, reasoning: true },
+      { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5', context_window: 200_000, reasoning: true },
     ],
+    key_required: true,
+    custom: false,
     ...overrides,
   };
 }
@@ -55,7 +70,9 @@ function openAi(overrides: Partial<SetupProvider> = {}): SetupProvider {
     key_url: 'https://platform.openai.com/api-keys',
     key_placeholder: 'sk-…',
     recommended_model: 'gpt-4.1',
-    models: [{ id: 'gpt-4.1', label: 'GPT-4.1', context_window: 1_047_576 }],
+    models: [{ id: 'gpt-4.1', label: 'GPT-4.1', context_window: 1_047_576, reasoning: false }],
+    key_required: true,
+    custom: false,
     ...overrides,
   };
 }
@@ -130,11 +147,13 @@ describe('provider choices and preselection', () => {
 });
 
 describe('provider and step copy', () => {
-  it('derives the connect heading and two-step eyebrows', () => {
+  it('derives the connect heading and three-step eyebrows', () => {
     expect(connectHeading(anthropic())).toBe('Connect Anthropic (Claude)');
     expect(connectHeading(openAi())).toBe('Connect OpenAI (GPT)');
-    expect(PROVIDER_STEP_EYEBROW).toContain('Step 1 of 2');
-    expect(CONNECT_STEP_EYEBROW).toContain('Step 2 of 2');
+    expect(PROVIDER_STEP_EYEBROW).toContain('Step 1 of 3');
+    expect(CONNECT_STEP_EYEBROW).toContain('Step 2 of 3');
+    expect(WORKSPACE_STEP_EYEBROW).toContain('Step 3 of 3');
+    expect(CUSTOM_STEP_EYEBROW).toContain('Custom provider');
   });
 
   it('shortens provider labels for inline validation copy only', () => {
@@ -158,12 +177,12 @@ describe('model choices', () => {
 
   it('labels options with the model name and context window', () => {
     expect(
-      modelOptionLabel({ id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', context_window: 200_000 }),
+      modelOptionLabel({ id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', context_window: 200_000, reasoning: true }),
     ).toBe('Claude Sonnet 4.5 · 200k context');
     expect(
-      modelOptionLabel({ id: 'gpt-4.1', label: 'GPT-4.1', context_window: 1_047_576 }),
+      modelOptionLabel({ id: 'gpt-4.1', label: 'GPT-4.1', context_window: 1_047_576, reasoning: false }),
     ).toBe('GPT-4.1 · 1M context');
-    expect(modelOptionLabel({ id: 'mystery', label: 'Mystery', context_window: 0 })).toBe(
+    expect(modelOptionLabel({ id: 'mystery', label: 'Mystery', context_window: 0, reasoning: false })).toBe(
       'Mystery',
     );
   });
@@ -327,5 +346,271 @@ describe('workspace validation and submit payload', () => {
         changing: false,
       }).apiKey,
     ).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T7: provider browser, searchable models, custom providers
+// ---------------------------------------------------------------------------
+
+function google(overrides: Partial<SetupProvider> = {}): SetupProvider {
+  return {
+    id: 'google',
+    label: 'Google (Gemini)',
+    description: 'Gemini 4 and Flash models with a 1M-token context for long-context coding.',
+    env_var: 'GEMINI_API_KEY',
+    key_source: 'missing',
+    key_url: 'https://aistudio.google.com/apikey',
+    key_placeholder: 'AIza…',
+    recommended_model: 'gemini-4-neon',
+    models: [
+      { id: 'gemini-4-neon', label: 'Gemini 4 Neon', context_window: 1_048_576, reasoning: true },
+      { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', context_window: 1_048_576, reasoning: true },
+    ],
+    key_required: true,
+    custom: false,
+    ...overrides,
+  };
+}
+
+function customOllama(overrides: Partial<SetupProvider> = {}): SetupProvider {
+  return {
+    id: 'ollama',
+    label: 'ollama',
+    description: 'Custom OpenAI-compatible endpoint from your user model catalog.',
+    env_var: 'OLLAMA_API_KEY',
+    key_source: 'stored',
+    key_url: null,
+    key_placeholder: 'API key (optional for local servers)',
+    recommended_model: 'llama3.1:8b',
+    models: [
+      { id: 'llama3.1:8b', label: 'llama3.1:8b', context_window: 128_000, reasoning: false },
+      { id: 'qwen2.5-coder:32b', label: 'qwen2.5-coder:32b', context_window: 128_000, reasoning: false },
+    ],
+    key_required: false,
+    custom: true,
+    ...overrides,
+  };
+}
+
+function manyProvidersInfo(): SetupInfo {
+  const ids = [
+    'anthropic', 'openai', 'google', 'openrouter', 'meta', 'deepseek', 'xai', 'groq',
+    'mistral', 'togetherai', 'fireworks', 'cerebras', 'vercel',
+  ];
+  const providers = ids.map((id, index) => {
+    if (id === 'anthropic') return anthropic();
+    if (id === 'openai') return openAi();
+    if (id === 'google') return google();
+    return {
+      ...google(),
+      id,
+      label: id[0]!.toUpperCase() + id.slice(1),
+      description: `${id} models`,
+      env_var: `${id.toUpperCase().replace(/-/g, '_')}_API_KEY`,
+      recommended_model: `${id}-best`,
+      models: [
+        { id: `${id}-best`, label: `${id} Best`, context_window: 128_000, reasoning: index < 8 },
+        { id: `${id}-fast`, label: `${id} Fast`, context_window: 64_000, reasoning: false },
+      ],
+      key_url: null,
+    };
+  });
+  return setupInfo({ providers });
+}
+
+describe('provider browser (T7)', () => {
+  it('shows popular providers first, keeps the rest behind Show all, and marks only the first recommended', () => {
+    const info = manyProvidersInfo();
+    const browser = providerBrowser(info, '');
+    expect(browser.hasQuery).toBe(false);
+    expect(browser.total).toBe(13);
+    expect(browser.popular.map((c) => c.provider.id)).toEqual(
+      POPULAR_PROVIDER_IDS.filter((id) => id !== 'openrouter' || true),
+    );
+    expect(browser.popular[0]?.recommended).toBe(true);
+    expect(browser.popular.filter((c) => c.recommended)).toHaveLength(1);
+    expect(browser.others.map((c) => c.provider.id)).toEqual([
+      'mistral', 'togetherai', 'fireworks', 'cerebras', 'vercel',
+    ]);
+    expect(browser.popular.length + browser.others.length).toBe(13);
+  });
+
+  it('surfaces key-detected providers (including custom ones) first', () => {
+    const info = manyProvidersInfo();
+    info.providers.push(customOllama());
+    info.providers = info.providers.map((p) =>
+      p.id === 'cerebras' ? { ...p, key_source: 'stored' as const } : p,
+    );
+    const browser = providerBrowser(info, '');
+    expect(browser.popular.slice(0, 2).map((c) => c.provider.id)).toEqual(['cerebras', 'ollama']);
+    expect(browser.popular[0]?.keyDetected).toBe(true);
+    expect(browser.others.map((c) => c.provider.id)).not.toContain('ollama');
+    expect(browser.total).toBe(14);
+  });
+
+  it('searches id, label and description; empty results clear cleanly', () => {
+    const info = manyProvidersInfo();
+    expect(providerBrowser(info, 'gemini').matching.map((c) => c.provider.id)).toEqual(['google']);
+    expect(providerBrowser(info, 'Google').matching.map((c) => c.provider.id)).toEqual(['google']);
+    expect(providerBrowser(info, 'xai models').matching.map((c) => c.provider.id)).toEqual(['xai']);
+    const empty = providerBrowser(info, 'zzz-nothing');
+    expect(empty.matching).toEqual([]);
+    expect(empty.popular).toEqual([]);
+    expect(empty.others).toEqual([]);
+    expect(empty.hasQuery).toBe(true);
+    expect(providerBrowser(info, '  ').hasQuery).toBe(false);
+  });
+});
+
+describe('searchable model list (T7)', () => {
+  it('filters models by label or raw id and reports counts', () => {
+    const provider = customOllama();
+    expect(filterModels(provider, '').map((m) => m.id)).toEqual(['llama3.1:8b', 'qwen2.5-coder:32b']);
+    expect(filterModels(provider, 'qwen').map((m) => m.id)).toEqual(['qwen2.5-coder:32b']);
+    expect(filterModels(provider, 'LLAMA').map((m) => m.id)).toEqual(['llama3.1:8b']);
+    expect(filterModels(provider, 'zzz')).toEqual([]);
+    expect(provider.models[0]?.reasoning).toBe(false);
+    expect(google().models[0]?.reasoning).toBe(true);
+    expect(modelCountLabel(2, 2)).toBe('2 models');
+    expect(modelCountLabel(10, 2)).toBe('2 of 10 models');
+    expect(modelCountLabel(1, 1)).toBe('1 model');
+  });
+
+  it('keeps the configured/recommended default when the list is filtered', () => {
+    const provider = google();
+    expect(initialModelFor(provider, null)).toBe('gemini-4-neon');
+    expect(initialModelFor(provider, 'gemini-3.8-flash')).toBe('gemini-3.8-flash');
+    expect(initialModelFor(provider, 'config-model')).toBe('gemini-4-neon');
+  });
+
+  it('reports local key summary for key-optional custom providers', () => {
+    expect(keySummaryFor(customOllama(), '', false)).toBe('Key saved on this device');
+    expect(keySummaryFor(customOllama({ key_source: 'missing' }), '', false)).toBe(
+      'No key needed — local endpoint',
+    );
+    expect(keySummaryFor(anthropic({ key_source: 'environment' }), '', false)).toBe(
+      'Using ANTHROPIC_API_KEY from your environment',
+    );
+    expect(keySummaryFor(anthropic({ key_source: 'missing' }), 'sk-pasted', false)).toBe(
+      'Key ready to save',
+    );
+  });
+});
+
+describe('custom provider validation and payload (T7)', () => {
+  const bundled = ['anthropic', 'openai', 'google'];
+
+  function draft(overrides: Partial<CustomProviderDraft> = {}): CustomProviderDraft {
+    return {
+      ...EMPTY_CUSTOM_PROVIDER_DRAFT,
+      id: 'Ollama',
+      baseUrl: 'http://localhost:11434/v1/',
+      modelIdsText: 'llama3.1:8b, qwen2.5-coder:32b\nllama3.1:8b',
+      contextWindowText: '',
+      ...overrides,
+    };
+  }
+
+  it('normalizes ids, URLs and model lists', () => {
+    expect(slugifyProviderId('  My Gateway!! ')).toBe('my-gateway');
+    expect(slugifyProviderId('ollama')).toBe('ollama');
+    expect(parseModelIds('a, b\nc,, a')).toEqual(['a', 'b', 'c']);
+    const result = validateCustomProvider(draft(), bundled);
+    expect(result.errors).toEqual({});
+    expect(result.normalizedId).toBe('ollama');
+    expect(result.modelIds).toEqual(['llama3.1:8b', 'qwen2.5-coder:32b']);
+    expect(result.input).toEqual({
+      id: 'ollama',
+      baseUrl: 'http://localhost:11434/v1',
+      apiKey: null,
+      modelIds: ['llama3.1:8b', 'qwen2.5-coder:32b'],
+      contextWindow: null,
+    });
+  });
+
+  it('accepts an explicit context window and API key; trims them', () => {
+    const result = validateCustomProvider(
+      draft({ id: 'my-gateway', baseUrl: ' https://api.example.com/v1 ', apiKey: '  sk-local  ', contextWindowText: ' 65536 ' }),
+      bundled,
+    );
+    expect(result.errors).toEqual({});
+    expect(result.input).toMatchObject({
+      id: 'my-gateway',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-local',
+      contextWindow: 65536,
+    });
+  });
+
+  it('rejects missing fields, built-in IDs, bad URLs, spaces in model ids and bad context windows', () => {
+    expect(validateCustomProvider(EMPTY_CUSTOM_PROVIDER_DRAFT, bundled).errors).toEqual({
+      id: expect.stringContaining('provider ID'),
+      baseUrl: expect.stringContaining('base URL'),
+      modelIds: expect.stringContaining('at least one model'),
+    });
+    expect(validateCustomProvider(draft({ id: 'Google' }), bundled).errors.id).toContain(
+      'built-in provider',
+    );
+    expect(validateCustomProvider(draft({ baseUrl: 'ftp://example.com' }), bundled).errors.baseUrl).toContain(
+      'http://',
+    );
+    expect(validateCustomProvider(draft({ baseUrl: 'not a url' }), bundled).errors.baseUrl).toContain(
+      'http://',
+    );
+    expect(validateCustomProvider(draft({ baseUrl: 'http://' }), bundled).errors.baseUrl).toBeTruthy();
+    expect(
+      validateCustomProvider(draft({ modelIdsText: 'good-model, bad model' }), bundled).errors.modelIds,
+    ).toContain('cannot contain spaces');
+    expect(
+      validateCustomProvider(draft({ contextWindowText: '10' }), bundled).errors.contextWindow,
+    ).toContain('1,024');
+    expect(
+      validateCustomProvider(draft({ contextWindowText: 'abc' }), bundled).errors.contextWindow,
+    ).toContain('whole number');
+    const tooBig = validateCustomProvider(draft({ id: 'x'.repeat(41) }), bundled);
+    expect(tooBig.errors.id).toContain('40 characters');
+  });
+
+  it('allows updating an existing custom id (only bundled ids are forbidden)', () => {
+    const result = validateCustomProvider(draft({ id: 'ollama' }), bundled);
+    expect(result.errors).toEqual({});
+    expect(result.input?.id).toBe('ollama');
+  });
+
+  it('builds the complete_setup payload with customProvider and first model as default', () => {
+    const input = validateCustomProvider(draft(), bundled).input!;
+    expect(buildCustomSetupRequest(input, '  /work/demo  ')).toEqual({
+      provider: 'ollama',
+      model: 'llama3.1:8b',
+      apiKey: null,
+      workspace: '/work/demo',
+      customProvider: input,
+    });
+    const keyed = validateCustomProvider(
+      draft({ id: 'my-gateway', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-x', modelIdsText: 'm1, m2' }),
+      bundled,
+    ).input!;
+    expect(buildCustomSetupRequest(keyed, '/work/demo')).toMatchObject({
+      provider: 'my-gateway',
+      model: 'm1',
+      apiKey: 'sk-x',
+      customProvider: keyed,
+    });
+  });
+
+  it('keeps key optional only for custom providers (hosted providers still require one)', () => {
+    const custom = customOllama({ key_source: 'missing' });
+    expect(custom.key_required).toBe(false);
+    expect(keyInputNeeded(custom, false)).toBe(true);
+    expect(validateApiKey('', true, custom.label, custom.key_required)).toBeNull();
+    expect(validateApiKey('', true, 'Anthropic (Claude)', true)).toBe(
+      'Paste your Anthropic API key to continue.',
+    );
+    // A saved custom/provider key is treated like any stored key (Change key flow).
+    expect(keyInputNeeded(customOllama(), false)).toBe(false);
+    expect(keyStatusFor(customOllama(), false).kind).toBe('stored');
+    expect(canChangeStoredKey(customOllama(), false)).toBe(true);
+    expect(canKeepStoredKey(customOllama(), true)).toBe(true);
   });
 });

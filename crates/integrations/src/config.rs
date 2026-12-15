@@ -200,8 +200,8 @@ pub use instructions::{
 };
 pub use loader::{load, load_with_working_dir, ConfigLoader, LoadedConfig};
 pub use model::{
-    catalog_for, load_model_catalog, parse_model_catalog, resolve_model, ResolvedModel,
-    BUNDLED_MODELS_TOML,
+    catalog_for, load_model_catalog, merge_model_catalogs, parse_model_catalog, resolve_model,
+    ResolvedModel, BUNDLED_MODELS_TOML,
 };
 pub use paths::{ConfigPaths, APP_DIR};
 pub use prompt::{
