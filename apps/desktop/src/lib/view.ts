@@ -1,0 +1,132 @@
+// Presentation helpers for the TruongCode workbench shell.
+//
+// Pure, deterministic view logic only: labels, option lists, prompt
+// suggestions and path display. No Tauri access and no business state — the
+// reducer lives in `workbench.ts`, host I/O in `contract.ts`.
+
+import type { ModelDto, SessionDto } from '../contract';
+import { formatRelativeTime, modeLabel, shortModelName } from './format';
+import type { ToolStatus } from './ledger';
+
+/** Top-level shell views reachable from the sidebar. */
+export type AppView = 'workbench' | 'settings';
+
+/** Header title for each top-level view. */
+export const VIEW_TITLES: Record<AppView, string> = {
+  workbench: 'Workbench',
+  settings: 'Settings',
+};
+
+/** One starter prompt shown in the empty workbench. Fills the composer only. */
+export interface PromptSuggestion {
+  id: string;
+  label: string;
+  description: string;
+  prompt: string;
+}
+
+/**
+ * 2×2 starter prompts for a fresh thread. Picking one fills the composer; it
+ * never sends on its own.
+ */
+export const PROMPT_SUGGESTIONS: readonly PromptSuggestion[] = [
+  {
+    id: 'explain-repo',
+    label: 'Explain this repo',
+    description: 'Architecture, modules and entry points',
+    prompt:
+      'Explain this repository: its architecture, the main modules, and how the pieces fit together.',
+  },
+  {
+    id: 'fix-test',
+    label: 'Fix a failing test',
+    description: 'Reproduce, patch and verify',
+    prompt:
+      'Find the failing test, fix the underlying bug, and run the relevant tests to verify.',
+  },
+  {
+    id: 'review-diff',
+    label: 'Review the current diff',
+    description: 'Bugs, regressions and edge cases',
+    prompt:
+      'Review the current uncommitted diff for bugs, regressions, and missed edge cases. Be specific about file and line.',
+  },
+  {
+    id: 'map-feature',
+    label: 'Map a feature',
+    description: 'Trace it end to end',
+    prompt:
+      'Map out how session persistence works end to end: storage schema, repository API, and the UI state that reads it.',
+  },
+];
+
+/** Final path component for display in the sidebar workspace row. */
+export function workspaceBasename(path: string | null | undefined): string {
+  const raw = typeof path === 'string' ? path.trim() : '';
+  if (raw.length === 0) {
+    return 'No workspace';
+  }
+  const trimmed = raw.replace(/[\\/]+$/, '');
+  if (trimmed.length === 0 || /^[A-Za-z]:$/.test(trimmed)) {
+    // A filesystem root (`/` or `C:\`) has no basename; show the root itself.
+    return raw;
+  }
+  const parts = trimmed.split(/[\\/]/).filter((part) => part.length > 0);
+  return parts[parts.length - 1] ?? raw;
+}
+
+/** Header title for the active top-level view. */
+export function viewTitle(view: AppView): string {
+  return VIEW_TITLES[view];
+}
+
+/**
+ * Dropdown choices for the model picker. Models come from `bootstrap`; when
+ * the active id is missing from the catalog it is still offered so the trigger
+ * never renders blank.
+ */
+export function modelOptions(
+  models: readonly ModelDto[],
+  modelId: string,
+): Array<readonly [string, string]> {
+  const options: Array<readonly [string, string]> = models.map(
+    (model) => [model.id, shortModelName(model.id)] as const,
+  );
+  if (modelId.length > 0 && !options.some(([id]) => id === modelId)) {
+    options.unshift([modelId, shortModelName(modelId)] as const);
+  }
+  return options;
+}
+
+/**
+ * Restrained one-line meta for a sidebar session row: `Build · 5m ago`, or
+ * `Subagent · 2h ago` for nested child sessions.
+ */
+export function sessionMeta(session: SessionDto, nowMs: number = Date.now()): string {
+  const kind = session.parent_id ? 'Subagent' : modeLabel(session.mode);
+  return `${kind} · ${formatRelativeTime(session.updated_at, nowMs)}`;
+}
+
+/** Title-cased tool status for inspector and tool-row badges. */
+export function toolStatusLabel(status: ToolStatus): string {
+  switch (status) {
+    case 'running':
+      return 'Running';
+    case 'error':
+      return 'Failed';
+    case 'completed':
+      return 'Completed';
+  }
+}
+
+/** Badge tone matching a tool status (template quiet semantic palette). */
+export function toolStatusTone(status: ToolStatus): 'info' | 'danger' | 'ok' {
+  switch (status) {
+    case 'running':
+      return 'info';
+    case 'error':
+      return 'danger';
+    case 'completed':
+      return 'ok';
+  }
+}

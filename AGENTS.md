@@ -20,7 +20,7 @@ frozen API documentation is the rustdoc in `crates/core`.
 | `crates/storage` | SQLite persistence + hidden-dir Git snapshot undo manager |
 | `crates/integrations` | LSP diagnostics, MCP client, 2-layer config, AGENTS.md & skills loader |
 | `crates/tui` | Ratatui TUI + Clap CLI binary `opencode-rs` |
-| `apps/desktop` | Tauri 2 host (`src-tauri`) + Svelte 5 Copper Tide desktop UI (`src`) |
+| `apps/desktop` | Tauri 2 host (`src-tauri`) + React 19 / TruongTemplate Codex Dark desktop UI (`src`) |
 | `config/models.toml` | Data-driven model catalog (limits, pricing, capabilities) |
 | `config/system_prompt.md` | Runtime-loaded default system prompt |
 | `tests/cassettes/` | Shared recorded SSE JSONL fixtures for provider/E2E replay tests |
@@ -57,13 +57,21 @@ commit it. Every change in this repo must stay consistent with these conventions
   least-privilege `permissions: contents: read`, `persist-credentials: false`, and PR-only
   concurrency cancellation. Current workflow: `.github/workflows/ci.yml`. Phase 3 adopts the
   template's CI/release security conventions (SHA-pinned Actions, signed installers, updater
-  artifacts, checksums) with a release workflow tailored to our own UI stack.
-* **Product UI is ours — not templated.** TruongTemplate governs repo hygiene, README layout, the
-  shared app-icon palette, and CI security only. Do **not** copy the template's Codex Dark theme,
-  React 19 UI stack, window chrome, or updater UI components as requirements. TruongCode gets its
-  own original interface and visual language; the kickoff blueprint direction stands: Ratatui
-  terminal UI (Phase 2) and a Tauri 2 + lightweight SolidJS or Svelte desktop app (Phase 3)
-  linking `opencode-core` in-process.
+  artifacts, checksums) with a release workflow tailored to the Tauri/React desktop stack.
+* **Desktop UI follows TruongTemplate Codex Dark; the TUI stays Copper Tide.** The desktop
+  frontend (`apps/desktop/src`) uses React 19 + Vite + TypeScript + lucide-react and the shared
+  neutral-gray Codex Dark `theme.css` plus the shell/window-chrome/updater conventions adopted by
+  TruongSync, TruongStream, TruongPaper and TruongPhoto: 208px sidebar, 51px workspace header,
+  native macOS overlay titlebar with native traffic lights, frameless Windows with caption
+  buttons, template cards/buttons/segmented control/dropdown/inspector drawer/modals/banners/
+  toasts, and a Settings updates card. Keep `src/styles/theme.css` essentially verbatim from
+  `TruongTemplate/styling/codex-dark/theme.css`; put workbench-only layout in
+  `src/styles/workbench.css` using its tokens and classes. Do **not** reintroduce Svelte, a
+  bespoke desktop visual language, or Copper Tide desktop styling/terms. The Ratatui terminal UI
+  keeps its own original **Copper Tide** theme. External links use the template `openExternalUrl`
+  helper (shell plugin with `shell:allow-open` scoped to the GitHub Releases URL); raw
+  `updater`/`process` permissions stay out of the WebView. Copy only the template files you need;
+  never add the template as a submodule.
 * The template is a reference, not a dependency: copy only the files you need and never add it as
   a submodule.
 

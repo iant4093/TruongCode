@@ -1,0 +1,1511 @@
+// TruongCode workbench — TruongTemplate Codex Dark desktop shell.
+//
+// This component is the thin presentation shell over the T3.1 bridge in
+// `contract.ts`: every backend action goes through a typed wrapper and all
+// accounting, permissions, sessions and snapshots stay in Rust. State
+// transitions happen in the pure reducer (`lib/workbench.ts`); this file wires
+// commands, event subscriptions, resync and overlays, and renders the shared
+// template shell (208px sidebar + 51px header + content viewport + slide-over
+// inspector drawer) with the React 19 stack used by the other Truong apps.
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { UIEvent } from 'react';
+import {
+  AlertTriangle,
+  ArrowDown,
+  BookOpen,
+  Bug,
+  CheckCircle2,
+  CircleAlert,
+  GitCompareArrows,
+  Info,
+  Loader2,
+  Map as MapIcon,
+  PanelRight,
+  Undo2,
+  X,
+} from 'lucide-react';
+import {
+  bootstrap,
+  cancelTurn,
+  checkUpdateFeed,
+  getAppVersion,
+  installNativeUpdate,
+  listenAgentEvents,
+  listenUpdateProgress,
+  loadSession,
+  newSession,
+  openWorkspace,
+  replyPermission,
+  sendPrompt,
+  setModel,
+  switchMode,
+  undoSnapshot,
+  type AgentEvent,
+  type AgentMode,
+  type PermissionDecision,
+  type PermissionRequest,
+  type UpdateProgress,
+} from './contract';
+import { Composer } from './components/Composer';
+import { Dropdown } from './components/Dropdown';
+import { Inspector } from './components/Inspector';
+import { NoticeBanner } from './components/Notice';
+import { PermissionModal } from './components/PermissionModal';
+import { SettingsView } from './components/SettingsView';
+import { SetupView } from './components/SetupView';
+import { Sidebar } from './components/Sidebar';
+import { TurnCard } from './components/TurnCard';
+import {
+  WindowsCaptionButtons,
+  ensureWindowStateWatcher,
+  isWindowsPlatform,
+} from './components/WindowControls';
+import { WorkspaceModal } from './components/WorkspaceModal';
+import { Badge, SegmentedControl, ViewHeader } from './components/ui';
+import type { NoticeKind } from './lib/ledger';
+import { countDiagnostics, currentPermission, totalUsage } from './lib/ledger';
+import {
+  describeError,
+  formatCost,
+  formatTokens,
+  pluralize,
+  shortModelName,
+} from './lib/format';
+import { sessionTitle } from './lib/sessions';
+import { isTauri } from './lib/tauri';
+import {
+  PROMPT_SUGGESTIONS,
+  modelOptions,
+  viewTitle,
+  workspaceBasename,
+  type AppView,
+} from './lib/view';
+import {
+  canCheckForUpdates,
+  canInstallUpdate,
+  initialUpdateState,
+  isUpdateInFlight,
+  updateErrorMessage,
+  updateReducer,
+  type UpdateState,
+} from './lib/update';
+import {
+  adoptSentSession,
+  applyAgentEvent,
+  beginOptimisticTurn,
+  commandFailed,
+  dismissAlert,
+  dismissLedgerNotice,
+  dismissPermission,
+  initialState,
+  pushAlert,
+  rollbackOptimisticTurn,
+  selectTool,
+  selectedTool,
+  setCancelling,
+  setMode,
+  stateFromSessionDetail,
+  stateFromSnapshot,
+  streamingLabel,
+  type WorkbenchState,
+} from './lib/workbench';
+
+type Phase = 'loading' | 'setup' | 'ready';
+type ToastKind = NoticeKind;
+
+interface Toast {
+  id: number;
+  kind: ToastKind;
+  text: string;
+}
+
+interface AppState {
+  phase: Phase;
+  view: AppView;
+  board: WorkbenchState;
+  startupError: string;
+  startupBusy: boolean;
+  draft: string;
+  focusSignal: number;
+  inspectorOpen: boolean;
+  narrow: boolean;
+  workspaceOpen: boolean;
+  workspaceBusy: boolean;
+  workspaceError: string | null;
+  update: UpdateState;
+  appVersion: string | null;
+  pendingSessionId: string | null;
+  switchingModel: boolean;
+  modePending: boolean;
+  undoing: boolean;
+  resyncing: boolean;
+  toasts: Toast[];
+  followLatest: boolean;
+  showJump: boolean;
+}
+
+const nativeMacTitlebar =
+  typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
+const windowsCaption = !nativeMacTitlebar && isWindowsPlatform();
+
+const PROMPT_ICONS: Record<string, typeof BookOpen> = {
+  'explain-repo': BookOpen,
+  'fix-test': Bug,
+  'review-diff': GitCompareArrows,
+  'map-feature': MapIcon,
+};
+
+const TOAST_ICONS: Record<ToastKind, typeof BookOpen> = {
+  info: Info,
+  success: CheckCircle2,
+  warning: AlertTriangle,
+  error: CircleAlert,
+};
+
+function initialNarrow(): boolean {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(max-width: 1259px)').matches
+    : false;
+}
+
+function initialAppState(): AppState {
+  const narrow = initialNarrow();
+  return {
+    phase: 'loading',
+    view: 'workbench',
+    board: initialState(),
+    startupError: '',
+    startupBusy: false,
+    draft: '',
+    focusSignal: 0,
+    inspectorOpen: !narrow,
+    narrow,
+    workspaceOpen: false,
+    workspaceBusy: false,
+    workspaceError: null,
+    update: initialUpdateState(),
+    appVersion: null,
+    pendingSessionId: null,
+    switchingModel: false,
+    modePending: false,
+    undoing: false,
+    resyncing: false,
+    toasts: [],
+    followLatest: true,
+    showJump: false,
+  };
+}
+
+export function App() {
+  const [state, setState] = useState<AppState>(initialAppState);
+  const ref = useRef<AppState>(state);
+  const update = useCallback((updater: (current: AppState) => AppState) => {
+    const next = updater(ref.current);
+    if (next === ref.current) return;
+    ref.current = next;
+    setState(next);
+  }, []);
+
+  // --- DOM / bookkeeping refs ---------------------------------------------
+  const scrollerRef = useRef<HTMLDivElement>(null);
+  const scrollContentRef = useRef<HTMLDivElement>(null);
+  const reducedMotionRef = useRef(false);
+  const lastTurnCountRef = useRef(0);
+  const lastSessionKeyRef = useRef<string | null>(null);
+  const lastResyncAtRef = useRef(0);
+  const resyncInFlightRef = useRef(false);
+  const resyncQueuedRef = useRef(false);
+  const lastPermissionIdRef = useRef<string | null>(null);
+  const toastSeqRef = useRef(0);
+  const toastTimersRef = useRef<Map<number, number>>(new Map());
+
+  // Handlers registered once on mount read the latest closures through this
+  // ref (same pattern as the template apps' store actions).
+  const actionsRef = useRef({
+    loadInitial,
+    refreshAppVersion,
+    handleAgentEvent,
+    handleWindowFocus,
+    handleUpdateProgress,
+    handleKeydown,
+  });
+
+  // --- Toasts --------------------------------------------------------------
+  function pushToast(kind: ToastKind, text: string) {
+    const id = (toastSeqRef.current += 1);
+    update((s) => ({ ...s, toasts: [...s.toasts, { id, kind, text }] }));
+    const timer = window.setTimeout(() => {
+      toastTimersRef.current.delete(id);
+      update((s) => ({ ...s, toasts: s.toasts.filter((toast) => toast.id !== id) }));
+    }, 4800);
+    toastTimersRef.current.set(id, timer);
+  }
+
+  function dismissToast(id: number) {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    update((s) => ({ ...s, toasts: s.toasts.filter((toast) => toast.id !== id) }));
+  }
+
+  // --- Resync (bootstrap is the source of truth after a turn / reconnect) --
+  async function resync(): Promise<void> {
+    if (ref.current.phase !== 'ready') return;
+    if (resyncInFlightRef.current) {
+      resyncQueuedRef.current = true;
+      return;
+    }
+    resyncInFlightRef.current = true;
+    update((s) => ({ ...s, resyncing: true }));
+    try {
+      const snapshot = await bootstrap();
+      update((s) => ({
+        ...s,
+        board: stateFromSnapshot(snapshot, s.board),
+        resyncing: false,
+      }));
+      lastResyncAtRef.current = Date.now();
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        board: pushAlert(
+          s.board,
+          'error',
+          `Could not refresh the workspace state: ${describeError(reason)}`,
+        ),
+        resyncing: false,
+      }));
+    } finally {
+      resyncInFlightRef.current = false;
+    }
+    if (resyncQueuedRef.current) {
+      resyncQueuedRef.current = false;
+      void resync();
+    }
+  }
+
+  function handleWindowFocus() {
+    const cur = ref.current;
+    const modalOpenNow =
+      currentPermission(cur.board.permissions) !== null || cur.workspaceOpen;
+    if (
+      cur.phase !== 'ready' ||
+      cur.board.busy ||
+      resyncInFlightRef.current ||
+      modalOpenNow ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    if (Date.now() - lastResyncAtRef.current < 1500) return;
+    void resync();
+  }
+
+  // --- Agent event folding -------------------------------------------------
+  function handleAgentEvent(event: AgentEvent) {
+    const cur = ref.current;
+    if (cur.phase !== 'ready') return;
+
+    if (event.type === 'permission_requested') {
+      const request = event.request;
+      // The release install owns the host until restart: a late prompt is
+      // denied instead of stealing focus from the restart hand-off.
+      if (isUpdateInFlight(cur.update.phase)) {
+        void replyPermission(request.id, 'deny').catch(() => undefined);
+        return;
+      }
+      // A workspace rebuild is cancelling the old turn; its prompt is stale.
+      if (cur.workspaceOpen && cur.workspaceBusy) {
+        void replyPermission(request.id, 'deny').catch(() => undefined);
+        return;
+      }
+      // A permission prompt left over from an abandoned session must never
+      // open a modal on the new session; deny it so the old turn can wind down.
+      if (
+        cur.board.activeSessionId !== null &&
+        request.session_id !== cur.board.activeSessionId
+      ) {
+        void replyPermission(request.id, 'deny').catch(() => undefined);
+        return;
+      }
+      // One modal owns focus: close the workspace dialog, back out of an
+      // unconfirmed update restart and bring the workbench into view if the
+      // user is in Settings.
+      const nextUpdate =
+        cur.update.phase === 'confirming'
+          ? updateReducer(cur.update, { type: 'install-cancelled' })
+          : cur.update;
+      const closeWorkspace = cur.workspaceOpen && !cur.workspaceBusy;
+      update((s) => ({
+        ...s,
+        update: nextUpdate,
+        workspaceOpen: closeWorkspace ? false : s.workspaceOpen,
+        workspaceError: closeWorkspace ? null : s.workspaceError,
+        view: 'workbench',
+      }));
+    }
+
+    let nextBoard = applyAgentEvent(ref.current.board, event);
+    let nextInspector = ref.current.inspectorOpen;
+
+    if (
+      event.type === 'tool_call_completed' &&
+      event.diff &&
+      event.diff.trim().length > 0 &&
+      nextBoard.selectedToolCallId === null
+    ) {
+      // Surface the first diff automatically; on narrow windows select it but
+      // leave the inspector drawer closed until the user opens it.
+      nextBoard = selectTool(nextBoard, event.call_id);
+      if (!ref.current.narrow) {
+        nextInspector = true;
+      }
+    }
+
+    update((s) => ({ ...s, board: nextBoard, inspectorOpen: nextInspector }));
+
+    if (event.type === 'turn_finished') {
+      // The bridge drops events on broadcast lag; bootstrap rebuilds the final
+      // transcript, sessions and telemetry and clears optimistic streaming.
+      void resync();
+    }
+  }
+
+  // --- Startup / setup view ------------------------------------------------
+  async function loadInitial() {
+    try {
+      const snapshot = await bootstrap();
+      lastResyncAtRef.current = Date.now();
+      update((s) => ({
+        ...s,
+        board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+        startupError: '',
+        startupBusy: false,
+        phase: 'ready',
+        focusSignal: s.focusSignal + 1,
+      }));
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        startupError: describeError(reason),
+        startupBusy: false,
+        phase: 'setup',
+      }));
+    }
+  }
+
+  async function retryStartup() {
+    if (ref.current.startupBusy) return;
+    update((s) => ({ ...s, startupBusy: true }));
+    try {
+      const snapshot = await bootstrap();
+      lastResyncAtRef.current = Date.now();
+      lastTurnCountRef.current = 0;
+      lastSessionKeyRef.current = null;
+      update((s) => ({
+        ...s,
+        board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+        startupError: '',
+        startupBusy: false,
+        phase: 'ready',
+        view: 'workbench',
+        inspectorOpen: !s.narrow,
+        followLatest: true,
+        showJump: false,
+        focusSignal: s.focusSignal + 1,
+      }));
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        startupError: describeError(reason),
+        startupBusy: false,
+        phase: 'setup',
+      }));
+    }
+  }
+
+  async function openFromSetup(rawPath: string) {
+    if (ref.current.startupBusy) return;
+    update((s) => ({ ...s, startupBusy: true }));
+    try {
+      const snapshot = await openWorkspace(rawPath);
+      lastResyncAtRef.current = Date.now();
+      lastTurnCountRef.current = 0;
+      lastSessionKeyRef.current = null;
+      update((s) => ({
+        ...s,
+        board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+        startupError: '',
+        startupBusy: false,
+        phase: 'ready',
+        view: 'workbench',
+        inspectorOpen: !s.narrow,
+        followLatest: true,
+        showJump: false,
+        focusSignal: s.focusSignal + 1,
+      }));
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        startupError: describeError(reason),
+        startupBusy: false,
+        phase: 'setup',
+      }));
+    }
+  }
+
+  // --- Commands ------------------------------------------------------------
+  async function handleSend() {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.board.busy ||
+      cur.resyncing ||
+      currentPermission(cur.board.permissions) !== null ||
+      cur.draft.trim().length === 0
+    ) {
+      return;
+    }
+    const prompt = cur.draft;
+    const optimistic = beginOptimisticTurn(cur.board, prompt, Date.now());
+    const turnId = optimistic.turns[optimistic.turns.length - 1]?.id ?? null;
+    update((s) => ({
+      ...s,
+      board: optimistic,
+      draft: '',
+      followLatest: true,
+      showJump: false,
+      focusSignal: s.focusSignal + 1,
+    }));
+    try {
+      const result = await sendPrompt(prompt);
+      update((s) => ({ ...s, board: adoptSentSession(s.board, result.session_id) }));
+      lastResyncAtRef.current = Date.now();
+    } catch (reason) {
+      let next = ref.current.board;
+      if (turnId) {
+        next = rollbackOptimisticTurn(next, turnId);
+      }
+      next = commandFailed(next, describeError(reason));
+      // Keep the user's text: restore it when the composer is still empty so a
+      // failed send can be retried without retyping.
+      update((s) => ({
+        ...s,
+        board: next,
+        draft: s.draft.length === 0 ? prompt : s.draft,
+      }));
+      void resync();
+    }
+  }
+
+  async function handleCancel() {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || !cur.board.busy || cur.board.cancelling) return;
+    update((s) => ({ ...s, board: setCancelling(s.board, true) }));
+    try {
+      const signalled = await cancelTurn();
+      if (!signalled) {
+        let next = setCancelling(ref.current.board, false);
+        next = pushAlert(
+          next,
+          'info',
+          'The turn had already finished; the workbench is being refreshed.',
+        );
+        update((s) => ({ ...s, board: next }));
+        void resync();
+      }
+    } catch (reason) {
+      let next = setCancelling(ref.current.board, false);
+      next = commandFailed(next, `Could not stop the turn: ${describeError(reason)}`);
+      update((s) => ({ ...s, board: next }));
+    }
+  }
+
+  async function handleMode(next: AgentMode) {
+    // Build and Plan are the only modes the UI ever exposes (never Explore).
+    if (next !== 'build' && next !== 'plan') return;
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.modePending || cur.resyncing || cur.board.mode === next) {
+      return;
+    }
+    update((s) => ({ ...s, modePending: true }));
+    try {
+      const effective = await switchMode(next);
+      update((s) => ({
+        ...s,
+        board: setMode(s.board, effective),
+        modePending: false,
+      }));
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        board: commandFailed(s.board, `Could not switch mode: ${describeError(reason)}`),
+        modePending: false,
+      }));
+    }
+  }
+
+  async function handleSelectModel(modelId: string) {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.switchingModel ||
+      cur.resyncing ||
+      modelId === cur.board.modelId
+    ) {
+      return;
+    }
+    update((s) => ({ ...s, switchingModel: true }));
+    try {
+      const snapshot = await setModel(modelId);
+      update((s) => ({
+        ...s,
+        board: stateFromSnapshot(snapshot, s.board),
+        switchingModel: false,
+      }));
+      lastResyncAtRef.current = Date.now();
+      pushToast('success', `Model switched to ${shortModelName(snapshot.model_id)}.`);
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        board: commandFailed(s.board, `Could not switch model: ${describeError(reason)}`),
+        switchingModel: false,
+      }));
+    }
+  }
+
+  async function handleNewSession() {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    update((s) => ({ ...s, pendingSessionId: '__new__' }));
+    try {
+      const detail = await newSession();
+      update((s) => ({
+        ...s,
+        board: stateFromSessionDetail(s.board, detail),
+        pendingSessionId: null,
+        view: 'workbench',
+        inspectorOpen: !s.narrow,
+        followLatest: true,
+        showJump: false,
+        focusSignal: s.focusSignal + 1,
+      }));
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        board: commandFailed(s.board, `Could not create a session: ${describeError(reason)}`),
+        pendingSessionId: null,
+      }));
+    }
+  }
+
+  async function handleSelectSession(sessionId: string) {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    if (sessionId === cur.board.activeSessionId) {
+      update((s) => ({
+        ...s,
+        view: 'workbench',
+        inspectorOpen: s.narrow ? false : s.inspectorOpen,
+      }));
+      return;
+    }
+    update((s) => ({ ...s, pendingSessionId: sessionId }));
+    try {
+      const detail = await loadSession(sessionId);
+      update((s) => ({
+        ...s,
+        board: stateFromSessionDetail(s.board, detail),
+        pendingSessionId: null,
+        view: 'workbench',
+        inspectorOpen: !s.narrow,
+        followLatest: true,
+        showJump: false,
+        focusSignal: s.focusSignal + 1,
+      }));
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        board: commandFailed(s.board, `Could not open the session: ${describeError(reason)}`),
+        pendingSessionId: null,
+        view: 'workbench',
+      }));
+    }
+  }
+
+  // --- Workspace -----------------------------------------------------------
+  function openWorkspaceDialog() {
+    const cur = ref.current;
+    if (
+      cur.phase === 'loading' ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    update((s) => ({ ...s, workspaceOpen: true, workspaceError: null }));
+  }
+
+  function closeWorkspaceDialog() {
+    if (ref.current.workspaceBusy) return;
+    update((s) => ({
+      ...s,
+      workspaceOpen: false,
+      workspaceError: null,
+      focusSignal: s.focusSignal + 1,
+    }));
+  }
+
+  async function submitWorkspace(path: string) {
+    if (ref.current.workspaceBusy) return;
+    update((s) => ({ ...s, workspaceBusy: true, workspaceError: null }));
+    try {
+      const snapshot = await openWorkspace(path);
+      lastResyncAtRef.current = Date.now();
+      lastTurnCountRef.current = 0;
+      lastSessionKeyRef.current = null;
+      update((s) => ({
+        ...s,
+        board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+        workspaceOpen: false,
+        workspaceBusy: false,
+        workspaceError: null,
+        startupError: '',
+        phase: 'ready',
+        view: 'workbench',
+        inspectorOpen: !s.narrow,
+        followLatest: true,
+        showJump: false,
+        focusSignal: s.focusSignal + 1,
+      }));
+      pushToast('success', `Opened ${workspaceBasename(snapshot.workspace_path)}.`);
+    } catch (reason) {
+      const message = describeError(reason);
+      update((s) => ({
+        ...s,
+        workspaceBusy: false,
+        workspaceError: message,
+        board: pushAlert(s.board, 'error', `Could not open workspace: ${message}`),
+      }));
+    }
+  }
+
+  // --- Updates -------------------------------------------------------------
+  async function refreshAppVersion() {
+    try {
+      const version = await getAppVersion();
+      update((s) => ({ ...s, appVersion: version.length > 0 ? version : null }));
+    } catch {
+      // Plain Vite/browser QA has no Tauri app plugin: keep the fallback.
+    }
+  }
+
+  async function handleCheckUpdates() {
+    if (!canCheckForUpdates(ref.current.update.phase)) return;
+    update((s) => ({ ...s, update: updateReducer(s.update, { type: 'check-started' }) }));
+    try {
+      const feed = await checkUpdateFeed();
+      update((s) => ({
+        ...s,
+        update: updateReducer(s.update, { type: 'check-succeeded', feed }),
+      }));
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        update: updateReducer(s.update, {
+          type: 'check-failed',
+          message: updateErrorMessage(reason),
+        }),
+      }));
+    }
+  }
+
+  function handleRequestInstall() {
+    if (!canInstallUpdate(ref.current.update)) return;
+    update((s) => ({ ...s, update: updateReducer(s.update, { type: 'install-requested' }) }));
+  }
+
+  function handleCancelInstall() {
+    if (ref.current.update.phase !== 'confirming') return;
+    update((s) => ({ ...s, update: updateReducer(s.update, { type: 'install-cancelled' }) }));
+  }
+
+  async function handleConfirmInstall() {
+    if (ref.current.update.phase !== 'confirming') return;
+    update((s) => ({ ...s, update: updateReducer(s.update, { type: 'install-started' }) }));
+    try {
+      // Resolves only once the host has begun installing/restarting the app.
+      await installNativeUpdate();
+      update((s) => ({ ...s, update: updateReducer(s.update, { type: 'install-restarting' }) }));
+    } catch (reason) {
+      // Re-enable retry with a readable reason; the reducer keeps the feed.
+      update((s) => ({
+        ...s,
+        update: updateReducer(s.update, {
+          type: 'install-failed',
+          message: updateErrorMessage(reason),
+        }),
+      }));
+    }
+  }
+
+  function handleUpdateProgress(progress: UpdateProgress) {
+    update((s) => ({ ...s, update: updateReducer(s.update, { type: 'progress', progress }) }));
+  }
+
+  async function handleUndo() {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.board.busy ||
+      cur.undoing ||
+      cur.resyncing ||
+      cur.board.activeSessionId === null
+    ) {
+      return;
+    }
+    update((s) => ({ ...s, undoing: true }));
+    try {
+      const result = await undoSnapshot(cur.board.activeSessionId);
+      const count = result.restored_files.length;
+      pushToast(
+        'success',
+        count > 0
+          ? `Restored ${pluralize(count, 'file')} from the latest snapshot.`
+          : 'Restored the latest snapshot.',
+      );
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        board: commandFailed(s.board, `Could not undo: ${describeError(reason)}`),
+      }));
+    } finally {
+      update((s) => ({ ...s, undoing: false }));
+    }
+  }
+
+  async function handlePermissionDecision(
+    request: PermissionRequest,
+    decision: PermissionDecision,
+  ): Promise<{ ok: boolean; message?: string }> {
+    try {
+      const delivered = await replyPermission(request.id, decision);
+      if (!delivered) {
+        update((s) => ({
+          ...s,
+          board: pushAlert(
+            dismissPermission(s.board, request.id),
+            'error',
+            'That permission request is no longer pending — the runtime already resolved it.',
+          ),
+        }));
+        return { ok: false, message: 'This request is no longer pending.' };
+      }
+      return { ok: true };
+    } catch (reason) {
+      return { ok: false, message: describeError(reason) };
+    }
+  }
+
+  // --- Selection / inspector ----------------------------------------------
+  function handleSelectTool(callId: string) {
+    const next = ref.current.board.selectedToolCallId === callId ? null : callId;
+    update((s) => ({
+      ...s,
+      board: selectTool(s.board, next),
+      inspectorOpen: next !== null ? true : s.inspectorOpen,
+    }));
+  }
+
+  function closeInspector() {
+    update((s) => ({
+      ...s,
+      inspectorOpen: false,
+      board: selectTool(s.board, null),
+    }));
+  }
+
+  function toggleInspector() {
+    update((s) => {
+      const nextOpen = !s.inspectorOpen;
+      return {
+        ...s,
+        inspectorOpen: nextOpen,
+        board: nextOpen ? s.board : selectTool(s.board, null),
+      };
+    });
+  }
+
+  function handleHint(prompt: string) {
+    update((s) => ({ ...s, draft: prompt, focusSignal: s.focusSignal + 1 }));
+  }
+
+  function handleDraftChange(next: string) {
+    update((s) => (s.draft === next ? s : { ...s, draft: next }));
+  }
+
+  // --- Scroll / follow -----------------------------------------------------
+  function handleScroll(event: UIEvent<HTMLDivElement>) {
+    const el = event.currentTarget;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight <= 56;
+    update((s) =>
+      s.followLatest === near && s.showJump === !near
+        ? s
+        : { ...s, followLatest: near, showJump: !near },
+    );
+  }
+
+  function jumpToLatest() {
+    update((s) => ({ ...s, followLatest: true, showJump: false }));
+    const el = scrollerRef.current;
+    if (!el) return;
+    el.scrollTo({
+      top: el.scrollHeight,
+      behavior: reducedMotionRef.current ? 'auto' : 'smooth',
+    });
+  }
+
+  // --- View switching ------------------------------------------------------
+  function handleOpenSettings() {
+    if (isUpdateInFlight(ref.current.update.phase)) return;
+    update((s) => ({ ...s, view: 'settings' }));
+  }
+
+  function handleOpenWorkbench() {
+    if (isUpdateInFlight(ref.current.update.phase)) return;
+    update((s) => ({
+      ...s,
+      view: 'workbench',
+      followLatest: true,
+      showJump: false,
+    }));
+  }
+
+  // --- Global shortcut -----------------------------------------------------
+  function handleKeydown(event: KeyboardEvent) {
+    const cur = ref.current;
+    if (event.defaultPrevented || cur.phase !== 'ready') return;
+    const mod = event.metaKey || event.ctrlKey;
+    if (!mod || event.shiftKey || event.altKey || event.key.toLowerCase() !== 'n') {
+      return;
+    }
+    if (
+      currentPermission(cur.board.permissions) !== null ||
+      cur.workspaceOpen ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    event.preventDefault();
+    void handleNewSession();
+  }
+
+  // --- Derived view state --------------------------------------------------
+  const board = state.board;
+  const turns = board.turns;
+  const telemetry = useMemo(() => totalUsage(turns), [turns]);
+  const diagnosticsCount = countDiagnostics(board.diagnostics);
+  const permissionRequest = currentPermission(board.permissions);
+  const permissionId = permissionRequest?.id ?? null;
+  const toolSelected = selectedTool(board);
+  const activeTitle =
+    board.activeSession === null ||
+    (board.activeSession.title.trim().length === 0 && board.turns.length === 0)
+      ? 'New thread'
+      : sessionTitle(board.activeSession);
+  const statusText = streamingLabel(board);
+  const modalOpen = permissionRequest !== null || state.workspaceOpen;
+  const updateBusy = isUpdateInFlight(state.update.phase);
+  const canSend =
+    state.phase === 'ready' &&
+    !board.busy &&
+    !state.resyncing &&
+    permissionRequest === null &&
+    state.draft.trim().length > 0;
+  const totalTokens = telemetry.inputTokens + telemetry.outputTokens;
+  const modelChoices = useMemo(
+    () => modelOptions(board.models, board.modelId),
+    [board.models, board.modelId],
+  );
+
+  const contentRevision = useMemo(
+    () =>
+      board.turns
+        .map(
+          (turn) =>
+            `${turn.id}:${turn.status}:${turn.blocks.length}:${turn.tools.length}:${turn.notices.length}:` +
+            `${turn.blocks.reduce(
+              (sum, block) =>
+                sum + (block.kind === 'compaction' ? block.summary.length : block.text.length),
+              0,
+            )}:` +
+            `${turn.tools.reduce(
+              (sum, tool) => sum + tool.output.length + tool.progress.length,
+              0,
+            )}`,
+        )
+        .join('|') +
+      `::${board.activeSessionId ?? ''}::${board.turns.length}`,
+    [board.turns, board.activeSessionId],
+  );
+
+  const runBadge: { label: string; tone: 'muted' | 'warn' | 'info' | 'ok'; spinning: boolean } =
+    state.phase === 'loading'
+      ? { label: 'Starting', tone: 'muted', spinning: true }
+      : state.phase === 'setup'
+        ? { label: 'Setup required', tone: 'warn', spinning: false }
+        : board.cancelling
+          ? { label: 'Stopping', tone: 'warn', spinning: true }
+          : board.busy
+            ? { label: 'Running', tone: 'info', spinning: true }
+            : state.resyncing
+              ? { label: 'Syncing', tone: 'info', spinning: true }
+              : { label: 'Idle', tone: 'ok', spinning: false };
+
+  // --- Effects -------------------------------------------------------------
+  useEffect(() => {
+    if (!isTauri()) return;
+    ensureWindowStateWatcher();
+    if (!windowsCaption) return;
+    document.documentElement.classList.add('tauri-frameless');
+    document.body.classList.add('tauri-transparent');
+    return () => {
+      document.documentElement.classList.remove('tauri-frameless');
+      document.body.classList.remove('tauri-transparent');
+    };
+  }, []);
+
+  // Re-engage follow mode on a new request or session; otherwise keep the
+  // user's scroll position. `contentRevision` re-runs this on deltas.
+  useEffect(() => {
+    const current = ref.current;
+    if (current.phase !== 'ready') return;
+    const sessionKey = current.board.activeSessionId ?? '';
+    const turnCount = current.board.turns.length;
+    const switched = sessionKey !== lastSessionKeyRef.current;
+    const added = turnCount > lastTurnCountRef.current;
+    lastSessionKeyRef.current = sessionKey;
+    lastTurnCountRef.current = turnCount;
+    let follow = current.followLatest;
+    if (switched || added) {
+      follow = true;
+      update((s) =>
+        s.followLatest && !s.showJump ? s : { ...s, followLatest: true, showJump: false },
+      );
+    }
+    if (follow) {
+      queueMicrotask(() => {
+        const scroller = scrollerRef.current;
+        if (scroller && ref.current.followLatest) {
+          scroller.scrollTop = scroller.scrollHeight;
+        }
+      });
+    }
+  }, [contentRevision, state.view, state.phase, update]);
+
+  // Late layout changes (Shiki highlight swap, wrapped diff rows) must keep
+  // the transcript pinned while follow mode is on.
+  useEffect(() => {
+    if (state.phase !== 'ready' || state.view !== 'workbench') return;
+    const content = scrollContentRef.current;
+    if (!content || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      const scroller = scrollerRef.current;
+      if (scroller && ref.current.followLatest) {
+        scroller.scrollTop = scroller.scrollHeight;
+      }
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [state.phase, state.view]);
+
+  // While a modal is open the app frame is inert, so the browser blurs the
+  // previously focused control. When the permission dialog closes, put focus
+  // back in the composer (the natural next action).
+  useEffect(() => {
+    if (lastPermissionIdRef.current !== null && permissionId === null) {
+      update((s) => ({ ...s, focusSignal: s.focusSignal + 1 }));
+    }
+    lastPermissionIdRef.current = permissionId;
+  }, [permissionId, update]);
+
+  actionsRef.current = {
+    loadInitial,
+    refreshAppVersion,
+    handleAgentEvent,
+    handleWindowFocus,
+    handleUpdateProgress,
+    handleKeydown,
+  };
+
+  // --- Mount / listeners ---------------------------------------------------
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    let unlistenUpdates: (() => void) | null = null;
+
+    reducedMotionRef.current = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    const mediaQuery = window.matchMedia('(max-width: 1259px)');
+    const applyNarrow = () => {
+      const next = mediaQuery.matches;
+      update((s) => {
+        if (s.narrow === next) return s;
+        return { ...s, narrow: next, inspectorOpen: !next };
+      });
+    };
+    applyNarrow();
+    mediaQuery.addEventListener('change', applyNarrow);
+
+    const onKeydown = (event: KeyboardEvent) => actionsRef.current.handleKeydown(event);
+    const onFocus = () => actionsRef.current.handleWindowFocus();
+    window.addEventListener('keydown', onKeydown);
+    window.addEventListener('focus', onFocus);
+
+    // Version + update progress are additive: a plain browser preview (or a
+    // host where the update backend is not present) must never block the app.
+    void actionsRef.current.refreshAppVersion();
+    void listenUpdateProgress((progress) => actionsRef.current.handleUpdateProgress(progress))
+      .then((stop) => {
+        if (disposed) {
+          stop();
+        } else {
+          unlistenUpdates = stop;
+        }
+      })
+      .catch(() => undefined);
+
+    void (async () => {
+      try {
+        // Subscribe before the first command so no runtime event can be missed.
+        unlisten = await listenAgentEvents((event) => actionsRef.current.handleAgentEvent(event));
+        if (disposed) {
+          unlisten();
+          return;
+        }
+        await actionsRef.current.loadInitial();
+      } catch (reason) {
+        if (disposed) return;
+        update((s) => ({
+          ...s,
+          startupError: describeError(reason),
+          phase: 'setup',
+        }));
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      mediaQuery.removeEventListener('change', applyNarrow);
+      window.removeEventListener('keydown', onKeydown);
+      window.removeEventListener('focus', onFocus);
+      unlisten?.();
+      unlistenUpdates?.();
+      for (const timer of toastTimersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+      toastTimersRef.current.clear();
+    };
+  }, [update]);
+
+  // --- Render --------------------------------------------------------------
+  const frameClass = [
+    'app-window-frame studio-shell',
+    nativeMacTitlebar ? 'native-titlebar' : '',
+    windowsCaption ? 'windows-caption' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const header = (
+    <header className="workspace-header" data-tauri-drag-region>
+      <span className="workspace-title" data-tauri-drag-region>
+        {viewTitle(state.view)}
+      </span>
+      <div className="workspace-controls">
+        <Badge tone={runBadge.tone} title={statusText || undefined}>
+          {runBadge.spinning && <Loader2 size={11} className="spin" aria-hidden="true" />}
+          {runBadge.label}
+        </Badge>
+        {state.phase === 'ready' && (
+          <>
+            <Badge
+              title={`Session tokens — input ${formatTokens(telemetry.inputTokens)}, output ${formatTokens(
+                telemetry.outputTokens,
+              )}, cache read ${formatTokens(telemetry.cacheReadTokens)}`}
+            >
+              {formatTokens(totalTokens)} tokens
+            </Badge>
+            <Badge title="Cost reported by the runtime for each completed step">
+              {formatCost(telemetry.costUsd)}
+            </Badge>
+            {diagnosticsCount.total > 0 && (
+              <Badge
+                tone={diagnosticsCount.errors > 0 ? 'warn' : 'muted'}
+                title={`LSP diagnostics: ${diagnosticsCount.errors} errors, ${diagnosticsCount.warnings} warnings`}
+              >
+                {diagnosticsCount.total} diag
+              </Badge>
+            )}
+            {board.warnings.length > 0 && (
+              <Badge tone="warn" title={board.warnings.join('\n')}>
+                {pluralize(board.warnings.length, 'warning')}
+              </Badge>
+            )}
+          </>
+        )}
+      </div>
+      {isTauri() && windowsCaption && <WindowsCaptionButtons />}
+    </header>
+  );
+
+  const workbenchHeaderActions = (
+    <>
+      {board.mode === 'explore' ? (
+        <Badge tone="info" title="Subagent sessions run read-only in Explore mode">
+          Explore
+        </Badge>
+      ) : (
+        <SegmentedControl
+          label="Agent mode"
+          value={board.mode}
+          options={[
+            ['build', 'Build'],
+            ['plan', 'Plan'],
+          ] as const}
+          disabled={state.modePending || state.resyncing}
+          onChange={(next) => void handleMode(next)}
+        />
+      )}
+      <Dropdown
+        label="Model"
+        className="model-dropdown"
+        value={board.modelId}
+        options={modelChoices}
+        onChange={(modelId) => void handleSelectModel(modelId)}
+        disabled={state.switchingModel || state.resyncing || board.models.length === 0}
+        title={board.modelId || 'No model selected'}
+      />
+      <button
+        type="button"
+        className="button"
+        onClick={() => void handleUndo()}
+        disabled={!board.activeSessionId || board.busy || state.undoing || state.resyncing}
+        title="Restore the latest file snapshot for this session"
+      >
+        <Undo2 size={14} aria-hidden="true" />
+        {state.undoing ? 'Undoing…' : 'Undo'}
+      </button>
+      <button
+        type="button"
+        className="button"
+        aria-pressed={state.inspectorOpen}
+        onClick={toggleInspector}
+        title={state.inspectorOpen ? 'Hide inspector' : 'Show inspector'}
+      >
+        <PanelRight size={14} aria-hidden="true" />
+        Inspector
+      </button>
+    </>
+  );
+
+  const loadingView = (
+    <div className="content-viewport">
+      <div className="view-content">
+        <div className="empty-state loading-state" role="status">
+          <Loader2 size={22} className="spin" aria-hidden="true" />
+          <div className="empty-state-title">Opening the workbench…</div>
+          <div className="empty-state-description">
+            Starting the in-process Rust runtime and reading the workspace catalog.
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+
+  const setupView = (
+    <div className="content-viewport">
+      <SetupView
+        error={state.startupError}
+        busy={state.startupBusy}
+        onRetry={retryStartup}
+        onOpenWorkspace={openFromSetup}
+      />
+    </div>
+  );
+
+  const settingsView = (
+    <div className="content-viewport">
+      <SettingsView
+        appVersion={state.appVersion}
+        phase={state.phase}
+        board={board}
+        update={state.update}
+        onCheckUpdates={() => void handleCheckUpdates()}
+        onRequestInstall={handleRequestInstall}
+        onCancelInstall={handleCancelInstall}
+        onConfirmInstall={() => void handleConfirmInstall()}
+        onOpenWorkspace={openWorkspaceDialog}
+        onBack={handleOpenWorkbench}
+      />
+    </div>
+  );
+
+  const workbenchView = (
+    <div className={`workspace-body${state.inspectorOpen ? ' with-inspector' : ''}`}>
+      <div className="content-viewport workbench-viewport">
+        <div className="workbench-shell">
+          <div className="workbench-head">
+            <div className="view-content">
+              <ViewHeader
+                title={activeTitle}
+                subtitle={board.workspacePath || 'No workspace'}
+                titleAttr={activeTitle}
+                subtitleAttr={board.workspacePath}
+                badge={
+                  board.activeSession?.parent_id ? <Badge tone="info">Subagent</Badge> : undefined
+                }
+                actions={workbenchHeaderActions}
+              />
+            </div>
+          </div>
+
+          {board.alerts.length > 0 && (
+            <div className="workbench-alerts" role="region" aria-label="Runtime alerts">
+              <div className="view-content stack">
+                {board.alerts.map((alert) => (
+                  <NoticeBanner
+                    key={alert.id}
+                    kind={alert.kind}
+                    text={alert.text}
+                    dismissLabel="Dismiss alert"
+                    onDismiss={() =>
+                      update((s) => ({ ...s, board: dismissAlert(s.board, alert.id) }))
+                    }
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="workbench-scroll-wrap">
+            <div
+              ref={scrollerRef}
+              className="workbench-scroll"
+              onScroll={handleScroll}
+              tabIndex={0}
+              role="region"
+              aria-label="Conversation transcript"
+            >
+              <div className="view-content transcript-content" ref={scrollContentRef}>
+                {turns.length === 0 ? (
+                  <section className="empty-state workbench-empty" aria-labelledby="empty-title">
+                    <div className="empty-state-title" id="empty-title">
+                      Start a thread
+                    </div>
+                    <p className="empty-description">
+                      Ask about the codebase, fix a failing test, or describe the next change.
+                      Tools run locally and every step stays inspectable.
+                    </p>
+                    <div
+                      className="grid-2 prompt-grid"
+                      role="group"
+                      aria-label="Suggested prompts"
+                    >
+                      {PROMPT_SUGGESTIONS.map((suggestion) => {
+                        const Icon = PROMPT_ICONS[suggestion.id] ?? BookOpen;
+                        return (
+                          <button
+                            key={suggestion.id}
+                            type="button"
+                            className="selectable-card prompt-card"
+                            onClick={() => handleHint(suggestion.prompt)}
+                          >
+                            <span className="prompt-card-head">
+                              <Icon size={15} aria-hidden="true" />
+                              <span className="prompt-card-label">{suggestion.label}</span>
+                            </span>
+                            <span className="prompt-card-desc">{suggestion.description}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="empty-note muted">
+                      Pick a suggestion to fill the composer — nothing runs until you send it.
+                    </p>
+                  </section>
+                ) : (
+                  <div className="turns">
+                    {turns.map((turn) => (
+                      <TurnCard
+                        key={turn.id}
+                        turn={turn}
+                        selectedCallId={board.selectedToolCallId}
+                        onSelectTool={handleSelectTool}
+                      />
+                    ))}
+                  </div>
+                )}
+
+                {board.ledgerNotices.length > 0 && (
+                  <div className="ledger-notices" role="region" aria-label="Workbench notices">
+                    {board.ledgerNotices.map((notice) => (
+                      <NoticeBanner
+                        key={notice.id}
+                        kind={notice.kind}
+                        text={notice.text}
+                        dismissLabel="Dismiss notice"
+                        onDismiss={() =>
+                          update((s) => ({
+                            ...s,
+                            board: dismissLedgerNotice(s.board, notice.id),
+                          }))
+                        }
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {state.showJump && (
+              <button
+                type="button"
+                className="button jump-latest"
+                onClick={jumpToLatest}
+                aria-label="Jump to the latest message"
+              >
+                <ArrowDown size={14} aria-hidden="true" />
+                Jump to latest
+              </button>
+            )}
+          </div>
+
+          <div className="composer-dock">
+            <div className="view-content">
+              <Composer
+                value={state.draft}
+                onChange={handleDraftChange}
+                busy={board.busy}
+                cancelling={board.cancelling}
+                statusText={statusText}
+                canSend={canSend}
+                locked={state.resyncing}
+                focusSignal={state.focusSignal}
+                onSend={() => void handleSend()}
+                onCancel={() => void handleCancel()}
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <Inspector
+        open={state.inspectorOpen}
+        tool={toolSelected}
+        todos={board.todos}
+        warnings={board.warnings}
+        diagnostics={board.diagnostics}
+        onClose={closeInspector}
+      />
+    </div>
+  );
+
+  const body =
+    state.view === 'settings'
+      ? settingsView
+      : state.phase === 'loading'
+        ? loadingView
+        : state.phase === 'setup'
+          ? setupView
+          : workbenchView;
+
+  return (
+    <>
+      <div className={frameClass} inert={modalOpen}>
+        <Sidebar
+          view={state.view}
+          phase={state.phase}
+          board={board}
+          pendingSessionId={state.pendingSessionId}
+          resyncing={state.resyncing}
+          locked={updateBusy}
+          appVersion={state.appVersion}
+          onNewSession={() => void handleNewSession()}
+          onSelectSession={(sessionId) => void handleSelectSession(sessionId)}
+          onOpenWorkspace={openWorkspaceDialog}
+          onOpenSettings={handleOpenSettings}
+        />
+
+        <main className="workspace">
+          {header}
+          {body}
+        </main>
+      </div>
+
+      {state.workspaceOpen && (
+        <WorkspaceModal
+          currentPath={board.workspacePath}
+          busy={state.workspaceBusy}
+          error={state.workspaceError}
+          onCancel={closeWorkspaceDialog}
+          onSubmit={submitWorkspace}
+        />
+      )}
+
+      {permissionRequest && (
+        <PermissionModal
+          key={permissionRequest.id}
+          request={permissionRequest}
+          onDecide={(decision) => handlePermissionDecision(permissionRequest, decision)}
+        />
+      )}
+
+      <div className="toast-stack" aria-live="polite">
+        {state.toasts.map((toast) => {
+          const Icon = TOAST_ICONS[toast.kind];
+          return (
+            <div
+              key={toast.id}
+              className={`toast toast-${toast.kind}`}
+              role={toast.kind === 'error' ? 'alert' : 'status'}
+            >
+              <Icon size={15} aria-hidden="true" />
+              <span className="toast-text">{toast.text}</span>
+              <button
+                type="button"
+                className="icon-button toast-close"
+                aria-label="Dismiss"
+                onClick={() => dismissToast(toast.id)}
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </>
+  );
+}
+
+export default App;

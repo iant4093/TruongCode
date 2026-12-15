@@ -1,4 +1,4 @@
-// Pure display formatting for the Copper Tide workbench.
+// Pure display formatting for the TruongCode workbench.
 //
 // Nothing here holds state or talks to the runtime: the Rust host owns token
 // accounting, costs, durations and timestamps. These helpers only shape those

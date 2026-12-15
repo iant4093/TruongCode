@@ -4,13 +4,13 @@
 
 # TruongCode
 
-A lean native Rust rewrite of OpenCode for macOS and Windows — combining an SSH-friendly Ratatui terminal workbench, local AI coding tools, and an original Tauri 2 desktop app with a direct in-process core runtime.
+A lean native Rust rewrite of OpenCode for macOS and Windows — combining an SSH-friendly Ratatui terminal workbench, local AI coding tools, and a native Tauri 2 + React 19 desktop studio with a direct in-process core runtime.
 
 [Releases](https://github.com/iant4093/TruongCode/releases) · [Build status](https://github.com/iant4093/TruongCode/actions) · [Report an issue](https://github.com/iant4093/TruongCode/issues) · [TruongTemplate](https://github.com/iant4093/TruongTemplate)
 
 ![Rust](https://img.shields.io/badge/Rust-1.94%2B-000000?logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)
-![Svelte](https://img.shields.io/badge/Svelte-5-FF3E00?logo=svelte&logoColor=white)
+![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=000000)
 ![Status](https://img.shields.io/badge/status-v0.1.0_complete-555555)
 ![Platforms](https://img.shields.io/badge/platforms-macOS_%7C_Windows-555555)
 [![CI](https://github.com/iant4093/TruongCode/actions/workflows/ci.yml/badge.svg)](https://github.com/iant4093/TruongCode/actions/workflows/ci.yml)
@@ -19,33 +19,39 @@ A lean native Rust rewrite of OpenCode for macOS and Windows — combining an SS
 
 ---
 
-TruongCode (binary `opencode-rs`) is a local AI coding agent with two original interfaces: a fast terminal workbench built on Ratatui and a native desktop workbench built on Tauri 2 + Svelte 5. Both drive the same in-process Rust runtime — streaming model providers, built-in file/search/shell tools, permission rules, SQLite persistence, hidden-Git snapshot undo, LSP diagnostics, MCP tools and layered config — with no local HTTP sidecar, no cloud dependency and no JavaScript plugin runtime.
+TruongCode (binary `opencode-rs`) is a local AI coding agent with two interfaces: a fast **Copper Tide** terminal workbench built on Ratatui and a native desktop studio built on Tauri 2 + React 19 following the shared TruongTemplate **Codex Dark** design system. Both drive the same in-process Rust runtime — streaming model providers, built-in file/search/shell tools, permission rules, SQLite persistence, hidden-Git snapshot undo, LSP diagnostics, MCP tools and layered config — with no local HTTP sidecar, no cloud dependency and no JavaScript plugin runtime.
 
 The workspace is a six-crate Rust monorepo plus the Tauri desktop app. It speaks the Anthropic Messages API and OpenAI-compatible Chat Completions over SSE, and all provider tests replay deterministic JSONL cassettes against a loopback mock server: zero network and zero API keys in CI.
 
 ## Screenshots
 
-The desktop workbench in its **Copper Tide** theme — ink canvas, copper signature accent and tide-mint secondary. Shots are captured from the real Svelte UI in a deterministic QA harness with mock host data.
+The desktop studio in the shared **Codex Dark** theme — neutral-gray surfaces, monochrome primary actions and quiet semantic status accents, consistent with TruongSync, TruongStream, TruongPaper and TruongPhoto. Shots are captured from the real React UI in a deterministic QA harness with mock host data.
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/workbench-ledger.webp" width="100%" alt="TruongCode desktop workbench showing a completed run ledger with a tool timeline, syntax-highlighted code and a side-by-side diff inspector">
-      <p align="center"><sub><b>Run Ledger</b> · tool timeline, streaming Markdown and side-by-side diffs</sub></p>
+      <img src="docs/screenshots/workbench.webp" width="100%" alt="TruongCode desktop workbench showing a completed conversation with a tool strip, syntax-highlighted Markdown and a unified diff inspector with working plan">
+      <p align="center"><sub><b>Workbench</b> · transcript, tool strip, unified diff inspector and working plan</sub></p>
     </td>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/permission-modal.webp" width="100%" alt="TruongCode permission modal asking to allow an edit with allow once, always allow and deny choices">
+      <img src="docs/screenshots/permission-modal.webp" width="100%" alt="TruongCode permission alertdialog asking to allow an edit with allow once, always allow and deny choices">
       <p align="center"><sub><b>Permission Gate</b> · allow once, always allow or deny with the keyboard</sub></p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/start-a-thread.webp" width="100%" alt="TruongCode empty workbench with a Start a thread prompt, suggestion chips and the session rail">
-      <p align="center"><sub><b>Start a Thread</b> · a three-zone ledger waiting for the next change</sub></p>
+      <img src="docs/screenshots/start-a-thread.webp" width="100%" alt="TruongCode empty workbench with a Start a thread empty state, four prompt suggestions and the session sidebar">
+      <p align="center"><sub><b>Start a Thread</b> · template empty state with prompt suggestions that fill the composer</sub></p>
     </td>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/setup-required.webp" width="100%" alt="TruongCode setup screen with an actionable runtime error, workspace path field and retry button">
-      <p align="center"><sub><b>Actionable Setup</b> · clear missing-key guidance, workspace picker and retry</sub></p>
+      <img src="docs/screenshots/setup-required.webp" width="100%" alt="TruongCode setup view with an actionable runtime error, workspace path field and retry button inside the regular desktop shell">
+      <p align="center"><sub><b>Actionable Setup</b> · clear missing-key guidance, workspace picker and in-place retry</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" valign="top">
+      <img src="docs/screenshots/settings-updates.webp" width="100%" alt="TruongCode Settings view showing the Updates card with a signed GitHub Releases update available, release notes and restart confirmation">
+      <p align="center"><sub><b>Settings · Updates</b> · signed GitHub Releases check, release notes and restart confirmation</sub></p>
     </td>
   </tr>
 </table>
@@ -92,14 +98,15 @@ The desktop workbench in its **Copper Tide** theme — ink canvas, copper signat
 - MCP client: stdio + Streamable HTTP, 10 s startup timeout, parallel connections, `<server>_<tool>` namespacing exposed as normal tools
 - Two-layer config (`~/.config/opencode-rs/config.toml` + `./opencode.toml`), model catalog, AGENTS.md/commands/skills/system-prompt loaders
 
-**Desktop workbench — Tauri 2 + Svelte 5**
+**Desktop studio — Tauri 2 + React 19 + TruongTemplate Codex Dark**
 
-- Original Copper Tide three-zone ledger: session rail, run ledger, inspector — responsive down to the 960×640 minimum window
-- Streaming Markdown via `marked` + DOMPurify allowlist, Shiki syntax highlighting (lazy language chunks), disclosure reasoning and compaction notices
-- Tool timeline with status/duration and expandable outputs; inspector side-by-side diffs parsed from unified strings, tool arguments/output, todos and diagnostics
-- Permission modal (allow once / always allow / deny, focus-trapped, keyboard shortcuts), session switching, new session, Build/Plan toggle, model menu, undo, workspace path picker and actionable setup/retry screen
+- Shared Codex Dark studio shell from the TruongTemplate `theme.css`: 208px sidebar, 51px workspace header, neutral-gray surface ladder, monochrome primary actions and quiet semantic status pills; native macOS overlay titlebar with traffic lights and frameless Windows with 46×32 caption buttons; responsive down to the 960×640 minimum window (window minimum 940×620)
+- Session sidebar with New session, scrollable session history (subagent children nested), and a bottom workspace/runtime status card; Settings view reachable while loading, in setup and when ready
+- Workbench transcript: streaming Markdown via `marked` + DOMPurify allowlist, lazy Shiki highlighting with copy buttons, reasoning disclosure, compaction notices, grouped tool rows with status/duration and expandable previews, per-turn notices and usage
+- Slide-over inspector drawer: selected tool status, duration and target, arguments, output/error and unified diff with add/remove line tints; working plan progress, LSP diagnostics and workspace warnings
+- Permission alertdialog (allow once / always allow / deny, focus-trapped, `y`/`a`/`n`/`Esc`), session switching, new session, Build/Plan segmented control, model dropdown, undo, workspace dialog and an actionable setup-required view with in-place retry
 - Thin invoke commands (`send_prompt`, `cancel_turn`, `reply_permission`, `switch_mode`, `list_sessions`, `undo_snapshot` and bootstrap/session/model/workspace helpers) with all business logic in the in-process Rust `AppRuntime`; AgentEvents forwarded on the `agent-event` channel — zero sidecar
-- In-app updates from signed GitHub Releases: update feed check, release notes, throttled download progress, signature-verified install and Dock-safe relaunch, with raw `updater`/`process` permissions kept out of the WebView
+- In-app updates from signed GitHub Releases in Settings: update feed check, release notes, inline restart confirmation, throttled download progress, signature-verified install and Dock-safe relaunch; external links go through the shell plugin with `shell:allow-open` scoped to the Releases URL, and raw `updater`/`process` permissions stay out of the WebView
 
 ## Install
 
@@ -110,7 +117,7 @@ Grab the latest installer from [GitHub Releases](https://github.com/iant4093/Tru
 
 The macOS app is ad-hoc signed, not Apple-notarized: on first launch, right-click TruongCode → **Open** (or allow it under **System Settings → Privacy & Security → Open Anyway**). The Windows installer is not Authenticode-signed, so SmartScreen may ask you to confirm via **More info → Run anyway**. Every release ships `SHA256SUMS`, and the desktop app can check the signed release feed and install later releases in place.
 
-**Desktop first run.** The workbench shares the CLI's config and auth. Give it a provider key — easiest with `opencode-rs auth set anthropic` (or set `ANTHROPIC_API_KEY` when launching from a shell) — and a default model in the workspace's `opencode.toml` (`default_model = "claude-sonnet-4-5"`) or in `~/.config/opencode-rs/config.toml`. If something is missing, the setup screen names it and retries in place without restarting.
+**Desktop first run.** The workbench shares the CLI's config and auth. Give it a provider key — easiest with `opencode-rs auth set anthropic` (or set `ANTHROPIC_API_KEY` when launching from a shell) — and a default model in the workspace's `opencode.toml` (`default_model = "claude-sonnet-4-5"`) or in `~/.config/opencode-rs/config.toml`. If something is missing, the setup view names it and retries in place without restarting.
 
 Requirements for building from source: **Rust 1.94 or newer** (CI pins 1.94.0), Git, a C toolchain (bundled SQLite), and **Node 22+** for the desktop app.
 
@@ -140,7 +147,7 @@ Install a release, or build from source with `npm run app:dev` / `npm run app:bu
 | Storage | SQLite via `rusqlite` (bundled), hidden-directory Git snapshots |
 | Terminal UI | `ratatui`, `crossterm`, `clap`, `syntect` |
 | Integrations | `lsp-types` JSON-RPC over stdio, MCP stdio + Streamable HTTP client, `toml`, `directories` |
-| Desktop | Tauri 2 + signed updater, Svelte 5, TypeScript, Vite, Shiki, marked, DOMPurify, Vitest |
+| Desktop | Tauri 2 + signed updater, React 19, TypeScript, Vite, lucide-react, shared TruongTemplate Codex Dark `theme.css`, Shiki, marked, DOMPurify, Vitest |
 | Delivery | GitHub Actions on macOS + Windows (Node 22 + Rust 1.94), Dependabot, SHA-pinned Actions |
 
 ## Build locally
@@ -149,7 +156,7 @@ Install a release, or build from source with `npm run app:dev` / `npm run app:bu
 git clone https://github.com/iant4093/TruongCode.git
 cd TruongCode
 
-# Desktop workbench (Tauri 2 + Svelte 5; embeds the built frontend)
+# Desktop studio (Tauri 2 + React 19; embeds the built frontend)
 cd apps/desktop
 npm ci
 npm run app:dev        # hot-reload development window
@@ -163,7 +170,7 @@ cargo run -p opencode-tui --bin opencode-rs -- --help
 
 `npm run app:build` loads the updater signing key from `TAURI_SIGNING_PRIVATE_KEY` (or `TAURI_SIGNING_PRIVATE_KEY_PATH`), falling back to `~/.tauri/truongcode.key` (`npx tauri signer generate -w ~/.tauri/truongcode.key`); the key stays outside the repo. It builds with updater artifacts enabled, collects bundles from the workspace-root `target/release/bundle` (override the version with `-- --config '{"version":"0.1.99"}'`, add notes with `-- --notes "..."`) and writes a signed `latest.json`. Never commit the private key or `TAURI_SIGNING_PRIVATE_KEY`.
 
-The repository follows [TruongTemplate](https://github.com/iant4093/TruongTemplate) for repo hygiene, README layout, the shared app-icon palette and the CI security baseline. The product UI is intentionally not templated — **Copper Tide** is TruongCode's own interface. `AGENTS.md` carries the repository rules.
+The repository follows [TruongTemplate](https://github.com/iant4093/TruongTemplate) for repo hygiene, README layout, the shared app-icon palette, the CI security baseline and the desktop studio design system: React 19 + Vite + lucide-react on the shared neutral-gray Codex Dark `theme.css` and the shell/window-chrome conventions used by TruongSync, TruongStream, TruongPaper and TruongPhoto. The terminal UI keeps its own original **Copper Tide** theme. `AGENTS.md` carries the repository rules.
 
 ## Tests
 
@@ -174,8 +181,8 @@ cargo test --workspace --locked                     # 517 tests
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
 cd apps/desktop
-npm test                                            # 168 Vitest tests
-npm run check                                       # svelte-check
+npm test                                            # 185 Vitest tests
+npm run check                                       # tsc --noEmit
 npm run build
 ```
 
@@ -200,7 +207,7 @@ Publishing is explicit: run the workflow via `workflow_dispatch` on `main` with 
 │   ├── storage/         SQLite repository + hidden Git snapshots
 │   ├── integrations/    LSP, MCP, layered config/auth/instructions
 │   └── tui/             Clap CLI + Ratatui terminal workbench
-├── apps/desktop/        Tauri 2 desktop host + Svelte 5 Copper Tide UI
+├── apps/desktop/        Tauri 2 desktop host + React 19 / Codex Dark UI
 ├── config/              models.toml + system_prompt.md
 ├── branding/            App icon source + 1024px PNG
 ├── public/              README/in-app app icon

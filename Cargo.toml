@@ -102,6 +102,7 @@ tauri = "=2.13.1"
 tauri-build = "=2.8.1"
 tauri-plugin-updater = "=2.14.1"
 tauri-plugin-process = "=2.4.0"
+tauri-plugin-shell = "=2.6.0"
 
 # Auth & logging
 keyring = "=4.2.0"
