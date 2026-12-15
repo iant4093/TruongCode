@@ -37,6 +37,7 @@ import {
   getAppVersion,
   getComposerMenu,
   getHomeOverview,
+  getSettingsOverview,
   installNativeUpdate,
   listProjects,
   listenAgentEvents,
@@ -50,6 +51,7 @@ import {
   replyPermission,
   sendPrompt,
   setModel,
+  setPermission,
   setReasoningEffort,
   switchMode,
   undoSnapshot,
@@ -61,8 +63,10 @@ import {
   type HomeSession,
   type PermissionDecision,
   type PermissionRequest,
+  type PermissionEffect,
   type ProjectDto,
   type ReasoningEffort,
+  type SettingsOverview,
   type UpdateProgress,
   type WorkspaceSnapshot,
 } from './contract';
@@ -107,6 +111,7 @@ import { buildDesktopCommands, commandPrefill } from './lib/composer';
 import { sameProjectPath, shellBreadcrumb } from './lib/projects';
 import { adjacentSessionId, sessionTitle } from './lib/sessions';
 import { paletteCommands, type PaletteCommandId } from './lib/palette';
+import { permissionEffectLabel, permissionLabel } from './lib/settings';
 import type { SessionActionId } from './lib/sessionActions';
 import { copyToClipboard } from './lib/clipboard';
 import { isTauri } from './lib/tauri';
@@ -178,6 +183,13 @@ interface AppState {
   overview: HomeOverview | null;
   overviewLoading: boolean;
   overviewError: string | null;
+  /** Settings → Permissions / MCP overview (T6.3). */
+  settingsOverview: SettingsOverview | null;
+  settingsLoading: boolean;
+  settingsError: string | null;
+  /** Action whose permission change is in flight (null when idle). */
+  permissionPending: string | null;
+  permissionError: string | null;
   /** App-wide command palette (mod+k / mod+shift+p). */
   paletteOpen: boolean;
   /** Rename session dialog (Ctrl+R, palette, `/rename`). */
@@ -269,6 +281,11 @@ function initialAppState(): AppState {
     overview: null,
     overviewLoading: false,
     overviewError: null,
+    settingsOverview: null,
+    settingsLoading: false,
+    settingsError: null,
+    permissionPending: null,
+    permissionError: null,
     paletteOpen: false,
     renameOpen: false,
     renameBusy: false,
@@ -469,6 +486,76 @@ export function App() {
           ? { ...s, overviewLoading: false, overviewError: describeError(reason) }
           : s,
       );
+    }
+  }
+
+  // --- Settings overview + permission changes (T6.3) -----------------------
+  // `get_settings_overview` returns the global config path, effective global
+  // permissions and the read-only global MCP list. Best-effort like the other
+  // refreshes: stale responses are dropped, the last good overview stays while
+  // refreshing and errors show an inline Retry in the Permissions/MCP panels.
+  const settingsSeqRef = useRef(0);
+  async function refreshSettingsOverview(): Promise<void> {
+    if (ref.current.phase !== 'ready') return;
+    const seq = (settingsSeqRef.current += 1);
+    update((s) => (s.phase === 'ready' ? { ...s, settingsLoading: true } : s));
+    try {
+      const overview = await getSettingsOverview();
+      if (seq !== settingsSeqRef.current) return;
+      update((s) =>
+        s.phase === 'ready'
+          ? { ...s, settingsOverview: overview, settingsLoading: false, settingsError: null }
+          : s,
+      );
+    } catch (reason) {
+      if (seq !== settingsSeqRef.current) return;
+      update((s) =>
+        s.phase === 'ready'
+          ? { ...s, settingsLoading: false, settingsError: describeError(reason) }
+          : s,
+      );
+    }
+  }
+
+  // Save one global permission action (Allow/Ask/Deny). The host writes the
+  // global config, rebuilds the permission engine live and returns the updated
+  // overview; an active turn refuses the change cleanly. Session/transcript are
+  // untouched, so no board update is needed here.
+  async function handleSetPermission(action: string, effect: PermissionEffect) {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.permissionPending !== null ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    if (cur.board.busy) {
+      update((s) => ({
+        ...s,
+        permissionError: 'A turn is running — stop it before changing permissions.',
+      }));
+      return;
+    }
+    settingsSeqRef.current += 1; // invalidate any in-flight refresh
+    update((s) => ({ ...s, permissionPending: action, permissionError: null }));
+    try {
+      const overview = await setPermission(action, effect);
+      update((s) => ({
+        ...s,
+        settingsOverview: overview,
+        permissionPending: null,
+        permissionError: null,
+      }));
+      pushToast(
+        'success',
+        `${permissionLabel(action)} permission set to ${permissionEffectLabel(effect)}.`,
+      );
+    } catch (reason) {
+      const message = describeError(reason);
+      update((s) => ({ ...s, permissionPending: null, permissionError: message }));
+      pushToast('error', `Could not update the permission: ${message}`);
     }
   }
 
@@ -1890,6 +1977,7 @@ export function App() {
       projectMenuAnchor: null,
       sessionMenu: null,
     }));
+    if (ref.current.phase === 'ready') void refreshSettingsOverview();
   }
 
   function handleOpenWorkbench() {
@@ -1934,6 +2022,7 @@ export function App() {
       view: 'settings',
       focusSignal: s.focusSignal + 1,
     }));
+    if (ref.current.phase === 'ready') void refreshSettingsOverview();
   }
 
   // --- Global shortcuts (OpenCode keymap) ----------------------------------
@@ -2565,6 +2654,11 @@ export function App() {
         phase={state.phase}
         board={board}
         update={state.update}
+        overview={state.settingsOverview}
+        overviewLoading={state.settingsLoading}
+        overviewError={state.settingsError}
+        permissionPending={state.permissionPending}
+        permissionError={state.permissionError}
         onCheckUpdates={() => void handleCheckUpdates()}
         onRequestInstall={handleRequestInstall}
         onCancelInstall={handleCancelInstall}
@@ -2572,6 +2666,8 @@ export function App() {
         onOpenWorkspace={openWorkspaceDialog}
         onOpenSetup={openSetupFromSettings}
         onBack={handleOpenWorkbench}
+        onRefreshOverview={() => void refreshSettingsOverview()}
+        onSetPermission={(action, effect) => void handleSetPermission(action, effect)}
       />
     </div>
   );

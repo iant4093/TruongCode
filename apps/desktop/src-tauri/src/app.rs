@@ -67,12 +67,16 @@ use crate::bridge::{spawn_event_bridge, BridgeHandle, EventSink};
 use crate::dto::{
     project_name, reasoning_variants, ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto,
     MessageDto, ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto, SessionExport,
-    UndoResult, WorkspaceSnapshot,
+    SettingsOverview, UndoResult, WorkspaceSnapshot,
+};
+use crate::settings::{
+    apply_permission, build_settings_overview, canonical_action, canonical_effect,
+    permission_setting,
 };
 use crate::setup::{
     apply_onboarding_config, build_setup_info, persist_default_model, persist_reasoning_effort,
-    read_global_config, serialize_global_config, validate_api_key, validate_provider_model,
-    validate_workspace, write_global_config, SetupInfo,
+    read_global_config, restore_global_config, serialize_global_config, validate_api_key,
+    validate_provider_model, validate_workspace, write_global_config, SetupInfo,
 };
 use crate::updater::UpdateLockGuard;
 
@@ -970,6 +974,124 @@ impl AppRuntime {
             );
         }
         Ok(opencode_core::normalize_path(relative))
+    }
+
+    /// Settings overview (T6.3): the global config path, the seven permission
+    /// actions' effective **global** settings and the read-only global MCP
+    /// server list. Project `opencode.toml` MCP entries are never read here and
+    /// MCP env/header secrets are never included.
+    pub async fn settings_overview(&self) -> Result<SettingsOverview, String> {
+        let runtime = self.require_runtime().await?;
+        let raw = read_global_config(&runtime.loaded.paths.global_config)?;
+        Ok(build_settings_overview(
+            &runtime.loaded.paths.global_config,
+            &raw,
+        ))
+    }
+
+    /// Change one global permission action to `allow`, `ask` or `deny` (T6.3).
+    ///
+    /// Semantics and guards:
+    /// * validates the action (the 7 canonical actions) and effect;
+    /// * refuses cleanly while a turn is running (no surprise cancellation);
+    /// * writes only the global config: that action's existing rules (including
+    ///   the `bash` alias for `shell` and any `[permissions.<action>]` pattern
+    ///   table) are replaced with a single `action = "<effect>"` entry; every
+    ///   other key — other actions, pattern tables, `default_model`,
+    ///   `reasoning_effort`, MCP servers, unknown keys — is preserved. Project
+    ///   config is never touched (it can still only narrow these rules);
+    /// * rebuilds and adopts the runtime for the same workspace/model/mode so
+    ///   the new permission engine is live immediately; the active session,
+    ///   transcript, mode, model and reasoning effort are preserved and the
+    ///   runner is rebuilt with the new engine. If the rebuild fails the
+    ///   previous global config text is restored and the old runtime stays;
+    /// * choosing the already-effective simple string is a no-op.
+    ///
+    /// Returns the refreshed [`SettingsOverview`] from the live runtime.
+    pub async fn set_permission(
+        &self,
+        action: &str,
+        effect: &str,
+    ) -> Result<SettingsOverview, String> {
+        let action = canonical_action(action)?;
+        let effect = canonical_effect(effect)?;
+        {
+            let state = self.inner.lock().await;
+            let runtime = match &state.runtime {
+                Some(runtime) => Arc::clone(runtime),
+                None => return Err(state.unavailable_error()),
+            };
+            if state.busy {
+                return Err(
+                    "Cannot change permissions while a turn is running; wait for it to finish or stop it first."
+                        .to_owned(),
+                );
+            }
+            let raw = read_global_config(&runtime.loaded.paths.global_config)?;
+            let current = permission_setting(&raw, action);
+            if current.effect == effect && !current.has_pattern_rules {
+                let path = runtime.loaded.paths.global_config.clone();
+                drop(state);
+                return Ok(build_settings_overview(&path, &raw));
+            }
+        }
+        self.begin_transition().await?;
+        let result: Result<(), String> = async {
+            let runtime = self.require_runtime().await?;
+            let paths = runtime.loaded.paths.clone();
+            let previous_text = std::fs::read_to_string(&paths.global_config).ok();
+            let mut raw = read_global_config(&paths.global_config)?;
+            apply_permission(&mut raw, action, effect)?;
+            let serialized = serialize_global_config(&raw)?;
+            write_global_config(&paths.global_config, &serialized)?;
+            let mode = self.inner.lock().await.mode;
+            let model_id = runtime.model.id.clone();
+            let new_runtime =
+                match build_runtime(&self.options, &runtime.workspace_root, Some(model_id), mode)
+                    .await
+                {
+                    Ok(new_runtime) => new_runtime,
+                    Err(error) => {
+                        let _ =
+                            restore_global_config(&paths.global_config, previous_text.as_deref());
+                        return Err(format!("failed to apply the permission change: {error}"));
+                    }
+                };
+            let (new_runtime, new_bridge) = self.adopt_runtime(new_runtime);
+            let (old_runtime, old_bridge) = {
+                let mut state = self.inner.lock().await;
+                if state.retired {
+                    drop(state);
+                    retire_runtime(Some(new_bridge), Some(new_runtime)).await;
+                    let _ = restore_global_config(&paths.global_config, previous_text.as_deref());
+                    return Err("the TruongCode runtime has been shut down".to_owned());
+                }
+                let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
+                let old_bridge = state.bridge.replace(new_bridge);
+                if let Some(session) = state.session.clone() {
+                    let runner = new_runtime.runner_for(&session);
+                    if runner.mode() != state.mode {
+                        runner.set_mode(state.mode);
+                    }
+                    state.runner = Some(Arc::new(runner));
+                } else {
+                    state.runner = None;
+                }
+                state.busy = false;
+                (old_runtime, old_bridge)
+            };
+            retire_runtime(old_bridge, old_runtime).await;
+            Ok(())
+        }
+        .await;
+        self.end_transition().await;
+        result?;
+        let runtime = self.require_runtime().await?;
+        let raw = read_global_config(&runtime.loaded.paths.global_config)?;
+        Ok(build_settings_overview(
+            &runtime.loaded.paths.global_config,
+            &raw,
+        ))
     }
 
     /// Change the reasoning-effort variant for the active model (T6.1).

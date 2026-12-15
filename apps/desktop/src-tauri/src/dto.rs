@@ -188,6 +188,52 @@ impl From<&Message> for MessageDto {
     }
 }
 
+/// One global permission row for the Settings → Permissions editor (T6.3).
+///
+/// `effect` is the effective **global** setting for the action: a string entry
+/// maps directly; a pattern table reports a catch-all `*`/`**` rule, else its
+/// uniform effect, else `ask` for a mixed table; a missing action reports
+/// `ask` (the permission engine fallback). `has_pattern_rules` flags that
+/// saving replaces per-action pattern rules with one rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionSettingDto {
+    /// Canonical action key: `read`, `edit`, `glob`, `grep`, `shell`, `webfetch`, `subagent`.
+    pub action: String,
+    /// Effective global effect: `allow`, `ask` or `deny`.
+    pub effect: String,
+    /// True when the global config carries a pattern table for this action.
+    pub has_pattern_rules: bool,
+    /// Number of pattern rules in that table (0 for a string/missing entry).
+    pub pattern_count: u32,
+}
+
+/// One **global** MCP server for the read-only Settings → MCP servers list.
+///
+/// `env` and `headers` are intentionally absent: secrets are never exposed to
+/// the webview. Project `opencode.toml` MCP entries are ignored and never listed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerSettingDto {
+    /// Config map key (`[mcp.servers.<name>]`).
+    pub name: String,
+    /// Normalized transport: `stdio` or `http`.
+    pub transport: String,
+    /// `command args…` for stdio or the URL for HTTP servers (no secrets).
+    pub summary: String,
+    /// Whether the global config enables this server.
+    pub enabled: bool,
+}
+
+/// Settings overview returned by `get_settings_overview` / `set_permission` (T6.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsOverview {
+    /// Path of the global config file (`<config_dir>/opencode-rs/config.toml`).
+    pub config_path: String,
+    /// The seven canonical permission actions in fixed order.
+    pub permissions: Vec<PermissionSettingDto>,
+    /// Global MCP servers sorted by name (read-only; env/headers never included).
+    pub mcp_servers: Vec<McpServerSettingDto>,
+}
+
 /// One selectable reasoning variant in the composer's variant menu (T6.1).
 ///
 /// `id` is what `set_reasoning_effort` accepts (`default`, `low`, `medium`,

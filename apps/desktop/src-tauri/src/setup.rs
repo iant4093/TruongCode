@@ -470,6 +470,23 @@ pub fn persist_reasoning_effort(
     write_global_config(&paths.global_config, &serialized)
 }
 
+/// Restore a global config file to a previously captured text snapshot
+/// (T6.3 rollback when a runtime rebuild fails after a config write). A `None`
+/// snapshot means the file did not exist before, so it is removed again.
+pub fn restore_global_config(path: &Path, previous: Option<&str>) -> Result<(), String> {
+    match previous {
+        Some(text) => write_global_config(path, text),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "Could not remove the config at `{}`: {error}",
+                path.display()
+            )),
+        },
+    }
+}
+
 /// Serialize a global config table ready for writing.
 pub fn serialize_global_config(config: &toml::Table) -> Result<String, String> {
     toml::to_string_pretty(config)

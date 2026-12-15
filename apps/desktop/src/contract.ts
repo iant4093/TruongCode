@@ -496,6 +496,61 @@ export function renameSession(title: string): Promise<WorkspaceSnapshot> {
   return invoke<WorkspaceSnapshot>('rename_session', { title });
 }
 
+/** Permission effects editable in Settings → Permissions (T6.3). */
+export type PermissionEffect = 'allow' | 'ask' | 'deny';
+
+/** One global permission setting in the Settings overview. */
+export interface PermissionSetting {
+  /** Canonical action key: read, edit, glob, grep, shell, webfetch, subagent. */
+  action: string;
+  /** Effective global effect (`ask` when no rule exists — engine fallback). */
+  effect: PermissionEffect;
+  /** True when a pattern table exists for this action in the global config. */
+  has_pattern_rules: boolean;
+  /** Number of pattern rules in that table (0 for a string/missing entry). */
+  pattern_count: number;
+}
+
+/** One read-only global MCP server entry (never includes env/header secrets). */
+export interface McpServerSetting {
+  name: string;
+  /** Normalized transport: `stdio` or `http`. */
+  transport: 'stdio' | 'http';
+  /** `command args…` for stdio or the URL for HTTP servers. */
+  summary: string;
+  enabled: boolean;
+}
+
+/** Settings overview returned by `get_settings_overview` / `set_permission`. */
+export interface SettingsOverview {
+  /** Absolute path of the global config file. */
+  config_path: string;
+  permissions: PermissionSetting[];
+  mcp_servers: McpServerSetting[];
+}
+
+/**
+ * Settings overview (T6.3): global config path, the seven permission actions'
+ * effective global settings, and the global MCP server list. Project
+ * `opencode.toml` MCP entries are ignored; MCP env/header values are never sent.
+ */
+export function getSettingsOverview(): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('get_settings_overview');
+}
+
+/**
+ * Set one global permission action to allow/ask/deny. The host writes the
+ * global config (preserving other keys, replacing only that action's rules),
+ * rebuilds the permission engine live (busy turns are refused), and resolves
+ * with the refreshed overview. Project rules keep narrowing.
+ */
+export function setPermission(
+  action: string,
+  effect: PermissionEffect,
+): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('set_permission', { action, effect });
+}
+
 /**
  * Fork a session in the current workspace (T6.2). `sessionId` selects any
  * session in the workspace; `undefined`/`null` forks the active session. The

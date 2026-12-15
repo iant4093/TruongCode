@@ -28,6 +28,7 @@ pub mod app;
 pub mod bridge;
 pub mod commands;
 pub mod dto;
+pub mod settings;
 pub mod setup;
 pub mod updater;
 
@@ -38,15 +39,15 @@ pub use app::{AppRuntime, DesktopOptions, WORKSPACE_ENV_VAR};
 pub use bridge::{EventSink, TauriEventSink, AGENT_EVENT_NAME};
 pub use commands::{
     bootstrap, cancel_turn, compact_now, complete_setup, delete_session, export_session_json,
-    fork_session, get_composer_menu, get_home_overview, get_setup_info, list_models, list_projects,
-    list_sessions, load_session, new_session, open_session_anywhere, open_workspace,
-    rename_session, reply_permission, send_prompt, set_model, set_reasoning_effort, switch_mode,
-    undo_snapshot, workspace_relative_path,
+    fork_session, get_composer_menu, get_home_overview, get_settings_overview, get_setup_info,
+    list_models, list_projects, list_sessions, load_session, new_session, open_session_anywhere,
+    open_workspace, rename_session, reply_permission, send_prompt, set_model, set_permission,
+    set_reasoning_effort, switch_mode, undo_snapshot, workspace_relative_path,
 };
 pub use dto::{
-    ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto, MessageDto, ModelDto, ProjectDto,
-    ReasoningVariantDto, SendPromptResult, SessionDetail, SessionDto, SessionExport, UndoResult,
-    WorkspaceSnapshot,
+    ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto, McpServerSettingDto, MessageDto,
+    ModelDto, PermissionSettingDto, ProjectDto, ReasoningVariantDto, SendPromptResult,
+    SessionDetail, SessionDto, SessionExport, SettingsOverview, UndoResult, WorkspaceSnapshot,
 };
 pub use setup::{KeySource, SetupInfo, SetupModel, SetupProvider};
 pub use updater::{
@@ -151,6 +152,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             fork_session,
             delete_session,
             workspace_relative_path,
+            get_settings_overview,
+            set_permission,
             undo_snapshot,
             new_session,
             load_session,
