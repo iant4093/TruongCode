@@ -784,7 +784,10 @@ shell = "deny"
         fs::create_dir_all(&workspace).expect("create workspace");
         let canonical = validate_workspace(&format!("  {}  ", workspace.display()))
             .expect("existing directory accepted");
-        assert_eq!(canonical, workspace.canonicalize().expect("canonical"));
+        assert_eq!(
+            canonical,
+            opencode_tui::runtime::canonicalize_workspace(&workspace).expect("canonical")
+        );
 
         for raw in ["", "   "] {
             let error = validate_workspace(raw).expect_err("empty workspace rejected");

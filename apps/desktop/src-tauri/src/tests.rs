@@ -2028,7 +2028,8 @@ async fn setup_info_prefers_the_configured_provider_and_uses_the_live_runtime_wo
         .open_workspace(other.to_str().expect("other workspace utf8"))
         .await
         .expect("open second workspace");
-    let other_canonical = other.canonicalize().expect("canonical other workspace");
+    let other_canonical =
+        opencode_tui::runtime::canonicalize_workspace(&other).expect("canonical other workspace");
     let info = runtime
         .setup_info()
         .await
