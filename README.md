@@ -99,12 +99,18 @@ The desktop workbench in its **Copper Tide** theme — ink canvas, copper signat
 - Tool timeline with status/duration and expandable outputs; inspector side-by-side diffs parsed from unified strings, tool arguments/output, todos and diagnostics
 - Permission modal (allow once / always allow / deny, focus-trapped, keyboard shortcuts), session switching, new session, Build/Plan toggle, model menu, undo, workspace path picker and actionable setup/retry screen
 - Thin invoke commands (`send_prompt`, `cancel_turn`, `reply_permission`, `switch_mode`, `list_sessions`, `undo_snapshot` and bootstrap/session/model/workspace helpers) with all business logic in the in-process Rust `AppRuntime`; AgentEvents forwarded on the `agent-event` channel — zero sidecar
+- In-app updates from signed GitHub Releases: update feed check, release notes, throttled download progress, signature-verified install and Dock-safe relaunch, with raw `updater`/`process` permissions kept out of the WebView
 
 ## Install
 
-No prebuilt installers are published yet. Build from source.
+Grab the latest installer from [GitHub Releases](https://github.com/iant4093/TruongCode/releases/latest):
 
-Requirements: **Rust 1.94 or newer** (CI pins 1.94.0), Git, a C toolchain (bundled SQLite), and **Node 22+** for the desktop app.
+- **macOS (Apple Silicon):** [TruongCode-macOS.dmg](https://github.com/iant4093/TruongCode/releases/latest/download/TruongCode-macOS.dmg) — open the DMG and drag TruongCode into Applications.
+- **Windows (x64):** [TruongCode-Windows-Setup.exe](https://github.com/iant4093/TruongCode/releases/latest/download/TruongCode-Windows-Setup.exe) — run the NSIS installer.
+
+The macOS app is ad-hoc signed, not Apple-notarized: on first launch, right-click TruongCode → **Open** (or allow it under **System Settings → Privacy & Security → Open Anyway**). The Windows installer is not Authenticode-signed, so SmartScreen may ask you to confirm via **More info → Run anyway**. Every release ships `SHA256SUMS`, and the desktop app can check the signed release feed and install later releases in place.
+
+Requirements for building from source: **Rust 1.94 or newer** (CI pins 1.94.0), Git, a C toolchain (bundled SQLite), and **Node 22+** for the desktop app.
 
 **CLI + terminal UI**
 
@@ -120,12 +126,7 @@ opencode-rs undo
 
 **Desktop workbench**
 
-```sh
-cd apps/desktop
-npm ci
-npm run tauri dev      # hot-reload development window
-npm run tauri build    # release bundle (not code-signed)
-```
+Install a release, or build from source with `npm run app:dev` / `npm run app:build` as described under **Build locally**.
 
 ## Tech stack
 
@@ -146,22 +147,28 @@ npm run tauri build    # release bundle (not code-signed)
 git clone https://github.com/iant4093/TruongCode.git
 cd TruongCode
 
-# The desktop crate is a workspace member and embeds its built frontend.
-npm ci --prefix apps/desktop
-npm run build --prefix apps/desktop
+# Desktop workbench (Tauri 2 + Svelte 5; embeds the built frontend)
+cd apps/desktop
+npm ci
+npm run app:dev        # hot-reload development window
+npm run app:build      # signed local release: bundles + latest.json
 
+# CLI + terminal UI
+cd ../..
 cargo build --workspace --locked
 cargo run -p opencode-tui --bin opencode-rs -- --help
 ```
 
-The desktop dev/build commands are under **Install**. The repository follows [TruongTemplate](https://github.com/iant4093/TruongTemplate) for repo hygiene, README layout, the shared app-icon palette and the CI security baseline. The product UI is intentionally not templated — **Copper Tide** is TruongCode's own interface. `AGENTS.md` carries the repository rules.
+`npm run app:build` loads the updater signing key from `TAURI_SIGNING_PRIVATE_KEY` (or `TAURI_SIGNING_PRIVATE_KEY_PATH`), falling back to `~/.tauri/truongcode.key` (`npx tauri signer generate -w ~/.tauri/truongcode.key`); the key stays outside the repo. It builds with updater artifacts enabled, collects bundles from the workspace-root `target/release/bundle` (override the version with `-- --config '{"version":"0.1.99"}'`, add notes with `-- --notes "..."`) and writes a signed `latest.json`. Never commit the private key or `TAURI_SIGNING_PRIVATE_KEY`.
+
+The repository follows [TruongTemplate](https://github.com/iant4093/TruongTemplate) for repo hygiene, README layout, the shared app-icon palette and the CI security baseline. The product UI is intentionally not templated — **Copper Tide** is TruongCode's own interface. `AGENTS.md` carries the repository rules.
 
 ## Tests
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked                     # 512 tests
+cargo test --workspace --locked                     # 517 tests
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
 cd apps/desktop
@@ -176,7 +183,9 @@ Provider cassette tests, the headless read→edit→bash→undo→compact gate, 
 
 Pull requests and pushes to `main` run [CI](.github/workflows/ci.yml) on macOS and Windows: Node 22 builds the desktop frontend, then rustfmt, strict Clippy lints across all workspace targets, and the workspace unit/integration tests. Actions are pinned to commit SHAs and Dependabot checks them weekly.
 
-There is no signed release pipeline yet; `npm run tauri build` builds local beta bundles. The template's release conventions (signed installers, updater manifest, checksums) remain the path for published releases.
+The `installers` job runs after the Rust matrix: macOS builds `app,dmg` bundles and Windows builds the `nsis` installer, then collects canonical assets — `TruongCode-macOS.dmg`, `TruongCode-macOS.app.tar.gz`, `TruongCode-Windows-Setup.exe` and their updater `.sig` files when the signing secret is configured — and uploads them as workflow artifacts. Ordinary pushes and pull requests build and upload these installers but never publish a release.
+
+Publishing is explicit: run the workflow via `workflow_dispatch` on `main` with `publish` enabled. The `release` job downloads the artifacts, refuses to publish unless both platform artifacts and non-empty updater signatures are present, generates `latest.json` (the `darwin-aarch64` and `windows-x86_64` entries used by the in-app updater), writes `SHA256SUMS`, derives release notes from commit messages and creates the latest GitHub Release `v<base>.<run_number>` with `gh release create`. The updater endpoint is `https://github.com/iant4093/TruongCode/releases/latest/download/latest.json` and every download is verified against the minisign public key in `apps/desktop/src-tauri/tauri.conf.json`.
 
 ## Repository layout
 

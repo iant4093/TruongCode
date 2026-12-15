@@ -20,6 +20,8 @@ tauri-build.workspace = true
 
 [dependencies]
 tauri.workspace = true
+tauri-plugin-updater.workspace = true
+tauri-plugin-process.workspace = true
 opencode-core = { path = "../../../crates/core" }
 opencode-integrations = { path = "../../../crates/integrations" }
 opencode-storage = { path = "../../../crates/storage" }

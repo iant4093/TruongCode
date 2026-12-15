@@ -1468,6 +1468,20 @@ async fn shutdown_cancels_the_active_turn_and_makes_the_runtime_unavailable() {
 // Tauri invoke contract + real Tauri event emitter (mock runtime)
 // ---------------------------------------------------------------------------
 
+/// Mock Tauri context with the updater plugin's config object present but no
+/// feed endpoints. The plugin requires `plugins.updater` to deserialize even in
+/// tests; an empty endpoint list exercises the fail-closed/unavailable path
+/// without any network access.
+fn mock_context_with_updater_plugin() -> tauri::Context<MockRuntime> {
+    let mut context = mock_context(noop_assets());
+    context
+        .config_mut()
+        .plugins
+        .0
+        .insert("updater".to_owned(), json!({"pubkey": "", "endpoints": []}));
+    context
+}
+
 /// Send one JS-style `invoke` through the mock Tauri runtime and decode the
 /// JSON response. `args` mirrors the JS payload (camelCase keys).
 fn invoke_ipc(
@@ -1538,7 +1552,7 @@ async fn tauri_ipc_commands_and_agent_event_channel_work_end_to_end() {
     fixture.write_workspace_file("ipc.txt", "before\n");
 
     let app = crate::with_commands(mock_builder())
-        .build(mock_context(noop_assets()))
+        .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let listener_captured = Arc::clone(&captured);
@@ -1728,6 +1742,56 @@ async fn tauri_ipc_commands_and_agent_event_channel_work_end_to_end() {
     assert!(
         wrong_case.is_string() || wrong_case.is_object(),
         "unexpected IPC error payload: {wrong_case}"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+/// The updater commands are registered in the real command table and fail
+/// closed in the mock context, where the updater plugin has no feed endpoints.
+/// This locks down the IPC command names, the `UpdateFeedStatus` field shape and
+/// the clean error payload without any network access.
+#[tokio::test]
+async fn updater_ipc_commands_are_registered_and_report_unavailable_feed() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // No configured endpoints in the mock context → displayable unavailable
+    // status, not an invoke error.
+    let status =
+        invoke_ipc(&webview, "check_update_feed", json!({})).expect("check_update_feed IPC ok");
+    assert_eq!(status["available"], false);
+    assert!(status["version"].is_null());
+    let notes = status["notes"]
+        .as_str()
+        .expect("unavailable feed carries explanatory notes");
+    assert!(notes.contains("Updater unavailable"), "notes: {notes}");
+
+    // `install_native_update` is registered and surfaces a clean error when the
+    // updater cannot be built; the lock guard must be released on that error.
+    let error = invoke_ipc(&webview, "install_native_update", json!({}))
+        .expect_err("install fails closed without an updater config");
+    assert!(
+        error
+            .as_str()
+            .unwrap_or_default()
+            .contains("Updater unavailable"),
+        "clean error payload: {error}"
+    );
+    assert!(
+        runtime.try_lock_update().is_some(),
+        "a failed install must not leave the update lock held"
     );
 
     runtime.shutdown().await;
