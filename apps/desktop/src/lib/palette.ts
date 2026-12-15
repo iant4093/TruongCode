@@ -16,6 +16,8 @@ export type PaletteCommandId =
   | 'new-session'
   | 'home'
   | 'search-sessions'
+  | 'find-in-session'
+  | 'open-file'
   | 'previous-session'
   | 'next-session'
   | 'open-project'
@@ -95,6 +97,20 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       description: 'Search session titles across every project',
       keywords: ['find', 'filter', 'global'],
       shortcut: hints.search,
+    },
+    {
+      id: 'find-in-session',
+      label: 'Find in session',
+      description: 'Search the visible transcript and step through matches',
+      keywords: ['find', 'search', 'transcript', 'match', 'highlight', 'ctrl+f'],
+      shortcut: hints.find,
+    },
+    {
+      id: 'open-file',
+      label: 'Open file…',
+      description: 'Quick open a workspace file in the read-only viewer',
+      keywords: ['quick', 'open', 'file', 'workspace', 'view', 'preview', 'browse'],
+      shortcut: hints.quickOpen,
     },
     {
       id: 'previous-session',

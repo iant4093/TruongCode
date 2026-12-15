@@ -1055,3 +1055,46 @@ export function disableRemoteTailscale(): Promise<RemoteStatus> {
 export function refreshRemoteTailscale(): Promise<RemoteStatus> {
   return invoke<RemoteStatus>('remote_tailscale_refresh');
 }
+
+
+// ---------------------------------------------------------------------------
+// T17 — Quick Open workspace file search + read-only file viewer
+// ---------------------------------------------------------------------------
+
+export interface WorkspaceFileMatch {
+  /** Workspace-relative path with `/` separators. */
+  path: string;
+  /** Final path component. */
+  name: string;
+  /** Parent directory (`''` for root-level files). */
+  dir: string;
+}
+
+export interface WorkspaceFileContent {
+  path: string;
+  name: string;
+  dir: string;
+  extension: string | null;
+  /** Friendly language hint (Rust, TypeScript, Markdown, …) or null. */
+  language: string | null;
+  /** Full on-disk size in bytes (even when content is truncated). */
+  size: number;
+  /** True when content was capped at 512 KiB. */
+  truncated: boolean;
+  /** True for NUL/invalid-UTF-8 data; `content` is empty in that case. */
+  binary: boolean;
+  content: string;
+}
+
+/** Quick Open (⌘P): bounded, .gitignore-aware workspace file search. */
+export function searchWorkspaceFiles(
+  query: string,
+  limit = 50,
+): Promise<WorkspaceFileMatch[]> {
+  return invoke<WorkspaceFileMatch[]>('search_workspace_files', { query, limit });
+}
+
+/** Read a workspace-relative file for the read-only viewer (path-guarded). */
+export function readWorkspaceFile(path: string): Promise<WorkspaceFileContent> {
+  return invoke<WorkspaceFileContent>('read_workspace_file', { path });
+}

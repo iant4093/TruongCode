@@ -534,7 +534,7 @@ describe('keyboard shortcuts reference', () => {
     ]);
     const all = groups.flatMap((group) => group.rows);
     const keys = all.flatMap((row) => row.keys);
-    for (const expected of ['⇧⌘P', '⌘K', '⇧⌘D', '⌘.', '⇧⌘.', '⇧⌘A', '⌘=', '⌘-', '⌘0', 'Ctrl+G', '⇧⌘F', '⌘B', '⌘,', '⌘T', '⌘N', '⌥↑', '⌥↓', '⌃R', 'Enter', '⌘Enter', '/model']) {
+    for (const expected of ['⇧⌘P', '⌘K', '⇧⌘D', '⌘.', '⇧⌘.', '⇧⌘A', '⌘=', '⌘-', '⌘0', 'Ctrl+G', '⇧⌘F', '⌘B', '⌘,', '⌘T', '⌘N', '⌥↑', '⌥↓', '⌃R', 'Enter', '⌘Enter', '/model', '⌘F', '⌘G', '⇧⌘G', '⌘P']) {
       expect(keys, expected).toContain(expected);
     }
     // Real command-palette and project-switcher chords.
@@ -556,12 +556,15 @@ describe('keyboard shortcuts reference', () => {
     expect(groups.find((group) => group.id === 'models')?.note).toContain('non-reasoning models expose only Default');
     expect(all.find((row) => /auto-accept permissions/i.test(row.description))?.keys).toEqual(['⇧⌘A']);
     expect(all.find((row) => /stops? a running turn/i.test(row.description))?.keys).toEqual(['Esc', 'Ctrl+G']);
+    expect(all.find((row) => /Find in the current session transcript/i.test(row.description))?.keys).toEqual(['⌘F']);
+    expect(all.find((row) => /Find next \/ previous match/i.test(row.description))?.keys).toEqual(['⌘G', '⇧⌘G']);
+    expect(all.find((row) => /Quick Open a workspace file/i.test(row.description))?.keys).toEqual(['⌘P']);
   });
 
   it('uses Ctrl/Alt chords and Windows-style labels when not on macOS', () => {
     const groups = shortcutGroups(false);
     const keys = groups.flatMap((group) => group.rows).flatMap((row) => row.keys);
-    for (const expected of ['Ctrl+K', 'Ctrl+Shift+P', 'Ctrl+Shift+D', 'Ctrl+.', 'Ctrl+Shift+.', 'Ctrl+Shift+A', 'Ctrl+=', 'Ctrl+-', 'Ctrl+0', 'Ctrl+G', 'Ctrl+Shift+F', 'Ctrl+B', 'Ctrl+,', 'Ctrl+T', 'Ctrl+N', 'Alt+↑', 'Alt+↓', 'Ctrl+R', 'Ctrl+Enter']) {
+    for (const expected of ['Ctrl+K', 'Ctrl+Shift+P', 'Ctrl+Shift+D', 'Ctrl+.', 'Ctrl+Shift+.', 'Ctrl+Shift+A', 'Ctrl+=', 'Ctrl+-', 'Ctrl+0', 'Ctrl+G', 'Ctrl+Shift+F', 'Ctrl+B', 'Ctrl+,', 'Ctrl+T', 'Ctrl+N', 'Alt+↑', 'Alt+↓', 'Ctrl+R', 'Ctrl+Enter', 'Ctrl+F', 'Ctrl+Shift+G', 'Ctrl+P']) {
       expect(keys, expected).toContain(expected);
     }
     expect(keys.some((key) => /[⌘⇧⌥⌃]/.test(key))).toBe(false);

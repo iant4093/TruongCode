@@ -83,22 +83,28 @@ import {
   disableRemoteTailscale,
   enableRemoteTailscale,
   getRemoteStatus,
+  readWorkspaceFile,
   refreshRemoteTailscale,
   regenerateRemotePin,
   startRemote,
   stopRemote,
   type RemoteStatus,
+  type WorkspaceFileContent,
+  type WorkspaceFileMatch,
 } from './contract';
 import { BrandWordmark } from './components/BrandWordmark';
 import { CommandPalette } from './components/CommandPalette';
 import { Composer } from './components/Composer';
 import { DeleteSessionModal } from './components/DeleteSessionModal';
+import { FileViewer } from './components/FileViewer';
+import { FindBar } from './components/FindBar';
 import { HomeView } from './components/HomeView';
 import { Inspector } from './components/Inspector';
 import { ModelPickerDialog } from './components/ModelPickerDialog';
 import { NoticeBanner } from './components/Notice';
 import { PermissionModal } from './components/PermissionModal';
 import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
+import { QuickOpen } from './components/QuickOpen';
 import { RenameSessionModal } from './components/RenameSessionModal';
 import { SearchView } from './components/SearchView';
 import { SESSION_MENU_ID, SessionMenu } from './components/SessionMenu';
@@ -132,6 +138,8 @@ import { buildDesktopCommands, commandPrefill } from './lib/composer';
 import { sameProjectPath, shellBreadcrumb } from './lib/projects';
 import { adjacentSessionId, sessionTitle } from './lib/sessions';
 import { paletteCommands, type PaletteCommandId } from './lib/palette';
+import { stepFindIndex } from './lib/find';
+import { scanTranscriptFind, type FindOverlayRect } from './lib/findDom';
 import { permissionEffectLabel, permissionLabel, titleModelLabel, type SettingsTabId } from './lib/settings';
 import { permissionActionLabel } from './lib/permission';
 import {
@@ -326,6 +334,20 @@ interface AppState {
   toasts: Toast[];
   followLatest: boolean;
   showJump: boolean;
+  /** T17 in-session find (⌘F): query, active match, total + overlay rectangles. */
+  findOpen: boolean;
+  findQuery: string;
+  findIndex: number;
+  findTotal: number;
+  findRects: FindOverlayRect[];
+  /** T17 Quick Open file picker (⌘P). */
+  quickOpenOpen: boolean;
+  /** T17 read-only workspace file viewer (opened from Quick Open). */
+  fileViewerOpen: boolean;
+  fileViewerPath: string;
+  fileViewerFile: WorkspaceFileContent | null;
+  fileViewerLoading: boolean;
+  fileViewerError: string | null;
 }
 
 const nativeMacTitlebar =
@@ -428,6 +450,17 @@ function initialAppState(): AppState {
     toasts: [],
     followLatest: true,
     showJump: false,
+    findOpen: false,
+    findQuery: '',
+    findIndex: 0,
+    findTotal: 0,
+    findRects: [],
+    quickOpenOpen: false,
+    fileViewerOpen: false,
+    fileViewerPath: '',
+    fileViewerFile: null,
+    fileViewerLoading: false,
+    fileViewerError: null,
   };
 }
 
@@ -481,6 +514,12 @@ export function App() {
   const lastErrorNotifyAtRef = useRef(0);
   const scrollerRef = useRef<HTMLDivElement>(null);
   const scrollContentRef = useRef<HTMLDivElement>(null);
+  // T17 find / Quick Open / file viewer focus + request bookkeeping.
+  const findInputRef = useRef<HTMLInputElement>(null);
+  const findReturnFocusRef = useRef<HTMLElement | null>(null);
+  const quickOpenReturnFocusRef = useRef<HTMLElement | null>(null);
+  const fileViewerReturnFocusRef = useRef<HTMLElement | null>(null);
+  const fileViewerRequestRef = useRef(0);
   const reducedMotionRef = useRef(false);
   const lastTurnCountRef = useRef(0);
   const lastSessionKeyRef = useRef<string | null>(null);
@@ -2276,6 +2315,7 @@ export function App() {
     }
   }
 
+AD
   /**
    * Open the searchable model picker dialog from any view (`/model`, palette,
    * mod+k / mod+', or the composer model button). The dialog is rendered at
@@ -2283,6 +2323,181 @@ export function App() {
    * (no post-mount timing dance) and the previous focus is remembered so
    * dismiss/select can restore it.
    */
+  // --- T17: find, Quick Open, read-only file viewer -------------------------
+
+  /** Restore focus to a remembered element, falling back to the composer. */
+  function restoreShellFocus(anchor: HTMLElement | null) {
+    requestAnimationFrame(() => {
+      if (anchor && anchor.isConnected) {
+        anchor.focus();
+        return;
+      }
+      const fallback = document.querySelector<HTMLElement>(
+        '.composer textarea, .composer-input, .workbench-scroll',
+      );
+      fallback?.focus();
+    });
+  }
+
+  function canUseWorkbenchOverlay(): boolean {
+    const cur = ref.current;
+    return (
+      cur.phase === 'ready' &&
+      cur.view === 'workbench' &&
+      !cur.setupReconfigure &&
+      !cur.paletteOpen &&
+      !cur.renameOpen &&
+      cur.deleteTarget === null &&
+      !cur.workspaceOpen &&
+      cur.pendingSessionId === null &&
+      !cur.resyncing &&
+      !isUpdateInFlight(cur.update.phase) &&
+      currentPermission(cur.board.permissions) === null
+    );
+  }
+
+  function focusFindInput(select = true) {
+    const input = findInputRef.current;
+    if (!input) return;
+    input.focus();
+    if (select) input.select();
+  }
+
+  /** Open the in-session find bar (⌘F / palette). */
+  function openFind() {
+    const cur = ref.current;
+    if (cur.findOpen) {
+      focusFindInput();
+      return;
+    }
+    if (!canUseWorkbenchOverlay() || cur.quickOpenOpen || cur.fileViewerOpen) return;
+    const active = document.activeElement;
+    findReturnFocusRef.current =
+      active instanceof HTMLElement && active !== document.body ? active : null;
+    update((s) => ({
+      ...s,
+      findOpen: true,
+      findQuery: '',
+      findIndex: 0,
+      findTotal: 0,
+      findRects: [],
+      projectMenuAnchor: null,
+      sessionMenu: null,
+    }));
+  }
+
+  /** Close find, clear all query state/highlights and restore prior focus. */
+  function closeFind() {
+    const cur = ref.current;
+    if (!cur.findOpen) return;
+    const anchor = findReturnFocusRef.current;
+    findReturnFocusRef.current = null;
+    update((s) => ({
+      ...s,
+      findOpen: false,
+      findQuery: '',
+      findIndex: 0,
+      findTotal: 0,
+      findRects: [],
+    }));
+    restoreShellFocus(anchor);
+  }
+
+  function handleFindQuery(query: string) {
+    update((s) => (s.findOpen ? { ...s, findQuery: query, findIndex: 0 } : s));
+  }
+
+  function stepFind(delta: 1 | -1) {
+    const cur = ref.current;
+    if (!cur.findOpen || cur.findTotal <= 0) return;
+    const next = stepFindIndex(cur.findIndex, cur.findTotal, delta);
+    if (next < 0) return;
+    update((s) => (s.findOpen ? { ...s, findIndex: next } : s));
+  }
+
+  /** Open the Quick Open modal (⌘P / palette). */
+  function openQuickOpen() {
+    const cur = ref.current;
+    if (cur.quickOpenOpen) return;
+    if (!canUseWorkbenchOverlay() || cur.findOpen || cur.fileViewerOpen) return;
+    const active = document.activeElement;
+    quickOpenReturnFocusRef.current =
+      active instanceof HTMLElement && active !== document.body ? active : null;
+    update((s) => ({
+      ...s,
+      quickOpenOpen: true,
+      projectMenuAnchor: null,
+      sessionMenu: null,
+    }));
+  }
+
+  function closeQuickOpen(restoreFocus = true) {
+    if (!ref.current.quickOpenOpen) return;
+    const anchor = quickOpenReturnFocusRef.current;
+    quickOpenReturnFocusRef.current = null;
+    update((s) => ({ ...s, quickOpenOpen: false }));
+    if (restoreFocus) restoreShellFocus(anchor);
+  }
+
+  async function loadFileViewer(path: string) {
+    const token = ++fileViewerRequestRef.current;
+    update((s) => ({
+      ...s,
+      fileViewerOpen: true,
+      fileViewerPath: path,
+      fileViewerLoading: true,
+      fileViewerError: null,
+      fileViewerFile: null,
+    }));
+    try {
+      const file = await readWorkspaceFile(path);
+      if (token !== fileViewerRequestRef.current) return;
+      update((s) => ({
+        ...s,
+        fileViewerLoading: false,
+        fileViewerFile: file,
+        fileViewerError: null,
+      }));
+    } catch (reason) {
+      if (token !== fileViewerRequestRef.current) return;
+      update((s) => ({
+        ...s,
+        fileViewerLoading: false,
+        fileViewerFile: null,
+        fileViewerError: describeError(reason),
+      }));
+    }
+  }
+
+  /** Pick a Quick Open result: close the picker and open the read-only viewer. */
+  function handleQuickOpenChoose(match: WorkspaceFileMatch) {
+    const prior = quickOpenReturnFocusRef.current;
+    quickOpenReturnFocusRef.current = null;
+    fileViewerReturnFocusRef.current = prior;
+    update((s) => ({ ...s, quickOpenOpen: false }));
+    void loadFileViewer(match.path);
+  }
+
+  function retryFileViewer() {
+    if (ref.current.fileViewerPath.length > 0) void loadFileViewer(ref.current.fileViewerPath);
+  }
+
+  function closeFileViewer() {
+    if (!ref.current.fileViewerOpen) return;
+    fileViewerRequestRef.current += 1;
+    const anchor = fileViewerReturnFocusRef.current;
+    fileViewerReturnFocusRef.current = null;
+    update((s) => ({
+      ...s,
+      fileViewerOpen: false,
+      fileViewerPath: '',
+      fileViewerFile: null,
+      fileViewerLoading: false,
+      fileViewerError: null,
+    }));
+    restoreShellFocus(anchor);
+  }
+
   function openModelPicker() {
     const cur = ref.current;
     if (cur.modelPickerOpen) return;
@@ -2349,8 +2564,27 @@ export function App() {
 
   function runPaletteCommand(id: PaletteCommandId) {
     const cur = ref.current;
+    const paletteAnchor = paletteReturnFocusRef.current;
+    paletteReturnFocusRef.current = null;
     closePalette(false);
     switch (id) {
+      case 'find-in-session': {
+        findReturnFocusRef.current = paletteAnchor;
+        update((s) => ({
+          ...s,
+          findOpen: true,
+          findQuery: '',
+          findIndex: 0,
+          findTotal: 0,
+          findRects: [],
+        }));
+        return;
+      }
+      case 'open-file': {
+        quickOpenReturnFocusRef.current = paletteAnchor;
+        update((s) => ({ ...s, quickOpenOpen: true }));
+        return;
+      }
       case 'new-session':
         if (cur.pendingSessionId !== null || cur.resyncing) {
           pushToast('info', 'Another session change is in progress; try again in a moment.');
@@ -3140,6 +3374,7 @@ export function App() {
       }
       return;
     }
+AD
     // The model picker is modal too: its search field/dialog owns arrows,
     // Enter, Tab and Esc; the fallback Esc below still closes it if focus
     // somehow left the dialog. No shell shortcut fires behind it.
@@ -3150,6 +3385,49 @@ export function App() {
       }
       return;
     }
+
+    // T17: Quick Open and the read-only file viewer are modal overlays; their
+    // own capture handlers own Esc/Tab/arrows/Enter, so no shell shortcut may
+    // fire behind them.
+    if (cur.quickOpenOpen || cur.fileViewerOpen) return;
+
+    // T17 in-session find: while the find bar is open it owns Esc (close before
+    // it can stop a turn), mod+f (re-focus/select the query), and mod+g /
+    // shift+mod+g (next / previous match, wrapping). Ctrl+G outside find stays
+    // OpenCode's prompt.stop below. While typing inside the find bar, other
+    // shell shortcuts are suppressed (normal text editing keys still work).
+    if (cur.findOpen) {
+      const inFindBar =
+        event.target instanceof Element && event.target.closest('.find-bar') !== null;
+      if (mod && key === 'f' && !event.shiftKey && !event.altKey) {
+        event.preventDefault();
+        focusFindInput();
+        return;
+      }
+      if (event.key === 'Escape' && !mod && !event.altKey && !event.shiftKey) {
+        event.preventDefault();
+        closeFind();
+        return;
+      }
+      if (mod && key === 'g' && !event.altKey) {
+        event.preventDefault();
+        stepFind(event.shiftKey ? -1 : 1);
+        return;
+      }
+      if (
+        inFindBar &&
+        mod &&
+        key !== 'a' &&
+        key !== 'c' &&
+        key !== 'v' &&
+        key !== 'x' &&
+        key !== 'z'
+      ) {
+        event.preventDefault();
+        return;
+      }
+    }
+
     // Permission/workspace/rename/delete dialogs own their Escape/Tab handling.
     if (cur.renameOpen || cur.deleteTarget !== null) return;
 
@@ -3309,6 +3587,23 @@ export function App() {
       return;
     }
 
+    // T17: mod+f in-session find (mod+shift+f above remains global session
+    // search); mod+p Quick Open (mod+shift+p above remains the palette).
+    if (key === 'f' && !event.shiftKey) {
+      if (cur.view === 'workbench' && cur.phase === 'ready' && !cur.setupReconfigure) {
+        event.preventDefault();
+        openFind();
+      }
+      return;
+    }
+    if (key === 'p' && !event.shiftKey) {
+      if (cur.view === 'workbench' && cur.phase === 'ready' && !cur.setupReconfigure) {
+        event.preventDefault();
+        openQuickOpen();
+      }
+      return;
+    }
+
     switch (key) {
       case 'k':
       case "'": {
@@ -3456,7 +3751,9 @@ export function App() {
     permissionRequest !== null ||
     state.workspaceOpen ||
     state.paletteOpen ||
+AD
     state.modelPickerOpen ||
+    state.quickOpenOpen ||
     state.renameOpen ||
     state.deleteTarget !== null;
   const updateBusy = isUpdateInFlight(state.update.phase);
@@ -3517,6 +3814,107 @@ export function App() {
   // the previous per-render walk over every turn/block/tool (~0.2 ms at 1,000
   // turns on every render); the effect re-runs on the same transcript changes.
   const contentRevision = turns;
+
+  // T17: when find opens, focus (and select on mod+f) the compact input.
+  useEffect(() => {
+    if (state.findOpen) {
+      findInputRef.current?.focus();
+    }
+  }, [state.findOpen]);
+
+  // Rescan transcript matches whenever the query, transcript, session layout or
+  // panel width changes. Scanning is non-destructive (Range rects only), so
+  // React/markdown/code rendering is never mutated.
+  useEffect(() => {
+    if (!state.findOpen) return;
+    const content = scrollContentRef.current;
+    const scroller = scrollerRef.current;
+    if (!content || !scroller) {
+      update((s) =>
+        s.findTotal === 0 && s.findRects.length === 0 ? s : { ...s, findTotal: 0, findRects: [] },
+      );
+      return;
+    }
+    const scan = scanTranscriptFind(content, scroller, state.findQuery);
+    update((s) => {
+      if (!s.findOpen) return s;
+      const nextIndex = scan.total === 0 ? 0 : Math.min(Math.max(0, s.findIndex), scan.total - 1);
+      return { ...s, findTotal: scan.total, findRects: scan.rects, findIndex: nextIndex };
+    });
+  }, [
+    state.findOpen,
+    state.findQuery,
+    state.board.activeSessionId,
+    state.inspectorOpen,
+    state.preferences.zoom,
+    contentRevision,
+  ]);
+
+  // Keep highlights aligned on window resize / panel reflow (inspector,
+  // sidebar narrow mode) without rescanning on every scroll tick.
+  useEffect(() => {
+    if (!state.findOpen) return;
+    let frame = 0;
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(rescan);
+    function rescan() {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const content = scrollContentRef.current;
+        const scroller = scrollerRef.current;
+        if (!content || !scroller) return;
+        const scan = scanTranscriptFind(content, scroller, ref.current.findQuery);
+        update((s) =>
+          s.findOpen
+            ? {
+                ...s,
+                findTotal: scan.total,
+                findRects: scan.rects,
+                findIndex:
+                  scan.total === 0 ? 0 : Math.min(Math.max(0, s.findIndex), scan.total - 1),
+              }
+            : s,
+        );
+      });
+    }
+    if (observer && scrollerRef.current) observer.observe(scrollerRef.current);
+    window.addEventListener('resize', rescan);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', rescan);
+      cancelAnimationFrame(frame);
+    };
+  }, [state.findOpen]);
+
+  // Bring the active match into view (centered in the transcript scroller).
+  useEffect(() => {
+    if (!state.findOpen || state.findTotal === 0 || state.findQuery.trim().length === 0) return;
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    const current = state.findRects.find((rect) => rect.index === state.findIndex);
+    if (!current) return;
+    const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    const target = Math.min(
+      max,
+      Math.max(0, current.top + current.height / 2 - scroller.clientHeight / 2),
+    );
+    const reduce =
+      state.preferences.reduceMotion === 'on' ||
+      (state.preferences.reduceMotion === 'system' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    try {
+      scroller.scrollTo({ top: target, behavior: reduce ? 'auto' : 'smooth' });
+    } catch {
+      scroller.scrollTop = target;
+    }
+  }, [
+    state.findOpen,
+    state.findIndex,
+    state.findTotal,
+    state.findRects,
+    state.findQuery,
+    state.preferences.reduceMotion,
+  ]);
 
   // Only meaningful status is rendered in the top bar: an idle session has no
   // status badge at all (the OpenCode-style quiet default).
@@ -4098,6 +4496,18 @@ export function App() {
 
           {emptyThread ? (
             <section className="new-thread-stage" aria-label="New thread">
+              {state.findOpen && (
+                <FindBar
+                  query={state.findQuery}
+                  current={state.findIndex}
+                  total={state.findTotal}
+                  inputRef={findInputRef}
+                  onQueryChange={handleFindQuery}
+                  onNext={() => stepFind(1)}
+                  onPrevious={() => stepFind(-1)}
+                  onClose={closeFind}
+                />
+              )}
               <div className="new-thread-inner">
                 <BrandWordmark />
                 {composerDock}
@@ -4110,6 +4520,18 @@ export function App() {
             <>
               {sessionHeader}
               <div className="workbench-scroll-wrap">
+                {state.findOpen && (
+                  <FindBar
+                    query={state.findQuery}
+                    current={state.findIndex}
+                    total={state.findTotal}
+                    inputRef={findInputRef}
+                    onQueryChange={handleFindQuery}
+                    onNext={() => stepFind(1)}
+                    onPrevious={() => stepFind(-1)}
+                    onClose={closeFind}
+                  />
+                )}
                 <div
                   ref={scrollerRef}
                   className="workbench-scroll"
@@ -4131,6 +4553,24 @@ export function App() {
                     </div>
                     {ledgerNotices}
                   </div>
+                  {state.findOpen && state.findRects.length > 0 && (
+                    <div className="find-overlay" data-find-overlay aria-hidden="true">
+                      {state.findRects.map((rect, index) => (
+                        <span
+                          key={`${rect.index}-${index}`}
+                          className={`find-match${rect.index === state.findIndex ? ' is-current' : ''}`}
+                          data-find-match={rect.index}
+                          data-find-current={rect.index === state.findIndex ? 'true' : undefined}
+                          style={{
+                            left: `${rect.left}px`,
+                            top: `${rect.top}px`,
+                            width: `${rect.width}px`,
+                            height: `${rect.height}px`,
+                          }}
+                        />
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {state.showJump && (
@@ -4257,6 +4697,16 @@ export function App() {
             </div>
           )}
           {body}
+          {state.fileViewerOpen && (
+            <FileViewer
+              path={state.fileViewerPath}
+              file={state.fileViewerFile}
+              loading={state.fileViewerLoading}
+              error={state.fileViewerError}
+              onClose={closeFileViewer}
+              onRetry={retryFileViewer}
+            />
+          )}
         </main>
       </div>
 
@@ -4313,6 +4763,13 @@ export function App() {
           error={state.deleteError}
           onCancel={closeDeleteModal}
           onConfirm={() => void confirmDeleteSession()}
+        />
+      )}
+
+      {state.quickOpenOpen && state.phase === 'ready' && !state.setupReconfigure && (
+        <QuickOpen
+          onDismiss={() => closeQuickOpen(true)}
+          onChoose={handleQuickOpenChoose}
         />
       )}
 
