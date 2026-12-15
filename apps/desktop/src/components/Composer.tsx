@@ -18,7 +18,7 @@ import {
   useState,
 } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
-import { ChevronsUpDown, FileText, Folder, Plus, Send, Square, Terminal } from 'lucide-react';
+import { ArrowUp, ChevronsUpDown, FileText, Folder, Plus, Square, Terminal } from 'lucide-react';
 import {
   pickWorkspaceFile,
   workspaceRelativePath,
@@ -43,15 +43,10 @@ import { modelDisplayLabel, modelOptions, workspaceBasename } from '../lib/view'
 import { Dropdown } from './Dropdown';
 import { PLUS_MENU_ID, PlusMenu, type PlusMenuAction } from './PlusMenu';
 import { PROJECT_MENU_ID } from './ProjectMenu';
-import { SegmentedControl, Spinner } from './ui';
+import { Spinner } from './ui';
 
 const MIN_HEIGHT = 46;
 const MAX_HEIGHT = 192;
-
-const MODE_OPTIONS = [
-  ['build', 'Build'],
-  ['plan', 'Plan'],
-] as const;
 
 type PopupItem =
   | { kind: 'command'; command: ComposerCommand }
@@ -69,8 +64,6 @@ function ComposerImpl({
   commands,
   files,
   mode,
-  modePending,
-  onMode,
   modelId,
   models,
   modelBusy,
@@ -89,6 +82,7 @@ function ComposerImpl({
   onAttachError,
   onSend,
   onCancel,
+  showProjectRow = false,
 }: {
   value: string;
   onChange: (next: string) => void;
@@ -134,6 +128,8 @@ function ComposerImpl({
   onAttachError: (message: string) => void;
   onSend: () => void;
   onCancel: () => void;
+  /** Show the OpenCode project/path row under the composer (new-thread drafts only). */
+  showProjectRow?: boolean;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
@@ -539,15 +535,14 @@ function ComposerImpl({
               >
                 Read-only
               </span>
-            ) : (
-              <SegmentedControl
-                label="Agent mode"
-                value={mode === 'plan' ? 'plan' : 'build'}
-                options={MODE_OPTIONS}
-                disabled={modePending || locked}
-                onChange={(next) => onMode(next)}
-              />
-            )}
+            ) : mode === 'plan' ? (
+              <span
+                className="composer-plan-indicator"
+                title="Plan mode is active (read-only). Switch modes from the command palette or /build."
+              >
+                Plan
+              </span>
+            ) : null}
             <Dropdown
               label="Model"
               className="composer-model-dropdown"
@@ -587,66 +582,70 @@ function ComposerImpl({
                 className="button button-danger-quiet composer-stop"
                 onClick={onCancel}
                 disabled={cancelling}
+                aria-label={cancelling ? 'Stopping…' : 'Stop'}
                 title="Stop the active turn"
               >
                 {cancelling ? (
                   <Spinner size={13} />
                 ) : (
-                  <Square size={11} fill="currentColor" aria-hidden="true" />
+                  <Square size={10} fill="currentColor" aria-hidden="true" />
                 )}
-                {cancelling ? 'Stopping…' : 'Stop'}
               </button>
             ) : (
               <button
                 type="submit"
                 className="button button-primary composer-send"
                 disabled={!canSend || locked}
+                aria-label="Send prompt"
                 title="Send · Enter"
               >
-                <Send size={13} aria-hidden="true" />
-                Send
+                <ArrowUp size={16} strokeWidth={2.2} aria-hidden="true" />
               </button>
             )}
           </div>
         </div>
       </form>
-      <div className="composer-meta">
-        <div className="composer-project">
-          <button
-            type="button"
-            className="project-switcher composer-project-switcher"
-            aria-haspopup="menu"
-            aria-expanded={projectMenuOpen}
-            aria-controls={projectMenuOpen ? PROJECT_MENU_ID : undefined}
-            aria-label={`Switch project. Current project: ${projectName}`}
-            title={workspacePath || 'No workspace'}
-            disabled={projectDisabled || workspacePath.trim().length === 0}
-            onClick={(event) => onOpenProjectMenu(event.currentTarget)}
-          >
-            <Folder size={13} strokeWidth={1.7} aria-hidden="true" />
-            <span className="project-switcher-name">{projectName}</span>
-            <ChevronsUpDown size={12} aria-hidden="true" />
-          </button>
-          <span
-            className="composer-workspace-path mono"
-            title={workspacePath || 'No workspace'}
-          >
-            {workspacePath || 'No workspace'}
-          </span>
+      {(showProjectRow || busy || locked) && (
+        <div className={`composer-meta${showProjectRow ? '' : ' is-status-only'}`}>
+          {showProjectRow && (
+            <div className="composer-project">
+              <button
+                type="button"
+                className="project-switcher composer-project-switcher"
+                aria-haspopup="menu"
+                aria-expanded={projectMenuOpen}
+                aria-controls={projectMenuOpen ? PROJECT_MENU_ID : undefined}
+                aria-label={`Switch project. Current project: ${projectName}`}
+                title={workspacePath || 'No workspace'}
+                disabled={projectDisabled || workspacePath.trim().length === 0}
+                onClick={(event) => onOpenProjectMenu(event.currentTarget)}
+              >
+                <Folder size={13} strokeWidth={1.7} aria-hidden="true" />
+                <span className="project-switcher-name">{projectName}</span>
+                <ChevronsUpDown size={12} aria-hidden="true" />
+              </button>
+              <span
+                className="composer-workspace-path mono"
+                title={workspacePath || 'No workspace'}
+              >
+                {workspacePath || 'No workspace'}
+              </span>
+            </div>
+          )}
+          {(busy || locked) && (
+            <span className="composer-status" role="status" aria-live="polite">
+              {busy ? (
+                <>
+                  <span className="pulse-dot" aria-hidden="true" />
+                  {statusText || 'Working…'}
+                </>
+              ) : (
+                'Refreshing workspace state…'
+              )}
+            </span>
+          )}
         </div>
-        {(busy || locked) && (
-          <span className="composer-status" role="status" aria-live="polite">
-            {busy ? (
-              <>
-                <span className="pulse-dot" aria-hidden="true" />
-                {statusText || 'Working…'}
-              </>
-            ) : (
-              'Refreshing workspace state…'
-            )}
-          </span>
-        )}
-      </div>
+      )}
     </div>
   );
 }

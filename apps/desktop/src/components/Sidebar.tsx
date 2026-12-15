@@ -1,12 +1,10 @@
-// Template Codex Dark sidebar, OpenCode-style navigation: brand, primary nav
-// (Home · Search sessions · New session with shortcut hints + active states),
-// a compact current-project switcher, a scrollable single-line session list
-// (subagent children nested) for the current workspace, and a quiet Settings +
-// version footer. The inline session-search field is gone: global search lives
-// in the dedicated Search sessions view (mod+shift+f).
-//
-// Row metadata (mode/time) lives in the row tooltip rather than a second line.
-// macOS gets a drag spacer for the overlay titlebar.
+// Brandless OpenCode-style sidebar (T8): no brand header, no Settings/version
+// footer. Top nav is Home (⌘B), Search sessions (no hint) and New session
+// (⌘T); below a quiet current-project switcher and a single-line "Session"
+// list with hover-revealed ⋯ actions. Settings moved to Home's Projects column
+// (plus ⌘, and the command palette); onboarding/loading keep their own links.
+// Row metadata lives in the row tooltip; macOS gets an overlay-titlebar drag
+// spacer at the top.
 import { memo, useMemo } from 'react';
 import {
   ChevronsUpDown,
@@ -18,7 +16,6 @@ import {
   MoreHorizontal,
   Plus,
   Search,
-  Settings as SettingsIcon,
 } from 'lucide-react';
 import type { SessionDto } from '../contract';
 import { layoutSessions, sessionTitle } from '../lib/sessions';
@@ -28,7 +25,6 @@ import {
   workspaceBasename,
   type AppView,
 } from '../lib/view';
-import { versionLabel } from '../lib/update';
 import { isTauri } from '../lib/tauri';
 import { PROJECT_MENU_ID } from './ProjectMenu';
 import { SESSION_MENU_ID } from './SessionMenu';
@@ -49,7 +45,6 @@ function SidebarImpl({
   pendingSessionId,
   resyncing,
   locked,
-  appVersion,
   projectMenuOpen,
   projectDisabled,
   onOpenHome,
@@ -57,7 +52,6 @@ function SidebarImpl({
   onNewSession,
   onSelectSession,
   onOpenProjectMenu,
-  onOpenSettings,
   sessionMenuId,
   onOpenSessionMenu,
 }: {
@@ -70,7 +64,10 @@ function SidebarImpl({
   resyncing: boolean;
   /** True while an update is installing; navigation/conflicting actions lock. */
   locked: boolean;
-  appVersion: string | null;
+  /** Kept for shell compatibility; version now lives in Settings' subtitle. */
+  appVersion?: string | null;
+  /** Kept for shell compatibility; Settings now lives in Home (⌘, / palette). */
+  onOpenSettings?: () => void;
   /** True while the shared recent-project menu is open. */
   projectMenuOpen: boolean;
   /** True while sync/switch/update state blocks switching projects. */
@@ -83,7 +80,6 @@ function SidebarImpl({
   onSelectSession: (sessionId: string) => void;
   /** Open the shared recent-project menu anchored to the sidebar switcher. */
   onOpenProjectMenu: (anchor: HTMLElement) => void;
-  onOpenSettings: () => void;
   /** Session whose row action menu is open (null when closed). */
   sessionMenuId: string | null;
   /** Open the row action menu (Rename / Fork / Delete) anchored to its ⋯ button. */
@@ -92,7 +88,6 @@ function SidebarImpl({
   const rows = useMemo(() => layoutSessions(sessions), [sessions]);
   const pending = pendingSessionId !== null || resyncing;
   const ready = phase === 'ready';
-  const versionText = versionLabel(appVersion);
   const projectName = workspaceBasename(workspacePath);
   const canSwitchProject = ready && !projectDisabled && workspacePath.trim().length > 0;
 
@@ -101,11 +96,6 @@ function SidebarImpl({
       {isTauri() && nativeMacTitlebar && (
         <div className="sidebar-titlebar" data-tauri-drag-region />
       )}
-      <div className="app-brand" data-tauri-drag-region>
-        <img src="/app-icon.png" width={23} height={23} alt="" />
-        <span>TruongCode</span>
-      </div>
-
       <nav aria-label="Primary navigation" className="sidebar-nav">
         <div className="sidebar-primary-nav" role="group" aria-label="Views">
           <button
@@ -127,12 +117,11 @@ function SidebarImpl({
             aria-current={view === 'search' ? 'page' : undefined}
             aria-keyshortcuts="Meta+Shift+F Control+Shift+F"
             disabled={!ready || locked}
-            title={`Search sessions (${hints.search})`}
+            title="Search sessions"
             onClick={onOpenSearch}
           >
             <Search size={16} strokeWidth={1.7} aria-hidden="true" />
             <span>Search sessions</span>
-            <span className="nav-item-aside">{hints.search}</span>
           </button>
           <button
             type="button"
@@ -166,6 +155,9 @@ function SidebarImpl({
           </button>
         )}
 
+        <div className="session-section-label" aria-hidden={rows.length === 0 ? 'true' : undefined}>
+          Session
+        </div>
         <div className="session-list" aria-label="Current project sessions">
           {rows.length === 0 ? (
             <p className="sidebar-empty">
@@ -177,7 +169,7 @@ function SidebarImpl({
             </p>
           ) : (
             rows.map((row) => {
-              const active = row.session.id === activeSessionId;
+              const active = view === 'workbench' && row.session.id === activeSessionId;
               const loading = row.session.id === pendingSessionId;
               const title = sessionTitle(row.session);
               const menuOpen = sessionMenuId === row.session.id;
@@ -227,22 +219,6 @@ function SidebarImpl({
               );
             })
           )}
-        </div>
-
-        <div className="sidebar-footer">
-          <button
-            type="button"
-            className={`nav-item${view === 'settings' ? ' is-active' : ''}`}
-            aria-current={view === 'settings' ? 'page' : undefined}
-            aria-keyshortcuts="Meta+, Control+,"
-            disabled={locked && view !== 'settings'}
-            title={`Settings (${hints.settings})`}
-            onClick={onOpenSettings}
-          >
-            <SettingsIcon size={16} strokeWidth={1.6} aria-hidden="true" />
-            <span>Settings</span>
-            {versionText && <span className="nav-item-aside">{versionText}</span>}
-          </button>
         </div>
       </nav>
     </aside>

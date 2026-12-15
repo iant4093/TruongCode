@@ -1,11 +1,19 @@
-// Tabbed Settings (T6.3): General (Updates, Workspace, Model & provider),
-// Permissions (global Allow/Ask/Deny editor applied live), MCP servers
-// (read-only global list) and Keyboard shortcuts (read-only reference), in the
-// clean TruongTemplate Codex Dark card/tab language. Reachable in
-// loading/setup/ready so updates stay available before the runtime is ready.
+// Tabbed Settings (T6.3) in an OpenCode-style vertical layout (T8): inside the
+// rounded main panel, a quiet left rail holds "← Back to workbench" and the
+// vertical General / Permissions / MCP servers / Keyboard shortcuts tabs; the
+// right column keeps the Settings heading + version and the existing cards and
+// panels. Reachable in loading/setup/ready so updates stay available early.
 import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { ArrowLeft, FolderOpen, KeyRound } from 'lucide-react';
+import {
+  ArrowLeft,
+  FolderOpen,
+  KeyRound,
+  Keyboard,
+  Plug,
+  ShieldCheck,
+  SlidersHorizontal,
+} from 'lucide-react';
 import type { PermissionEffect, SettingsOverview } from '../contract';
 import type { WorkbenchState } from '../lib/workbench';
 import type { UpdateState } from '../lib/update';
@@ -20,7 +28,14 @@ import {
   ShortcutsPanel,
 } from './SettingsPanels';
 import { UpdateSettingsCard } from './UpdateSettingsCard';
-import { Badge, SectionTitle, ViewHeader } from './ui';
+import { Badge, SectionTitle } from './ui';
+
+const SETTINGS_TAB_ICONS = {
+  general: SlidersHorizontal,
+  permissions: ShieldCheck,
+  mcp: Plug,
+  shortcuts: Keyboard,
+} as const;
 
 export function SettingsView({
   appVersion,
@@ -87,8 +102,11 @@ export function SettingsView({
 
   function handleTabKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>, index: number) {
     let next = -1;
-    if (event.key === 'ArrowRight') next = (index + 1) % SETTINGS_TABS.length;
-    else if (event.key === 'ArrowLeft') next = (index - 1 + SETTINGS_TABS.length) % SETTINGS_TABS.length;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      next = (index + 1) % SETTINGS_TABS.length;
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      next = (index - 1 + SETTINGS_TABS.length) % SETTINGS_TABS.length;
+    }
     else if (event.key === 'Home') next = 0;
     else if (event.key === 'End') next = SETTINGS_TABS.length - 1;
     if (next < 0) return;
@@ -98,52 +116,62 @@ export function SettingsView({
   }
 
   return (
-    <div className="settings-view" ref={rootRef}>
-      <ViewHeader
-        title="Settings"
-        subtitle={current ? `TruongCode ${current}` : 'TruongCode desktop'}
-        actions={
-          <button
-            type="button"
-            className="button button-quiet"
-            onClick={onBack}
-            disabled={inFlight}
-            title={
-              inFlight
-                ? 'An update is installing — the app will relaunch when it finishes'
-                : 'Back to the workbench'
-            }
-          >
-            <ArrowLeft size={14} aria-hidden="true" />
-            Back to workbench
-          </button>
-        }
-      />
+    <div className="settings-view settings-layout" ref={rootRef}>
+      <aside className="settings-nav" aria-label="Settings navigation">
+        <button
+          type="button"
+          className="settings-back-link"
+          onClick={onBack}
+          disabled={inFlight}
+          title={
+            inFlight
+              ? 'An update is installing — the app will relaunch when it finishes'
+              : 'Back to the workbench'
+          }
+        >
+          <ArrowLeft size={14} aria-hidden="true" />
+          Back to workbench
+        </button>
+        <div
+          className="settings-tabs"
+          role="tablist"
+          aria-label="Settings sections"
+          aria-orientation="vertical"
+        >
+          {SETTINGS_TABS.map((tab, index) => {
+            const selected = tab.id === activeTab;
+            const Icon = SETTINGS_TAB_ICONS[tab.id];
+            return (
+              <button
+                key={tab.id}
+                ref={(node) => {
+                  tabRefs.current[index] = node;
+                }}
+                type="button"
+                role="tab"
+                id={`settings-tab-${tab.id}`}
+                aria-selected={selected}
+                aria-controls={`settings-panel-${tab.id}`}
+                tabIndex={selected ? 0 : -1}
+                className={`settings-tab${selected ? ' is-active' : ''}`}
+                onClick={() => selectTab(tab.id)}
+                onKeyDown={(event) => handleTabKeyDown(event, index)}
+              >
+                <Icon size={15} strokeWidth={1.7} aria-hidden="true" />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </aside>
 
-      <div className="settings-tabs" role="tablist" aria-label="Settings sections">
-        {SETTINGS_TABS.map((tab, index) => {
-          const selected = tab.id === activeTab;
-          return (
-            <button
-              key={tab.id}
-              ref={(node) => {
-                tabRefs.current[index] = node;
-              }}
-              type="button"
-              role="tab"
-              id={`settings-tab-${tab.id}`}
-              aria-selected={selected}
-              aria-controls={`settings-panel-${tab.id}`}
-              tabIndex={selected ? 0 : -1}
-              className={`settings-tab${selected ? ' is-active' : ''}`}
-              onClick={() => selectTab(tab.id)}
-              onKeyDown={(event) => handleTabKeyDown(event, index)}
-            >
-              {tab.label}
-            </button>
-          );
-        })}
-      </div>
+      <div className="settings-main">
+        <header className="settings-heading">
+          <h2>Settings</h2>
+          <p className="settings-subtitle">
+            {current ? `TruongCode ${current}` : 'TruongCode desktop'}
+          </p>
+        </header>
 
       <div
         className="settings-tab-panel"
@@ -303,6 +331,7 @@ export function SettingsView({
         )}
 
         {activeTab === 'shortcuts' && <ShortcutsPanel />}
+        </div>
       </div>
     </div>
   );
