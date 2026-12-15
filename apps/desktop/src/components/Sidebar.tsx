@@ -190,7 +190,7 @@ function SidebarImpl({
           {rows.length === 0 ? (
             <p className="sidebar-empty">
               {ready
-                ? 'No sessions yet. Send a prompt to start the first thread.'
+                ? 'No sessions yet.'
                 : phase === 'setup'
                   ? 'No sessions yet.'
                   : 'Reading sessions…'}
