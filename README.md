@@ -44,8 +44,8 @@ The desktop studio in the shared **Codex Dark** theme — neutral-gray surfaces,
       <p align="center"><sub><b>Start a Thread</b> · template empty state with prompt suggestions that fill the composer</sub></p>
     </td>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/setup-required.webp" width="100%" alt="TruongCode setup view with an actionable runtime error, workspace path field and retry button inside the regular desktop shell">
-      <p align="center"><sub><b>Actionable Setup</b> · clear missing-key guidance, workspace picker and in-place retry</sub></p>
+      <img src="docs/screenshots/onboarding.webp" width="100%" alt="TruongCode guided onboarding showing the Connect Anthropic step with an API key field, model selector, workspace folder picker and Start using TruongCode button inside the regular desktop shell">
+      <p align="center"><sub><b>Guided Onboarding</b> · pick a provider, paste a key, choose a model and folder, start in one click</sub></p>
     </td>
   </tr>
   <tr>
@@ -101,12 +101,13 @@ The desktop studio in the shared **Codex Dark** theme — neutral-gray surfaces,
 **Desktop studio — Tauri 2 + React 19 + TruongTemplate Codex Dark**
 
 - Shared Codex Dark studio shell from the TruongTemplate `theme.css`: 208px sidebar, 51px workspace header, neutral-gray surface ladder, monochrome primary actions and quiet semantic status pills; native macOS overlay titlebar with traffic lights and frameless Windows with 46×32 caption buttons; responsive down to the 960×640 minimum window (window minimum 940×620)
+- Guided first-run onboarding inside the shared shell: choose **Anthropic (Claude)** or **OpenAI (GPT)** from template `.selectable-card` providers (quiet **Recommended** / **Key detected** badges), then connect in one card — password field with show/hide and a **Get an API key** console link (or a detected environment / saved key with optional **Change key**), a model dropdown preselected to the recommended (or already configured) model, and an editable workspace prefilled with the default folder plus a native **Browse folder…** picker. **Start using TruongCode** saves the key and global config and opens the workbench with no config files, terminal commands or restart; failures stay inline with fields preserved, and unusual startup errors live in collapsed technical details with a readable fallback card and Retry
 - Session sidebar with New session, scrollable session history (subagent children nested), and a bottom workspace/runtime status card; Settings view reachable while loading, in setup and when ready
 - Workbench transcript: streaming Markdown via `marked` + DOMPurify allowlist, lazy Shiki highlighting with copy buttons, reasoning disclosure, compaction notices, grouped tool rows with status/duration and expandable previews, per-turn notices and usage
 - Slide-over inspector drawer: selected tool status, duration and target, arguments, output/error and unified diff with add/remove line tints; working plan progress, LSP diagnostics and workspace warnings
-- Permission alertdialog (allow once / always allow / deny, focus-trapped, `y`/`a`/`n`/`Esc`), session switching, new session, Build/Plan segmented control, model dropdown, undo, workspace dialog and an actionable setup-required view with in-place retry
-- Thin invoke commands (`send_prompt`, `cancel_turn`, `reply_permission`, `switch_mode`, `list_sessions`, `undo_snapshot` and bootstrap/session/model/workspace helpers) with all business logic in the in-process Rust `AppRuntime`; AgentEvents forwarded on the `agent-event` channel — zero sidecar
-- In-app updates from signed GitHub Releases in Settings: update feed check, release notes, inline restart confirmation, throttled download progress, signature-verified install and Dock-safe relaunch; external links go through the shell plugin with `shell:allow-open` scoped to the Releases URL, and raw `updater`/`process` permissions stay out of the WebView
+- Permission alertdialog (allow once / always allow / deny, focus-trapped, `y`/`a`/`n`/`Esc`), session switching, new session, Build/Plan segmented control, model dropdown, undo, and a workspace dialog with a native folder picker
+- Thin invoke commands (`send_prompt`, `cancel_turn`, `reply_permission`, `switch_mode`, `list_sessions`, `undo_snapshot`, `get_setup_info`, `complete_setup` and bootstrap/session/model/workspace helpers) with all business logic in the in-process Rust `AppRuntime`; AgentEvents forwarded on the `agent-event` channel — zero sidecar
+- In-app updates from signed GitHub Releases in Settings: update feed check, release notes, inline restart confirmation, throttled download progress, signature-verified install and Dock-safe relaunch; external links go through the shell plugin with `shell:allow-open` scoped to the Releases URL plus the Anthropic and OpenAI API-key consoles (never raw `updater`/`process` permissions), and native folder selection goes through `tauri-plugin-dialog` with only `dialog:allow-open` granted
 
 ## Install
 
@@ -117,7 +118,7 @@ Grab the latest installer from [GitHub Releases](https://github.com/iant4093/Tru
 
 The macOS app is ad-hoc signed, not Apple-notarized: on first launch, right-click TruongCode → **Open** (or allow it under **System Settings → Privacy & Security → Open Anyway**). The Windows installer is not Authenticode-signed, so SmartScreen may ask you to confirm via **More info → Run anyway**. Every release ships `SHA256SUMS`, and the desktop app can check the signed release feed and install later releases in place.
 
-**Desktop first run.** The workbench shares the CLI's config and auth. Give it a provider key — easiest with `opencode-rs auth set anthropic` (or set `ANTHROPIC_API_KEY` when launching from a shell) — and a default model in the workspace's `opencode.toml` (`default_model = "claude-sonnet-4-5"`) or in `~/.config/opencode-rs/config.toml`. If something is missing, the setup view names it and retries in place without restarting.
+**Desktop first run.** Launching TruongCode opens a guided two-step setup inside the regular desktop shell: choose **Anthropic (Claude)** or **OpenAI (GPT)**, paste an API key (or reuse one already present in `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` or saved in `~/.local/share/opencode-rs/auth.toml`), pick a model and a workspace folder with the native **Browse folder…** picker, then press **Start using TruongCode**. The app saves the key to the local auth store and writes `default_model` plus safe read-only permission defaults to `~/.config/opencode-rs/config.toml`, opens the workspace and drops you straight into the workbench — no config files to edit, no CLI commands, no restart. Existing config keys and permission rules are preserved; unusual startup failures stay in collapsed technical details, with a readable fallback card and Retry if the setup info itself cannot load. The CLI's `opencode-rs auth set` and manual config remain available for terminal users.
 
 Requirements for building from source: **Rust 1.94 or newer** (CI pins 1.94.0), Git, a C toolchain (bundled SQLite), and **Node 22+** for the desktop app.
 
@@ -147,7 +148,7 @@ Install a release, or build from source with `npm run app:dev` / `npm run app:bu
 | Storage | SQLite via `rusqlite` (bundled), hidden-directory Git snapshots |
 | Terminal UI | `ratatui`, `crossterm`, `clap`, `syntect` |
 | Integrations | `lsp-types` JSON-RPC over stdio, MCP stdio + Streamable HTTP client, `toml`, `directories` |
-| Desktop | Tauri 2 + signed updater, React 19, TypeScript, Vite, lucide-react, shared TruongTemplate Codex Dark `theme.css`, Shiki, marked, DOMPurify, Vitest |
+| Desktop | Tauri 2 + signed updater + dialog plugin, React 19, TypeScript, Vite, lucide-react, shared TruongTemplate Codex Dark `theme.css`, Shiki, marked, DOMPurify, Vitest |
 | Delivery | GitHub Actions on macOS + Windows (Node 22 + Rust 1.94), Dependabot, SHA-pinned Actions |
 
 ## Build locally
@@ -177,11 +178,11 @@ The repository follows [TruongTemplate](https://github.com/iant4093/TruongTempla
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked                     # 517 tests
+cargo test --workspace --locked                     # 540 tests
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
 cd apps/desktop
-npm test                                            # 185 Vitest tests
+npm test                                            # 204 Vitest tests
 npm run check                                       # tsc --noEmit
 npm run build
 ```

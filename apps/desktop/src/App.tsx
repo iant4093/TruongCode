@@ -36,6 +36,7 @@ import {
   loadSession,
   newSession,
   openWorkspace,
+  pickWorkspaceDirectory,
   replyPermission,
   sendPrompt,
   setModel,
@@ -46,6 +47,7 @@ import {
   type PermissionDecision,
   type PermissionRequest,
   type UpdateProgress,
+  type WorkspaceSnapshot,
 } from './contract';
 import { Composer } from './components/Composer';
 import { Dropdown } from './components/Dropdown';
@@ -125,7 +127,6 @@ interface AppState {
   view: AppView;
   board: WorkbenchState;
   startupError: string;
-  startupBusy: boolean;
   draft: string;
   focusSignal: number;
   inspectorOpen: boolean;
@@ -176,7 +177,6 @@ function initialAppState(): AppState {
     view: 'workbench',
     board: initialState(),
     startupError: '',
-    startupBusy: false,
     draft: '',
     focusSignal: 0,
     inspectorOpen: !narrow,
@@ -383,7 +383,6 @@ export function App() {
         ...s,
         board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
         startupError: '',
-        startupBusy: false,
         phase: 'ready',
         focusSignal: s.focusSignal + 1,
       }));
@@ -391,70 +390,30 @@ export function App() {
       update((s) => ({
         ...s,
         startupError: describeError(reason),
-        startupBusy: false,
         phase: 'setup',
       }));
     }
   }
 
-  async function retryStartup() {
-    if (ref.current.startupBusy) return;
-    update((s) => ({ ...s, startupBusy: true }));
-    try {
-      const snapshot = await bootstrap();
-      lastResyncAtRef.current = Date.now();
-      lastTurnCountRef.current = 0;
-      lastSessionKeyRef.current = null;
-      update((s) => ({
-        ...s,
-        board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
-        startupError: '',
-        startupBusy: false,
-        phase: 'ready',
-        view: 'workbench',
-        inspectorOpen: !s.narrow,
-        followLatest: true,
-        showJump: false,
-        focusSignal: s.focusSignal + 1,
-      }));
-    } catch (reason) {
-      update((s) => ({
-        ...s,
-        startupError: describeError(reason),
-        startupBusy: false,
-        phase: 'setup',
-      }));
-    }
-  }
-
-  async function openFromSetup(rawPath: string) {
-    if (ref.current.startupBusy) return;
-    update((s) => ({ ...s, startupBusy: true }));
-    try {
-      const snapshot = await openWorkspace(rawPath);
-      lastResyncAtRef.current = Date.now();
-      lastTurnCountRef.current = 0;
-      lastSessionKeyRef.current = null;
-      update((s) => ({
-        ...s,
-        board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
-        startupError: '',
-        startupBusy: false,
-        phase: 'ready',
-        view: 'workbench',
-        inspectorOpen: !s.narrow,
-        followLatest: true,
-        showJump: false,
-        focusSignal: s.focusSignal + 1,
-      }));
-    } catch (reason) {
-      update((s) => ({
-        ...s,
-        startupError: describeError(reason),
-        startupBusy: false,
-        phase: 'setup',
-      }));
-    }
+  // Guided onboarding succeeded: `complete_setup` saved auth/config and
+  // returned the ready snapshot, so switch straight to the workbench without a
+  // restart (the agent-event listener registered at mount keeps running).
+  function handleSetupReady(snapshot: WorkspaceSnapshot) {
+    lastResyncAtRef.current = Date.now();
+    lastTurnCountRef.current = 0;
+    lastSessionKeyRef.current = null;
+    update((s) => ({
+      ...s,
+      board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+      startupError: '',
+      phase: 'ready',
+      view: 'workbench',
+      inspectorOpen: !s.narrow,
+      followLatest: true,
+      showJump: false,
+      focusSignal: s.focusSignal + 1,
+    }));
+    pushToast('success', "You're all set — start a thread.");
   }
 
   // --- Commands ------------------------------------------------------------
@@ -973,7 +932,7 @@ export function App() {
     state.phase === 'loading'
       ? { label: 'Starting', tone: 'muted', spinning: true }
       : state.phase === 'setup'
-        ? { label: 'Setup required', tone: 'warn', spinning: false }
+        ? { label: 'Get started', tone: 'info', spinning: false }
         : board.cancelling
           ? { label: 'Stopping', tone: 'warn', spinning: true }
           : board.busy
@@ -1246,10 +1205,10 @@ export function App() {
   const setupView = (
     <div className="content-viewport">
       <SetupView
-        error={state.startupError}
-        busy={state.startupBusy}
-        onRetry={retryStartup}
-        onOpenWorkspace={openFromSetup}
+        startupError={state.startupError}
+        onReady={handleSetupReady}
+        onOpenSettings={handleOpenSettings}
+        onPickDirectory={pickWorkspaceDirectory}
       />
     </div>
   );
@@ -1470,6 +1429,7 @@ export function App() {
           error={state.workspaceError}
           onCancel={closeWorkspaceDialog}
           onSubmit={submitWorkspace}
+          onBrowse={pickWorkspaceDirectory}
         />
       )}
 

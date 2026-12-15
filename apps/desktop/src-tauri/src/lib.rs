@@ -28,6 +28,7 @@ pub mod app;
 pub mod bridge;
 pub mod commands;
 pub mod dto;
+pub mod setup;
 pub mod updater;
 
 #[cfg(test)]
@@ -36,13 +37,15 @@ mod tests;
 pub use app::{AppRuntime, DesktopOptions, WORKSPACE_ENV_VAR};
 pub use bridge::{EventSink, TauriEventSink, AGENT_EVENT_NAME};
 pub use commands::{
-    bootstrap, cancel_turn, list_models, list_sessions, load_session, new_session, open_workspace,
-    reply_permission, send_prompt, set_model, switch_mode, undo_snapshot,
+    bootstrap, cancel_turn, complete_setup, get_setup_info, list_models, list_sessions,
+    load_session, new_session, open_workspace, reply_permission, send_prompt, set_model,
+    switch_mode, undo_snapshot,
 };
 pub use dto::{
     MessageDto, ModelDto, SendPromptResult, SessionDetail, SessionDto, UndoResult,
     WorkspaceSnapshot,
 };
+pub use setup::{KeySource, SetupInfo, SetupModel, SetupProvider};
 pub use updater::{
     check_update_feed, install_native_update, UpdateFeedStatus, UPDATE_PROGRESS_EVENT,
 };
@@ -125,6 +128,10 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_shell::init())
+        // Native folder picker for onboarding and the workspace dialog. Only
+        // `dialog:allow-open` is granted in `capabilities/default.json`; raw
+        // save/message dialog commands stay out of the WebView.
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             send_prompt,
@@ -138,6 +145,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             list_models,
             set_model,
             open_workspace,
+            get_setup_info,
+            complete_setup,
             check_update_feed,
             install_native_update,
         ])

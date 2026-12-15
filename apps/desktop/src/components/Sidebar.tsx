@@ -71,7 +71,7 @@ export function Sidebar({
     phase === 'ready'
       ? { label: board.busy ? 'Running' : 'Connected', dot: 'is-connected' }
       : phase === 'setup'
-        ? { label: 'Setup required', dot: 'is-warn' }
+        ? { label: 'Get started', dot: 'is-warn' }
         : { label: 'Starting…', dot: '' };
 
   return (
@@ -105,7 +105,7 @@ export function Sidebar({
               {ready
                 ? 'No sessions yet. Send a prompt to start the first thread.'
                 : phase === 'setup'
-                  ? 'Sessions appear after setup completes.'
+                  ? 'Sessions appear once you connect a provider.'
                   : 'Reading sessions…'}
             </p>
           ) : (
