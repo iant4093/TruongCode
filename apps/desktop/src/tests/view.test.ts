@@ -9,6 +9,7 @@ import {
   sessionMeta,
   toolStatusLabel,
   toolStatusTone,
+  shortcutHints,
   viewTitle,
   workspaceBasename,
 } from '../lib/view';
@@ -78,9 +79,16 @@ describe('workspaceBasename', () => {
 
 describe('view titles', () => {
   it('maps the two shell views to their header titles', () => {
+    expect(viewTitle('home')).toBe('Home');
+    expect(viewTitle('search')).toBe('Search sessions');
     expect(viewTitle('workbench')).toBe('Workbench');
     expect(viewTitle('settings')).toBe('Settings');
-    expect(VIEW_TITLES).toEqual({ workbench: 'Workbench', settings: 'Settings' });
+    expect(VIEW_TITLES).toEqual({
+      home: 'Home',
+      search: 'Search sessions',
+      workbench: 'Workbench',
+      settings: 'Settings',
+    });
   });
 });
 
@@ -166,5 +174,24 @@ describe('tool status presentation', () => {
     expect(toolStatusTone('running')).toBe('info');
     expect(toolStatusTone('completed')).toBe('ok');
     expect(toolStatusTone('error')).toBe('danger');
+  });
+});
+
+describe('shortcutHints', () => {
+  it('uses compact macOS glyphs on mac and Ctrl chords elsewhere', () => {
+    expect(shortcutHints(true)).toEqual({
+      home: '⌘B',
+      search: '⇧⌘F',
+      newSession: '⌘T',
+      settings: '⌘,',
+      projectSwitch: '⇧⌘O',
+    });
+    expect(shortcutHints(false)).toEqual({
+      home: 'Ctrl+B',
+      search: 'Ctrl+Shift+F',
+      newSession: 'Ctrl+T',
+      settings: 'Ctrl+,',
+      projectSwitch: 'Ctrl+Shift+O',
+    });
   });
 });

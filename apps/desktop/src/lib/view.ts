@@ -9,13 +9,53 @@ import { formatRelativeTime, modeLabel, modelDisplayName } from './format';
 import type { ToolStatus } from './ledger';
 
 /** Top-level shell views reachable from the sidebar. */
-export type AppView = 'workbench' | 'settings';
+export type AppView = 'home' | 'search' | 'workbench' | 'settings';
 
-/** Header title for each top-level view. */
+/** Header title for each top-level view (top-bar breadcrumb fallback). */
 export const VIEW_TITLES: Record<AppView, string> = {
+  home: 'Home',
+  search: 'Search sessions',
   workbench: 'Workbench',
   settings: 'Settings',
 };
+
+/** Display labels for the shell's global keyboard shortcuts. */
+export interface ShortcutHints {
+  /** mod+b — open Home / toggle back to the workbench. */
+  home: string;
+  /** mod+shift+f — global Search sessions. */
+  search: string;
+  /** mod+t (and mod+n) — new session. */
+  newSession: string;
+  /** mod+, — Settings. */
+  settings: string;
+  /** mod+shift+o / mod+o — recent-project switcher. */
+  projectSwitch: string;
+}
+
+/**
+ * Render the keyboard shortcuts in the platform's convention: compact glyphs
+ * on macOS (`⌘B`, `⇧⌘F`, `⌘T`) and `Ctrl+…` chords elsewhere. Pure so the
+ * sidebar, Home/Search views and tooltips share one source of truth.
+ */
+export function shortcutHints(isMac: boolean): ShortcutHints {
+  if (isMac) {
+    return {
+      home: '⌘B',
+      search: '⇧⌘F',
+      newSession: '⌘T',
+      settings: '⌘,',
+      projectSwitch: '⇧⌘O',
+    };
+  }
+  return {
+    home: 'Ctrl+B',
+    search: 'Ctrl+Shift+F',
+    newSession: 'Ctrl+T',
+    settings: 'Ctrl+,',
+    projectSwitch: 'Ctrl+Shift+O',
+  };
+}
 
 /** One starter prompt shown in the empty workbench. Fills the composer only. */
 export interface PromptSuggestion {

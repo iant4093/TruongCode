@@ -33,12 +33,14 @@ import {
   compactNow,
   getAppVersion,
   getComposerMenu,
+  getHomeOverview,
   installNativeUpdate,
   listProjects,
   listenAgentEvents,
   listenUpdateProgress,
   loadSession,
   newSession,
+  openSessionAnywhere,
   openWorkspace,
   pickWorkspaceDirectory,
   replyPermission,
@@ -50,6 +52,8 @@ import {
   type AgentMode,
   type ComposerCommand,
   type ComposerMenu,
+  type HomeOverview,
+  type HomeSession,
   type PermissionDecision,
   type PermissionRequest,
   type ProjectDto,
@@ -57,10 +61,12 @@ import {
   type WorkspaceSnapshot,
 } from './contract';
 import { Composer } from './components/Composer';
+import { HomeView } from './components/HomeView';
 import { Inspector } from './components/Inspector';
 import { NoticeBanner } from './components/Notice';
 import { PermissionModal } from './components/PermissionModal';
 import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
+import { SearchView } from './components/SearchView';
 import { SettingsView } from './components/SettingsView';
 import { SetupView } from './components/SetupView';
 import { Sidebar } from './components/Sidebar';
@@ -89,10 +95,11 @@ import {
 } from './lib/format';
 import { buildDesktopCommands, commandPrefill } from './lib/composer';
 import { sameProjectPath, shellBreadcrumb } from './lib/projects';
-import { sessionTitle } from './lib/sessions';
+import { adjacentSessionId, sessionTitle } from './lib/sessions';
 import { isTauri } from './lib/tauri';
 import {
   PROMPT_SUGGESTIONS,
+  shortcutHints,
   workspaceBasename,
   type AppView,
 } from './lib/view';
@@ -150,8 +157,14 @@ interface AppState {
   setupReconfigure: boolean;
   draft: string;
   focusSignal: number;
-  /** Monotonic signal from Cmd/Ctrl+K: focus the sidebar session search. */
+  /** Monotonic signal from mod+shift+f / Home search: focus the Search input. */
   searchFocusSignal: number;
+  /** Initial query handed to the Search sessions view (from Home's field). */
+  searchInitialQuery: string;
+  /** Cross-workspace Home overview (projects + recent top-level sessions). */
+  overview: HomeOverview | null;
+  overviewLoading: boolean;
+  overviewError: string | null;
   /** Host slash commands + workspace files for the composer popups. */
   composerMenu: ComposerMenu | null;
   /** Recent projects from session history for the shared project switcher. */
@@ -200,6 +213,14 @@ const TOAST_ICONS: Record<ToastKind, typeof BookOpen> = {
 /** Stable empty `@` file list while the composer menu is loading. */
 const NO_FILES: readonly string[] = [];
 
+/** Stable empty session list while the Home overview is loading. */
+const NO_SESSIONS: readonly HomeSession[] = [];
+
+/** Platform-aware shortcut labels (⌘ on macOS, Ctrl+… elsewhere). */
+const SHORTCUTS = shortcutHints(
+  typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent),
+);
+
 function initialNarrow(): boolean {
   return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
     ? window.matchMedia('(max-width: 1259px)').matches
@@ -217,6 +238,10 @@ function initialAppState(): AppState {
     draft: '',
     focusSignal: 0,
     searchFocusSignal: 0,
+    searchInitialQuery: '',
+    overview: null,
+    overviewLoading: false,
+    overviewError: null,
     composerMenu: null,
     projects: [],
     projectMenuAnchor: null,
@@ -315,6 +340,7 @@ export function App() {
       }));
       lastResyncAtRef.current = Date.now();
       void refreshProjects(true);
+      void refreshHomeOverview(true);
     } catch (reason) {
       update((s) => ({
         ...s,
@@ -373,6 +399,38 @@ export function App() {
     } catch {
       // Keep the previous list; the menu still shows the current project and
       // `Open folder…`, so a failed refresh never blocks switching.
+    }
+  }
+
+  // --- Home overview (Home + global Search) --------------------------------
+  // `get_home_overview` returns used projects + recent top-level sessions
+  // across every workspace. Best-effort like refreshProjects: stale responses
+  // are dropped, errors are kept for the view's inline retry state, and the
+  // last good overview stays visible while refreshing.
+  const overviewAtRef = useRef(0);
+  const overviewSeqRef = useRef(0);
+  async function refreshHomeOverview(force = false): Promise<void> {
+    if (ref.current.phase !== 'ready') return;
+    const now = Date.now();
+    if (!force && now - overviewAtRef.current < 1500) return;
+    overviewAtRef.current = now;
+    const seq = (overviewSeqRef.current += 1);
+    update((s) => (s.phase === 'ready' ? { ...s, overviewLoading: true } : s));
+    try {
+      const overview = await getHomeOverview();
+      if (seq !== overviewSeqRef.current) return;
+      update((s) =>
+        s.phase === 'ready'
+          ? { ...s, overview, overviewLoading: false, overviewError: null }
+          : s,
+      );
+    } catch (reason) {
+      if (seq !== overviewSeqRef.current) return;
+      update((s) =>
+        s.phase === 'ready'
+          ? { ...s, overviewLoading: false, overviewError: describeError(reason) }
+          : s,
+      );
     }
   }
 
@@ -494,6 +552,7 @@ export function App() {
     // tracks the renamed or newly active thread.
     if (event.type === 'session_updated' && typeof event.title === 'string') {
       void refreshProjects(true);
+      void refreshHomeOverview(true);
     }
 
     if (event.type === 'turn_finished') {
@@ -516,6 +575,7 @@ export function App() {
         focusSignal: s.focusSignal + 1,
       }));
       void refreshProjects(true);
+      void refreshHomeOverview(true);
     } catch (reason) {
       update((s) => ({
         ...s,
@@ -547,6 +607,7 @@ export function App() {
       focusSignal: s.focusSignal + 1,
     }));
     void refreshProjects(true);
+    void refreshHomeOverview(true);
     pushToast(
       'success',
       reconfigured ? 'Setup saved — your new model is active.' : "You're all set — start a thread.",
@@ -641,6 +702,7 @@ export function App() {
       // Mode switches update the active session row; keep recent-project
       // last-used metadata in step when the host bumps `updated_at`.
       void refreshProjects(true);
+      void refreshHomeOverview(true);
     } catch (reason) {
       update((s) => ({
         ...s,
@@ -671,6 +733,7 @@ export function App() {
       }));
       lastResyncAtRef.current = Date.now();
       void refreshProjects(true);
+      void refreshHomeOverview(true);
       pushToast('success', `Model switched to ${modelDisplayName(snapshot.model_id)}.`);
     } catch (reason) {
       update((s) => ({
@@ -706,6 +769,7 @@ export function App() {
         focusSignal: s.focusSignal + 1,
       }));
       void refreshProjects(true);
+      void refreshHomeOverview(true);
     } catch (reason) {
       update((s) => ({
         ...s,
@@ -715,7 +779,14 @@ export function App() {
     }
   }
 
-  async function handleSelectSession(sessionId: string) {
+  // `focusComposer` is false for Alt+Up/Down session navigation so focus stays
+  // where it was (usually the transcript) and the next alt+up/down still works;
+  // sidebar clicks keep focusing the composer as before.
+  async function handleSelectSession(
+    sessionId: string,
+    options: { focusComposer?: boolean } = {},
+  ) {
+    const focusComposer = options.focusComposer !== false;
     flushPendingDeltas();
     const cur = ref.current;
     if (
@@ -745,7 +816,7 @@ export function App() {
         inspectorOpen: false,
         followLatest: true,
         showJump: false,
-        focusSignal: s.focusSignal + 1,
+        focusSignal: focusComposer ? s.focusSignal + 1 : s.focusSignal,
       }));
     } catch (reason) {
       update((s) => ({
@@ -794,10 +865,16 @@ export function App() {
     ) {
       return;
     }
-    // Selecting the project that is already open only closes the menu and
-    // returns focus to the composer (same as clicking the active session).
+    // Selecting the project that is already open closes the menu and lands on
+    // the workbench (from Home/Search this is also the "open current project"
+    // action), returning focus to the composer.
     if (sameProjectPath(path, cur.board.workspacePath)) {
-      update((s) => ({ ...s, focusSignal: s.focusSignal + 1 }));
+      update((s) => ({
+        ...s,
+        view: 'workbench',
+        setupReconfigure: false,
+        focusSignal: s.focusSignal + 1,
+      }));
       return;
     }
     void submitWorkspace(path);
@@ -805,6 +882,102 @@ export function App() {
 
   function handleOpenFolderFromMenu() {
     closeProjectMenu();
+    openWorkspaceDialog();
+  }
+
+  // --- Home / Search navigation (T5.1) ------------------------------------
+  // Open the cross-workspace session from Home/Search: the host switches the
+  // runtime to the session's project when needed and returns the ready
+  // snapshot, so workspace, sessions, models and transcript land together.
+  // Inspector stays closed, view goes to the workbench and every cross-project
+  // list refreshes. Failures surface as a clean toast and refresh the lists so
+  // stale rows disappear.
+  async function handleOpenSession(sessionId: string) {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      cur.workspaceBusy ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    flushPendingDeltas();
+    update((s) => ({ ...s, pendingSessionId: sessionId, projectMenuAnchor: null }));
+    try {
+      const snapshot = await openSessionAnywhere(sessionId);
+      lastResyncAtRef.current = Date.now();
+      lastTurnCountRef.current = 0;
+      lastSessionKeyRef.current = null;
+      update((s) => ({
+        ...s,
+        board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+        pendingSessionId: null,
+        view: 'workbench',
+        inspectorOpen: false,
+        followLatest: true,
+        showJump: false,
+        searchInitialQuery: '',
+        focusSignal: s.focusSignal + 1,
+      }));
+      void refreshProjects(true);
+      void refreshComposerMenu(true);
+      void refreshHomeOverview(true);
+    } catch (reason) {
+      const message = describeError(reason);
+      update((s) => ({ ...s, pendingSessionId: null }));
+      pushToast('error', `Could not open the session: ${message}`);
+      void refreshHomeOverview(true);
+      void refreshProjects(true);
+    }
+  }
+
+  function handleOpenHome() {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure || isUpdateInFlight(cur.update.phase)) {
+      return;
+    }
+    update((s) => ({
+      ...s,
+      view: 'home',
+      projectMenuAnchor: null,
+      searchInitialQuery: '',
+    }));
+    void refreshHomeOverview(true);
+  }
+
+  function handleOpenSearch(query: string = '') {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure || isUpdateInFlight(cur.update.phase)) {
+      return;
+    }
+    update((s) => ({
+      ...s,
+      view: 'search',
+      projectMenuAnchor: null,
+      searchInitialQuery: query,
+      searchFocusSignal: s.searchFocusSignal + 1,
+    }));
+    void refreshHomeOverview(true);
+  }
+
+  /** mod+b: Home from anywhere; from Home it returns to the workbench. */
+  function toggleHomeView() {
+    if (ref.current.view === 'home') {
+      handleOpenWorkbench();
+      return;
+    }
+    handleOpenHome();
+  }
+
+  /** mod+shift+o / mod+o: open the recent-project switcher (or the folder dialog). */
+  function openProjectSwitcherFromShortcut() {
+    const anchor = document.querySelector<HTMLButtonElement>('.sidebar-project-switcher');
+    if (anchor && !anchor.disabled) {
+      openProjectMenu(anchor);
+      return;
+    }
     openWorkspaceDialog();
   }
 
@@ -856,6 +1029,7 @@ export function App() {
         focusSignal: s.focusSignal + 1,
       }));
       void refreshProjects(true);
+      void refreshHomeOverview(true);
       pushToast('success', `Opened ${workspaceBasename(snapshot.workspace_path)}.`);
     } catch (reason) {
       const message = describeError(reason);
@@ -1204,49 +1378,102 @@ export function App() {
     }));
   }
 
-  // --- Global shortcut -----------------------------------------------------
+  // --- Global shortcuts (OpenCode keymap) ----------------------------------
+  // mod+shift+f Search sessions · mod+b Home toggle · mod+t / mod+n new session
+  // · mod+, Settings · mod+shift+o / mod+o project switcher · alt+up/down
+  // previous/next top-level session. mod+k is intentionally left unbound for
+  // the future command palette (session search moved to mod+shift+f).
   function handleKeydown(event: KeyboardEvent) {
     const cur = ref.current;
     if (event.defaultPrevented || cur.phase !== 'ready') return;
     const mod = event.metaKey || event.ctrlKey;
-    if (!mod || event.shiftKey || event.altKey) return;
     const key = event.key.toLowerCase();
+    const busyGuard =
+      currentPermission(cur.board.permissions) !== null ||
+      cur.workspaceOpen ||
+      cur.setupReconfigure ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase);
 
-    // Cmd/Ctrl+K focuses the sidebar session search (opencode-style). Guarded
-    // by the same modal/loading/update states as the other shell shortcuts.
-    if (key === 'k') {
+    // Alt+Up / Alt+Down: previous / next top-level session in this workspace.
+    // Skipped inside text fields so it never steals paragraph/word navigation.
+    if (
+      event.altKey &&
+      !mod &&
+      !event.shiftKey &&
+      (event.key === 'ArrowUp' || event.key === 'ArrowDown')
+    ) {
+      if (busyGuard || cur.workspaceBusy) return;
+      const target = event.target;
       if (
-        currentPermission(cur.board.permissions) !== null ||
-        cur.workspaceOpen ||
-        cur.setupReconfigure ||
-        cur.pendingSessionId !== null ||
-        cur.resyncing ||
-        isUpdateInFlight(cur.update.phase)
+        target instanceof HTMLElement &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
       ) {
         return;
       }
+      const nextId = adjacentSessionId(
+        cur.board.sessions,
+        cur.board.activeSessionId,
+        event.key === 'ArrowUp' ? 'previous' : 'next',
+      );
+      if (nextId === null) return;
       event.preventDefault();
-      update((s) => ({
-        ...s,
-        searchFocusSignal: s.searchFocusSignal + 1,
-        projectMenuAnchor: null,
-      }));
+      void handleSelectSession(nextId, { focusComposer: false });
       return;
     }
 
-    if (key !== 'n') return;
-    if (
-      currentPermission(cur.board.permissions) !== null ||
-      cur.workspaceOpen ||
-      cur.pendingSessionId !== null ||
-      cur.resyncing ||
-      isUpdateInFlight(cur.update.phase)
-    ) {
+    if (!mod || event.altKey) return;
+
+    // mod+shift+f → global Search sessions; mod+shift+o → project switcher.
+    if (event.shiftKey) {
+      if (key === 'f') {
+        if (busyGuard) return;
+        event.preventDefault();
+        handleOpenSearch('');
+        return;
+      }
+      if (key === 'o') {
+        if (busyGuard) return;
+        event.preventDefault();
+        openProjectSwitcherFromShortcut();
+      }
       return;
     }
-    event.preventDefault();
-    update((s) => (s.projectMenuAnchor === null ? s : { ...s, projectMenuAnchor: null }));
-    void handleNewSession();
+
+    switch (key) {
+      case 'b': {
+        if (busyGuard) return;
+        event.preventDefault();
+        toggleHomeView();
+        return;
+      }
+      case 't':
+      case 'n': {
+        if (busyGuard) return;
+        event.preventDefault();
+        update((s) => (s.projectMenuAnchor === null ? s : { ...s, projectMenuAnchor: null }));
+        void handleNewSession();
+        return;
+      }
+      case ',': {
+        if (busyGuard) return;
+        event.preventDefault();
+        handleOpenSettings();
+        return;
+      }
+      case 'o': {
+        if (busyGuard) return;
+        event.preventDefault();
+        openProjectSwitcherFromShortcut();
+        return;
+      }
+      case 'k':
+        // Reserved for the command palette follow-up; intentionally unbound.
+        return;
+      default:
+        return;
+    }
   }
 
   // Stable callbacks for the memoized shell children (Sidebar, Composer,
@@ -1585,7 +1812,7 @@ export function App() {
             {runBadge.label}
           </span>
         )}
-        {state.phase === 'ready' && (
+        {state.phase === 'ready' && (state.view === 'workbench' || state.view === 'settings') && (
           <>
             {state.view === 'workbench' && board.mode === 'explore' && (
               <Badge tone="info" title="Subagent sessions run read-only in Explore mode">
@@ -1864,6 +2091,45 @@ export function App() {
     </div>
   );
 
+  const homeView = (
+    <HomeView
+      overview={state.overview}
+      loading={state.overviewLoading}
+      error={state.overviewError}
+      currentWorkspacePath={board.workspacePath}
+      pendingSessionId={state.pendingSessionId}
+      projectDisabled={
+        state.resyncing ||
+        state.pendingSessionId !== null ||
+        updateBusy ||
+        state.setupReconfigure ||
+        state.phase !== 'ready'
+      }
+      newSessionShortcut={SHORTCUTS.newSession}
+      searchShortcut={SHORTCUTS.search}
+      onCreateSession={onNewSessionStable}
+      onOpenProject={handleSelectProject}
+      onOpenFolder={openWorkspaceDialog}
+      onOpenSession={(sessionId) => void handleOpenSession(sessionId)}
+      onSearch={handleOpenSearch}
+      onRetry={() => void refreshHomeOverview(true)}
+    />
+  );
+
+  const searchView = (
+    <SearchView
+      sessions={state.overview?.sessions ?? NO_SESSIONS}
+      loading={state.overviewLoading}
+      error={state.overviewError}
+      initialQuery={state.searchInitialQuery}
+      focusSignal={state.searchFocusSignal}
+      pendingSessionId={state.pendingSessionId}
+      searchShortcut={SHORTCUTS.search}
+      onOpenSession={(sessionId) => void handleOpenSession(sessionId)}
+      onRetry={() => void refreshHomeOverview(true)}
+    />
+  );
+
   const body =
     state.setupReconfigure
       ? setupView
@@ -1873,7 +2139,11 @@ export function App() {
         ? loadingView
         : state.phase === 'setup'
           ? setupView
-          : workbenchView;
+          : state.view === 'home'
+            ? homeView
+            : state.view === 'search'
+              ? searchView
+              : workbenchView;
 
   return (
     <>
@@ -1888,9 +2158,10 @@ export function App() {
           resyncing={state.resyncing}
           locked={updateBusy || state.setupReconfigure}
           appVersion={state.appVersion}
-          searchFocusSignal={state.searchFocusSignal}
           projectMenuOpen={projectMenuOpen}
           projectDisabled={projectSwitchLocked}
+          onOpenHome={handleOpenHome}
+          onOpenSearch={() => handleOpenSearch('')}
           onNewSession={onNewSessionStable}
           onSelectSession={onSelectSessionStable}
           onOpenProjectMenu={onOpenProjectMenuStable}

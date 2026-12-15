@@ -103,6 +103,35 @@ export interface SessionDto {
 }
 
 /**
+ * One top-level session in the cross-workspace Home / Search lists (T5.1).
+ *
+ * Carries its workspace path so a row can be opened from any project without
+ * loading that project's session list first.
+ */
+export interface HomeSession {
+  id: string;
+  /** Always null today (top-level only); kept for future subagent rows. */
+  parent_id: string | null;
+  title: string;
+  mode: AgentMode;
+  model_id: string;
+  /** Normalized (`/`) canonical workspace path this session belongs to. */
+  workspace_path: string;
+  created_at: number;
+  updated_at: number;
+}
+
+/** Cross-workspace Home overview returned by `get_home_overview` (T5.1). */
+export interface HomeOverview {
+  /** Normalized canonical path of the active workspace. */
+  workspace_path: string;
+  /** Used projects (current pinned first, stale directories excluded). */
+  projects: ProjectDto[];
+  /** Recent top-level sessions across listed projects, newest first (max 200). */
+  sessions: HomeSession[];
+}
+
+/**
  * One recent project (workspace) in the project switcher (T4.1).
  *
  * Derived by the host from every persisted session grouped by workspace path,
@@ -417,6 +446,23 @@ export function listSessions(): Promise<SessionDto[]> {
  */
 export function listProjects(): Promise<ProjectDto[]> {
   return invoke<ProjectDto[]>('list_projects');
+}
+
+/**
+ * Home overview: used projects plus recent top-level sessions across every
+ * listed project, newest first (host-capped at 200).
+ */
+export function getHomeOverview(): Promise<HomeOverview> {
+  return invoke<HomeOverview>('get_home_overview');
+}
+
+/**
+ * Open a session from any workspace. When the session belongs to another
+ * project the host rebuilds the runtime for that project first; resolves with
+ * the ready `WorkspaceSnapshot` (same shape as `open_workspace`).
+ */
+export function openSessionAnywhere(sessionId: string): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('open_session_anywhere', { sessionId });
 }
 
 export function listModels(): Promise<ModelDto[]> {
