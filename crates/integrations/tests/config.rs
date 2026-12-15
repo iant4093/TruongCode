@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use opencode_core::permission::engine::{PermissionEngine, PermissionMode};
+use opencode_core::provider::ReasoningEffort;
 use opencode_core::{
     AgentMode, EventBus, PermissionAction, PermissionEffect, PermissionRule, PermissionScope,
 };
@@ -219,6 +220,7 @@ fn missing_config_files_use_documented_defaults() {
     assert_eq!(loaded.config.max_steps_per_turn, 50);
     assert_eq!(loaded.config.compaction_threshold(), 0.80);
     assert_eq!(loaded.config.max_steps(), 50);
+    assert_eq!(loaded.config.reasoning_effort, None);
     assert_eq!(loaded.config.agents.build, None);
     assert_eq!(loaded.config.agents.plan, None);
     assert_eq!(loaded.config.agents.explore, None);
@@ -1251,4 +1253,74 @@ fn loader_can_reload_after_files_change() {
             .as_deref(),
         Some("gpt-4.1")
     );
+}
+
+#[test]
+fn reasoning_effort_parses_default_known_variants_and_project_override() {
+    // Missing key (backward compatible) → None = Default variant.
+    let fixture = Fixture::new();
+    assert_eq!(fixture.load().config.reasoning_effort, None);
+
+    // Global persistence: known variants parse (including xhigh/max).
+    fixture.write_global("reasoning_effort = \"high\"\n");
+    assert_eq!(
+        fixture.load().config.reasoning_effort,
+        Some(ReasoningEffort::High)
+    );
+    fixture.write_global("reasoning_effort = \"xhigh\"\n");
+    assert_eq!(
+        fixture.load().config.reasoning_effort,
+        Some(ReasoningEffort::XHigh)
+    );
+    fixture.write_global("reasoning_effort = \"max\"\n");
+    assert_eq!(
+        fixture.load().config.reasoning_effort,
+        Some(ReasoningEffort::Max)
+    );
+
+    // Explicit "default" (and blank) maps to None.
+    fixture.write_global("reasoning_effort = \"default\"\n");
+    assert_eq!(fixture.load().config.reasoning_effort, None);
+    fixture.write_global("reasoning_effort = \"  \"\n");
+    assert_eq!(fixture.load().config.reasoning_effort, None);
+
+    // Project scalar overrides the global preference, like other scalars.
+    fixture.write_global("reasoning_effort = \"low\"\n");
+    fixture.write_project("reasoning_effort = \"max\"\n");
+    assert_eq!(
+        fixture.load().config.reasoning_effort,
+        Some(ReasoningEffort::Max)
+    );
+
+    // Unrelated keys keep working next to reasoning_effort.
+    let fresh = Fixture::new();
+    fresh.write_global(
+        "default_model = \"muse-ember-1.1\"\nreasoning_effort = \"medium\"\n\n[permissions]\nedit = \"ask\"\n",
+    );
+    let loaded = fresh.load();
+    assert_eq!(
+        loaded.config.reasoning_effort,
+        Some(ReasoningEffort::Medium)
+    );
+    assert_eq!(
+        loaded.config.default_model.as_deref(),
+        Some("muse-ember-1.1")
+    );
+    assert!(!loaded.config.permissions.is_empty());
+}
+
+#[test]
+fn invalid_reasoning_effort_is_a_clean_config_error() {
+    let fixture = Fixture::new();
+    fixture.write_global("reasoning_effort = \"turbo\"\n");
+    match fixture.load_result() {
+        Err(ConfigError::Invalid { message, .. }) => {
+            assert!(
+                message.contains("`reasoning_effort` must be one of"),
+                "{message}"
+            );
+            assert!(message.contains("got `turbo`"), "{message}");
+        }
+        other => panic!("expected ConfigError::Invalid, got {other:?}"),
+    }
 }

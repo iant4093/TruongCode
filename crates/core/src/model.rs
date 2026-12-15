@@ -3,6 +3,7 @@
 //! These mirror the shape of `config/models.toml`; the loader lives in
 //! `opencode-integrations` (T2.G1) and may wrap or extend these types.
 
+use crate::provider::ReasoningEffort;
 use serde::{Deserialize, Serialize};
 
 /// Provider implementation kind for a `[[providers]]` catalog entry.
@@ -48,6 +49,37 @@ pub struct ModelCatalog {
     pub providers: Vec<ProviderSpec>,
     #[serde(default)]
     pub models: Vec<ModelSpec>,
+}
+
+impl ModelSpec {
+    /// Whether the desktop should offer reasoning variants for this model.
+    ///
+    /// Extended-thinking Anthropic models qualify via `supports_thinking`.
+    /// Models served by the `meta` provider (Muse Ember) reason even though the
+    /// catalog keeps `supports_thinking = false` for them, so they qualify by
+    /// provider id as well. Everything else (e.g. `gpt-4.1`) is non-reasoning
+    /// and only exposes the implicit `Default` variant.
+    pub fn supports_reasoning_effort(&self) -> bool {
+        self.supports_thinking || self.provider == "meta"
+    }
+
+    /// Selectable non-default reasoning efforts, weakest → strongest.
+    ///
+    /// Empty for non-reasoning models. `Default` (no explicit effort) is always
+    /// implicit first and maps to `None`; the desktop DTO prepends it.
+    pub fn reasoning_efforts(&self) -> Vec<ReasoningEffort> {
+        if self.supports_reasoning_effort() {
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::XHigh,
+                ReasoningEffort::Max,
+            ]
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 impl ModelCatalog {

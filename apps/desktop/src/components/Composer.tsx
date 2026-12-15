@@ -19,7 +19,13 @@ import {
 } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
 import { ChevronsUpDown, FileText, Folder, Send, Square, Terminal } from 'lucide-react';
-import type { AgentMode, ComposerCommand, ModelDto } from '../contract';
+import type {
+  AgentMode,
+  ComposerCommand,
+  ModelDto,
+  ReasoningEffort,
+  ReasoningVariant,
+} from '../contract';
 import {
   COMPOSER_PLACEHOLDER,
   MAX_COMPOSER_ITEMS,
@@ -29,7 +35,7 @@ import {
   filterCommands,
   filterWorkspaceFiles,
 } from '../lib/composer';
-import { modelOptions, workspaceBasename } from '../lib/view';
+import { modelDisplayLabel, modelOptions, workspaceBasename } from '../lib/view';
 import { Dropdown } from './Dropdown';
 import { PROJECT_MENU_ID } from './ProjectMenu';
 import { SegmentedControl, Spinner } from './ui';
@@ -65,6 +71,10 @@ function ComposerImpl({
   modelBusy,
   onSelectModel,
   modelMenuSignal,
+  reasoningEffort,
+  reasoningVariants,
+  reasoningPending,
+  onReasoningEffort,
   workspacePath,
   projectMenuOpen,
   projectDisabled,
@@ -94,6 +104,13 @@ function ComposerImpl({
   onSelectModel: (modelId: string) => void;
   /** Monotonic `/model` signal that opens and focuses the composer model menu. */
   modelMenuSignal: number;
+  /** Current reasoning variant for the active model (T6.1); null = Default. */
+  reasoningEffort: ReasoningEffort | null;
+  /** Selectable variants for the active model, `Default` first. */
+  reasoningVariants: readonly ReasoningVariant[];
+  /** True while `set_reasoning_effort` is rebuilding the runtime. */
+  reasoningPending: boolean;
+  onReasoningEffort: (effort: ReasoningEffort | null) => void;
   workspacePath: string;
   /** True while the shared recent-project menu is open. */
   projectMenuOpen: boolean;
@@ -422,11 +439,32 @@ function ComposerImpl({
               className="composer-model-dropdown"
               value={modelId}
               options={modelChoices}
+              triggerLabel={modelDisplayLabel(models, modelId)}
               onChange={(next) => onSelectModel(next)}
               disabled={modelBusy || locked || models.length === 0}
               title={modelId || 'No model selected'}
               openSignal={modelMenuSignal}
             />
+            {reasoningVariants.length > 1 && (
+              <Dropdown
+                label="Reasoning variant"
+                className="composer-variant-dropdown"
+                value={reasoningEffort ?? 'default'}
+                options={reasoningVariants.map(
+                  (variant) => [variant.id, variant.label] as const,
+                )}
+                triggerLabel={reasoningPending ? 'Applying…' : undefined}
+                onChange={(next) =>
+                  onReasoningEffort(next === 'default' ? null : (next as ReasoningEffort))
+                }
+                disabled={reasoningPending || modelBusy || locked}
+                title={
+                  reasoningPending
+                    ? 'Applying reasoning variant…'
+                    : `Reasoning effort: ${reasoningEffort ?? 'default'} · ${modelId}`
+                }
+              />
+            )}
           </div>
           <div className="composer-actions">
             {busy ? (

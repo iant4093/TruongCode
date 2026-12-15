@@ -9,6 +9,7 @@
 use opencode_core::message::{Message, MessagePart, Role};
 use opencode_core::mode::AgentMode;
 use opencode_core::model::ModelSpec;
+use opencode_core::provider::ReasoningEffort;
 use opencode_storage::repository::SessionRecord;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -187,6 +188,39 @@ impl From<&Message> for MessageDto {
     }
 }
 
+/// One selectable reasoning variant in the composer's variant menu (T6.1).
+///
+/// `id` is what `set_reasoning_effort` accepts (`default`, `low`, `medium`,
+/// `high`, `xhigh`, `max`); `label` is the human-facing name (`Default`,
+/// `Low`, …, `XHigh`, `Max`). `default` maps to no explicit effort (`None`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningVariantDto {
+    /// Wire/config id (`default` or a snake_case effort value; `xhigh` for XHigh).
+    pub id: String,
+    /// Display label (`Default`, `Low`, `Medium`, `High`, `XHigh`, `Max`).
+    pub label: String,
+}
+
+/// Full selectable variant list for a catalog model: `Default` first, then the
+/// model's supported efforts weakest → strongest. Non-reasoning models expose
+/// just `Default` (the UI hides the variant control when `len <= 1`).
+pub fn reasoning_variants(model: &ModelSpec) -> Vec<ReasoningVariantDto> {
+    let mut variants = vec![ReasoningVariantDto {
+        id: "default".to_owned(),
+        label: "Default".to_owned(),
+    }];
+    variants.extend(
+        model
+            .reasoning_efforts()
+            .into_iter()
+            .map(|effort| ReasoningVariantDto {
+                id: effort.as_str().to_owned(),
+                label: effort.label().to_owned(),
+            }),
+    );
+    variants
+}
+
 /// One entry of the loaded model catalog.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelDto {
@@ -202,6 +236,9 @@ pub struct ModelDto {
     pub supports_thinking: bool,
     /// Whether prompt caching is supported.
     pub supports_caching: bool,
+    /// Selectable reasoning variants, `Default` first (T6.1). Non-reasoning
+    /// models expose only `Default`; reasoning models add Low–Max.
+    pub reasoning_variants: Vec<ReasoningVariantDto>,
     /// Input price in USD per million tokens.
     pub input_cost_per_mtok: f64,
     /// Output price in USD per million tokens.
@@ -217,6 +254,7 @@ impl From<&ModelSpec> for ModelDto {
             max_output: model.max_output,
             supports_thinking: model.supports_thinking,
             supports_caching: model.supports_caching,
+            reasoning_variants: reasoning_variants(model),
             input_cost_per_mtok: model.input_cost_per_mtok,
             output_cost_per_mtok: model.output_cost_per_mtok,
         }
@@ -234,6 +272,12 @@ pub struct WorkspaceSnapshot {
     pub model_id: String,
     /// Effective mode for the active session or the next created session.
     pub mode: AgentMode,
+    /// Current reasoning-effort selection for the active model (T6.1):
+    /// `None` is the `Default` variant (no explicit effort sent to providers).
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Selectable variants for the active model, `Default` first (same list as
+    /// the matching `models[*].reasoning_variants`).
+    pub reasoning_variants: Vec<ReasoningVariantDto>,
     /// `true` while a turn is running.
     pub busy: bool,
     /// Active session, or `None` before the first session exists.
@@ -261,6 +305,12 @@ pub struct SessionDetail {
     pub model_id: String,
     /// Effective mode the next turn will use in this session.
     pub mode: AgentMode,
+    /// Current reasoning-effort variant for the effective model (T6.1);
+    /// `None` is the Default variant. Lets the composer update its variant
+    /// control when `load_session`/`new_session` switch models.
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Selectable reasoning variants for the effective model, `Default` first.
+    pub reasoning_variants: Vec<ReasoningVariantDto>,
 }
 
 /// Result of `send_prompt`: the turn runs in the background and streams over
@@ -410,19 +460,62 @@ mod tests {
                 "max_output": 8_192,
                 "supports_thinking": true,
                 "supports_caching": true,
+                "reasoning_variants": [
+                    {"id": "default", "label": "Default"},
+                    {"id": "low", "label": "Low"},
+                    {"id": "medium", "label": "Medium"},
+                    {"id": "high", "label": "High"},
+                    {"id": "xhigh", "label": "XHigh"},
+                    {"id": "max", "label": "Max"},
+                ],
                 "input_cost_per_mtok": 0.5,
                 "output_cost_per_mtok": 1.0,
             })
         );
+        // Non-reasoning models (OpenAI, and any non-meta non-thinking model)
+        // expose only Default, so the composer hides the variant control.
+        let mut plain = spec.clone();
+        plain.supports_thinking = false;
+        plain.provider = "openai".to_owned();
+        let plain_value = serde_json::to_value(ModelDto::from(&plain)).expect("plain model dto");
+        assert_eq!(
+            plain_value["reasoning_variants"],
+            json!([{"id": "default", "label": "Default"}])
+        );
+        // Muse Ember (provider `meta`) is reasoning-capable even with
+        // supports_thinking = false, so variants are still offered.
+        let mut muse = spec.clone();
+        muse.id = "muse-ember-1.1".to_owned();
+        muse.provider = "meta".to_owned();
+        muse.supports_thinking = false;
+        let muse_value = serde_json::to_value(ModelDto::from(&muse)).expect("muse model dto");
+        assert_eq!(
+            muse_value["reasoning_variants"].as_array().map(Vec::len),
+            Some(6)
+        );
+        assert_eq!(muse_value["reasoning_variants"][2]["id"], "medium");
+        assert_eq!(muse_value["reasoning_variants"][5]["label"], "Max");
     }
 
     #[test]
     fn workspace_snapshot_round_trips_and_matches_the_ts_contract() {
         let session = SessionDto::from(&sample_session());
+        let variants = reasoning_variants(&ModelSpec {
+            id: "claude-sonnet-4-5".to_owned(),
+            provider: "anthropic".to_owned(),
+            context_window: 200_000,
+            max_output: 16_384,
+            supports_thinking: true,
+            supports_caching: true,
+            input_cost_per_mtok: 3.0,
+            output_cost_per_mtok: 15.0,
+        });
         let snapshot = WorkspaceSnapshot {
             workspace_path: "/work/demo".to_owned(),
             model_id: "claude-sonnet-4-5".to_owned(),
             mode: AgentMode::Plan,
+            reasoning_effort: Some(ReasoningEffort::High),
+            reasoning_variants: variants.clone(),
             busy: false,
             session: Some(session.clone()),
             sessions: vec![session],
@@ -435,6 +528,8 @@ mod tests {
             "workspace_path",
             "model_id",
             "mode",
+            "reasoning_effort",
+            "reasoning_variants",
             "busy",
             "session",
             "sessions",
@@ -444,6 +539,19 @@ mod tests {
         ] {
             assert!(value.get(key).is_some(), "missing snapshot key `{key}`");
         }
+        assert_eq!(value["reasoning_effort"], "high");
+        assert_eq!(
+            value["reasoning_variants"].as_array().map(Vec::len),
+            Some(6)
+        );
+        assert_eq!(value["reasoning_variants"][0]["id"], "default");
+        assert_eq!(value["reasoning_variants"][0]["label"], "Default");
+        assert_eq!(value["reasoning_variants"][5]["id"], "max");
+        // `Default` is represented as null, never a string.
+        let mut default_snapshot = snapshot.clone();
+        default_snapshot.reasoning_effort = None;
+        let default_value = serde_json::to_value(&default_snapshot).expect("serialize default");
+        assert!(default_value["reasoning_effort"].is_null());
         let round_trip: WorkspaceSnapshot =
             serde_json::from_value(value).expect("deserialize snapshot");
         assert_eq!(round_trip, snapshot);

@@ -144,21 +144,70 @@ export function viewTitle(view: AppView): string {
   return VIEW_TITLES[view];
 }
 
+/** Friendly provider names for the composer model label + picker groups. */
+const PROVIDER_LABELS: Record<string, string> = {
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  meta: 'Meta',
+  google: 'Google',
+  deepseek: 'DeepSeek',
+  mistral: 'Mistral',
+  xai: 'xAI',
+};
+
 /**
- * Dropdown choices for the model picker: raw catalog ids as values (also
- * carried by the trigger's `title` tooltip) with friendly display labels.
- * Models come from `bootstrap`; when the active id is missing from the catalog
- * it is still offered so the trigger never renders blank.
+ * Human provider label (`anthropic` → `Anthropic`, `meta` → `Meta`, `openai` →
+ * `OpenAI`). Unknown ids are title-cased token by token so catalog edits stay
+ * readable without a frontend change.
+ */
+export function providerLabel(providerId: string): string {
+  const raw = providerId.trim();
+  if (raw.length === 0) return 'Other';
+  const known = PROVIDER_LABELS[raw.toLowerCase()];
+  if (known) return known;
+  return raw
+    .split(/[-_\s]+/)
+    .filter((token) => token.length > 0)
+    .map((token) =>
+      token.length <= 3 ? token.toUpperCase() : token[0]!.toUpperCase() + token.slice(1),
+    )
+    .join(' ');
+}
+
+/**
+ * `Provider / Friendly Model` label for the composer model button (e.g.
+ * `Meta / Muse Ember 1.1`, `Anthropic / Claude Sonnet 4.5`, `OpenAI / GPT-4.1`).
+ * The raw catalog id stays in the button tooltip and the option values.
+ */
+export function modelDisplayLabel(models: readonly ModelDto[], modelId: string): string {
+  const friendly = modelDisplayName(modelId);
+  const model = models.find((entry) => entry.id === modelId);
+  if (!model) return friendly;
+  return `${providerLabel(model.provider)} / ${friendly}`;
+}
+
+/**
+ * Dropdown choices for the grouped model picker: raw catalog ids as values,
+ * friendly model names as labels, and the provider label as the third tuple
+ * element so the menu can render provider headings. The trigger shows
+ * [`modelDisplayLabel`] (`Provider / Friendly Model`). Models come from
+ * `bootstrap`; when the active id is missing from the catalog it is still
+ * offered under its id prefix provider so the trigger never renders blank.
  */
 export function modelOptions(
   models: readonly ModelDto[],
   modelId: string,
-): Array<readonly [string, string]> {
-  const options: Array<readonly [string, string]> = models.map(
-    (model) => [model.id, modelDisplayName(model.id)] as const,
+): Array<readonly [string, string, string]> {
+  const options: Array<readonly [string, string, string]> = models.map(
+    (model) => [model.id, modelDisplayName(model.id), providerLabel(model.provider)] as const,
   );
   if (modelId.length > 0 && !options.some(([id]) => id === modelId)) {
-    options.unshift([modelId, modelDisplayName(modelId)] as const);
+    const prefix = modelId.includes('/') ? modelId.slice(0, modelId.indexOf('/')) : '';
+    options.unshift([
+      modelId,
+      modelDisplayName(modelId),
+      providerLabel(prefix),
+    ] as const);
   }
   return options;
 }

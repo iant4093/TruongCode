@@ -48,6 +48,7 @@ import {
   replyPermission,
   sendPrompt,
   setModel,
+  setReasoningEffort,
   switchMode,
   undoSnapshot,
   type AgentEvent,
@@ -59,6 +60,7 @@ import {
   type PermissionDecision,
   type PermissionRequest,
   type ProjectDto,
+  type ReasoningEffort,
   type UpdateProgress,
   type WorkspaceSnapshot,
 } from './contract';
@@ -196,6 +198,8 @@ interface AppState {
   appVersion: string | null;
   pendingSessionId: string | null;
   switchingModel: boolean;
+  /** True while `set_reasoning_effort` is rebuilding the runtime (T6.1). */
+  switchingEffort: boolean;
   modePending: boolean;
   undoing: boolean;
   resyncing: boolean;
@@ -272,6 +276,7 @@ function initialAppState(): AppState {
     appVersion: null,
     pendingSessionId: null,
     switchingModel: false,
+    switchingEffort: false,
     modePending: false,
     undoing: false,
     resyncing: false,
@@ -742,6 +747,7 @@ export function App() {
     if (
       cur.phase !== 'ready' ||
       cur.switchingModel ||
+      cur.switchingEffort ||
       cur.resyncing ||
       modelId === cur.board.modelId
     ) {
@@ -754,6 +760,7 @@ export function App() {
         ...s,
         board: stateFromSnapshot(snapshot, s.board),
         switchingModel: false,
+        switchingEffort: false,
       }));
       lastResyncAtRef.current = Date.now();
       void refreshProjects(true);
@@ -765,6 +772,51 @@ export function App() {
         board: commandFailed(s.board, `Could not switch model: ${describeError(reason)}`),
         switchingModel: false,
       }));
+    }
+  }
+
+  // T6.1: select a reasoning variant for the active model. The host validates
+  // the variant, persists it globally and rebuilds the runtime (same
+  // workspace/model/session, new effort); the returned snapshot carries the
+  // new effort + variants, so every model-scoped control updates from it.
+  // Model switches reset to Default (the snapshot handles that too).
+  async function handleSelectReasoningEffort(effort: ReasoningEffort | null) {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.switchingEffort ||
+      cur.switchingModel ||
+      cur.resyncing ||
+      cur.modePending ||
+      isUpdateInFlight(cur.update.phase) ||
+      (cur.board.reasoningEffort ?? null) === effort
+    ) {
+      return;
+    }
+    if (effort !== null && !cur.board.reasoningVariants.some((variant) => variant.id === effort)) {
+      return;
+    }
+    update((s) => ({ ...s, switchingEffort: true }));
+    try {
+      const snapshot = await setReasoningEffort(effort);
+      update((s) => ({
+        ...s,
+        board: stateFromSnapshot(snapshot, s.board),
+        switchingEffort: false,
+      }));
+      lastResyncAtRef.current = Date.now();
+      void refreshProjects(true);
+      void refreshHomeOverview(true);
+      const label =
+        snapshot.reasoning_effort === null
+          ? 'Default'
+          : (snapshot.reasoning_variants.find(
+              (variant) => variant.id === snapshot.reasoning_effort,
+            )?.label ?? snapshot.reasoning_effort);
+      pushToast('success', `Reasoning variant: ${label}.`);
+    } catch (reason) {
+      update((s) => ({ ...s, switchingEffort: false }));
+      pushToast('error', `Could not change the reasoning variant: ${describeError(reason)}`);
     }
   }
 
@@ -1811,6 +1863,9 @@ export function App() {
   const onSelectModelStable = useCallback((modelId: string) => {
     void handleSelectModel(modelId);
   }, []);
+  const onReasoningEffortStable = useCallback((effort: ReasoningEffort | null) => {
+    void handleSelectReasoningEffort(effort);
+  }, []);
   const onSendStable = useCallback(() => {
     void handleSend();
   }, []);
@@ -2390,6 +2445,10 @@ export function App() {
                 modelBusy={state.switchingModel}
                 onSelectModel={onSelectModelStable}
                 modelMenuSignal={state.modelMenuSignal}
+                reasoningEffort={board.reasoningEffort}
+                reasoningVariants={board.reasoningVariants}
+                reasoningPending={state.switchingEffort}
+                onReasoningEffort={onReasoningEffortStable}
                 workspacePath={board.workspacePath}
                 projectMenuOpen={projectMenuOpen}
                 projectDisabled={projectSwitchLocked}

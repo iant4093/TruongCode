@@ -18,11 +18,12 @@
 //! # Extended thinking mapping
 //!
 //! `reasoning_effort` maps deterministically to an Anthropic `thinking.budget_tokens`:
-//! `Minimal` = 1024, `Low` = 2048, `Medium` = 4096, `High` = 8192. The budget is clamped to
-//! `max_tokens - 1` so it is always strictly below `max_tokens`. When `max_tokens` is too small
-//! to host the Anthropic minimum budget (1024), the request fails with
-//! [`ProviderError::Unsupported`] instead of sending an invalid payload. Requests that enable
-//! thinking (or replay thinking blocks) carry the `interleaved-thinking-2025-05-14` beta header.
+//! `Minimal` = 1024, `Low` = 2048, `Medium` = 4096, `High` = 8192, `XHigh` = 12000,
+//! `Max` = 16000. The budget is clamped to `max_tokens - 1` so it is always strictly below
+//! `max_tokens`. When `max_tokens` is too small to host the Anthropic minimum budget (1024),
+//! the request fails with [`ProviderError::Unsupported`] instead of sending an invalid payload.
+//! Requests that enable thinking (or replay thinking blocks) carry the
+//! `interleaved-thinking-2025-05-14` beta header.
 //!
 //! # Prompt-cache breakpoints
 //!
@@ -415,6 +416,8 @@ fn thinking_budget(effort: ReasoningEffort, max_tokens: u32) -> Result<u32, Prov
         ReasoningEffort::Low => 2_048,
         ReasoningEffort::Medium => 4_096,
         ReasoningEffort::High => 8_192,
+        ReasoningEffort::XHigh => 12_000,
+        ReasoningEffort::Max => 16_000,
     };
     let budget = desired.min(max_tokens.saturating_sub(1));
     if budget < MIN_THINKING_BUDGET {
@@ -1211,8 +1214,15 @@ mod tests {
         assert_eq!(thinking_budget(ReasoningEffort::Low, 16_000), Ok(2_048));
         assert_eq!(thinking_budget(ReasoningEffort::Medium, 16_000), Ok(4_096));
         assert_eq!(thinking_budget(ReasoningEffort::High, 16_000), Ok(8_192));
+        assert_eq!(thinking_budget(ReasoningEffort::XHigh, 16_000), Ok(12_000));
+        // Max wants 16000 but must stay strictly below max_tokens → clamped to 15999.
+        assert_eq!(thinking_budget(ReasoningEffort::Max, 16_000), Ok(15_999));
+        assert_eq!(thinking_budget(ReasoningEffort::Max, 20_000), Ok(16_000));
+        assert_eq!(thinking_budget(ReasoningEffort::XHigh, 8_192), Ok(8_191));
         assert_eq!(thinking_budget(ReasoningEffort::Medium, 4_096), Ok(4_095));
         assert_eq!(thinking_budget(ReasoningEffort::High, 4_096), Ok(4_095));
+        assert_eq!(thinking_budget(ReasoningEffort::XHigh, 4_096), Ok(4_095));
+        assert_eq!(thinking_budget(ReasoningEffort::Max, 4_096), Ok(4_095));
         assert_eq!(thinking_budget(ReasoningEffort::Minimal, 1_025), Ok(1_024));
 
         for effort in [
@@ -1220,10 +1230,17 @@ mod tests {
             ReasoningEffort::Low,
             ReasoningEffort::Medium,
             ReasoningEffort::High,
+            ReasoningEffort::XHigh,
+            ReasoningEffort::Max,
         ] {
-            let budget = thinking_budget(effort, 8_192).expect("valid budget");
-            assert!(budget < 8_192);
-            assert!(budget >= MIN_THINKING_BUDGET);
+            for max_tokens in [8_192, 16_000, 20_000, 32_000] {
+                let budget = thinking_budget(effort, max_tokens).expect("valid budget");
+                assert!(
+                    budget < max_tokens,
+                    "{effort:?} budget must stay below max_tokens"
+                );
+                assert!(budget >= MIN_THINKING_BUDGET);
+            }
         }
         assert!(matches!(
             thinking_budget(ReasoningEffort::Minimal, 1_024),

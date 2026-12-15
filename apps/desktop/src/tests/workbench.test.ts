@@ -913,12 +913,16 @@ describe('session detail hydration', () => {
       ],
       model_id: 'claude-haiku-4-5',
       mode: 'build' as const,
+      reasoning_effort: 'high' as const,
+      reasoning_variants: [{ id: 'default' as const, label: 'Default' }],
     };
     const loaded = stateFromSessionDetail(state, detail);
     expect(loaded.activeSessionId).toBe(SESSION_ID_2);
     expect(loaded.activeSession?.title).toBe('Older thread');
     expect(loaded.mode).toBe('build');
     expect(loaded.modelId).toBe('claude-haiku-4-5');
+    expect(loaded.reasoningEffort).toBe('high');
+    expect(loaded.reasoningVariants).toEqual([{ id: 'default', label: 'Default' }]);
     expect(loaded.busy).toBe(false);
     expect(loaded.streamingTurnId).toBeNull();
     expect(loaded.turns).toHaveLength(1);
@@ -939,6 +943,8 @@ describe('session detail hydration', () => {
       messages: [],
       model_id: 'claude-haiku-4-5',
       mode: 'plan',
+      reasoning_effort: null,
+      reasoning_variants: [{ id: 'default', label: 'Default' }],
     });
     expect(state.turns).toEqual([]);
     expect(state.mode).toBe('plan');
@@ -982,5 +988,48 @@ describe('mode, selection and notice helpers', () => {
       'read',
       'bash',
     ]);
+  });
+});
+
+describe('reasoning variant state (T6.1)', () => {
+  it('carries reasoning_effort + reasoning_variants from the workspace snapshot', () => {
+    const variants = [
+      { id: 'default' as const, label: 'Default' },
+      { id: 'low' as const, label: 'Low' },
+      { id: 'medium' as const, label: 'Medium' },
+      { id: 'high' as const, label: 'High' },
+      { id: 'xhigh' as const, label: 'XHigh' },
+      { id: 'max' as const, label: 'Max' },
+    ];
+    const selected = stateFromSnapshot(
+      snapshot({
+        model_id: 'muse-ember-1.1',
+        reasoning_effort: 'max',
+        reasoning_variants: variants,
+      }),
+    );
+    expect(selected.reasoningEffort).toBe('max');
+    expect(selected.reasoningVariants).toEqual(variants);
+    expect(stateFromSnapshot(snapshot({ reasoning_effort: null })).reasoningEffort).toBeNull();
+    // A snapshot without variants (older host) falls back safely to an empty list.
+    const legacy = stateFromSnapshot(snapshot());
+    expect(legacy.reasoningEffort).toBeNull();
+    expect(legacy.reasoningVariants).toHaveLength(6);
+  });
+
+  it('keeps the active variant across turns and mode switches (only snapshot updates change it)', () => {
+    const selected = stateFromSnapshot(
+      snapshot({ reasoning_effort: 'high', reasoning_variants: [{ id: 'default', label: 'Default' }, { id: 'high', label: 'High' }] }),
+    );
+    const afterMode = stateFromSnapshot(
+      snapshot({
+        mode: 'plan',
+        reasoning_effort: 'high',
+        reasoning_variants: [{ id: 'default', label: 'Default' }, { id: 'high', label: 'High' }],
+      }),
+      selected,
+    );
+    expect(afterMode.reasoningEffort).toBe('high');
+    expect(afterMode.mode).toBe('plan');
   });
 });

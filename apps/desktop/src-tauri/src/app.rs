@@ -49,6 +49,7 @@ use opencode_core::agent::AgentRunner;
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::engine::PermissionMode;
 use opencode_core::permission::PermissionDecision;
+use opencode_core::provider::ReasoningEffort;
 use opencode_integrations::config::{catalog_for, load_config, ConfigError, ConfigPaths};
 use opencode_integrations::mcp::McpServerOutcome;
 use opencode_storage::repository::{NewSession, SessionRecord};
@@ -63,14 +64,14 @@ use uuid::Uuid;
 
 use crate::bridge::{spawn_event_bridge, BridgeHandle, EventSink};
 use crate::dto::{
-    project_name, ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto, MessageDto,
-    ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto, SessionExport, UndoResult,
-    WorkspaceSnapshot,
+    project_name, reasoning_variants, ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto,
+    MessageDto, ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto, SessionExport,
+    UndoResult, WorkspaceSnapshot,
 };
 use crate::setup::{
-    apply_onboarding_config, build_setup_info, persist_default_model, read_global_config,
-    serialize_global_config, validate_api_key, validate_provider_model, validate_workspace,
-    write_global_config, SetupInfo,
+    apply_onboarding_config, build_setup_info, persist_default_model, persist_reasoning_effort,
+    read_global_config, serialize_global_config, validate_api_key, validate_provider_model,
+    validate_workspace, write_global_config, SetupInfo,
 };
 use crate::updater::UpdateLockGuard;
 
@@ -535,6 +536,8 @@ impl AppRuntime {
                 messages: Vec::new(),
                 model_id: runtime.model.id.clone(),
                 mode,
+                reasoning_effort: runtime.reasoning_effort,
+                reasoning_variants: reasoning_variants(&runtime.model),
             })
         }
         .await;
@@ -627,6 +630,8 @@ impl AppRuntime {
             messages: messages.iter().map(MessageDto::from).collect(),
             model_id: runtime.model.id.clone(),
             mode: session.mode,
+            reasoning_effort: runtime.reasoning_effort,
+            reasoning_variants: reasoning_variants(&runtime.model),
         })
     }
 
@@ -700,6 +705,105 @@ impl AppRuntime {
             .map_err(|error| format!("failed to serialize session export: {error}"))
     }
 
+    /// Change the reasoning-effort variant for the active model (T6.1).
+    ///
+    /// `effort` accepts the variant ids (`"default"`, `"low"`, `"medium"`,
+    /// `"high"`, `"xhigh"`, `"max"`); `None` and `"default"` both mean the
+    /// `Default` variant (no explicit effort sent to providers). The variant
+    /// must be supported by the active model, otherwise a clean error is
+    /// returned and nothing changes.
+    ///
+    /// The choice is persisted to the global config (`reasoning_effort`) before
+    /// the runtime is rebuilt for the same workspace/model/mode, so the next
+    /// launch and new sessions use it. The active session, its messages and
+    /// mode are kept; its runner is recreated with the new effort. If the
+    /// rebuild fails the previous persisted value is restored and the old
+    /// runtime stays active. Selecting the already-active variant (including
+    /// Default on a Default runtime) is a no-op snapshot.
+    pub async fn set_reasoning_effort(
+        &self,
+        effort: Option<&str>,
+    ) -> Result<WorkspaceSnapshot, String> {
+        let requested = parse_reasoning_effort_arg(effort)?;
+        {
+            let state = self.inner.lock().await;
+            let runtime = match &state.runtime {
+                Some(runtime) => Arc::clone(runtime),
+                None => return Err(state.unavailable_error()),
+            };
+            if let Some(value) = requested {
+                if !runtime.model.reasoning_efforts().contains(&value) {
+                    return Err(format!(
+                        "reasoning effort `{}` is not supported by model `{}`",
+                        value.as_str(),
+                        runtime.model.id
+                    ));
+                }
+            }
+            if runtime.reasoning_effort == requested {
+                drop(state);
+                return self.snapshot().await;
+            }
+        }
+        self.begin_transition().await?;
+        let result: Result<(), String> = async {
+            let runtime = self.require_runtime().await?;
+            let old_effort = runtime.reasoning_effort;
+            let paths = runtime.loaded.paths.clone();
+            let mode = self.inner.lock().await.mode;
+            let model_id = runtime.model.id.clone();
+            persist_reasoning_effort(&paths, requested)
+                .map_err(|error| format!("Could not save the reasoning variant: {error}"))?;
+            let new_runtime =
+                match build_runtime(&self.options, &runtime.workspace_root, Some(model_id), mode)
+                    .await
+                {
+                    Ok(new_runtime) => new_runtime,
+                    Err(error) => {
+                        let _ = persist_reasoning_effort(&paths, old_effort);
+                        return Err(format!("failed to apply the reasoning variant: {error}"));
+                    }
+                };
+            if new_runtime.reasoning_effort != requested {
+                let applied_model = new_runtime.model.id.clone();
+                new_runtime.shutdown().await;
+                let _ = persist_reasoning_effort(&paths, old_effort);
+                return Err(format!(
+                    "reasoning effort `{}` could not be applied to model `{applied_model}`",
+                    requested.map_or("default", ReasoningEffort::as_str)
+                ));
+            }
+            let (new_runtime, new_bridge) = self.adopt_runtime(new_runtime);
+            let (old_runtime, old_bridge) = {
+                let mut state = self.inner.lock().await;
+                if state.retired {
+                    drop(state);
+                    retire_runtime(Some(new_bridge), Some(new_runtime)).await;
+                    return Err("the TruongCode runtime has been shut down".to_owned());
+                }
+                let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
+                let old_bridge = state.bridge.replace(new_bridge);
+                if let Some(session) = state.session.clone() {
+                    let runner = new_runtime.runner_for(&session);
+                    if runner.mode() != state.mode {
+                        runner.set_mode(state.mode);
+                    }
+                    state.runner = Some(Arc::new(runner));
+                } else {
+                    state.runner = None;
+                }
+                state.busy = false;
+                (old_runtime, old_bridge)
+            };
+            retire_runtime(old_bridge, old_runtime).await;
+            Ok(())
+        }
+        .await;
+        self.end_transition().await;
+        result?;
+        self.snapshot().await
+    }
+
     /// Rebuild the runtime for another catalog model, keeping the workspace,
     /// SQLite DB, state root and active session.
     ///
@@ -725,6 +829,13 @@ impl AppRuntime {
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
             let mode = self.inner.lock().await.mode;
+            // Picking another model resets the reasoning variant to that model's
+            // default (Default/None): a variant selected for the previous model
+            // must never carry across a model switch. Persisting "default" also
+            // keeps the next launch/new session on the reset value.
+            if let Err(error) = persist_reasoning_effort(&runtime.loaded.paths, None) {
+                tracing::warn!(%error, "failed to reset the reasoning variant for the model switch");
+            }
             let new_runtime = build_runtime(
                 &self.options,
                 &runtime.workspace_root,
@@ -1151,6 +1262,8 @@ impl AppRuntime {
             workspace_path: runtime.workspace_key.clone(),
             model_id: runtime.model.id.clone(),
             mode,
+            reasoning_effort: runtime.reasoning_effort,
+            reasoning_variants: reasoning_variants(&runtime.model),
             busy,
             session: session.as_ref().map(SessionDto::from),
             sessions,
@@ -1399,6 +1512,24 @@ fn workspace_sessions(runtime: &Runtime) -> Result<Vec<SessionDto>, String> {
 fn parse_session_id(session_id: &str) -> Result<Uuid, String> {
     Uuid::parse_str(session_id.trim())
         .map_err(|error| format!("invalid session id `{session_id}`: {error}"))
+}
+
+/// Parse a `set_reasoning_effort` argument: `None`, blank or `"default"` map
+/// to `Default` (no explicit effort); known effort names parse; unknown values
+/// are a clean error naming the accepted variants.
+fn parse_reasoning_effort_arg(raw: Option<&str>) -> Result<Option<ReasoningEffort>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return Ok(None);
+    }
+    ReasoningEffort::parse(trimmed).map(Some).ok_or_else(|| {
+        format!(
+            "unknown reasoning effort `{trimmed}`; expected one of default, low, medium, high, xhigh, max"
+        )
+    })
 }
 
 /// Build the Home overview for `runtime`: projects from the same grouping as

@@ -20,6 +20,22 @@ export const UPDATE_PROGRESS_EVENT_NAME = 'desktop-update-progress';
 // ---------------------------------------------------------------------------
 
 export type AgentMode = 'build' | 'plan' | 'explore';
+
+/**
+ * Reasoning-effort values on the wire/config (snake_case; `xhigh`/`max` match
+ * OpenAI's `reasoning_effort` spelling). `Default` is represented by `null`.
+ */
+export type ReasoningEffort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+/** Variant id accepted by `set_reasoning_effort` (`default` = no explicit effort). */
+export type ReasoningVariantId = 'default' | ReasoningEffort;
+
+/** One selectable reasoning variant (T6.1): `Default` first, then Low–Max. */
+export interface ReasoningVariant {
+  id: ReasoningVariantId;
+  /** Human label: `Default`, `Low`, `Medium`, `High`, `XHigh`, `Max`. */
+  label: string;
+}
 export type PermissionAction =
   | 'read'
   | 'edit'
@@ -164,6 +180,12 @@ export interface ModelDto {
   max_output: number;
   supports_thinking: boolean;
   supports_caching: boolean;
+  /**
+   * Selectable reasoning variants, `Default` first (T6.1). Non-reasoning
+   * models (for example GPT-4.1) expose only `Default`; Anthropic
+   * extended-thinking models and Muse Ember add Low–Max.
+   */
+  reasoning_variants: ReasoningVariant[];
   input_cost_per_mtok: number;
   output_cost_per_mtok: number;
 }
@@ -176,6 +198,10 @@ export interface WorkspaceSnapshot {
   model_id: string;
   /** Effective agent mode for the active/next session. */
   mode: AgentMode;
+  /** Current reasoning variant for the active model; `null` = Default. */
+  reasoning_effort: ReasoningEffort | null;
+  /** Selectable variants for the active model, `Default` first. */
+  reasoning_variants: ReasoningVariant[];
   /** True while a turn is running. */
   busy: boolean;
   /** Active session, or null before the first session exists. */
@@ -198,6 +224,10 @@ export interface SessionDetail {
   model_id: string;
   /** Effective mode used for the next turn in this session. */
   mode: AgentMode;
+  /** Current reasoning variant for the effective model (T6.1); null = Default. */
+  reasoning_effort: ReasoningEffort | null;
+  /** Selectable reasoning variants for the effective model, Default first. */
+  reasoning_variants: ReasoningVariant[];
 }
 
 /** Returned by `send_prompt`; the turn runs in the background and streams over `agent-event`. */
@@ -501,6 +531,20 @@ export function loadSession(sessionId: string): Promise<SessionDetail> {
 /** Rebuild the runtime for another catalog model; keeps the workspace and active session. */
 export function setModel(modelId: string): Promise<WorkspaceSnapshot> {
   return invoke<WorkspaceSnapshot>('set_model', { modelId });
+}
+
+/**
+ * Select a reasoning variant for the active model (T6.1). `null` / `'default'`
+ * selects the Default variant (no explicit effort). The host validates the
+ * variant against the active model, persists the choice globally and returns
+ * the refreshed workspace snapshot.
+ */
+export function setReasoningEffort(
+  effort: ReasoningEffort | 'default' | null,
+): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('set_reasoning_effort', {
+    effort: effort === 'default' ? null : effort,
+  });
 }
 
 /** Rebuild the runtime for another project directory. `path` is an absolute directory path. */

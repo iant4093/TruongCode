@@ -40,11 +40,12 @@ pub use commands::{
     bootstrap, cancel_turn, compact_now, complete_setup, export_session_json, get_composer_menu,
     get_home_overview, get_setup_info, list_models, list_projects, list_sessions, load_session,
     new_session, open_session_anywhere, open_workspace, rename_session, reply_permission,
-    send_prompt, set_model, switch_mode, undo_snapshot,
+    send_prompt, set_model, set_reasoning_effort, switch_mode, undo_snapshot,
 };
 pub use dto::{
     ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto, MessageDto, ModelDto, ProjectDto,
-    SendPromptResult, SessionDetail, SessionDto, SessionExport, UndoResult, WorkspaceSnapshot,
+    ReasoningVariantDto, SendPromptResult, SessionDetail, SessionDto, SessionExport, UndoResult,
+    WorkspaceSnapshot,
 };
 pub use setup::{KeySource, SetupInfo, SetupModel, SetupProvider};
 pub use updater::{
@@ -145,6 +146,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             open_session_anywhere,
             rename_session,
             export_session_json,
+            set_reasoning_effort,
             undo_snapshot,
             new_session,
             load_session,
