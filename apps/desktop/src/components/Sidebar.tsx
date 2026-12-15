@@ -1,18 +1,21 @@
 // Template Codex Dark sidebar: brand, New session action, scrollable session
-// list (nested subagent children), the bottom workspace/runtime status card and
-// the Settings nav item. macOS gets a drag spacer for the overlay titlebar.
-import { useEffect, useMemo, useState } from 'react';
+// list (nested subagent children) with an opencode-style title search
+// (Cmd/Ctrl+K), the bottom workspace/runtime status card and the Settings nav
+// item. macOS gets a drag spacer for the overlay titlebar.
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CornerDownRight,
   Loader2,
   MessageSquare,
   Plus,
+  Search,
   Settings as SettingsIcon,
+  X,
 } from 'lucide-react';
 import type { WorkbenchState } from '../lib/workbench';
 import { totalUsage } from '../lib/ledger';
 import { formatCost, formatTokens, modeLabel, modelDisplayName } from '../lib/format';
-import { layoutSessions, sessionTitle } from '../lib/sessions';
+import { filterSessionRows, layoutSessions, sessionTitle } from '../lib/sessions';
 import {
   sessionMeta,
   workspaceBasename,
@@ -26,6 +29,8 @@ export type ShellPhase = 'loading' | 'setup' | 'ready';
 const nativeMacTitlebar = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
 const shortcutHint =
   typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent) ? '⌘N' : 'Ctrl N';
+const searchShortcutHint =
+  typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent) ? '⌘K' : 'Ctrl K';
 
 export function Sidebar({
   view,
@@ -35,6 +40,7 @@ export function Sidebar({
   resyncing,
   locked,
   appVersion,
+  searchFocusSignal,
   onNewSession,
   onSelectSession,
   onOpenWorkspace,
@@ -48,12 +54,18 @@ export function Sidebar({
   /** True while an update is installing; navigation/conflicting actions lock. */
   locked: boolean;
   appVersion: string | null;
+  /** Monotonic signal from Cmd/Ctrl+K: focus and select the session search field. */
+  searchFocusSignal: number;
   onNewSession: () => void;
   onSelectSession: (sessionId: string) => void;
   onOpenWorkspace: () => void;
   onOpenSettings: () => void;
 }) {
   const [now, setNow] = useState(() => Date.now());
+  const [query, setQuery] = useState('');
+  const searchRef = useRef<HTMLInputElement>(null);
+  const appliedSearchSignal = useRef(0);
+  const lastWorkspacePath = useRef(board.workspacePath);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 30_000);
@@ -61,11 +73,60 @@ export function Sidebar({
   }, []);
 
   const rows = useMemo(() => layoutSessions(board.sessions), [board.sessions]);
+  const visibleRows = useMemo(() => filterSessionRows(rows, query), [rows, query]);
   const telemetry = useMemo(() => totalUsage(board.turns), [board.turns]);
   const pending = pendingSessionId !== null || resyncing;
   const ready = phase === 'ready';
   const versionText = versionLabel(appVersion);
   const canOpenWorkspace = phase !== 'loading' && pendingSessionId === null && !resyncing;
+  const showSearch = rows.length > 0;
+  const filtering = query.trim().length > 0;
+
+  // Cmd/Ctrl+K bumps `searchFocusSignal` in the app shell (which owns the
+  // modal/loading/update guards); focus the field and select the current query
+  // so typing starts a fresh search.
+  useEffect(() => {
+    if (searchFocusSignal === appliedSearchSignal.current) return;
+    appliedSearchSignal.current = searchFocusSignal;
+    if (searchFocusSignal <= 0) return;
+    const input = searchRef.current;
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }, [searchFocusSignal, showSearch]);
+
+  // A workspace switch clears the session list; drop any stale query so the
+  // next workspace's threads are never hidden by it.
+  useEffect(() => {
+    if (rows.length === 0 && query.length > 0) {
+      setQuery('');
+    }
+  }, [rows.length, query]);
+
+  // Even when the new workspace already has sessions (so the list never goes
+  // empty), a workspace change starts with a clean search field.
+  useEffect(() => {
+    if (lastWorkspacePath.current === board.workspacePath) return;
+    lastWorkspacePath.current = board.workspacePath;
+    setQuery('');
+  }, [board.workspacePath]);
+
+  // Cmd/Ctrl+N and `/new` create a thread through the app shell (not the
+  // button below): clear the filter as soon as the new-session boot starts so
+  // the fresh active thread is visible instead of hidden by a stale query.
+  useEffect(() => {
+    if (pendingSessionId === '__new__' && query.length > 0) {
+      setQuery('');
+    }
+  }, [pendingSessionId, query]);
+
+  // Starting a fresh thread clears the filter so the new active session is
+  // visible even if a previous search would have hidden it.
+  function handleNewSession() {
+    setQuery('');
+    onNewSession();
+  }
 
   const runtime =
     phase === 'ready'
@@ -88,7 +149,7 @@ export function Sidebar({
         <button
           type="button"
           className="nav-item new-session-item"
-          onClick={onNewSession}
+          onClick={handleNewSession}
           disabled={!ready || pending || locked}
           title={shortcutHint ? `New session (${shortcutHint})` : 'New session'}
         >
@@ -99,6 +160,55 @@ export function Sidebar({
 
         <div className="sidebar-section-label">Sessions</div>
 
+        {showSearch && (
+          <div className="session-search">
+            <Search size={13} className="session-search-icon" aria-hidden="true" />
+            <input
+              ref={searchRef}
+              type="search"
+              className="session-search-input"
+              placeholder="Search sessions…"
+              aria-label="Search sessions"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape' && query.length > 0) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setQuery('');
+                }
+              }}
+              autoComplete="off"
+              spellCheck={false}
+              enterKeyHint="search"
+            />
+            {query.length > 0 ? (
+              <button
+                type="button"
+                className="session-search-clear"
+                aria-label="Clear session search"
+                title="Clear search"
+                onClick={() => {
+                  setQuery('');
+                  searchRef.current?.focus();
+                }}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            ) : (
+              <kbd className="session-search-kbd" aria-hidden="true" title={`Focus search (${searchShortcutHint})`}>
+                {searchShortcutHint}
+              </kbd>
+            )}
+          </div>
+        )}
+
+        {showSearch && filtering && visibleRows.length > 0 && (
+          <div className="session-search-meta">
+            {visibleRows.length} of {rows.length} {rows.length === 1 ? 'session' : 'sessions'}
+          </div>
+        )}
+
         <div className="session-list" aria-label="Session history">
           {rows.length === 0 ? (
             <p className="sidebar-empty">
@@ -108,8 +218,12 @@ export function Sidebar({
                   ? 'Sessions appear once you connect a provider.'
                   : 'Reading sessions…'}
             </p>
+          ) : visibleRows.length === 0 ? (
+            <p className="sidebar-empty session-search-empty" role="status">
+              No sessions match “{query.trim()}”
+            </p>
           ) : (
-            rows.map((row) => {
+            visibleRows.map((row) => {
               const active = row.session.id === board.activeSessionId;
               const loading = row.session.id === pendingSessionId;
               const title = sessionTitle(row.session);
