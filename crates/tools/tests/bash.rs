@@ -143,6 +143,35 @@ fn allow_context(temp: &TempDir) -> (ToolContext, Arc<StubPermissionRequester>) 
     (ctx, requester)
 }
 
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_echo_smoke() {
+    let temp = TempDir::new().expect("tempdir");
+    let (ctx, _requester) = allow_context(&temp);
+    let tool = BashTool::new();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tool.execute(json!({ "command": "echo windows-ok" }), &ctx),
+    )
+    .await;
+    match result {
+        Err(_) => panic!("windows echo command timed out after 15s"),
+        Ok(Err(error)) => panic!("windows echo command failed: {error}"),
+        Ok(Ok(output)) => {
+            assert!(
+                output.content.contains("windows-ok"),
+                "unexpected output: {}",
+                output.content
+            );
+            assert!(
+                output.content.contains("Exit code: 0"),
+                "unexpected output: {}",
+                output.content
+            );
+        }
+    }
+}
+
 #[test]
 fn definition_and_contract_metadata() {
     let tool = BashTool::new();

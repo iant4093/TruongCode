@@ -19,7 +19,7 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use serde_json::Value;
 use tempfile::TempDir;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command as TokioCommand;
 use uuid::Uuid;
 
@@ -281,10 +281,42 @@ async fn run_child(mut command: TokioCommand, label: &str, stdin_data: Option<&s
         }
         let _ = stdin.shutdown().await;
     }
-    tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
-        .await
-        .unwrap_or_else(|_| panic!("opencode-rs `{label}` did not finish within 30s"))
-        .unwrap_or_else(|error| panic!("wait for opencode-rs `{label}`: {error}"))
+    match tokio::time::timeout(Duration::from_secs(30), child.wait()).await {
+        Ok(status) => {
+            let status =
+                status.unwrap_or_else(|error| panic!("wait for opencode-rs `{label}`: {error}"));
+            let stdout = read_stream(child.stdout.take(), Duration::from_secs(5)).await;
+            let stderr = read_stream(child.stderr.take(), Duration::from_secs(5)).await;
+            Output {
+                status,
+                stdout,
+                stderr,
+            }
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let stdout = read_stream(child.stdout.take(), Duration::from_secs(2)).await;
+            let stderr = read_stream(child.stderr.take(), Duration::from_secs(2)).await;
+            panic!(
+                "opencode-rs `{label}` did not finish within 30s\npartial stdout:\n{}\npartial stderr:\n{}",
+                String::from_utf8_lossy(&stdout),
+                String::from_utf8_lossy(&stderr)
+            );
+        }
+    }
+}
+
+async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
+    stream: Option<R>,
+    timeout: Duration,
+) -> Vec<u8> {
+    let Some(mut stream) = stream else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    let _ = tokio::time::timeout(timeout, stream.read_to_end(&mut bytes)).await;
+    bytes
 }
 
 fn stdout_of(output: &Output) -> String {
