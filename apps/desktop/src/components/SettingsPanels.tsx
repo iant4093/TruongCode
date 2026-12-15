@@ -4,11 +4,13 @@
 // inside the tabbed SettingsView and keep the template's clean Codex Dark card
 // language.
 import { useEffect, useRef, useState } from 'react';
-import { Check, Copy, Keyboard, Pencil, Plug, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import type { FormEvent } from 'react';
+import { Check, ChevronDown, Copy, Keyboard, Pencil, Plug, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import type {
   McpServerInput,
   McpServerSetting,
   PermissionEffect,
+  PermissionPatternRule,
   SettingsOverview,
 } from '../contract';
 import { copyToClipboard } from '../lib/clipboard';
@@ -16,9 +18,12 @@ import {
   PERMISSION_ACTION_META,
   PERMISSION_EFFECT_META,
   mcpTransportLabel,
+  permissionEffectLabel,
   permissionEffectMeta,
   permissionPatternNote,
+  permissionRulesLabel,
   shortcutGroups,
+  validatePermissionPattern,
 } from '../lib/settings';
 import type { ShellPhase } from './Sidebar';
 import { McpDeleteModal, McpServerModal } from './McpServerModal';
@@ -92,6 +97,141 @@ function UnavailablePanel({ phase }: { phase: ShellPhase }) {
   );
 }
 
+/**
+ * Expandable per-action pattern-rule editor (T19): lists the explicit global
+ * rules in engine evaluation order with remove buttons, plus an inline add form
+ * (pattern + effect). Validation mirrors the host; errors from the host land in
+ * the panel-level error banner. The simple Allow/Ask/Deny control above still
+ * replaces all rules for the action (with the warning note).
+ */
+function PermissionRuleEditor({
+  action,
+  label,
+  rules,
+  disabled,
+  pending,
+  onAdd,
+  onRemove,
+}: {
+  action: string;
+  label: string;
+  rules: PermissionPatternRule[];
+  disabled: boolean;
+  pending: boolean;
+  onAdd: (action: string, pattern: string, effect: PermissionEffect) => Promise<boolean>;
+  onRemove: (action: string, pattern: string, effect: PermissionEffect) => Promise<boolean>;
+}) {
+  const [pattern, setPattern] = useState('');
+  const [effect, setEffect] = useState<PermissionEffect>('allow');
+  const [patternError, setPatternError] = useState<string | null>(null);
+  const [removing, setRemoving] = useState<string | null>(null);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (disabled) return;
+    const error = validatePermissionPattern(pattern);
+    if (error !== null) {
+      setPatternError(error);
+      return;
+    }
+    setPatternError(null);
+    const ok = await onAdd(action, pattern.trim(), effect);
+    if (ok) setPattern('');
+  }
+
+  async function remove(rule: PermissionPatternRule, key: string) {
+    if (disabled) return;
+    setRemoving(key);
+    await onRemove(action, rule.pattern, rule.effect);
+    setRemoving(null);
+  }
+
+  return (
+    <div className="settings-permission-rules-panel" id={`permission-rules-${action}`}>
+      {rules.length > 0 ? (
+        <ul className="settings-permission-rule-list" aria-label={`${label} pattern rules`}>
+          {rules.map((rule) => {
+            const key = `${rule.pattern}\u0000${rule.effect}`;
+            return (
+              <li key={key} className="settings-permission-rule" data-pattern={rule.pattern}>
+                <code className="settings-permission-rule-pattern">{rule.pattern}</code>
+                <span className="settings-permission-rule-arrow" aria-hidden="true">
+                  →
+                </span>
+                <span className={`settings-permission-rule-effect is-${rule.effect}`}>
+                  {permissionEffectLabel(rule.effect)}
+                </span>
+                <button
+                  type="button"
+                  className="icon-button settings-permission-rule-remove"
+                  aria-label={`Remove pattern rule ${rule.pattern} (${permissionEffectLabel(rule.effect)})`}
+                  title="Remove pattern rule"
+                  disabled={disabled || removing !== null}
+                  onClick={() => void remove(rule, key)}
+                >
+                  {pending && removing === key ? (
+                    <Spinner size={11} />
+                  ) : (
+                    <X size={13} aria-hidden="true" />
+                  )}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        <p className="muted settings-permission-rules-empty">
+          No pattern rules yet. The Allow / Ask / Deny buttons above apply one catch-all rule for
+          this action. Add a pattern to allow, ask or deny a specific command, path or URL.
+        </p>
+      )}
+      <form className="settings-permission-rule-form" onSubmit={(event) => void submit(event)}>
+        <input
+          type="text"
+          className="text-input settings-permission-pattern-input"
+          placeholder="Pattern — e.g. git * or src/**"
+          aria-label={`Pattern for ${label}`}
+          value={pattern}
+          onChange={(event) => {
+            setPattern(event.target.value);
+            if (patternError !== null) setPatternError(null);
+          }}
+          disabled={disabled}
+          autoComplete="off"
+          spellCheck={false}
+        />
+        <select
+          className="text-input settings-permission-effect-select"
+          aria-label={`Effect for the new ${label} rule`}
+          value={effect}
+          onChange={(event) => setEffect(event.target.value as PermissionEffect)}
+          disabled={disabled}
+        >
+          {PERMISSION_EFFECT_META.map((option) => (
+            <option key={option.effect} value={option.effect}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+        <button type="submit" className="button settings-permission-rule-add" disabled={disabled}>
+          {pending ? <Spinner size={12} /> : <Plus size={13} aria-hidden="true" />}
+          Add rule
+        </button>
+      </form>
+      {patternError !== null && (
+        <div className="settings-permission-rule-error" role="alert">
+          {patternError}
+        </div>
+      )}
+      <p className="muted settings-permission-rules-hint">
+        Shown in the order the permission engine evaluates them: least specific first, the last
+        matching rule wins, and any matching global Deny always wins. Rules are global-only —
+        project config can still narrow them.
+      </p>
+    </div>
+  );
+}
+
 export function PermissionsPanel({
   phase,
   busy,
@@ -103,6 +243,8 @@ export function PermissionsPanel({
   actionError,
   onRetry,
   onSetPermission,
+  onAddPermissionRule,
+  onRemovePermissionRule,
 }: {
   phase: ShellPhase;
   /** True while a turn is running; permission changes are refused then. */
@@ -116,9 +258,27 @@ export function PermissionsPanel({
   actionError: string | null;
   onRetry: () => void;
   onSetPermission: (action: string, effect: PermissionEffect) => void;
+  onAddPermissionRule: (
+    action: string,
+    pattern: string,
+    effect: PermissionEffect,
+  ) => Promise<boolean>;
+  onRemovePermissionRule: (
+    action: string,
+    pattern: string,
+    effect: PermissionEffect,
+  ) => Promise<boolean>;
 }) {
   const rows = overview?.permissions ?? [];
   const disabled = busy || locked || pendingAction !== null;
+  // First action that already carries pattern rules opens by default so the
+  // rules are visible without a click; the user can collapse or open any other
+  // action. `undefined` = not initialized yet, `null` = all collapsed.
+  const [expandedAction, setExpandedAction] = useState<string | null | undefined>(undefined);
+  useEffect(() => {
+    if (expandedAction !== undefined || overview === null) return;
+    setExpandedAction(overview.permissions.find((row) => row.rules.length > 0)?.action ?? null);
+  }, [overview, expandedAction]);
 
   return (
     <section aria-labelledby="settings-permissions-title">
@@ -142,8 +302,9 @@ export function PermissionsPanel({
       <p className="settings-note">
         Project <code>opencode.toml</code> can only narrow these rules (it can add Ask/Deny
         restrictions, never wider access); MCP servers are global-only. Global <strong>Deny</strong>{' '}
-        rules are absolute. Changing an action replaces that action&rsquo;s existing global rules
-        (including pattern rules) with a single rule.
+        rules are absolute. The Allow / Ask / Deny buttons replace an action&rsquo;s existing
+        global rules (including pattern rules) with a single rule; open <strong>Pattern rules</strong>{' '}
+        under an action to add or remove exceptions.
       </p>
 
       {phase !== 'ready' ? (
@@ -187,57 +348,105 @@ export function PermissionsPanel({
                 const current = (setting?.effect ?? 'ask') as PermissionEffect;
                 const currentMeta = permissionEffectMeta(current);
                 const patternNote = setting ? permissionPatternNote(setting) : null;
+                const rules = setting?.rules ?? [];
+                const rulesLabel = setting ? permissionRulesLabel(setting) : 'Pattern rules';
+                const hasPatternRules = setting?.has_pattern_rules ?? false;
+                const expanded = expandedAction === meta.action;
                 const pending = pendingAction === meta.action;
                 const rowDisabled = disabled || rows.length === 0;
                 return (
                   <div
                     key={meta.action}
-                    className={`settings-permission-row${pending ? ' is-pending' : ''}`}
+                    className={`settings-permission-row${pending ? ' is-pending' : ''}${
+                      expanded ? ' is-expanded' : ''
+                    }`}
                     aria-busy={pending || undefined}
                     data-action={meta.action}
                   >
-                    <div className="settings-permission-copy">
-                      <div className="settings-settings-permission-label-row">
-                        <span className="settings-permission-label">{meta.label}</span>
-                        <code className="settings-permission-key">{meta.action}</code>
-                        <span className="settings-permission-current" title={currentMeta.hint}>
-                          {currentMeta.label} — {currentMeta.hint}
-                        </span>
+                    <div className="settings-permission-line">
+                      <div className="settings-permission-copy">
+                        <div className="settings-settings-permission-label-row">
+                          <span className="settings-permission-label">{meta.label}</span>
+                          <code className="settings-permission-key">{meta.action}</code>
+                          <span className="settings-permission-current" title={currentMeta.hint}>
+                            {currentMeta.label} — {currentMeta.hint}
+                          </span>
+                        </div>
+                        <div className="muted settings-permission-description">
+                          {meta.description}
+                        </div>
+                        {patternNote !== null && (
+                          <div className="settings-permission-pattern-note">{patternNote}</div>
+                        )}
                       </div>
-                      <div className="muted settings-permission-description">{meta.description}</div>
-                      {patternNote !== null && (
-                        <div className="settings-permission-pattern-note">{patternNote}</div>
-                      )}
+                      <div
+                        className={`settings-settings-permission-choices is-${current}`}
+                        role="radiogroup"
+                        aria-label={`${meta.label} permission`}
+                        aria-busy={pending || undefined}
+                      >
+                        {PERMISSION_EFFECT_META.map((option) => {
+                          const selected = current === option.effect;
+                          return (
+                            <button
+                              key={option.effect}
+                              type="button"
+                              role="radio"
+                              aria-checked={selected}
+                              aria-label={`${option.label} — ${option.hint}`}
+                              title={
+                                selected && hasPatternRules
+                                  ? `Replace all pattern rules with ${option.label}`
+                                  : option.hint
+                              }
+                              className={`settings-permission-choice is-${option.effect}${
+                                selected ? ' is-active' : ''
+                              }`}
+                              disabled={rowDisabled}
+                              onClick={() => {
+                                if (rowDisabled) return;
+                                // Clicking the active choice normally is a no-op; with
+                                // pattern rules it replaces them with one catch-all rule.
+                                if (!selected || hasPatternRules) {
+                                  onSetPermission(meta.action, option.effect);
+                                }
+                              }}
+                            >
+                              {pending && selected && <Spinner size={12} />}
+                              {option.label}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
-                    <div
-                      className={`settings-settings-permission-choices is-${current}`}
-                      role="radiogroup"
-                      aria-label={`${meta.label} permission`}
-                      aria-busy={pending || undefined}
-                    >
-                      {PERMISSION_EFFECT_META.map((option) => {
-                        const selected = current === option.effect;
-                        return (
-                          <button
-                            key={option.effect}
-                            type="button"
-                            role="radio"
-                            aria-checked={selected}
-                            aria-label={`${option.label} — ${option.hint}`}
-                            title={option.hint}
-                            className={`settings-permission-choice is-${option.effect}${
-                              selected ? ' is-active' : ''
-                            }`}
-                            disabled={rowDisabled}
-                            onClick={() => {
-                              if (!rowDisabled && !selected) onSetPermission(meta.action, option.effect);
-                            }}
-                          >
-                            {pending && selected && <Spinner size={12} />}
-                            {option.label}
-                          </button>
-                        );
-                      })}
+                    <div className="settings-permission-rules">
+                      <button
+                        type="button"
+                        className="settings-permission-rules-toggle"
+                        aria-expanded={expanded}
+                        aria-controls={`permission-rules-${meta.action}`}
+                        onClick={() => setExpandedAction(expanded ? null : meta.action)}
+                      >
+                        <ChevronDown
+                          size={13}
+                          aria-hidden="true"
+                          className={`settings-permission-rules-chevron${
+                            expanded ? ' is-open' : ''
+                          }`}
+                        />
+                        {rulesLabel}
+                      </button>
+                      {expanded && (
+                        <PermissionRuleEditor
+                          action={meta.action}
+                          label={meta.label}
+                          rules={rules}
+                          disabled={rowDisabled}
+                          pending={pending}
+                          onAdd={onAddPermissionRule}
+                          onRemove={onRemovePermissionRule}
+                        />
+                      )}
                     </div>
                   </div>
                 );
@@ -246,8 +455,11 @@ export function PermissionsPanel({
           </div>
           <p className="settings-footnote">
             Unsaved changes are not queued: each click saves immediately. Other actions, pattern
-            rules for other actions, <code>default_model</code>, <code>reasoning_effort</code> and
-            MCP configuration are preserved.
+            rules for other actions, <code>title_model</code>, <code>default_model</code>,{' '}
+            <code>reasoning_effort</code> and MCP configuration are preserved. Adding a pattern to
+            an action that uses one Allow / Ask / Deny rule keeps that effect as the catch-all{' '}
+            <code>*</code> rule; removing the last pattern leaves the action on the engine&rsquo;s{' '}
+            <code>ask</code> fallback.
           </p>
         </>
       )}

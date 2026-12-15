@@ -331,6 +331,15 @@ pub struct Runtime {
     pub explore_provider: Arc<dyn Provider>,
     /// Cheap explore model catalog entry.
     pub explore_model: ModelSpec,
+    /// Optional dedicated title-generation provider/model override resolved
+    /// from the `title_model` config key (T19).
+    ///
+    /// `None` means **Automatic**: detached titling keeps using the
+    /// explore/subagent wiring ([`Runtime::explore_model`]) exactly as before.
+    /// When the configured title model is unknown, its provider is missing or
+    /// its API key cannot be resolved, startup logs a warning and this stays
+    /// `None` (Automatic fallback) instead of failing.
+    pub title_generation: Option<(Arc<dyn Provider>, ModelSpec)>,
     /// Effective system prompt for [`Runtime::model`]: the loaded prompt
     /// (bundled or overridden) optimized for the selected model id via
     /// [`optimize_system_prompt`],
@@ -420,6 +429,32 @@ impl Runtime {
         } else {
             let key = loaded.resolve_api_key_for_provider(&explore_provider_spec.id)?;
             build_provider(&explore_provider_spec, &key)
+        };
+
+        // --- optional dedicated title-generation model (T19) -------------------
+        // `title_model` missing = Automatic (unchanged explore/subagent wiring).
+        // A stale preference (unknown model/provider or missing key) must never
+        // block startup: log a warning and fall back to Automatic titling.
+        let title_generation = match loaded.config.title_model.as_deref() {
+            Some(model_id) => match resolve_title_model(
+                &loaded,
+                model_id,
+                &provider_spec,
+                &provider,
+                &explore_provider_spec,
+                &explore_provider,
+            ) {
+                Ok(resolved) => Some(resolved),
+                Err(reason) => {
+                    tracing::warn!(
+                        %model_id,
+                        %reason,
+                        "title model unavailable; falling back to Automatic title generation"
+                    );
+                    None
+                }
+            },
+            None => None,
         };
 
         // --- system prompt = model-optimized loaded prompt + AGENTS.md --------
@@ -514,6 +549,7 @@ impl Runtime {
             reasoning_effort,
             explore_provider,
             explore_model,
+            title_generation,
             system_prompt,
             tools,
             file_tracker: Arc::new(InMemoryFileTracker::new()),
@@ -571,7 +607,7 @@ impl Runtime {
         let snapshots: Arc<dyn SnapshotManager> = Arc::new(self.snapshot_manager.clone());
         let file_tracker: Arc<dyn FileTracker> = self.file_tracker.clone();
         let lsp_client: Arc<dyn LspClient> = self.lsp.clone();
-        let config = AgentRunnerConfig::new(
+        let mut config = AgentRunnerConfig::new(
             session.id,
             Arc::clone(&self.provider),
             self.model.clone(),
@@ -600,6 +636,11 @@ impl Runtime {
                 &self.explore_model.id,
             )),
         );
+        // A dedicated title model overrides only the detached titler; the main
+        // chat turn, compaction and Explore subagents keep their own wiring.
+        if let Some((provider, model)) = &self.title_generation {
+            config = config.with_title_model(Arc::clone(provider), model.clone());
+        }
         AgentRunner::new(config)
     }
 
@@ -801,6 +842,37 @@ pub async fn undo(
         snapshot,
         restored_files,
     })
+}
+
+/// Resolve the optional `title_model` override to its provider instance and
+/// catalog entry.
+///
+/// The provider is reused when the title model lives on the main or explore
+/// provider; a model on another provider resolves that provider's API key and
+/// builds a dedicated instance. Any failure (unknown model, unknown provider,
+/// missing key) is a clean error so the caller falls back to Automatic titling.
+fn resolve_title_model(
+    loaded: &LoadedConfig,
+    model_id: &str,
+    main_provider_spec: &ProviderSpec,
+    main_provider: &Arc<dyn Provider>,
+    explore_provider_spec: &ProviderSpec,
+    explore_provider: &Arc<dyn Provider>,
+) -> Result<(Arc<dyn Provider>, ModelSpec), String> {
+    let resolved = loaded
+        .resolve_model(model_id)
+        .map_err(|error| error.to_string())?;
+    let provider = if resolved.provider.id == main_provider_spec.id {
+        Arc::clone(main_provider)
+    } else if resolved.provider.id == explore_provider_spec.id {
+        Arc::clone(explore_provider)
+    } else {
+        let key = loaded
+            .resolve_api_key_for_provider(&resolved.provider.id)
+            .map_err(|error| error.to_string())?;
+        build_provider(resolved.provider, &key)
+    };
+    Ok((provider, resolved.model.clone()))
 }
 
 /// Build the provider adapter selected by `provider.kind`.

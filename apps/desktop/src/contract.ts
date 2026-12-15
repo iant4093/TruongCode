@@ -526,6 +526,16 @@ export function renameSession(title: string): Promise<WorkspaceSnapshot> {
 /** Permission effects editable in Settings → Permissions (T6.3). */
 export type PermissionEffect = 'allow' | 'ask' | 'deny';
 
+/** One explicit global pattern rule, in permission-engine evaluation order (T19). */
+export interface PermissionPatternRule {
+  /** Canonical action key this rule belongs to. */
+  action: string;
+  /** Glob pattern as written in `[permissions.<action>]` (for example `git *`). */
+  pattern: string;
+  /** Effect for this pattern: allow, ask or deny. */
+  effect: PermissionEffect;
+}
+
 /** One global permission setting in the Settings overview. */
 export interface PermissionSetting {
   /** Canonical action key: read, edit, glob, grep, shell, webfetch, subagent. */
@@ -536,6 +546,12 @@ export interface PermissionSetting {
   has_pattern_rules: boolean;
   /** Number of pattern rules in that table (0 for a string/missing entry). */
   pattern_count: number;
+  /**
+   * Explicit global pattern rules in engine evaluation order (least specific
+   * first; last matching rule wins; global Deny always wins). Empty for a
+   * single string shorthand or a missing action. Project rules are never sent.
+   */
+  rules: PermissionPatternRule[];
 }
 
 /** Normalized MCP transport exposed by the host (`http` covers streamable HTTP). */
@@ -597,6 +613,12 @@ export interface McpServerInput {
 export interface SettingsOverview {
   /** Absolute path of the global config file. */
   config_path: string;
+  /**
+   * Dedicated title-generation model id (T19), or `null` for Automatic (the
+   * explore model, else the chat model). The runtime falls back to Automatic
+   * when the chosen model/provider is unavailable.
+   */
+  title_model: string | null;
   permissions: PermissionSetting[];
   mcp_servers: McpServerSetting[];
 }
@@ -621,6 +643,43 @@ export function setPermission(
   effect: PermissionEffect,
 ): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_permission', { action, effect });
+}
+
+/**
+ * Set the dedicated title-generation model (T19): a catalog model id, or
+ * `null` for Automatic. Unknown model ids reject cleanly; the host persists the
+ * global `title_model`, rebuilds the runtime (busy turns are refused) and
+ * resolves with the refreshed overview. The main chat model is untouched.
+ */
+export function setTitleModel(model: string | null): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('set_title_model', { model });
+}
+
+/**
+ * Add (or update) one global permission pattern rule. The host validates the
+ * glob, converts a single string shorthand to a pattern table keeping it as the
+ * catch-all `*` rule, persists globally, applies to the live engine and
+ * resolves with the refreshed overview. Busy turns are refused.
+ */
+export function addPermissionRule(
+  action: string,
+  pattern: string,
+  effect: PermissionEffect,
+): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('add_permission_rule', { action, pattern, effect });
+}
+
+/**
+ * Remove one global permission pattern rule (matching pattern + effect). The
+ * host persists globally, applies to the live engine and resolves with the
+ * refreshed overview. Busy turns are refused.
+ */
+export function removePermissionRule(
+  action: string,
+  pattern: string,
+  effect: PermissionEffect,
+): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('remove_permission_rule', { action, pattern, effect });
 }
 
 /**

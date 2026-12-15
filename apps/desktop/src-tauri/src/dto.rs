@@ -205,6 +205,24 @@ pub struct PermissionSettingDto {
     pub has_pattern_rules: bool,
     /// Number of pattern rules in that table (0 for a string/missing entry).
     pub pattern_count: u32,
+    /// Explicit global pattern rules for this action in **engine evaluation
+    /// order** (mirrors the config loader: less specific globs first so the
+    /// last matching rule wins, `*`/`**` catch-alls before specific entries;
+    /// equal specificity keeps declared order). A single string shorthand
+    /// (`edit = "ask"`) has no explicit pattern rules and yields an empty
+    /// list. Project rules are never included.
+    pub rules: Vec<PermissionPatternDto>,
+}
+
+/// One explicit **global** pattern rule for a permission action (T19).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionPatternDto {
+    /// Canonical action key: `read`, `edit`, `glob`, `grep`, `shell`, `webfetch`, `subagent`.
+    pub action: String,
+    /// Glob pattern as written in `[permissions.<action>]` (for example `git *` or `src/**`).
+    pub pattern: String,
+    /// Effect for this pattern: `allow`, `ask` or `deny`.
+    pub effect: String,
 }
 
 /// One **global** MCP server for the Settings → MCP servers list (T6.3, made
@@ -243,6 +261,11 @@ pub struct McpServerSettingDto {
 pub struct SettingsOverview {
     /// Path of the global config file (`<config_dir>/opencode-rs/config.toml`).
     pub config_path: String,
+    /// Global `title_model` setting (T19): dedicated model id for detached
+    /// session title generation, or `None` for **Automatic** (the explore
+    /// model, else the chat model). The runtime falls back to Automatic when a
+    /// configured model is unavailable.
+    pub title_model: Option<String>,
     /// The seven canonical permission actions in fixed order.
     pub permissions: Vec<PermissionSettingDto>,
     /// Global MCP servers sorted by name (read-only; env/headers never included).

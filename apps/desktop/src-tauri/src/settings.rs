@@ -25,7 +25,15 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dto::{McpServerSettingDto, PermissionSettingDto, SettingsOverview};
+use opencode_core::event::EventBus;
+use opencode_core::permission::engine::{PermissionEngine, PermissionMode};
+use opencode_core::permission::{
+    PermissionAction, PermissionEffect, PermissionRule, PermissionScope,
+};
+
+use crate::dto::{
+    McpServerSettingDto, PermissionPatternDto, PermissionSettingDto, SettingsOverview,
+};
 
 /// The seven canonical permission actions exposed by the desktop editor.
 pub const PERMISSION_ACTIONS: [&str; 7] = [
@@ -34,6 +42,9 @@ pub const PERMISSION_ACTIONS: [&str; 7] = [
 
 /// Accepted permission effects.
 pub const PERMISSION_EFFECTS: [&str; 3] = ["allow", "ask", "deny"];
+
+/// Largest accepted permission pattern length (characters).
+pub const PERMISSION_PATTERN_MAX_CHARS: usize = 200;
 
 /// Largest accepted MCP server name (the `[mcp.servers.<name>]` slug) length.
 pub const MCP_NAME_MAX_CHARS: usize = 64;
@@ -94,6 +105,63 @@ fn effect_from_value(value: &toml::Value) -> Option<&'static str> {
     value.as_str().and_then(|text| canonical_effect(text).ok())
 }
 
+/// Literal (non-wildcard, non-separator) character count of a permission glob.
+///
+/// Mirrors `specificity` in `opencode_integrations::config::settings`, which
+/// orders one action's rules from least to most specific before the engine
+/// evaluates them. Duplicated here so the desktop overview can report the
+/// **actual engine order** without exposing the config loader internals.
+fn specificity(pattern: &str) -> usize {
+    pattern
+        .chars()
+        .filter(|character| !matches!(character, '*' | '?' | '[' | ']' | '{' | '}' | '/'))
+        .count()
+}
+
+/// Explicit **global** pattern rules for one action in engine evaluation order.
+///
+/// Mirrors the config loader exactly: iterate the declared `[permissions]`
+/// table order (so `shell`/`bash` alias keys keep their relative order), and
+/// within one table sort by specificity ascending with a stable sort (equal
+/// specificity keeps declared order). String shorthands (`edit = "ask"`) are
+/// not pattern rules and yield an empty list. Project rules are never read
+/// here — only the global table passed in.
+pub fn permission_rules(table: &toml::Table, action: &str) -> Vec<PermissionPatternDto> {
+    let Some(permissions) = table.get("permissions").and_then(toml::Value::as_table) else {
+        return Vec::new();
+    };
+    let keys = permission_keys(action);
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let mut rules: Vec<PermissionPatternDto> = Vec::new();
+    for (key, value) in permissions {
+        if !keys.contains(&key.as_str()) {
+            continue;
+        }
+        let Some(entries) = value.as_table() else {
+            continue;
+        };
+        let mut parsed: Vec<(&str, &'static str)> = entries
+            .iter()
+            .filter_map(|(pattern, effect)| {
+                effect_from_value(effect).map(|effect| (pattern.as_str(), effect))
+            })
+            .collect();
+        parsed.sort_by_key(|(pattern, _)| specificity(pattern));
+        rules.extend(
+            parsed
+                .into_iter()
+                .map(|(pattern, effect)| PermissionPatternDto {
+                    action: action.to_owned(),
+                    pattern: pattern.to_owned(),
+                    effect: effect.to_owned(),
+                }),
+        );
+    }
+    rules
+}
+
 /// Effective **global** permission setting for one action.
 ///
 /// * string entry (`edit = "ask"`) → that effect, no pattern rules;
@@ -104,6 +172,8 @@ fn effect_from_value(value: &toml::Value) -> Option<&'static str> {
 /// * missing action (or invalid value) → `ask`, matching the engine fallback
 ///   for an action with no matching rule.
 pub fn permission_setting(table: &toml::Table, action: &str) -> PermissionSettingDto {
+    let pattern_rules = permission_rules(table, action);
+    let rule_count = u32::try_from(pattern_rules.len()).unwrap_or(u32::MAX);
     let permissions = table.get("permissions").and_then(toml::Value::as_table);
     let mut value = None;
     for key in permission_keys(action) {
@@ -118,9 +188,9 @@ pub fn permission_setting(table: &toml::Table, action: &str) -> PermissionSettin
             effect: canonical_effect(raw).unwrap_or("ask").to_owned(),
             has_pattern_rules: false,
             pattern_count: 0,
+            rules: pattern_rules,
         },
         Some(toml::Value::Table(rules)) => {
-            let pattern_count = u32::try_from(rules.len()).unwrap_or(u32::MAX);
             let effects: BTreeSet<&'static str> =
                 rules.values().filter_map(effect_from_value).collect();
             let catch_all = rules
@@ -136,7 +206,8 @@ pub fn permission_setting(table: &toml::Table, action: &str) -> PermissionSettin
                 action: action.to_owned(),
                 effect: effect.to_owned(),
                 has_pattern_rules: true,
-                pattern_count,
+                pattern_count: rule_count,
+                rules: pattern_rules,
             }
         }
         _ => PermissionSettingDto {
@@ -144,6 +215,7 @@ pub fn permission_setting(table: &toml::Table, action: &str) -> PermissionSettin
             effect: "ask".to_owned(),
             has_pattern_rules: false,
             pattern_count: 0,
+            rules: pattern_rules,
         },
     }
 }
@@ -820,9 +892,229 @@ fn prepare_mcp_server(
 pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> SettingsOverview {
     SettingsOverview {
         config_path: config_path.display().to_string(),
+        title_model: title_model_setting(table),
         permissions: permission_settings(table),
         mcp_servers: mcp_server_settings(table),
     }
+}
+
+/// Global `title_model` setting: the trimmed non-empty model id, or `None` for
+/// **Automatic** (missing/blank/invalid-type entries fall back to Automatic).
+pub fn title_model_setting(table: &toml::Table) -> Option<String> {
+    table
+        .get("title_model")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned)
+}
+
+/// Persist the global `title_model` preference (`None` = Automatic).
+///
+/// Only the top-level `title_model` key is touched: `None` removes it (missing
+/// means Automatic), `Some(id)` writes the trimmed non-empty id. Every other
+/// key is preserved and project config is never touched.
+pub fn apply_title_model(table: &mut toml::Table, model: Option<&str>) -> Result<(), String> {
+    match model {
+        None => {
+            table.remove("title_model");
+        }
+        Some(raw) => {
+            let model = raw.trim();
+            if model.is_empty() {
+                return Err(
+                    "Choose a title-generation model, or Automatic to follow the explore model."
+                        .to_owned(),
+                );
+            }
+            table.insert(
+                "title_model".to_owned(),
+                toml::Value::String(model.to_owned()),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Validate a permission pattern the same way the permission engine does.
+///
+/// Non-empty, bounded, no control characters, and a valid `globset` glob
+/// (compiled through the real engine constructor). Returns the trimmed pattern.
+pub fn validate_permission_pattern(raw: &str) -> Result<String, String> {
+    let pattern = raw.trim();
+    if pattern.is_empty() {
+        return Err(
+            "Enter a permission pattern, for example `git *`, `src/**` or `https://*.example.test`."
+                .to_owned(),
+        );
+    }
+    if pattern.chars().count() > PERMISSION_PATTERN_MAX_CHARS {
+        return Err(format!(
+            "Permission patterns must be {PERMISSION_PATTERN_MAX_CHARS} characters or fewer."
+        ));
+    }
+    if pattern.chars().any(char::is_control) {
+        return Err(
+            "Permission patterns cannot contain control characters or line breaks.".to_owned(),
+        );
+    }
+    let rule = PermissionRule {
+        action: PermissionAction::Read,
+        pattern: pattern.to_owned(),
+        effect: PermissionEffect::Ask,
+        scope: PermissionScope::Global,
+    };
+    if let Err(error) =
+        PermissionEngine::new(EventBus::new(1), [rule], PermissionMode::NonInteractive)
+    {
+        return Err(error.to_string());
+    }
+    Ok(pattern.to_owned())
+}
+
+/// Add (or update) one global pattern rule for `action`.
+///
+/// * only the global `[permissions]` table is touched; every other action,
+///   unrelated key and the project config are preserved;
+/// * a string shorthand (`shell = "ask"`) is converted to a pattern table
+///   keeping its effect as the catch-all `"*"` rule, so the existing default
+///   is not lost when the first pattern is added;
+/// * the `bash` alias for `shell` is normalized to `shell` (like
+///   [`apply_permission`]);
+/// * setting an existing pattern to the same effect is a no-op (`Ok(false)`),
+///   while a different effect updates it in place (`Ok(true)`).
+///
+/// Returns whether the config changed.
+pub fn add_permission_rule(
+    table: &mut toml::Table,
+    action: &str,
+    pattern: &str,
+    effect: &str,
+) -> Result<bool, String> {
+    let action = canonical_action(action)?;
+    let effect = canonical_effect(effect)?;
+    let pattern = validate_permission_pattern(pattern)?;
+    let permissions_value = table
+        .entry("permissions".to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let Some(permissions) = permissions_value.as_table_mut() else {
+        return Err(
+            "`permissions` in the global config is not a table; fix or remove it before editing permissions here."
+                .to_owned(),
+        );
+    };
+    let keys = permission_keys(action);
+    let existing_key = keys
+        .iter()
+        .copied()
+        .find(|key| permissions.contains_key(*key));
+    let mut entries = match existing_key.and_then(|key| permissions.get(key)) {
+        Some(toml::Value::String(raw)) => {
+            let current = canonical_effect(raw).map_err(|_| {
+                format!(
+                    "permission `{action}` has an invalid effect `{raw}`; fix or remove it in the global config before adding pattern rules"
+                )
+            })?;
+            let mut entries = toml::Table::new();
+            entries.insert("*".to_owned(), toml::Value::String(current.to_owned()));
+            entries
+        }
+        Some(toml::Value::Table(entries)) => entries.clone(),
+        Some(_) => {
+            return Err(format!(
+                "permission `{action}` in the global config must be a string effect or a table of patterns; fix or remove it before adding pattern rules"
+            ))
+        }
+        None => toml::Table::new(),
+    };
+    let existing_effect = entries
+        .get(&pattern)
+        .and_then(toml::Value::as_str)
+        .and_then(|raw| canonical_effect(raw).ok());
+    // Only a no-op when the rule already has this effect, the action is stored
+    // under its canonical key and no `bash` alias key would be left behind.
+    let only_canonical = existing_key == Some(action)
+        && keys
+            .iter()
+            .all(|key| *key == action || !permissions.contains_key(*key));
+    if existing_effect == Some(effect) && only_canonical {
+        return Ok(false);
+    }
+    entries.insert(pattern, toml::Value::String(effect.to_owned()));
+    for key in keys {
+        permissions.remove(*key);
+    }
+    permissions.insert(action.to_owned(), toml::Value::Table(entries));
+    Ok(true)
+}
+
+/// Remove one global pattern rule for `action` (matching both pattern and
+/// effect, so a stale UI cannot remove a rule that changed underneath it).
+///
+/// Removing the last pattern removes the action's table key entirely (a
+/// missing action falls back to `ask`, the engine fallback) and normalizes the
+/// `bash` alias to `shell`. A string shorthand is not a pattern table and
+/// returns a clean error. Every other action/key is preserved.
+pub fn remove_permission_rule(
+    table: &mut toml::Table,
+    action: &str,
+    pattern: &str,
+    effect: &str,
+) -> Result<(), String> {
+    let action = canonical_action(action)?;
+    let effect = canonical_effect(effect)?;
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return Err("Choose a pattern rule to remove.".to_owned());
+    }
+    let keys = permission_keys(action);
+    let Some(permissions) = table.get("permissions").and_then(toml::Value::as_table) else {
+        return Err(format!(
+            "No pattern rules are configured for `{action}`; refresh and try again."
+        ));
+    };
+    let Some(existing_key) = keys
+        .iter()
+        .copied()
+        .find(|key| permissions.contains_key(*key))
+    else {
+        return Err(format!(
+            "No pattern rules are configured for `{action}`; refresh and try again."
+        ));
+    };
+    let Some(toml::Value::Table(current_entries)) = permissions.get(existing_key) else {
+        return Err(format!(
+            "`{action}` uses a single rule, not a pattern table; nothing to remove."
+        ));
+    };
+    let Some(raw_effect) = current_entries.get(pattern).and_then(toml::Value::as_str) else {
+        return Err(format!(
+            "Pattern rule `{pattern}` was not found for `{action}`; refresh and try again."
+        ));
+    };
+    if canonical_effect(raw_effect).ok() != Some(effect) {
+        return Err(format!(
+            "Pattern rule `{pattern}` for `{action}` is `{raw_effect}`, not `{effect}`; refresh and try again."
+        ));
+    }
+    let mut entries = current_entries.clone();
+    entries.remove(pattern);
+    let Some(permissions) = table
+        .get_mut("permissions")
+        .and_then(toml::Value::as_table_mut)
+    else {
+        return Err(
+            "`permissions` in the global config is not a table; fix or remove it before editing permissions here."
+                .to_owned(),
+        );
+    };
+    for key in keys {
+        permissions.remove(*key);
+    }
+    if !entries.is_empty() {
+        permissions.insert(action.to_owned(), toml::Value::Table(entries));
+    }
+    Ok(())
 }
 
 /// Replace one action's global permission rules with a single string entry.
@@ -1644,5 +1936,389 @@ enabled = true
         assert!(minimal.enabled);
         assert!(minimal.original_name.is_none());
         assert!(minimal.args.is_empty());
+    }
+
+    // --- T19: title model + permission pattern rules ----------------------
+
+    #[test]
+    fn title_model_setting_and_apply_preserve_every_other_key() {
+        let mut parsed = table(
+            r#"
+reasoning_effort = "high"
+future_key = "keep-me"
+
+[permissions]
+edit = "ask"
+
+[mcp.servers.demo]
+transport = "stdio"
+command = "demo"
+"#,
+        );
+        assert_eq!(title_model_setting(&parsed), None);
+        assert_eq!(
+            build_settings_overview(Path::new("/tmp/config.toml"), &parsed).title_model,
+            None
+        );
+
+        apply_title_model(&mut parsed, Some("  claude-haiku-4-5  ")).expect("set title model");
+        assert_eq!(
+            title_model_setting(&parsed).as_deref(),
+            Some("claude-haiku-4-5")
+        );
+        assert_eq!(
+            build_settings_overview(Path::new("/tmp/config.toml"), &parsed)
+                .title_model
+                .as_deref(),
+            Some("claude-haiku-4-5")
+        );
+        // Existing keys/tables are preserved.
+        assert_eq!(
+            parsed.get("reasoning_effort").and_then(toml::Value::as_str),
+            Some("high")
+        );
+        assert_eq!(
+            parsed.get("future_key").and_then(toml::Value::as_str),
+            Some("keep-me")
+        );
+        assert_eq!(
+            parsed
+                .get("permissions")
+                .and_then(toml::Value::as_table)
+                .and_then(|p| p.get("edit"))
+                .and_then(toml::Value::as_str),
+            Some("ask")
+        );
+        assert!(parsed.get("mcp").is_some());
+
+        // Automatic removes only the title_model key.
+        let mut expected = parsed.clone();
+        expected.remove("title_model");
+        apply_title_model(&mut parsed, None).expect("automatic");
+        assert_eq!(parsed, expected);
+        assert_eq!(title_model_setting(&parsed), None);
+
+        // A blank Some(...) is rejected without mutating the table.
+        let before = parsed.clone();
+        assert!(apply_title_model(&mut parsed, Some("   "))
+            .expect_err("blank model")
+            .contains("Choose a title-generation model"));
+        assert_eq!(parsed, before);
+    }
+
+    #[test]
+    fn permission_rules_report_engine_order_and_string_entries_have_no_rules() {
+        let parsed = table(
+            r#"
+[permissions]
+read = "allow"
+edit = "ask"
+
+[permissions.shell]
+"git *" = "allow"
+"rm *" = "deny"
+"*" = "allow"
+"npm *" = "deny"
+
+[permissions.bash]
+"make *" = "allow"
+"#,
+        );
+        // String shorthands have no explicit pattern rules.
+        let read = permission_setting(&parsed, "read");
+        assert_eq!(read.effect, "allow");
+        assert!(read.rules.is_empty());
+        assert!(!read.has_pattern_rules);
+        let edit = permission_setting(&parsed, "edit");
+        assert_eq!(edit.effect, "ask");
+        assert!(edit.rules.is_empty());
+
+        // Engine order: specificity ascending, stable for equal specificity,
+        // declaration order across `shell` / `bash` alias keys (`shell` first).
+        let shell = permission_setting(&parsed, "shell");
+        assert_eq!(
+            shell.effect, "allow",
+            "catch-all * wins as the effective effect"
+        );
+        assert!(shell.has_pattern_rules);
+        assert_eq!(shell.pattern_count, 5);
+        let rules: Vec<(&str, &str)> = shell
+            .rules
+            .iter()
+            .map(|rule| (rule.pattern.as_str(), rule.effect.as_str()))
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                ("*", "allow"),
+                ("rm *", "deny"),
+                ("git *", "allow"),
+                ("npm *", "deny"),
+                ("make *", "allow"),
+            ],
+            "least specific first; equal specificity keeps declared order"
+        );
+        assert!(shell.rules.iter().all(|rule| rule.action == "shell"));
+        assert_eq!(permission_rules(&parsed, "bogus"), Vec::new());
+    }
+
+    #[test]
+    fn add_permission_rule_converts_string_shorthand_and_preserves_other_keys() {
+        let mut parsed = table(
+            r#"
+reasoning_effort = "high"
+future_key = "keep-me"
+
+[permissions]
+read = "allow"
+edit = "deny"
+shell = "ask"
+webfetch = "allow"
+
+[permissions.glob]
+"**/*.rs" = "deny"
+
+[mcp.servers.demo]
+transport = "stdio"
+command = "demo"
+"#,
+        );
+        // First pattern converts the string shorthand into a catch-all rule.
+        assert!(add_permission_rule(&mut parsed, "shell", " git * ", "allow").expect("add"));
+        let shell = permission_setting(&parsed, "shell");
+        assert_eq!(shell.effect, "ask", "shorthand stays as the * catch-all");
+        assert!(shell.has_pattern_rules);
+        assert_eq!(shell.pattern_count, 2);
+        assert_eq!(
+            shell
+                .rules
+                .iter()
+                .map(|rule| (rule.pattern.as_str(), rule.effect.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("*", "ask"), ("git *", "allow")]
+        );
+        let shell_table = parsed
+            .get("permissions")
+            .and_then(toml::Value::as_table)
+            .and_then(|p| p.get("shell"))
+            .and_then(toml::Value::as_table)
+            .expect("shell pattern table");
+        assert_eq!(
+            shell_table.get("*").and_then(toml::Value::as_str),
+            Some("ask")
+        );
+        assert_eq!(
+            shell_table.get("git *").and_then(toml::Value::as_str),
+            Some("allow")
+        );
+        // Other actions, keys and MCP servers are untouched.
+        assert_eq!(
+            parsed
+                .get("permissions")
+                .and_then(toml::Value::as_table)
+                .and_then(|p| p.get("read"))
+                .and_then(toml::Value::as_str),
+            Some("allow")
+        );
+        assert_eq!(
+            parsed
+                .get("permissions")
+                .and_then(toml::Value::as_table)
+                .and_then(|p| p.get("edit"))
+                .and_then(toml::Value::as_str),
+            Some("deny")
+        );
+        assert_eq!(
+            parsed
+                .get("permissions")
+                .and_then(toml::Value::as_table)
+                .and_then(|p| p.get("glob"))
+                .and_then(toml::Value::as_table)
+                .and_then(|t| t.get("**/*.rs"))
+                .and_then(toml::Value::as_str),
+            Some("deny")
+        );
+        assert_eq!(
+            parsed.get("reasoning_effort").and_then(toml::Value::as_str),
+            Some("high")
+        );
+        assert_eq!(
+            parsed.get("future_key").and_then(toml::Value::as_str),
+            Some("keep-me")
+        );
+        assert!(parsed.get("mcp").is_some());
+        // Re-adding the same pattern+effect is a no-op.
+        let after_first = parsed.clone();
+        assert!(!add_permission_rule(&mut parsed, "shell", "git *", "allow").expect("no-op"));
+        assert_eq!(parsed, after_first);
+
+        // A different effect updates the existing rule in place.
+        assert!(add_permission_rule(&mut parsed, "shell", "git *", "deny").expect("update"));
+        assert_eq!(
+            permission_setting(&parsed, "shell")
+                .rules
+                .iter()
+                .map(|rule| (rule.pattern.as_str(), rule.effect.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("*", "ask"), ("git *", "deny")]
+        );
+
+        // Adding to an action with no rule creates a table (uniform → its effect).
+        assert!(add_permission_rule(&mut parsed, "grep", "src/**", "allow").expect("grep rule"));
+        let grep = permission_setting(&parsed, "grep");
+        assert!(grep.has_pattern_rules);
+        assert_eq!(grep.effect, "allow");
+        assert_eq!(grep.rules.len(), 1);
+        assert_eq!(grep.rules[0].pattern, "src/**");
+        // Mixed patterns are conservative (`ask`) unless a catch-all exists.
+        assert!(add_permission_rule(&mut parsed, "grep", "tests/**", "deny").expect("grep deny"));
+        let grep = permission_setting(&parsed, "grep");
+        assert_eq!(grep.effect, "ask");
+        assert_eq!(
+            grep.rules
+                .iter()
+                .map(|rule| rule.pattern.as_str())
+                .collect::<Vec<_>>(),
+            vec!["src/**", "tests/**"],
+            "specificity order: src (3) before tests (5)"
+        );
+        assert!(add_permission_rule(&mut parsed, "grep", "*", "ask").expect("grep catch-all"));
+        assert_eq!(permission_setting(&parsed, "grep").rules[0].pattern, "*");
+        assert_eq!(permission_setting(&parsed, "grep").effect, "ask");
+    }
+
+    #[test]
+    fn add_and_remove_permission_rules_normalize_bash_alias_and_clean_up() {
+        let mut parsed = table(
+            r#"
+[permissions.bash]
+"*" = "deny"
+"#,
+        );
+        assert!(add_permission_rule(&mut parsed, "shell", "git *", "allow").expect("add alias"));
+        let permissions = parsed
+            .get("permissions")
+            .and_then(toml::Value::as_table)
+            .expect("permissions");
+        assert!(
+            !permissions.contains_key("bash"),
+            "bash alias normalized to shell"
+        );
+        let shell_table = permissions
+            .get("shell")
+            .and_then(toml::Value::as_table)
+            .expect("shell table");
+        assert_eq!(
+            shell_table.get("*").and_then(toml::Value::as_str),
+            Some("deny")
+        );
+        assert_eq!(
+            shell_table.get("git *").and_then(toml::Value::as_str),
+            Some("allow")
+        );
+        assert_eq!(permission_setting(&parsed, "shell").effect, "deny");
+
+        // Removing requires pattern + effect to match the stored rule.
+        let before = parsed.clone();
+        assert!(
+            remove_permission_rule(&mut parsed, "shell", "git *", "deny")
+                .expect_err("stale effect")
+                .contains("is `allow`, not `deny`")
+        );
+        assert!(
+            remove_permission_rule(&mut parsed, "shell", "missing *", "allow")
+                .expect_err("missing")
+                .contains("was not found")
+        );
+        assert_eq!(parsed, before, "failed removals never mutate");
+
+        remove_permission_rule(&mut parsed, "shell", "git *", "allow").expect("remove git");
+        let shell = permission_setting(&parsed, "shell");
+        assert_eq!(shell.effect, "deny");
+        assert_eq!(
+            shell
+                .rules
+                .iter()
+                .map(|rule| (rule.pattern.as_str(), rule.effect.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("*", "deny")]
+        );
+
+        // Removing the last pattern removes the action key entirely → ask fallback.
+        remove_permission_rule(&mut parsed, "shell", "*", "deny").expect("remove last");
+        let shell = permission_setting(&parsed, "shell");
+        assert_eq!(shell.effect, "ask");
+        assert!(!shell.has_pattern_rules);
+        assert!(shell.rules.is_empty());
+        assert!(!parsed
+            .get("permissions")
+            .and_then(toml::Value::as_table)
+            .expect("permissions table")
+            .contains_key("shell"));
+
+        // A string shorthand is not a pattern table.
+        let mut simple = table("[permissions]\nedit = \"allow\"\n");
+        assert!(remove_permission_rule(&mut simple, "edit", "*", "allow")
+            .expect_err("string shorthand")
+            .contains("single rule"));
+        assert!(remove_permission_rule(&mut simple, "glob", "*", "allow")
+            .expect_err("no rules")
+            .contains("No pattern rules"));
+    }
+
+    #[test]
+    fn permission_rule_validation_rejects_bad_input_without_mutating() {
+        let mut parsed = table(
+            r#"
+[permissions]
+edit = "allow"
+"#,
+        );
+        let before = parsed.clone();
+
+        assert!(add_permission_rule(&mut parsed, "plugin", "git *", "allow")
+            .expect_err("bad action")
+            .contains("unknown permission action"));
+        assert!(add_permission_rule(&mut parsed, "shell", "git *", "always")
+            .expect_err("bad effect")
+            .contains("unknown permission effect"));
+        for bad in ["", "   ", "\t\n"] {
+            let error =
+                add_permission_rule(&mut parsed, "shell", bad, "allow").expect_err("blank pattern");
+            assert!(
+                error.contains("Enter a permission pattern"),
+                "`{bad}`: {error}"
+            );
+        }
+        let long = "a".repeat(PERMISSION_PATTERN_MAX_CHARS + 1);
+        assert!(add_permission_rule(&mut parsed, "shell", &long, "allow")
+            .expect_err("long pattern")
+            .contains("characters or fewer"));
+        assert!(
+            add_permission_rule(&mut parsed, "shell", "git *\nrm *", "allow")
+                .expect_err("control chars")
+                .contains("control characters")
+        );
+        let invalid_glob =
+            add_permission_rule(&mut parsed, "shell", "[", "allow").expect_err("invalid glob");
+        assert!(
+            invalid_glob.contains("invalid permission pattern") || invalid_glob.contains("pattern"),
+            "{invalid_glob}"
+        );
+        assert!(remove_permission_rule(&mut parsed, "edit", "", "allow")
+            .expect_err("blank remove")
+            .contains("Choose a pattern rule"));
+        assert_eq!(parsed, before, "failed validation never mutates the config");
+
+        // A non-table `permissions` value is a clean error.
+        let mut malformed = table("permissions = \"oops\"\n");
+        let original = malformed.clone();
+        assert!(
+            add_permission_rule(&mut malformed, "shell", "git *", "allow")
+                .expect_err("permissions not a table")
+                .contains("`permissions` in the global config is not a table")
+        );
+        assert!(remove_permission_rule(&mut malformed, "shell", "git *", "allow").is_err());
+        assert_eq!(malformed, original);
     }
 }

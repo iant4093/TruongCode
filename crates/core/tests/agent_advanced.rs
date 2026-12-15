@@ -803,6 +803,7 @@ struct Options {
     store: Option<Arc<TestStore>>,
     session_id: Option<Uuid>,
     subagent: Option<SubagentConfig>,
+    title_model: Option<(Arc<dyn Provider>, ModelSpec)>,
     compaction_threshold: Option<f64>,
     title_timeout: Option<Duration>,
 }
@@ -820,6 +821,7 @@ impl Options {
             store: None,
             session_id: None,
             subagent: None,
+            title_model: None,
             compaction_threshold: None,
             title_timeout: None,
         }
@@ -862,6 +864,11 @@ impl Options {
 
     fn with_subagent(mut self, subagent: SubagentConfig) -> Self {
         self.subagent = Some(subagent);
+        self
+    }
+
+    fn with_title_model(mut self, provider: Arc<dyn Provider>, model: ModelSpec) -> Self {
+        self.title_model = Some((provider, model));
         self
     }
 
@@ -956,6 +963,7 @@ fn harness(options: Options) -> Harness {
         store,
         session_id,
         subagent,
+        title_model,
         compaction_threshold,
         title_timeout,
     } = options;
@@ -993,6 +1001,9 @@ fn harness(options: Options) -> Harness {
     .with_tool_output_dir(Some(output_dir));
     if let Some(subagent) = subagent {
         builder = builder.with_subagent(subagent);
+    }
+    if let Some((provider, model)) = title_model {
+        builder = builder.with_title_model(provider, model);
     }
     if let Some(threshold) = compaction_threshold {
         builder = builder.with_compaction_threshold(threshold);
@@ -2612,6 +2623,84 @@ async fn first_completed_turn_generates_and_persists_a_title() {
         turn_finished_for(h.events(), h.session_id),
         vec![(1, TurnStopReason::Completed)]
     );
+    assert!(errors(h.events()).is_empty());
+}
+
+#[tokio::test]
+async fn dedicated_title_model_overrides_the_explore_wiring_without_touching_the_main_turn() {
+    let explore_model = cheap_model();
+    let explore = Arc::new(ScriptedProvider::new(vec![Script::ok(vec![text(
+        "explore title",
+    )])]));
+    let title = Arc::new(ScriptedProvider::new(vec![Script::ok(vec![
+        text("Dedicated title"),
+        done(),
+    ])]));
+    let title_model = ModelSpec {
+        id: "title-dedicated-model".to_owned(),
+        provider: "title-provider".to_owned(),
+        ..default_model()
+    };
+    let store = Arc::new(TestStore::new());
+    let session_id = Uuid::new_v4();
+    store.seed_session(session_id, "", AgentMode::Build);
+
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("answer"), usage(10, 2), done()])])
+            .with_store(store)
+            .with_session_id(session_id)
+            .with_subagent(SubagentConfig::new(
+                Arc::clone(&explore) as Arc<dyn Provider>,
+                explore_model,
+            ))
+            .with_title_model(Arc::clone(&title) as Arc<dyn Provider>, title_model.clone()),
+    );
+
+    let outcome = h
+        .run("Please fix the login bug in the auth module")
+        .await
+        .expect("turn completes");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.final_text.as_deref(), Some("answer"));
+
+    let updated = h.wait_for_session_updated().await;
+    match updated {
+        AgentEvent::SessionUpdated {
+            title: generated, ..
+        } => {
+            assert_eq!(generated.as_deref(), Some("Dedicated title"));
+        }
+        other => panic!("expected SessionUpdated, got {other:?}"),
+    }
+    assert_eq!(
+        h.store.title(h.session_id).as_deref(),
+        Some("Dedicated title")
+    );
+
+    // The main turn kept the runner's own provider/model and tools.
+    let main_requests = h.requests();
+    assert_eq!(main_requests.len(), 1);
+    assert_eq!(main_requests[0].model_id, default_model().id);
+    assert!(!main_requests[0].tools.is_empty());
+
+    // The explore/subagent wiring is untouched: only the dedicated title
+    // provider was asked, with a tool-less request for the chosen model.
+    assert!(
+        explore.requests().is_empty(),
+        "the shared explore wiring must not be used for titling when a title model is set"
+    );
+    let title_requests = title.requests();
+    assert_eq!(title_requests.len(), 1);
+    assert_eq!(title_requests[0].model_id, title_model.id);
+    assert!(title_requests[0].tools.is_empty());
+    assert!(title_requests[0]
+        .system_prompt
+        .to_lowercase()
+        .contains("title"));
+    assert!(title_requests[0].messages.iter().any(|message| {
+        message.role == Role::User
+            && text_of(message).contains("Please fix the login bug in the auth module")
+    }));
     assert!(errors(h.events()).is_empty());
 }
 

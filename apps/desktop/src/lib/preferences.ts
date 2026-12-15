@@ -298,6 +298,68 @@ export function toggleHiddenModel(hidden: readonly string[], modelId: string): s
     : [...hidden, modelId];
 }
 
+/** Per-provider visibility summary for the Models page group header (T19). */
+export interface ProviderVisibilitySummary {
+  visible: number;
+  hidden: number;
+  total: number;
+  /** True when every model of the provider is visible. */
+  allVisible: boolean;
+  /** True when no model of the provider is visible. */
+  noneVisible: boolean;
+}
+
+/**
+ * Visible/hidden/total counts for one provider group. The counts always cover
+ * every model of the provider (independent of the Models page search filter).
+ */
+export function providerVisibilitySummary(
+  models: readonly Pick<ModelDto, 'id'>[],
+  hidden: readonly string[],
+): ProviderVisibilitySummary {
+  const counts = modelVisibilityCounts(models, hidden);
+  return {
+    ...counts,
+    allVisible: counts.total > 0 && counts.visible === counts.total,
+    noneVisible: counts.total > 0 && counts.visible === 0,
+  };
+}
+
+/**
+ * Show or hide every model of one provider at once; returns a new hidden-id
+ * array. Showing strips the provider's ids from `hidden`; hiding adds them.
+ * Unrelated hidden ids (other providers, unknown ids) are kept and duplicates
+ * are collapsed. The Models page applies this to the provider's whole catalog
+ * group, not only the rows currently matching a search query.
+ */
+export function setProviderModelsVisible(
+  hidden: readonly string[],
+  modelIds: readonly string[],
+  visible: boolean,
+): string[] {
+  const target = new Set<string>();
+  for (const raw of modelIds) {
+    const id = raw.trim();
+    if (id.length > 0) target.add(id);
+  }
+  const kept: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of hidden) {
+    const id = raw.trim();
+    if (id.length === 0 || seen.has(id) || target.has(id)) continue;
+    seen.add(id);
+    kept.push(id);
+  }
+  if (visible) return kept;
+  for (const raw of modelIds) {
+    const id = raw.trim();
+    if (id.length === 0 || seen.has(id)) continue;
+    seen.add(id);
+    kept.push(id);
+  }
+  return kept;
+}
+
 /** Description shown for the reduce-motion preference in Appearance. */
 export function reduceMotionDescription(pref: ReduceMotionPref): string {
   switch (pref) {

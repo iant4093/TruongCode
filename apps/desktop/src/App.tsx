@@ -25,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  addPermissionRule,
   bootstrap,
   cancelTurn,
   checkUpdateFeed,
@@ -49,11 +50,13 @@ import {
   renameSession,
   pickWorkspaceDirectory,
   replyPermission,
+  removePermissionRule,
   sendPrompt,
   setModel,
   setMcpServerEnabled,
   setPermission,
   setReasoningEffort,
+  setTitleModel,
   switchMode,
   undoSnapshot,
   upsertMcpServer,
@@ -126,7 +129,7 @@ import { buildDesktopCommands, commandPrefill } from './lib/composer';
 import { sameProjectPath, shellBreadcrumb } from './lib/projects';
 import { adjacentSessionId, sessionTitle } from './lib/sessions';
 import { paletteCommands, type PaletteCommandId } from './lib/palette';
-import { permissionEffectLabel, permissionLabel } from './lib/settings';
+import { permissionEffectLabel, permissionLabel, titleModelLabel } from './lib/settings';
 import { permissionActionLabel } from './lib/permission';
 import {
   ensureNotificationPermission,
@@ -144,13 +147,14 @@ import {
   applyPreferencesToDocument,
   loadPreferences,
   savePreferences,
+  setProviderModelsVisible,
   toggleHiddenModel,
   type UiPreferences,
 } from './lib/preferences';
 import type { SessionActionId } from './lib/sessionActions';
 import { copyToClipboard } from './lib/clipboard';
 import { isTauri } from './lib/tauri';
-import { shortcutHints, workspaceBasename, type AppView } from './lib/view';
+import { providerLabel, shortcutHints, workspaceBasename, type AppView } from './lib/view';
 import {
   canCheckForUpdates,
   canInstallUpdate,
@@ -221,6 +225,9 @@ interface AppState {
   /** Action whose permission change is in flight (null when idle). */
   permissionPending: string | null;
   permissionError: string | null;
+  /** Title-generation model change in flight + inline error (T19). */
+  titleModelPending: boolean;
+  titleModelError: string | null;
   /** Persisted UI preferences (T9): Show agent, spellcheck, auto-accept, appearance, hidden models. */
   preferences: UiPreferences;
   /** Settings → Providers: live setup info (connected vs available providers). */
@@ -330,6 +337,8 @@ function initialAppState(): AppState {
     settingsError: null,
     permissionPending: null,
     permissionError: null,
+    titleModelPending: false,
+    titleModelError: null,
     preferences,
     settingsSetup: null,
     settingsSetupLoading: false,
@@ -812,6 +821,170 @@ export function App() {
       const message = describeError(reason);
       update((s) => ({ ...s, permissionPending: null, permissionError: message }));
       pushToast('error', `Could not update the permission: ${message}`);
+    }
+  }
+
+  // Settings → Models: show/hide every model of one provider in the composer
+  // picker. Pure frontend preference over the existing hidden-model ids; the
+  // active model label and the runtime catalog are untouched.
+  function handleSetProviderVisibility(providerId: string, visible: boolean) {
+    const cur = ref.current;
+    const modelIds = cur.board.models
+      .filter((model) => model.provider === providerId)
+      .map((model) => model.id);
+    if (modelIds.length === 0) return;
+    updatePreferences({
+      hiddenModels: setProviderModelsVisible(
+        cur.preferences.hiddenModels,
+        modelIds,
+        visible,
+      ),
+    });
+    pushToast(
+      'success',
+      visible
+        ? `All ${modelIds.length} ${providerLabel(providerId)} models shown.`
+        : `All ${modelIds.length} ${providerLabel(providerId)} models hidden.`,
+    );
+  }
+
+  // Settings → Models: dedicated title-generation model (T19). The host writes
+  // the global `title_model` and rebuilds/adopts the runtime so the active
+  // session's detached titler uses the chosen provider/model; the main chat
+  // model, mode and transcript are untouched (and a running turn refuses the
+  // change). `null` = Automatic.
+  async function handleSetTitleModel(model: string | null) {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.titleModelPending ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    if (cur.board.busy) {
+      update((s) => ({
+        ...s,
+        titleModelError:
+          'A turn is running — stop it or wait for it to finish before changing the title-generation model.',
+      }));
+      return;
+    }
+    const normalized = model !== null && model.trim().length > 0 ? model.trim() : null;
+    if (normalized === (cur.settingsOverview?.title_model ?? null)) return;
+    settingsSeqRef.current += 1; // invalidate any in-flight refresh
+    update((s) => ({ ...s, titleModelPending: true, titleModelError: null }));
+    try {
+      const overview = await setTitleModel(normalized);
+      update((s) => ({
+        ...s,
+        settingsOverview: overview,
+        titleModelPending: false,
+        titleModelError: null,
+      }));
+      pushToast(
+        'success',
+        normalized === null
+          ? 'Title generation set to Automatic.'
+          : `Title generation model set to ${titleModelLabel(cur.board.models, normalized)}.`,
+      );
+    } catch (reason) {
+      const message = describeError(reason);
+      update((s) => ({ ...s, titleModelPending: false, titleModelError: message }));
+      pushToast('error', `Could not update the title-generation model: ${message}`);
+    }
+  }
+
+  // Settings → Permissions pattern rules (T19). Both commands write the global
+  // `[permissions]` table on the host, rebuild the live permission engine and
+  // resolve with the refreshed overview; they return true on success so the
+  // inline add form can clear its input. A running turn refuses the change.
+  async function handleAddPermissionRule(
+    action: string,
+    pattern: string,
+    effect: PermissionEffect,
+  ): Promise<boolean> {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.permissionPending !== null ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return false;
+    }
+    if (cur.board.busy) {
+      update((s) => ({
+        ...s,
+        permissionError: 'A turn is running — stop it before changing permissions.',
+      }));
+      return false;
+    }
+    settingsSeqRef.current += 1;
+    update((s) => ({ ...s, permissionPending: action, permissionError: null }));
+    try {
+      const overview = await addPermissionRule(action, pattern, effect);
+      update((s) => ({
+        ...s,
+        settingsOverview: overview,
+        permissionPending: null,
+        permissionError: null,
+      }));
+      pushToast(
+        'success',
+        `Added pattern rule \`${pattern}\` → ${permissionEffectLabel(effect)} for ${permissionLabel(action)}.`,
+      );
+      return true;
+    } catch (reason) {
+      const message = describeError(reason);
+      update((s) => ({ ...s, permissionPending: null, permissionError: message }));
+      pushToast('error', `Could not add the pattern rule: ${message}`);
+      return false;
+    }
+  }
+
+  async function handleRemovePermissionRule(
+    action: string,
+    pattern: string,
+    effect: PermissionEffect,
+  ): Promise<boolean> {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.permissionPending !== null ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return false;
+    }
+    if (cur.board.busy) {
+      update((s) => ({
+        ...s,
+        permissionError: 'A turn is running — stop it before changing permissions.',
+      }));
+      return false;
+    }
+    settingsSeqRef.current += 1;
+    update((s) => ({ ...s, permissionPending: action, permissionError: null }));
+    try {
+      const overview = await removePermissionRule(action, pattern, effect);
+      update((s) => ({
+        ...s,
+        settingsOverview: overview,
+        permissionPending: null,
+        permissionError: null,
+      }));
+      pushToast(
+        'success',
+        `Removed pattern rule \`${pattern}\` (${permissionEffectLabel(effect)}) from ${permissionLabel(action)}.`,
+      );
+      return true;
+    } catch (reason) {
+      const message = describeError(reason);
+      update((s) => ({ ...s, permissionPending: null, permissionError: message }));
+      pushToast('error', `Could not remove the pattern rule: ${message}`);
+      return false;
     }
   }
 
@@ -3316,12 +3489,16 @@ export function App() {
         overviewError={state.settingsError}
         permissionPending={state.permissionPending}
         permissionError={state.permissionError}
+        titleModelPending={state.titleModelPending}
+        titleModelError={state.titleModelError}
         preferences={state.preferences}
         onChangePreferences={updatePreferences}
         notificationsPermission={state.notificationsPermission}
         onRequestNotificationPermission={() => void requestNotificationPermission()}
         onToggleModelVisibility={handleToggleModelVisibility}
         onShowAllModels={handleShowAllModels}
+        onSetProviderVisibility={handleSetProviderVisibility}
+        onSetTitleModel={(model) => void handleSetTitleModel(model)}
         setupInfo={state.settingsSetup}
         setupLoading={state.settingsSetupLoading}
         setupError={state.settingsSetupError}
@@ -3354,6 +3531,8 @@ export function App() {
         onBack={handleOpenWorkbench}
         onRefreshOverview={() => void refreshSettingsOverview()}
         onSetPermission={(action, effect) => void handleSetPermission(action, effect)}
+        onAddPermissionRule={handleAddPermissionRule}
+        onRemovePermissionRule={handleRemovePermissionRule}
         onUpsertMcpServer={handleUpsertMcpServer}
         onDeleteMcpServer={handleDeleteMcpServer}
         onSetMcpServerEnabled={handleSetMcpServerEnabled}

@@ -39,17 +39,19 @@ mod tests;
 pub use app::{AppRuntime, DesktopOptions, WORKSPACE_ENV_VAR};
 pub use bridge::{EventSink, TauriEventSink, AGENT_EVENT_NAME};
 pub use commands::{
-    bootstrap, cancel_turn, compact_now, complete_setup, delete_mcp_server, delete_session,
-    export_session_json, fork_session, get_composer_menu, get_home_overview, get_settings_overview,
-    get_setup_info, list_models, list_projects, list_sessions, load_session, new_session,
-    open_session_anywhere, open_workspace, rename_session, reply_permission, send_prompt,
-    set_mcp_server_enabled, set_model, set_permission, set_reasoning_effort, switch_mode,
-    undo_snapshot, upsert_mcp_server, workspace_relative_path,
+    add_permission_rule, bootstrap, cancel_turn, compact_now, complete_setup, delete_mcp_server,
+    delete_session, export_session_json, fork_session, get_composer_menu, get_home_overview,
+    get_settings_overview, get_setup_info, list_models, list_projects, list_sessions, load_session,
+    new_session, open_session_anywhere, open_workspace, remove_permission_rule, rename_session,
+    reply_permission, send_prompt, set_mcp_server_enabled, set_model, set_permission,
+    set_reasoning_effort, set_title_model, switch_mode, undo_snapshot, upsert_mcp_server,
+    workspace_relative_path,
 };
 pub use dto::{
     ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto, McpServerSettingDto, MessageDto,
-    ModelDto, PermissionSettingDto, ProjectDto, ReasoningVariantDto, SendPromptResult,
-    SessionDetail, SessionDto, SessionExport, SettingsOverview, UndoResult, WorkspaceSnapshot,
+    ModelDto, PermissionPatternDto, PermissionSettingDto, ProjectDto, ReasoningVariantDto,
+    SendPromptResult, SessionDetail, SessionDto, SessionExport, SettingsOverview, UndoResult,
+    WorkspaceSnapshot,
 };
 pub use remote::{
     build_router, remote_regenerate_pin, remote_start, remote_status, remote_stop,
@@ -172,6 +174,9 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             workspace_relative_path,
             get_settings_overview,
             set_permission,
+            set_title_model,
+            add_permission_rule,
+            remove_permission_rule,
             upsert_mcp_server,
             delete_mcp_server,
             set_mcp_server_enabled,

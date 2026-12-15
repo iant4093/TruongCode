@@ -847,6 +847,7 @@ fn harness(options: Options) -> Harness {
         tool_output_dir: Some(output_dir.clone()),
         compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
         title_timeout: DEFAULT_TITLE_TIMEOUT,
+        title_model: None,
         subagent: None,
     };
     let runner = AgentRunner::new(config);
