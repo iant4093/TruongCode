@@ -5,9 +5,14 @@
 // shapes when building the real UI (T3.2).
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { getVersion } from '@tauri-apps/api/app';
+import { normalizeUpdateFeed, normalizeUpdateProgress } from './lib/update';
 
 /** Tauri event name carrying every `AgentEvent` emitted by the runtime event bus. */
 export const AGENT_EVENT_NAME = 'agent-event';
+
+/** Tauri event name carrying native updater download progress (T3.3). */
+export const UPDATE_PROGRESS_EVENT_NAME = 'desktop-update-progress';
 
 // ---------------------------------------------------------------------------
 // Core serde values (snake_case, matching `opencode-core`)
@@ -157,6 +162,34 @@ export interface UndoResult {
   session_id: string;
   snapshot_id: string;
   restored_files: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Desktop update feed (native updater, T3.3)
+// ---------------------------------------------------------------------------
+
+/**
+ * Result of `check_update_feed`. An unreachable or unusable release feed is
+ * reported as `available: false` plus an explanatory `notes` string rather
+ * than a rejection; the command may still reject with a string on unexpected
+ * host failures, which the UI handles separately.
+ */
+export interface UpdateFeedStatus {
+  available: boolean;
+  /** Newer release version when an update is available; otherwise null. */
+  version: string | null;
+  /** Release notes when available, or the explanation for an unavailable feed. */
+  notes: string | null;
+}
+
+/** Payload of the `desktop-update-progress` event emitted while downloading. */
+export interface UpdateProgress {
+  /** Bytes downloaded so far. */
+  downloaded: number;
+  /** Total asset size in bytes, or null when the feed published no length. */
+  total: number | null;
+  /** True once the download is complete and the host moves on to installing. */
+  finished: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -312,4 +345,56 @@ export function undoSnapshot(sessionId: string | null = null): Promise<UndoResul
 /** Subscribe to every runtime `AgentEvent`; resolves to an unlisten function. */
 export function listenAgentEvents(handler: (event: AgentEvent) => void): Promise<UnlistenFn> {
   return listen<AgentEvent>(AGENT_EVENT_NAME, (event) => handler(event.payload));
+}
+
+// ---------------------------------------------------------------------------
+// Desktop update commands (T3.3 native updater; raw updater/process plugin
+// permissions stay out of the capability — only these host commands are used).
+// ---------------------------------------------------------------------------
+
+/**
+ * Ask the native updater for the latest signed GitHub Releases entry.
+ * Resolves with a feed status (including `available: false` + `notes` for an
+ * unavailable feed); may reject with a string on unexpected host failure.
+ */
+export function checkUpdateFeed(): Promise<UpdateFeedStatus> {
+  return invoke<unknown>('check_update_feed').then(normalizeUpdateFeed);
+}
+
+/**
+ * Download, signature-verify and install the pending signed update, then
+ * restart the app. Resolves only when the install/restart hand-off begins;
+ * rejects with a string on failure. The host cancels active work (including a
+ * running turn) before restarting.
+ */
+export function installNativeUpdate(): Promise<void> {
+  return invoke<void>('install_native_update');
+}
+
+/**
+ * Subscribe to `desktop-update-progress` while `installNativeUpdate` runs.
+ * Payloads are normalised defensively because they cross the IPC boundary;
+ * malformed events are dropped rather than rendered. Resolves to an unlisten
+ * function.
+ */
+export function listenUpdateProgress(
+  handler: (progress: UpdateProgress) => void,
+): Promise<UnlistenFn> {
+  return listen<unknown>(UPDATE_PROGRESS_EVENT_NAME, (event) => {
+    const progress = normalizeUpdateProgress(event.payload);
+    if (progress) {
+      handler(progress);
+    }
+  });
+}
+
+/**
+ * Current installed app version via Tauri's `app` plugin. `getVersion()` is
+ * covered by the existing `core:default` capability (`core:app:default`), so no
+ * extra permission is required. Rejects in a plain browser preview; callers
+ * degrade to an unknown-version label.
+ */
+export async function getAppVersion(): Promise<string> {
+  const version = await getVersion();
+  return typeof version === 'string' ? version.trim() : '';
 }

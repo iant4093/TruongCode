@@ -6,11 +6,15 @@
   // accounting, permissions, sessions and snapshots stay in Rust. State
   // transitions happen in the pure reducer (`lib/workbench.ts`); this file
   // wires commands, event subscriptions, resync and overlays.
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import {
     bootstrap,
     cancelTurn,
+    checkUpdateFeed,
+    getAppVersion,
+    installNativeUpdate,
     listenAgentEvents,
+    listenUpdateProgress,
     loadSession,
     newSession,
     openWorkspace,
@@ -23,6 +27,7 @@
     type AgentMode,
     type PermissionDecision,
     type PermissionRequest,
+    type UpdateProgress,
   } from './contract';
   import BrandMark from './components/BrandMark.svelte';
   import Composer from './components/Composer.svelte';
@@ -33,6 +38,7 @@
   import SessionRail from './components/SessionRail.svelte';
   import SetupScreen from './components/SetupScreen.svelte';
   import TurnCard from './components/TurnCard.svelte';
+  import UpdateModal from './components/UpdateModal.svelte';
   import WorkspaceModal from './components/WorkspaceModal.svelte';
   import {
     countDiagnostics,
@@ -48,6 +54,15 @@
     shortModelName,
   } from './lib/format';
   import { sessionTitle } from './lib/sessions';
+  import {
+    canCheckForUpdates,
+    canInstallUpdate,
+    initialUpdateState,
+    isUpdateInFlight,
+    updateErrorMessage,
+    updateReducer,
+    type UpdateState,
+  } from './lib/update';
   import {
     adoptSentSession,
     applyAgentEvent,
@@ -90,6 +105,9 @@
   let workspaceModalOpen = $state(false);
   let workspaceBusy = $state(false);
   let workspaceError = $state<string | null>(null);
+  let updateModalOpen = $state(false);
+  let updateState = $state<UpdateState>(initialUpdateState());
+  let appVersion = $state<string | null>(null);
   let pendingSessionId = $state<string | null>(null);
   let switchingModel = $state(false);
   let modePending = $state(false);
@@ -123,7 +141,9 @@
     board.activeSession ? sessionTitle(board.activeSession) : 'New thread',
   );
   const statusText = $derived(streamingLabel(board));
-  const modalOpen = $derived(permissionRequest !== null || workspaceModalOpen);
+  const modalOpen = $derived(
+    permissionRequest !== null || workspaceModalOpen || updateModalOpen,
+  );
   const canSend = $derived(
     phase === 'ready' &&
       !board.busy &&
@@ -296,6 +316,20 @@
     // a modal on the new session; deny it so the old turn can wind down.
     if (event.type === 'permission_requested') {
       const request = event.request;
+      // The release dialog is the only modal while open. Once installation is
+      // in flight the host is cancelling active work anyway, so a late prompt
+      // is denied instead of stealing focus; before that, close the dialog so
+      // the permission prompt can take over (same rule as the workspace one).
+      if (updateModalOpen) {
+        if (isUpdateInFlight(updateState.phase)) {
+          void replyPermission(request.id, 'deny').catch(() => undefined);
+          return;
+        }
+        if (updateState.phase === 'confirming') {
+          updateState = updateReducer(updateState, { type: 'install-cancelled' });
+        }
+        updateModalOpen = false;
+      }
       // A running turn can ask for permission while the workspace dialog is
       // open. Close that dialog so only one modal owns focus at a time.
       if (workspaceModalOpen && !workspaceBusy) {
@@ -564,6 +598,103 @@
     }
   }
 
+  // --- Updates -------------------------------------------------------------
+  // The native updater (T3.3) owns the download, signature verification,
+  // install lock, cancelling active work and the relaunch. This shell only
+  // folds the pure `UpdateState` reducer around it and keeps the release
+  // dialog's lifecycle in step with the workbench's other modals.
+  async function refreshAppVersion() {
+    try {
+      const version = await getAppVersion();
+      appVersion = version.length > 0 ? version : null;
+    } catch {
+      // Plain Vite/browser QA has no Tauri app plugin: keep the unknown-version
+      // fallback instead of crashing the workbench.
+    }
+  }
+
+  function openUpdateDialog() {
+    if (phase !== 'ready' || permissionRequest !== null || workspaceModalOpen || updateModalOpen) {
+      return;
+    }
+    updateModalOpen = true;
+    // Cheap local retry in case the startup lookup ran before the host was ready.
+    void refreshAppVersion();
+  }
+
+  function closeUpdateDialog() {
+    // Installing owns the app until it restarts; closing is locked.
+    if (isUpdateInFlight(updateState.phase)) {
+      return;
+    }
+    // Closing the dialog backs out of an unconfirmed restart prompt, so
+    // reopening later shows the update as available rather than half-armed.
+    if (updateState.phase === 'confirming') {
+      updateState = updateReducer(updateState, { type: 'install-cancelled' });
+    }
+    updateModalOpen = false;
+    // Put focus back on the rail trigger once `inert` lifts, even if the
+    // webview did not focus the button on click (nothing to restore then).
+    void tick().then(() => {
+      const trigger = document.getElementById('rail-updates');
+      if (trigger instanceof HTMLElement && !trigger.contains(document.activeElement)) {
+        trigger.focus();
+      }
+    });
+  }
+
+  async function handleCheckUpdates() {
+    if (!canCheckForUpdates(updateState.phase)) {
+      return;
+    }
+    updateState = updateReducer(updateState, { type: 'check-started' });
+    try {
+      const feed = await checkUpdateFeed();
+      updateState = updateReducer(updateState, { type: 'check-succeeded', feed });
+    } catch (reason) {
+      updateState = updateReducer(updateState, {
+        type: 'check-failed',
+        message: updateErrorMessage(reason),
+      });
+    }
+  }
+
+  function handleRequestInstall() {
+    if (!canInstallUpdate(updateState)) {
+      return;
+    }
+    updateState = updateReducer(updateState, { type: 'install-requested' });
+  }
+
+  function handleCancelInstall() {
+    if (updateState.phase !== 'confirming') {
+      return;
+    }
+    updateState = updateReducer(updateState, { type: 'install-cancelled' });
+  }
+
+  async function handleConfirmInstall() {
+    if (updateState.phase !== 'confirming') {
+      return;
+    }
+    updateState = updateReducer(updateState, { type: 'install-started' });
+    try {
+      // Resolves only once the host has begun installing/restarting the app.
+      await installNativeUpdate();
+      updateState = updateReducer(updateState, { type: 'install-restarting' });
+    } catch (reason) {
+      // Re-enable retry with a readable reason; the reducer keeps the feed.
+      updateState = updateReducer(updateState, {
+        type: 'install-failed',
+        message: updateErrorMessage(reason),
+      });
+    }
+  }
+
+  function handleUpdateProgress(progress: UpdateProgress) {
+    updateState = updateReducer(updateState, { type: 'progress', progress });
+  }
+
   async function handleUndo() {
     if (
       phase !== 'ready' ||
@@ -642,6 +773,7 @@
   onMount(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
+    let unlistenUpdates: (() => void) | null = null;
 
     reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -664,7 +796,13 @@
       if (!mod || event.shiftKey || event.altKey || event.key.toLowerCase() !== 'n') {
         return;
       }
-      if (permissionRequest !== null || workspaceModalOpen || pendingSessionId !== null || resyncing) {
+      if (
+        permissionRequest !== null ||
+        workspaceModalOpen ||
+        updateModalOpen ||
+        pendingSessionId !== null ||
+        resyncing
+      ) {
         return;
       }
       event.preventDefault();
@@ -673,6 +811,19 @@
 
     window.addEventListener('keydown', onWindowKeydown);
     window.addEventListener('focus', handleWindowFocus);
+
+    // Version + update progress are additive: a plain browser preview (or a
+    // host where the update backend is not present) must never block the app.
+    void refreshAppVersion();
+    void listenUpdateProgress(handleUpdateProgress)
+      .then((stop) => {
+        if (disposed) {
+          stop();
+        } else {
+          unlistenUpdates = stop;
+        }
+      })
+      .catch(() => undefined);
 
     (async () => {
       try {
@@ -698,6 +849,7 @@
       window.removeEventListener('keydown', onWindowKeydown);
       window.removeEventListener('focus', handleWindowFocus);
       unlisten?.();
+      unlistenUpdates?.();
     };
   });
 </script>
@@ -730,9 +882,11 @@
       <SessionRail
         workbench={board}
         pendingSessionId={pendingSessionId}
+        appVersion={appVersion}
         onNewSession={() => void handleNewSession()}
         onSelectSession={(sessionId) => void handleSelectSession(sessionId)}
         onOpenWorkspace={openWorkspaceDialog}
+        onOpenUpdates={openUpdateDialog}
         onSelectModel={(modelId) => void handleSelectModel(modelId)}
       />
 
@@ -1007,6 +1161,19 @@
         error={workspaceError}
         onCancel={closeWorkspaceDialog}
         onSubmit={submitWorkspace}
+      />
+    {/if}
+
+    {#if updateModalOpen}
+      <UpdateModal
+        update={updateState}
+        currentVersion={appVersion}
+        busy={board.busy}
+        onCheck={() => void handleCheckUpdates()}
+        onRequestInstall={handleRequestInstall}
+        onCancelInstall={handleCancelInstall}
+        onConfirmInstall={() => void handleConfirmInstall()}
+        onClose={closeUpdateDialog}
       />
     {/if}
 

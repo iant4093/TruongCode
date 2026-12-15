@@ -3,21 +3,26 @@
   import BrandMark from './BrandMark.svelte';
   import { formatRelativeTime, modeLabel, pluralize, shortModelName } from '../lib/format';
   import { layoutSessions, sessionTitle } from '../lib/sessions';
+  import { versionLabel } from '../lib/update';
   import type { WorkbenchState } from '../lib/workbench';
 
   let {
     workbench,
     pendingSessionId = null,
+    appVersion = null,
     onNewSession,
     onSelectSession,
     onOpenWorkspace,
+    onOpenUpdates,
     onSelectModel,
   }: {
     workbench: WorkbenchState;
     pendingSessionId?: string | null;
+    appVersion?: string | null;
     onNewSession: () => void;
     onSelectSession: (sessionId: string) => void;
     onOpenWorkspace: () => void;
+    onOpenUpdates: () => void;
     onSelectModel: (modelId: string) => void;
   } = $props();
 
@@ -33,6 +38,7 @@
   const rows = $derived(layoutSessions(workbench.sessions));
   const activeId = $derived(workbench.activeSessionId);
   const pending = $derived(pendingSessionId !== null);
+  const versionText = $derived(versionLabel(appVersion));
   const shortcutHint =
     typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent) ? '⌘N' : 'Ctrl N';
 
@@ -159,6 +165,22 @@
         </span>
       {/if}
     </div>
+    <button
+      type="button"
+      id="rail-updates"
+      class="updates-button"
+      onclick={onOpenUpdates}
+      aria-haspopup="dialog"
+      aria-label={versionText ? `Updates, installed version ${versionText}` : 'Updates'}
+      title="Check for signed TruongCode updates"
+    >
+      <span class="updates-glyph" aria-hidden="true">↻</span>
+      <span class="updates-label">Updates</span>
+      {#if versionText}
+        <span class="updates-sep" aria-hidden="true">·</span>
+        <span class="updates-version">{versionText}</span>
+      {/if}
+    </button>
     <div class="foot-sign" aria-hidden="true">LOCAL RUNTIME · NO SIDECAR</div>
   </footer>
 </aside>
@@ -652,6 +674,60 @@
     margin-left: auto;
     color: var(--warning);
     white-space: nowrap;
+  }
+
+  .updates-button {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    min-height: 27px;
+    padding: 4px 6px;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--font-mono);
+    font-size: 9px;
+    letter-spacing: 0.04em;
+    text-align: left;
+    cursor: pointer;
+    transition:
+      border-color 120ms ease,
+      background-color 120ms ease,
+      color 120ms ease;
+  }
+
+  .updates-button:hover {
+    border-color: var(--line);
+    background: var(--panel-raised);
+    color: var(--text-soft);
+  }
+
+  .updates-glyph {
+    color: var(--copper);
+    font-size: 11px;
+    line-height: 1;
+  }
+
+  .updates-label {
+    font-weight: 600;
+    letter-spacing: 0.06em;
+  }
+
+  .updates-sep {
+    color: var(--line-strong);
+  }
+
+  .updates-version {
+    margin-left: auto;
+    color: var(--muted-2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .updates-button:hover .updates-version {
+    color: var(--copper-soft);
   }
 
   .foot-sign {
