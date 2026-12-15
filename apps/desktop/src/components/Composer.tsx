@@ -496,7 +496,6 @@ function ComposerImpl({
             popupOpen ? `${listId}-option-${active}` : undefined
           }
           aria-keyshortcuts="Enter Meta+Enter Control+Enter"
-          title="Enter sends · Shift+Enter newline · ⌘/Ctrl+Enter sends"
           spellCheck
           value={value}
           onChange={(event) => {
