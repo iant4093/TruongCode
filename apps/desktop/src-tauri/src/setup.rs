@@ -18,9 +18,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use opencode_core::mode::AgentMode;
-use opencode_core::model::{ModelCatalog, ModelSpec, ProviderSpec};
+use opencode_core::model::{ModelCatalog, ModelSpec, ProviderKind, ProviderSpec};
 use opencode_core::provider::ReasoningEffort;
-use opencode_integrations::config::{catalog_for, load_config, AuthStore, ConfigPaths};
+use opencode_integrations::config::{
+    catalog_for, load_config, load_model_catalog, merge_model_catalogs, AuthStore, ConfigPaths,
+};
 use opencode_tui::runtime::canonicalize_workspace;
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +30,25 @@ use serde::{Deserialize, Serialize};
 pub const ANTHROPIC_KEY_URL: &str = "https://console.anthropic.com/settings/keys";
 /// Console page where an OpenAI API key can be created.
 pub const OPENAI_KEY_URL: &str = "https://platform.openai.com/api-keys";
+
+/// Stored placeholder key for a custom provider saved without a key (local
+/// OpenAI-compatible servers such as Ollama/LM Studio ignore the Authorization
+/// header). It lets the runtime resolve a key and build the provider without
+/// weakening the requirement for bundled hosted providers.
+pub const CUSTOM_LOCAL_KEY_PLACEHOLDER: &str = "local-no-key";
+
+/// Console pages for the expanded API-key provider catalog (T7). Mirrored by
+/// the `shell:allow-open` allowlist in `tauri.conf.json`.
+pub const GOOGLE_KEY_URL: &str = "https://aistudio.google.com/apikey";
+pub const OPENROUTER_KEY_URL: &str = "https://openrouter.ai/keys";
+pub const GROQ_KEY_URL: &str = "https://console.groq.com/keys";
+pub const XAI_KEY_URL: &str = "https://console.x.ai/";
+pub const DEEPSEEK_KEY_URL: &str = "https://platform.deepseek.com/api_keys";
+pub const MISTRAL_KEY_URL: &str = "https://console.mistral.ai/api-keys";
+pub const TOGETHER_KEY_URL: &str = "https://api.together.ai/settings/api-keys";
+pub const FIREWORKS_KEY_URL: &str = "https://fireworks.ai/account/api-keys";
+pub const CEREBRAS_KEY_URL: &str = "https://cloud.cerebras.ai/";
+pub const VERCEL_KEY_URL: &str = "https://vercel.com/account/settings/ai-gateway";
 
 /// Permission defaults written on first-run setup when the global config has
 /// no `[permissions]` table yet: the read-only discovery tools are allowed so
@@ -64,6 +85,8 @@ pub struct SetupModel {
     pub label: String,
     /// Context window size in tokens.
     pub context_window: u32,
+    /// Whether this model exposes reasoning variants (badge in the picker).
+    pub reasoning: bool,
 }
 
 /// One provider choice shown on the onboarding screen.
@@ -87,6 +110,11 @@ pub struct SetupProvider {
     pub recommended_model: String,
     /// Every catalog model belonging to this provider, in catalog order.
     pub models: Vec<SetupModel>,
+    /// False only for custom OpenAI-compatible providers whose key is optional
+    /// (local servers). Bundled hosted providers always require a key.
+    pub key_required: bool,
+    /// True for user-defined custom providers from `<config dir>/models.toml`.
+    pub custom: bool,
 }
 
 /// Everything the onboarding screen needs to render, returned by
@@ -135,6 +163,75 @@ fn provider_presentation(provider_id: &str) -> ProviderPresentation {
                 .to_owned(),
             key_url: None,
             key_placeholder: "Paste your Muse API key".to_owned(),
+        },
+        "google" => ProviderPresentation {
+            label: "Google (Gemini)".to_owned(),
+            description:
+                "Gemini 4 and Flash models with a 1M-token context for long-context coding."
+                    .to_owned(),
+            key_url: Some(GOOGLE_KEY_URL.to_owned()),
+            key_placeholder: "AIza…".to_owned(),
+        },
+        "openrouter" => ProviderPresentation {
+            label: "OpenRouter".to_owned(),
+            description:
+                "One key for Claude, GPT, Gemini, Muse, DeepSeek, Qwen, Kimi and hundreds more."
+                    .to_owned(),
+            key_url: Some(OPENROUTER_KEY_URL.to_owned()),
+            key_placeholder: "sk-or-v1-…".to_owned(),
+        },
+        "deepseek" => ProviderPresentation {
+            label: "DeepSeek".to_owned(),
+            description: "DeepSeek V4 Flash and Pro models for fast, affordable coding.".to_owned(),
+            key_url: Some(DEEPSEEK_KEY_URL.to_owned()),
+            key_placeholder: "sk-…".to_owned(),
+        },
+        "xai" => ProviderPresentation {
+            label: "xAI (Grok)".to_owned(),
+            description: "Grok 4.x models for reasoning-heavy and long-context coding tasks."
+                .to_owned(),
+            key_url: Some(XAI_KEY_URL.to_owned()),
+            key_placeholder: "xai-…".to_owned(),
+        },
+        "groq" => ProviderPresentation {
+            label: "Groq".to_owned(),
+            description: "Ultra-fast inference for GPT-OSS, Qwen and Llama models.".to_owned(),
+            key_url: Some(GROQ_KEY_URL.to_owned()),
+            key_placeholder: "gsk_…".to_owned(),
+        },
+        "mistral" => ProviderPresentation {
+            label: "Mistral AI".to_owned(),
+            description: "Mistral Large, Medium, Small, Magistral and hosted open models."
+                .to_owned(),
+            key_url: Some(MISTRAL_KEY_URL.to_owned()),
+            key_placeholder: "Paste your Mistral API key".to_owned(),
+        },
+        "togetherai" => ProviderPresentation {
+            label: "Together AI".to_owned(),
+            description: "Open flagships including Kimi, DeepSeek, Qwen, MiniMax and Muse Spark."
+                .to_owned(),
+            key_url: Some(TOGETHER_KEY_URL.to_owned()),
+            key_placeholder: "Paste your Together API key".to_owned(),
+        },
+        "fireworks" => ProviderPresentation {
+            label: "Fireworks AI".to_owned(),
+            description: "High-throughput hosted DeepSeek, Qwen, Kimi and Inkling models."
+                .to_owned(),
+            key_url: Some(FIREWORKS_KEY_URL.to_owned()),
+            key_placeholder: "fw_…".to_owned(),
+        },
+        "cerebras" => ProviderPresentation {
+            label: "Cerebras".to_owned(),
+            description: "Ultra-fast inference for Inkling, Qwen and GPT-OSS models.".to_owned(),
+            key_url: Some(CEREBRAS_KEY_URL.to_owned()),
+            key_placeholder: "csk-…".to_owned(),
+        },
+        "vercel" => ProviderPresentation {
+            label: "Vercel AI Gateway".to_owned(),
+            description: "One gateway key for Claude, GPT, Gemini, Muse, DeepSeek, Qwen and more."
+                .to_owned(),
+            key_url: Some(VERCEL_KEY_URL.to_owned()),
+            key_placeholder: "Paste your Vercel AI Gateway key".to_owned(),
         },
         other => ProviderPresentation {
             label: other.to_owned(),
@@ -233,9 +330,18 @@ pub fn detect_key_source<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    if env(&provider.api_key_env)
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false)
+    let aliases: &[&str] = match provider.id.as_str() {
+        "google" => &["GOOGLE_API_KEY"],
+        "meta" => &["META_MODEL_API_KEY"],
+        _ => &[],
+    };
+    if std::iter::once(provider.api_key_env.as_str())
+        .chain(aliases.iter().copied())
+        .any(|name| {
+            env(name)
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false)
+        })
     {
         return Ok(KeySource::Environment);
     }
@@ -270,6 +376,8 @@ where
         .map(str::to_owned);
     let auth = paths.auth_store();
 
+    let bundled = load_model_catalog(None)
+        .map_err(|error| format!("Could not load the bundled model catalog: {error}"))?;
     let mut providers = Vec::with_capacity(catalog.providers.len());
     let mut keyed_provider: Option<String> = None;
     let mut first_provider: Option<String> = None;
@@ -281,7 +389,18 @@ where
         if key_source != KeySource::Missing && keyed_provider.is_none() {
             keyed_provider = Some(provider.id.clone());
         }
-        let presentation = provider_presentation(&provider.id);
+        let custom = bundled.provider(&provider.id).is_none();
+        let presentation = if custom {
+            ProviderPresentation {
+                label: provider.id.clone(),
+                description: "Custom OpenAI-compatible endpoint from your user model catalog."
+                    .to_owned(),
+                key_url: None,
+                key_placeholder: "API key (optional for local servers)".to_owned(),
+            }
+        } else {
+            provider_presentation(&provider.id)
+        };
         let models: Vec<SetupModel> = catalog
             .models
             .iter()
@@ -290,6 +409,7 @@ where
                 id: model.id.clone(),
                 label: model_label(&model.id),
                 context_window: model.context_window,
+                reasoning: model.supports_reasoning_effort(),
             })
             .collect();
         let recommended_model = models
@@ -306,6 +426,8 @@ where
             key_placeholder: presentation.key_placeholder,
             recommended_model,
             models,
+            key_required: !custom,
+            custom,
         });
     }
 
@@ -383,6 +505,7 @@ pub fn validate_api_key(
     auth: &AuthStore,
     provider: &ProviderSpec,
     api_key: Option<&str>,
+    key_required: bool,
 ) -> Result<Option<String>, String> {
     if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
         return Ok(Some(key.to_owned()));
@@ -390,6 +513,7 @@ pub fn validate_api_key(
     let short = provider_short_label(&provider_presentation(&provider.id).label);
     match auth.has_api_key_with_env(provider, |name| std::env::var(name).ok()) {
         Ok(true) => Ok(None),
+        Ok(false) if !key_required => Ok(None),
         Ok(false) => Err(format!("Paste your {short} API key to continue.")),
         Err(error) => Err(format!("Could not read your saved API key: {error}")),
     }
@@ -470,21 +594,250 @@ pub fn persist_reasoning_effort(
     write_global_config(&paths.global_config, &serialized)
 }
 
-/// Restore a global config file to a previously captured text snapshot
-/// (T6.3 rollback when a runtime rebuild fails after a config write). A `None`
-/// snapshot means the file did not exist before, so it is removed again.
-pub fn restore_global_config(path: &Path, previous: Option<&str>) -> Result<(), String> {
+/// Restore a file to a previously captured text snapshot (rollback after a
+/// failed write/build). A `None` snapshot means the file did not exist before,
+/// so it is removed again. Missing files are already at the desired state.
+pub fn restore_text_file(path: &Path, previous: Option<&str>) -> Result<(), String> {
     match previous {
         Some(text) => write_global_config(path, text),
         None => match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(format!(
-                "Could not remove the config at `{}`: {error}",
+                "Could not remove the file at `{}`: {error}",
                 path.display()
             )),
         },
     }
+}
+
+/// Restore a global config file to a previously captured text snapshot
+/// (T6.3 rollback when a runtime rebuild fails after a config write). A `None`
+/// snapshot means the file did not exist before, so it is removed again.
+pub fn restore_global_config(path: &Path, previous: Option<&str>) -> Result<(), String> {
+    restore_text_file(path, previous)
+}
+
+// ---------------------------------------------------------------------------
+// Custom OpenAI-compatible providers (T7)
+// ---------------------------------------------------------------------------
+
+/// User-supplied custom provider from onboarding (camelCase IPC payload).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomProviderInput {
+    /// Lowercase slug id (`ollama`, `my-gateway`), never a bundled provider id.
+    pub id: String,
+    /// OpenAI-compatible base URL (`http://` / `https://`, localhost allowed).
+    pub base_url: String,
+    /// Optional API key; when blank a local placeholder is stored so keyless
+    /// local servers (Ollama/LM Studio) work through the normal auth path.
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// One or more model ids; the first becomes the default model.
+    pub model_ids: Vec<String>,
+    /// Optional context window for every model (default 128000).
+    #[serde(default)]
+    pub context_window: Option<u32>,
+}
+
+/// Validated custom provider ready to write into the user catalog.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedCustomProvider {
+    pub id: String,
+    pub base_url: String,
+    pub api_key_env: String,
+    pub model_ids: Vec<String>,
+    pub context_window: u32,
+    /// Serialized user `models.toml` (existing custom entries preserved).
+    pub serialized: String,
+    /// Bundled catalog + the updated user overlay (includes the new provider).
+    pub catalog: ModelCatalog,
+}
+
+fn validate_custom_id(raw: &str, bundled: &ModelCatalog) -> Result<String, String> {
+    let id = raw.trim().to_ascii_lowercase();
+    if id.is_empty() {
+        return Err("Enter a provider ID, for example `ollama` or `my-gateway`.".to_owned());
+    }
+    if id.len() > 40 {
+        return Err("Provider ID must be 40 characters or fewer.".to_owned());
+    }
+    let mut chars = id.chars();
+    let starts_ok = chars
+        .next()
+        .map(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        .unwrap_or(false);
+    let rest_ok =
+        chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_');
+    if !starts_ok || !rest_ok {
+        return Err(
+            "Use lowercase letters, numbers, `-` or `_` for the provider ID (start with a letter or number)."
+                .to_owned(),
+        );
+    }
+    if bundled.provider(&id).is_some() {
+        return Err(format!(
+            "`{id}` is a built-in provider. Choose a different ID for your custom provider."
+        ));
+    }
+    Ok(id)
+}
+
+fn validate_custom_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/').to_owned();
+    if trimmed.is_empty() {
+        return Err(
+            "Enter the provider's base URL, for example `http://localhost:11434/v1`.".to_owned(),
+        );
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("The base URL cannot contain spaces or control characters.".to_owned());
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| "The base URL must start with `http://` or `https://`.".to_owned())?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = match authority.rsplit_once('@') {
+        Some((_, host)) => host,
+        None => authority,
+    };
+    let host_only = host.split(':').next().unwrap_or("");
+    if host_only.is_empty()
+        || (!host_only.contains('.') && host_only != "localhost" && !host_only.starts_with('['))
+    {
+        return Err(
+            "Enter a full base URL with a host, for example `http://localhost:11434/v1` or `https://api.example.com/v1`."
+                .to_owned(),
+        );
+    }
+    if trimmed.contains(' ') || trimmed.matches("://").count() != 1 {
+        return Err("Enter a valid base URL such as `http://localhost:11434/v1`.".to_owned());
+    }
+    Ok(trimmed)
+}
+
+fn validate_custom_model_ids(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut ids: Vec<String> = Vec::new();
+    for entry in raw {
+        let id = entry.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if id.len() > 200 {
+            return Err("Model IDs must be 200 characters or fewer.".to_owned());
+        }
+        if id
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == ',')
+        {
+            return Err(format!(
+                "Model ID `{id}` cannot contain spaces, commas or control characters."
+            ));
+        }
+        if !ids.iter().any(|existing| existing == id) {
+            ids.push(id.to_owned());
+        }
+    }
+    if ids.is_empty() {
+        return Err("Enter at least one model ID, for example `llama3.1:8b`.".to_owned());
+    }
+    if ids.len() > 64 {
+        return Err("Add at most 64 models per custom provider.".to_owned());
+    }
+    Ok(ids)
+}
+
+pub fn validate_custom_context_window(raw: Option<u32>) -> Result<u32, String> {
+    match raw {
+        None => Ok(128_000),
+        Some(value) if (1024..=10_000_000).contains(&value) => Ok(value),
+        Some(_) => Err("Context window must be between 1,024 and 10,000,000 tokens.".to_owned()),
+    }
+}
+
+/// Validate a custom provider and compute the updated user catalog **without
+/// writing anything**. Existing custom providers/overrides in the user overlay
+/// are preserved; an existing custom provider with the same id is replaced.
+/// Bundled providers cannot be overridden or shadowed.
+pub fn prepare_custom_provider(
+    paths: &ConfigPaths,
+    bundled: &ModelCatalog,
+    input: &CustomProviderInput,
+) -> Result<PreparedCustomProvider, String> {
+    if paths.model_catalog.is_some() {
+        return Err(
+            "Custom providers cannot be saved while OPENCODE_RS_MODELS overrides the model catalog. Unset it and retry."
+                .to_owned(),
+        );
+    }
+    let id = validate_custom_id(&input.id, bundled)?;
+    let base_url = validate_custom_base_url(&input.base_url)?;
+    let model_ids = validate_custom_model_ids(&input.model_ids)?;
+    let context_window = validate_custom_context_window(input.context_window)?;
+    let api_key_env = format!(
+        "{}_API_KEY",
+        id.to_ascii_uppercase().replace(['-', '.'], "_")
+    );
+    let spec = ProviderSpec {
+        id: id.clone(),
+        kind: ProviderKind::OpenAiCompat,
+        base_url: base_url.clone(),
+        api_key_env: api_key_env.clone(),
+    };
+    let max_output = (context_window / 4).clamp(1024, 32_768);
+    let specs: Vec<ModelSpec> = model_ids
+        .iter()
+        .map(|model_id| ModelSpec {
+            id: model_id.clone(),
+            provider: id.clone(),
+            context_window,
+            max_output,
+            supports_thinking: false,
+            supports_caching: false,
+            input_cost_per_mtok: 0.0,
+            output_cost_per_mtok: 0.0,
+        })
+        .collect();
+
+    // Read the existing user overlay (if any) without creating it; preserve
+    // every unrelated custom provider/model and replace only this provider id.
+    let user_path = paths.user_model_catalog();
+    let mut user = match fs::read_to_string(&user_path) {
+        Ok(source) => toml::from_str::<ModelCatalog>(&source).map_err(|error| {
+            format!(
+                "Your existing user model catalog at `{}` could not be read: {error}. Fix or remove it, then retry.",
+                user_path.display()
+            )
+        })?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ModelCatalog::default(),
+        Err(error) => {
+            return Err(format!(
+                "Could not read your user model catalog at `{}`: {error}",
+                user_path.display()
+            ))
+        }
+    };
+    user.providers.retain(|provider| provider.id != id);
+    user.providers.push(spec);
+    user.models.retain(|model| model.provider != id);
+    user.models.extend(specs);
+    let serialized = toml::to_string_pretty(&user)
+        .map_err(|error| format!("Could not serialize your user model catalog: {error}"))?;
+    let catalog = merge_model_catalogs(bundled, &user);
+    Ok(PreparedCustomProvider {
+        id,
+        base_url,
+        api_key_env,
+        model_ids,
+        context_window,
+        serialized,
+        catalog,
+    })
 }
 
 /// Serialize a global config table ready for writing.
@@ -615,7 +968,25 @@ mod tests {
         assert_eq!(info.configured_model.as_deref(), Some("gpt-4.1"));
         assert_eq!(info.preferred_provider.as_deref(), Some("openai"));
         let ids: Vec<&str> = info.providers.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, ["anthropic", "openai", "meta"]);
+        assert_eq!(
+            ids,
+            [
+                "anthropic",
+                "openai",
+                "google",
+                "openrouter",
+                "meta",
+                "deepseek",
+                "xai",
+                "groq",
+                "mistral",
+                "togetherai",
+                "fireworks",
+                "cerebras",
+                "vercel",
+            ]
+        );
+        assert!(info.providers.iter().all(|p| p.key_required && !p.custom));
 
         let anthropic = &info.providers[0];
         assert_eq!(anthropic.label, "Anthropic (Claude)");
@@ -623,7 +994,7 @@ mod tests {
         assert_eq!(anthropic.key_source, KeySource::Missing);
         assert_eq!(anthropic.key_url.as_deref(), Some(ANTHROPIC_KEY_URL));
         assert_eq!(anthropic.key_placeholder, "sk-ant-…");
-        assert_eq!(anthropic.recommended_model, "claude-sonnet-4-5");
+        assert_eq!(anthropic.recommended_model, "claude-fable-5-2");
         assert_eq!(
             anthropic
                 .models
@@ -631,17 +1002,58 @@ mod tests {
                 .map(|m| (m.id.as_str(), m.label.as_str(), m.context_window))
                 .collect::<Vec<_>>(),
             [
+                ("claude-fable-5-2", "Claude Fable 5.2", 1_000_000),
+                ("claude-opus-5-5", "Claude Opus 5.5", 1_000_000),
+                ("claude-sonnet-5-5", "Claude Sonnet 5.5", 1_000_000),
+                ("claude-haiku-5-5", "Claude Haiku 5.5", 1_000_000),
                 ("claude-sonnet-4-5", "Claude Sonnet 4.5", 200_000),
                 ("claude-haiku-4-5", "Claude Haiku 4.5", 200_000),
             ]
         );
+        // Existing model ids used across tests remain present and work.
+        assert!(anthropic.models.iter().any(|m| m.id == "claude-sonnet-4-5"));
+        assert!(anthropic.models.iter().any(|m| m.id == "claude-haiku-4-5"));
+        assert!(
+            anthropic.models.iter().all(|m| m.reasoning),
+            "Anthropic models carry the reasoning flag"
+        );
 
         let openai = &info.providers[1];
         assert_eq!(openai.label, "OpenAI (GPT)");
-        assert_eq!(openai.recommended_model, "gpt-4.1");
-        assert_eq!(openai.models.len(), 1);
-        assert_eq!(openai.models[0].label, "GPT-4.1");
-        assert_eq!(openai.models[0].context_window, 1_047_576);
+        assert_eq!(openai.recommended_model, "gpt-6.3-astra");
+        assert_eq!(openai.models.len(), 7);
+        assert_eq!(openai.models[0].id, "gpt-6.3-astra");
+        assert_eq!(openai.models[0].context_window, 1_050_000);
+        assert!(openai.models.iter().any(|m| m.id == "gpt-4.1"));
+
+        // Expanded providers carry their own labels, console links and env vars.
+        let google = info
+            .providers
+            .iter()
+            .find(|p| p.id == "google")
+            .expect("google provider");
+        assert_eq!(google.label, "Google (Gemini)");
+        assert_eq!(google.env_var, "GEMINI_API_KEY");
+        assert_eq!(google.key_url.as_deref(), Some(GOOGLE_KEY_URL));
+        assert_eq!(google.recommended_model, "gemini-4-neon");
+        assert!(google.models.len() >= 4);
+        let openrouter = info
+            .providers
+            .iter()
+            .find(|p| p.id == "openrouter")
+            .expect("openrouter");
+        assert_eq!(openrouter.recommended_model, "anthropic/claude-fable-5.2");
+        assert!(openrouter
+            .models
+            .iter()
+            .any(|m| m.id == "meta/muse-ember-1.1:free"));
+        let vercel = info
+            .providers
+            .iter()
+            .find(|p| p.id == "vercel")
+            .expect("vercel");
+        assert!(vercel.models.iter().any(|m| m.id == "meta/muse-ember-1.1"));
+        assert_eq!(vercel.key_url.as_deref(), Some(VERCEL_KEY_URL));
     }
 
     #[test]
@@ -932,26 +1344,27 @@ shell = "deny"
         let auth = paths.auth_store();
 
         // A pasted key is trimmed and returned for saving without reading auth.
-        let key = validate_api_key(&auth, provider, Some("  sk-ant-pasted  "))
+        let key = validate_api_key(&auth, provider, Some("  sk-ant-pasted  "), true)
             .expect("pasted key accepted");
         assert_eq!(key.as_deref(), Some("sk-ant-pasted"));
 
         // Missing key: readable inline prompt naming the provider.
-        let error = validate_api_key(&auth, provider, None).expect_err("missing key");
+        let error = validate_api_key(&auth, provider, None, true).expect_err("missing key");
         assert_eq!(error, "Paste your Anthropic API key to continue.");
         // A blank paste is treated the same as no key.
-        let error = validate_api_key(&auth, provider, Some("   ")).expect_err("blank key");
+        let error = validate_api_key(&auth, provider, Some("   "), true).expect_err("blank key");
         assert_eq!(error, "Paste your Anthropic API key to continue.");
 
         // A stored key satisfies the check without asking the user to retype.
         auth.save_api_key("anthropic", "sk-ant-stored")
             .expect("save stored key");
         assert_eq!(
-            validate_api_key(&auth, provider, None).expect("stored key accepted"),
+            validate_api_key(&auth, provider, None, true).expect("stored key accepted"),
             None
         );
         assert_eq!(
-            validate_api_key(&auth, provider, Some("  ")).expect("blank paste keeps stored key"),
+            validate_api_key(&auth, provider, Some("  "), true)
+                .expect("blank paste keeps stored key"),
             None
         );
     }
@@ -1064,5 +1477,316 @@ shell = "deny"
                 .and_then(toml::Value::as_str),
             Some("muse-ember-1.1")
         );
+    }
+
+    // --- custom providers (T7) ---------------------------------------------
+
+    fn custom_input(id: &str, base_url: &str, model_ids: &[&str]) -> CustomProviderInput {
+        CustomProviderInput {
+            id: id.to_owned(),
+            base_url: base_url.to_owned(),
+            api_key: None,
+            model_ids: model_ids.iter().map(|id| (*id).to_owned()).collect(),
+            context_window: None,
+        }
+    }
+
+    #[test]
+    fn custom_provider_validation_normalizes_fields_and_rejects_bad_input() {
+        let (_root, _workspace, paths) = workspace_fixture();
+        let bundled = load_model_catalog(None).expect("bundled catalog");
+        let prepared = prepare_custom_provider(
+            &paths,
+            &bundled,
+            &custom_input(
+                "  Ollama  ",
+                " http://localhost:11434/v1/ ",
+                &["llama3.1:8b", "llama3.1:8b", " qwen2.5-coder:32b "],
+            ),
+        )
+        .expect("valid custom provider");
+        assert_eq!(prepared.id, "ollama");
+        assert_eq!(prepared.base_url, "http://localhost:11434/v1");
+        assert_eq!(prepared.api_key_env, "OLLAMA_API_KEY");
+        assert_eq!(prepared.model_ids, ["llama3.1:8b", "qwen2.5-coder:32b"]);
+        assert_eq!(prepared.context_window, 128_000);
+        let model = prepared
+            .catalog
+            .model("llama3.1:8b")
+            .expect("custom model in merged catalog");
+        assert_eq!(model.provider, "ollama");
+        assert_eq!(model.context_window, 128_000);
+        assert_eq!(model.max_output, 32_000);
+        assert!(!model.supports_thinking);
+        assert_eq!(
+            prepared
+                .catalog
+                .provider("ollama")
+                .expect("custom provider")
+                .base_url,
+            "http://localhost:11434/v1"
+        );
+        // Bundled providers remain in the merged catalog and are not persisted in the overlay.
+        assert!(prepared.catalog.provider("anthropic").is_some());
+        let overlay: ModelCatalog = toml::from_str(&prepared.serialized).expect("overlay parses");
+        assert_eq!(overlay.providers.len(), 1);
+        assert!(overlay.provider("anthropic").is_none());
+
+        // Explicit context window + custom id with underscore; https + key.
+        let mut keyed = custom_input("my_gateway", "https://api.example.com/v1", &["m1", "m2"]);
+        keyed.context_window = Some(65_536);
+        keyed.api_key = Some(" sk-ignored-by-prepare ".to_owned());
+        let prepared = prepare_custom_provider(&paths, &bundled, &keyed).expect("keyed custom");
+        assert_eq!(prepared.id, "my_gateway");
+        assert_eq!(prepared.api_key_env, "MY_GATEWAY_API_KEY");
+        assert_eq!(prepared.context_window, 65_536);
+        assert_eq!(prepared.catalog.model("m1").expect("m1").max_output, 16_384);
+
+        // Built-in ids cannot be shadowed.
+        let error = prepare_custom_provider(
+            &paths,
+            &bundled,
+            &custom_input("google", "http://localhost:1234/v1", &["m"]),
+        )
+        .expect_err("built-in collision");
+        assert!(error.contains("built-in provider"), "{error}");
+        // Bad ids.
+        for bad in ["", "bad id!", "-leading", "x".repeat(41).as_str()] {
+            let error = prepare_custom_provider(
+                &paths,
+                &bundled,
+                &custom_input(bad, "http://localhost:1234/v1", &["m"]),
+            )
+            .expect_err("bad id");
+            assert!(
+                error.contains("provider ID") || error.contains("Provider ID"),
+                "{bad:?}: {error}"
+            );
+        }
+        // Bad URLs: scheme, whitespace, missing host.
+        for bad in [
+            "",
+            "ftp://example.com/v1",
+            "http://",
+            "not a url",
+            "http://local host/v1",
+        ] {
+            let error =
+                prepare_custom_provider(&paths, &bundled, &custom_input("local", bad, &["m"]))
+                    .expect_err("bad url");
+            assert!(
+                error.contains("base URL") || error.contains("URL") || error.contains("http"),
+                "{bad:?}: {error}"
+            );
+        }
+        // Missing/empty model ids, whitespace in ids, bad context window.
+        let error = prepare_custom_provider(
+            &paths,
+            &bundled,
+            &custom_input("local", "http://localhost:1234/v1", &[]),
+        )
+        .expect_err("empty models");
+        assert!(error.contains("at least one model ID"), "{error}");
+        let error = prepare_custom_provider(
+            &paths,
+            &bundled,
+            &custom_input("local", "http://localhost:1234/v1", &["bad model"]),
+        )
+        .expect_err("space in model id");
+        assert!(error.contains("cannot contain spaces"), "{error}");
+        let mut bad_context = custom_input("local", "http://localhost:1234/v1", &["m"]);
+        bad_context.context_window = Some(10);
+        let error =
+            prepare_custom_provider(&paths, &bundled, &bad_context).expect_err("bad context");
+        assert!(error.contains("1,024"), "{error}");
+        // Validation never writes the overlay.
+        assert!(!paths.user_model_catalog().exists());
+    }
+
+    #[test]
+    fn prepare_custom_provider_preserves_other_custom_entries_and_replaces_same_id() {
+        let (_root, _workspace, paths) = workspace_fixture();
+        let bundled = load_model_catalog(None).expect("bundled catalog");
+        fs::create_dir_all(&paths.global_config_dir).expect("config dir");
+        fs::write(
+            paths.user_model_catalog(),
+            "[[providers]]\nid = \"existing\"\nkind = \"openai_compat\"\nbase_url = \"http://localhost:9999/v1\"\napi_key_env = \"EXISTING_API_KEY\"\n\n[[models]]\nid = \"existing-model\"\nprovider = \"existing\"\ncontext_window = 8000\nmax_output = 2000\n",
+        )
+        .expect("seed overlay");
+
+        let first = prepare_custom_provider(
+            &paths,
+            &bundled,
+            &custom_input(
+                "ollama",
+                "http://localhost:11434/v1",
+                &["llama3.1:8b", "qwen2.5-coder:32b"],
+            ),
+        )
+        .expect("first custom");
+        fs::write(paths.user_model_catalog(), &first.serialized).expect("write overlay");
+        let merged: ModelCatalog = toml::from_str(&first.serialized).expect("overlay parses");
+        assert!(
+            merged.provider("existing").is_some(),
+            "unrelated custom provider preserved"
+        );
+        assert!(
+            merged.model("existing-model").is_some(),
+            "unrelated custom model preserved"
+        );
+        assert!(merged.provider("ollama").is_some());
+
+        // Re-saving the same id replaces only its provider/models; a third custom provider is added alongside.
+        let updated = prepare_custom_provider(
+            &paths,
+            &bundled,
+            &custom_input("ollama", "https://new.example.com/v1", &["new-model"]),
+        )
+        .expect("update custom");
+        let overlay: ModelCatalog = toml::from_str(&updated.serialized).expect("parses");
+        let ollama_providers: Vec<_> = overlay
+            .providers
+            .iter()
+            .filter(|p| p.id == "ollama")
+            .collect();
+        assert_eq!(ollama_providers.len(), 1);
+        assert_eq!(ollama_providers[0].base_url, "https://new.example.com/v1");
+        assert!(
+            overlay.model("llama3.1:8b").is_none(),
+            "old models of the replaced custom provider removed"
+        );
+        assert!(overlay.model("new-model").is_some());
+        assert!(overlay.provider("existing").is_some());
+        assert!(overlay.model("existing-model").is_some());
+
+        let third = prepare_custom_provider(
+            &paths,
+            &bundled,
+            &custom_input("my-gateway", "https://gw.example.com/v1", &["gw-model"]),
+        )
+        .expect("third custom");
+        let overlay: ModelCatalog = toml::from_str(&third.serialized).expect("parses");
+        assert_eq!(overlay.providers.len(), 3);
+        assert!(overlay.provider("existing").is_some());
+        assert!(overlay.provider("ollama").is_some());
+        assert!(overlay.provider("my-gateway").is_some());
+    }
+
+    #[test]
+    fn setup_info_includes_custom_providers_as_key_optional_and_detects_key_env_aliases() {
+        let (_root, workspace, paths) = workspace_fixture();
+        let bundled = load_model_catalog(None).expect("bundled catalog");
+        let prepared = prepare_custom_provider(
+            &paths,
+            &bundled,
+            &custom_input(
+                "ollama",
+                "http://localhost:11434/v1",
+                &["llama3.1:8b", "qwen2.5-coder:32b"],
+            ),
+        )
+        .expect("custom provider");
+        fs::create_dir_all(&paths.global_config_dir).expect("config dir");
+        fs::write(paths.user_model_catalog(), &prepared.serialized).expect("write overlay");
+
+        let info = build_setup_info(&paths, &workspace, |_| None).expect("setup info");
+        assert_eq!(info.providers.len(), 14, "13 bundled + custom ollama");
+        let custom = info
+            .providers
+            .iter()
+            .find(|p| p.id == "ollama")
+            .expect("custom provider in setup info");
+        assert_eq!(custom.label, "ollama");
+        assert!(custom.custom);
+        assert!(!custom.key_required);
+        assert_eq!(custom.recommended_model, "llama3.1:8b");
+        assert_eq!(custom.models.len(), 2);
+        assert_eq!(custom.models[0].label, "llama3.1:8b");
+        assert!(!custom.models[0].reasoning);
+        assert_eq!(custom.key_source, KeySource::Missing);
+        assert!(custom.key_url.is_none());
+        // Bundled providers stay required.
+        assert!(info
+            .providers
+            .iter()
+            .filter(|p| !p.custom)
+            .all(|p| p.key_required));
+
+        // The local placeholder (or a real key) satisfies detection later.
+        paths
+            .auth_store()
+            .save_api_key("ollama", CUSTOM_LOCAL_KEY_PLACEHOLDER)
+            .expect("save placeholder");
+        let info =
+            build_setup_info(&paths, &workspace, |_| None).expect("setup info with placeholder");
+        assert_eq!(
+            info.providers
+                .iter()
+                .find(|p| p.id == "ollama")
+                .expect("ollama")
+                .key_source,
+            KeySource::Stored
+        );
+
+        // Google accepts GOOGLE_API_KEY as an alias; Meta accepts META_MODEL_API_KEY.
+        let info = build_setup_info(&paths, &workspace, |name| {
+            (name == "GOOGLE_API_KEY").then(|| "AIza-alias".to_owned())
+        })
+        .expect("setup info alias");
+        assert_eq!(
+            info.providers
+                .iter()
+                .find(|p| p.id == "google")
+                .expect("google")
+                .key_source,
+            KeySource::Environment
+        );
+        let info = build_setup_info(&paths, &workspace, |name| {
+            (name == "META_MODEL_API_KEY").then(|| "meta-alias".to_owned())
+        })
+        .expect("setup info meta alias");
+        assert_eq!(
+            info.providers
+                .iter()
+                .find(|p| p.id == "meta")
+                .expect("meta")
+                .key_source,
+            KeySource::Environment
+        );
+    }
+
+    #[test]
+    fn validate_api_key_allows_missing_keys_only_for_optional_custom_providers() {
+        let (_root, _workspace, paths) = workspace_fixture();
+        let bundled = load_model_catalog(None).expect("bundled catalog");
+        let prepared = prepare_custom_provider(
+            &paths,
+            &bundled,
+            &custom_input("ollama", "http://localhost:11434/v1", &["llama3.1:8b"]),
+        )
+        .expect("custom");
+        let custom_provider = prepared
+            .catalog
+            .provider("ollama")
+            .expect("custom provider spec");
+        let auth = paths.auth_store();
+        // Missing key is fine for optional custom providers…
+        assert_eq!(
+            validate_api_key(&auth, custom_provider, None, false).expect("optional key"),
+            None
+        );
+        // …but still required when the caller says the provider needs one.
+        let error = validate_api_key(&auth, custom_provider, None, true).expect_err("required");
+        assert!(error.contains("API key"), "{error}");
+        // A pasted key is trimmed/returned for an optional provider too.
+        assert_eq!(
+            validate_api_key(&auth, custom_provider, Some("  sk-ollama  "), false).expect("pasted"),
+            Some("sk-ollama".to_owned())
+        );
+        // Hosted bundled providers keep requiring a key (unchanged security).
+        let anthropic = bundled.provider("anthropic").expect("anthropic");
+        let error =
+            validate_api_key(&auth, anthropic, None, true).expect_err("hosted key required");
+        assert_eq!(error, "Paste your Anthropic API key to continue.");
     }
 }

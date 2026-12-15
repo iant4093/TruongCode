@@ -645,7 +645,7 @@ fn config_loader_populates_every_section_for_a_workspace() {
         loaded.config.default_model.as_deref(),
         Some("claude-sonnet-4-5")
     );
-    assert_eq!(loaded.catalog.models.len(), 4);
+    assert_eq!(loaded.catalog.models.len(), 80);
     assert_eq!(loaded.instructions.files.len(), 2);
     assert!(loaded.instructions.text.contains("Global instructions"));
     assert!(loaded.instructions.text.contains("Workspace instructions"));

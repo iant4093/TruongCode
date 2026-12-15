@@ -168,6 +168,30 @@ fn write_tool_turn(path: &str, content: &str) -> Vec<String> {
     ]
 }
 
+/// One OpenAI-compatible Chat Completions streaming turn (for custom provider
+/// `openai_compat` runtime tests; the Anthropic-shaped `text_turn` above does
+/// not parse through that adapter).
+fn openai_text_turn(text: &str) -> Vec<String> {
+    let chunk = |delta: Value, finish: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "id": "chatcmpl-test",
+                "object": "chat.completion.chunk",
+                "created": 1_734_134_400u64,
+                "model": "custom-model",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            })
+        )
+    };
+    vec![
+        chunk(json!({"role": "assistant", "content": ""}), Value::Null),
+        chunk(json!({"content": text}), Value::Null),
+        chunk(json!({}), json!("stop")),
+        "data: [DONE]\n\n".to_owned(),
+    ]
+}
+
 /// One scripted provider response.
 struct ScriptedTurn {
     frames: Vec<String>,
@@ -6074,6 +6098,379 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
         .find(|row| row["action"] == "edit")
         .expect("edit row");
     assert_eq!(edit_still["effect"], "deny");
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T7: custom OpenAI-compatible providers (complete_setup_with_custom)
+// ---------------------------------------------------------------------------
+
+struct CustomSetupFixture {
+    _root: TempDir,
+    workspace: PathBuf,
+    paths: ConfigPaths,
+    state_root: PathBuf,
+}
+
+impl CustomSetupFixture {
+    fn new() -> Self {
+        let root = TempDir::new().expect("create temp root");
+        let workspace = root.path().join("workspace");
+        let config_home = root.path().join("config-home");
+        let data_home = root.path().join("data-home");
+        let state_root = root.path().join("state-home");
+        for dir in [&workspace, &config_home, &data_home, &state_root] {
+            std::fs::create_dir_all(dir).expect("create temp directory");
+        }
+        // No `with_model_catalog` override: the bundled catalog + user overlay
+        // (`<config dir>/models.toml`) are what onboarding and the runtime see.
+        let paths = ConfigPaths::from_roots(&config_home, &data_home, &workspace);
+        Self {
+            _root: root,
+            workspace,
+            paths,
+            state_root,
+        }
+    }
+
+    fn options(&self) -> DesktopOptions {
+        DesktopOptions::for_workspace(&self.workspace)
+            .with_paths(self.paths.clone())
+            .with_state_root(&self.state_root)
+    }
+
+    fn workspace_arg(&self) -> String {
+        self.workspace.to_string_lossy().into_owned()
+    }
+
+    fn custom_input(
+        &self,
+        base_url: &str,
+        id: &str,
+        model_ids: &[&str],
+        context_window: Option<u32>,
+    ) -> crate::setup::CustomProviderInput {
+        serde_json::from_value(json!({
+            "id": id,
+            "baseUrl": base_url,
+            "apiKey": null,
+            "modelIds": model_ids,
+            "contextWindow": context_window,
+        }))
+        .expect("camelCase CustomProviderInput deserializes")
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn complete_setup_with_custom_provider_saves_user_catalog_and_runs_the_custom_model() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(openai_text_turn("Custom model works.")),
+        ScriptedTurn::new(openai_text_turn("Second custom model works.")),
+    ])
+    .await;
+    let fixture = CustomSetupFixture::new();
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
+
+    // Before setup the runtime is not configured.
+    assert!(runtime.bootstrap().await.is_err());
+
+    // Bad inputs are validated BEFORE any write: bundled-id collision, bad URL,
+    // empty models, bad context window.
+    let base = format!("{}/v1", provider.base_url.trim_end_matches('/'));
+    for (input, needle) in [
+        (
+            fixture.custom_input(&base, "google", &["my-model"], None),
+            "built-in provider",
+        ),
+        (
+            fixture.custom_input("ftp://example.com/v1", "local", &["my-model"], None),
+            "http://",
+        ),
+        (
+            fixture.custom_input(&base, "local", &[], None),
+            "at least one model ID",
+        ),
+        (
+            fixture.custom_input(&base, "local", &["my-model"], Some(10)),
+            "1,024",
+        ),
+    ] {
+        let error = runtime
+            .complete_setup_with_custom(
+                "local",
+                "my-model",
+                None,
+                &fixture.workspace_arg(),
+                Some(input),
+            )
+            .await
+            .expect_err("invalid custom provider");
+        assert!(error.contains(needle), "expected `{needle}` in: {error}");
+        assert!(
+            !fixture.paths.user_model_catalog().exists(),
+            "no overlay written on validation error"
+        );
+        assert!(
+            !fixture.paths.global_config.exists(),
+            "no global config written on validation error"
+        );
+        assert!(
+            !fixture.paths.auth_file.exists(),
+            "no auth written on validation error"
+        );
+    }
+
+    // Create the first custom provider without an API key (local endpoint).
+    let input = fixture.custom_input(
+        &base,
+        "Ollama",
+        &["llama3.1:8b", "qwen2.5-coder:32b"],
+        Some(65_536),
+    );
+    let snapshot = runtime
+        .complete_setup_with_custom(
+            "ollama",
+            "llama3.1:8b",
+            None,
+            &fixture.workspace_arg(),
+            Some(input),
+        )
+        .await
+        .expect("custom setup succeeds");
+    assert_eq!(snapshot.model_id, "llama3.1:8b");
+    assert_eq!(snapshot.mode, AgentMode::Build);
+    assert!(!snapshot.busy);
+    assert!(
+        snapshot
+            .models
+            .iter()
+            .any(|model| model.id == "llama3.1:8b"),
+        "custom model in snapshot catalog"
+    );
+    assert!(
+        snapshot
+            .models
+            .iter()
+            .any(|model| model.id == "claude-fable-5-2"),
+        "bundled catalog still present"
+    );
+
+    // User overlay written next to the global config; bundled providers are not copied into it.
+    let overlay_text = std::fs::read_to_string(fixture.paths.user_model_catalog())
+        .expect("user models.toml exists");
+    let overlay: opencode_core::model::ModelCatalog =
+        toml::from_str(&overlay_text).expect("overlay parses");
+    assert_eq!(overlay.providers.len(), 1);
+    assert_eq!(overlay.providers[0].id, "ollama");
+    assert_eq!(overlay.providers[0].base_url, base);
+    assert_eq!(overlay.providers[0].api_key_env, "OLLAMA_API_KEY");
+    let custom_model = overlay
+        .model("llama3.1:8b")
+        .expect("custom model persisted");
+    assert_eq!(custom_model.provider, "ollama");
+    assert_eq!(custom_model.context_window, 65_536);
+    assert_eq!(custom_model.max_output, 16_384);
+    assert!(overlay.provider("anthropic").is_none());
+
+    // Global config: default_model + safe permissions; auth: local placeholder key.
+    let global: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("global config"),
+    )
+    .expect("parses");
+    assert_eq!(
+        global.get("default_model").and_then(toml::Value::as_str),
+        Some("llama3.1:8b")
+    );
+    assert_eq!(
+        fixture
+            .paths
+            .auth_store()
+            .stored_api_key("ollama")
+            .expect("auth read"),
+        Some(crate::setup::CUSTOM_LOCAL_KEY_PLACEHOLDER.to_owned())
+    );
+
+    // Setup info reflects the custom provider as key-optional and lists its models.
+    let info = runtime.setup_info().await.expect("setup info");
+    let custom = info
+        .providers
+        .iter()
+        .find(|p| p.id == "ollama")
+        .expect("custom provider in setup info");
+    assert!(custom.custom);
+    assert!(!custom.key_required);
+    assert_eq!(custom.recommended_model, "llama3.1:8b");
+    assert_eq!(custom.models.len(), 2);
+    assert_eq!(custom.models[0].context_window, 65_536);
+    assert!(!custom.models[0].reasoning);
+    assert_eq!(custom.key_source, KeySource::Stored);
+    assert_eq!(info.providers.len(), 14, "13 bundled + 1 custom");
+    assert_eq!(info.preferred_provider.as_deref(), Some("ollama"));
+
+    // The live runtime actually uses the custom OpenAI-compatible endpoint.
+    runtime.new_session().await.expect("new session");
+    runtime
+        .send_prompt("hello custom model")
+        .await
+        .expect("send prompt");
+    let after = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let assistant: String = after
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::Assistant)
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            MessagePart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        assistant.contains("Custom model works."),
+        "custom endpoint answered: {assistant}"
+    );
+
+    // A second custom provider is appended; the first custom entry is preserved,
+    // a real key is saved, and the runtime switches to the new model.
+    let second = fixture.custom_input(&base, "my-gateway", &["gw-model"], None);
+    let snapshot = runtime
+        .complete_setup_with_custom(
+            "my-gateway",
+            "gw-model",
+            Some("  sk-gateway-key  "),
+            &fixture.workspace_arg(),
+            Some(second),
+        )
+        .await
+        .expect("second custom provider");
+    assert_eq!(snapshot.model_id, "gw-model");
+    let overlay: opencode_core::model::ModelCatalog = toml::from_str(
+        &std::fs::read_to_string(fixture.paths.user_model_catalog()).expect("overlay"),
+    )
+    .expect("parses");
+    assert_eq!(overlay.providers.len(), 2);
+    assert!(
+        overlay.provider("ollama").is_some(),
+        "first custom provider preserved"
+    );
+    assert!(overlay.provider("my-gateway").is_some());
+    assert!(overlay.model("llama3.1:8b").is_some());
+    assert!(overlay.model("gw-model").is_some());
+    assert_eq!(
+        fixture
+            .paths
+            .auth_store()
+            .stored_api_key("my-gateway")
+            .expect("auth"),
+        Some("sk-gateway-key".to_owned())
+    );
+    let info = runtime
+        .setup_info()
+        .await
+        .expect("setup info after second custom");
+    assert_eq!(info.providers.len(), 15, "13 bundled + 2 custom");
+    assert_eq!(info.preferred_provider.as_deref(), Some("my-gateway"));
+    let after_second = runtime.bootstrap().await.expect("bootstrap");
+    assert_eq!(after_second.model_id, "gw-model");
+    assert!(
+        after_second.session.is_none(),
+        "setup opens a fresh workbench state with the new default model"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test]
+async fn complete_setup_ipc_accepts_the_camel_case_custom_provider_payload() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = CustomSetupFixture::new();
+    let base = format!("{}/v1", provider.base_url.trim_end_matches('/'));
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    match invoke_ipc(
+        &webview,
+        "complete_setup",
+        json!({
+            "provider": "ollama",
+            "model": "llama3.1:8b",
+            "apiKey": null,
+            "workspace": fixture.workspace_arg(),
+            "customProvider": {
+                "id": "ollama",
+                "baseUrl": base,
+                "apiKey": null,
+                "modelIds": ["llama3.1:8b", "qwen2.5-coder:32b"],
+                "contextWindow": 65536
+            }
+        }),
+    ) {
+        Ok(snapshot) => {
+            assert_eq!(snapshot["model_id"], "llama3.1:8b");
+            assert_eq!(snapshot["mode"], "build");
+            assert!(snapshot["models"]
+                .as_array()
+                .expect("models")
+                .iter()
+                .any(|model| model["id"] == "llama3.1:8b"));
+        }
+        Err(error) => panic!("complete_setup IPC with customProvider failed: {error}"),
+    }
+
+    let info = invoke_ipc(&webview, "get_setup_info", json!({})).expect("get_setup_info IPC");
+    let providers = info["providers"].as_array().expect("providers");
+    let custom = providers
+        .iter()
+        .find(|p| p["id"] == "ollama")
+        .expect("custom provider over IPC");
+    assert_eq!(custom["custom"], true);
+    assert_eq!(custom["key_required"], false);
+    assert_eq!(custom["recommended_model"], "llama3.1:8b");
+    assert_eq!(custom["key_source"], "stored");
+    assert_eq!(custom["models"][0]["context_window"], 65_536);
+    assert_eq!(custom["models"][0]["reasoning"], false);
+    assert_eq!(custom["models"][1]["id"], "qwen2.5-coder:32b");
+    assert_eq!(providers.len(), 14);
+    // Bundled provider rows carry key_required: true and are not marked custom.
+    let anthropic = providers
+        .iter()
+        .find(|p| p["id"] == "anthropic")
+        .expect("anthropic over IPC");
+    assert_eq!(anthropic["key_required"], true);
+    assert_eq!(anthropic["custom"], false);
+    assert_eq!(anthropic["models"][0]["id"], "claude-fable-5-2");
+    assert_eq!(anthropic["models"][0]["reasoning"], true);
+
+    // A bad customProvider payload rejects cleanly over IPC with the host's message.
+    let error = invoke_ipc(
+        &webview,
+        "complete_setup",
+        json!({
+            "provider": "google",
+            "model": "gemini-4-neon",
+            "apiKey": null,
+            "workspace": fixture.workspace_arg(),
+            "customProvider": { "id": "google", "baseUrl": "http://localhost:1234/v1", "apiKey": null, "modelIds": ["x"] }
+        }),
+    )
+    .expect_err("built-in id rejected over IPC");
+    assert!(
+        error
+            .as_str()
+            .unwrap_or_default()
+            .contains("built-in provider"),
+        "unexpected IPC error: {error}"
+    );
 
     runtime.shutdown().await;
     provider.shutdown().await;

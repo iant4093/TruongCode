@@ -62,6 +62,15 @@ pub struct ConfigPaths {
 }
 
 impl ConfigPaths {
+    /// Path of the user model-catalog overlay (T7): `<global_config_dir>/models.toml`.
+    ///
+    /// The overlay is merged over the bundled catalog (providers overridden by
+    /// id, models merged by id) unless [`ConfigPaths::model_catalog`] points at
+    /// an explicit external catalog, in which case that file replaces everything.
+    pub fn user_model_catalog(&self) -> PathBuf {
+        self.global_config_dir.join("models.toml")
+    }
+
     /// Build every path from explicit roots.
     ///
     /// `config_home` and `data_home` play the roles of `$XDG_CONFIG_HOME` and

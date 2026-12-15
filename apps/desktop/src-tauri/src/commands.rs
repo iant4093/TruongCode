@@ -20,6 +20,7 @@ use crate::dto::{
     ComposerMenu, HomeOverview, ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto,
     SettingsOverview, UndoResult, WorkspaceSnapshot,
 };
+use crate::setup::CustomProviderInput;
 use crate::setup::SetupInfo;
 
 /// Runtime snapshot for initial load and for recovering from a startup error.
@@ -244,9 +245,16 @@ pub async fn complete_setup(
     model: String,
     api_key: Option<String>,
     workspace: String,
+    custom_provider: Option<CustomProviderInput>,
 ) -> Result<WorkspaceSnapshot, String> {
     state
         .inner()
-        .complete_setup(&provider, &model, api_key.as_deref(), &workspace)
+        .complete_setup_with_custom(
+            &provider,
+            &model,
+            api_key.as_deref(),
+            &workspace,
+            custom_provider,
+        )
         .await
 }
