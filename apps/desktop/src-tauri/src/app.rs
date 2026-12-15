@@ -49,7 +49,7 @@ use opencode_core::agent::AgentRunner;
 use opencode_core::message::{Message, MessagePart};
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::engine::PermissionMode;
-use opencode_core::permission::PermissionDecision;
+use opencode_core::permission::{PermissionDecision, PermissionRequest};
 use opencode_core::provider::ReasoningEffort;
 use opencode_integrations::config::{
     catalog_for, load_config, load_model_catalog, ConfigError, ConfigPaths,
@@ -65,7 +65,9 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::bridge::{spawn_event_bridge, BridgeHandle, EventSink};
+use crate::bridge::{
+    spawn_event_bridge, BridgeHandle, EventSink, PendingPermissions, PermissionCaptureSink,
+};
 use crate::dto::{
     project_name, reasoning_variants, ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto,
     MessageDto, ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto, SessionExport,
@@ -204,6 +206,11 @@ pub struct AppRuntime {
     options: DesktopOptions,
     sink: Arc<dyn EventSink>,
     inner: Arc<Mutex<Inner>>,
+    /// Permission prompts currently awaiting an answer (captured from the live
+    /// event stream for the opt-in remote control API, T14). The desktop queue
+    /// remains owned by the frontend; this host-side mirror is read-only except
+    /// for the capture sink and is cleared by `PermissionResolved`.
+    pending_permissions: PendingPermissions,
     /// One-at-a-time guard for [`AppRuntime::try_lock_update`]. A separate
     /// atomic so install coordination never takes the state mutex.
     update_in_progress: Arc<AtomicBool>,
@@ -220,6 +227,13 @@ impl AppRuntime {
         let workspace = startup_workspace(&options);
         let mode = options.mode;
         let mut inner = Inner::new(mode);
+        // Capture pending permission prompts host-side for the remote API while
+        // still forwarding every event to the real sink (desktop webview).
+        let pending_permissions: PendingPermissions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink: Arc<dyn EventSink> = Arc::new(PermissionCaptureSink::new(
+            sink,
+            Arc::clone(&pending_permissions),
+        ));
         match build_runtime(&options, &workspace, options.model.clone(), mode).await {
             Ok(runtime) => {
                 // Subscribe before spawning the bridge so the first event
@@ -237,7 +251,17 @@ impl AppRuntime {
             options,
             sink,
             inner: Arc::new(Mutex::new(inner)),
+            pending_permissions,
             update_in_progress: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Permission prompts currently awaiting an answer (host-side mirror used
+    /// by the remote control API). Ordered by arrival; empty on a fresh host.
+    pub async fn pending_permissions(&self) -> Vec<PermissionRequest> {
+        match self.pending_permissions.lock() {
+            Ok(pending) => pending.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
         }
     }
 
@@ -1860,7 +1884,7 @@ impl AppRuntime {
     }
 
     /// Build the JSON snapshot of the current state (runtime must exist).
-    async fn snapshot(&self) -> Result<WorkspaceSnapshot, String> {
+    pub(crate) async fn snapshot(&self) -> Result<WorkspaceSnapshot, String> {
         let (runtime, session, mode, busy) = {
             let state = self.inner.lock().await;
             let runtime = match &state.runtime {

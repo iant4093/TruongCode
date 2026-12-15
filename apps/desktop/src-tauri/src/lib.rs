@@ -28,6 +28,7 @@ pub mod app;
 pub mod bridge;
 pub mod commands;
 pub mod dto;
+pub mod remote;
 pub mod settings;
 pub mod setup;
 pub mod updater;
@@ -49,6 +50,11 @@ pub use dto::{
     ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto, McpServerSettingDto, MessageDto,
     ModelDto, PermissionSettingDto, ProjectDto, ReasoningVariantDto, SendPromptResult,
     SessionDetail, SessionDto, SessionExport, SettingsOverview, UndoResult, WorkspaceSnapshot,
+};
+pub use remote::{
+    build_router, remote_regenerate_pin, remote_start, remote_status, remote_stop,
+    remote_tailscale_disable, remote_tailscale_enable, remote_tailscale_refresh, RemoteAuth,
+    RemoteBackend, RemoteContext, RemoteControl, RemoteStatus,
 };
 pub use settings::{McpKeyValueInput, McpServerInput};
 pub use setup::CustomProviderInput;
@@ -76,7 +82,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // Missing config/auth is stored as a clean startup error.
             let runtime =
                 tauri::async_runtime::block_on(AppRuntime::start(DesktopOptions::default(), sink));
-            app.manage(Arc::new(runtime));
+            let runtime = Arc::new(runtime);
+            let remote = Arc::new(RemoteControl::new(Arc::clone(&runtime)));
+            app.manage(runtime);
+            app.manage(remote);
             create_main_window(app)?;
             Ok(())
         })
@@ -84,6 +93,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     application.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {
+            // Stop the opt-in remote server first (revokes sessions, removes the
+            // mDNS service and turns off any Tailscale Serve rule we enabled),
+            // then shut the runtime down.
+            let remote = handle.state::<Arc<RemoteControl>>().inner().clone();
+            tauri::async_runtime::block_on(remote.shutdown());
             let runtime = handle.state::<Arc<AppRuntime>>().inner().clone();
             tauri::async_runtime::block_on(runtime.shutdown());
         }
@@ -173,5 +187,12 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             compact_now,
             check_update_feed,
             install_native_update,
+            remote_status,
+            remote_start,
+            remote_stop,
+            remote_regenerate_pin,
+            remote_tailscale_enable,
+            remote_tailscale_disable,
+            remote_tailscale_refresh,
         ])
 }

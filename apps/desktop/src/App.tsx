@@ -74,6 +74,16 @@ import {
   type UpdateProgress,
   type WorkspaceSnapshot,
 } from './contract';
+import {
+  disableRemoteTailscale,
+  enableRemoteTailscale,
+  getRemoteStatus,
+  refreshRemoteTailscale,
+  regenerateRemotePin,
+  startRemote,
+  stopRemote,
+  type RemoteStatus,
+} from './contract';
 import { BrandWordmark } from './components/BrandWordmark';
 import { CommandPalette } from './components/CommandPalette';
 import { Composer } from './components/Composer';
@@ -222,6 +232,11 @@ interface AppState {
   settingsProjectError: string | null;
   /** OS notification permission as last observed/requested (T10). */
   notificationsPermission: 'unknown' | 'granted' | 'denied' | 'unsupported';
+  /** Settings → Server: opt-in remote control server status (T14). */
+  remoteStatus: RemoteStatus | null;
+  remoteLoading: boolean;
+  remoteError: string | null;
+  remoteBusy: boolean;
   /** App-wide command palette (mod+shift+p). */
   paletteOpen: boolean;
   /** Rename session dialog (Ctrl+R, palette, `/rename`). */
@@ -322,6 +337,10 @@ function initialAppState(): AppState {
     settingsProjectAdding: false,
     settingsProjectError: null,
     notificationsPermission: 'unknown',
+    remoteStatus: null,
+    remoteLoading: false,
+    remoteError: null,
+    remoteBusy: false,
     paletteOpen: false,
     renameOpen: false,
     renameBusy: false,
@@ -2370,6 +2389,65 @@ export function App() {
     });
   }
 
+  // --- Remote control (T14) ------------------------------------------------
+  async function refreshRemoteStatus(): Promise<void> {
+    update((s) => ({ ...s, remoteLoading: true, remoteError: null }));
+    try {
+      const status = await getRemoteStatus();
+      update((s) => ({ ...s, remoteStatus: status, remoteLoading: false, remoteError: null }));
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        remoteLoading: false,
+        remoteError: describeError(reason),
+      }));
+    }
+  }
+
+  async function runRemoteAction(
+    action: () => Promise<RemoteStatus>,
+    setBusy = true,
+  ): Promise<void> {
+    if (setBusy) update((s) => ({ ...s, remoteBusy: true, remoteError: null }));
+    try {
+      const status = await action();
+      update((s) => ({
+        ...s,
+        remoteStatus: status,
+        remoteBusy: false,
+        remoteError: null,
+      }));
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        remoteBusy: false,
+        remoteError: describeError(reason),
+      }));
+    }
+  }
+
+  function handleRemoteRefresh(): void {
+    void refreshRemoteStatus();
+  }
+  function handleRemoteStart(port: number): void {
+    void runRemoteAction(() => startRemote(port));
+  }
+  function handleRemoteStop(): void {
+    void runRemoteAction(() => stopRemote());
+  }
+  function handleRemoteRegeneratePin(): void {
+    void runRemoteAction(() => regenerateRemotePin());
+  }
+  function handleRemoteTailscaleEnable(): void {
+    void runRemoteAction(() => enableRemoteTailscale());
+  }
+  function handleRemoteTailscaleDisable(): void {
+    void runRemoteAction(() => disableRemoteTailscale());
+  }
+  function handleRemoteTailscaleRefresh(): void {
+    void runRemoteAction(() => refreshRemoteTailscale(), true);
+  }
+
   // --- View switching ------------------------------------------------------
   function handleOpenSettings() {
     if (isUpdateInFlight(ref.current.update.phase)) return;
@@ -2385,6 +2463,9 @@ export function App() {
       void refreshSettingsSetup();
       void refreshHomeOverview(true);
     }
+    // Remote status is independent of the runtime phase (the Server page shows
+    // a read-only note when not ready, but the server status is still useful).
+    void refreshRemoteStatus();
   }
 
   function handleOpenWorkbench() {
@@ -3253,6 +3334,17 @@ export function App() {
         onAddProject={() => void handleAddProjectFromSettings()}
         addingProject={state.settingsProjectAdding}
         projectError={state.settingsProjectError}
+        remoteStatus={state.remoteStatus}
+        remoteLoading={state.remoteLoading}
+        remoteError={state.remoteError}
+        remoteBusy={state.remoteBusy}
+        onRefreshRemote={handleRemoteRefresh}
+        onStartRemote={handleRemoteStart}
+        onStopRemote={handleRemoteStop}
+        onRegenerateRemotePin={handleRemoteRegeneratePin}
+        onRemoteTailscaleEnable={handleRemoteTailscaleEnable}
+        onRemoteTailscaleDisable={handleRemoteTailscaleDisable}
+        onRemoteTailscaleRefresh={handleRemoteTailscaleRefresh}
         onCheckUpdates={() => void handleCheckUpdates()}
         onRequestInstall={handleRequestInstall}
         onCancelInstall={handleCancelInstall}
