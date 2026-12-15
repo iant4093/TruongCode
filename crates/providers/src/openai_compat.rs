@@ -120,7 +120,7 @@ impl OpenAiCompatProvider {
         let message = if excerpt.is_empty() {
             "empty response body".to_string()
         } else {
-            excerpt
+            friendly_error_message(status, &excerpt)
         };
         if matches!(status, 401 | 403) {
             ProviderError::Auth { message }
@@ -997,6 +997,22 @@ fn redact_secret(text: &str, secret: &str) -> String {
     }
 }
 
+/// Turn a provider error excerpt into a user-facing message (T16).
+///
+/// OpenCode's public free gateway returns HTTP 429 with a JSON body of the
+/// form `{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free
+/// usage limit reached. …"}}`. That raw body is replaced with one actionable
+/// sentence; every other error excerpt is returned unchanged (including
+/// OpenRouter's 429 bodies), so existing error behaviour stays intact.
+pub fn friendly_error_message(status: u16, excerpt: &str) -> String {
+    if status == 429
+        && (excerpt.contains("FreeUsageLimitError") || excerpt.contains("Free usage limit reached"))
+    {
+        return "OpenCode free usage limit reached. Free models are rate-limited by OpenCode — wait for the limit to reset, add an OpenCode API key, or use another provider such as OpenRouter free models.".to_owned();
+    }
+    excerpt.to_owned()
+}
+
 fn parse_retry_after(value: Option<&reqwest::header::HeaderValue>) -> Option<Duration> {
     let raw = value?.to_str().ok()?.trim();
     if raw.is_empty() {
@@ -1058,5 +1074,36 @@ mod reasoning_wire_tests {
         none.reasoning_effort = None;
         let omitted = serde_json::to_value(build_request_body(&none)).expect("serialize none");
         assert!(omitted.get("reasoning_effort").is_none());
+    }
+}
+
+#[cfg(test)]
+mod free_limit_error_tests {
+    use super::friendly_error_message;
+
+    const FREE_LIMIT_BODY: &str = r#"{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go"}}"#;
+
+    #[test]
+    fn free_usage_limit_429_becomes_an_actionable_message() {
+        let message = friendly_error_message(429, FREE_LIMIT_BODY);
+        assert!(message.starts_with("OpenCode free usage limit reached."));
+        assert!(message.contains("rate-limited by OpenCode"));
+        assert!(message.contains("add an OpenCode API key"));
+        assert!(message.contains("OpenRouter free models"));
+        assert!(!message.contains("FreeUsageLimitError"));
+        assert!(!message.contains("{"));
+    }
+
+    #[test]
+    fn other_errors_pass_through_unchanged() {
+        let openrouter =
+            r#"{"error":{"message":"Rate limit exceeded: free-models-per-min","code":429}}"#;
+        assert_eq!(friendly_error_message(429, openrouter), openrouter);
+        assert_eq!(
+            friendly_error_message(500, FREE_LIMIT_BODY),
+            FREE_LIMIT_BODY
+        );
+        assert_eq!(friendly_error_message(400, "bad request"), "bad request");
+        assert_eq!(friendly_error_message(429, ""), "");
     }
 }

@@ -81,6 +81,26 @@ describe('friendly model display names', () => {
     expect(modelDisplayName('gemini-2.5-flash')).toBe('Gemini 2.5 Flash');
   });
 
+  it('uses friendly curated names for free-tier models (T16)', () => {
+    expect(modelDisplayName('big-pickle')).toBe('Big Pickle');
+    expect(modelDisplayName('deepseek-v4.1-flash-free')).toBe('DeepSeek V4.1 Flash Free');
+    expect(modelDisplayName('muse-ember-1.1-free')).toBe('Muse Ember 1.1 Free');
+    expect(modelDisplayName('mimo-v2.6-flash-free')).toBe('MiMo V2.6 Flash Free');
+    expect(modelDisplayName('subq-savant-1.4-free')).toBe('SubQ Savant 1.4 Free');
+    expect(modelDisplayName('flint-v1.1-free')).toBe('Flint 1.1 Free');
+    expect(modelDisplayName('openrouter/free')).toBe('OpenRouter Free');
+    expect(modelDisplayName('meta/muse-ember-1.1:free')).toBe('Muse Ember 1.1 Free');
+    expect(modelDisplayName('z-ai/glm-5.3:free')).toBe('GLM 5.3 (free)');
+    expect(modelDisplayName('nvidia/nemotron-3.5-super-vl:free')).toBe(
+      'Nemotron 3.5 Super VL (free)',
+    );
+    expect(modelDisplayName('google/gemma-4-31b-it:free')).toBe('Gemma 4 31B (free)');
+    // Non-free ids keep the generic token path.
+    expect(modelDisplayName('deepseek/deepseek-v4.1-flash-1214')).toBe(
+      'DeepSeek V4.1 Flash 1214',
+    );
+  });
+
   it('drops provider namespaces so prefixed ids read the same', () => {
     expect(modelDisplayName('anthropic/claude-sonnet-4-5')).toBe('Claude Sonnet 4.5');
     expect(modelDisplayName('openai/gpt-4.1')).toBe('GPT-4.1');

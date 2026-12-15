@@ -136,6 +136,17 @@ export function filterSetupProviders(
 
 /** Human explanation of where a provider's key comes from (Providers page). */
 export function providerKeySourceLabel(provider: SetupProvider): string {
+  // T16: OpenCode's free gateway works without a key (public fallback); real
+  // env/stored keys are still reported when present.
+  if (provider.id === 'opencode' && !provider.key_required) {
+    if (provider.key_source === 'environment') {
+      return `Key from ${provider.env_var} (environment)`;
+    }
+    if (provider.key_source === 'stored') {
+      return 'Key saved on this device';
+    }
+    return 'No key needed — free models via OpenCode public gateway';
+  }
   if (provider.custom && !provider.key_required) {
     if (provider.key_source === 'environment') {
       return `Key from ${provider.env_var} (environment)`;

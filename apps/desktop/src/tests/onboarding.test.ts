@@ -17,6 +17,7 @@ import {
   canChangeStoredKey,
   canKeepStoredKey,
   connectHeading,
+  connectSubtitleFor,
   filterModels,
   formatContextWindow,
   initialModelFor,
@@ -29,6 +30,7 @@ import {
   modelOptionLabel,
   modelOptionsFor,
   parseModelIds,
+  providerAccessHint,
   providerBrowser,
   providerById,
   providerChoices,
@@ -314,7 +316,9 @@ describe('workspace validation and submit payload', () => {
         changing: false,
       }).apiKey,
     ).toBeNull();
-    // The backend gets `null` and resolves the environment/stored key itself.
+    // A blank key is sent as null (never an empty string); required providers
+    // are already blocked by validation before submit. T16: the keyless
+    // OpenCode free gateway also sends null for a blank optional key.
     expect(
       buildCompleteSetupRequest({
         provider: anthropic({ key_source: 'missing' }),
@@ -323,7 +327,25 @@ describe('workspace validation and submit payload', () => {
         apiKey: '',
         changing: false,
       }).apiKey,
-    ).toBe('');
+    ).toBeNull();
+    const opencodeRequest = buildCompleteSetupRequest({
+      provider: opencode({ key_source: 'missing' }),
+      model: 'big-pickle',
+      workspace: '/work/demo',
+      apiKey: '   ',
+      changing: false,
+    });
+    expect(opencodeRequest).toMatchObject({ provider: 'opencode', model: 'big-pickle', apiKey: null });
+    // An optional real OpenCode key still gets sent when entered.
+    expect(
+      buildCompleteSetupRequest({
+        provider: opencode({ key_source: 'missing' }),
+        model: 'big-pickle',
+        workspace: '/work/demo',
+        apiKey: '  sk-opencode-real  ',
+        changing: false,
+      }).apiKey,
+    ).toBe('sk-opencode-real');
   });
 
   it('sends the replacement key when the user chooses to change a saved key', () => {
@@ -425,8 +447,10 @@ describe('provider browser (T7)', () => {
     const browser = providerBrowser(info, '');
     expect(browser.hasQuery).toBe(false);
     expect(browser.total).toBe(13);
+    // T16: POPULAR_PROVIDER_IDS now also lists `opencode`, which this T7
+    // fixture (13 legacy providers) intentionally does not contain.
     expect(browser.popular.map((c) => c.provider.id)).toEqual(
-      POPULAR_PROVIDER_IDS.filter((id) => id !== 'openrouter' || true),
+      POPULAR_PROVIDER_IDS.filter((id) => id !== 'opencode'),
     );
     expect(browser.popular[0]?.recommended).toBe(true);
     expect(browser.popular.filter((c) => c.recommended)).toHaveLength(1);
@@ -612,5 +636,101 @@ describe('custom provider validation and payload (T7)', () => {
     expect(keyStatusFor(customOllama(), false).kind).toBe('stored');
     expect(canChangeStoredKey(customOllama(), false)).toBe(true);
     expect(canKeepStoredKey(customOllama(), true)).toBe(true);
+  });
+});
+
+
+// ---------------------------------------------------------------------------
+// T16 — OpenCode free models (keyless) + OpenRouter free models onboarding
+// ---------------------------------------------------------------------------
+
+function opencode(overrides: Partial<SetupProvider> = {}): SetupProvider {
+  return {
+    id: 'opencode',
+    label: 'OpenCode (Free models)',
+    description:
+      "Free models via OpenCode's public gateway — no API key needed; add an OpenCode API key for Go/Console.",
+    env_var: 'OPENCODE_API_KEY',
+    key_source: 'missing',
+    key_url: null,
+    key_placeholder: 'Optional — leave blank for free models',
+    recommended_model: 'big-pickle',
+    models: [
+      { id: 'big-pickle', label: 'Big Pickle', context_window: 200_000, reasoning: false, free: true },
+      { id: 'deepseek-v4.1-flash-free', label: 'DeepSeek V4.1 Flash Free', context_window: 200_000, reasoning: false, free: true },
+      { id: 'muse-ember-1.1-free', label: 'Muse Ember 1.1 Free', context_window: 1_048_576, reasoning: false, free: true },
+      { id: 'paid-model', label: 'Paid Model', context_window: 128_000, reasoning: false, free: false },
+    ],
+    key_required: false,
+    custom: false,
+    ...overrides,
+  };
+}
+
+describe('T16 free-models onboarding', () => {
+  it('keeps the OpenCode free gateway key-optional in Popular onboarding', () => {
+    const provider = opencode();
+    expect(providerAccessHint(provider)).toBe('No key needed — free models');
+    expect(keyDetectedLabel(provider)).toBeNull();
+    expect(keyInputNeeded(provider, false)).toBe(true);
+    expect(validateApiKey('', true, provider.label, false)).toBeNull();
+    expect(validateApiKey('   ', true, provider.label, false)).toBeNull();
+    expect(validateApiKey('sk-opencode-real', true, provider.label, false)).toBeNull();
+    expect(keySummaryFor(provider, '', false)).toBe('No key needed — free models');
+    expect(connectSubtitleFor(provider)).toContain("OpenCode's public gateway");
+    expect(connectSubtitleFor(provider)).toContain('no API key needed');
+    expect(connectHeading(provider)).toBe('Connect OpenCode (Free models)');
+    // Custom-key-optional wording stays specific to custom endpoints.
+    expect(providerAccessHint(customOllama())).toBe('API key optional');
+    expect(connectSubtitleFor(customOllama())).toContain('custom provider can run without a key');
+    expect(connectSubtitleFor(anthropic())).toContain('Paste your API key');
+    // POPULAR_PROVIDER_IDS places OpenCode right after Anthropic.
+    expect(POPULAR_PROVIDER_IDS.indexOf('opencode')).toBe(1);
+    expect(POPULAR_PROVIDER_IDS.indexOf('anthropic')).toBe(0);
+  });
+
+  it('marks free models with the Free flag and allows searching free models', () => {
+    const provider = opencode();
+    expect(provider.models.filter((model) => model.free === true)).toHaveLength(3);
+    expect(provider.models.find((model) => model.id === 'paid-model')?.free).toBe(false);
+    const freeMatches = filterModels(provider, 'free');
+    expect(freeMatches.map((model) => model.id)).toEqual([
+      'deepseek-v4.1-flash-free',
+      'muse-ember-1.1-free',
+    ]);
+    expect(filterModels(provider, 'big pickle').map((model) => model.id)).toEqual(['big-pickle']);
+    expect(initialModelFor(provider, null)).toBe('big-pickle');
+    expect(initialModelFor(provider, 'muse-ember-1.1-free')).toBe('muse-ember-1.1-free');
+    expect(modelOptionLabel(provider.models[0]!)).toBe('Big Pickle · 200k context');
+  });
+
+  it('keeps OpenRouter free models in the provider browser behind Show all/search', () => {
+    const openrouter: SetupProvider = {
+      id: 'openrouter',
+      label: 'OpenRouter',
+      description: 'One key for Claude, GPT, Gemini and more — or free-tier models.',
+      env_var: 'OPENROUTER_API_KEY',
+      key_source: 'missing',
+      key_url: 'https://openrouter.ai/keys',
+      key_placeholder: 'sk-or-v1-…',
+      recommended_model: 'anthropic/claude-fable-5.2',
+      models: [
+        { id: 'anthropic/claude-fable-5.2', label: 'Claude Fable 5.2', context_window: 1_000_000, reasoning: true, free: false },
+        { id: 'openrouter/free', label: 'OpenRouter Free', context_window: 200_000, reasoning: false, free: true },
+        { id: 'z-ai/glm-5.3:free', label: 'GLM 5.3 (free)', context_window: 1_048_576, reasoning: false, free: true },
+      ],
+      key_required: true,
+      custom: false,
+    };
+    expect(providerAccessHint(openrouter)).toBe('OPENROUTER_API_KEY');
+    expect(connectSubtitleFor(openrouter)).toContain('Paste your API key');
+    expect(filterModels(openrouter, 'free').map((model) => model.id)).toEqual([
+      'openrouter/free',
+      'z-ai/glm-5.3:free',
+    ]);
+    expect(openrouter.models.filter((model) => model.free).map((model) => model.label)).toEqual([
+      'OpenRouter Free',
+      'GLM 5.3 (free)',
+    ]);
   });
 });

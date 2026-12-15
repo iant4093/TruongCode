@@ -69,6 +69,7 @@ import {
   formatContextWindow,
   initialModelFor,
   initialProviderId,
+  connectSubtitleFor,
   keyDetectedLabel,
   keyInputNeeded,
   keyStatusFor,
@@ -76,6 +77,7 @@ import {
   modelCountLabel,
   providerBrowser,
   providerById,
+  providerAccessHint,
   providerShortName,
   validateApiKey,
   validateCustomProvider,
@@ -205,6 +207,9 @@ function ProviderRow({
             </span>
           )}
           {provider.custom && <span className="badge provider-badge">Custom</span>}
+          {provider.id === 'opencode' && (
+            <span className="badge onboarding-free-badge">Free models</span>
+          )}
         </span>
         <span className="provider-row-desc">{provider.description}</span>
         <span className={`provider-row-hint${keyDetected ? ' is-ready' : ''}`}>
@@ -213,10 +218,11 @@ function ProviderRow({
               <Check size={12} aria-hidden="true" />
               Key ready — no retyping needed
             </>
-          ) : provider.custom && !provider.key_required ? (
+          ) : !provider.key_required ? (
             <>
               <KeyRound size={12} aria-hidden="true" />
-              API key optional · {provider.models.length} model{provider.models.length === 1 ? '' : 's'}
+              {providerAccessHint(provider)} · {provider.models.length} model
+              {provider.models.length === 1 ? '' : 's'}
             </>
           ) : (
             <>
@@ -263,6 +269,11 @@ function ModelOption({
       </span>
       <span className="onboarding-model-badges">
         {recommended && <span className="badge provider-badge">Recommended</span>}
+        {model.free && (
+          <span className="badge onboarding-free-badge" data-free="true">
+            Free
+          </span>
+        )}
         {model.reasoning && <span className="badge onboarding-reasoning-badge">Reasoning</span>}
         {context.length > 0 && <span className="badge onboarding-context-badge">{context} context</span>}
       </span>
@@ -1079,11 +1090,7 @@ export function SetupView({
               {connectHeading(selected)}
             </h2>
           </div>
-          <p className="onboarding-subtitle">
-            {keyRequired
-              ? 'Paste your API key (or use a detected one) and search the model list — everything else is handled for you.'
-              : 'This custom provider can run without a key. Optionally add one and pick a model to continue.'}
-          </p>
+          <p className="onboarding-subtitle">{connectSubtitleFor(selected)}</p>
         </header>
 
         <form
@@ -1209,7 +1216,9 @@ export function SetupView({
                         ? 'Paste a new key to replace the one saved on this device.'
                         : keyRequired
                           ? 'Saved to your local credentials file — it never leaves this device.'
-                          : 'Optional: leave blank for local servers; a local placeholder key is stored.'}
+                          : selected.id === 'opencode'
+                            ? "Optional: leave blank to use OpenCode's public free gateway; add a key for Go/Console. A saved key stays only on this device."
+                            : 'Optional: leave blank for local servers; a local placeholder key is stored.'}
                     </p>
                     {canKeepStoredKey(selected, changing) && (
                       <button
@@ -1403,7 +1412,9 @@ export function SetupView({
               {summaryProvider}
               {customActive && <span className="badge provider-badge">Custom</span>}
               {!customActive && workspaceProvider!.key_required === false && (
-                <span className="badge provider-badge">Key optional</span>
+                <span className="badge provider-badge">
+                  {workspaceProvider!.id === 'opencode' ? 'No key needed' : 'Key optional'}
+                </span>
               )}
             </div>
             <div className="onboarding-summary-model">{summaryModelMeta}</div>

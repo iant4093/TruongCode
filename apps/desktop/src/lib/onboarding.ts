@@ -39,6 +39,8 @@ export const POPULAR_HEADING = 'Popular providers';
  */
 export const POPULAR_PROVIDER_IDS: readonly string[] = [
   'anthropic',
+  // T16: keyless free-models gateway — shown in Popular right after Anthropic.
+  'opencode',
   'openai',
   'google',
   'openrouter',
@@ -281,6 +283,28 @@ export function validateWorkspacePath(value: string): string | null {
 }
 
 /** One-line key summary for the workspace step. */
+/** Provider-row access hint: env var for keyed providers, free/optional copy otherwise. */
+export function providerAccessHint(provider: SetupProvider): string {
+  if (provider.id === 'opencode') {
+    return 'No key needed — free models';
+  }
+  if (!provider.key_required) {
+    return 'API key optional';
+  }
+  return provider.env_var;
+}
+
+/** Subtitle for the connect step; keyless OpenCode free models read differently. */
+export function connectSubtitleFor(provider: SetupProvider): string {
+  if (provider.key_required !== false) {
+    return 'Paste your API key (or use a detected one) and search the model list — everything else is handled for you.';
+  }
+  if (provider.id === 'opencode') {
+    return "Free models run on OpenCode's public gateway — no API key needed. Optionally add an OpenCode API key for Go/Console access, then pick a model.";
+  }
+  return 'This custom provider can run without a key. Optionally add one and pick a model to continue.';
+}
+
 export function keySummaryFor(
   provider: SetupProvider,
   apiKey: string,
@@ -296,7 +320,9 @@ export function keySummaryFor(
     return 'Key ready to save';
   }
   if (!provider.key_required) {
-    return 'No key needed — local endpoint';
+    return provider.id === 'opencode'
+      ? 'No key needed — free models'
+      : 'No key needed — local endpoint';
   }
   return 'Key saved on this device';
 }
@@ -329,10 +355,15 @@ export function buildCompleteSetupRequest({
   changing: boolean;
 }): CompleteSetupRequest {
   const needsInput = keyInputNeeded(provider, changing);
+  const trimmedKey = apiKey.trim();
+  // T16: a blank optional key (OpenCode free gateway / custom local endpoint)
+  // is sent as null — never as an empty string. Required providers are
+  // validated before submit; a detected stored/env key is also null so the
+  // backend resolves it itself.
   return {
     provider: provider.id,
     model: model.trim(),
-    apiKey: needsInput ? apiKey.trim() : null,
+    apiKey: needsInput && trimmedKey.length > 0 ? trimmedKey : null,
     workspace: workspace.trim(),
   };
 }

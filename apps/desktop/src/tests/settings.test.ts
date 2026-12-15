@@ -152,6 +152,15 @@ describe('providers page helpers (T9)', () => {
     expect(filterSetupProviders(providers, 'zzz')).toEqual([]);
   });
 
+  it('shows the OpenCode free gateway as key-optional and available without a key (T16)', () => {
+    const opencode = provider({ id: 'opencode', label: 'OpenCode (Free models)', key_required: false, key_source: 'missing' });
+    const sections = splitProvidersByConnection([...providers, opencode]);
+    expect(sections.available.map((p) => p.id)).toContain('opencode');
+    expect(providerKeySourceLabel(opencode)).toBe('No key needed — free models via OpenCode public gateway');
+    expect(providerKeySourceLabel({ ...opencode, key_source: 'environment' })).toBe('Key from OPENCODE_API_KEY (environment)');
+    expect(providerKeySourceLabel({ ...opencode, key_source: 'stored' })).toBe('Key saved on this device');
+  });
+
   it('describes key sources honestly, including optional custom endpoints', () => {
     expect(providerKeySourceLabel(providers[0]!)).toBe('Key from ANTHROPIC_API_KEY (environment)');
     expect(providerKeySourceLabel(providers[1]!)).toBe('Key saved on this device');

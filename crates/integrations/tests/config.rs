@@ -11,6 +11,7 @@ use opencode_core::permission::engine::{PermissionEngine, PermissionMode};
 use opencode_core::provider::ReasoningEffort;
 use opencode_core::{
     AgentMode, EventBus, PermissionAction, PermissionEffect, PermissionRule, PermissionScope,
+    ProviderKind,
 };
 use opencode_integrations::config::{
     catalog_for, load_config, load_model_catalog, parse_model_catalog, resolve_model, Config,
@@ -237,8 +238,8 @@ fn missing_config_files_use_documented_defaults() {
     assert_eq!(loaded.system_prompt.content, BUNDLED_SYSTEM_PROMPT);
     assert_eq!(loaded.system_prompt.source, SystemPromptSource::Bundled);
     assert_eq!(loaded.system_prompt.path, None);
-    assert_eq!(loaded.catalog.providers.len(), 13);
-    assert_eq!(loaded.catalog.models.len(), 80);
+    assert_eq!(loaded.catalog.providers.len(), 14);
+    assert_eq!(loaded.catalog.models.len(), 104);
     assert_eq!(
         loaded
             .catalog
@@ -268,6 +269,7 @@ fn bundled_model_catalog_parses_and_matches_the_bundled_source() {
         provider_ids,
         [
             "anthropic",
+            "opencode",
             "openai",
             "google",
             "openrouter",
@@ -287,7 +289,7 @@ fn bundled_model_catalog_parses_and_matches_the_bundled_source() {
         .iter()
         .map(|model| model.id.as_str())
         .collect();
-    assert_eq!(model_ids.len(), 80);
+    assert_eq!(model_ids.len(), 104);
     let unique: std::collections::BTreeSet<&str> = model_ids.iter().copied().collect();
     assert_eq!(
         unique.len(),
@@ -339,6 +341,65 @@ fn bundled_model_catalog_parses_and_matches_the_bundled_source() {
         catalog.provider("openrouter").expect("openrouter").base_url,
         "https://openrouter.ai/api/v1"
     );
+    // T16: OpenCode free-models provider sits right after Anthropic and uses
+    // the public inference gateway; API key is optional at setup/runtime.
+    let opencode = catalog.provider("opencode").expect("opencode provider");
+    assert_eq!(opencode.kind, ProviderKind::OpenAiCompat);
+    assert_eq!(opencode.base_url, "https://opencode.ai/inference/openai/v1");
+    assert_eq!(opencode.api_key_env, "OPENCODE_API_KEY");
+    let opencode_models: Vec<&str> = catalog
+        .models
+        .iter()
+        .filter(|model| model.provider == "opencode")
+        .map(|model| model.id.as_str())
+        .collect();
+    assert_eq!(opencode_models.len(), 10);
+    assert_eq!(opencode_models[0], "big-pickle");
+    for id in [
+        "muse-ember-1.1-free",
+        "deepseek-v4.1-flash-free",
+        "mimo-v2.6-flash-free",
+    ] {
+        assert!(opencode_models.contains(&id), "opencode free model {id}");
+    }
+    // T16: every free model is zero-cost; OpenRouter includes the router and
+    // all current tool-capable free models (existing curated paid ones kept).
+    let openrouter_models: Vec<_> = catalog
+        .models
+        .iter()
+        .filter(|model| model.provider == "openrouter")
+        .collect();
+    assert_eq!(openrouter_models.len(), 24);
+    for id in [
+        "openrouter/free",
+        "meta/muse-ember-1.1:free",
+        "z-ai/glm-5.3:free",
+        "nvidia/nemotron-3.5-super-vl:free",
+        "google/gemma-4-31b-it:free",
+        "scaledown/toolcall-fast:free",
+    ] {
+        assert!(
+            openrouter_models.iter().any(|model| model.id == id),
+            "openrouter free model {id}"
+        );
+    }
+    for model in catalog.models.iter().filter(|model| {
+        model.provider == "opencode" || model.id == "openrouter/free" || model.id.ends_with(":free")
+    }) {
+        assert_eq!(model.input_cost_per_mtok, 0.0, "{} input cost", model.id);
+        assert_eq!(model.output_cost_per_mtok, 0.0, "{} output cost", model.id);
+    }
+    // Non-tool music models and risky contributor-free ids stay out of the catalog.
+    for excluded in [
+        "google/lyria-3-pro-preview",
+        "google/lyria-3-clip-preview",
+        "muse-spark-1.3-contributor-free",
+    ] {
+        assert!(
+            catalog.model(excluded).is_none(),
+            "{excluded} must not be listed"
+        );
+    }
     assert_eq!(
         catalog.provider("vercel").expect("vercel").base_url,
         "https://ai-gateway.vercel.sh/v1"
@@ -1465,7 +1526,10 @@ supports_thinking = true
         .iter()
         .position(|p| p.id == "google")
         .expect("google");
-    assert_eq!(google_index, 2, "google keeps its bundled slot");
+    assert_eq!(
+        google_index, 3,
+        "google keeps its bundled slot after opencode (T16)"
+    );
     assert_eq!(
         catalog.provider("google").expect("google").base_url,
         "https://overlay.example.test/v1"
@@ -1518,7 +1582,7 @@ max_output = 1024
     );
     assert_eq!(
         catalog.models.len(),
-        80,
+        104,
         "overriding does not add a duplicate model"
     );
 

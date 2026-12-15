@@ -81,6 +81,112 @@ input_cost_per_mtok = 1
 output_cost_per_mtok = 5
 
 [[providers]]
+id = "opencode"
+kind = "openai_compat"
+base_url = "https://opencode.ai/inference/openai/v1"
+api_key_env = "OPENCODE_API_KEY"
+
+[[models]]
+id = "big-pickle"
+provider = "opencode"
+context_window = 200000
+max_output = 32000
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "muse-ember-1.1-free"
+provider = "opencode"
+context_window = 1048576
+max_output = 270000
+supports_thinking = true
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "deepseek-v4.1-flash-free"
+provider = "opencode"
+context_window = 200000
+max_output = 32000
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "mimo-v2.6-flash-free"
+provider = "opencode"
+context_window = 200000
+max_output = 32000
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "nemotron-3.5-super-vl-free"
+provider = "opencode"
+context_window = 1048576
+max_output = 131072
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "nemotron-3.5-lightning-free"
+provider = "opencode"
+context_window = 262144
+max_output = 262144
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "iceman-free"
+provider = "opencode"
+context_window = 262144
+max_output = 131072
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "subq-savant-1.4-free"
+provider = "opencode"
+context_window = 4194304
+max_output = 4194304
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "flint-v1.1-free"
+provider = "opencode"
+context_window = 262144
+max_output = 262144
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "hy4-flash-free"
+provider = "opencode"
+context_window = 1048576
+max_output = 65536
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[providers]]
 id = "openai"
 kind = "openai_compat"
 base_url = "https://api.openai.com/v1"
@@ -337,6 +443,146 @@ supports_thinking = true
 supports_caching = false
 input_cost_per_mtok = 0.8
 output_cost_per_mtok = 3.1
+
+[[models]]
+id = "openrouter/free"
+provider = "openrouter"
+context_window = 200000
+max_output = 32768
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "scaledown/toolcall-fast:free"
+provider = "openrouter"
+context_window = 100000
+max_output = 90000
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "scaledown/toolcall:free"
+provider = "openrouter"
+context_window = 1000000
+max_output = 900000
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "~recursive/flint-latest:free"
+provider = "openrouter"
+context_window = 262144
+max_output = 235929
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "recursive/flint-v1.1:free"
+provider = "openrouter"
+context_window = 262144
+max_output = 235929
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "liquid/lfm-3-1.7b:free"
+provider = "openrouter"
+context_window = 262144
+max_output = 8192
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "nvidia/nemotron-3.5-super-vl:free"
+provider = "openrouter"
+context_window = 1000000
+max_output = 131072
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "~z-ai/glm-latest:free"
+provider = "openrouter"
+context_window = 1048576
+max_output = 943718
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "z-ai/glm-5.3:free"
+provider = "openrouter"
+context_window = 1048576
+max_output = 943718
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "nvidia/nemotron-3.5-lightning:free"
+provider = "openrouter"
+context_window = 1000000
+max_output = 65536
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "nvidia/nemotron-3-ultra-550b-a55b:free"
+provider = "openrouter"
+context_window = 1000000
+max_output = 65536
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+provider = "openrouter"
+context_window = 256000
+max_output = 65536
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "google/gemma-4-26b-a4b-it:free"
+provider = "openrouter"
+context_window = 262144
+max_output = 32768
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
+
+[[models]]
+id = "google/gemma-4-31b-it:free"
+provider = "openrouter"
+context_window = 262144
+max_output = 32768
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0
+output_cost_per_mtok = 0
 
 [[providers]]
 id = "meta"

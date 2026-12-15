@@ -87,6 +87,8 @@ pub struct SetupModel {
     pub context_window: u32,
     /// Whether this model exposes reasoning variants (badge in the picker).
     pub reasoning: bool,
+    /// True when both input and output prices are zero (free-model badge; T16).
+    pub free: bool,
 }
 
 /// One provider choice shown on the onboarding screen.
@@ -110,8 +112,10 @@ pub struct SetupProvider {
     pub recommended_model: String,
     /// Every catalog model belonging to this provider, in catalog order.
     pub models: Vec<SetupModel>,
-    /// False only for custom OpenAI-compatible providers whose key is optional
-    /// (local servers). Bundled hosted providers always require a key.
+    /// False for key-optional providers: custom OpenAI-compatible endpoints
+    /// (local servers) and the bundled `opencode` free-models gateway, whose
+    /// public `"public"` key is used when no OPENCODE_API_KEY/stored key exists.
+    /// Other bundled hosted providers require a key.
     pub key_required: bool,
     /// True for user-defined custom providers from `<config dir>/models.toml`.
     pub custom: bool,
@@ -175,10 +179,18 @@ fn provider_presentation(provider_id: &str) -> ProviderPresentation {
         "openrouter" => ProviderPresentation {
             label: "OpenRouter".to_owned(),
             description:
-                "One key for Claude, GPT, Gemini, Muse, DeepSeek, Qwen, Kimi and hundreds more."
+                "One key for Claude, GPT, Gemini, Muse, DeepSeek, Qwen, Kimi and more — or use a free OpenRouter key for the free-tier models (including the Free Models Router)."
                     .to_owned(),
             key_url: Some(OPENROUTER_KEY_URL.to_owned()),
             key_placeholder: "sk-or-v1-…".to_owned(),
+        },
+        "opencode" => ProviderPresentation {
+            label: "OpenCode (Free models)".to_owned(),
+            description:
+                "Free models via OpenCode's public gateway — no API key needed; add an OpenCode API key for Go/Console."
+                    .to_owned(),
+            key_url: None,
+            key_placeholder: "Optional — leave blank for free models".to_owned(),
         },
         "deepseek" => ProviderPresentation {
             label: "DeepSeek".to_owned(),
@@ -258,6 +270,11 @@ pub fn provider_short_label(label: &str) -> String {
 /// Unknown ids are returned unchanged so custom catalog entries always render
 /// something meaningful.
 pub fn model_label(model_id: &str) -> String {
+    // T16: curated friendly names for the free catalog entries (OpenRouter
+    // free tier + the OpenCode public gateway). Raw ids stay in tooltips/data.
+    if let Some(label) = free_model_label(model_id) {
+        return label.to_owned();
+    }
     if let Some(rest) = model_id.strip_prefix("claude-") {
         let tokens: Vec<&str> = rest
             .split('-')
@@ -309,6 +326,44 @@ pub fn model_label(model_id: &str) -> String {
         }
     }
     model_id.to_owned()
+}
+
+/// Friendly labels for free-tier model ids (T16). Kept in sync with
+/// `FREE_MODEL_LABELS` in `apps/desktop/src/lib/format.ts`; unknown ids return
+/// `None` so the generic label logic still applies.
+pub fn free_model_label(model_id: &str) -> Option<&'static str> {
+    match model_id {
+        // OpenCode public gateway free models (T16).
+        "big-pickle" => Some("Big Pickle"),
+        "muse-ember-1.1-free" => Some("Muse Ember 1.1 Free"),
+        "deepseek-v4.1-flash-free" => Some("DeepSeek V4.1 Flash Free"),
+        "mimo-v2.6-flash-free" => Some("MiMo V2.6 Flash Free"),
+        "nemotron-3.5-super-vl-free" => Some("Nemotron 3.5 Super VL Free"),
+        "nemotron-3.5-lightning-free" => Some("Nemotron 3.5 Lightning Free"),
+        "hy4-flash-free" => Some("Hy4 Flash Free"),
+        "iceman-free" => Some("Iceman Free"),
+        "subq-savant-1.4-free" => Some("SubQ Savant 1.4 Free"),
+        "flint-v1.1-free" => Some("Flint 1.1 Free"),
+        // OpenRouter free tier (T16) — existing + newly added free models.
+        "meta/muse-ember-1.1:free" => Some("Muse Ember 1.1 Free"),
+        "openrouter/free" => Some("OpenRouter Free"),
+        "scaledown/toolcall-fast:free" => Some("Toolcall Fast (free)"),
+        "scaledown/toolcall:free" => Some("Toolcall (free)"),
+        "~recursive/flint-latest:free" => Some("Flint Latest (free)"),
+        "recursive/flint-v1.1:free" => Some("Flint 1.1 (free)"),
+        "liquid/lfm-3-1.7b:free" => Some("LFM 3 1.7B (free)"),
+        "nvidia/nemotron-3.5-super-vl:free" => Some("Nemotron 3.5 Super VL (free)"),
+        "~z-ai/glm-latest:free" => Some("GLM Latest (free)"),
+        "z-ai/glm-5.3:free" => Some("GLM 5.3 (free)"),
+        "nvidia/nemotron-3.5-lightning:free" => Some("Nemotron 3.5 Lightning (free)"),
+        "nvidia/nemotron-3-ultra-550b-a55b:free" => Some("Nemotron 3 Ultra 550B A55B (free)"),
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free" => {
+            Some("Nemotron 3 Nano Omni 30B A3B (free)")
+        }
+        "google/gemma-4-26b-a4b-it:free" => Some("Gemma 4 26B A4B (free)"),
+        "google/gemma-4-31b-it:free" => Some("Gemma 4 31B (free)"),
+        _ => None,
+    }
 }
 
 fn capitalize(token: &str) -> String {
@@ -410,6 +465,7 @@ where
                 label: model_label(&model.id),
                 context_window: model.context_window,
                 reasoning: model.supports_reasoning_effort(),
+                free: model.input_cost_per_mtok == 0.0 && model.output_cost_per_mtok == 0.0,
             })
             .collect();
         let recommended_model = models
@@ -426,7 +482,10 @@ where
             key_placeholder: presentation.key_placeholder,
             recommended_model,
             models,
-            key_required: !custom,
+            // T16: OpenCode's public free-models gateway needs no key (public
+            // fallback); custom providers are key-optional; everything else
+            // bundled still requires a key.
+            key_required: !custom && provider.id != "opencode",
             custom,
         });
     }
@@ -907,6 +966,28 @@ mod tests {
         assert_eq!(model_label("gpt-4.1"), "GPT-4.1");
         assert_eq!(model_label("muse-ember-1.1"), "Muse Ember 1.1");
         assert_eq!(model_label("muse-spark-1.3"), "Muse Spark 1.3");
+        // T16 free-tier labels (OpenCode public gateway + OpenRouter free).
+        assert_eq!(model_label("big-pickle"), "Big Pickle");
+        assert_eq!(
+            model_label("deepseek-v4.1-flash-free"),
+            "DeepSeek V4.1 Flash Free"
+        );
+        assert_eq!(model_label("muse-ember-1.1-free"), "Muse Ember 1.1 Free");
+        assert_eq!(model_label("mimo-v2.6-flash-free"), "MiMo V2.6 Flash Free");
+        assert_eq!(model_label("openrouter/free"), "OpenRouter Free");
+        assert_eq!(
+            model_label("meta/muse-ember-1.1:free"),
+            "Muse Ember 1.1 Free"
+        );
+        assert_eq!(model_label("z-ai/glm-5.3:free"), "GLM 5.3 (free)");
+        assert_eq!(
+            model_label("nvidia/nemotron-3.5-super-vl:free"),
+            "Nemotron 3.5 Super VL (free)"
+        );
+        assert_eq!(
+            model_label("google/gemma-4-31b-it:free"),
+            "Gemma 4 31B (free)"
+        );
     }
 
     #[test]
@@ -972,6 +1053,7 @@ mod tests {
             ids,
             [
                 "anthropic",
+                "opencode",
                 "openai",
                 "google",
                 "openrouter",
@@ -986,7 +1068,50 @@ mod tests {
                 "vercel",
             ]
         );
-        assert!(info.providers.iter().all(|p| p.key_required && !p.custom));
+        // All bundled providers require a key except the keyless OpenCode
+        // free-models gateway (T16).
+        assert!(info
+            .providers
+            .iter()
+            .filter(|p| p.id != "opencode")
+            .all(|p| p.key_required && !p.custom));
+        let opencode = info
+            .providers
+            .iter()
+            .find(|p| p.id == "opencode")
+            .expect("opencode provider");
+        assert!(!opencode.key_required);
+        assert!(!opencode.custom);
+        assert_eq!(opencode.label, "OpenCode (Free models)");
+        assert_eq!(opencode.env_var, "OPENCODE_API_KEY");
+        assert_eq!(opencode.key_source, KeySource::Missing);
+        assert!(opencode.key_url.is_none());
+        assert_eq!(opencode.recommended_model, "big-pickle");
+        assert_eq!(opencode.models.len(), 10);
+        assert!(opencode.models.iter().all(|model| model.free));
+        assert_eq!(opencode.models[0].label, "Big Pickle");
+        assert_eq!(opencode.models[1].label, "Muse Ember 1.1 Free");
+        // Anthropic stays first/recommended; OpenRouter's free models carry
+        // friendly labels + the Free flag.
+        assert_eq!(info.providers[0].id, "anthropic");
+        let openrouter = info
+            .providers
+            .iter()
+            .find(|p| p.id == "openrouter")
+            .expect("openrouter");
+        let free = openrouter
+            .models
+            .iter()
+            .find(|model| model.id == "openrouter/free")
+            .expect("openrouter/free router");
+        assert!(free.free);
+        assert_eq!(free.label, "OpenRouter Free");
+        let paid = openrouter
+            .models
+            .iter()
+            .find(|model| model.id == "anthropic/claude-fable-5.2")
+            .expect("paid openrouter model");
+        assert!(!paid.free);
 
         let anthropic = &info.providers[0];
         assert_eq!(anthropic.label, "Anthropic (Claude)");
@@ -1018,7 +1143,11 @@ mod tests {
             "Anthropic models carry the reasoning flag"
         );
 
-        let openai = &info.providers[1];
+        let openai = info
+            .providers
+            .iter()
+            .find(|p| p.id == "openai")
+            .expect("openai provider");
         assert_eq!(openai.label, "OpenAI (GPT)");
         assert_eq!(openai.recommended_model, "gpt-6.3-astra");
         assert_eq!(openai.models.len(), 7);
@@ -1077,8 +1206,29 @@ mod tests {
             .expect("save stored openai key");
 
         let info = build_setup_info(&paths, &workspace, |_| None).expect("setup info");
-        assert_eq!(info.providers[0].key_source, KeySource::Missing);
-        assert_eq!(info.providers[1].key_source, KeySource::Stored);
+        assert_eq!(
+            info.providers[0].key_source,
+            KeySource::Missing,
+            "anthropic"
+        );
+        // T16: opencode (index 1) is keyless with key_source Missing; openai is
+        // the first provider with a stored/environment key.
+        assert_eq!(
+            info.providers
+                .iter()
+                .find(|p| p.id == "opencode")
+                .expect("opencode")
+                .key_source,
+            KeySource::Missing
+        );
+        assert_eq!(
+            info.providers
+                .iter()
+                .find(|p| p.id == "openai")
+                .expect("openai")
+                .key_source,
+            KeySource::Stored
+        );
         assert_eq!(info.preferred_provider.as_deref(), Some("openai"));
 
         // Environment wins over a stored key for the same provider.
@@ -1091,7 +1241,14 @@ mod tests {
         })
         .expect("setup info with env");
         assert_eq!(info.providers[0].key_source, KeySource::Environment);
-        assert_eq!(info.providers[1].key_source, KeySource::Stored);
+        assert_eq!(
+            info.providers
+                .iter()
+                .find(|p| p.id == "openai")
+                .expect("openai")
+                .key_source,
+            KeySource::Stored
+        );
         // Configured model still has no provider, so the keyed provider order
         // decides: anthropic comes before openai in the catalog.
         assert_eq!(info.preferred_provider.as_deref(), Some("anthropic"));
@@ -1690,7 +1847,7 @@ shell = "deny"
         fs::write(paths.user_model_catalog(), &prepared.serialized).expect("write overlay");
 
         let info = build_setup_info(&paths, &workspace, |_| None).expect("setup info");
-        assert_eq!(info.providers.len(), 14, "13 bundled + custom ollama");
+        assert_eq!(info.providers.len(), 15, "14 bundled + custom ollama");
         let custom = info
             .providers
             .iter()
@@ -1705,11 +1862,12 @@ shell = "deny"
         assert!(!custom.models[0].reasoning);
         assert_eq!(custom.key_source, KeySource::Missing);
         assert!(custom.key_url.is_none());
-        // Bundled providers stay required.
+        // Bundled providers stay required (except the keyless OpenCode free
+        // gateway, T16).
         assert!(info
             .providers
             .iter()
-            .filter(|p| !p.custom)
+            .filter(|p| !p.custom && p.id != "opencode")
             .all(|p| p.key_required));
 
         // The local placeholder (or a real key) satisfies detection later.
@@ -1788,5 +1946,39 @@ shell = "deny"
         let error =
             validate_api_key(&auth, anthropic, None, true).expect_err("hosted key required");
         assert_eq!(error, "Paste your Anthropic API key to continue.");
+    }
+
+    #[test]
+    fn validate_api_key_allows_opencode_free_without_a_key_but_still_saves_an_optional_one() {
+        let (_root, _workspace, paths) = workspace_fixture();
+        let catalog = catalog_for(&paths).expect("bundled catalog");
+        let opencode = catalog.provider("opencode").expect("opencode provider");
+        assert_eq!(opencode.id, "opencode");
+        let auth = paths.auth_store();
+
+        // No key + key_optional => accepted, nothing to save (runtime resolves
+        // the public fallback; see auth tests).
+        let accepted =
+            validate_api_key(&auth, opencode, None, false).expect("opencode free needs no key");
+        assert_eq!(accepted, None);
+        let accepted = validate_api_key(&auth, opencode, Some("   "), false)
+            .expect("blank optional key accepted");
+        assert_eq!(accepted, None);
+
+        // An optional real key is trimmed and returned for saving.
+        let saved = validate_api_key(&auth, opencode, Some("  sk-opencode-real  "), false)
+            .expect("optional real key accepted");
+        assert_eq!(saved.as_deref(), Some("sk-opencode-real"));
+
+        // Even a caller that marks opencode as "required" sees a usable key via
+        // the public fallback (AuthStore::has_api_key resolves "public"), so it
+        // never blocks onboarding; no key is persisted for the fallback.
+        let accepted = validate_api_key(&auth, opencode, None, true)
+            .expect("public fallback satisfies key presence");
+        assert_eq!(accepted, None);
+        assert!(
+            !paths.auth_file.exists(),
+            "no public key written to auth.toml"
+        );
     }
 }

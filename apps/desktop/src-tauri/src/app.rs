@@ -1622,11 +1622,15 @@ impl AppRuntime {
                     .filter(|key| !key.is_empty())
                     .map(str::to_owned)
             });
+        // T16: the bundled `opencode` free-models gateway is key-optional (it
+        // falls back to the public key at runtime); custom providers are also
+        // optional; every other bundled hosted provider still requires a key.
+        let key_required = !custom_active && provider_id != "opencode";
         let pasted_key = validate_api_key(
             &paths.auth_store(),
             provider_spec,
             pasted_key.as_deref(),
-            !custom_active,
+            key_required,
         )?;
         // The non-custom path keeps its existing semantic validation before
         // writing. The custom path validates the raw config TOML and lets the

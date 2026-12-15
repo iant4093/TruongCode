@@ -282,6 +282,8 @@ export interface SetupModel {
   context_window: number;
   /** True when the model exposes reasoning variants (badge in the picker). */
   reasoning: boolean;
+  /** True for zero-cost free models (Free badge in onboarding; T16). */
+  free?: boolean;
 }
 
 /** One provider card / connect page in the onboarding flow. */
@@ -298,7 +300,8 @@ export interface SetupProvider {
   /** First catalog model for this provider; the default selection. */
   recommended_model: string;
   models: SetupModel[];
-  /** False only for custom providers whose API key is optional (local servers). */
+  /** False for key-optional providers: custom local endpoints and the bundled
+   * OpenCode free-models gateway (public key fallback, T16). */
   key_required: boolean;
   /** True for user-defined custom providers from the user model catalog. */
   custom: boolean;
