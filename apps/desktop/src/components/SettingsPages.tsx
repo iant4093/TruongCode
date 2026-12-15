@@ -1,0 +1,969 @@
+// Settings pages added for OpenCode parity (T9): Preferences, Appearance,
+// Models, Projects, Providers and About. They sit inside the T8 vertical
+// Settings layout and reuse the template's quiet card/row language. Every
+// control is real: UI prefs persist in localStorage, model visibility filters
+// the composer picker, Projects reads the live Home overview, Providers reads
+// get_setup_info and opens the existing guided setup, About hosts the existing
+// Updates card and external links.
+import { useMemo, useState } from 'react';
+import { ExternalLink, Folder, KeyRound, Plus, RefreshCw, Search, X } from 'lucide-react';
+import type { HomeOverview, ModelDto, SetupInfo, SetupProvider } from '../contract';
+import type { WorkbenchState } from '../lib/workbench';
+import type { ShellPhase } from './Sidebar';
+import { Badge, SectionTitle, SegmentedControl, Spinner } from './ui';
+import { UpdateSettingsCard } from './UpdateSettingsCard';
+import { versionLabel } from '../lib/update';
+import type { UpdateState } from '../lib/update';
+import { modeLabel } from '../lib/format';
+import { modelDisplayLabel, providerLabel } from '../lib/view';
+import { sameProjectPath } from '../lib/projects';
+import { openExternalUrl } from '../lib/tauri';
+import {
+  COLOR_SCHEME_NOTE,
+  COLOR_SCHEME_OPTIONS,
+  REDUCE_MOTION_OPTIONS,
+  ZOOM_OPTIONS,
+  modelVisibilityCounts,
+  reduceMotionDescription,
+  type UiPreferences,
+  type ZoomPercent,
+} from '../lib/preferences';
+import {
+  filterSetupProviders,
+  groupModelsByProvider,
+  providerKeySourceLabel,
+  providerModelCount,
+  splitProvidersByConnection,
+} from '../lib/settings';
+
+const REPO_URL = 'https://github.com/iant4093/TruongCode';
+const RELEASES_URL = 'https://github.com/iant4093/TruongCode/releases';
+const README_URL = 'https://github.com/iant4093/TruongCode/blob/main/README.md';
+const LICENSE_URL = 'https://github.com/iant4093/TruongCode/blob/main/LICENSE';
+
+function ToggleSwitch({
+  checked,
+  onChange,
+  label,
+  disabled = false,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  /** Accessible name for the switch. */
+  label: string;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      className={`toggle-switch${checked ? ' is-on' : ''}`}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+    >
+      <span className="toggle-switch-thumb" aria-hidden="true" />
+    </button>
+  );
+}
+
+function Row({
+  title,
+  description,
+  children,
+  className = '',
+}: {
+  title: string;
+  description: string;
+  children: React.ReactNode;
+  className?: string;
+}) {
+  return (
+    <div className={`settings-pref-row${className ? ` ${className}` : ''}`}>
+      <div className="settings-pref-copy">
+        <div className="settings-pref-title">{title}</div>
+        <p className="muted settings-pref-desc">{description}</p>
+      </div>
+      <div className="settings-pref-control">{children}</div>
+    </div>
+  );
+}
+
+function EndpointRetry({
+  error,
+  onRetry,
+  label,
+}: {
+  error: string;
+  onRetry: () => void;
+  label: string;
+}) {
+  return (
+    <div className="error-banner settings-error-row" role="alert">
+      <span>
+        {label}: {error}
+      </span>
+      <button type="button" className="button button-quiet settings-retry" onClick={onRetry}>
+        <RefreshCw size={13} aria-hidden="true" />
+        Retry
+      </button>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Preferences
+// ---------------------------------------------------------------------------
+
+export function PreferencesPanel({
+  phase,
+  board,
+  locked,
+  preferences,
+  onChangePreferences,
+  onOpenWorkspace,
+  onOpenSetup,
+  canChangeSetup,
+}: {
+  phase: ShellPhase;
+  board: WorkbenchState;
+  locked: boolean;
+  preferences: UiPreferences;
+  onChangePreferences: (patch: Partial<UiPreferences>) => void;
+  onOpenWorkspace: () => void;
+  onOpenSetup: () => void;
+  canChangeSetup: boolean;
+}) {
+  const activeModel = board.models.find((model) => model.id === board.modelId) ?? null;
+  const provider = activeModel === null ? null : providerLabel(activeModel.provider);
+  const modelLabel = board.modelId ? modelDisplayLabel(board.models, board.modelId) : null;
+  const inFlight = locked;
+  return (
+    <section aria-labelledby="settings-preferences-title">
+      <div className="settings-page-head">
+        <div>
+          <h3 id="settings-preferences-title" className="settings-page-title">
+            Preferences
+          </h3>
+          <p className="muted settings-page-sub">
+            General behavior for the composer and permissions. Changes apply immediately and are
+            saved on this device.
+          </p>
+        </div>
+      </div>
+
+      <div className="card settings-pref-card" role="group" aria-label="Composer and permission preferences">
+        <Row
+          title="Show agent"
+          description="Show a compact Build / Plan dropdown in the composer toolbar. Off keeps the composer minimal — Plan mode still shows a quiet Plan pill."
+        >
+          <ToggleSwitch
+            checked={preferences.showAgent}
+            onChange={(next) => onChangePreferences({ showAgent: next })}
+            label="Show agent"
+          />
+        </Row>
+        <Row
+          title="Spellcheck"
+          description="Underline misspelled words while typing in the composer."
+        >
+          <ToggleSwitch
+            checked={preferences.spellcheck}
+            onChange={(next) => onChangePreferences({ spellcheck: next })}
+            label="Spellcheck"
+          />
+        </Row>
+        <Row
+          title="Auto-accept permissions"
+          description="Approve incoming permission requests automatically (allow once) without showing the dialog. Global Deny rules still apply. Off shows every prompt."
+        >
+          <ToggleSwitch
+            checked={preferences.autoAcceptPermissions}
+            onChange={(next) => onChangePreferences({ autoAcceptPermissions: next })}
+            label="Auto-accept permissions"
+          />
+        </Row>
+      </div>
+
+      <SectionTitle>Workspace</SectionTitle>
+      <div className="card">
+        <div className="card-body stack-md">
+          <div className="row-between settings-workspace-row">
+            <div>
+              <div className="settings-card-title">Current workspace</div>
+              <p className="muted settings-card-description">
+                Sessions, snapshots and agent files stay local to this folder. Provider, key and
+                model management live under Providers.
+              </p>
+            </div>
+            <div className="settings-workspace-actions">
+              <button
+                type="button"
+                className="button"
+                onClick={onOpenWorkspace}
+                disabled={inFlight || phase === 'loading'}
+                title={
+                  inFlight
+                    ? 'An update is installing — the app will relaunch when it finishes'
+                    : phase === 'loading'
+                      ? 'The runtime is still starting'
+                      : 'Open another workspace'
+                }
+              >
+                <Folder size={14} aria-hidden="true" />
+                Open workspace
+              </button>
+              <button
+                type="button"
+                className="button"
+                onClick={onOpenSetup}
+                disabled={!canChangeSetup}
+                title={
+                  phase !== 'ready'
+                    ? 'Finish first-run setup before changing the provider'
+                    : board.busy
+                      ? 'Cancel or finish the active turn before changing setup'
+                      : inFlight
+                        ? 'An update is installing — the app will relaunch when it finishes'
+                        : 'Open guided setup to change provider, API key or default model'
+                }
+              >
+                <KeyRound size={14} aria-hidden="true" />
+                Change setup
+              </button>
+            </div>
+          </div>
+          <div
+            className="workspace-path-box mono"
+            title={board.workspacePath || 'No workspace selected'}
+          >
+            {board.workspacePath || 'No workspace selected'}
+          </div>
+          <div className="row row-wrap settings-meta">
+            <Badge tone={phase === 'ready' ? 'ok' : phase === 'setup' ? 'warn' : 'muted'}>
+              {phase === 'ready' ? 'Connected' : phase === 'setup' ? 'Get started' : 'Starting…'}
+            </Badge>
+            {phase === 'ready' && <Badge>{modeLabel(board.mode)} mode</Badge>}
+            {provider !== null && <Badge>{provider}</Badge>}
+            {modelLabel !== null && <Badge title={board.modelId}>{modelLabel}</Badge>}
+            {phase === 'ready' && (
+              <Badge>
+                {board.sessions.length} {board.sessions.length === 1 ? 'session' : 'sessions'}
+              </Badge>
+            )}
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Appearance
+// ---------------------------------------------------------------------------
+
+export function AppearancePanel({
+  preferences,
+  onChangePreferences,
+}: {
+  preferences: UiPreferences;
+  onChangePreferences: (patch: Partial<UiPreferences>) => void;
+}) {
+  const zoomSegments = ZOOM_OPTIONS.map(([value, label]) => [String(value), label] as const);
+  return (
+    <section aria-labelledby="settings-appearance-title">
+      <div className="settings-page-head">
+        <div>
+          <h3 id="settings-appearance-title" className="settings-page-title">
+            Appearance
+          </h3>
+          <p className="muted settings-page-sub">
+            Theme, scale and motion. Everything applies immediately and is saved on this device.
+          </p>
+        </div>
+      </div>
+
+      <div className="card settings-pref-card" role="group" aria-label="Appearance">
+        <Row
+          title="Color scheme"
+          description={`Choose between the built-in Dark scheme and following the system. ${COLOR_SCHEME_NOTE}`}
+        >
+          <SegmentedControl
+            label="Color scheme"
+            value={preferences.colorScheme}
+            options={COLOR_SCHEME_OPTIONS}
+            onChange={(next) => onChangePreferences({ colorScheme: next })}
+          />
+        </Row>
+        <Row
+          title="Theme"
+          description="TruongCode Dark — the bundled Codex Dark surface. Other themes are not available in this build."
+        >
+          <span className="settings-static-value">TruongCode Dark</span>
+        </Row>
+        <Row
+          title="Zoom"
+          description="Make text and controls larger or smaller across the whole app. 100% is the default."
+        >
+          <SegmentedControl
+            label="Zoom"
+            value={String(preferences.zoom)}
+            options={zoomSegments}
+            onChange={(next) => onChangePreferences({ zoom: Number(next) as ZoomPercent })}
+          />
+        </Row>
+        <Row
+          title="Reduce motion"
+          description={reduceMotionDescription(preferences.reduceMotion)}
+        >
+          <SegmentedControl
+            label="Reduce motion"
+            value={preferences.reduceMotion}
+            options={REDUCE_MOTION_OPTIONS}
+            onChange={(next) => onChangePreferences({ reduceMotion: next })}
+          />
+        </Row>
+      </div>
+      <p className="settings-footnote">
+        Zoom scales the app shell (sidebar, panel, composer and inline composer popups) from 90% to
+        120%; floating menus and dialogs stay at their normal size so they always fit the window.
+        Reduce motion “On” disables animations and transitions everywhere; “Off” allows them even
+        when your system prefers reduced motion.
+      </p>
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Models
+// ---------------------------------------------------------------------------
+
+export function ModelsPanel({
+  models,
+  preferences,
+  onToggleModel,
+  onShowAllModels,
+}: {
+  models: readonly ModelDto[];
+  preferences: UiPreferences;
+  onToggleModel: (modelId: string) => void;
+  onShowAllModels: () => void;
+}) {
+  const [query, setQuery] = useState('');
+  const hidden = preferences.hiddenModels;
+  const counts = modelVisibilityCounts(models, hidden);
+  const grouping = useMemo(() => groupModelsByProvider(models, query), [models, query]);
+  const filtering = query.trim().length > 0;
+  return (
+    <section aria-labelledby="settings-models-title">
+      <div className="settings-page-head">
+        <div>
+          <h3 id="settings-models-title" className="settings-page-title">
+            Models
+          </h3>
+          <p className="muted settings-page-sub">
+            Choose which models appear in the composer model picker. Visibility is saved on this
+            device; all models remain available to the runtime.
+          </p>
+        </div>
+        <div className="settings-page-actions">
+          {counts.hidden > 0 && (
+            <button type="button" className="button button-quiet" onClick={onShowAllModels}>
+              Show all models ({counts.hidden} hidden)
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="settings-models-toolbar">
+        <div className="settings-search-field">
+          <Search size={15} aria-hidden="true" className="settings-search-icon" />
+          <input
+            type="search"
+            className="text-input settings-search-input"
+            placeholder="Search models…"
+            aria-label="Search models"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            autoComplete="off"
+            spellCheck={false}
+          />
+          {query.length > 0 && (
+            <button
+              type="button"
+              className="icon-button settings-search-clear"
+              onClick={() => setQuery('')}
+              aria-label="Clear model search"
+              title="Clear model search"
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+        <span className="settings-models-count muted" aria-live="polite">
+          {counts.visible} of {counts.total} models visible
+          {filtering ? ` · ${grouping.matching} matching` : ''}
+        </span>
+      </div>
+
+      {grouping.groups.length === 0 ? (
+        <div className="card settings-models-empty">
+          <div className="card-body stack-sm">
+            <div className="settings-card-title">
+              No models match &ldquo;{query.trim()}&rdquo;
+            </div>
+            <p className="muted settings-card-description">
+              Try a model name, raw id or provider (for example Claude, gpt, Gemini, OpenRouter).
+            </p>
+            <div>
+              <button type="button" className="button" onClick={() => setQuery('')}>
+                Clear search
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="settings-model-groups">
+          {grouping.groups.map((group) => (
+            <section
+              key={group.providerId}
+              className="card settings-model-group"
+              aria-labelledby={`settings-models-${group.providerId}`}
+            >
+              <div className="settings-model-group-head">
+                <h4 id={`settings-models-${group.providerId}`} className="settings-model-group-title">
+                  {group.providerLabel}
+                </h4>
+                <span className="settings-model-group-count muted">
+                  {group.models.length} model{group.models.length === 1 ? '' : 's'}
+                </span>
+              </div>
+              <div className="settings-model-list">
+                {group.models.map((model) => {
+                  const visible = !hidden.includes(model.id);
+                  const label = modelDisplayLabel(models, model.id);
+                  return (
+                    <div
+                      key={model.id}
+                      className={`settings-model-row${visible ? '' : ' is-hidden'}`}
+                      data-model={model.id}
+                    >
+                      <div className="settings-model-copy">
+                        <div className="settings-model-name">{label}</div>
+                        <div className="muted settings-model-id mono">{model.id}</div>
+                      </div>
+                      <ToggleSwitch
+                        checked={visible}
+                        onChange={() => onToggleModel(model.id)}
+                        label={`Show ${label} in the model picker`}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          ))}
+        </div>
+      )}
+
+      <p className="settings-footnote">
+        Hidden models are removed from the composer model dropdown (and therefore from{' '}
+        <code>/model</code> and the palette’s “Open model menu”). The currently active model stays
+        visible as the selected label if you hide it. Title-generation model selection is not
+        available in this build.
+      </p>
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------
+
+export function ProjectsPanel({
+  overview,
+  loading,
+  error,
+  currentWorkspacePath,
+  adding,
+  addError,
+  disabled,
+  onOpenProject,
+  onAddProject,
+  onRetry,
+}: {
+  overview: HomeOverview | null;
+  loading: boolean;
+  error: string | null;
+  currentWorkspacePath: string;
+  adding: boolean;
+  addError: string | null;
+  disabled: boolean;
+  onOpenProject: (path: string) => void;
+  onAddProject: () => void;
+  onRetry: () => void;
+}) {
+  const [query, setQuery] = useState('');
+  const projects = overview?.projects ?? [];
+  const current =
+    currentWorkspacePath.trim().length > 0 ? currentWorkspacePath : (overview?.workspace_path ?? '');
+  const needle = query.trim().toLowerCase();
+  const filtered = needle.length === 0
+    ? projects
+    : projects.filter((project) => `${project.name} ${project.path}`.toLowerCase().includes(needle));
+  const initialLoading = loading && overview === null;
+  return (
+    <section aria-labelledby="settings-projects-title">
+      <div className="settings-page-head">
+        <div>
+          <h3 id="settings-projects-title" className="settings-page-title">
+            Projects
+          </h3>
+          <p className="muted settings-page-sub">
+            Workspaces discovered from your session history, plus the folder currently open.
+            Selecting a project opens it in the workbench.
+          </p>
+        </div>
+        <div className="settings-page-actions">
+          <button
+            type="button"
+            className="button button-primary"
+            onClick={onAddProject}
+            disabled={adding || disabled}
+            title="Choose a folder to open as a project"
+          >
+            {adding ? <Spinner size={14} /> : <Plus size={14} aria-hidden="true" />}
+            {adding ? 'Opening…' : 'Add project'}
+          </button>
+        </div>
+      </div>
+
+      <div className="settings-search-field settings-projects-search">
+        <Search size={15} aria-hidden="true" className="settings-search-icon" />
+        <input
+          type="search"
+          className="text-input settings-search-input"
+          placeholder="Search projects…"
+          aria-label="Search projects"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          autoComplete="off"
+          spellCheck={false}
+        />
+        {query.length > 0 && (
+          <button
+            type="button"
+            className="icon-button settings-search-clear"
+            onClick={() => setQuery('')}
+            aria-label="Clear project search"
+            title="Clear project search"
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+
+      {addError !== null && (
+        <div className="error-banner settings-error-row" role="alert">
+          <span>Could not open the project: {addError}</span>
+        </div>
+      )}
+      {error !== null && (
+        <EndpointRetry error={error} onRetry={onRetry} label="Could not load projects" />
+      )}
+
+      {initialLoading ? (
+        <div className="settings-loading" role="status">
+          <Spinner size={15} />
+          <span>Loading projects…</span>
+        </div>
+      ) : filtered.length === 0 ? (
+        <div className="card settings-projects-empty">
+          <div className="card-body stack-sm">
+            <div className="settings-card-title">
+              {projects.length === 0 ? 'No projects yet' : `No projects match “${query.trim()}”`}
+            </div>
+            <p className="muted settings-card-description">
+              {projects.length === 0
+                ? 'Add a project with the button above, or send a prompt in the workbench to create the first workspace entry.'
+                : 'Try a project name or path, or clear the search.'}
+            </p>
+            {projects.length > 0 && (
+              <div>
+                <button type="button" className="button" onClick={() => setQuery('')}>
+                  Clear search
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="card settings-projects-card">
+          <ul className="settings-project-list" aria-label="Projects">
+            {filtered.map((project) => {
+              const isCurrent = sameProjectPath(project.path, current);
+              return (
+                <li key={project.path}>
+                  <button
+                    type="button"
+                    className={`settings-project-row${isCurrent ? ' is-current' : ''}`}
+                    onClick={() => onOpenProject(project.path)}
+                    disabled={disabled || adding}
+                    title={`${project.path} · ${project.session_count} session${
+                      project.session_count === 1 ? '' : 's'
+                    }`}
+                    aria-current={isCurrent ? 'true' : undefined}
+                    data-project={project.name}
+                  >
+                    <span className="settings-project-icon" aria-hidden="true">
+                      <Folder size={15} strokeWidth={1.7} />
+                    </span>
+                    <span className="settings-project-copy">
+                      <span className="settings-project-name-line">
+                        <span className="settings-project-name">{project.name}</span>
+                        {isCurrent && <span className="settings-project-current">Current</span>}
+                      </span>
+                      <span className="settings-project-path mono">{project.path}</span>
+                    </span>
+                    <span className="settings-project-meta muted">
+                      {project.session_count} session{project.session_count === 1 ? '' : 's'}
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+      <p className="settings-footnote">
+        Projects come from the same live overview as Home. There is no remove or rename action in
+        this build — project metadata follows your session history and open folder.
+      </p>
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Providers
+// ---------------------------------------------------------------------------
+
+function ProviderMark({ provider }: { provider: SetupProvider }) {
+  const letter = (provider.label.trim()[0] ?? provider.id[0] ?? '?').toUpperCase();
+  return (
+    <span className="settings-provider-mark" aria-hidden="true">
+      {provider.custom ? <KeyRound size={15} /> : letter}
+    </span>
+  );
+}
+
+export function ProvidersPanel({
+  phase,
+  info,
+  loading,
+  error,
+  onRetry,
+  onOpenSetup,
+  canChangeSetup,
+}: {
+  phase: ShellPhase;
+  info: SetupInfo | null;
+  loading: boolean;
+  error: string | null;
+  onRetry: () => void;
+  onOpenSetup: () => void;
+  canChangeSetup: boolean;
+}) {
+  const [query, setQuery] = useState('');
+  const providers = info?.providers ?? [];
+  const filtered = filterSetupProviders(providers, query);
+  const sections = splitProvidersByConnection(filtered);
+  const allSections = splitProvidersByConnection(providers);
+  const filtering = query.trim().length > 0;
+  return (
+    <section aria-labelledby="settings-providers-title">
+      <div className="settings-page-head">
+        <div>
+          <h3 id="settings-providers-title" className="settings-page-title">
+            Providers
+          </h3>
+          <p className="muted settings-page-sub">
+            Connect and manage API-key model providers. Connecting opens the existing guided
+            setup; <strong>Cancel setup</strong> returns here.
+          </p>
+        </div>
+        <div className="settings-page-actions">
+          <button
+            type="button"
+            className="button button-primary"
+            onClick={onOpenSetup}
+            disabled={!canChangeSetup}
+            title={
+              phase !== 'ready'
+                ? 'Finish setup before changing providers'
+                : 'Open guided setup to connect or change a provider, API key or default model'
+            }
+          >
+            <KeyRound size={14} aria-hidden="true" />
+            Change setup
+          </button>
+        </div>
+      </div>
+
+      {phase !== 'ready' ? (
+        <div className="card settings-unavailable">
+          <div className="card-body stack-sm">
+            <div className="settings-card-title">Providers are available once the runtime is ready</div>
+            <p className="muted settings-card-description">
+              Finish guided setup to load provider configuration, or open Settings &amp; updates
+              while the runtime starts.
+            </p>
+          </div>
+        </div>
+      ) : loading && info === null ? (
+        <div className="settings-loading" role="status">
+          <Spinner size={15} />
+          <span>Loading providers…</span>
+        </div>
+      ) : error !== null && info === null ? (
+        <EndpointRetry error={error} onRetry={onRetry} label="Could not load providers" />
+      ) : info === null ? (
+        <EndpointRetry error="Providers are not available yet." onRetry={onRetry} label="Could not load providers" />
+      ) : (
+        <>
+          <div className="settings-models-toolbar">
+            <div className="settings-search-field">
+              <Search size={15} aria-hidden="true" className="settings-search-icon" />
+              <input
+                type="search"
+                className="text-input settings-search-input"
+                placeholder="Search providers…"
+                aria-label="Search providers"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                autoComplete="off"
+                spellCheck={false}
+              />
+              {query.length > 0 && (
+                <button
+                  type="button"
+                  className="icon-button settings-search-clear"
+                  onClick={() => setQuery('')}
+                  aria-label="Clear provider search"
+                  title="Clear provider search"
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+            <span className="settings-models-count muted" aria-live="polite">
+              {allSections.connected.length} connected · {allSections.available.length} available
+            </span>
+          </div>
+          {error !== null && (
+            <EndpointRetry error={error} onRetry={onRetry} label="Could not refresh providers" />
+          )}
+          {filtering && filtered.length === 0 ? (
+            <div className="card settings-projects-empty">
+              <div className="card-body stack-sm">
+                <div className="settings-card-title">
+                  No providers match &ldquo;{query.trim()}&rdquo;
+                </div>
+                <p className="muted settings-card-description">
+                  Try a provider name or protocol (Anthropic, OpenRouter, Gemini, Groq, custom…), or
+                  clear the search.
+                </p>
+                <div>
+                  <button type="button" className="button" onClick={() => setQuery('')}>
+                    Clear search
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <>
+              <h4 className="settings-section-heading">
+                Connected providers <span className="muted">({sections.connected.length})</span>
+              </h4>
+              {sections.connected.length === 0 ? (
+                <p className="muted settings-inline-empty">
+                  No providers connected yet. Connect one below or add a custom OpenAI-compatible
+                  endpoint from guided setup.
+                </p>
+              ) : (
+                <div className="card settings-provider-card" role="list" aria-label="Connected providers">
+                  {sections.connected.map((provider) => (
+                    <div key={provider.id} className="settings-provider-row" role="listitem" data-provider={provider.id}>
+                      <ProviderMark provider={provider} />
+                      <div className="settings-provider-copy">
+                        <div className="settings-provider-name-line">
+                          <span className="settings-provider-name">{provider.label}</span>
+                          {provider.custom && <Badge>Custom</Badge>}
+                          {!provider.key_required && <Badge>Key optional</Badge>}
+                          <Badge tone="ok">Connected</Badge>
+                        </div>
+                        <div className="muted settings-provider-desc">
+                          {providerKeySourceLabel(provider)} · {providerModelCount(provider)}
+                          {provider.key_required ? '' : ' · local endpoints may omit the key'}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="button"
+                        onClick={onOpenSetup}
+                        disabled={!canChangeSetup}
+                        title={`Manage ${provider.label} in guided setup (rotate key / change model)`}
+                      >
+                        Manage
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <h4 className="settings-section-heading">
+                Available providers <span className="muted">({sections.available.length})</span>
+              </h4>
+              {sections.available.length === 0 ? (
+                <p className="muted settings-inline-empty">
+                  {allSections.available.length === 0
+                    ? 'Every catalog provider is connected.'
+                    : 'No available providers match this search.'}
+                </p>
+              ) : (
+                <div className="card settings-provider-card" role="list" aria-label="Available providers">
+                  {sections.available.map((provider) => (
+                    <div key={provider.id} className="settings-provider-row" role="listitem" data-provider={provider.id}>
+                      <ProviderMark provider={provider} />
+                      <div className="settings-provider-copy">
+                        <div className="settings-provider-name-line">
+                          <span className="settings-provider-name">{provider.label}</span>
+                          {provider.custom && <Badge>Custom</Badge>}
+                        </div>
+                        <div className="muted settings-provider-desc">
+                          {provider.description} · {providerModelCount(provider)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="button"
+                        onClick={onOpenSetup}
+                        disabled={!canChangeSetup}
+                        title={`Connect ${provider.label} in guided setup`}
+                      >
+                        <Plus size={13} aria-hidden="true" />
+                        Connect
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+          <p className="settings-footnote">
+            API-key providers only — OAuth and subscription sign-in (Claude Agent, GitHub Copilot)
+            are not available in this build. Custom OpenAI-compatible endpoints are added from
+            guided setup and then appear here. Keys are never shown on this page, only whether a
+            key is present.
+          </p>
+        </>
+      )}
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// About
+// ---------------------------------------------------------------------------
+
+export function AboutPanel({
+  appVersion,
+  update,
+  busy,
+  locked,
+  onCheckUpdates,
+  onRequestInstall,
+  onCancelInstall,
+  onConfirmInstall,
+}: {
+  appVersion: string | null;
+  update: UpdateState;
+  busy: boolean;
+  locked: boolean;
+  onCheckUpdates: () => void;
+  onRequestInstall: () => void;
+  onCancelInstall: () => void;
+  onConfirmInstall: () => void;
+}) {
+  const version = versionLabel(appVersion);
+  const links = [
+    { label: 'GitHub repository', url: REPO_URL },
+    { label: 'Releases', url: RELEASES_URL },
+    { label: 'README', url: README_URL },
+    { label: 'License (MIT)', url: LICENSE_URL },
+  ];
+  return (
+    <section aria-labelledby="settings-about-title">
+      <div className="settings-page-head">
+        <div>
+          <h3 id="settings-about-title" className="settings-page-title">
+            About
+          </h3>
+          <p className="muted settings-page-sub">
+            Version, links and updates for TruongCode.
+          </p>
+        </div>
+      </div>
+
+      <div className="card settings-about-card">
+        <div className="card-body stack-md">
+          <div className="settings-about-brand">
+            <img src="/app-icon.png" width={38} height={38} alt="" className="settings-about-icon" />
+            <div>
+              <div className="settings-about-name">TruongCode</div>
+              <div className="muted settings-about-tagline">
+                Local-first AI coding workbench — native Rust runtime, OpenCode-style desktop shell.
+              </div>
+            </div>
+            <Badge tone={version ? 'ok' : 'muted'}>{version ? version : 'Version unavailable'}</Badge>
+          </div>
+          <div className="settings-about-links" role="group" aria-label="TruongCode links">
+            {links.map((link) => (
+              <button
+                key={link.label}
+                type="button"
+                className="button button-quiet settings-about-link"
+                onClick={() => void openExternalUrl(link.url)}
+                title={link.url}
+              >
+                {link.label}
+                <ExternalLink size={12} aria-hidden="true" />
+              </button>
+            ))}
+          </div>
+          <p className="muted settings-about-note">
+            External links open in your browser. Only the TruongCode GitHub repository pages are
+            allowlisted by the desktop shell. Releases are signed and verified by the in-app
+            updater.
+          </p>
+        </div>
+      </div>
+
+      <SectionTitle>Updates</SectionTitle>
+      <UpdateSettingsCard
+        appVersion={appVersion}
+        update={update}
+        busy={busy}
+        onCheck={onCheckUpdates}
+        onRequestInstall={onRequestInstall}
+        onCancelInstall={onCancelInstall}
+        onConfirmInstall={onConfirmInstall}
+      />
+      {locked && (
+        <p className="muted settings-footnote">
+          An update is installing — navigation and setup changes are locked until the app relaunches.
+        </p>
+      )}
+    </section>
+  );
+}

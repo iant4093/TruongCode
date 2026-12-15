@@ -18,7 +18,17 @@ import {
   useState,
 } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
-import { ArrowUp, ChevronsUpDown, FileText, Folder, Plus, Square, Terminal } from 'lucide-react';
+import {
+  ArrowUp,
+  Check,
+  ChevronDown,
+  ChevronsUpDown,
+  FileText,
+  Folder,
+  Plus,
+  Square,
+  Terminal,
+} from 'lucide-react';
 import {
   pickWorkspaceFile,
   workspaceRelativePath,
@@ -48,6 +58,12 @@ import { Spinner } from './ui';
 const MIN_HEIGHT = 46;
 const MAX_HEIGHT = 192;
 
+/** Compact composer agent dropdown options (only when Show agent is ON). */
+const AGENT_OPTIONS = [
+  { value: 'build', label: 'Build', description: 'Write files and run tools' },
+  { value: 'plan', label: 'Plan', description: 'Read-only planning — no edits or shell' },
+] as const;
+
 type PopupItem =
   | { kind: 'command'; command: ComposerCommand }
   | { kind: 'file'; path: string };
@@ -64,6 +80,8 @@ function ComposerImpl({
   commands,
   files,
   mode,
+  modePending,
+  onMode,
   modelId,
   models,
   modelBusy,
@@ -83,6 +101,9 @@ function ComposerImpl({
   onSend,
   onCancel,
   showProjectRow = false,
+  showAgent = false,
+  spellcheck = true,
+  hiddenModelIds = [],
 }: {
   value: string;
   onChange: (next: string) => void;
@@ -130,6 +151,12 @@ function ComposerImpl({
   onCancel: () => void;
   /** Show the OpenCode project/path row under the composer (new-thread drafts only). */
   showProjectRow?: boolean;
+  /** Show the compact Build/Plan agent dropdown (Preferences → Show agent). */
+  showAgent?: boolean;
+  /** Composer textarea spellcheck (Preferences → Spellcheck, default ON). */
+  spellcheck?: boolean;
+  /** Model ids hidden in Settings → Models; filtered from the dropdown only. */
+  hiddenModelIds?: readonly string[];
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
@@ -137,6 +164,10 @@ function ComposerImpl({
   const plusRef = useRef<HTMLButtonElement>(null);
   const [plusOpen, setPlusOpen] = useState(false);
   const [attaching, setAttaching] = useState(false);
+  const [agentOpen, setAgentOpen] = useState(false);
+  const agentRef = useRef<HTMLDivElement>(null);
+  const agentTriggerRef = useRef<HTMLButtonElement>(null);
+  const agentMenuId = useId();
   const listId = useId();
   const appliedSignal = useRef(-1);
   const pendingCaret = useRef<number | null>(null);
@@ -147,8 +178,34 @@ function ComposerImpl({
   // above the composer in the current viewport (e.g. 940×640 empty state), so
   // a 13-row slash list scrolls inside the popup instead of clipping off-screen.
   const [popupMaxHeight, setPopupMaxHeight] = useState(440);
-  const modelChoices = useMemo(() => modelOptions(models, modelId), [models, modelId]);
+  const visibleModels = useMemo(
+    () => models.filter((model) => !hiddenModelIds.includes(model.id)),
+    [models, hiddenModelIds],
+  );
+  // `modelOptions` re-adds the active id when it is absent (for a clean
+  // trigger label); filter it back out when the user hid the active model so
+  // hidden models truly disappear from the picker while the trigger keeps its
+  // label. Selection itself is never cleared by hiding.
+  const modelChoices = useMemo(
+    () => modelOptions(models, modelId).filter(([id]) => !hiddenModelIds.includes(id)),
+    [models, modelId, hiddenModelIds],
+  );
   const projectName = workspaceBasename(workspacePath);
+
+  // Close the compact agent menu on outside interaction; closing the pref
+  // (Show agent OFF) also dismisses it so state never lingers.
+  useEffect(() => {
+    if (!agentOpen) return;
+    const dismiss = (event: Event) => {
+      if (event.target instanceof Node && agentRef.current?.contains(event.target)) return;
+      setAgentOpen(false);
+    };
+    document.addEventListener('pointerdown', dismiss, true);
+    return () => document.removeEventListener('pointerdown', dismiss, true);
+  }, [agentOpen]);
+  useEffect(() => {
+    if (!showAgent) setAgentOpen(false);
+  }, [showAgent]);
 
   const trigger = useMemo(() => {
     if (dismissed || locked) return null;
@@ -367,6 +424,67 @@ function ComposerImpl({
     if (restoreFocus) requestAnimationFrame(() => plusRef.current?.focus());
   }
 
+  function closeAgent(restoreFocus = true) {
+    setAgentOpen(false);
+    if (restoreFocus) requestAnimationFrame(() => agentTriggerRef.current?.focus());
+  }
+
+  function focusAgentOption(delta: number) {
+    const options = Array.from(
+      agentRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? [],
+    );
+    if (options.length === 0) return;
+    const current = options.indexOf(document.activeElement as HTMLButtonElement);
+    const next =
+      current < 0
+        ? delta > 0
+          ? 0
+          : options.length - 1
+        : (current + delta + options.length) % options.length;
+    options[next]?.focus();
+  }
+
+  function openAgentMenu(focus: 'first' | 'last' = 'first') {
+    if (modePending || locked) return;
+    setDismissed(true);
+    setPlusOpen(false);
+    setAgentOpen(true);
+    requestAnimationFrame(() => focusAgentOption(focus === 'first' ? 1 : -1));
+  }
+
+  function chooseAgent(next: AgentMode) {
+    setAgentOpen(false);
+    if (next !== mode) onMode(next);
+    requestAnimationFrame(() => agentTriggerRef.current?.focus());
+  }
+
+  function handleAgentTriggerKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      openAgentMenu(event.key === 'ArrowDown' ? 'first' : 'last');
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeAgent(true);
+    }
+  }
+
+  function handleAgentMenuKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeAgent(true);
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      focusAgentOption(1);
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      focusAgentOption(-1);
+    } else if (event.key === 'Tab') {
+      setAgentOpen(false);
+    }
+  }
+
   function handleKeydown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (popupOpen) {
       if (event.key === 'ArrowDown') {
@@ -492,7 +610,7 @@ function ComposerImpl({
             popupOpen ? `${listId}-option-${active}` : undefined
           }
           aria-keyshortcuts="Enter Meta+Enter Control+Enter"
-          spellCheck
+          spellCheck={spellcheck}
           value={value}
           onChange={(event) => {
             const textarea = event.currentTarget;
@@ -528,7 +646,59 @@ function ComposerImpl({
             >
               {attaching ? <Spinner size={13} /> : <Plus size={16} strokeWidth={1.8} aria-hidden="true" />}
             </button>
-            {mode === 'explore' ? (
+            {showAgent && mode !== 'explore' ? (
+              <div className="composer-agent" ref={agentRef}>
+                <button
+                  ref={agentTriggerRef}
+                  type="button"
+                  className="composer-agent-trigger"
+                  aria-haspopup="menu"
+                  aria-expanded={agentOpen}
+                  aria-controls={agentOpen ? agentMenuId : undefined}
+                  aria-label={`Agent mode: ${mode === 'plan' ? 'Plan' : 'Build'}`}
+                  title="Agent mode — Build writes and runs tools; Plan is read-only"
+                  disabled={modePending || locked}
+                  onClick={() => {
+                    if (agentOpen) closeAgent(false);
+                    else openAgentMenu('first');
+                  }}
+                  onKeyDown={handleAgentTriggerKeyDown}
+                >
+                  <span>{mode === 'plan' ? 'Plan' : 'Build'}</span>
+                  <ChevronDown size={12} aria-hidden="true" />
+                </button>
+                {agentOpen && (
+                  <div
+                    id={agentMenuId}
+                    className="composer-agent-menu"
+                    role="menu"
+                    aria-label="Agent mode"
+                    onKeyDown={handleAgentMenuKeyDown}
+                  >
+                    {AGENT_OPTIONS.map((option) => {
+                      const selected = (mode === 'plan' ? 'plan' : 'build') === option.value;
+                      return (
+                        <button
+                          key={option.value}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={selected}
+                          className={`composer-agent-option${selected ? ' is-active' : ''}`}
+                          disabled={modePending}
+                          onClick={() => chooseAgent(option.value)}
+                        >
+                          <span className="composer-agent-option-top">
+                            <span className="composer-agent-option-label">{option.label}</span>
+                            {selected && <Check size={13} aria-hidden="true" />}
+                          </span>
+                          <span className="composer-agent-option-desc">{option.description}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : mode === 'explore' ? (
               <span
                 className="composer-readonly-note"
                 title="Subagent sessions run read-only in Explore mode"
@@ -550,7 +720,7 @@ function ComposerImpl({
               options={modelChoices}
               triggerLabel={modelDisplayLabel(models, modelId)}
               onChange={(next) => onSelectModel(next)}
-              disabled={modelBusy || locked || models.length === 0}
+              disabled={modelBusy || locked || visibleModels.length === 0}
               title={modelId || 'No model selected'}
               openSignal={modelMenuSignal}
             />

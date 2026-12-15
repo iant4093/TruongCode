@@ -1,11 +1,15 @@
-// Pure Settings depth helpers (T6.3): tabs, seven-permission metadata,
-// Allow/Ask/Deny hints, pattern-rule notes, MCP transport labels and the
-// read-only keyboard-shortcuts reference. No DOM or Tauri required.
+// Pure Settings helpers (T6.3 + T9): OpenCode-order nav tabs, seven-permission
+// metadata, Allow/Ask/Deny hints, pattern-rule notes, MCP transport labels, the
+// read-only shortcuts reference, and the Models/Providers page grouping helpers.
+// No DOM or Tauri required.
 import { describe, expect, it } from 'vitest';
+import type { ModelDto, SetupProvider } from '../contract';
 import {
   PERMISSION_ACTION_META,
   PERMISSION_EFFECT_META,
   SETTINGS_TABS,
+  filterSetupProviders,
+  groupModelsByProvider,
   mcpServerMeta,
   mcpTransportLabel,
   permissionEffectLabel,
@@ -13,23 +17,135 @@ import {
   permissionLabel,
   permissionMeta,
   permissionPatternNote,
+  providerKeySourceLabel,
+  providerModelCount,
   shortcutGroups,
+  splitProvidersByConnection,
 } from '../lib/settings';
 
 describe('settings tabs', () => {
-  it('lists General, Permissions, MCP servers and Keyboard shortcuts in order', () => {
+  it('lists OpenCode-order settings pages with our advanced pages last (T9)', () => {
     expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual([
-      'general',
+      'preferences',
+      'appearance',
+      'shortcuts',
+      'providers',
+      'models',
+      'projects',
+      'about',
       'permissions',
       'mcp',
-      'shortcuts',
     ]);
     expect(SETTINGS_TABS.map((tab) => tab.label)).toEqual([
-      'General',
+      'Preferences',
+      'Appearance',
+      'Shortcuts',
+      'Providers',
+      'Models',
+      'Projects',
+      'About',
       'Permissions',
       'MCP servers',
-      'Keyboard shortcuts',
     ]);
+    // No fake pages for unimplemented OpenCode categories.
+    const ids = SETTINGS_TABS.map((tab) => tab.id) as string[];
+    for (const omitted of ['notifications', 'extensions', 'worktrees', 'server', 'pairing', 'browser', 'experimental']) {
+      expect(ids).not.toContain(omitted);
+    }
+  });
+});
+
+function model(overrides: Partial<ModelDto> & Pick<ModelDto, 'id' | 'provider'>): ModelDto {
+  return {
+    context_window: 128_000,
+    max_output: 16_384,
+    supports_thinking: false,
+    supports_caching: false,
+    reasoning_variants: [{ id: 'default', label: 'Default' }],
+    input_cost_per_mtok: 0,
+    output_cost_per_mtok: 0,
+    ...overrides,
+  };
+}
+
+function provider(overrides: Partial<SetupProvider> & Pick<SetupProvider, 'id' | 'label'>): SetupProvider {
+  return {
+    description: `${overrides.label} description`,
+    env_var: `${overrides.id.toUpperCase()}_API_KEY`,
+    key_source: 'missing',
+    key_url: null,
+    key_placeholder: 'sk-…',
+    recommended_model: `${overrides.id}-model`,
+    models: [{ id: `${overrides.id}-model`, label: `${overrides.label} model`, context_window: 128_000, reasoning: false }],
+    key_required: true,
+    custom: false,
+    ...overrides,
+  };
+}
+
+describe('models page helpers (T9)', () => {
+  const models = [
+    model({ id: 'claude-fable-5-2', provider: 'anthropic', supports_thinking: true }),
+    model({ id: 'gpt-6.3-astra', provider: 'openai', supports_thinking: true }),
+    model({ id: 'claude-sonnet-4-5', provider: 'anthropic', supports_thinking: true }),
+    model({ id: 'meta/muse-ember-1.1:free', provider: 'openrouter', supports_thinking: true }),
+    model({ id: 'llama3.1:8b', provider: 'ollama' }),
+  ];
+
+  it('groups models by provider in catalog order with friendly labels', () => {
+    const result = groupModelsByProvider(models, '');
+    expect(result.total).toBe(5);
+    expect(result.matching).toBe(5);
+    expect(result.groups.map((g) => g.providerId)).toEqual(['anthropic', 'openai', 'openrouter', 'ollama']);
+    expect(result.groups[0]?.models.map((m) => m.id)).toEqual(['claude-fable-5-2', 'claude-sonnet-4-5']);
+    expect(result.groups[0]?.providerLabel).toBe('Anthropic');
+    expect(result.groups[3]?.providerLabel.toLowerCase()).toContain('ollama');
+  });
+
+  it('searches by friendly label, raw id, provider label or provider id', () => {
+    expect(groupModelsByProvider(models, 'fable').groups.map((g) => g.providerId)).toEqual(['anthropic']);
+    expect(groupModelsByProvider(models, 'fable').matching).toBe(1);
+    expect(groupModelsByProvider(models, 'gpt-6.3').matching).toBe(1);
+    expect(groupModelsByProvider(models, 'claude').matching).toBe(2);
+    expect(groupModelsByProvider(models, 'openrouter').matching).toBe(1);
+    expect(groupModelsByProvider(models, 'OLLAMA').matching).toBe(1);
+    expect(groupModelsByProvider(models, 'zzz-nothing').groups).toEqual([]);
+    expect(groupModelsByProvider(models, 'zzz-nothing').matching).toBe(0);
+  });
+});
+
+describe('providers page helpers (T9)', () => {
+  const providers = [
+    provider({ id: 'anthropic', label: 'Anthropic (Claude)', key_source: 'environment', env_var: 'ANTHROPIC_API_KEY' }),
+    provider({ id: 'openai', label: 'OpenAI (GPT)', key_source: 'stored', models: [
+      { id: 'gpt-6.3-astra', label: 'GPT-6.3-astra', context_window: 1_050_000, reasoning: true },
+      { id: 'gpt-4.1', label: 'GPT-4.1', context_window: 1_047_576, reasoning: false },
+    ] }),
+    provider({ id: 'google', label: 'Google (Gemini)', description: 'Gemini models for long-context coding.' }),
+    provider({ id: 'ollama', label: 'ollama', custom: true, key_required: false, key_source: 'stored', env_var: 'OLLAMA_API_KEY' }),
+  ];
+
+  it('splits connected (env/stored) from available providers', () => {
+    const sections = splitProvidersByConnection(providers);
+    expect(sections.connected.map((p) => p.id)).toEqual(['anthropic', 'openai', 'ollama']);
+    expect(sections.available.map((p) => p.id)).toEqual(['google']);
+  });
+
+  it('searches providers by label, id or description', () => {
+    expect(filterSetupProviders(providers, 'gemini').map((p) => p.id)).toEqual(['google']);
+    expect(filterSetupProviders(providers, 'openai').map((p) => p.id)).toEqual(['openai']);
+    expect(filterSetupProviders(providers, '  ').length).toBe(4);
+    expect(filterSetupProviders(providers, 'zzz')).toEqual([]);
+  });
+
+  it('describes key sources honestly, including optional custom endpoints', () => {
+    expect(providerKeySourceLabel(providers[0]!)).toBe('Key from ANTHROPIC_API_KEY (environment)');
+    expect(providerKeySourceLabel(providers[1]!)).toBe('Key saved on this device');
+    expect(providerKeySourceLabel(providers[2]!)).toBe('No key connected');
+    expect(providerKeySourceLabel(providers[3]!)).toContain('key optional');
+    expect(providerKeySourceLabel(provider({ id: 'x', label: 'X', custom: true, key_required: false, key_source: 'missing' }))).toBe('No key required — local endpoint');
+    expect(providerModelCount(providers[1]!)).toBe('2 models');
+    expect(providerModelCount(providers[2]!)).toBe('1 model');
   });
 });
 

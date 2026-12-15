@@ -36,6 +36,7 @@ import {
   getComposerMenu,
   getHomeOverview,
   getSettingsOverview,
+  getSetupInfo,
   installNativeUpdate,
   listProjects,
   listenAgentEvents,
@@ -65,6 +66,7 @@ import {
   type ProjectDto,
   type ReasoningEffort,
   type SettingsOverview,
+  type SetupInfo,
   type UpdateProgress,
   type WorkspaceSnapshot,
 } from './contract';
@@ -110,6 +112,13 @@ import { sameProjectPath, shellBreadcrumb } from './lib/projects';
 import { adjacentSessionId, sessionTitle } from './lib/sessions';
 import { paletteCommands, type PaletteCommandId } from './lib/palette';
 import { permissionEffectLabel, permissionLabel } from './lib/settings';
+import {
+  applyPreferencesToDocument,
+  loadPreferences,
+  savePreferences,
+  toggleHiddenModel,
+  type UiPreferences,
+} from './lib/preferences';
 import type { SessionActionId } from './lib/sessionActions';
 import { copyToClipboard } from './lib/clipboard';
 import { isTauri } from './lib/tauri';
@@ -183,6 +192,15 @@ interface AppState {
   /** Action whose permission change is in flight (null when idle). */
   permissionPending: string | null;
   permissionError: string | null;
+  /** Persisted UI preferences (T9): Show agent, spellcheck, auto-accept, appearance, hidden models. */
+  preferences: UiPreferences;
+  /** Settings → Providers: live setup info (connected vs available providers). */
+  settingsSetup: SetupInfo | null;
+  settingsSetupLoading: boolean;
+  settingsSetupError: string | null;
+  /** Settings → Projects: add-project picker/open state + inline error. */
+  settingsProjectAdding: boolean;
+  settingsProjectError: string | null;
   /** App-wide command palette (mod+k / mod+shift+p). */
   paletteOpen: boolean;
   /** Rename session dialog (Ctrl+R, palette, `/rename`). */
@@ -254,6 +272,10 @@ function initialNarrow(): boolean {
 
 function initialAppState(): AppState {
   const narrow = initialNarrow();
+  // Load + apply UI preferences synchronously so zoom / reduce-motion / colour
+  // scheme are in effect on the very first paint (no flash).
+  const preferences = loadPreferences();
+  applyPreferencesToDocument(preferences);
   return {
     phase: 'loading',
     view: 'workbench',
@@ -272,6 +294,12 @@ function initialAppState(): AppState {
     settingsError: null,
     permissionPending: null,
     permissionError: null,
+    preferences,
+    settingsSetup: null,
+    settingsSetupLoading: false,
+    settingsSetupError: null,
+    settingsProjectAdding: false,
+    settingsProjectError: null,
     paletteOpen: false,
     renameOpen: false,
     renameBusy: false,
@@ -503,6 +531,99 @@ export function App() {
     }
   }
 
+  // Settings → Providers: read the live setup info (same catalog + key
+  // detection the onboarding uses) to split connected vs available providers.
+  async function refreshSettingsSetup(): Promise<void> {
+    if (ref.current.phase !== 'ready') return;
+    update((s) => (s.phase === 'ready' ? { ...s, settingsSetupLoading: true } : s));
+    try {
+      const info = await getSetupInfo();
+      update((s) =>
+        s.phase === 'ready'
+          ? { ...s, settingsSetup: info, settingsSetupLoading: false, settingsSetupError: null }
+          : s,
+      );
+    } catch (reason) {
+      update((s) =>
+        s.phase === 'ready'
+          ? { ...s, settingsSetupLoading: false, settingsSetupError: describeError(reason) }
+          : s,
+      );
+    }
+  }
+
+  // Persist + apply UI preferences immediately (localStorage, T9). The store
+  // is presentation-only; nothing security-related is read from it here.
+  function updatePreferences(patch: Partial<UiPreferences>) {
+    const next: UiPreferences = { ...ref.current.preferences, ...patch };
+    savePreferences(next);
+    applyPreferencesToDocument(next);
+    update((s) => ({ ...s, preferences: next }));
+  }
+
+  function handleToggleModelVisibility(modelId: string) {
+    updatePreferences({
+      hiddenModels: toggleHiddenModel(ref.current.preferences.hiddenModels, modelId),
+    });
+  }
+
+  function handleShowAllModels() {
+    updatePreferences({ hiddenModels: [] });
+  }
+
+  // Settings → Projects: choose a folder with the native picker, then open it
+  // through the same open_workspace flow the project switcher/Home use. Errors
+  // stay inline on the Projects page (and toast) so the user can retry.
+  async function handleAddProjectFromSettings() {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.settingsProjectAdding ||
+      cur.workspaceBusy ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    update((s) => ({ ...s, settingsProjectAdding: true, settingsProjectError: null }));
+    try {
+      const picked = await pickWorkspaceDirectory();
+      if (picked === null || picked.trim().length === 0) {
+        update((s) => ({ ...s, settingsProjectAdding: false }));
+        return;
+      }
+      const snapshot = await openWorkspace(picked);
+      lastResyncAtRef.current = Date.now();
+      lastTurnCountRef.current = 0;
+      lastSessionKeyRef.current = null;
+      update((s) => ({
+        ...s,
+        board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+        settingsProjectAdding: false,
+        settingsProjectError: null,
+        workspaceOpen: false,
+        workspaceBusy: false,
+        workspaceError: null,
+        startupError: '',
+        phase: 'ready',
+        view: 'workbench',
+        inspectorOpen: false,
+        followLatest: true,
+        showJump: false,
+        composerMenu: null,
+        focusSignal: s.focusSignal + 1,
+      }));
+      void refreshProjects(true);
+      void refreshHomeOverview(true);
+      pushToast('success', `Opened ${workspaceBasename(snapshot.workspace_path)}.`);
+    } catch (reason) {
+      const message = describeError(reason);
+      update((s) => ({ ...s, settingsProjectAdding: false, settingsProjectError: message }));
+      pushToast('error', `Could not open project: ${message}`);
+    }
+  }
+
   // Save one global permission action (Allow/Ask/Deny). The host writes the
   // global config, rebuilds the permission engine live and returns the updated
   // overview; an active turn refuses the change cleanly. Session/transcript are
@@ -621,6 +742,24 @@ export function App() {
         request.session_id !== cur.board.activeSessionId
       ) {
         void replyPermission(request.id, 'deny').catch(() => undefined);
+        return;
+      }
+      // Auto-accept preference (T9): answer allow-once silently without ever
+      // showing the permission dialog. Only reaches here for rules that would
+      // otherwise prompt — global Deny rules never emit permission_requested.
+      if (cur.preferences.autoAcceptPermissions) {
+        void replyPermission(request.id, 'allow')
+          .then((delivered) => {
+            if (delivered) {
+              pushToast(
+                'info',
+                `Auto-accepted ${request.action} permission for ${request.target}.`,
+              );
+            }
+          })
+          .catch(() => {
+            pushToast('error', 'Could not auto-accept the permission request — try again.');
+          });
         return;
       }
       // One modal owns focus: close the workspace dialog, back out of an
@@ -1959,7 +2098,11 @@ export function App() {
       projectMenuAnchor: null,
       sessionMenu: null,
     }));
-    if (ref.current.phase === 'ready') void refreshSettingsOverview();
+    if (ref.current.phase === 'ready') {
+      void refreshSettingsOverview();
+      void refreshSettingsSetup();
+      void refreshHomeOverview(true);
+    }
   }
 
   function handleOpenWorkbench() {
@@ -2004,7 +2147,11 @@ export function App() {
       view: 'settings',
       focusSignal: s.focusSignal + 1,
     }));
-    if (ref.current.phase === 'ready') void refreshSettingsOverview();
+    if (ref.current.phase === 'ready') {
+      void refreshSettingsOverview();
+      void refreshSettingsSetup();
+      void refreshHomeOverview(true);
+    }
   }
 
   // --- Global shortcuts (OpenCode keymap) ----------------------------------
@@ -2669,6 +2816,22 @@ export function App() {
         overviewError={state.settingsError}
         permissionPending={state.permissionPending}
         permissionError={state.permissionError}
+        preferences={state.preferences}
+        onChangePreferences={updatePreferences}
+        onToggleModelVisibility={handleToggleModelVisibility}
+        onShowAllModels={handleShowAllModels}
+        setupInfo={state.settingsSetup}
+        setupLoading={state.settingsSetupLoading}
+        setupError={state.settingsSetupError}
+        onRefreshSetup={() => void refreshSettingsSetup()}
+        homeOverview={state.overview}
+        homeProjectsLoading={state.overviewLoading}
+        homeProjectsError={state.overviewError}
+        onRefreshProjects={() => void refreshHomeOverview(true)}
+        onOpenProject={handleSelectProject}
+        onAddProject={() => void handleAddProjectFromSettings()}
+        addingProject={state.settingsProjectAdding}
+        projectError={state.settingsProjectError}
         onCheckUpdates={() => void handleCheckUpdates()}
         onRequestInstall={handleRequestInstall}
         onCancelInstall={handleCancelInstall}
@@ -2740,6 +2903,9 @@ export function App() {
           onSend={onSendStable}
           onCancel={onCancelStable}
           showProjectRow={emptyThread}
+          showAgent={state.preferences.showAgent}
+          spellcheck={state.preferences.spellcheck}
+          hiddenModelIds={state.preferences.hiddenModels}
         />
       </div>
     </div>

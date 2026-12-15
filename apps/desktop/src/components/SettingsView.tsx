@@ -1,40 +1,57 @@
-// Tabbed Settings (T6.3) in an OpenCode-style vertical layout (T8): inside the
-// rounded main panel, a quiet left rail holds "← Back to workbench" and the
-// vertical General / Permissions / MCP servers / Keyboard shortcuts tabs; the
-// right column keeps the Settings heading + version and the existing cards and
-// panels. Reachable in loading/setup/ready so updates stay available early.
+// Settings (T6.3 + T8 vertical rail + T9 OpenCode-order pages). Inside the
+// rounded main panel a quiet left rail holds "← Back to workbench" and the
+// ordered OpenCode-style tabs — Preferences, Appearance, Shortcuts, Providers,
+// Models, Projects, About, then our advanced Permissions and MCP servers pages
+// — with vertical tablist/panel accessibility and roving focus. The right
+// column keeps the Settings heading + version. All controls are real: UI
+// preferences, model visibility, projects, providers, links and updates.
 import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   ArrowLeft,
-  FolderOpen,
-  KeyRound,
+  Boxes,
+  Folder,
+  Info,
   Keyboard,
+  Palette,
   Plug,
+  Server,
   ShieldCheck,
   SlidersHorizontal,
 } from 'lucide-react';
-import type { PermissionEffect, SettingsOverview } from '../contract';
+import type {
+  HomeOverview,
+  PermissionEffect,
+  SettingsOverview,
+  SetupInfo,
+} from '../contract';
 import type { WorkbenchState } from '../lib/workbench';
-import type { UpdateState } from '../lib/update';
 import { isUpdateInFlight, versionLabel } from '../lib/update';
-import { modeLabel } from '../lib/format';
+import type { UpdateState } from '../lib/update';
 import { SETTINGS_TABS, type SettingsTabId } from '../lib/settings';
-import { modelDisplayLabel, providerLabel } from '../lib/view';
+import type { UiPreferences } from '../lib/preferences';
 import type { ShellPhase } from './Sidebar';
+import { McpPanel, PermissionsPanel, ShortcutsPanel } from './SettingsPanels';
 import {
-  McpPanel,
-  PermissionsPanel,
-  ShortcutsPanel,
-} from './SettingsPanels';
-import { UpdateSettingsCard } from './UpdateSettingsCard';
-import { Badge, SectionTitle } from './ui';
+  AboutPanel,
+  AppearancePanel,
+  ModelsPanel,
+  PreferencesPanel,
+  ProjectsPanel,
+  ProvidersPanel,
+} from './SettingsPages';
+import { Spinner } from './ui';
 
 const SETTINGS_TAB_ICONS = {
-  general: SlidersHorizontal,
-  permissions: ShieldCheck,
-  mcp: Plug,
+  preferences: SlidersHorizontal,
+  appearance: Palette,
   shortcuts: Keyboard,
+  providers: Plug,
+  models: Boxes,
+  projects: Folder,
+  about: Info,
+  permissions: ShieldCheck,
+  mcp: Server,
 } as const;
 
 export function SettingsView({
@@ -47,6 +64,22 @@ export function SettingsView({
   overviewError,
   permissionPending,
   permissionError,
+  preferences,
+  onChangePreferences,
+  onToggleModelVisibility,
+  onShowAllModels,
+  setupInfo,
+  setupLoading,
+  setupError,
+  onRefreshSetup,
+  homeOverview,
+  homeProjectsLoading,
+  homeProjectsError,
+  onRefreshProjects,
+  onOpenProject,
+  onAddProject,
+  addingProject,
+  projectError,
   onCheckUpdates,
   onRequestInstall,
   onCancelInstall,
@@ -66,6 +99,22 @@ export function SettingsView({
   overviewError: string | null;
   permissionPending: string | null;
   permissionError: string | null;
+  preferences: UiPreferences;
+  onChangePreferences: (patch: Partial<UiPreferences>) => void;
+  onToggleModelVisibility: (modelId: string) => void;
+  onShowAllModels: () => void;
+  setupInfo: SetupInfo | null;
+  setupLoading: boolean;
+  setupError: string | null;
+  onRefreshSetup: () => void;
+  homeOverview: HomeOverview | null;
+  homeProjectsLoading: boolean;
+  homeProjectsError: string | null;
+  onRefreshProjects: () => void;
+  onOpenProject: (path: string) => void;
+  onAddProject: () => void;
+  addingProject: boolean;
+  projectError: string | null;
   onCheckUpdates: () => void;
   onRequestInstall: () => void;
   onCancelInstall: () => void;
@@ -76,17 +125,11 @@ export function SettingsView({
   onRefreshOverview: () => void;
   onSetPermission: (action: string, effect: PermissionEffect) => void;
 }) {
-  const [activeTab, setActiveTab] = useState<SettingsTabId>('general');
+  const [activeTab, setActiveTab] = useState<SettingsTabId>('preferences');
   const rootRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const current = versionLabel(appVersion);
   const inFlight = isUpdateInFlight(update.phase);
-  const runtimeTone = phase === 'ready' ? 'ok' : phase === 'setup' ? 'warn' : 'muted';
-  const runtimeLabel =
-    phase === 'ready' ? 'Connected' : phase === 'setup' ? 'Get started' : 'Starting…';
-  const activeModel = board.models.find((model) => model.id === board.modelId) ?? null;
-  const activeProvider = activeModel === null ? null : providerLabel(activeModel.provider);
-  const modelLabel = board.modelId ? modelDisplayLabel(board.models, board.modelId) : null;
   const canChangeSetup = phase === 'ready' && !board.busy && !inFlight;
 
   // Switching tabs starts the new panel at the top of the settings scroller;
@@ -106,8 +149,7 @@ export function SettingsView({
       next = (index + 1) % SETTINGS_TABS.length;
     } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
       next = (index - 1 + SETTINGS_TABS.length) % SETTINGS_TABS.length;
-    }
-    else if (event.key === 'Home') next = 0;
+    } else if (event.key === 'Home') next = 0;
     else if (event.key === 'End') next = SETTINGS_TABS.length - 1;
     if (next < 0) return;
     event.preventDefault();
@@ -173,165 +215,121 @@ export function SettingsView({
           </p>
         </header>
 
-      <div
-        className="settings-tab-panel"
-        role="tabpanel"
-        id={`settings-panel-${activeTab}`}
-        aria-labelledby={`settings-tab-${activeTab}`}
-        tabIndex={-1}
-      >
-        {activeTab === 'general' && (
-          <>
-            <SectionTitle>Updates</SectionTitle>
-            <UpdateSettingsCard
+        <div
+          className="settings-tab-panel"
+          role="tabpanel"
+          id={`settings-panel-${activeTab}`}
+          aria-labelledby={`settings-tab-${activeTab}`}
+          tabIndex={-1}
+        >
+          {activeTab === 'preferences' && (
+            <PreferencesPanel
+              phase={phase}
+              board={board}
+              locked={inFlight}
+              preferences={preferences}
+              onChangePreferences={onChangePreferences}
+              onOpenWorkspace={onOpenWorkspace}
+              onOpenSetup={onOpenSetup}
+              canChangeSetup={canChangeSetup}
+            />
+          )}
+
+          {activeTab === 'appearance' && (
+            <AppearancePanel
+              preferences={preferences}
+              onChangePreferences={onChangePreferences}
+            />
+          )}
+
+          {activeTab === 'shortcuts' && <ShortcutsPanel />}
+
+          {activeTab === 'providers' && (
+            <ProvidersPanel
+              phase={phase}
+              info={setupInfo}
+              loading={setupLoading}
+              error={setupError}
+              onRetry={onRefreshSetup}
+              onOpenSetup={onOpenSetup}
+              canChangeSetup={canChangeSetup}
+            />
+          )}
+
+          {activeTab === 'models' && (
+            <ModelsPanel
+              models={board.models}
+              preferences={preferences}
+              onToggleModel={onToggleModelVisibility}
+              onShowAllModels={onShowAllModels}
+            />
+          )}
+
+          {activeTab === 'projects' && (
+            <ProjectsPanel
+              overview={homeOverview}
+              loading={homeProjectsLoading}
+              error={homeProjectsError}
+              currentWorkspacePath={board.workspacePath}
+              adding={addingProject}
+              addError={projectError}
+              disabled={
+                homeProjectsLoading ||
+                board.busy ||
+                inFlight ||
+                phase !== 'ready'
+              }
+              onOpenProject={onOpenProject}
+              onAddProject={onAddProject}
+              onRetry={onRefreshProjects}
+            />
+          )}
+
+          {activeTab === 'about' && (
+            <AboutPanel
               appVersion={appVersion}
               update={update}
               busy={board.busy}
-              onCheck={onCheckUpdates}
+              locked={inFlight}
+              onCheckUpdates={onCheckUpdates}
               onRequestInstall={onRequestInstall}
               onCancelInstall={onCancelInstall}
               onConfirmInstall={onConfirmInstall}
             />
+          )}
 
-            <SectionTitle>Workspace</SectionTitle>
-            <div className="card">
-              <div className="card-body stack-md">
-                <div className="row-between">
-                  <div>
-                    <div className="settings-card-title">Current workspace</div>
-                    <div className="muted settings-card-description">
-                      Sessions, snapshots and agent files stay local to this folder.
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="button"
-                    onClick={onOpenWorkspace}
-                    disabled={inFlight || phase === 'loading'}
-                    title={
-                      inFlight
-                        ? 'An update is installing — the app will relaunch when it finishes'
-                        : phase === 'loading'
-                          ? 'The runtime is still starting'
-                          : 'Open another workspace'
-                    }
-                  >
-                    <FolderOpen size={14} aria-hidden="true" />
-                    Open workspace
-                  </button>
-                </div>
-                <div
-                  className="workspace-path-box mono"
-                  title={board.workspacePath || 'No workspace selected'}
-                >
-                  {board.workspacePath || 'No workspace selected'}
-                </div>
-                <div className="row row-wrap settings-meta">
-                  <Badge tone={runtimeTone}>{runtimeLabel}</Badge>
-                  {phase === 'ready' && <Badge>{modeLabel(board.mode)} mode</Badge>}
-                  {board.modelId && (
-                    <Badge title={board.modelId}>{modelLabel ?? board.modelId}</Badge>
-                  )}
-                  {phase === 'ready' && (
-                    <Badge>
-                      {board.sessions.length}{' '}
-                      {board.sessions.length === 1 ? 'session' : 'sessions'}
-                    </Badge>
-                  )}
-                  {phase === 'setup' && (
-                    <span className="muted">
-                      Connect a provider in the workbench to start a session; updates stay
-                      available here.
-                    </span>
-                  )}
-                </div>
-              </div>
-            </div>
+          {activeTab === 'permissions' && (
+            <PermissionsPanel
+              phase={phase}
+              busy={board.busy}
+              locked={inFlight}
+              overview={overview}
+              loading={overviewLoading}
+              error={overviewError}
+              pendingAction={permissionPending}
+              actionError={permissionError}
+              onRetry={onRefreshOverview}
+              onSetPermission={onSetPermission}
+            />
+          )}
 
-            <SectionTitle>Model &amp; provider</SectionTitle>
-            <div className="card">
-              <div className="card-body stack-md">
-                <div className="row-between">
-                  <div>
-                    <div className="settings-card-title">Provider, API key and default model</div>
-                    <div className="muted settings-card-description">
-                      Connect a different provider, rotate your API key, or choose another default
-                      model.
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="button"
-                    onClick={onOpenSetup}
-                    disabled={!canChangeSetup}
-                    title={
-                      phase !== 'ready'
-                        ? 'Finish first-run setup before changing the provider'
-                        : board.busy
-                          ? 'Cancel or finish the active turn before changing setup'
-                          : inFlight
-                            ? 'An update is installing — the app will relaunch when it finishes'
-                            : 'Open guided setup to change provider, API key or default model'
-                    }
-                  >
-                    <KeyRound size={14} aria-hidden="true" />
-                    Change setup
-                  </button>
-                </div>
-                <div className="row row-wrap settings-meta">
-                  {activeProvider !== null && <Badge>{activeProvider}</Badge>}
-                  {modelLabel !== null ? (
-                    <Badge title={board.modelId}>{modelLabel}</Badge>
-                  ) : (
-                    <Badge tone="warn">No model configured</Badge>
-                  )}
-                  {board.reasoningEffort !== null && (
-                    <Badge title="Reasoning variant for the active model">
-                      Variant:{' '}
-                      {board.reasoningVariants.find(
-                        (variant) => variant.id === board.reasoningEffort,
-                      )?.label ?? board.reasoningEffort}
-                    </Badge>
-                  )}
-                  {canChangeSetup && (
-                    <span className="muted">
-                      The same guided flow can switch provider, key, model and workspace at any
-                      time.
-                    </span>
-                  )}
-                </div>
-              </div>
-            </div>
-          </>
-        )}
-
-        {activeTab === 'permissions' && (
-          <PermissionsPanel
-            phase={phase}
-            busy={board.busy}
-            locked={inFlight}
-            overview={overview}
-            loading={overviewLoading}
-            error={overviewError}
-            pendingAction={permissionPending}
-            actionError={permissionError}
-            onRetry={onRefreshOverview}
-            onSetPermission={onSetPermission}
-          />
-        )}
-
-        {activeTab === 'mcp' && (
-          <McpPanel
-            phase={phase}
-            overview={overview}
-            loading={overviewLoading}
-            error={overviewError}
-            onRetry={onRefreshOverview}
-          />
-        )}
-
-        {activeTab === 'shortcuts' && <ShortcutsPanel />}
+          {activeTab === 'mcp' && (
+            <McpPanel
+              phase={phase}
+              overview={overview}
+              loading={overviewLoading}
+              error={overviewError}
+              onRetry={onRefreshOverview}
+            />
+          )}
         </div>
+
+        {inFlight && activeTab !== 'about' && (
+          <p className="muted settings-footnote" role="status">
+            <Spinner size={12} /> An update is installing — settings changes are locked until the
+            app relaunches.
+          </p>
+        )}
       </div>
     </div>
   );
