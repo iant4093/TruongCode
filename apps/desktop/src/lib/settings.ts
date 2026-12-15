@@ -1,24 +1,150 @@
-// Pure presentation data for Settings depth (T6.3): tab list, the seven
-// permission actions with labels/descriptions, Allow/Ask/Deny metadata and the
-// read-only keyboard-shortcuts reference. Only shortcuts the app really
-// implements are listed; no archive/toggle-terminal/attach-shortcut fiction.
+// Pure presentation data for Settings (T6.3 + T9 parity): nav order, the seven
+// permission actions with labels/descriptions, Allow/Ask/Deny metadata, the
+// read-only keyboard-shortcuts reference, and helpers that group models by
+// provider / split providers into connected vs available for the Models and
+// Providers pages. Only real features are listed; no fake pages or shortcuts.
 
-import type { McpServerSetting, PermissionEffect } from '../contract';
+import type { McpServerSetting, ModelDto, PermissionEffect, SetupProvider } from '../contract';
+import { modelDisplayLabel, providerLabel } from './view';
 
-export type SettingsTabId = 'general' | 'permissions' | 'mcp' | 'shortcuts';
+export type SettingsTabId =
+  | 'preferences'
+  | 'appearance'
+  | 'shortcuts'
+  | 'providers'
+  | 'models'
+  | 'projects'
+  | 'about'
+  | 'permissions'
+  | 'mcp';
 
 export interface SettingsTab {
   id: SettingsTabId;
   label: string;
 }
 
-/** Settings tabs in display order. */
+/**
+ * Settings nav in OpenCode's order (T9): Preferences, Appearance, Shortcuts,
+ * Providers, Models, Projects, About, then our advanced Permissions and MCP
+ * servers pages (T6.3). Unimplemented OpenCode categories (Notifications,
+ * Extensions, Worktrees, Server, Pairing, Browser, Experimental) are omitted
+ * rather than faked.
+ */
 export const SETTINGS_TABS: readonly SettingsTab[] = [
-  { id: 'general', label: 'General' },
+  { id: 'preferences', label: 'Preferences' },
+  { id: 'appearance', label: 'Appearance' },
+  { id: 'shortcuts', label: 'Shortcuts' },
+  { id: 'providers', label: 'Providers' },
+  { id: 'models', label: 'Models' },
+  { id: 'projects', label: 'Projects' },
+  { id: 'about', label: 'About' },
   { id: 'permissions', label: 'Permissions' },
   { id: 'mcp', label: 'MCP servers' },
-  { id: 'shortcuts', label: 'Keyboard shortcuts' },
 ];
+
+// ---------------------------------------------------------------------------
+// Models page helpers (T9)
+// ---------------------------------------------------------------------------
+
+export interface ModelGroup {
+  providerId: string;
+  providerLabel: string;
+  models: ModelDto[];
+}
+
+export interface ModelGroupsResult {
+  groups: ModelGroup[];
+  /** Models matching the search query (before/after visibility is per-row). */
+  matching: number;
+  total: number;
+}
+
+/**
+ * Group catalog models by provider (catalog provider order) for the Models
+ * settings page. `query` matches friendly model label, raw model id, provider
+ * label or provider id (case-insensitive); each group keeps catalog order and
+ * empty groups are dropped while searching.
+ */
+export function groupModelsByProvider(
+  models: readonly ModelDto[],
+  query: string,
+): ModelGroupsResult {
+  const needle = query.trim().toLowerCase();
+  const groups: ModelGroup[] = [];
+  let matching = 0;
+  for (const model of models) {
+    const pLabel = providerLabel(model.provider);
+    const mLabel = modelDisplayLabel(models, model.id);
+    if (needle.length > 0) {
+      const haystack = `${mLabel} ${model.id} ${pLabel} ${model.provider}`.toLowerCase();
+      if (!haystack.includes(needle)) continue;
+    }
+    matching += 1;
+    let group = groups.find((entry) => entry.providerId === model.provider);
+    if (group === undefined) {
+      group = { providerId: model.provider, providerLabel: pLabel, models: [] };
+      groups.push(group);
+    }
+    group.models.push(model);
+  }
+  return { groups, matching, total: models.length };
+}
+
+// ---------------------------------------------------------------------------
+// Providers page helpers (T9)
+// ---------------------------------------------------------------------------
+
+export interface ProviderSections {
+  connected: SetupProvider[];
+  available: SetupProvider[];
+}
+
+/** Split setup providers into connected (env/stored key) and available. */
+export function splitProvidersByConnection(providers: readonly SetupProvider[]): ProviderSections {
+  const connected: SetupProvider[] = [];
+  const available: SetupProvider[] = [];
+  for (const provider of providers) {
+    (provider.key_source === 'missing' ? available : connected).push(provider);
+  }
+  return { connected, available };
+}
+
+/** Search providers by label, id or description (case-insensitive). */
+export function filterSetupProviders(
+  providers: readonly SetupProvider[],
+  query: string,
+): SetupProvider[] {
+  const needle = query.trim().toLowerCase();
+  if (needle.length === 0) return providers.slice();
+  return providers.filter((provider) =>
+    `${provider.label} ${provider.id} ${provider.description}`.toLowerCase().includes(needle),
+  );
+}
+
+/** Human explanation of where a provider's key comes from (Providers page). */
+export function providerKeySourceLabel(provider: SetupProvider): string {
+  if (provider.custom && !provider.key_required) {
+    if (provider.key_source === 'environment') {
+      return `Key from ${provider.env_var} (environment)`;
+    }
+    if (provider.key_source === 'stored') {
+      return 'Key or local placeholder stored — key optional';
+    }
+    return 'No key required — local endpoint';
+  }
+  if (provider.key_source === 'environment') {
+    return `Key from ${provider.env_var} (environment)`;
+  }
+  if (provider.key_source === 'stored') {
+    return 'Key saved on this device';
+  }
+  return 'No key connected';
+}
+
+/** `N models` / `1 model` for provider rows. */
+export function providerModelCount(provider: Pick<SetupProvider, 'models'>): string {
+  return `${provider.models.length} model${provider.models.length === 1 ? '' : 's'}`;
+}
 
 export interface PermissionActionMeta {
   action: string;

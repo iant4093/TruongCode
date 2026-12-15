@@ -1,0 +1,205 @@
+// UI preferences (T9): defaults, validation, localStorage persistence, zoom /
+// reduce-motion / colour-scheme application, model visibility filtering and the
+// toggle helpers used by Settings → Preferences / Appearance / Models.
+import { describe, expect, it } from 'vitest';
+import type { ModelDto } from '../contract';
+import {
+  DEFAULT_PREFERENCES,
+  PREFS_STORAGE_KEY,
+  ZOOM_OPTIONS,
+  applyPreferencesToDocument,
+  filterVisibleModels,
+  isModelHidden,
+  loadPreferences,
+  modelVisibilityCounts,
+  parsePreferences,
+  reduceMotionDescription,
+  savePreferences,
+  toggleHiddenModel,
+  type PreferenceStorage,
+  type UiPreferences,
+} from '../lib/preferences';
+
+function memoryStorage(initial: Record<string, string> = {}): PreferenceStorage & { data: Map<string, string> } {
+  const data = new Map(Object.entries(initial));
+  return {
+    data,
+    getItem: (key) => data.get(key) ?? null,
+    setItem: (key, value) => {
+      data.set(key, value);
+    },
+  };
+}
+
+function models(ids: string[]): ModelDto[] {
+  return ids.map((id) => ({
+    id,
+    provider: 'meta',
+    context_window: 128_000,
+    max_output: 16_384,
+    supports_thinking: false,
+    supports_caching: false,
+    reasoning_variants: [{ id: 'default', label: 'Default' }],
+    input_cost_per_mtok: 0,
+    output_cost_per_mtok: 0,
+  }));
+}
+
+describe('UI preference defaults', () => {
+  it('matches the OpenCode defaults: agent off, spellcheck on, auto-accept off, dark, 100%, system motion, all models visible', () => {
+    expect(DEFAULT_PREFERENCES).toEqual({
+      showAgent: false,
+      spellcheck: true,
+      autoAcceptPermissions: false,
+      colorScheme: 'dark',
+      zoom: 100,
+      reduceMotion: 'system',
+      hiddenModels: [],
+    });
+    expect(ZOOM_OPTIONS.map(([value]) => value)).toEqual([90, 100, 110, 120]);
+  });
+});
+
+describe('preference validation', () => {
+  it('falls back per field for missing/corrupt values and ignores unknown keys', () => {
+    expect(parsePreferences(null)).toEqual(DEFAULT_PREFERENCES);
+    expect(parsePreferences('nope')).toEqual(DEFAULT_PREFERENCES);
+    expect(parsePreferences([])).toEqual(DEFAULT_PREFERENCES);
+    const parsed = parsePreferences({
+      showAgent: 'yes',
+      spellcheck: false,
+      autoAcceptPermissions: true,
+      colorScheme: 'light',
+      zoom: 137,
+      reduceMotion: 'sometimes',
+      hiddenModels: ['a', ' a ', '', 42, 'b', 'b', null],
+      unknown: true,
+    });
+    expect(parsed).toEqual({
+      showAgent: false,
+      spellcheck: false,
+      autoAcceptPermissions: true,
+      colorScheme: 'dark',
+      zoom: 100,
+      reduceMotion: 'system',
+      hiddenModels: ['a', 'b'],
+    });
+  });
+
+  it('accepts the supported enum/zoom values', () => {
+    const parsed = parsePreferences({
+      showAgent: true,
+      spellcheck: false,
+      autoAcceptPermissions: true,
+      colorScheme: 'system',
+      zoom: 120,
+      reduceMotion: 'on',
+      hiddenModels: ['gpt-6.3-astra'],
+    });
+    expect(parsed).toEqual<UiPreferences>({
+      showAgent: true,
+      spellcheck: false,
+      autoAcceptPermissions: true,
+      colorScheme: 'system',
+      zoom: 120,
+      reduceMotion: 'on',
+      hiddenModels: ['gpt-6.3-astra'],
+    });
+    expect(parsePreferences({ zoom: 90, reduceMotion: 'off' })).toMatchObject({ zoom: 90, reduceMotion: 'off' });
+  });
+});
+
+describe('localStorage persistence', () => {
+  it('round-trips preferences under the typed key', () => {
+    const storage = memoryStorage();
+    const prefs: UiPreferences = {
+      ...DEFAULT_PREFERENCES,
+      showAgent: true,
+      zoom: 110,
+      reduceMotion: 'on',
+      colorScheme: 'system',
+      hiddenModels: ['claude-fable-5-2', 'gpt-4.1'],
+    };
+    expect(savePreferences(prefs, storage)).toBe(true);
+    expect(storage.data.has(PREFS_STORAGE_KEY)).toBe(true);
+    expect(loadPreferences(storage)).toEqual(prefs);
+  });
+
+  it('returns defaults for missing or corrupt JSON and never throws on storage failure', () => {
+    expect(loadPreferences(memoryStorage())).toEqual(DEFAULT_PREFERENCES);
+    expect(loadPreferences(memoryStorage({ [PREFS_STORAGE_KEY]: '{not json' }))).toEqual(DEFAULT_PREFERENCES);
+    expect(loadPreferences(memoryStorage({ [PREFS_STORAGE_KEY]: '{"showAgent":true,"zoom":90}' }))).toMatchObject(
+      { showAgent: true, zoom: 90, spellcheck: true, hiddenModels: [] },
+    );
+    const broken: PreferenceStorage = {
+      getItem: () => {
+        throw new Error('denied');
+      },
+      setItem: () => {
+        throw new Error('quota');
+      },
+    };
+    expect(loadPreferences(broken)).toEqual(DEFAULT_PREFERENCES);
+    expect(savePreferences(DEFAULT_PREFERENCES, broken)).toBe(false);
+  });
+});
+
+describe('document application: zoom, reduce motion, colour scheme', () => {
+  function fakeRoot() {
+    const props = new Map<string, string>();
+    return {
+      style: { setProperty: (name: string, value: string) => props.set(name, value) },
+      dataset: {} as Record<string, string>,
+      props,
+    };
+  }
+
+  it('maps zoom percentages to a --ui-zoom scale and data attributes', () => {
+    for (const [zoom, scale] of [[90, '0.9'], [100, '1'], [110, '1.1'], [120, '1.2']] as const) {
+      const root = fakeRoot();
+      applyPreferencesToDocument(
+        { zoom, reduceMotion: 'system', colorScheme: 'dark' },
+        root as unknown as HTMLElement,
+      );
+      expect(root.props.get('--ui-zoom')).toBe(scale);
+      expect(root.dataset.zoom).toBe(String(zoom));
+      expect(root.dataset.reduceMotion).toBe('system');
+      expect(root.dataset.colorScheme).toBe('dark');
+    }
+  });
+
+  it('applies reduce-motion and colour-scheme attributes', () => {
+    const root = fakeRoot();
+    applyPreferencesToDocument(
+      { zoom: 100, reduceMotion: 'on', colorScheme: 'system' },
+      root as unknown as HTMLElement,
+    );
+    expect(root.dataset.reduceMotion).toBe('on');
+    expect(root.dataset.colorScheme).toBe('system');
+    expect(reduceMotionDescription('system')).toContain('system reduced-motion');
+    expect(reduceMotionDescription('on')).toContain('disabled across the whole app');
+    expect(reduceMotionDescription('off')).toContain('enabled');
+  });
+});
+
+describe('model visibility helpers', () => {
+  const all = models(['a', 'b', 'c']);
+
+  it('filters hidden models from the picker list and keeps order', () => {
+    expect(filterVisibleModels(all, []).map((m) => m.id)).toEqual(['a', 'b', 'c']);
+    expect(filterVisibleModels(all, ['b']).map((m) => m.id)).toEqual(['a', 'c']);
+    expect(filterVisibleModels(all, ['a', 'c']).map((m) => m.id)).toEqual(['b']);
+    expect(filterVisibleModels(all, ['unknown']).map((m) => m.id)).toEqual(['a', 'b', 'c']);
+    expect(isModelHidden('b', ['b'])).toBe(true);
+    expect(isModelHidden('a', ['b'])).toBe(false);
+  });
+
+  it('toggles hidden ids without duplicates and reports visible/hidden/total counts', () => {
+    expect(toggleHiddenModel([], 'b')).toEqual(['b']);
+    expect(toggleHiddenModel(['b', 'a'], 'b')).toEqual(['a']);
+    expect(toggleHiddenModel(['a'], 'c')).toEqual(['a', 'c']);
+    expect(modelVisibilityCounts(all, [])).toEqual({ visible: 3, hidden: 0, total: 3 });
+    expect(modelVisibilityCounts(all, ['b', 'missing'])).toEqual({ visible: 2, hidden: 1, total: 3 });
+    expect(modelVisibilityCounts([], [])).toEqual({ visible: 0, hidden: 0, total: 0 });
+  });
+});
