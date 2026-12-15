@@ -221,6 +221,7 @@ Provider cassette tests, the headless read→edit→bash→undo→compact gate, 
 | Metric (2 trials/task) | TruongCode | OpenCode |
 |---|---:|---:|
 | Graded task success | **16/16** | **16/16** |
+| Clean strict-scope pass | 15/16 | 15/16 |
 | Finished within 300 s cap | 14/16 | **16/16** |
 | Median wall time | 20.4 s | 20.0 s |
 | Mean wall time | 53.8 s | **28.7 s** |
@@ -228,7 +229,7 @@ Provider cassette tests, the headless read→edit→bash→undo→compact gate, 
 | Median tool calls / run | **11.5** | 13.5 |
 | Out-of-scope discipline failures | 1 (README in debug task) | 1 (same task) |
 
-TruongCode matched graded correctness and used 39% fewer tokens with fewer tool calls; it was faster on 4/8 tasks and within noise (~4%) on refactor, but slower on feature/spec tasks and hit the 300 s cap on both `security-safeio` trials — the edits already passed all 9 hidden tests, the model was still exploring `fnmatch` edge cases when killed. After adding the Muse prompt addendum parity, a single retrial of that same task on main finished in **130 s**, 9/9 hidden tests, 15 steps / 20 tool calls and 18.5k completion tokens (vs ~40–43k). OpenCode's new desktop sessions default to the `max` reasoning variant while TruongCode currently uses the provider's default chat-completions effort; the primary table compares OpenCode's CLI default variant. Full raw results/reports are in the local `TASKS.md` history and `/tmp/tc-eval-lab/reports` during the audit session.
+TruongCode matched graded correctness and used 39% fewer tokens with fewer tool calls; it was faster on 4/8 tasks and within noise (~4%) on refactor, but slower on feature/spec tasks and hit the 300 s cap on both `security-safeio` trials — the edits already passed all 9 hidden tests, the model was still exploring `fnmatch` edge cases when killed. After adding the Muse prompt addendum parity, a single retrial of that same task on main finished in **130 s**, 9/9 hidden tests, 15 steps / 20 tool calls and 18.5k completion tokens (vs ~40–43k). OpenCode's new desktop sessions default to the `max` reasoning variant while TruongCode currently uses the provider's default chat-completions effort; the primary table compares OpenCode's CLI default variant. A separate OpenCode `#max` subset (3 tasks × 2 trials) graded 6/6, 5/6 within budget, median 279.8k total tokens — much heavier, reported separately and never pooled. The benchmark itself caught and excluded one invalid phase caused by a stale `PWD` in the harness driver (OpenCode default-service binds to `$PWD`); the clean phase verified 0 workspace-directory mismatches and 0 hidden-test/harness accesses, and TruongCode's workspace resolution was correct throughout. Full raw results/reports are in the local `TASKS.md` history and `/tmp/tc-eval-lab/reports` during the audit session.
 
 **General performance & scalability** (Apple M3 Max, release builds; before/after same-host probes):
 
