@@ -1910,6 +1910,253 @@ async fn open_session_anywhere_switches_projects_and_opens_the_session() {
 }
 
 // ---------------------------------------------------------------------------
+// Rename + export session (T5.2)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rename_session_trims_validates_and_returns_a_refreshed_snapshot() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    // No active session → clean error, nothing changes.
+    let none = runtime
+        .rename_session("Nope")
+        .await
+        .expect_err("rename with no active session");
+    assert!(
+        none.contains("Start a conversation before renaming."),
+        "{none}"
+    );
+
+    let created = runtime.new_session().await.expect("new session");
+    let id = created.session.id;
+    let before = runtime.bootstrap().await.expect("bootstrap before");
+    runtime
+        .switch_mode(AgentMode::Plan)
+        .await
+        .expect("switch to plan");
+    let db_path = fixture
+        .paths
+        .data_dir
+        .join(opencode_tui::runtime::DB_FILENAME);
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("open repo");
+    repository
+        .append_message(&opencode_core::message::Message {
+            id: Uuid::new_v4(),
+            session_id: id,
+            role: opencode_core::message::Role::User,
+            parts: vec![opencode_core::message::MessagePart::Text {
+                text: "Keep these words".to_owned(),
+            }],
+            created_at: 1_700_000_000_000,
+        })
+        .expect("append message");
+    drop(repository);
+
+    // Validation: trimmed empty and over-long titles are rejected untouched.
+    assert_eq!(
+        runtime
+            .rename_session("   \t  ")
+            .await
+            .expect_err("empty title"),
+        "Session title cannot be empty."
+    );
+    let too_long = "x".repeat(crate::app::SESSION_TITLE_MAX_CHARS + 1);
+    assert_eq!(
+        runtime
+            .rename_session(&too_long)
+            .await
+            .expect_err("long title"),
+        format!(
+            "Session title must be {} characters or fewer.",
+            crate::app::SESSION_TITLE_MAX_CHARS
+        )
+    );
+    let unchanged = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap after rejections");
+    assert_eq!(
+        unchanged.session.as_ref().map(|s| s.title.as_str()),
+        Some("")
+    );
+
+    // Exactly the max count (multi-byte chars count as one) is accepted and trimmed.
+    let max_title = "é".repeat(crate::app::SESSION_TITLE_MAX_CHARS);
+    let snapshot = runtime
+        .rename_session(&format!("  {max_title}  "))
+        .await
+        .expect("max title accepted");
+    assert_eq!(
+        snapshot.session.as_ref().map(|s| s.title.as_str()),
+        Some(max_title.as_str())
+    );
+    assert_eq!(
+        snapshot.sessions[0].title, max_title,
+        "session list reflects the rename"
+    );
+    assert_eq!(snapshot.workspace_path, before.workspace_path);
+    assert_eq!(snapshot.model_id, before.model_id, "model preserved");
+    assert_eq!(snapshot.mode, AgentMode::Plan, "mode preserved");
+    assert_eq!(snapshot.messages.len(), 1, "messages preserved");
+    match &snapshot.messages[0].parts[0] {
+        opencode_core::message::MessagePart::Text { text } => {
+            assert_eq!(text, "Keep these words")
+        }
+        other => panic!("unexpected part: {other:?}"),
+    }
+
+    // Normal rename: trimmed, persisted, bumps updated_at, reflected everywhere.
+    let updated = runtime
+        .rename_session("  Fix the title  ")
+        .await
+        .expect("rename");
+    assert_eq!(
+        updated.session.as_ref().map(|s| s.title.as_str()),
+        Some("Fix the title")
+    );
+    assert_eq!(updated.sessions[0].title, "Fix the title");
+    assert!(
+        updated.session.as_ref().map(|s| s.updated_at).unwrap_or(0)
+            >= before.session.as_ref().map(|s| s.updated_at).unwrap_or(0),
+        "updated_at is bumped through the repository title machinery"
+    );
+    assert_eq!(updated.mode, AgentMode::Plan);
+    assert_eq!(updated.messages.len(), 1);
+    let persisted = opencode_storage::repository::SqliteRepository::open(&db_path)
+        .expect("reopen repo")
+        .get_session(id)
+        .expect("get session")
+        .expect("session exists");
+    assert_eq!(persisted.title, "Fix the title");
+    assert_eq!(
+        runtime.list_sessions().await.expect("list sessions")[0].title,
+        "Fix the title"
+    );
+    assert_eq!(
+        runtime
+            .bootstrap()
+            .await
+            .expect("bootstrap after rename")
+            .session
+            .as_ref()
+            .map(|s| s.title.as_str()),
+        Some("Fix the title")
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_session_json_is_pretty_deterministic_and_round_trips_messages() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    let none = runtime
+        .export_session_json()
+        .await
+        .expect_err("export with no active session");
+    assert!(
+        none.contains("Start a conversation before exporting."),
+        "{none}"
+    );
+
+    let created = runtime.new_session().await.expect("new session");
+    let id = created.session.id;
+    let snapshot = runtime.bootstrap().await.expect("bootstrap");
+    let workspace_path = snapshot.workspace_path.clone();
+    let db_path = fixture
+        .paths
+        .data_dir
+        .join(opencode_tui::runtime::DB_FILENAME);
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("open repo");
+    repository
+        .append_message(&opencode_core::message::Message {
+            id: Uuid::new_v4(),
+            session_id: id,
+            role: opencode_core::message::Role::User,
+            parts: vec![opencode_core::message::MessagePart::Text {
+                text: "Hello export".to_owned(),
+            }],
+            created_at: 1_700_000_000_000,
+        })
+        .expect("append user message");
+    repository
+        .append_message(&opencode_core::message::Message {
+            id: Uuid::new_v4(),
+            session_id: id,
+            role: opencode_core::message::Role::Assistant,
+            parts: vec![
+                opencode_core::message::MessagePart::Text {
+                    text: "Hi there — exported.".to_owned(),
+                },
+                opencode_core::message::MessagePart::ToolCall {
+                    call_id: "call-1".to_owned(),
+                    name: "read".to_owned(),
+                    arguments: serde_json::json!({"path": "README.md"}),
+                },
+            ],
+            created_at: 1_700_000_001_000,
+        })
+        .expect("append assistant message");
+    drop(repository);
+
+    let first = runtime.export_session_json().await.expect("export #1");
+    let second = runtime.export_session_json().await.expect("export #2");
+    assert_eq!(first, second, "export is deterministic (no exported_at)");
+    assert!(
+        first.contains("\n  \"session\": {"),
+        "pretty printed: {first}"
+    );
+    assert!(
+        first.contains("\n  \"messages\": ["),
+        "pretty printed: {first}"
+    );
+
+    let value: serde_json::Value = serde_json::from_str(&first).expect("valid JSON export");
+    let object = value.as_object().expect("export object");
+    assert_eq!(object.len(), 3, "session + workspace_path + messages only");
+    assert_eq!(value["session"]["id"], id.to_string());
+    assert_eq!(value["session"]["title"], "");
+    assert_eq!(value["session"]["mode"], "build");
+    assert_eq!(value["workspace_path"], workspace_path);
+    let messages = value["messages"].as_array().expect("messages array");
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[0]["session_id"], id.to_string());
+    assert_eq!(messages[0]["parts"][0]["type"], "text");
+    assert_eq!(messages[0]["parts"][0]["text"], "Hello export");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["parts"][0]["text"], "Hi there — exported.");
+    assert_eq!(messages[1]["parts"][1]["type"], "tool_call");
+    assert_eq!(messages[1]["parts"][1]["name"], "read");
+    assert_eq!(messages[1]["parts"][1]["call_id"], "call-1");
+
+    // Renaming updates the exported metadata; messages/model/mode stay intact.
+    runtime
+        .rename_session("Exported thread")
+        .await
+        .expect("rename before export");
+    let after = runtime
+        .export_session_json()
+        .await
+        .expect("export after rename");
+    let after_value: serde_json::Value = serde_json::from_str(&after).expect("valid JSON");
+    assert_eq!(after_value["session"]["title"], "Exported thread");
+    assert_eq!(after_value["session"]["mode"], "build");
+    assert_eq!(after_value["messages"].as_array().map(Vec::len), Some(2));
+    assert_eq!(after_value["workspace_path"], workspace_path);
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
 // Undo + shutdown
 // ---------------------------------------------------------------------------
 
@@ -3669,6 +3916,112 @@ async fn home_and_cross_workspace_session_ipc_commands_are_registered_with_the_d
         wrong_case.is_string() || wrong_case.is_object(),
         "unexpected IPC error payload: {wrong_case}"
     );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rename_and_export_ipc_commands_are_registered_with_the_documented_wire_shape() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // No active session: export rejects cleanly over IPC.
+    let no_session = invoke_ipc(&webview, "export_session_json", json!({}))
+        .expect_err("export without a session over IPC");
+    assert!(
+        no_session
+            .as_str()
+            .unwrap_or_default()
+            .contains("Start a conversation before exporting."),
+        "clean no-session error: {no_session}"
+    );
+
+    let created = invoke_ipc(&webview, "new_session", json!({})).expect("new session");
+    let session_id = created["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    // `rename_session` takes `{ title }` and resolves with the ready snapshot.
+    let renamed = invoke_ipc(
+        &webview,
+        "rename_session",
+        json!({"title": "  Renamed over IPC  "}),
+    )
+    .expect("rename over IPC");
+    assert_eq!(renamed["session"]["id"], session_id.as_str());
+    assert_eq!(renamed["session"]["title"], "Renamed over IPC");
+    assert_eq!(renamed["sessions"][0]["title"], "Renamed over IPC");
+    for key in [
+        "workspace_path",
+        "model_id",
+        "mode",
+        "busy",
+        "session",
+        "sessions",
+        "messages",
+        "models",
+        "warnings",
+    ] {
+        assert!(
+            renamed.get(key).is_some(),
+            "snapshot missing `{key}`: {renamed}"
+        );
+    }
+    assert!(renamed["messages"].is_array());
+
+    // Inline validation errors reject cleanly and leave the title untouched.
+    let empty = invoke_ipc(&webview, "rename_session", json!({"title": "   "}))
+        .expect_err("empty title over IPC");
+    assert!(
+        empty
+            .as_str()
+            .unwrap_or_default()
+            .contains("Session title cannot be empty."),
+        "empty-title payload: {empty}"
+    );
+    let too_long = "x".repeat(crate::app::SESSION_TITLE_MAX_CHARS + 1);
+    let long = invoke_ipc(&webview, "rename_session", json!({"title": too_long}))
+        .expect_err("over-long title over IPC");
+    assert!(
+        long.as_str()
+            .unwrap_or_default()
+            .contains("120 characters or fewer"),
+        "long-title payload: {long}"
+    );
+    let still = invoke_ipc(&webview, "bootstrap", json!({})).expect("bootstrap after rejects");
+    assert_eq!(still["session"]["title"], "Renamed over IPC");
+
+    // `export_session_json` returns a pretty JSON *string* with the exact shape.
+    let exported = invoke_ipc(&webview, "export_session_json", json!({})).expect("export over IPC");
+    let json_text = exported
+        .as_str()
+        .expect("export IPC resolves to a JSON string");
+    assert!(
+        json_text.contains("\n  \"session\": {"),
+        "pretty: {json_text}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(json_text).expect("parse exported JSON");
+    let object = parsed.as_object().expect("exported object");
+    assert_eq!(object.len(), 3, "exact export keys: {object:?}");
+    assert!(object.contains_key("session"));
+    assert!(object.contains_key("workspace_path"));
+    assert!(object.contains_key("messages"));
+    assert_eq!(parsed["session"]["id"], session_id.as_str());
+    assert_eq!(parsed["session"]["title"], "Renamed over IPC");
+    assert_eq!(parsed["workspace_path"], still["workspace_path"]);
+    assert!(parsed["messages"].is_array());
 
     runtime.shutdown().await;
     provider.shutdown().await;

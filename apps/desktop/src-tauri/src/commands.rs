@@ -75,6 +75,21 @@ pub async fn list_projects(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<Proj
     state.inner().list_projects().await
 }
 
+/// Rename the active session; resolves with the refreshed workspace snapshot.
+#[tauri::command]
+pub async fn rename_session(
+    state: State<'_, Arc<AppRuntime>>,
+    title: String,
+) -> Result<WorkspaceSnapshot, String> {
+    state.inner().rename_session(&title).await
+}
+
+/// Export the active session as pretty-printed JSON (metadata + messages/parts).
+#[tauri::command]
+pub async fn export_session_json(state: State<'_, Arc<AppRuntime>>) -> Result<String, String> {
+    state.inner().export_session_json().await
+}
+
 /// Home overview: used projects plus recent top-level sessions across workspaces.
 #[tauri::command]
 pub async fn get_home_overview(state: State<'_, Arc<AppRuntime>>) -> Result<HomeOverview, String> {

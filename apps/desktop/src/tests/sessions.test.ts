@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionDto } from '../contract';
 import {
+  SESSION_TITLE_MAX_CHARS,
   adjacentSessionId,
   filterSessionRows,
   layoutSessions,
   sessionTitle,
   sortSessionsNewestFirst,
   upsertSession,
+  validateSessionTitle,
 } from '../lib/sessions';
 import { CHILD_SESSION_ID, SESSION_ID, SESSION_ID_2, session } from './fixtures';
 
@@ -227,5 +229,35 @@ describe('adjacentSessionId (Alt+Up / Alt+Down)', () => {
   it('returns null for an empty workspace or one with only children', () => {
     expect(adjacentSessionId([], 'x', 'next')).toBeNull();
     expect(adjacentSessionId([make('child', 5, 'missing-parent')], null, 'next')).toBeNull();
+  });
+});
+
+describe('validateSessionTitle (rename dialog)', () => {
+  it('accepts a trimmed non-empty title under the limit', () => {
+    expect(validateSessionTitle('Fix the flaky auth tests')).toBeNull();
+    expect(validateSessionTitle('  Harden the AgentRunner step counter  ')).toBeNull();
+    expect(validateSessionTitle('é'.repeat(SESSION_TITLE_MAX_CHARS))).toBeNull();
+    expect(SESSION_TITLE_MAX_CHARS).toBe(120);
+  });
+
+  it('rejects empty and whitespace-only titles', () => {
+    expect(validateSessionTitle('')).toBe('Session title cannot be empty.');
+    expect(validateSessionTitle('   \t ')).toBe('Session title cannot be empty.');
+  });
+
+  it('rejects titles longer than 120 characters (code points, not UTF-16 units)', () => {
+    expect(validateSessionTitle('x'.repeat(SESSION_TITLE_MAX_CHARS + 1))).toBe(
+      'Session title must be 120 characters or fewer.',
+    );
+    // 120 emoji are 240 UTF-16 units but 120 code points → accepted.
+    expect(validateSessionTitle('😀'.repeat(SESSION_TITLE_MAX_CHARS))).toBeNull();
+    expect(validateSessionTitle('😀'.repeat(SESSION_TITLE_MAX_CHARS + 1))).toBe(
+      'Session title must be 120 characters or fewer.',
+    );
+    // Whitespace around an over-long title does not count toward the limit
+    // once trimmed: 121 chars of content still fails after trimming.
+    expect(validateSessionTitle(`  ${'a'.repeat(SESSION_TITLE_MAX_CHARS + 1)}  `)).toBe(
+      'Session title must be 120 characters or fewer.',
+    );
   });
 });

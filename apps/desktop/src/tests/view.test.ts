@@ -185,6 +185,12 @@ describe('shortcutHints', () => {
       newSession: '⌘T',
       settings: '⌘,',
       projectSwitch: '⇧⌘O',
+      openProject: '⌘O',
+      palette: '⌘K',
+      paletteAlt: '⇧⌘P',
+      previousSession: '⌥↑',
+      nextSession: '⌥↓',
+      rename: '⌃R',
     });
     expect(shortcutHints(false)).toEqual({
       home: 'Ctrl+B',
@@ -192,6 +198,12 @@ describe('shortcutHints', () => {
       newSession: 'Ctrl+T',
       settings: 'Ctrl+,',
       projectSwitch: 'Ctrl+Shift+O',
+      openProject: 'Ctrl+O',
+      palette: 'Ctrl+K',
+      paletteAlt: 'Ctrl+Shift+P',
+      previousSession: 'Alt+↑',
+      nextSession: 'Alt+↓',
+      rename: 'Ctrl+R',
     });
   });
 });

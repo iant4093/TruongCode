@@ -29,8 +29,20 @@ export interface ShortcutHints {
   newSession: string;
   /** mod+, — Settings. */
   settings: string;
-  /** mod+shift+o / mod+o — recent-project switcher. */
+  /** mod+shift+o — recent-project switcher. */
   projectSwitch: string;
+  /** mod+o — open the recent-project switcher / folder dialog. */
+  openProject: string;
+  /** mod+k — command palette. */
+  palette: string;
+  /** mod+shift+p — command palette (second chord). */
+  paletteAlt: string;
+  /** alt+up — previous top-level session in this workspace. */
+  previousSession: string;
+  /** alt+down — next top-level session in this workspace. */
+  nextSession: string;
+  /** Ctrl+R (Ctrl on every platform) — rename the current session. */
+  rename: string;
 }
 
 /**
@@ -46,6 +58,12 @@ export function shortcutHints(isMac: boolean): ShortcutHints {
       newSession: '⌘T',
       settings: '⌘,',
       projectSwitch: '⇧⌘O',
+      openProject: '⌘O',
+      palette: '⌘K',
+      paletteAlt: '⇧⌘P',
+      previousSession: '⌥↑',
+      nextSession: '⌥↓',
+      rename: '⌃R',
     };
   }
   return {
@@ -54,6 +72,12 @@ export function shortcutHints(isMac: boolean): ShortcutHints {
     newSession: 'Ctrl+T',
     settings: 'Ctrl+,',
     projectSwitch: 'Ctrl+Shift+O',
+    openProject: 'Ctrl+O',
+    palette: 'Ctrl+K',
+    paletteAlt: 'Ctrl+Shift+P',
+    previousSession: 'Alt+↑',
+    nextSession: 'Alt+↓',
+    rename: 'Ctrl+R',
   };
 }
 

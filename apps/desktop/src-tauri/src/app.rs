@@ -64,7 +64,7 @@ use uuid::Uuid;
 use crate::bridge::{spawn_event_bridge, BridgeHandle, EventSink};
 use crate::dto::{
     project_name, ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto, MessageDto,
-    ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto, UndoResult,
+    ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto, SessionExport, UndoResult,
     WorkspaceSnapshot,
 };
 use crate::setup::{
@@ -87,6 +87,9 @@ const TURN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum number of recent top-level sessions returned by `home_overview`.
 pub const HOME_SESSION_LIMIT: usize = 200;
+
+/// Maximum length (Unicode scalar values) accepted by `rename_session`.
+pub const SESSION_TITLE_MAX_CHARS: usize = 120;
 
 /// Options used to build (and rebuild) the in-process runtime.
 ///
@@ -625,6 +628,76 @@ impl AppRuntime {
             model_id: runtime.model.id.clone(),
             mode: session.mode,
         })
+    }
+
+    /// Rename the active session.
+    ///
+    /// The title is trimmed; it must be non-empty and at most
+    /// [`SESSION_TITLE_MAX_CHARS`] characters. The update goes through the same
+    /// repository title machinery the UI already uses (bumping `updated_at`),
+    /// then returns a refreshed [`WorkspaceSnapshot`] so the sidebar, top-bar
+    /// breadcrumb and Home overview can all update from one payload. Model,
+    /// mode, messages and the running turn are untouched.
+    pub async fn rename_session(&self, title: &str) -> Result<WorkspaceSnapshot, String> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err("Session title cannot be empty.".to_owned());
+        }
+        if title.chars().count() > SESSION_TITLE_MAX_CHARS {
+            return Err(format!(
+                "Session title must be {SESSION_TITLE_MAX_CHARS} characters or fewer."
+            ));
+        }
+        let session = {
+            let state = self.inner.lock().await;
+            state.session.clone()
+        }
+        .ok_or_else(|| "Start a conversation before renaming.".to_owned())?;
+        let runtime = self.require_runtime().await?;
+        runtime
+            .repository
+            .update_session_title(session.id, title)
+            .map_err(|error| format!("failed to rename session `{}`: {error}", session.id))?;
+        let updated = runtime
+            .repository
+            .get_session(session.id)
+            .map_err(|error| format!("failed to load session `{}`: {error}", session.id))?
+            .ok_or_else(|| format!("session `{}` was not found", session.id))?;
+        {
+            let mut state = self.inner.lock().await;
+            state.session = Some(updated);
+        }
+        self.snapshot().await
+    }
+
+    /// Export the active session as pretty-printed, deterministic JSON:
+    /// session metadata, normalized workspace path and every stored message
+    /// with its parts (reusing the transcript DTOs). No wall-clock
+    /// `exported_at` is added, so exporting an unchanged session twice yields
+    /// byte-identical JSON.
+    pub async fn export_session_json(&self) -> Result<String, String> {
+        let session = {
+            let state = self.inner.lock().await;
+            state.session.clone()
+        }
+        .ok_or_else(|| "Start a conversation before exporting.".to_owned())?;
+        let runtime = self.require_runtime().await?;
+        let messages = runtime
+            .repository
+            .load_messages(session.id)
+            .map_err(|error| {
+                format!(
+                    "failed to load messages for session `{}`: {error}",
+                    session.id
+                )
+            })?;
+        let export = SessionExport {
+            session: SessionDto::from(&session),
+            workspace_path: runtime.workspace_key.clone(),
+            messages: messages.iter().map(MessageDto::from).collect(),
+        };
+        serde_json::to_string_pretty(&export)
+            .map_err(|error| format!("failed to serialize session export: {error}"))
     }
 
     /// Rebuild the runtime for another catalog model, keeping the workspace,

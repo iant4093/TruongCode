@@ -23,6 +23,7 @@ import type { AgentMode, ComposerCommand, ModelDto } from '../contract';
 import {
   COMPOSER_PLACEHOLDER,
   MAX_COMPOSER_ITEMS,
+  MAX_SLASH_ITEMS,
   applyMention,
   detectComposerTrigger,
   filterCommands,
@@ -111,12 +112,17 @@ function ComposerImpl({
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
   const listId = useId();
   const appliedSignal = useRef(-1);
   const pendingCaret = useRef<number | null>(null);
   const [caret, setCaret] = useState(value.length);
   const [dismissed, setDismissed] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
+  // Height budget for the popup: at most 420px, but never taller than the space
+  // above the composer in the current viewport (e.g. 940×640 empty state), so
+  // a 13-row slash list scrolls inside the popup instead of clipping off-screen.
+  const [popupMaxHeight, setPopupMaxHeight] = useState(420);
   const modelChoices = useMemo(() => modelOptions(models, modelId), [models, modelId]);
   const projectName = workspaceBasename(workspacePath);
 
@@ -128,7 +134,7 @@ function ComposerImpl({
   const items = useMemo<PopupItem[]>(() => {
     if (trigger === null) return [];
     if (trigger.kind === 'slash') {
-      return filterCommands(commands, trigger.query, MAX_COMPOSER_ITEMS).map((command) => ({
+      return filterCommands(commands, trigger.query, MAX_SLASH_ITEMS).map((command) => ({
         kind: 'command' as const,
         command,
       }));
@@ -143,6 +149,17 @@ function ComposerImpl({
   const itemSignature = `${triggerKind ?? ''}:${trigger?.query ?? ''}:${items.length}`;
   const popupOpen = trigger !== null && items.length > 0;
   const active = items.length === 0 ? 0 : Math.min(Math.max(activeIndex, 0), items.length - 1);
+
+  useLayoutEffect(() => {
+    if (!popupOpen) return;
+    const place = () => {
+      const top = wrapRef.current?.getBoundingClientRect().top ?? window.innerHeight;
+      setPopupMaxHeight(Math.max(160, Math.min(420, Math.round(top - 16))));
+    };
+    place();
+    window.addEventListener('resize', place);
+    return () => window.removeEventListener('resize', place);
+  }, [popupOpen, items.length]);
 
   // Highlight the first match for every new query / result set.
   useEffect(() => {
@@ -306,12 +323,13 @@ function ComposerImpl({
   }
 
   return (
-    <div className="composer-wrap">
+    <div className="composer-wrap" ref={wrapRef}>
       {popupOpen && (
         <div
           ref={popupRef}
           id={listId}
           className="composer-popup"
+          style={{ maxHeight: popupMaxHeight }}
           role="listbox"
           aria-label={trigger?.kind === 'slash' ? 'Slash commands' : 'Workspace files'}
           onMouseDown={(event) => event.preventDefault()}
