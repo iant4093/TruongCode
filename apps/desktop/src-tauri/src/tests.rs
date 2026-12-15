@@ -1,0 +1,1735 @@
+//! End-to-end tests for the desktop host: a real [`AppRuntime`] built on the
+//! shared `opencode-tui` runtime, a scripted loopback Anthropic SSE provider,
+//! and an in-memory [`RecordingSink`] standing in for the Tauri event emitter.
+//!
+//! No network, no API keys and no external processes: the provider is a local
+//! `TcpListener` replaying hand-written SSE frames, and every test uses its
+//! own `tempfile::TempDir` for workspace/config/auth/state roots.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use opencode_core::event::{AgentEvent, TurnStopReason};
+use opencode_core::mode::AgentMode;
+use opencode_core::permission::PermissionAction;
+use opencode_core::permission::PermissionDecision;
+use opencode_integrations::config::ConfigPaths;
+use serde_json::{json, Value};
+use tauri::ipc::{CallbackFn, InvokeBody};
+use tauri::test::{
+    get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY,
+};
+use tauri::webview::InvokeRequest;
+use tauri::{Listener, Manager, WebviewWindow, WebviewWindowBuilder};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use uuid::Uuid;
+
+use crate::app::{AppRuntime, DesktopOptions};
+use crate::bridge::test_support::{wait_for_event, RecordingSink};
+use crate::bridge::{EventSink, TauriEventSink};
+use crate::dto::WorkspaceSnapshot;
+
+/// Provider env var name used by the test catalog; unique so the host
+/// environment cannot accidentally supply a key.
+const TEST_API_KEY_ENV: &str = "TRUONGCODE_DESKTOP_TEST_API_KEY";
+const TEST_MODEL: &str = "test-model";
+const CHEAP_MODEL: &str = "cheap-model";
+const EVENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+// ---------------------------------------------------------------------------
+// Scripted loopback Anthropic provider
+// ---------------------------------------------------------------------------
+
+fn sse(event: &str, data: Value) -> String {
+    format!("event: {event}\ndata: {data}\n\n")
+}
+
+fn message_start() -> String {
+    sse(
+        "message_start",
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_desktop_test",
+                "type": "message",
+                "role": "assistant",
+                "model": TEST_MODEL,
+                "content": [],
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {
+                    "input_tokens": 25,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 1,
+                },
+            },
+        }),
+    )
+}
+
+fn message_delta(stop_reason: &str, output_tokens: u32) -> String {
+    sse(
+        "message_delta",
+        json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": stop_reason, "stop_sequence": null},
+            "usage": {"output_tokens": output_tokens},
+        }),
+    )
+}
+
+fn message_stop() -> String {
+    sse("message_stop", json!({"type": "message_stop"}))
+}
+
+/// One assistant text turn: `text_delta` frames followed by `end_turn`.
+fn text_turn(text: &str) -> Vec<String> {
+    let midpoint = text.len().saturating_div(2);
+    let (first, second) = text.split_at(midpoint);
+    vec![
+        message_start(),
+        sse(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""},
+            }),
+        ),
+        sse(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": first},
+            }),
+        ),
+        sse(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": second},
+            }),
+        ),
+        sse(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ),
+        message_delta("end_turn", 15),
+        message_stop(),
+    ]
+}
+
+/// One assistant tool-use turn calling the built-in `write` tool.
+fn write_tool_turn(path: &str, content: &str) -> Vec<String> {
+    let arguments =
+        serde_json::to_string(&json!({"path": path, "content": content})).expect("tool args");
+    vec![
+        message_start(),
+        sse(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_desktop_write",
+                    "name": "write",
+                    "input": {},
+                },
+            }),
+        ),
+        sse(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": arguments},
+            }),
+        ),
+        sse(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ),
+        message_delta("tool_use", 22),
+        message_stop(),
+    ]
+}
+
+/// One scripted provider response.
+struct ScriptedTurn {
+    frames: Vec<String>,
+    delay: Duration,
+}
+
+impl ScriptedTurn {
+    fn new(frames: Vec<String>) -> Self {
+        Self {
+            frames,
+            delay: Duration::ZERO,
+        }
+    }
+
+    fn delayed(frames: Vec<String>, delay: Duration) -> Self {
+        Self { frames, delay }
+    }
+}
+
+/// Loopback Anthropic-compatible SSE provider consuming [`ScriptedTurn`]s in
+/// order. Requests whose body carries the detached-titling system prompt are
+/// answered immediately with a mock title and never consume a scripted turn.
+struct MockProvider {
+    base_url: String,
+    requests: Arc<Mutex<Vec<String>>>,
+    task: JoinHandle<()>,
+}
+
+impl MockProvider {
+    async fn start(turns: Vec<ScriptedTurn>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock provider listener");
+        let address = listener.local_addr().expect("mock provider address");
+        let turns = Arc::new(Mutex::new(VecDeque::from(turns)));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let task = tokio::spawn(accept_connections(listener, turns, Arc::clone(&requests)));
+        Self {
+            base_url: format!("http://{address}"),
+            requests,
+            task,
+        }
+    }
+
+    fn request_count(&self) -> usize {
+        match self.requests.lock() {
+            Ok(guard) => guard.len(),
+            Err(poisoned) => poisoned.into_inner().len(),
+        }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        match self.requests.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    async fn shutdown(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+async fn accept_connections(
+    listener: TcpListener,
+    turns: Arc<Mutex<VecDeque<ScriptedTurn>>>,
+    requests: Arc<Mutex<Vec<String>>>,
+) {
+    loop {
+        let Ok((stream, _peer)) = listener.accept().await else {
+            break;
+        };
+        let turns = Arc::clone(&turns);
+        let requests = Arc::clone(&requests);
+        tokio::spawn(async move {
+            let _ = serve_connection(stream, turns, requests).await;
+        });
+    }
+}
+
+async fn serve_connection(
+    mut stream: TcpStream,
+    turns: Arc<Mutex<VecDeque<ScriptedTurn>>>,
+    requests: Arc<Mutex<Vec<String>>>,
+) -> std::io::Result<()> {
+    let Some(body) = read_request(&mut stream).await? else {
+        return Ok(());
+    };
+    if let Ok(mut guard) = requests.lock() {
+        guard.push(body.clone());
+    }
+    let turn = if body.contains("You create short titles") {
+        Some(ScriptedTurn::new(text_turn("Mock session title")))
+    } else {
+        match turns.lock() {
+            Ok(mut queue) => queue.pop_front(),
+            Err(poisoned) => poisoned.into_inner().pop_front(),
+        }
+    };
+    let Some(turn) = turn else {
+        let payload = json!({
+            "type": "error",
+            "error": {"type": "test_error", "message": "mock provider exhausted"},
+        })
+        .to_string();
+        let head = format!(
+            "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(payload.as_bytes()).await?;
+        stream.flush().await?;
+        let _ = stream.shutdown().await;
+        return Ok(());
+    };
+    if !turn.delay.is_zero() {
+        tokio::time::sleep(turn.delay).await;
+    }
+    let payload = turn.frames.concat();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(payload.as_bytes()).await?;
+    stream.flush().await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<String>> {
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut scratch = [0u8; 4096];
+    let header_end = loop {
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+        if buffer.len() > 512 * 1024 {
+            return Ok(None);
+        }
+        let read = stream.read(&mut scratch).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        buffer.extend_from_slice(&scratch[..read]);
+    };
+    let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let content_length: usize = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("content-length") {
+                value.trim().parse().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let mut body = buffer[header_end..].to_vec();
+    while body.len() < content_length {
+        let read = stream.read(&mut scratch).await?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&scratch[..read]);
+    }
+    body.truncate(content_length);
+    Ok(Some(String::from_utf8_lossy(&body).into_owned()))
+}
+
+// ---------------------------------------------------------------------------
+// Temporary workspace + auth/config fixture
+// ---------------------------------------------------------------------------
+
+struct WorkspaceFixture {
+    _root: TempDir,
+    workspace: PathBuf,
+    paths: ConfigPaths,
+    state_root: PathBuf,
+}
+
+impl WorkspaceFixture {
+    fn new(base_url: &str) -> Self {
+        Self::build(base_url, true)
+    }
+
+    fn without_auth(base_url: &str) -> Self {
+        Self::build(base_url, false)
+    }
+
+    fn build(base_url: &str, seed_auth: bool) -> Self {
+        let root = TempDir::new().expect("create temp root");
+        let workspace = root.path().join("workspace");
+        let config_home = root.path().join("config-home");
+        let data_home = root.path().join("data-home");
+        let state_root = root.path().join("state-home");
+        for dir in [&workspace, &config_home, &data_home, &state_root] {
+            std::fs::create_dir_all(dir).expect("create temp directory");
+        }
+        let models_path = root.path().join("models.toml");
+        write_models(&models_path, base_url);
+        write_project_config(&workspace);
+        let paths = ConfigPaths::from_roots(&config_home, &data_home, &workspace)
+            .with_model_catalog(&models_path);
+        let fixture = Self {
+            _root: root,
+            workspace,
+            paths,
+            state_root,
+        };
+        if seed_auth {
+            fixture.seed_auth();
+        }
+        fixture
+    }
+
+    fn seed_auth(&self) {
+        self.paths
+            .auth_store()
+            .save_api_key("anthropic", "desktop-test-key")
+            .expect("seed temp auth.toml");
+    }
+
+    fn options(&self) -> DesktopOptions {
+        DesktopOptions::for_workspace(&self.workspace)
+            .with_paths(self.paths.clone())
+            .with_state_root(&self.state_root)
+    }
+
+    fn add_workspace(&self, name: &str) -> PathBuf {
+        let workspace = self
+            .workspace
+            .parent()
+            .expect("workspace has a parent")
+            .join(name);
+        std::fs::create_dir_all(&workspace).expect("create second workspace");
+        write_project_config(&workspace);
+        workspace
+    }
+
+    fn write_workspace_file(&self, name: &str, content: &str) {
+        std::fs::write(self.workspace.join(name), content).expect("write workspace file");
+    }
+
+    fn read_workspace_file(&self, name: &str) -> String {
+        std::fs::read_to_string(self.workspace.join(name)).expect("read workspace file")
+    }
+}
+
+fn write_models(path: &Path, base_url: &str) {
+    let base = base_url.trim_end_matches('/');
+    let catalog = format!(
+        "[[providers]]\n\
+         id = \"anthropic\"\n\
+         kind = \"anthropic\"\n\
+         base_url = \"{base}\"\n\
+         api_key_env = \"{TEST_API_KEY_ENV}\"\n\n\
+         [[models]]\n\
+         id = \"{TEST_MODEL}\"\n\
+         provider = \"anthropic\"\n\
+         context_window = 200000\n\
+         max_output = 16384\n\
+         supports_thinking = false\n\
+         supports_caching = false\n\
+         input_cost_per_mtok = 1.0\n\
+         output_cost_per_mtok = 2.0\n\n\
+         [[models]]\n\
+         id = \"{CHEAP_MODEL}\"\n\
+         provider = \"anthropic\"\n\
+         context_window = 100000\n\
+         max_output = 8192\n\
+         supports_thinking = false\n\
+         supports_caching = false\n\
+         input_cost_per_mtok = 0.5\n\
+         output_cost_per_mtok = 1.0\n"
+    );
+    std::fs::write(path, catalog).expect("write models.toml");
+}
+
+fn write_project_config(workspace: &Path) {
+    let config = format!(
+        "default_model = \"{TEST_MODEL}\"\n\n\
+         [agents.build]\n\
+         model = \"{TEST_MODEL}\"\n\n\
+         [agents.plan]\n\
+         model = \"{TEST_MODEL}\"\n\n\
+         [agents.explore]\n\
+         model = \"{CHEAP_MODEL}\"\n"
+    );
+    std::fs::write(workspace.join("opencode.toml"), config).expect("write opencode.toml");
+}
+
+// ---------------------------------------------------------------------------
+// Runtime helpers
+// ---------------------------------------------------------------------------
+
+async fn start_runtime(fixture: &WorkspaceFixture) -> (AppRuntime, Arc<RecordingSink>) {
+    let sink = Arc::new(RecordingSink::new());
+    let event_sink: Arc<dyn EventSink> = sink.clone();
+    let runtime = AppRuntime::start(fixture.options(), event_sink).await;
+    (runtime, sink)
+}
+
+async fn wait_for_requests(provider: &MockProvider, count: usize, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if provider.request_count() >= count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "mock provider did not receive {count} request(s)"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_until_idle(runtime: &AppRuntime, timeout: Duration) -> WorkspaceSnapshot {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let snapshot = runtime.bootstrap().await.expect("bootstrap while waiting");
+        if !snapshot.busy {
+            return snapshot;
+        }
+        assert!(Instant::now() < deadline, "runtime stayed busy");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_turn_finished(
+    sink: &RecordingSink,
+    session_id: Uuid,
+    timeout: Duration,
+) -> AgentEvent {
+    wait_for_event(
+        sink,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::TurnFinished { session_id: id, .. } if *id == session_id
+            )
+        },
+        timeout,
+    )
+    .await
+    .expect("turn_finished event")
+}
+
+fn event_index(events: &[AgentEvent], predicate: impl Fn(&AgentEvent) -> bool) -> Option<usize> {
+    events.iter().position(predicate)
+}
+
+// ---------------------------------------------------------------------------
+// Startup resilience
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_api_key_is_a_clean_startup_error_that_bootstrap_can_retry() {
+    let fixture = WorkspaceFixture::without_auth("http://127.0.0.1:9");
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let error = runtime
+        .bootstrap()
+        .await
+        .expect_err("missing API key must surface as a clean error");
+    assert!(
+        error.contains("TruongCode could not start its local runtime"),
+        "error names the startup step: {error}"
+    );
+    assert!(
+        error.contains("no API key found for provider `anthropic`"),
+        "error explains the missing key: {error}"
+    );
+    assert!(
+        error.contains(TEST_API_KEY_ENV),
+        "error names the env var to set: {error}"
+    );
+    assert!(
+        error.contains("auth set anthropic"),
+        "error offers the CLI auth command: {error}"
+    );
+
+    // Every other command reports the same clean error instead of panicking.
+    let sessions_error = runtime
+        .list_sessions()
+        .await
+        .expect_err("no runtime to list sessions from");
+    assert!(sessions_error.contains("no API key"), "{sessions_error}");
+    let prompt_error = runtime
+        .send_prompt("hello")
+        .await
+        .expect_err("no runtime to run a prompt");
+    assert!(prompt_error.contains("no API key"), "{prompt_error}");
+
+    // Fixing auth and calling bootstrap again recovers without a restart.
+    fixture.seed_auth();
+    let snapshot = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap recovers after auth is fixed");
+    assert_eq!(snapshot.model_id, TEST_MODEL);
+    assert_eq!(snapshot.mode, AgentMode::Build);
+    assert!(snapshot.session.is_none());
+    assert!(snapshot.sessions.is_empty());
+    assert!(snapshot.messages.is_empty());
+    assert_eq!(snapshot.models.len(), 2);
+    assert!(
+        snapshot.workspace_path.ends_with("/workspace"),
+        "normalized workspace path: {}",
+        snapshot.workspace_path
+    );
+    assert!(snapshot.warnings.is_empty());
+    assert!(
+        sink.events().is_empty(),
+        "no agent events are emitted by startup"
+    );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_startup_workspace_is_reported_cleanly() {
+    let fixture = WorkspaceFixture::new("http://127.0.0.1:9");
+    let missing = fixture
+        .workspace
+        .parent()
+        .expect("workspace parent")
+        .join("does-not-exist");
+    let options = DesktopOptions::for_workspace(&missing)
+        .with_paths(fixture.paths.clone())
+        .with_state_root(&fixture.state_root);
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let runtime = AppRuntime::start(options, sink).await;
+
+    let error = runtime
+        .bootstrap()
+        .await
+        .expect_err("a missing workspace is a clean startup error");
+    assert!(
+        error.contains("cannot resolve the workspace directory"),
+        "{error}"
+    );
+    runtime.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Event bridge + full turn
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_prompt_streams_agent_events_and_completes_a_turn() {
+    let provider =
+        MockProvider::start(vec![ScriptedTurn::new(text_turn("Hello from the runtime"))]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let initial = runtime.bootstrap().await.expect("initial bootstrap");
+    assert_eq!(initial.mode, AgentMode::Build);
+    assert_eq!(initial.model_id, TEST_MODEL);
+    assert!(initial.session.is_none());
+
+    let accepted = runtime
+        .send_prompt("say hello")
+        .await
+        .expect("prompt accepted");
+    let session_id = accepted.session_id;
+
+    let created = wait_for_event(
+        &sink,
+        |event| matches!(event, AgentEvent::SessionCreated { .. }),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("session_created event forwarded");
+    match created {
+        AgentEvent::SessionCreated {
+            session_id: id,
+            model_id,
+            mode,
+            parent_id,
+            workspace_path,
+            ..
+        } => {
+            assert_eq!(id, session_id);
+            assert_eq!(model_id, TEST_MODEL);
+            assert_eq!(mode, AgentMode::Build);
+            assert_eq!(parent_id, None);
+            assert!(
+                workspace_path.ends_with("/workspace"),
+                "workspace_path: {workspace_path}"
+            );
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    let finished = wait_for_turn_finished(&sink, session_id, EVENT_TIMEOUT).await;
+    match finished {
+        AgentEvent::TurnFinished { steps, reason, .. } => {
+            assert_eq!(steps, 1);
+            assert_eq!(reason, TurnStopReason::Completed);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // Detached titling runs after the turn; its SessionUpdated event is also
+    // forwarded through the bridge.
+    let updated = wait_for_event(
+        &sink,
+        |event| matches!(event, AgentEvent::SessionUpdated { title: Some(_), .. }),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("session_updated event forwarded");
+    match updated {
+        AgentEvent::SessionUpdated { title, .. } => {
+            assert_eq!(title.as_deref(), Some("Mock session title"));
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(!snapshot.busy);
+    assert_eq!(snapshot.session.as_ref().map(|s| s.id), Some(session_id));
+    let sessions = runtime.list_sessions().await.expect("list sessions");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, session_id);
+    assert_eq!(sessions[0].model_id, TEST_MODEL);
+    assert_eq!(sessions[0].mode, AgentMode::Build);
+    assert_eq!(sessions[0].title, "Mock session title");
+    assert!(sessions[0].parent_id.is_none());
+    assert!(sessions[0].created_at > 0);
+    assert!(sessions[0].updated_at >= sessions[0].created_at);
+
+    // Transcript round-trips through the DTOs in display order.
+    let user_message = snapshot
+        .messages
+        .iter()
+        .find(|message| message.role == opencode_core::message::Role::User)
+        .expect("user message in transcript");
+    assert_eq!(
+        user_message.parts,
+        vec![opencode_core::message::MessagePart::text("say hello")]
+    );
+    let assistant_text: String = snapshot
+        .messages
+        .iter()
+        .filter(|message| message.role == opencode_core::message::Role::Assistant)
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            opencode_core::message::MessagePart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assistant_text, "Hello from the runtime");
+
+    let events = sink.events();
+    let text_index = event_index(&events, |event| {
+        matches!(
+            event,
+            AgentEvent::TextDelta { delta, .. } if delta.contains("Hello")
+        )
+    })
+    .expect("text_delta forwarded");
+    let step_index = event_index(&events, |event| {
+        matches!(event, AgentEvent::StepFinished { step: 1, .. })
+    })
+    .expect("step_finished forwarded");
+    let finish_index = event_index(&events, |event| {
+        matches!(
+            event,
+            AgentEvent::TurnFinished {
+                reason: TurnStopReason::Completed,
+                ..
+            }
+        )
+    })
+    .expect("turn_finished forwarded");
+    assert!(text_index < step_index);
+    assert!(step_index < finish_index);
+    let concatenated: String = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::TextDelta { delta, .. } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(concatenated, "Hello from the runtime");
+    match &events[step_index] {
+        AgentEvent::StepFinished {
+            model_id,
+            usage,
+            cost_usd,
+            ..
+        } => {
+            assert_eq!(model_id, TEST_MODEL);
+            assert_eq!(usage.input_tokens, 25);
+            assert_eq!(usage.output_tokens, 15);
+            assert!(*cost_usd > 0.0, "cost should be computed by the runtime");
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // The provider saw exactly two requests: the turn plus the detached title
+    // call; both carry the configured API key.
+    assert_eq!(provider.request_count(), 2);
+    for body in provider.requests() {
+        assert!(body.contains("say hello") || body.contains("You create short titles"));
+    }
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_prompt_is_refused_while_a_turn_is_running() {
+    let provider = MockProvider::start(vec![ScriptedTurn::delayed(
+        text_turn("slow reply"),
+        Duration::from_millis(400),
+    )])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let accepted = runtime.send_prompt("first").await.expect("first prompt");
+    let refused = runtime
+        .send_prompt("second")
+        .await
+        .expect_err("concurrent prompt must be refused");
+    assert!(
+        refused.contains("a turn is already running"),
+        "clear busy error: {refused}"
+    );
+    // Empty prompts are also rejected cleanly (after the busy check).
+    let finished = wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    let empty = runtime
+        .send_prompt("   \n\t ")
+        .await
+        .expect_err("empty prompt must be refused");
+    assert!(empty.contains("prompt cannot be empty"), "{empty}");
+    // Only one user message was persisted for the refused second prompt.
+    let snapshot = runtime.bootstrap().await.expect("bootstrap");
+    let user_messages = snapshot
+        .messages
+        .iter()
+        .filter(|message| message.role == opencode_core::message::Role::User)
+        .count();
+    assert_eq!(user_messages, 1);
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Permissions
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_prompt_can_be_answered_through_reply_permission() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("note.txt", "after\n")),
+        ScriptedTurn::new(text_turn("Done editing.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let accepted = runtime
+        .send_prompt("please write note.txt")
+        .await
+        .expect("prompt accepted");
+    let session_id = accepted.session_id;
+
+    let requested = wait_for_event(
+        &sink,
+        |event| matches!(event, AgentEvent::PermissionRequested { .. }),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("permission_requested event forwarded");
+    let request = match requested {
+        AgentEvent::PermissionRequested { request } => request,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    assert_eq!(request.session_id, session_id);
+    assert_eq!(request.action, PermissionAction::Edit);
+    assert!(
+        request.target.ends_with("note.txt"),
+        "target: {}",
+        request.target
+    );
+    assert!(
+        !fixture.workspace.join("note.txt").exists(),
+        "the write tool must not run before the permission answer"
+    );
+
+    let delivered = runtime
+        .reply_permission(&request.id.to_string(), PermissionDecision::Allow)
+        .await
+        .expect("reply accepted");
+    assert!(delivered, "decision was delivered to the waiting request");
+
+    let finished = wait_for_turn_finished(&sink, session_id, EVENT_TIMEOUT).await;
+    match finished {
+        AgentEvent::TurnFinished { steps, reason, .. } => {
+            assert_eq!(steps, 2, "tool step + final answer step");
+            assert_eq!(reason, TurnStopReason::Completed);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    assert_eq!(fixture.read_workspace_file("note.txt"), "after\n");
+
+    let events = sink.events();
+    let requested_index = event_index(&events, |event| {
+        matches!(event, AgentEvent::PermissionRequested { .. })
+    })
+    .expect("permission_requested recorded");
+    let resolved_index = event_index(&events, |event| {
+        matches!(
+            event,
+            AgentEvent::PermissionResolved {
+                decision: PermissionDecision::Allow,
+                ..
+            }
+        )
+    })
+    .expect("permission_resolved recorded");
+    let completed_index = event_index(&events, |event| {
+        matches!(
+            event,
+            AgentEvent::ToolCallCompleted { name, is_error, .. } if name == "write" && !is_error
+        )
+    })
+    .expect("tool_call_completed for write recorded");
+    assert!(requested_index < resolved_index);
+    assert!(resolved_index < completed_index);
+    let tool_started = event_index(&events, |event| {
+        matches!(
+            event,
+            AgentEvent::ToolCallStarted { name, .. } if name == "write"
+        )
+    })
+    .expect("tool_call_started for write recorded");
+    // The runner announces every tool call up front, then the tool asks for
+    // permission before mutating anything.
+    assert!(tool_started < requested_index);
+
+    // Duplicate answers and unknown ids are reported as `false`; malformed ids
+    // produce a clean error rather than a panic.
+    let duplicate = runtime
+        .reply_permission(&request.id.to_string(), PermissionDecision::Deny)
+        .await
+        .expect("duplicate reply is not an error");
+    assert!(
+        !duplicate,
+        "an already resolved request cannot be answered again"
+    );
+    let unknown = runtime
+        .reply_permission(&Uuid::new_v4().to_string(), PermissionDecision::Allow)
+        .await
+        .expect("unknown id is not a protocol error");
+    assert!(!unknown);
+    let malformed = runtime
+        .reply_permission("not-a-uuid", PermissionDecision::Allow)
+        .await
+        .expect_err("malformed id is a clean JS error");
+    assert!(
+        malformed.contains("invalid permission request id"),
+        "{malformed}"
+    );
+
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(!snapshot.busy);
+    assert_eq!(snapshot.session.as_ref().map(|s| s.id), Some(session_id));
+    let assistant_text: String = snapshot
+        .messages
+        .iter()
+        .filter(|message| message.role == opencode_core::message::Role::Assistant)
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            opencode_core::message::MessagePart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assistant_text, "Done editing.");
+    let tool_calls = snapshot
+        .messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .filter(|part| matches!(part, opencode_core::message::MessagePart::ToolCall { .. }))
+        .count();
+    assert_eq!(tool_calls, 1);
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Cancellation
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_turn_interrupts_the_active_turn_and_the_next_prompt_still_runs() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::delayed(text_turn("never delivered"), Duration::from_secs(2)),
+        ScriptedTurn::new(text_turn("after cancel")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    // Create the session up front so undo can be exercised while busy.
+    let session = runtime.new_session().await.expect("new session");
+    let accepted = runtime
+        .send_prompt("cancel me")
+        .await
+        .expect("prompt accepted");
+    assert_eq!(accepted.session_id, session.session.id);
+    wait_for_requests(&provider, 1, EVENT_TIMEOUT).await;
+
+    // Undo is refused while the turn is running.
+    let undo_error = runtime
+        .undo_snapshot(None)
+        .await
+        .expect_err("undo while busy is refused");
+    assert!(
+        undo_error.contains("cannot undo while a turn is running"),
+        "{undo_error}"
+    );
+
+    let signalled = runtime.cancel_turn().await.expect("cancel accepted");
+    assert!(signalled, "an active turn was signalled");
+
+    let finished = wait_for_turn_finished(&sink, session.session.id, EVENT_TIMEOUT).await;
+    match finished {
+        AgentEvent::TurnFinished { steps, reason, .. } => {
+            assert_eq!(reason, TurnStopReason::Cancelled);
+            assert!(steps <= 1, "cancellation happened before completion");
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(!idle.busy);
+    let second_cancel = runtime.cancel_turn().await.expect("idle cancel accepted");
+    assert!(!second_cancel, "no turn was running anymore");
+
+    // The cancelled runner has a spent token; the next prompt rebuilds it.
+    runtime
+        .send_prompt("try again")
+        .await
+        .expect("follow-up prompt accepted");
+    let completed = wait_for_event(
+        &sink,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::TurnFinished {
+                    reason: TurnStopReason::Completed,
+                    ..
+                }
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("follow-up turn completed");
+    assert!(matches!(completed, AgentEvent::TurnFinished { .. }));
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let snapshot = runtime.bootstrap().await.expect("bootstrap after cancel");
+    let assistant_text: String = snapshot
+        .messages
+        .iter()
+        .filter(|message| message.role == opencode_core::message::Role::Assistant)
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            opencode_core::message::MessagePart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assistant_text, "after cancel");
+    // First (cancelled) turn + follow-up turn + one detached title request.
+    wait_for_requests(&provider, 3, EVENT_TIMEOUT).await;
+    assert_eq!(provider.request_count(), 3);
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Modes, sessions, models and workspace switching
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switch_mode_persists_through_the_runner_and_applies_to_new_sessions() {
+    let fixture = WorkspaceFixture::new("http://127.0.0.1:9");
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    // Before any session exists the mode is stored for the next session.
+    assert_eq!(
+        runtime
+            .switch_mode(AgentMode::Plan)
+            .await
+            .expect("switch mode"),
+        AgentMode::Plan
+    );
+    let snapshot = runtime.bootstrap().await.expect("bootstrap");
+    assert_eq!(snapshot.mode, AgentMode::Plan);
+    assert!(snapshot.session.is_none());
+
+    let created = runtime.new_session().await.expect("new session");
+    assert_eq!(created.session.mode, AgentMode::Plan);
+    assert_eq!(created.mode, AgentMode::Plan);
+    assert_eq!(created.model_id, TEST_MODEL);
+    assert!(created.messages.is_empty());
+    let snapshot = runtime.bootstrap().await.expect("bootstrap");
+    assert_eq!(
+        snapshot.session.as_ref().map(|s| s.mode),
+        Some(AgentMode::Plan)
+    );
+
+    // With an active runner, `set_mode` persists through the SQLite store.
+    assert_eq!(
+        runtime
+            .switch_mode(AgentMode::Build)
+            .await
+            .expect("switch back to build"),
+        AgentMode::Build
+    );
+    let sessions = runtime.list_sessions().await.expect("list sessions");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].mode, AgentMode::Build);
+    let snapshot = runtime.bootstrap().await.expect("bootstrap");
+    assert_eq!(snapshot.mode, AgentMode::Build);
+    assert_eq!(
+        snapshot.session.as_ref().map(|s| s.mode),
+        Some(AgentMode::Build)
+    );
+
+    let next = runtime.new_session().await.expect("second session");
+    assert_eq!(next.mode, AgentMode::Build);
+    assert_eq!(
+        runtime.list_sessions().await.expect("list sessions").len(),
+        2
+    );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_model_rebuilds_the_runtime_and_keeps_the_session_on_failure() {
+    let fixture = WorkspaceFixture::new("http://127.0.0.1:9");
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let session = runtime.new_session().await.expect("new session");
+    assert_eq!(session.model_id, TEST_MODEL);
+    assert_eq!(
+        runtime
+            .list_models()
+            .await
+            .expect("list models")
+            .into_iter()
+            .map(|model| model.id)
+            .collect::<Vec<_>>(),
+        vec![TEST_MODEL.to_owned(), CHEAP_MODEL.to_owned()]
+    );
+
+    let switched = runtime
+        .set_model(CHEAP_MODEL)
+        .await
+        .expect("switch to cheap model");
+    assert_eq!(switched.model_id, CHEAP_MODEL);
+    assert_eq!(
+        switched.session.as_ref().map(|s| s.model_id.as_str()),
+        Some(CHEAP_MODEL)
+    );
+    assert_eq!(switched.sessions[0].model_id, CHEAP_MODEL);
+    assert_eq!(
+        switched.session.as_ref().map(|s| s.id),
+        Some(session.session.id)
+    );
+
+    // Re-selecting the current model is a no-op.
+    let same = runtime
+        .set_model(CHEAP_MODEL)
+        .await
+        .expect("same model is a no-op");
+    assert_eq!(same.model_id, CHEAP_MODEL);
+
+    // An unknown model fails cleanly and leaves the runtime + session intact.
+    let error = runtime
+        .set_model("missing-model")
+        .await
+        .expect_err("unknown model must fail");
+    assert!(
+        error.contains("failed to switch to model `missing-model`"),
+        "{error}"
+    );
+    assert!(error.contains("unknown model `missing-model`"), "{error}");
+    let after_failure = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap after failed switch");
+    assert_eq!(after_failure.model_id, CHEAP_MODEL);
+    assert_eq!(
+        after_failure.session.as_ref().map(|s| s.id),
+        Some(session.session.id)
+    );
+    assert_eq!(
+        after_failure.session.as_ref().map(|s| s.model_id.as_str()),
+        Some(CHEAP_MODEL)
+    );
+
+    let empty_error = runtime
+        .set_model("  ")
+        .await
+        .expect_err("empty model id must fail");
+    assert!(
+        empty_error.contains("model id cannot be empty"),
+        "{empty_error}"
+    );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn load_session_restores_messages_and_open_workspace_switches_projects() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("First reply")),
+        ScriptedTurn::new(text_turn("Second reply")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let first = runtime.new_session().await.expect("first session");
+    runtime
+        .send_prompt("first prompt")
+        .await
+        .expect("first prompt accepted");
+    wait_for_turn_finished(&sink, first.session.id, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    let second = runtime.new_session().await.expect("second session");
+    runtime
+        .send_prompt("second prompt")
+        .await
+        .expect("second prompt accepted");
+    wait_for_turn_finished(&sink, second.session.id, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    let sessions = runtime.list_sessions().await.expect("list sessions");
+    assert_eq!(sessions.len(), 2);
+    let ids: Vec<Uuid> = sessions.iter().map(|session| session.id).collect();
+    assert!(ids.contains(&first.session.id));
+    assert!(ids.contains(&second.session.id));
+
+    // Load the older session: transcript and effective state are restored.
+    let loaded = runtime
+        .load_session(&first.session.id.to_string())
+        .await
+        .expect("load first session");
+    assert_eq!(loaded.session.id, first.session.id);
+    assert_eq!(loaded.mode, AgentMode::Build);
+    assert_eq!(loaded.model_id, TEST_MODEL);
+    let texts: Vec<String> = loaded
+        .messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            opencode_core::message::MessagePart::Text { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["first prompt".to_owned(), "First reply".to_owned()]
+    );
+    let snapshot = runtime.bootstrap().await.expect("bootstrap");
+    assert_eq!(
+        snapshot.session.as_ref().map(|s| s.id),
+        Some(first.session.id)
+    );
+    assert_eq!(snapshot.messages.len(), loaded.messages.len());
+
+    // Clean errors for malformed / unknown session ids.
+    let malformed = runtime
+        .load_session("not-a-uuid")
+        .await
+        .expect_err("malformed session id");
+    assert!(malformed.contains("invalid session id"), "{malformed}");
+    let unknown = runtime
+        .load_session(&Uuid::new_v4().to_string())
+        .await
+        .expect_err("unknown session id");
+    assert!(unknown.contains("was not found"), "{unknown}");
+
+    // Open a second project directory: workspace state resets, sessions are
+    // scoped to the active workspace, and old sessions cannot be loaded.
+    let second_workspace = fixture.add_workspace("workspace-two");
+    let switched = runtime
+        .open_workspace(&second_workspace.to_string_lossy())
+        .await
+        .expect("open second workspace");
+    assert!(
+        switched.workspace_path.ends_with("/workspace-two"),
+        "workspace_path: {}",
+        switched.workspace_path
+    );
+    assert!(switched.sessions.is_empty());
+    assert!(switched.session.is_none());
+    assert!(switched.messages.is_empty());
+    assert_eq!(switched.model_id, TEST_MODEL);
+    assert_eq!(switched.mode, AgentMode::Build);
+    assert!(runtime
+        .list_sessions()
+        .await
+        .expect("list sessions")
+        .is_empty());
+    let cross_workspace = runtime
+        .load_session(&first.session.id.to_string())
+        .await
+        .expect_err("session from another workspace is rejected");
+    assert!(
+        cross_workspace.contains("belongs to a different workspace"),
+        "{cross_workspace}"
+    );
+
+    // Invalid paths fail cleanly and keep the previous workspace active.
+    let empty = runtime
+        .open_workspace("  ")
+        .await
+        .expect_err("empty workspace path");
+    assert!(empty.contains("workspace path cannot be empty"), "{empty}");
+    let missing = fixture
+        .workspace
+        .parent()
+        .expect("root")
+        .join("not-a-workspace");
+    let invalid = runtime
+        .open_workspace(&missing.to_string_lossy())
+        .await
+        .expect_err("missing workspace directory");
+    assert!(invalid.contains("cannot open workspace"), "{invalid}");
+    let still_second = runtime.bootstrap().await.expect("bootstrap after failure");
+    assert!(still_second.workspace_path.ends_with("/workspace-two"));
+
+    // Opening the original workspace again restores its session list.
+    let back = runtime
+        .open_workspace(&fixture.workspace.to_string_lossy())
+        .await
+        .expect("open original workspace");
+    assert!(back.workspace_path.ends_with("/workspace"));
+    assert_eq!(back.sessions.len(), 2);
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Undo + shutdown
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_snapshot_restores_the_workspace_and_reports_restored_files() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("note.txt", "after\n")),
+        ScriptedTurn::new(text_turn("Done editing.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    fixture.write_workspace_file("note.txt", "before\n");
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let accepted = runtime
+        .send_prompt("update note.txt")
+        .await
+        .expect("prompt accepted");
+    let requested = wait_for_event(
+        &sink,
+        |event| matches!(event, AgentEvent::PermissionRequested { .. }),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("permission requested");
+    let request_id = match requested {
+        AgentEvent::PermissionRequested { request } => request.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    assert!(runtime
+        .reply_permission(&request_id.to_string(), PermissionDecision::Allow)
+        .await
+        .expect("reply accepted"));
+    wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(fixture.read_workspace_file("note.txt"), "after\n");
+
+    let undo = runtime
+        .undo_snapshot(None)
+        .await
+        .expect("undo latest snapshot of active session");
+    assert_eq!(undo.session_id, accepted.session_id);
+    assert_eq!(undo.restored_files, vec!["note.txt".to_owned()]);
+    assert_eq!(fixture.read_workspace_file("note.txt"), "before\n");
+    assert!(
+        !fixture.workspace.join(".git").exists(),
+        "undo must never create or touch the workspace .git"
+    );
+
+    // Restoring keeps the snapshot row, so undoing again restores the same
+    // latest snapshot (idempotent restore).
+    let second = runtime
+        .undo_snapshot(None)
+        .await
+        .expect("restoring keeps the snapshot row");
+    assert_eq!(second.session_id, accepted.session_id);
+    assert_eq!(second.restored_files, vec!["note.txt".to_owned()]);
+    assert_eq!(fixture.read_workspace_file("note.txt"), "before\n");
+
+    // A session without any recorded snapshot yields a clean error.
+    runtime.new_session().await.expect("fresh session");
+    let no_snapshot = runtime
+        .undo_snapshot(None)
+        .await
+        .expect_err("fresh session has no snapshot");
+    assert!(
+        no_snapshot.contains("nothing to undo for this session"),
+        "{no_snapshot}"
+    );
+
+    // Explicit session ids work; unknown/foreign/malformed ids fail cleanly.
+    let explicit = runtime
+        .undo_snapshot(Some(&accepted.session_id.to_string()))
+        .await
+        .expect("explicit session undo still restores the latest snapshot");
+    assert_eq!(explicit.session_id, accepted.session_id);
+    let malformed = runtime
+        .undo_snapshot(Some("not-a-uuid"))
+        .await
+        .expect_err("malformed session id");
+    assert!(malformed.contains("invalid session id"), "{malformed}");
+    let unknown = runtime
+        .undo_snapshot(Some(&Uuid::new_v4().to_string()))
+        .await
+        .expect_err("unknown session id");
+    assert!(unknown.contains("was not found"), "{unknown}");
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_cancels_the_active_turn_and_makes_the_runtime_unavailable() {
+    let provider = MockProvider::start(vec![ScriptedTurn::delayed(
+        text_turn("late reply"),
+        Duration::from_secs(5),
+    )])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let session = runtime.new_session().await.expect("new session");
+    runtime
+        .send_prompt("shut down soon")
+        .await
+        .expect("prompt accepted");
+    wait_for_requests(&provider, 1, EVENT_TIMEOUT).await;
+
+    tokio::time::timeout(Duration::from_secs(8), runtime.shutdown())
+        .await
+        .expect("shutdown completes without hanging");
+    // Idempotent: a second shutdown returns immediately.
+    tokio::time::timeout(Duration::from_secs(1), runtime.shutdown())
+        .await
+        .expect("second shutdown returns");
+
+    let bootstrap_error = runtime.bootstrap().await.expect_err("runtime is gone");
+    assert!(bootstrap_error.contains("shut down"), "{bootstrap_error}");
+    let prompt_error = runtime
+        .send_prompt("anything")
+        .await
+        .expect_err("runtime is gone");
+    assert!(prompt_error.contains("shut down"), "{prompt_error}");
+    let cancel_error = runtime.cancel_turn().await.expect_err("runtime is gone");
+    assert!(cancel_error.contains("shut down"), "{cancel_error}");
+    let undo_error = runtime
+        .undo_snapshot(Some(&session.session.id.to_string()))
+        .await
+        .expect_err("runtime is gone");
+    assert!(undo_error.contains("shut down"), "{undo_error}");
+
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Tauri invoke contract + real Tauri event emitter (mock runtime)
+// ---------------------------------------------------------------------------
+
+/// Send one JS-style `invoke` through the mock Tauri runtime and decode the
+/// JSON response. `args` mirrors the JS payload (camelCase keys).
+fn invoke_ipc(
+    webview: &WebviewWindow<MockRuntime>,
+    command: &str,
+    args: Value,
+) -> Result<Value, Value> {
+    let request = InvokeRequest {
+        cmd: command.to_owned(),
+        callback: CallbackFn(0),
+        error: CallbackFn(1),
+        url: if cfg!(any(windows, target_os = "android")) {
+            "http://tauri.localhost".parse().expect("valid invoke url")
+        } else {
+            "tauri://localhost".parse().expect("valid invoke url")
+        },
+        body: InvokeBody::Json(args),
+        headers: Default::default(),
+        invoke_key: INVOKE_KEY.to_owned(),
+    };
+    get_ipc_response(webview, request).map(|body| {
+        body.deserialize::<Value>()
+            .expect("IPC response body is JSON")
+    })
+}
+
+/// Wait until a payload captured by the app-level `"agent-event"` listener
+/// matches `predicate`.
+async fn wait_for_captured_event(
+    events: &Mutex<Vec<Value>>,
+    predicate: impl Fn(&Value) -> bool,
+    timeout: Duration,
+) -> Value {
+    let deadline = Instant::now() + timeout;
+    loop {
+        {
+            let guard = match events.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(found) = guard.iter().find(|event| predicate(event)) {
+                return found.clone();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for a Tauri `agent-event` payload"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Full JS → Tauri command → `AppRuntime` → `TauriEventSink` → `"agent-event"`
+/// path, exercised with the mock Tauri runtime and a scripted provider.
+///
+/// This locks down the invoke command names, Tauri's default camelCase argument
+/// renaming (`requestId`, `sessionId`, `modelId`), the snake_case DTO payloads
+/// and the fact that the real `TauriEventSink` emits every runtime event as
+/// `"agent-event"` with a JSON payload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tauri_ipc_commands_and_agent_event_channel_work_end_to_end() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("ipc.txt", "via ipc\n")),
+        ScriptedTurn::new(text_turn("IPC done.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    fixture.write_workspace_file("ipc.txt", "before\n");
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context(noop_assets()))
+        .expect("build mock Tauri application");
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener_captured = Arc::clone(&captured);
+    app.listen(crate::AGENT_EVENT_NAME, move |event| {
+        if let Ok(value) = serde_json::from_str::<Value>(event.payload()) {
+            match listener_captured.lock() {
+                Ok(mut guard) => guard.push(value),
+                Err(poisoned) => poisoned.into_inner().push(value),
+            }
+        }
+    });
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // `bootstrap` (no args) → snake_case snapshot DTO.
+    let boot = invoke_ipc(&webview, "bootstrap", json!({})).expect("bootstrap IPC ok");
+    assert_eq!(boot["model_id"], TEST_MODEL);
+    assert_eq!(boot["mode"], "build");
+    assert_eq!(boot["busy"], false);
+    assert!(boot["session"].is_null());
+    assert_eq!(boot["models"].as_array().map(Vec::len), Some(2));
+
+    // `new_session` (no args) → SessionDetail DTO.
+    let created = invoke_ipc(&webview, "new_session", json!({})).expect("new_session IPC ok");
+    let session_id = created["session"]["id"]
+        .as_str()
+        .expect("session id string")
+        .to_owned();
+    assert_eq!(created["mode"], "build");
+    assert_eq!(created["model_id"], TEST_MODEL);
+    assert_eq!(created["messages"], json!([]));
+
+    // `send_prompt` starts the turn and returns immediately.
+    let sent = invoke_ipc(&webview, "send_prompt", json!({"prompt": "write ipc.txt"}))
+        .expect("send_prompt IPC ok");
+    assert_eq!(sent["session_id"], session_id.as_str());
+
+    // A real Tauri app-level listener receives the `"agent-event"` payloads
+    // emitted by `TauriEventSink`; the permission request arrives mid-turn.
+    let requested = wait_for_captured_event(
+        &captured,
+        |event| event["type"] == "permission_requested",
+        EVENT_TIMEOUT,
+    )
+    .await;
+    assert_eq!(requested["request"]["action"], "edit");
+    assert_eq!(requested["request"]["session_id"], session_id.as_str());
+    assert!(requested["request"]["target"]
+        .as_str()
+        .unwrap_or_default()
+        .ends_with("ipc.txt"));
+    let request_id = requested["request"]["id"]
+        .as_str()
+        .expect("permission request id")
+        .to_owned();
+    assert_eq!(fixture.read_workspace_file("ipc.txt"), "before\n");
+
+    // JS camelCase key `requestId` maps to Rust `request_id`.
+    let replied = invoke_ipc(
+        &webview,
+        "reply_permission",
+        json!({"requestId": request_id, "decision": "allow"}),
+    )
+    .expect("reply_permission IPC ok");
+    assert_eq!(replied, json!(true));
+
+    let finished = wait_for_captured_event(
+        &captured,
+        |event| {
+            event["type"] == "turn_finished"
+                && event["reason"] == "completed"
+                && event["session_id"] == session_id.as_str()
+        },
+        EVENT_TIMEOUT,
+    )
+    .await;
+    assert_eq!(finished["steps"], 2);
+    assert_eq!(fixture.read_workspace_file("ipc.txt"), "via ipc\n");
+
+    // Every event travelled through the real Tauri emitter under "agent-event".
+    {
+        let events = match captured.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let types: Vec<&str> = events
+            .iter()
+            .filter_map(|event| event["type"].as_str())
+            .collect();
+        for expected in [
+            "session_created",
+            "tool_call_started",
+            "permission_requested",
+            "permission_resolved",
+            "tool_call_completed",
+            "text_delta",
+            "step_finished",
+            "turn_finished",
+        ] {
+            assert!(
+                types.contains(&expected),
+                "missing `{expected}` in captured agent-event types {types:?}"
+            );
+        }
+    }
+
+    // `list_sessions` returns DTOs with the documented fields only.
+    let listed = invoke_ipc(&webview, "list_sessions", json!({})).expect("list_sessions IPC ok");
+    let sessions = listed.as_array().expect("sessions array");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["id"], session_id.as_str());
+    assert_eq!(sessions[0]["model_id"], TEST_MODEL);
+    assert_eq!(sessions[0]["mode"], "build");
+    assert!(sessions[0].get("workspace_path").is_none());
+
+    // `switch_mode` takes `{ mode }` and persists through the runner.
+    let mode =
+        invoke_ipc(&webview, "switch_mode", json!({"mode": "plan"})).expect("switch_mode IPC ok");
+    assert_eq!(mode, json!("plan"));
+    let listed = invoke_ipc(&webview, "list_sessions", json!({})).expect("list_sessions IPC ok");
+    assert_eq!(listed[0]["mode"], "plan");
+
+    let models = invoke_ipc(&webview, "list_models", json!({})).expect("list_models IPC ok");
+    assert_eq!(models.as_array().map(Vec::len), Some(2));
+
+    // `undo_snapshot` takes `{ sessionId }`; the write turn captured the file.
+    let undone = invoke_ipc(&webview, "undo_snapshot", json!({"sessionId": session_id}))
+        .expect("undo_snapshot IPC ok");
+    assert_eq!(undone["session_id"], session_id.as_str());
+    assert_eq!(undone["restored_files"], json!(["ipc.txt"]));
+    assert_eq!(fixture.read_workspace_file("ipc.txt"), "before\n");
+
+    // `load_session` takes `{ sessionId }` and restores the transcript.
+    let loaded = invoke_ipc(&webview, "load_session", json!({"sessionId": session_id}))
+        .expect("load_session IPC ok");
+    assert_eq!(loaded["session"]["id"], session_id.as_str());
+    assert_eq!(loaded["mode"], "plan");
+    assert!(!loaded["messages"]
+        .as_array()
+        .expect("messages array")
+        .is_empty());
+
+    // `set_model` takes `{ modelId }`.
+    let switched = invoke_ipc(&webview, "set_model", json!({"modelId": CHEAP_MODEL}))
+        .expect("set_model IPC ok");
+    assert_eq!(switched["model_id"], CHEAP_MODEL);
+    assert_eq!(switched["session"]["model_id"], CHEAP_MODEL);
+
+    // `sessionId: null` targets the active session; a brand-new session has no
+    // snapshot and the Err(String) crosses IPC as a clean error value.
+    let fresh = invoke_ipc(&webview, "new_session", json!({})).expect("new_session IPC ok");
+    assert_eq!(fresh["mode"], "plan");
+    let no_snapshot = invoke_ipc(&webview, "undo_snapshot", json!({"sessionId": null}))
+        .expect_err("fresh session has no snapshot");
+    assert!(
+        no_snapshot
+            .as_str()
+            .unwrap_or_default()
+            .contains("nothing to undo"),
+        "clean error payload: {no_snapshot}"
+    );
+
+    let cancelled = invoke_ipc(&webview, "cancel_turn", json!({})).expect("cancel_turn IPC ok");
+    assert_eq!(cancelled, json!(false));
+
+    let second_workspace = fixture.add_workspace("workspace-two");
+    let opened = invoke_ipc(
+        &webview,
+        "open_workspace",
+        json!({"path": second_workspace.to_string_lossy()}),
+    )
+    .expect("open_workspace IPC ok");
+    assert!(opened["workspace_path"]
+        .as_str()
+        .unwrap_or_default()
+        .ends_with("/workspace-two"));
+    assert_eq!(opened["sessions"], json!([]));
+
+    // Tauri's default argument renaming is camelCase: a snake_case key is not
+    // the JS contract and is rejected at the IPC boundary.
+    let wrong_case = invoke_ipc(&webview, "load_session", json!({"session_id": session_id}))
+        .expect_err("snake_case session_id is not the JS invoke contract");
+    assert!(
+        wrong_case.is_string() || wrong_case.is_object(),
+        "unexpected IPC error payload: {wrong_case}"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

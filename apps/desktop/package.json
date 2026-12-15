@@ -1,0 +1,22 @@
+{
+  "name": "truongcode-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "description": "TruongCode desktop frontend (Tauri 2 + Svelte 5 + Vite)",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.13.0",
+    "svelte": "5.61.0"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "7.3.3",
+    "@tauri-apps/cli": "2.13.1",
+    "typescript": "7.0.2",
+    "vite": "8.4.3"
+  }
+}

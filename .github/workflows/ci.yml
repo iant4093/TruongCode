@@ -40,6 +40,20 @@ jobs:
         with:
           workspaces: ". -> target"
           cache-on-failure: true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Desktop frontend build
+        # clippy/test compile the `truongcode-desktop` workspace member, whose
+        # Tauri context embeds `apps/desktop/dist` at compile time.
+        shell: bash
+        run: |
+          cd apps/desktop
+          npm ci
+          npm run build
 
       - name: Rust format and lint
         # Runs on both OSes so platform-specific cfg(windows) / cfg(unix) code is linted.

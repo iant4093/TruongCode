@@ -1,0 +1,93 @@
+//! TruongCode desktop host.
+//!
+//! A Tauri 2 shell around one in-process [`opencode_tui::runtime::Runtime`]
+//! (the same merged CLI/TUI runtime): config, provider adapters, built-in/MCP
+//! tools, the interactive permission engine, SQLite sessions, hidden-dir
+//! snapshots, LSP diagnostics and the `AgentRunner` all stay in Rust. The
+//! frontend is presentation only: it calls the thin commands in [`commands`]
+//! and listens for every [`opencode_core::AgentEvent`] on the `"agent-event"`
+//! Tauri event.
+//!
+//! [`app::AppRuntime`] is managed as `Arc<AppRuntime>` in Tauri state. Missing
+//! config or API keys never panic: the window still opens, `bootstrap` returns
+//! a clean actionable error and retries once the configuration is fixed.
+//!
+//! # Lifecycle
+//!
+//! `run` builds the host, starts the runtime in `setup` (subscribing to the
+//! event bus and spawning the bridge before any session exists), registers the
+//! invoke handler and, on [`tauri::RunEvent::Exit`], cancels any active turn
+//! and awaits [`AppRuntime::shutdown`] so LSP/MCP children stop.
+
+pub mod app;
+pub mod bridge;
+pub mod commands;
+pub mod dto;
+
+#[cfg(test)]
+mod tests;
+
+pub use app::{AppRuntime, DesktopOptions, WORKSPACE_ENV_VAR};
+pub use bridge::{EventSink, TauriEventSink, AGENT_EVENT_NAME};
+pub use commands::{
+    bootstrap, cancel_turn, list_models, list_sessions, load_session, new_session, open_workspace,
+    reply_permission, send_prompt, set_model, switch_mode, undo_snapshot,
+};
+pub use dto::{
+    MessageDto, ModelDto, SendPromptResult, SessionDetail, SessionDto, UndoResult,
+    WorkspaceSnapshot,
+};
+
+use std::sync::Arc;
+
+use tauri::Manager;
+
+/// Build and run the Tauri desktop application.
+///
+/// Returns an error only when the Tauri application itself cannot be built
+/// (for example a malformed config at compile time); runtime/config/auth
+/// problems are surfaced to the frontend through `bootstrap` instead.
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let application = with_commands(tauri::Builder::default())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(handle));
+            // Build the in-process runtime before the window is shown so the
+            // event bridge is subscribed before any session can be created.
+            // Missing config/auth is stored as a clean startup error.
+            let runtime =
+                tauri::async_runtime::block_on(AppRuntime::start(DesktopOptions::default(), sink));
+            app.manage(Arc::new(runtime));
+            Ok(())
+        })
+        .build(tauri::generate_context!())?;
+
+    application.run(|handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let runtime = handle.state::<Arc<AppRuntime>>().inner().clone();
+            tauri::async_runtime::block_on(runtime.shutdown());
+        }
+    });
+    Ok(())
+}
+
+/// Register the desktop invoke commands on a Tauri builder.
+///
+/// Parameterized over the Tauri runtime so the same command table can be
+/// exercised by the mock-runtime IPC tests as well as the real application.
+fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    builder.invoke_handler(tauri::generate_handler![
+        bootstrap,
+        send_prompt,
+        cancel_turn,
+        reply_permission,
+        switch_mode,
+        list_sessions,
+        undo_snapshot,
+        new_session,
+        load_session,
+        list_models,
+        set_model,
+        open_workspace,
+    ])
+}

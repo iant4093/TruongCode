@@ -1,0 +1,418 @@
+//! JSON serializable DTOs returned by the desktop invoke commands.
+//!
+//! Storage and core types (`SessionRecord`, `Message`, `ModelSpec`) are not
+//! modified; these small DTOs intentionally omit internal columns
+//! (`workspace_path`) and pin the wire field names. Field names are
+//! `snake_case`, matching [`opencode_core::AgentEvent`] payloads delivered on
+//! the `"agent-event"` channel.
+
+use opencode_core::message::{Message, MessagePart, Role};
+use opencode_core::mode::AgentMode;
+use opencode_core::model::ModelSpec;
+use opencode_storage::repository::SessionRecord;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// One persisted session (`sessions` row) exposed to the frontend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDto {
+    /// Session UUID.
+    pub id: Uuid,
+    /// Parent session for `subagent` child sessions.
+    pub parent_id: Option<Uuid>,
+    /// Human-readable title (empty until titled).
+    pub title: String,
+    /// Mode the session runs under (`build` / `plan` / `explore`).
+    pub mode: AgentMode,
+    /// Model catalog id recorded on the session row.
+    pub model_id: String,
+    /// Creation time, Unix epoch milliseconds.
+    pub created_at: i64,
+    /// Last mutation time, Unix epoch milliseconds.
+    pub updated_at: i64,
+}
+
+impl From<&SessionRecord> for SessionDto {
+    fn from(record: &SessionRecord) -> Self {
+        Self {
+            id: record.id,
+            parent_id: record.parent_id,
+            title: record.title.clone(),
+            mode: record.mode,
+            model_id: record.model_id.clone(),
+            created_at: record.created_at,
+            updated_at: record.updated_at,
+        }
+    }
+}
+
+/// One stored transcript message.
+///
+/// `parts` uses the frozen [`MessagePart`] JSON (internally tagged with
+/// `"type"`: `text`, `reasoning`, `tool_call`, `tool_result`, `compaction`,
+/// `step_meta`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MessageDto {
+    /// Message UUID.
+    pub id: Uuid,
+    /// Owning session UUID.
+    pub session_id: Uuid,
+    /// Message author (`system` / `user` / `assistant` / `tool`).
+    pub role: Role,
+    /// Ordered message parts.
+    pub parts: Vec<MessagePart>,
+    /// Creation time, Unix epoch milliseconds.
+    pub created_at: i64,
+}
+
+impl From<&Message> for MessageDto {
+    fn from(message: &Message) -> Self {
+        Self {
+            id: message.id,
+            session_id: message.session_id,
+            role: message.role,
+            parts: message.parts.clone(),
+            created_at: message.created_at,
+        }
+    }
+}
+
+/// One entry of the loaded model catalog.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelDto {
+    /// Stable model id used by `set_model`.
+    pub id: String,
+    /// Provider id from the catalog.
+    pub provider: String,
+    /// Context window size in tokens.
+    pub context_window: u32,
+    /// Maximum output tokens.
+    pub max_output: u32,
+    /// Whether extended thinking/reasoning is supported.
+    pub supports_thinking: bool,
+    /// Whether prompt caching is supported.
+    pub supports_caching: bool,
+    /// Input price in USD per million tokens.
+    pub input_cost_per_mtok: f64,
+    /// Output price in USD per million tokens.
+    pub output_cost_per_mtok: f64,
+}
+
+impl From<&ModelSpec> for ModelDto {
+    fn from(model: &ModelSpec) -> Self {
+        Self {
+            id: model.id.clone(),
+            provider: model.provider.clone(),
+            context_window: model.context_window,
+            max_output: model.max_output,
+            supports_thinking: model.supports_thinking,
+            supports_caching: model.supports_caching,
+            input_cost_per_mtok: model.input_cost_per_mtok,
+            output_cost_per_mtok: model.output_cost_per_mtok,
+        }
+    }
+}
+
+/// Complete state of the active workspace.
+///
+/// Returned by `bootstrap`, `set_model` and `open_workspace`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceSnapshot {
+    /// Normalized (`/`) canonical workspace path (also the session workspace key).
+    pub workspace_path: String,
+    /// Currently selected model id.
+    pub model_id: String,
+    /// Effective mode for the active session or the next created session.
+    pub mode: AgentMode,
+    /// `true` while a turn is running.
+    pub busy: bool,
+    /// Active session, or `None` before the first session exists.
+    pub session: Option<SessionDto>,
+    /// Sessions belonging to the active workspace, newest first.
+    pub sessions: Vec<SessionDto>,
+    /// Stored messages of the active session in display order.
+    pub messages: Vec<MessageDto>,
+    /// Every model in the loaded catalog.
+    pub models: Vec<ModelDto>,
+    /// Non-fatal startup warnings (for example skipped MCP servers).
+    pub warnings: Vec<String>,
+}
+
+/// Active session plus its stored transcript.
+///
+/// Returned by `new_session` and `load_session`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionDetail {
+    /// Session metadata.
+    pub session: SessionDto,
+    /// Stored messages in display order (empty for a brand-new session).
+    pub messages: Vec<MessageDto>,
+    /// Effective model the next turn will use in this session.
+    pub model_id: String,
+    /// Effective mode the next turn will use in this session.
+    pub mode: AgentMode,
+}
+
+/// Result of `send_prompt`: the turn runs in the background and streams over
+/// `"agent-event"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendPromptResult {
+    /// Session the prompt was persisted to.
+    pub session_id: Uuid,
+}
+
+/// Result of `undo_snapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoResult {
+    /// Session whose snapshot was restored.
+    pub session_id: Uuid,
+    /// Snapshot row that was restored.
+    pub snapshot_id: Uuid,
+    /// Workspace-relative files recorded in the restored snapshot.
+    pub restored_files: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opencode_core::event::{AgentEvent, TurnStopReason};
+    use opencode_core::message::TokenUsage;
+    use opencode_core::permission::{PermissionAction, PermissionDecision, PermissionRequest};
+    use serde_json::json;
+
+    fn sample_session() -> SessionRecord {
+        SessionRecord {
+            id: Uuid::parse_str("11111111-1111-4111-8111-111111111111").expect("uuid"),
+            parent_id: Some(Uuid::parse_str("22222222-2222-4222-8222-222222222222").expect("uuid")),
+            title: "Fix the build".to_owned(),
+            workspace_path: "/work/demo".to_owned(),
+            mode: AgentMode::Plan,
+            model_id: "claude-sonnet-4-5".to_owned(),
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_001_000,
+        }
+    }
+
+    #[test]
+    fn session_dto_serializes_the_documented_fields() {
+        let dto = SessionDto::from(&sample_session());
+        let value = serde_json::to_value(&dto).expect("serialize session dto");
+        assert_eq!(
+            value,
+            json!({
+                "id": "11111111-1111-4111-8111-111111111111",
+                "parent_id": "22222222-2222-4222-8222-222222222222",
+                "title": "Fix the build",
+                "mode": "plan",
+                "model_id": "claude-sonnet-4-5",
+                "created_at": 1700000000000_i64,
+                "updated_at": 1700000001000_i64,
+            })
+        );
+        assert!(value.get("workspace_path").is_none());
+    }
+
+    #[test]
+    fn message_dto_keeps_the_frozen_part_tags() {
+        let session_id = Uuid::parse_str("11111111-1111-4111-8111-111111111111").expect("uuid");
+        let message = Message::new(
+            session_id,
+            Role::Assistant,
+            vec![
+                MessagePart::text("hello"),
+                MessagePart::reasoning("thinking", Some("sig".to_owned())),
+                MessagePart::tool_call("call_1", "read", json!({"path": "a.txt"})),
+                MessagePart::tool_result("call_1", "read", "contents", false, false),
+                MessagePart::compaction("summary", session_id),
+                MessagePart::step_meta("test-model", 10, 5, 0, 0, 0.25),
+            ],
+            1_700_000_000_000,
+        );
+        let dto = MessageDto::from(&message);
+        let value = serde_json::to_value(&dto).expect("serialize message dto");
+        assert_eq!(value["role"], "assistant");
+        assert_eq!(value["parts"][0], json!({"type": "text", "text": "hello"}));
+        assert_eq!(
+            value["parts"][1],
+            json!({"type": "reasoning", "text": "thinking", "signature": "sig"})
+        );
+        assert_eq!(value["parts"][2]["type"], "tool_call");
+        assert_eq!(value["parts"][2]["call_id"], "call_1");
+        assert_eq!(value["parts"][3]["type"], "tool_result");
+        assert_eq!(value["parts"][3]["is_error"], false);
+        assert_eq!(value["parts"][4]["type"], "compaction");
+        assert_eq!(value["parts"][5]["type"], "step_meta");
+        assert_eq!(value["parts"][5]["cost_usd"], 0.25);
+
+        let round_trip: MessageDto =
+            serde_json::from_value(value).expect("deserialize message dto");
+        assert_eq!(round_trip, dto);
+    }
+
+    #[test]
+    fn model_dto_mirrors_the_catalog_entry() {
+        let spec = ModelSpec {
+            id: "cheap-model".to_owned(),
+            provider: "anthropic".to_owned(),
+            context_window: 100_000,
+            max_output: 8_192,
+            supports_thinking: true,
+            supports_caching: true,
+            input_cost_per_mtok: 0.5,
+            output_cost_per_mtok: 1.0,
+        };
+        let value = serde_json::to_value(ModelDto::from(&spec)).expect("serialize model dto");
+        assert_eq!(
+            value,
+            json!({
+                "id": "cheap-model",
+                "provider": "anthropic",
+                "context_window": 100_000,
+                "max_output": 8_192,
+                "supports_thinking": true,
+                "supports_caching": true,
+                "input_cost_per_mtok": 0.5,
+                "output_cost_per_mtok": 1.0,
+            })
+        );
+    }
+
+    #[test]
+    fn workspace_snapshot_round_trips_and_matches_the_ts_contract() {
+        let session = SessionDto::from(&sample_session());
+        let snapshot = WorkspaceSnapshot {
+            workspace_path: "/work/demo".to_owned(),
+            model_id: "claude-sonnet-4-5".to_owned(),
+            mode: AgentMode::Plan,
+            busy: false,
+            session: Some(session.clone()),
+            sessions: vec![session],
+            messages: Vec::new(),
+            models: Vec::new(),
+            warnings: vec!["MCP server `demo` was skipped".to_owned()],
+        };
+        let value = serde_json::to_value(&snapshot).expect("serialize snapshot");
+        for key in [
+            "workspace_path",
+            "model_id",
+            "mode",
+            "busy",
+            "session",
+            "sessions",
+            "messages",
+            "models",
+            "warnings",
+        ] {
+            assert!(value.get(key).is_some(), "missing snapshot key `{key}`");
+        }
+        let round_trip: WorkspaceSnapshot =
+            serde_json::from_value(value).expect("deserialize snapshot");
+        assert_eq!(round_trip, snapshot);
+    }
+
+    #[test]
+    fn command_results_serialize_as_documented() {
+        let send = SendPromptResult {
+            session_id: Uuid::parse_str("11111111-1111-4111-8111-111111111111").expect("uuid"),
+        };
+        assert_eq!(
+            serde_json::to_value(send).expect("serialize send result"),
+            json!({"session_id": "11111111-1111-4111-8111-111111111111"})
+        );
+
+        let undo = UndoResult {
+            session_id: Uuid::parse_str("11111111-1111-4111-8111-111111111111").expect("uuid"),
+            snapshot_id: Uuid::parse_str("33333333-3333-4333-8333-333333333333").expect("uuid"),
+            restored_files: vec!["src/main.rs".to_owned()],
+        };
+        assert_eq!(
+            serde_json::to_value(undo).expect("serialize undo result"),
+            json!({
+                "session_id": "11111111-1111-4111-8111-111111111111",
+                "snapshot_id": "33333333-3333-4333-8333-333333333333",
+                "restored_files": ["src/main.rs"],
+            })
+        );
+    }
+
+    #[test]
+    fn frozen_serde_values_keep_their_snake_case_wire_shape() {
+        assert_eq!(
+            serde_json::to_value(AgentMode::Build).expect("mode"),
+            "build"
+        );
+        assert_eq!(serde_json::to_value(AgentMode::Plan).expect("mode"), "plan");
+        assert_eq!(
+            serde_json::to_value(PermissionDecision::AllowAlways).expect("decision"),
+            "allow_always"
+        );
+        assert_eq!(
+            serde_json::to_value(TurnStopReason::Completed).expect("reason"),
+            "completed"
+        );
+
+        let request = PermissionRequest {
+            id: Uuid::parse_str("44444444-4444-4444-8444-444444444444").expect("uuid"),
+            session_id: Uuid::parse_str("11111111-1111-4111-8111-111111111111").expect("uuid"),
+            action: PermissionAction::Edit,
+            target: "/work/demo/a.txt".to_owned(),
+            description: Some("write a file".to_owned()),
+        };
+        let requested = serde_json::to_value(AgentEvent::PermissionRequested { request })
+            .expect("serialize permission event");
+        assert_eq!(
+            requested,
+            json!({
+                "type": "permission_requested",
+                "request": {
+                    "id": "44444444-4444-4444-8444-444444444444",
+                    "session_id": "11111111-1111-4111-8111-111111111111",
+                    "action": "edit",
+                    "target": "/work/demo/a.txt",
+                    "description": "write a file",
+                },
+            })
+        );
+
+        let finished = serde_json::to_value(AgentEvent::TurnFinished {
+            session_id: Uuid::parse_str("11111111-1111-4111-8111-111111111111").expect("uuid"),
+            steps: 2,
+            reason: TurnStopReason::Completed,
+        })
+        .expect("serialize turn finished");
+        assert_eq!(
+            finished,
+            json!({
+                "type": "turn_finished",
+                "session_id": "11111111-1111-4111-8111-111111111111",
+                "steps": 2,
+                "reason": "completed",
+            })
+        );
+
+        let step = serde_json::to_value(AgentEvent::StepFinished {
+            session_id: Uuid::parse_str("11111111-1111-4111-8111-111111111111").expect("uuid"),
+            message_id: Uuid::parse_str("55555555-5555-4555-8555-555555555555").expect("uuid"),
+            step: 1,
+            model_id: "test-model".to_owned(),
+            usage: TokenUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            },
+            cost_usd: 0.125,
+        })
+        .expect("serialize step finished");
+        assert_eq!(step["type"], "step_finished");
+        assert_eq!(
+            step["usage"],
+            json!({
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+            })
+        );
+    }
+}

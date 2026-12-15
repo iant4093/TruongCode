@@ -1,0 +1,214 @@
+//! `AgentEvent` bridge from the in-process runtime event bus to the desktop
+//! frontend.
+//!
+//! The host subscribes to [`opencode_core::EventBus`] with
+//! [`opencode_core::EventBus::subscribe`] and spawns [`spawn_event_bridge`]
+//! once per runtime. Every event is forwarded synchronously through an
+//! [`EventSink`]: production wires [`TauriEventSink`], which emits the Tauri
+//! event [`AGENT_EVENT_NAME`] (`"agent-event"`) with the serialized
+//! [`AgentEvent`] payload. Nothing is buffered in JavaScript and no HTTP
+//! sidecar is involved.
+
+use std::sync::Arc;
+
+use opencode_core::event::AgentEvent;
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+
+/// Tauri event name for every forwarded [`AgentEvent`].
+pub const AGENT_EVENT_NAME: &str = "agent-event";
+
+/// Destination for runtime events.
+///
+/// Production uses [`TauriEventSink`]; tests record events in memory so the
+/// bridge can be asserted without a webview.
+pub trait EventSink: Send + Sync {
+    /// Forward one event (synchronous and non-blocking).
+    fn emit(&self, event: &AgentEvent);
+}
+
+/// [`EventSink`] that emits each event as the `"agent-event"` Tauri event.
+///
+/// Generic over the Tauri runtime (defaulting to the real `Wry` runtime) so
+/// the mock runtime can exercise the same emitter path in tests.
+pub struct TauriEventSink<R: tauri::Runtime = tauri::Wry> {
+    app: tauri::AppHandle<R>,
+}
+
+impl<R: tauri::Runtime> TauriEventSink<R> {
+    /// Create a sink bound to the running Tauri application handle.
+    pub fn new(app: tauri::AppHandle<R>) -> Self {
+        Self { app }
+    }
+}
+
+impl<R: tauri::Runtime> EventSink for TauriEventSink<R> {
+    fn emit(&self, event: &AgentEvent) {
+        use tauri::Emitter;
+        if let Err(error) = self.app.emit(AGENT_EVENT_NAME, event) {
+            tracing::warn!(
+                %error,
+                event = AGENT_EVENT_NAME,
+                "failed to emit a runtime event to the desktop frontend"
+            );
+        }
+    }
+}
+
+/// Handle to the running bridge task for one runtime.
+///
+/// Dropping the handle does not stop the bridge; call [`BridgeHandle::stop`]
+/// (or shut the runtime down through [`crate::AppRuntime::shutdown`]).
+pub struct BridgeHandle {
+    task: JoinHandle<()>,
+}
+
+impl BridgeHandle {
+    /// Abort the bridge task and wait until it is gone.
+    pub async fn stop(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+/// Spawn the task that drains `receiver` and forwards every event to `sink`.
+///
+/// Obtain `receiver` with [`opencode_core::EventBus::subscribe`] **before**
+/// any event that must not be missed (for example before creating a session).
+/// The broadcast channel buffers events for the receiver, so events published
+/// between `subscribe` and the first poll of this task are forwarded in order
+/// rather than lost.
+pub fn spawn_event_bridge(
+    mut receiver: broadcast::Receiver<AgentEvent>,
+    sink: Arc<dyn EventSink>,
+) -> BridgeHandle {
+    let task = tokio::spawn(async move {
+        loop {
+            match receiver.recv().await {
+                Ok(event) => sink.emit(&event),
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        skipped,
+                        "agent event stream lagged; some events were dropped"
+                    );
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    BridgeHandle { task }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
+    use uuid::Uuid;
+
+    use super::test_support::{wait_for_event, RecordingSink};
+    use super::{spawn_event_bridge, EventSink};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bridge_forwards_every_event_in_order() {
+        let bus = EventBus::new(16);
+        let receiver = bus.subscribe();
+        let sink = Arc::new(RecordingSink::new());
+        let event_sink: Arc<dyn EventSink> = sink.clone();
+        let bridge = spawn_event_bridge(receiver, event_sink);
+
+        let session_id = Uuid::new_v4();
+        let updated = AgentEvent::SessionUpdated {
+            session_id,
+            title: Some("Bridge test".to_owned()),
+            updated_at: 42,
+        };
+        let finished = AgentEvent::TurnFinished {
+            session_id,
+            steps: 1,
+            reason: TurnStopReason::Completed,
+        };
+        assert_eq!(bus.publish(updated.clone()), 1);
+        assert_eq!(bus.publish(finished.clone()), 1);
+
+        let seen = wait_for_event(
+            &sink,
+            |event| matches!(event, AgentEvent::TurnFinished { .. }),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("turn_finished forwarded");
+        assert_eq!(seen, finished);
+        assert_eq!(sink.events(), vec![updated, finished]);
+
+        bridge.stop().await;
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    //! In-memory sink and polling helpers shared by the bridge and runtime tests.
+
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use opencode_core::event::AgentEvent;
+    use tokio::time::Instant;
+
+    use super::{EventSink, AGENT_EVENT_NAME};
+
+    /// [`EventSink`] that records every forwarded event in arrival order.
+    #[derive(Default)]
+    pub(crate) struct RecordingSink {
+        events: Mutex<Vec<AgentEvent>>,
+    }
+
+    impl RecordingSink {
+        /// Create an empty recording sink.
+        pub(crate) fn new() -> Self {
+            Self::default()
+        }
+
+        /// Snapshot of the events recorded so far.
+        pub(crate) fn events(&self) -> Vec<AgentEvent> {
+            match self.events.lock() {
+                Ok(guard) => guard.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            }
+        }
+    }
+
+    impl EventSink for RecordingSink {
+        fn emit(&self, event: &AgentEvent) {
+            match self.events.lock() {
+                Ok(mut guard) => guard.push(event.clone()),
+                Err(poisoned) => poisoned.into_inner().push(event.clone()),
+            }
+        }
+    }
+
+    /// The Tauri event name is part of the frontend contract.
+    #[test]
+    fn tauri_event_name_is_agent_event() {
+        assert_eq!(AGENT_EVENT_NAME, "agent-event");
+    }
+
+    /// Poll the recording sink until an event matching `predicate` arrives.
+    pub(crate) async fn wait_for_event(
+        sink: &RecordingSink,
+        predicate: impl Fn(&AgentEvent) -> bool,
+        timeout: Duration,
+    ) -> Option<AgentEvent> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(event) = sink.events().into_iter().find(|event| predicate(event)) {
+                return Some(event);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}

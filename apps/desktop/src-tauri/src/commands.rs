@@ -1,0 +1,116 @@
+//! Thin Tauri invoke commands.
+//!
+//! Every command is a one-line wrapper around an [`AppRuntime`] method; all
+//! logic (and all clean `String` error messages) lives in
+//! [`crate::app`]. Argument names are `snake_case` in Rust and become
+//! `camelCase` JS keys under Tauri's default command renaming
+//! (`session_id` → `sessionId`, `request_id` → `requestId`, `model_id` →
+//! `modelId`). Returned DTO fields stay `snake_case`.
+//!
+//! See `apps/desktop/src/contract.ts` for the exact TypeScript shapes.
+
+use std::sync::Arc;
+
+use opencode_core::mode::AgentMode;
+use opencode_core::permission::PermissionDecision;
+use tauri::State;
+
+use crate::app::AppRuntime;
+use crate::dto::{
+    ModelDto, SendPromptResult, SessionDetail, SessionDto, UndoResult, WorkspaceSnapshot,
+};
+
+/// Runtime snapshot for initial load and for recovering from a startup error.
+#[tauri::command]
+pub async fn bootstrap(state: State<'_, Arc<AppRuntime>>) -> Result<WorkspaceSnapshot, String> {
+    state.inner().bootstrap().await
+}
+
+/// Start a turn for `prompt`; events stream over `"agent-event"`.
+#[tauri::command]
+pub async fn send_prompt(
+    state: State<'_, Arc<AppRuntime>>,
+    prompt: String,
+) -> Result<SendPromptResult, String> {
+    state.inner().send_prompt(&prompt).await
+}
+
+/// Cancel the active turn (idempotent; `true` when a turn was signalled).
+#[tauri::command]
+pub async fn cancel_turn(state: State<'_, Arc<AppRuntime>>) -> Result<bool, String> {
+    state.inner().cancel_turn().await
+}
+
+/// Answer a pending permission request with `allow`, `allow_always` or `deny`.
+#[tauri::command]
+pub async fn reply_permission(
+    state: State<'_, Arc<AppRuntime>>,
+    request_id: String,
+    decision: PermissionDecision,
+) -> Result<bool, String> {
+    state.inner().reply_permission(&request_id, decision).await
+}
+
+/// Switch the live agent mode (`build` / `plan`); persists and applies to the
+/// next step.
+#[tauri::command]
+pub async fn switch_mode(
+    state: State<'_, Arc<AppRuntime>>,
+    mode: AgentMode,
+) -> Result<AgentMode, String> {
+    state.inner().switch_mode(mode).await
+}
+
+/// Sessions for the active workspace, newest first.
+#[tauri::command]
+pub async fn list_sessions(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<SessionDto>, String> {
+    state.inner().list_sessions().await
+}
+
+/// Restore the latest snapshot of the active (or given) session.
+#[tauri::command]
+pub async fn undo_snapshot(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: Option<String>,
+) -> Result<UndoResult, String> {
+    state.inner().undo_snapshot(session_id.as_deref()).await
+}
+
+/// Create a new empty session and make it active.
+#[tauri::command]
+pub async fn new_session(state: State<'_, Arc<AppRuntime>>) -> Result<SessionDetail, String> {
+    state.inner().new_session().await
+}
+
+/// Make an existing workspace session active and return its stored transcript.
+#[tauri::command]
+pub async fn load_session(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+) -> Result<SessionDetail, String> {
+    state.inner().load_session(&session_id).await
+}
+
+/// Every model in the loaded catalog.
+#[tauri::command]
+pub async fn list_models(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<ModelDto>, String> {
+    state.inner().list_models().await
+}
+
+/// Rebuild the runtime for another catalog model, keeping workspace and session.
+#[tauri::command]
+pub async fn set_model(
+    state: State<'_, Arc<AppRuntime>>,
+    model_id: String,
+) -> Result<WorkspaceSnapshot, String> {
+    state.inner().set_model(&model_id).await
+}
+
+/// Rebuild the runtime for another project directory.
+#[tauri::command]
+pub async fn open_workspace(
+    state: State<'_, Arc<AppRuntime>>,
+    path: String,
+) -> Result<WorkspaceSnapshot, String> {
+    state.inner().open_workspace(&path).await
+}

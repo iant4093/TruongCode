@@ -7,6 +7,7 @@ members = [
     "crates/storage",
     "crates/integrations",
     "crates/tui",
+    "apps/desktop/src-tauri",
 ]
 
 [workspace.package]
@@ -95,6 +96,10 @@ clap = { version = "=4.6.10", features = ["derive", "env"] }
 ratatui = "=0.30.2"
 crossterm = "=0.29.0"
 syntect = "=5.3.0"
+
+# Desktop (Tauri 2)
+tauri = "=2.13.1"
+tauri-build = "=2.8.1"
 
 # Auth & logging
 keyring = "=4.2.0"
