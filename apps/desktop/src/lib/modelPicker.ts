@@ -1,0 +1,199 @@
+// Pure model picker model (T18): provider grouping, favourites section,
+// hidden-model filtering and case-insensitive search over friendly name, raw
+// id and provider (both friendly label and raw id). Kept free of React/DOM so
+// grouping/order/search/count behaviour is unit-testable and shared by the
+// dialog and the App.
+//
+// Ordering mirrors the old grouped dropdown: a `Favourites` section first
+// (OpenCode's picker pulls favourites out of the provider groups), then
+// provider groups in catalog order. Favourited models live only in the
+// Favourites section while visible (never duplicated), and hidden model ids
+// never appear — even when they are the active model (the composer trigger
+// keeps showing the active label; the picker simply omits the row).
+
+import type { ModelDto } from '../contract';
+import { formatContextWindow, modelDisplayName } from './format';
+import { providerLabel } from './view';
+
+export const MODEL_PICKER_FAVOURITES_TITLE = 'Favourites';
+
+export interface ModelPickerRow {
+  /** Raw catalog id (`set_model` value). */
+  id: string;
+  /** Friendly display name (`OpenRouter / Muse Ember 1.1 Free` row → `Muse Ember 1.1 Free`). */
+  name: string;
+  provider: string;
+  /** Compact context label (`200k`, `1M`); empty when unknown. */
+  contextLabel: string;
+  contextWindow: number;
+  /** Zero input + zero output cost → `Free` badge. */
+  free: boolean;
+  favourite: boolean;
+  current: boolean;
+}
+
+export interface ModelPickerGroup {
+  /** `favourites` or `provider:<provider id>`. */
+  id: string;
+  title: string;
+  kind: 'favourites' | 'provider';
+  models: ModelPickerRow[];
+}
+
+export interface ModelPickerModel {
+  groups: ModelPickerGroup[];
+  /** Every selectable row in rendered order (unique model ids). */
+  rows: ModelPickerRow[];
+  /** Unique models matching the current search (and not hidden). */
+  matched: number;
+  /** Unique non-hidden models in the catalog, before searching. */
+  visible: number;
+  /** Trimmed current query. */
+  query: string;
+}
+
+export interface ModelPickerInput {
+  currentModelId: string;
+  favouriteIds: readonly string[];
+  /** Ids hidden in Settings → Models; never shown in the picker. */
+  hiddenIds: readonly string[];
+  query: string;
+}
+
+/** Zero-cost models (both directions) get the Free badge. */
+export function isFreeModel(
+  model: Pick<ModelDto, 'input_cost_per_mtok' | 'output_cost_per_mtok'>,
+): boolean {
+  const input = Number.isFinite(model.input_cost_per_mtok) ? model.input_cost_per_mtok : 0;
+  const output = Number.isFinite(model.output_cost_per_mtok) ? model.output_cost_per_mtok : 0;
+  return input <= 0 && output <= 0;
+}
+
+/** Search terms: whitespace-separated, lower-cased tokens (all must match). */
+export function modelSearchTokens(query: string): string[] {
+  return query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((token) => token.length > 0);
+}
+
+/** Lower-cased haystack for one model: friendly name, raw id + provider labels. */
+export function modelSearchHaystack(model: Pick<ModelDto, 'id' | 'provider'>): string {
+  return [
+    modelDisplayName(model.id),
+    model.id,
+    model.provider,
+    providerLabel(model.provider),
+  ]
+    .join(' ')
+    .toLowerCase();
+}
+
+function matchesTokens(haystack: string, tokens: readonly string[]): boolean {
+  return tokens.every((token) => haystack.includes(token));
+}
+
+/**
+ * Build the picker sections + flat navigation rows for the current query.
+ * Deduplicates repeated catalog ids (first wins), drops hidden ids, searches
+ * name/id/provider, lifts favourites into a top section, and keeps catalog
+ * order everywhere else.
+ */
+export function buildModelPicker(
+  models: readonly ModelDto[],
+  input: ModelPickerInput,
+): ModelPickerModel {
+  const hidden = new Set(input.hiddenIds);
+  const favourites = new Set(input.favouriteIds);
+  const tokens = modelSearchTokens(input.query);
+  const seen = new Set<string>();
+  const visibleModels: ModelDto[] = [];
+  const matchedModels: ModelDto[] = [];
+
+  for (const model of models) {
+    if (hidden.has(model.id) || seen.has(model.id)) continue;
+    seen.add(model.id);
+    visibleModels.push(model);
+    if (matchesTokens(modelSearchHaystack(model), tokens)) matchedModels.push(model);
+  }
+
+  const makeRow = (model: ModelDto): ModelPickerRow => ({
+    id: model.id,
+    name: modelDisplayName(model.id),
+    provider: model.provider,
+    contextLabel: formatContextWindow(model.context_window),
+    contextWindow: model.context_window,
+    free: isFreeModel(model),
+    favourite: favourites.has(model.id),
+    current: model.id === input.currentModelId,
+  });
+
+  const groups: ModelPickerGroup[] = [];
+  const favouriteModels = matchedModels.filter((model) => favourites.has(model.id));
+  if (favouriteModels.length > 0) {
+    groups.push({
+      id: 'favourites',
+      title: MODEL_PICKER_FAVOURITES_TITLE,
+      kind: 'favourites',
+      models: favouriteModels.map(makeRow),
+    });
+  }
+
+  // Provider groups in catalog order (first appearance), excluding favourites —
+  // they already live in the Favourites section above.
+  const providerOrder: string[] = [];
+  const byProvider = new Map<string, ModelDto[]>();
+  for (const model of matchedModels) {
+    if (favourites.has(model.id)) continue;
+    let bucket = byProvider.get(model.provider);
+    if (bucket === undefined) {
+      bucket = [];
+      byProvider.set(model.provider, bucket);
+      providerOrder.push(model.provider);
+    }
+    bucket.push(model);
+  }
+  for (const provider of providerOrder) {
+    groups.push({
+      id: `provider:${provider}`,
+      title: providerLabel(provider),
+      kind: 'provider',
+      models: (byProvider.get(provider) ?? []).map(makeRow),
+    });
+  }
+
+  return {
+    groups,
+    rows: groups.flatMap((group) => group.models),
+    matched: matchedModels.length,
+    visible: visibleModels.length,
+    query: input.query.trim(),
+  };
+}
+
+/** `N models`, or `N of M models` while searching (simple, plural-free `models`). */
+export function modelPickerCountLabel(result: Pick<ModelPickerModel, 'matched' | 'visible' | 'query'>): string {
+  if (result.query.length > 0) return `${result.matched} of ${result.visible} models`;
+  return `${result.visible} models`;
+}
+
+/** Index of the initial active row: the current model when it is listed, else the first row. */
+export function initialModelPickerIndex(rows: readonly ModelPickerRow[]): number {
+  if (rows.length === 0) return -1;
+  const current = rows.findIndex((row) => row.current);
+  return current >= 0 ? current : 0;
+}
+
+/** Clamp/wrap an active row index after ArrowUp/Down (`step` ±1). */
+export function moveModelPickerIndex(index: number, count: number, step: 1 | -1): number {
+  if (count <= 0) return -1;
+  if (index < 0) return step > 0 ? 0 : count - 1;
+  return (index + step + count) % count;
+}
+
+/** First/last selectable row index for Home/End. */
+export function edgeModelPickerIndex(count: number, edge: 'first' | 'last'): number {
+  if (count <= 0) return -1;
+  return edge === 'first' ? 0 : count - 1;
+}

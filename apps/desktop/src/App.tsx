@@ -90,6 +90,7 @@ import { Composer } from './components/Composer';
 import { DeleteSessionModal } from './components/DeleteSessionModal';
 import { HomeView } from './components/HomeView';
 import { Inspector } from './components/Inspector';
+import { ModelPickerDialog } from './components/ModelPickerDialog';
 import { NoticeBanner } from './components/Notice';
 import { PermissionModal } from './components/PermissionModal';
 import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
@@ -126,7 +127,7 @@ import { buildDesktopCommands, commandPrefill } from './lib/composer';
 import { sameProjectPath, shellBreadcrumb } from './lib/projects';
 import { adjacentSessionId, sessionTitle } from './lib/sessions';
 import { paletteCommands, type PaletteCommandId } from './lib/palette';
-import { permissionEffectLabel, permissionLabel } from './lib/settings';
+import { permissionEffectLabel, permissionLabel, type SettingsTabId } from './lib/settings';
 import { permissionActionLabel } from './lib/permission';
 import {
   ensureNotificationPermission,
@@ -144,9 +145,24 @@ import {
   applyPreferencesToDocument,
   loadPreferences,
   savePreferences,
+  toggleFavouriteModel,
   toggleHiddenModel,
   type UiPreferences,
 } from './lib/preferences';
+import {
+  clearDraftEntry,
+  draftForSessionId,
+  draftStorageKey,
+  historyStep,
+  loadDrafts,
+  loadPromptHistory,
+  recordPrompt,
+  saveDrafts,
+  savePromptHistory,
+  setDraftEntry,
+  type DraftMap,
+  type HistoryDirection,
+} from './lib/drafts';
 import type { SessionActionId } from './lib/sessionActions';
 import { copyToClipboard } from './lib/clipboard';
 import { isTauri } from './lib/tauri';
@@ -205,6 +221,12 @@ interface AppState {
   /** Re-opened onboarding from Settings while the runtime is already ready. */
   setupReconfigure: boolean;
   draft: string;
+  /** Prompt-history cursor: null = in-progress draft, 0 = newest sent prompt (T18). */
+  historyCursor: number | null;
+  /** Composer text saved when history browsing started (restored after newest). */
+  historyDraft: string;
+  /** Bumped only on real history recall/restore so typing never moves the caret. */
+  historyNavSignal: number;
   focusSignal: number;
   /** Monotonic signal from mod+shift+f / Home search: focus the Search input. */
   searchFocusSignal: number;
@@ -249,8 +271,10 @@ interface AppState {
   projects: ProjectDto[];
   /** Trigger element of the open recent-project menu (null when closed). */
   projectMenuAnchor: HTMLElement | null;
-  /** Monotonic signal that opens/focuses the model dropdown (`/model`). */
-  modelMenuSignal: number;
+  /** Searchable model picker dialog (T18): composer button, ⌘K/⌘' or palette. */
+  modelPickerOpen: boolean;
+  /** Active Settings tab (controlled by App so the picker can deep-link Models/Providers). */
+  settingsTab: SettingsTabId;
   /** True while `compact_now` is summarizing the active session. */
   compacting: boolean;
   inspectorOpen: boolean;
@@ -319,6 +343,9 @@ function initialAppState(): AppState {
     startupError: '',
     setupReconfigure: false,
     draft: '',
+    historyCursor: null,
+    historyDraft: '',
+    historyNavSignal: 0,
     focusSignal: 0,
     searchFocusSignal: 0,
     searchInitialQuery: '',
@@ -348,7 +375,8 @@ function initialAppState(): AppState {
     composerMenu: null,
     projects: [],
     projectMenuAnchor: null,
-    modelMenuSignal: 0,
+    modelPickerOpen: false,
+    settingsTab: 'preferences',
     compacting: false,
     inspectorOpen: false,
     narrow,
@@ -383,6 +411,35 @@ export function App() {
     setState(next);
   }, []);
 
+  // --- Composer drafts + prompt history store (T18) -----------------------
+  // Loaded once synchronously at mount so the first session switch / reload
+  // can restore the right draft; every write is defensive (see lib/drafts).
+  const draftsRef = useRef<DraftMap>({});
+  const promptHistoryRef = useRef<string[]>([]);
+  const draftsLoadedRef = useRef(false);
+  if (!draftsLoadedRef.current) {
+    draftsLoadedRef.current = true;
+    draftsRef.current = loadDrafts();
+    promptHistoryRef.current = loadPromptHistory();
+  }
+
+  /** Save/clear the draft for one session (`null` = the new-thread bucket). */
+  function persistDraftForSession(sessionId: string | null, value: string): void {
+    const key = draftStorageKey(sessionId);
+    const next =
+      value.length === 0
+        ? clearDraftEntry(draftsRef.current, key)
+        : setDraftEntry(draftsRef.current, key, value);
+    if (next === draftsRef.current) return;
+    draftsRef.current = next;
+    saveDrafts(next);
+  }
+
+  /** The saved composer draft for a session (or the new-thread bucket). */
+  function draftForSession(sessionId: string | null): string {
+    return draftForSessionId(draftsRef.current, sessionId);
+  }
+
   // --- DOM / bookkeeping refs ---------------------------------------------
   // Window focus is tracked from window focus/blur events (not just
   // document.hasFocus at send time) so unfocused desktop notifications and
@@ -404,6 +461,8 @@ export function App() {
   const toastSeqRef = useRef(0);
   const toastTimersRef = useRef<Map<number, number>>(new Map());
   const deltaCoalescerRef = useRef<DeltaCoalescer | null>(null);
+  /** Element focused before the model picker opened (restored on dismiss). */
+  const modelPickerReturnFocusRef = useRef<HTMLElement | null>(null);
 
   // Handlers registered once on mount read the latest closures through this
   // ref (same pattern as the template apps' store actions).
@@ -449,11 +508,18 @@ export function App() {
     update((s) => ({ ...s, resyncing: true }));
     try {
       const snapshot = await bootstrap();
-      update((s) => ({
-        ...s,
-        board: stateFromSnapshot(snapshot, s.board),
-        resyncing: false,
-      }));
+      const nextSessionId = snapshot.session?.id ?? null;
+      update((s) => {
+        const switched = s.board.activeSessionId !== nextSessionId;
+        return {
+          ...s,
+          board: stateFromSnapshot(snapshot, s.board),
+          resyncing: false,
+          ...(switched
+            ? { draft: draftForSession(nextSessionId), historyCursor: null, historyDraft: '' }
+            : null),
+        };
+      });
       lastResyncAtRef.current = Date.now();
       void refreshProjects(true);
       void refreshHomeOverview(true);
@@ -720,6 +786,16 @@ export function App() {
     updatePreferences({ hiddenModels: [] });
   }
 
+  /** Star/unstar a model in the searchable picker (persisted UI preference). */
+  function handleToggleFavouriteModel(modelId: string) {
+    updatePreferences({
+      favouriteModels: toggleFavouriteModel(
+        ref.current.preferences.favouriteModels,
+        modelId,
+      ),
+    });
+  }
+
   // Settings → Projects: choose a folder with the native picker, then open it
   // through the same open_workspace flow the project switcher/Home use. Errors
   // stay inline on the Projects page (and toast) so the user can retry.
@@ -746,9 +822,17 @@ export function App() {
       lastResyncAtRef.current = Date.now();
       lastTurnCountRef.current = 0;
       lastSessionKeyRef.current = null;
+      const sameSession =
+        (snapshot.session?.id ?? null) === ref.current.board.activeSessionId;
+      const nextDraft = sameSession
+        ? ref.current.draft
+        : draftForSession(snapshot.session?.id ?? null);
       update((s) => ({
         ...s,
         board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+        draft: nextDraft,
+        historyCursor: sameSession ? s.historyCursor : null,
+        historyDraft: sameSession ? s.historyDraft : '',
         settingsProjectAdding: false,
         settingsProjectError: null,
         workspaceOpen: false,
@@ -911,7 +995,9 @@ export function App() {
   function handleWindowFocus() {
     const cur = ref.current;
     const modalOpenNow =
-      currentPermission(cur.board.permissions) !== null || cur.workspaceOpen;
+      currentPermission(cur.board.permissions) !== null ||
+      cur.workspaceOpen ||
+      cur.modelPickerOpen;
     if (
       cur.phase !== 'ready' ||
       cur.board.busy ||
@@ -1018,12 +1104,14 @@ export function App() {
           : cur.update;
       const closeWorkspace = cur.workspaceOpen && !cur.workspaceBusy;
       paletteReturnFocusRef.current = null;
+      modelPickerReturnFocusRef.current = null;
       update((s) => ({
         ...s,
         update: nextUpdate,
         workspaceOpen: closeWorkspace ? false : s.workspaceOpen,
         workspaceError: closeWorkspace ? null : s.workspaceError,
         paletteOpen: false,
+        modelPickerOpen: false,
         renameOpen: false,
         renameBusy: false,
         renameError: null,
@@ -1100,9 +1188,13 @@ export function App() {
     try {
       const snapshot = await bootstrap();
       lastResyncAtRef.current = Date.now();
+      const restoredDraft = draftForSession(snapshot.session?.id ?? null);
       update((s) => ({
         ...s,
         board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+        draft: restoredDraft,
+        historyCursor: null,
+        historyDraft: '',
         startupError: '',
         phase: 'ready',
         focusSignal: s.focusSignal + 1,
@@ -1126,9 +1218,19 @@ export function App() {
     lastResyncAtRef.current = Date.now();
     lastTurnCountRef.current = 0;
     lastSessionKeyRef.current = null;
+    // Reconfiguring setup keeps the composer draft when the same session stays
+    // active; a first-run setup restores whatever draft is saved for its session.
+    const sameSession =
+      ref.current.board.activeSessionId === (snapshot.session?.id ?? null);
+    const nextDraft = sameSession
+      ? ref.current.draft
+      : draftForSession(snapshot.session?.id ?? null);
     update((s) => ({
       ...s,
       board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+      draft: nextDraft,
+      historyCursor: sameSession ? s.historyCursor : null,
+      historyDraft: sameSession ? s.historyDraft : '',
       startupError: '',
       phase: 'ready',
       setupReconfigure: false,
@@ -1161,18 +1263,46 @@ export function App() {
       return;
     }
     const prompt = cur.draft;
+    // Sending clears the current session's saved draft immediately (the host
+    // now owns the prompt). History is only recorded after a successful send.
+    persistDraftForSession(cur.board.activeSessionId, '');
     const optimistic = beginOptimisticTurn(cur.board, prompt, Date.now());
     const turnId = optimistic.turns[optimistic.turns.length - 1]?.id ?? null;
     update((s) => ({
       ...s,
       board: optimistic,
       draft: '',
+      historyCursor: null,
+      historyDraft: '',
       followLatest: true,
       showJump: false,
       focusSignal: s.focusSignal + 1,
     }));
     try {
       const result = await sendPrompt(prompt);
+      // Remember real prompts (trimmed, newest first, consecutive duplicates
+      // collapsed). Slash commands never reach handleSend.
+      const nextHistory = recordPrompt(promptHistoryRef.current, prompt);
+      promptHistoryRef.current = nextHistory;
+      savePromptHistory(nextHistory);
+      // A first message sent from the new-thread composer may have been
+      // adopted into a freshly created session. Keep any text typed while the
+      // send was in flight under the new session's key and drop the stale
+      // `new` bucket so drafts never bleed between threads.
+      const beforeAdopt = ref.current;
+      const adoptedBoard = adoptSentSession(beforeAdopt.board, result.session_id);
+      const fromKey = draftStorageKey(beforeAdopt.board.activeSessionId);
+      const toKey = draftStorageKey(adoptedBoard.activeSessionId);
+      if (fromKey !== toKey) {
+        let moved = clearDraftEntry(draftsRef.current, fromKey);
+        if (beforeAdopt.draft.length > 0) {
+          moved = setDraftEntry(moved, toKey, beforeAdopt.draft);
+        }
+        if (moved !== draftsRef.current) {
+          draftsRef.current = moved;
+          saveDrafts(moved);
+        }
+      }
       update((s) => ({ ...s, board: adoptSentSession(s.board, result.session_id) }));
       lastResyncAtRef.current = Date.now();
     } catch (reason) {
@@ -1182,11 +1312,16 @@ export function App() {
       }
       next = commandFailed(next, describeError(reason));
       // Keep the user's text: restore it when the composer is still empty so a
-      // failed send can be retried without retyping.
+      // failed send can be retried without retyping (and persist it again).
+      if (ref.current.draft.length === 0) {
+        persistDraftForSession(ref.current.board.activeSessionId, prompt);
+      }
       update((s) => ({
         ...s,
         board: next,
         draft: s.draft.length === 0 ? prompt : s.draft,
+        historyCursor: null,
+        historyDraft: '',
       }));
       void resync();
     }
@@ -1361,9 +1496,13 @@ export function App() {
     update((s) => ({ ...s, pendingSessionId: '__new__' }));
     try {
       const detail = await newSession();
+      const nextDraft = draftForSession(detail.session.id);
       update((s) => ({
         ...s,
         board: stateFromSessionDetail(s.board, detail),
+        draft: nextDraft,
+        historyCursor: null,
+        historyDraft: '',
         pendingSessionId: null,
         view: 'workbench',
         inspectorOpen: false,
@@ -1411,9 +1550,13 @@ export function App() {
     update((s) => ({ ...s, pendingSessionId: sessionId }));
     try {
       const detail = await loadSession(sessionId);
+      const nextDraft = draftForSession(detail.session.id);
       update((s) => ({
         ...s,
         board: stateFromSessionDetail(s.board, detail),
+        draft: nextDraft,
+        historyCursor: null,
+        historyDraft: '',
         pendingSessionId: null,
         view: 'workbench',
         inspectorOpen: false,
@@ -1535,9 +1678,13 @@ export function App() {
       lastResyncAtRef.current = Date.now();
       lastTurnCountRef.current = 0;
       lastSessionKeyRef.current = null;
+      const nextDraft = draftForSession(snapshot.session?.id ?? null);
       update((s) => ({
         ...s,
         board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+        draft: nextDraft,
+        historyCursor: null,
+        historyDraft: '',
         pendingSessionId: null,
         view: 'workbench',
         inspectorOpen: false,
@@ -1611,9 +1758,19 @@ export function App() {
       lastResyncAtRef.current = Date.now();
       lastTurnCountRef.current = 0;
       lastSessionKeyRef.current = null;
+      // Deleting a non-active session keeps the current composer untouched; a
+      // fallback session (or the empty new-thread state) restores its draft.
+      const sameSession =
+        (snapshot.session?.id ?? null) === ref.current.board.activeSessionId;
+      const nextDraft = sameSession
+        ? ref.current.draft
+        : draftForSession(snapshot.session?.id ?? null);
       update((s) => ({
         ...s,
         board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+        draft: nextDraft,
+        historyCursor: sameSession ? s.historyCursor : null,
+        historyDraft: sameSession ? s.historyDraft : '',
         deleteTarget: null,
         deleting: false,
         deleteError: null,
@@ -1719,9 +1876,17 @@ export function App() {
       lastResyncAtRef.current = Date.now();
       lastTurnCountRef.current = 0;
       lastSessionKeyRef.current = null;
+      const sameSession =
+        (snapshot.session?.id ?? null) === ref.current.board.activeSessionId;
+      const nextDraft = sameSession
+        ? ref.current.draft
+        : draftForSession(snapshot.session?.id ?? null);
       update((s) => ({
         ...s,
         board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+        draft: nextDraft,
+        historyCursor: sameSession ? s.historyCursor : null,
+        historyDraft: sameSession ? s.historyDraft : '',
         pendingSessionId: null,
         view: 'workbench',
         inspectorOpen: false,
@@ -1799,6 +1964,7 @@ export function App() {
       cur.phase !== 'ready' ||
       cur.setupReconfigure ||
       cur.paletteOpen ||
+      cur.modelPickerOpen ||
       cur.renameOpen ||
       cur.deleteTarget !== null ||
       cur.workspaceOpen ||
@@ -1836,9 +2002,16 @@ export function App() {
     }
   }
 
-  /** Open/focus the composer model picker from any view (`/model`, palette, mod+k). */
+  /**
+   * Open the searchable model picker dialog from any view (`/model`, palette,
+   * mod+k / mod+', or the composer model button). The dialog is rendered at
+   * App level, so switching to the workbench and opening it happen together
+   * (no post-mount timing dance) and the previous focus is remembered so
+   * dismiss/select can restore it.
+   */
   function openModelPicker() {
     const cur = ref.current;
+    if (cur.modelPickerOpen) return;
     if (cur.switchingModel || cur.resyncing) {
       pushToast('info', 'The model is busy switching; try again in a moment.');
       return;
@@ -1847,21 +2020,57 @@ export function App() {
       pushToast('warning', 'No models are available in this workspace.');
       return;
     }
-    const alreadyThere = cur.view === 'workbench';
+    const active = document.activeElement;
+    modelPickerReturnFocusRef.current =
+      active instanceof HTMLElement && active !== document.body ? active : null;
     update((s) => ({
       ...s,
       view: 'workbench',
       setupReconfigure: false,
+      modelPickerOpen: true,
+      projectMenuAnchor: null,
+      sessionMenu: null,
+      paletteOpen: false,
     }));
-    if (alreadyThere) {
-      update((s) => ({ ...s, modelMenuSignal: s.modelMenuSignal + 1 }));
-      return;
+  }
+
+  /** Close the model picker; restore the remembered focus on dismiss (not on select). */
+  function closeModelPicker(restoreFocus = true) {
+    if (!ref.current.modelPickerOpen) return;
+    const anchor = modelPickerReturnFocusRef.current;
+    modelPickerReturnFocusRef.current = null;
+    update((s) => ({ ...s, modelPickerOpen: false }));
+    if (!restoreFocus) return;
+    requestAnimationFrame(() => {
+      if (anchor && anchor.isConnected && !anchor.closest('[inert]')) {
+        anchor.focus();
+        return;
+      }
+      // The previously focused element was unmounted (e.g. opened with mod+k
+      // from Home/Search/Settings): fall back to focusing the composer.
+      update((s) => ({ ...s, focusSignal: s.focusSignal + 1 }));
+    });
+  }
+
+  /** Picking a model closes the dialog and runs the existing `set_model` flow. */
+  function handleModelPickerSelect(modelId: string) {
+    if (!ref.current.modelPickerOpen) return;
+    closeModelPicker(true);
+    if (modelId !== ref.current.board.modelId) {
+      void handleSelectModel(modelId);
     }
-    // The composer (and its model dropdown) mounts on the next commit; bump the
-    // open signal after mount so the dropdown effect opens and focuses it.
-    window.setTimeout(() => {
-      update((s) => ({ ...s, modelMenuSignal: s.modelMenuSignal + 1 }));
-    }, 90);
+  }
+
+  /** Footer: Manage models → Settings → Models. */
+  function handleModelPickerManage() {
+    closeModelPicker(false);
+    openSettingsView('models');
+  }
+
+  /** Footer: Connect provider → Settings → Providers. */
+  function handleModelPickerConnect() {
+    closeModelPicker(false);
+    openSettingsView('providers');
   }
 
   function runPaletteCommand(id: PaletteCommandId) {
@@ -2052,9 +2261,17 @@ export function App() {
       lastResyncAtRef.current = Date.now();
       lastTurnCountRef.current = 0;
       lastSessionKeyRef.current = null;
+      const sameSession =
+        (snapshot.session?.id ?? null) === ref.current.board.activeSessionId;
+      const nextDraft = sameSession
+        ? ref.current.draft
+        : draftForSession(snapshot.session?.id ?? null);
       update((s) => ({
         ...s,
         board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+        draft: nextDraft,
+        historyCursor: sameSession ? s.historyCursor : null,
+        historyDraft: sameSession ? s.historyDraft : '',
         workspaceOpen: false,
         workspaceBusy: false,
         workspaceError: null,
@@ -2253,9 +2470,61 @@ export function App() {
     update((s) => ({ ...s, inspectorOpen: !s.inspectorOpen }));
   }, [update]);
 
+  // Drafts (T18): every edit persists under the active session's key (or the
+  // new-thread bucket) and leaves history-browsing mode. History recall itself
+  // updates only the visible draft, so the saved in-progress draft is never
+  // overwritten until the user edits, sends, or switches sessions.
   const handleDraftChange = useCallback((next: string) => {
-    update((s) => (s.draft === next ? s : { ...s, draft: next }));
+    persistDraftForSession(ref.current.board.activeSessionId, next);
+    update((s) =>
+      s.draft === next && s.historyCursor === null && s.historyDraft === ''
+        ? s
+        : { ...s, draft: next, historyCursor: null, historyDraft: '' },
+    );
   }, [update]);
+
+  /**
+   * Prompt-history navigation (ArrowUp/Down from the composer). `older` enters
+   * at the newest prompt (keeping the in-progress draft), walks to the oldest
+   * and clamps there; `newer` walks back and restores the in-progress draft
+   * after the newest entry. The composer's boundary checks decide when to call.
+   */
+  function handleHistoryNavigate(direction: HistoryDirection) {
+    const cur = ref.current;
+    const history = promptHistoryRef.current;
+    if (history.length === 0) return;
+    if (direction === 'older') {
+      const next = historyStep(cur.historyCursor, history.length, 'older');
+      if (next === null) return;
+      const inProgress = cur.historyCursor === null ? cur.draft : cur.historyDraft;
+      update((s) => ({
+        ...s,
+        draft: history[next] ?? '',
+        historyDraft: inProgress,
+        historyCursor: next,
+        historyNavSignal: s.historyNavSignal + 1,
+      }));
+      return;
+    }
+    if (cur.historyCursor === null) return;
+    const next = historyStep(cur.historyCursor, history.length, 'newer');
+    if (next === null) {
+      update((s) => ({
+        ...s,
+        draft: s.historyDraft,
+        historyDraft: '',
+        historyCursor: null,
+        historyNavSignal: s.historyNavSignal + 1,
+      }));
+      return;
+    }
+    update((s) => ({
+      ...s,
+      draft: history[next] ?? '',
+      historyCursor: next,
+      historyNavSignal: s.historyNavSignal + 1,
+    }));
+  }
 
   // Single top-level dispatcher for `/` commands selected from the composer
   // popup. Custom `.opencode/commands` templates and `/review` + `/init`
@@ -2271,17 +2540,29 @@ export function App() {
     // and focus it; nothing runs until the user sends.
     const template = command.template ?? commandPrefill(name);
     if (template !== null) {
-      update((s) => ({ ...s, draft: template, focusSignal: s.focusSignal + 1 }));
+      persistDraftForSession(ref.current.board.activeSessionId, template);
+      update((s) => ({
+        ...s,
+        draft: template,
+        historyCursor: null,
+        historyDraft: '',
+        focusSignal: s.focusSignal + 1,
+      }));
       return;
     }
     // Direct commands consume the slash text and keep the composer focused —
-    // except `/open`, which hands focus to the palette's search field.
-    const resetDraft = (focus = true) =>
+    // except `/open`, which hands focus to the palette's search field. The
+    // consumed text also clears the session's saved draft.
+    const resetDraft = (focus = true) => {
+      persistDraftForSession(ref.current.board.activeSessionId, '');
       update((s) => ({
         ...s,
         draft: '',
+        historyCursor: null,
+        historyDraft: '',
         focusSignal: focus ? s.focusSignal + 1 : s.focusSignal,
       }));
+    };
     if (isUpdateInFlight(cur.update.phase)) {
       resetDraft();
       pushToast('warning', 'An update is installing — commands are unavailable until it finishes.');
@@ -2340,7 +2621,7 @@ export function App() {
           pushToast('warning', 'No models are available in this workspace.');
           return;
         }
-        update((s) => ({ ...s, modelMenuSignal: s.modelMenuSignal + 1 }));
+        openModelPicker();
         return;
       case 'rename':
         if (cur.board.activeSessionId === null) {
@@ -2449,11 +2730,16 @@ export function App() {
   }
 
   // --- View switching ------------------------------------------------------
-  function handleOpenSettings() {
+  // Settings is controlled by App state so the model picker's footer can deep
+  // link straight to Models / Providers; a normal open still starts on
+  // Preferences (the pre-T18 behaviour).
+  function openSettingsView(tab: SettingsTabId) {
     if (isUpdateInFlight(ref.current.update.phase)) return;
     update((s) => ({
       ...s,
       view: 'settings',
+      settingsTab: tab,
+      modelPickerOpen: false,
       setupReconfigure: false,
       projectMenuAnchor: null,
       sessionMenu: null,
@@ -2466,6 +2752,10 @@ export function App() {
     // Remote status is independent of the runtime phase (the Server page shows
     // a read-only note when not ready, but the server status is still useful).
     void refreshRemoteStatus();
+  }
+
+  function handleOpenSettings() {
+    openSettingsView('preferences');
   }
 
   function handleOpenWorkbench() {
@@ -2542,6 +2832,16 @@ export function App() {
       }
       return;
     }
+    // The model picker is modal too: its search field/dialog owns arrows,
+    // Enter, Tab and Esc; the fallback Esc below still closes it if focus
+    // somehow left the dialog. No shell shortcut fires behind it.
+    if (cur.modelPickerOpen) {
+      if (event.key === 'Escape' && !mod && !event.altKey && !event.shiftKey) {
+        event.preventDefault();
+        closeModelPicker(true);
+      }
+      return;
+    }
     // Permission/workspace/rename/delete dialogs own their Escape/Tab handling.
     if (cur.renameOpen || cur.deleteTarget !== null) return;
 
@@ -2572,6 +2872,7 @@ export function App() {
       if (
         currentPermission(cur.board.permissions) !== null ||
         cur.workspaceOpen ||
+        cur.modelPickerOpen ||
         cur.projectMenuAnchor !== null ||
         cur.sessionMenu !== null ||
         cur.setupReconfigure ||
@@ -2591,6 +2892,7 @@ export function App() {
     const busyGuard =
       currentPermission(cur.board.permissions) !== null ||
       cur.workspaceOpen ||
+      cur.modelPickerOpen ||
       cur.setupReconfigure ||
       cur.pendingSessionId !== null ||
       cur.resyncing ||
@@ -2792,9 +3094,15 @@ export function App() {
   const onModeStable = useCallback((next: AgentMode) => {
     void handleMode(next);
   }, []);
-  const onSelectModelStable = useCallback((modelId: string) => {
-    void handleSelectModel(modelId);
+  const onOpenModelPickerStable = useCallback(() => {
+    openModelPicker();
   }, []);
+  const onHistoryNavigateStable = useCallback((direction: HistoryDirection) => {
+    handleHistoryNavigate(direction);
+  }, []);
+  const onSettingsTabStable = useCallback((tab: SettingsTabId) => {
+    update((s) => (s.settingsTab === tab ? s : { ...s, settingsTab: tab }));
+  }, [update]);
   const onReasoningEffortStable = useCallback((effort: ReasoningEffort | null) => {
     void handleSelectReasoningEffort(effort);
   }, []);
@@ -2826,6 +3134,7 @@ export function App() {
     permissionRequest !== null ||
     state.workspaceOpen ||
     state.paletteOpen ||
+    state.modelPickerOpen ||
     state.renameOpen ||
     state.deleteTarget !== null;
   const updateBusy = isUpdateInFlight(state.update.phase);
@@ -3309,6 +3618,8 @@ export function App() {
       <SettingsView
         appVersion={state.appVersion}
         phase={state.phase}
+        activeTab={state.settingsTab}
+        onSelectTab={onSettingsTabStable}
         board={board}
         update={state.update}
         overview={state.settingsOverview}
@@ -3401,8 +3712,12 @@ export function App() {
           modelId={board.modelId}
           models={board.models}
           modelBusy={state.switchingModel}
-          onSelectModel={onSelectModelStable}
-          modelMenuSignal={state.modelMenuSignal}
+          modelPickerOpen={state.modelPickerOpen}
+          onOpenModelPicker={onOpenModelPickerStable}
+          historyCount={promptHistoryRef.current.length}
+          historyCursor={state.historyCursor}
+          historySignal={state.historyNavSignal}
+          onHistoryNavigate={onHistoryNavigateStable}
           reasoningEffort={board.reasoningEffort}
           reasoningVariants={board.reasoningVariants}
           reasoningPending={state.switchingEffort}
@@ -3671,6 +3986,20 @@ export function App() {
             closePalette(false);
             void handleOpenSession(sessionId);
           }}
+        />
+      )}
+
+      {state.modelPickerOpen && state.phase === 'ready' && !state.setupReconfigure && (
+        <ModelPickerDialog
+          models={board.models}
+          currentModelId={board.modelId}
+          favouriteIds={state.preferences.favouriteModels}
+          hiddenModelIds={state.preferences.hiddenModels}
+          onSelect={handleModelPickerSelect}
+          onToggleFavourite={handleToggleFavouriteModel}
+          onManageModels={handleModelPickerManage}
+          onConnectProvider={handleModelPickerConnect}
+          onDismiss={() => closeModelPicker(true)}
         />
       )}
 

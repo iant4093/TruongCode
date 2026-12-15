@@ -15,6 +15,7 @@ import {
   parsePreferences,
   reduceMotionDescription,
   savePreferences,
+  toggleFavouriteModel,
   toggleHiddenModel,
   type PreferenceStorage,
   type UiPreferences,
@@ -64,6 +65,7 @@ describe('UI preference defaults', () => {
       soundErrors: false,
       soundInterface: false,
       hiddenModels: [],
+      favouriteModels: [],
     });
     expect(ZOOM_OPTIONS.map(([value]) => value)).toEqual([90, 100, 110, 120]);
   });
@@ -82,6 +84,7 @@ describe('preference validation', () => {
       zoom: 137,
       reduceMotion: 'sometimes',
       hiddenModels: ['a', ' a ', '', 42, 'b', 'b', null],
+      favouriteModels: [' gpt-4.1 ', 'gpt-4.1', 7, '', 'big-pickle'],
       unknown: true,
     });
     expect(parsed).toEqual({
@@ -93,6 +96,7 @@ describe('preference validation', () => {
       zoom: 100,
       reduceMotion: 'system',
       hiddenModels: ['a', 'b'],
+      favouriteModels: ['gpt-4.1', 'big-pickle'],
     });
   });
 
@@ -105,6 +109,7 @@ describe('preference validation', () => {
       zoom: 120,
       reduceMotion: 'on',
       hiddenModels: ['gpt-6.3-astra'],
+      favouriteModels: ['big-pickle'],
     });
     expect(parsed).toEqual<UiPreferences>({
       ...DEFAULT_PREFERENCES,
@@ -115,6 +120,7 @@ describe('preference validation', () => {
       zoom: 120,
       reduceMotion: 'on',
       hiddenModels: ['gpt-6.3-astra'],
+      favouriteModels: ['big-pickle'],
     });
     expect(parsePreferences({ zoom: 90, reduceMotion: 'off' })).toMatchObject({ zoom: 90, reduceMotion: 'off' });
     // Light is a real scheme now (T10); invalid schemes still fall back to dark.
@@ -136,6 +142,7 @@ describe('localStorage persistence', () => {
       reduceMotion: 'on',
       colorScheme: 'system',
       hiddenModels: ['claude-fable-5-2', 'gpt-4.1'],
+      favouriteModels: ['big-pickle', 'openrouter/free'],
     };
     expect(savePreferences(prefs, storage)).toBe(true);
     expect(storage.data.has(PREFS_STORAGE_KEY)).toBe(true);
@@ -249,5 +256,15 @@ describe('model visibility helpers', () => {
     expect(modelVisibilityCounts(all, [])).toEqual({ visible: 3, hidden: 0, total: 3 });
     expect(modelVisibilityCounts(all, ['b', 'missing'])).toEqual({ visible: 2, hidden: 1, total: 3 });
     expect(modelVisibilityCounts([], [])).toEqual({ visible: 0, hidden: 0, total: 0 });
+  });
+
+  it('toggles favourite ids without duplicates, trimming blanks and keeping unknown ids', () => {
+    expect(toggleFavouriteModel([], 'big-pickle')).toEqual(['big-pickle']);
+    expect(toggleFavouriteModel(['big-pickle'], 'big-pickle')).toEqual([]);
+    expect(toggleFavouriteModel(['a', 'b'], ' a ')).toEqual(['b']);
+    expect(toggleFavouriteModel(['a'], 'c')).toEqual(['a', 'c']);
+    expect(toggleFavouriteModel(['a'], '   ')).toEqual(['a']);
+    // Backward-compatible prefs without favouriteModels default to no favourites.
+    expect(parsePreferences({ hiddenModels: ['a'] }).favouriteModels).toEqual([]);
   });
 });
