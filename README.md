@@ -441,7 +441,7 @@ The repository follows [TruongTemplate](https://github.com/iant4093/TruongTempla
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked                     # 681 tests
+cargo test --workspace --locked                     # 682 tests
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
 cd apps/desktop
