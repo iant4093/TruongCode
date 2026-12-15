@@ -1,10 +1,13 @@
-// Brandless OpenCode-style sidebar (T8): no brand header, no Settings/version
-// footer. Top nav is Home (⌘B), Search sessions (no hint) and New session
-// (⌘T); below a quiet current-project switcher and a single-line "Session"
-// list with hover-revealed ⋯ actions. Settings moved to Home's Projects column
-// (plus ⌘, and the command palette); onboarding/loading keep their own links.
-// Row metadata lives in the row tooltip; macOS gets an overlay-titlebar drag
-// spacer at the top.
+// OpenCode-style sidebar (T8) with a deliberate T11 exception: the real
+// TruongCode app icon + name sits at the very top-left on every view and is a
+// Home button (disabled while setup/loading/reconfigure or update-locked,
+// matching the Home row). Top nav is Home (⌘B), Search sessions (no hint) and
+// New session (⌘T); below a quiet current-project switcher and a single-line
+// "Session" list with hover-revealed ⋯ actions. Settings moved to Home's
+// Projects column (plus ⌘, and the command palette); onboarding/loading keep
+// their own links. Row metadata lives in the row tooltip; macOS gets an
+// overlay-titlebar drag spacer above the brand row (so the logo never collides
+// with the traffic lights); the brand row's empty area is also a drag region.
 import { memo, useMemo } from 'react';
 import {
   ChevronsUpDown,
@@ -18,6 +21,7 @@ import {
   Search,
 } from 'lucide-react';
 import type { SessionDto } from '../contract';
+import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
 import { layoutSessions, sessionTitle } from '../lib/sessions';
 import {
   sessionMeta,
@@ -96,6 +100,26 @@ function SidebarImpl({
       {isTauri() && nativeMacTitlebar && (
         <div className="sidebar-titlebar" data-tauri-drag-region />
       )}
+      <div className="sidebar-brand-row" data-tauri-drag-region>
+        <button
+          type="button"
+          className="sidebar-brand"
+          aria-label={brandHomeLabel()}
+          title={`${BRAND_NAME} — Home`}
+          disabled={!ready || locked}
+          onClick={onOpenHome}
+        >
+          <img
+            src="/app-icon.png"
+            width={22}
+            height={22}
+            alt=""
+            className="sidebar-brand-icon"
+            draggable={false}
+          />
+          <span className="sidebar-brand-name">{BRAND_NAME}</span>
+        </button>
+      </div>
       <nav aria-label="Primary navigation" className="sidebar-nav">
         <div className="sidebar-primary-nav" role="group" aria-label="Views">
           <button

@@ -5979,15 +5979,10 @@
   gap: 24px;
 }
 
+/* T11: the splash wordmark is now <BrandWordmark />; its styles live at the
+   end of this file (.brand-wordmark). Keep the hook class on the root. */
 .new-thread-wordmark {
   margin: 0;
-  text-align: center;
-  color: rgba(255, 255, 255, 0.085);
-  font-family: var(--font-sans);
-  font-size: clamp(56px, 7.3vw, 102px);
-  font-weight: 700;
-  letter-spacing: -0.045em;
-  line-height: 1;
   user-select: none;
   pointer-events: none;
 }
@@ -7303,7 +7298,6 @@ html[data-resolved-scheme='light'] .sidebar-resources.is-active,
 html[data-resolved-scheme='light'] .sidebar-status-trigger.is-active { background: rgba(0, 0, 0, 0.08); border-color: #bfbab0; }
 
 /* ---- New thread ---- */
-html[data-resolved-scheme='light'] .new-thread-wordmark { color: rgba(28, 26, 22, 0.09); }
 html[data-resolved-scheme='light'] .composer-project-row { color: var(--text-muted); }
 html[data-resolved-scheme='light'] .composer-project-trigger:hover { background: rgba(0, 0, 0, 0.055); color: var(--text-primary); }
 
@@ -7550,3 +7544,422 @@ html[data-resolved-scheme='light'] .diff-hunk-head { background: #f6f4ef; color:
 html[data-resolved-scheme='light'] .diff-raw { background: #f6f4ef; }
 html[data-resolved-scheme='light'] .permission-shield { background: var(--warn-bg); color: var(--warn-text); }
 html[data-resolved-scheme='light'] .permission-foot .keycap { background: #f0ede7; border-color: #d3cec4; color: #4b4841; }
+
+/* ==========================================================================
+   T11 — Always-visible TruongCode brand + new-thread splash wordmark
+   (deliberate user-approved exception to the T8 brandless sidebar)
+   ========================================================================== */
+
+/* ---- Sidebar brand row: top-left on every view; nav scrolls beneath it ---- */
+.app-sidebar {
+  overflow: hidden;
+}
+
+.sidebar-brand-row {
+  flex: none;
+  display: flex;
+  align-items: center;
+  min-height: 42px;
+  padding: 10px 10px 4px 11px;
+  /* Empty row area is a window-drag handle; the button itself is not. */
+  user-select: none;
+}
+
+/* Tauri macOS: the 40px sidebar-titlebar drag spacer sits above this row so
+   the brand clears the native traffic lights; browser/Windows start at y≈10. */
+.native-titlebar .sidebar-brand-row {
+  padding-top: 3px;
+}
+
+.sidebar-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 8px 4px 5px;
+  margin-left: -2px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.sidebar-brand:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.065);
+}
+
+.sidebar-brand:active:not(:disabled) {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.sidebar-brand:focus-visible {
+  outline: 2px solid #aaa;
+  outline-offset: 1px;
+}
+
+/* Loading/setup/reconfigure/update locks: the brand stays fully visible and
+   keeps the same Home affordance the Home row has (disabled there too). */
+.sidebar-brand:disabled {
+  cursor: default;
+  opacity: 0.9;
+}
+
+.sidebar-brand-icon {
+  flex: none;
+  display: block;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.5),
+    0 0 0 1px rgba(255, 255, 255, 0.09);
+}
+
+.sidebar-brand-name {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.012em;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.app-sidebar .sidebar-nav {
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
+}
+
+.app-sidebar .sidebar-nav::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+
+html[data-resolved-scheme='light'] .sidebar-brand {
+  color: #1f1e1b;
+}
+
+html[data-resolved-scheme='light'] .sidebar-brand:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.06);
+}
+
+html[data-resolved-scheme='light'] .sidebar-brand:active:not(:disabled) {
+  background: rgba(0, 0, 0, 0.085);
+}
+
+html[data-resolved-scheme='light'] .sidebar-brand-icon {
+  box-shadow:
+    0 1px 2px rgba(40, 32, 20, 0.24),
+    0 0 0 1px rgba(40, 32, 20, 0.14);
+}
+
+/* ---- Splash wordmark ---- */
+.brand-wordmark {
+  --wm-font: 'Arial Rounded MT Bold', 'SF Pro Rounded', 'Hiragino Maru Gothic ProN',
+    'Avenir Next', 'Segoe UI', 'Helvetica Neue', sans-serif;
+  --wm-text: #f6f3ec;
+  --wm-text-end: #c7c0b1;
+  --wm-echo: rgba(255, 255, 255, 0.17);
+  --wm-outline: #f2eee4;
+  --wm-aura: rgba(236, 222, 194, 0.11);
+  --wm-dot: rgba(255, 255, 255, 0.15);
+  --wm-sheen: rgba(255, 255, 255, 0.55);
+  --wm-caption: #a9a397;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 2px 0 0;
+  isolation: isolate;
+  font-family: var(--wm-font);
+}
+
+html[data-resolved-scheme='light'] .brand-wordmark {
+  --wm-text: #22201c;
+  --wm-text-end: #6f685c;
+  --wm-echo: rgba(32, 27, 20, 0.16);
+  --wm-outline: #2b2823;
+  --wm-aura: rgba(122, 106, 78, 0.12);
+  --wm-dot: rgba(32, 27, 20, 0.16);
+  --wm-sheen: rgba(255, 255, 255, 0.9);
+  --wm-caption: #746d60;
+}
+
+.brand-wordmark-aura {
+  position: absolute;
+  inset: -44px -36px -26px;
+  z-index: -1;
+  border-radius: 50%;
+  background: radial-gradient(ellipse at 50% 48%, var(--wm-aura), transparent 68%);
+  filter: blur(4px);
+  animation: wm-aura-in 1100ms ease both;
+  pointer-events: none;
+}
+
+.brand-wordmark-grid {
+  position: absolute;
+  inset: -20px -44px;
+  z-index: -1;
+  background-image: radial-gradient(var(--wm-dot) 1px, transparent 1.25px);
+  background-size: 14px 14px;
+  -webkit-mask-image: radial-gradient(ellipse at 50% 50%, #000 0%, transparent 72%);
+  mask-image: radial-gradient(ellipse at 50% 50%, #000 0%, transparent 72%);
+  opacity: 0.55;
+  animation: wm-grid-in 1200ms ease both;
+  pointer-events: none;
+}
+
+.brand-wordmark-lockup {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(8px, 1vw, 14px);
+  max-width: 100%;
+  padding: 0 6px;
+}
+
+.brand-wordmark-mark {
+  flex: none;
+  display: inline-flex;
+  width: clamp(30px, 3.1vw, 45px);
+  aspect-ratio: 1;
+  border-radius: 24%;
+  overflow: hidden;
+  transform: rotate(-6deg);
+  box-shadow:
+    0 10px 28px rgba(0, 0, 0, 0.5),
+    0 0 0 1px rgba(255, 255, 255, 0.12);
+  animation: wm-mark-in 640ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
+}
+
+.brand-wordmark-mark img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+html[data-resolved-scheme='light'] .brand-wordmark-mark {
+  box-shadow:
+    0 8px 22px rgba(48, 38, 20, 0.22),
+    0 0 0 1px rgba(48, 38, 20, 0.14);
+}
+
+.brand-wordmark-text {
+  position: relative;
+  display: inline-block;
+  font-family: var(--wm-font);
+  font-size: clamp(46px, 6.5vw, 94px);
+  font-weight: 800;
+  letter-spacing: -0.06em;
+  line-height: 1.02;
+  white-space: nowrap;
+}
+
+.brand-wordmark-layer {
+  display: inline-flex;
+  align-items: baseline;
+  white-space: nowrap;
+}
+
+.brand-wordmark-layer-solid {
+  position: relative;
+  z-index: 1;
+}
+
+.brand-wordmark-letter {
+  display: inline-block;
+  will-change: transform, opacity;
+  animation: wm-letter-rise 680ms cubic-bezier(0.18, 0.86, 0.24, 1) both;
+  animation-delay: calc(var(--i) * 42ms);
+}
+
+/* "truong" — solid warm gradient; "code" — gradient fill with a crisp stroke
+   so the second half reads as a lighter outlined finish. */
+.brand-wordmark-layer-solid .brand-wordmark-letter-solid {
+  background: linear-gradient(155deg, var(--wm-text) 18%, var(--wm-text-end) 96%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.brand-wordmark-layer-solid .brand-wordmark-letter-outline {
+  background: linear-gradient(155deg, var(--wm-text) 8%, var(--wm-text-end) 90%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-stroke: 1.35px var(--wm-outline);
+}
+
+/* Offset outlined echo behind the solid letters — the layered brand look. */
+.brand-wordmark-echo {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  z-index: 0;
+  transform: translate(6px, 6px);
+  pointer-events: none;
+}
+
+.brand-wordmark-echo .brand-wordmark-layer {
+  color: transparent;
+  -webkit-text-stroke: 1.3px var(--wm-echo);
+}
+
+.brand-wordmark-echo .brand-wordmark-letter {
+  animation-delay: calc(var(--i) * 42ms + 80ms);
+}
+
+/* One-shot light sweep clipped to the wordmark text. */
+.brand-wordmark-text::after {
+  content: attr(data-text);
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  font: inherit;
+  letter-spacing: inherit;
+  white-space: nowrap;
+  color: transparent;
+  background-image: linear-gradient(
+    105deg,
+    transparent 34%,
+    var(--wm-sheen) 49%,
+    transparent 63%
+  );
+  background-size: 260% 100%;
+  background-repeat: no-repeat;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: wm-sweep 1600ms cubic-bezier(0.3, 0.1, 0.3, 1) 560ms both;
+}
+
+.brand-wordmark-caption {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  max-width: 100%;
+  color: var(--wm-caption);
+  font-family: var(--font-sans);
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.23em;
+  line-height: 1.5;
+  text-transform: uppercase;
+  white-space: nowrap;
+  animation: wm-caption-in 760ms ease 540ms both;
+}
+
+.brand-wordmark-rule {
+  flex: 1 1 26px;
+  min-width: 16px;
+  max-width: 48px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--wm-caption));
+  opacity: 0.55;
+}
+
+.brand-wordmark-rule:last-child {
+  background: linear-gradient(90deg, var(--wm-caption), transparent);
+}
+
+.brand-wordmark-tag {
+  flex: none;
+  white-space: nowrap;
+}
+
+@keyframes wm-letter-rise {
+  from {
+    opacity: 0;
+    transform: translateY(0.46em) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes wm-mark-in {
+  from {
+    opacity: 0;
+    transform: scale(0.62) rotate(-18deg);
+  }
+  to {
+    opacity: 1;
+    transform: rotate(-6deg);
+  }
+}
+
+@keyframes wm-caption-in {
+  from {
+    opacity: 0;
+    transform: translateY(7px);
+  }
+  to {
+    opacity: 0.92;
+    transform: none;
+  }
+}
+
+@keyframes wm-sweep {
+  0% {
+    background-position: 190% 0;
+    opacity: 0;
+  }
+  22% {
+    opacity: 1;
+  }
+  100% {
+    background-position: -70% 0;
+    opacity: 0;
+  }
+}
+
+@keyframes wm-aura-in {
+  from {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes wm-grid-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 0.55;
+  }
+}
+
+/* Reduce motion: the global T9 rules already force `animation: none !important`
+   for Reduce motion "On" and for System + prefers-reduced-motion. These base
+   styles are the final frame, so the wordmark appears complete and static. */
+html[data-reduce-motion='on'] .brand-wordmark *,
+html[data-reduce-motion='on'] .brand-wordmark *::after,
+html[data-reduce-motion='on'] .brand-wordmark *::before {
+  animation: none !important;
+  transition: none !important;
+}
+
+@media (max-width: 600px) {
+  .brand-wordmark-caption {
+    font-size: 8.5px;
+    letter-spacing: 0.16em;
+  }
+
+  .brand-wordmark-rule {
+    display: none;
+  }
+}
