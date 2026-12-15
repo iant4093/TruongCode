@@ -152,17 +152,13 @@ export function PreferencesPanel({
           <h3 id="settings-preferences-title" className="settings-page-title">
             Preferences
           </h3>
-          <p className="muted settings-page-sub">
-            General behavior for the composer and permissions. Changes apply immediately and are
-            saved on this device.
-          </p>
         </div>
       </div>
 
       <div className="card settings-pref-card" role="group" aria-label="Composer and permission preferences">
         <Row
           title="Show agent"
-          description="Show a compact Build / Plan dropdown in the composer toolbar. Off keeps the composer minimal — Plan mode still shows a quiet Plan pill."
+          description="Compact Build / Plan control in the composer."
         >
           <ToggleSwitch
             checked={preferences.showAgent}
@@ -172,7 +168,7 @@ export function PreferencesPanel({
         </Row>
         <Row
           title="Spellcheck"
-          description="Underline misspelled words while typing in the composer."
+          description="Underline misspellings."
         >
           <ToggleSwitch
             checked={preferences.spellcheck}
@@ -182,7 +178,7 @@ export function PreferencesPanel({
         </Row>
         <Row
           title="Auto-accept permissions"
-          description="Approve incoming permission requests automatically (allow once) without showing the dialog. Global Deny rules still apply. Off shows every prompt."
+          description="Approve prompts allow-once. Global Deny still applies."
         >
           <ToggleSwitch
             checked={preferences.autoAcceptPermissions}
@@ -199,8 +195,7 @@ export function PreferencesPanel({
             <div>
               <div className="settings-card-title">Current workspace</div>
               <p className="muted settings-card-description">
-                Sessions, snapshots and agent files stay local to this folder. Provider, key and
-                model management live under Providers.
+                Sessions and snapshots stay here.
               </p>
             </div>
             <div className="settings-workspace-actions">
@@ -304,13 +299,13 @@ export function AppearancePanel({
         </Row>
         <Row
           title="Theme"
-          description="TruongCode — the bundled Codex-style surface. Dark and Light follow the color scheme above; other theme presets are not available in this build."
+          description="Bundled surface."
         >
           <span className="settings-static-value">TruongCode Dark / Light</span>
         </Row>
         <Row
           title="UI Font"
-          description="Font stack used for the interface text. Options map to fonts installed on your system; missing fonts fall back naturally."
+          description="Interface font."
         >
           <select
             className="settings-select"
@@ -327,7 +322,7 @@ export function AppearancePanel({
         </Row>
         <Row
           title="Code Font"
-          description="Font stack used for code blocks, inline code and monospace paths. Falls back naturally when a font is absent."
+          description="Code and path font."
         >
           <select
             className="settings-select"
@@ -344,7 +339,7 @@ export function AppearancePanel({
         </Row>
         <Row
           title="Zoom"
-          description="Make text and controls larger or smaller across the whole app. 100% is the default."
+          description="Scales the interface."
         >
           <SegmentedControl
             label="Zoom"
@@ -365,16 +360,6 @@ export function AppearancePanel({
           />
         </Row>
       </div>
-      <p className="settings-footnote">
-        Color scheme switches the shell, sidebar, panel, workbench, Home, Settings, menus, dialogs,
-        toasts, onboarding, inline code and diffs between the bundled Dark and Light palettes;
-        fenced code blocks keep the dark Shiki syntax surface in both schemes. System follows your
-        OS appearance live. Font choices apply immediately via the interface and mono CSS
-        variables. Zoom scales the app shell (sidebar, panel, composer and inline composer popups)
-        from 90% to 120%; floating menus and dialogs stay at their normal size so they always fit
-        the window. Reduce motion “On” disables animations and transitions everywhere; “Off”
-        allows them even when your system prefers reduced motion.
-      </p>
     </section>
   );
 }
@@ -431,10 +416,6 @@ export function ModelsPanel({
           <h3 id="settings-models-title" className="settings-page-title">
             Models
           </h3>
-          <p className="muted settings-page-sub">
-            Choose which models appear in the composer model picker. Visibility is saved on this
-            device; all models remain available to the runtime.
-          </p>
         </div>
         <div className="settings-page-actions">
           {counts.hidden > 0 && (
@@ -452,9 +433,8 @@ export function ModelsPanel({
               Title generation model
             </label>
             <p className="muted settings-card-description">
-              Model used for automatic session titles after the first reply.{' '}
-              <strong>Automatic</strong> follows the explore model (or the chat model). The main
-              chat model and subagents are never changed.
+              Auto-titles after the first reply. <strong>Automatic</strong> follows the explore or
+              chat model.
             </p>
           </div>
           <div className="settings-title-model-control">
@@ -550,9 +530,7 @@ export function ModelsPanel({
             <div className="settings-card-title">
               No models match &ldquo;{query.trim()}&rdquo;
             </div>
-            <p className="muted settings-card-description">
-              Try a model name, raw id or provider (for example Claude, gpt, Gemini, OpenRouter).
-            </p>
+            <p className="muted settings-card-description">Try a name, id or provider.</p>
             <div>
               <button type="button" className="button" onClick={() => setQuery('')}>
                 Clear search
@@ -628,14 +606,6 @@ export function ModelsPanel({
         </div>
       )}
 
-      <p className="settings-footnote">
-        Hidden models are removed from the composer model dropdown (and therefore from{' '}
-        <code>/model</code> and the palette’s “Open model menu”). The currently active model stays
-        visible as the selected label if you hide it. Provider switches show or hide every model of
-        that provider — even while a model search is active — and the per-provider count always
-        covers the whole provider. Changing the title-generation model never changes the chat
-        model.
-      </p>
     </section>
   );
 }
@@ -683,10 +653,6 @@ export function ProjectsPanel({
           <h3 id="settings-projects-title" className="settings-page-title">
             Projects
           </h3>
-          <p className="muted settings-page-sub">
-            Workspaces discovered from your session history, plus the folder currently open.
-            Selecting a project opens it in the workbench.
-          </p>
         </div>
         <div className="settings-page-actions">
           <button
@@ -749,8 +715,8 @@ export function ProjectsPanel({
             </div>
             <p className="muted settings-card-description">
               {projects.length === 0
-                ? 'Add a project with the button above, or send a prompt in the workbench to create the first workspace entry.'
-                : 'Try a project name or path, or clear the search.'}
+                ? 'Add a project or send a prompt.'
+                : 'Try a name or path.'}
             </p>
             {projects.length > 0 && (
               <div>
@@ -799,10 +765,6 @@ export function ProjectsPanel({
           </ul>
         </div>
       )}
-      <p className="settings-footnote">
-        Projects come from the same live overview as Home. There is no remove or rename action in
-        this build — project metadata follows your session history and open folder.
-      </p>
     </section>
   );
 }
@@ -850,10 +812,6 @@ export function ProvidersPanel({
           <h3 id="settings-providers-title" className="settings-page-title">
             Providers
           </h3>
-          <p className="muted settings-page-sub">
-            Connect and manage API-key model providers. Connecting opens the existing guided
-            setup; <strong>Cancel setup</strong> returns here.
-          </p>
         </div>
         <div className="settings-page-actions">
           <button
@@ -876,10 +834,9 @@ export function ProvidersPanel({
       {phase !== 'ready' ? (
         <div className="card settings-unavailable">
           <div className="card-body stack-sm">
-            <div className="settings-card-title">Providers are available once the runtime is ready</div>
+            <div className="settings-card-title">Runtime not ready</div>
             <p className="muted settings-card-description">
-              Finish guided setup to load provider configuration, or open Settings &amp; updates
-              while the runtime starts.
+              Finish setup or wait for the runtime to start.
             </p>
           </div>
         </div>
@@ -932,10 +889,7 @@ export function ProvidersPanel({
                 <div className="settings-card-title">
                   No providers match &ldquo;{query.trim()}&rdquo;
                 </div>
-                <p className="muted settings-card-description">
-                  Try a provider name or protocol (Anthropic, OpenRouter, Gemini, Groq, custom…), or
-                  clear the search.
-                </p>
+                <p className="muted settings-card-description">Try a name or protocol.</p>
                 <div>
                   <button type="button" className="button" onClick={() => setQuery('')}>
                     Clear search
@@ -949,10 +903,7 @@ export function ProvidersPanel({
                 Connected providers <span className="muted">({sections.connected.length})</span>
               </h4>
               {sections.connected.length === 0 ? (
-                <p className="muted settings-inline-empty">
-                  No providers connected yet. Connect one below or add a custom OpenAI-compatible
-                  endpoint from guided setup.
-                </p>
+                <p className="muted settings-inline-empty">None connected yet.</p>
               ) : (
                 <div className="card settings-provider-card" role="list" aria-label="Connected providers">
                   {sections.connected.map((provider) => (
@@ -1032,12 +983,7 @@ export function ProvidersPanel({
               )}
             </>
           )}
-          <p className="settings-footnote">
-            API-key providers only — OAuth and subscription sign-in (Claude Agent, GitHub Copilot)
-            are not available in this build. Custom OpenAI-compatible endpoints are added from
-            guided setup and then appear here. Keys are never shown on this page, only whether a
-            key is present.
-          </p>
+          <p className="settings-footnote">Keys are never shown.</p>
         </>
       )}
     </section>
@@ -1056,17 +1002,17 @@ const NOTIFICATION_ROWS: ReadonlyArray<{
   {
     key: 'notifyAgent',
     label: 'Agent',
-    description: 'Show a system notification when the agent is complete or needs attention.',
+    description: 'When the agent finishes or needs attention.',
   },
   {
     key: 'notifyPermissions',
     label: 'Permissions',
-    description: 'Show a system notification when a permission is required.',
+    description: 'When permission is required.',
   },
   {
     key: 'notifyErrors',
     label: 'Errors',
-    description: 'Show a system notification when an error occurs.',
+    description: 'When an error occurs.',
   },
 ];
 
@@ -1088,10 +1034,6 @@ export function NotificationsPanel({
           <h3 id="settings-notifications-title" className="settings-page-title">
             Notifications
           </h3>
-          <p className="muted settings-page-sub">
-            Choose when to receive desktop notifications and hear sounds. Desktop notifications
-            only fire while TruongCode is unfocused or hidden — never for a turn you are watching.
-          </p>
         </div>
       </div>
 
@@ -1111,9 +1053,8 @@ export function NotificationsPanel({
       {permission === 'denied' ? (
         <div className="settings-notify-status is-warn" role="status">
           <div className="settings-notify-status-copy">
-            <strong>Desktop notifications are blocked.</strong> Allow notifications for TruongCode
-            in your system notification settings, then retry. Until then, no OS notifications are
-            sent; in-app sounds and the permission dialog keep working.
+            <strong>Notifications are blocked.</strong> Allow them in system settings, then retry.
+            In-app sounds still work.
           </div>
           <button type="button" className="button" onClick={onRequestPermission}>
             Retry permission
@@ -1122,26 +1063,22 @@ export function NotificationsPanel({
       ) : permission === 'unsupported' ? (
         <div className="settings-notify-status is-warn" role="status">
           <div className="settings-notify-status-copy">
-            <strong>Desktop notifications aren&apos;t available in this environment.</strong> The
-            operating system or browser did not provide a notification API; the toggles are saved
-            and will apply where notifications are supported. In-app sounds still work.
+            <strong>Notifications aren&apos;t available here.</strong> Toggles still save;
+            in-app sounds work.
           </div>
         </div>
       ) : permission === 'granted' ? (
         <div className="settings-notify-status is-ok" role="status">
           <div className="settings-notify-status-copy">
-            <strong>OS permission granted.</strong> Notifications appear when the app is unfocused
-            or hidden. They include only the app name, event type and a short sanitized session
-            title or tool label — never prompts, arguments or credentials.
+            <strong>Permission granted.</strong> Shown only when unfocused or hidden; app name,
+            event and a short title or tool label — never prompts or keys.
           </div>
         </div>
       ) : (
         <div className="settings-notify-status" role="status">
           <div className="settings-notify-status-copy">
-            <strong>OS permission is requested when you enable a desktop notification.</strong>{' '}
-            Desktop notifications only fire while TruongCode is unfocused or hidden, and only for
-            the event types enabled above. They include only the app name, event type and a short
-            sanitized session title or tool label — never prompts, arguments or credentials.
+            <strong>Permission is requested when enabled.</strong> Shown only when unfocused or
+            hidden; never prompts or keys.
           </div>
         </div>
       )}
@@ -1158,11 +1095,6 @@ export function NotificationsPanel({
           </Row>
         ))}
       </div>
-      <p className="settings-footnote">
-        Sounds are short, quiet chimes synthesized in-app with the Web Audio API (no sound packs
-        or files). Notification and sound toggles persist on this device. Questions notifications
-        are not shown — there is no questions surface in this build.
-      </p>
     </section>
   );
 }
@@ -1192,10 +1124,10 @@ export function AboutPanel({
 }) {
   const version = versionLabel(appVersion);
   const links = [
-    { label: 'GitHub repository', url: REPO_URL },
+    { label: 'GitHub', url: REPO_URL },
     { label: 'Releases', url: RELEASES_URL },
     { label: 'README', url: README_URL },
-    { label: 'License (MIT)', url: LICENSE_URL },
+    { label: 'MIT License', url: LICENSE_URL },
   ];
   return (
     <section aria-labelledby="settings-about-title">
@@ -1204,9 +1136,6 @@ export function AboutPanel({
           <h3 id="settings-about-title" className="settings-page-title">
             About
           </h3>
-          <p className="muted settings-page-sub">
-            Version, links and updates for TruongCode.
-          </p>
         </div>
       </div>
 
@@ -1217,7 +1146,7 @@ export function AboutPanel({
             <div>
               <div className="settings-about-name">TruongCode</div>
               <div className="muted settings-about-tagline">
-                Local-first AI coding workbench — native Rust runtime, OpenCode-style desktop shell.
+                Local-first coding workbench.
               </div>
             </div>
             <Badge tone={version ? 'ok' : 'muted'}>{version ? version : 'Version unavailable'}</Badge>
@@ -1236,11 +1165,6 @@ export function AboutPanel({
               </button>
             ))}
           </div>
-          <p className="muted settings-about-note">
-            External links open in your browser. Only the TruongCode GitHub repository pages are
-            allowlisted by the desktop shell. Releases are signed and verified by the in-app
-            updater.
-          </p>
         </div>
       </div>
 
@@ -1256,7 +1180,7 @@ export function AboutPanel({
       />
       {locked && (
         <p className="muted settings-footnote">
-          An update is installing — navigation and setup changes are locked until the app relaunches.
+          Update installing — locked until relaunch.
         </p>
       )}
     </section>

@@ -22,14 +22,14 @@ export interface ProviderChoice {
 
 export const KEY_DETECTED_LABEL = 'Key detected';
 export const RECOMMENDED_LABEL = 'Recommended';
-export const CUSTOM_PROVIDER_LABEL = 'Custom OpenAI-compatible provider…';
-export const PROVIDER_STEP_EYEBROW = 'First-run setup · Step 1 of 3';
-export const CONNECT_STEP_EYEBROW = 'First-run setup · Step 2 of 3';
-export const WORKSPACE_STEP_EYEBROW = 'First-run setup · Step 3 of 3';
-export const CUSTOM_STEP_EYEBROW = 'First-run setup · Custom provider';
+export const CUSTOM_PROVIDER_LABEL = 'Custom provider…';
+export const PROVIDER_STEP_EYEBROW = 'Setup 1/3';
+export const CONNECT_STEP_EYEBROW = 'Setup 2/3';
+export const WORKSPACE_STEP_EYEBROW = 'Setup 3/3';
+export const CUSTOM_STEP_EYEBROW = 'Setup · Custom';
 export const SETUP_BADGE_LABEL = 'Get started';
-export const START_LABEL = 'Start using TruongCode';
-export const START_BUSY_LABEL = 'Setting things up…';
+export const START_LABEL = 'Start';
+export const START_BUSY_LABEL = 'Starting…';
 export const POPULAR_HEADING = 'Popular providers';
 
 /**
@@ -216,15 +216,15 @@ export function keyStatusFor(provider: SetupProvider, changing: boolean): KeySta
   if (provider.key_source === 'environment') {
     return {
       kind: 'environment',
-      message: `Using ${provider.env_var} from your environment`,
-      detail: 'Environment keys take precedence over keys saved on this device.',
+      message: `Using ${provider.env_var}`,
+      detail: 'Overrides saved keys.',
     };
   }
   if (provider.key_source === 'stored' && !changing) {
     return {
       kind: 'stored',
-      message: 'API key saved on this device',
-      detail: 'Stored in your local credentials file — no need to paste it again.',
+      message: 'Key saved on this device',
+      detail: 'Saved locally.',
     };
   }
   return { kind: 'input', message: '', detail: null };
@@ -269,7 +269,7 @@ export function validateApiKey(
     return null;
   }
   if (value.trim().length === 0) {
-    return required ? `Paste your ${providerShortName(providerLabel)} API key to continue.` : null;
+    return required ? `Paste your ${providerShortName(providerLabel)} API key.` : null;
   }
   return null;
 }
@@ -277,12 +277,36 @@ export function validateApiKey(
 /** Inline workspace validation; the backend does the real existence check. */
 export function validateWorkspacePath(value: string): string | null {
   if (value.trim().length === 0) {
-    return 'Choose a workspace folder to continue.';
+    return 'Choose a workspace folder.';
   }
   return null;
 }
 
 /** One-line key summary for the workspace step. */
+/**
+ * One-line provider blurb for onboarding rows (T21): the backend description is
+ * kept for search/accessibility, but visible rows stay minimal.
+ */
+export function providerBlurb(provider: SetupProvider): string {
+  const blurbs: Record<string, string> = {
+    anthropic: 'Claude models',
+    opencode: 'Free models, no key needed',
+    openai: 'GPT models',
+    google: 'Gemini models',
+    openrouter: 'Many models, incl. free',
+    meta: 'Muse models',
+    deepseek: 'DeepSeek models',
+    xai: 'Grok models',
+    groq: 'Fast open models',
+    mistral: 'Mistral models',
+    togetherai: 'Open models',
+    fireworks: 'Hosted open models',
+    cerebras: 'Fast inference',
+    vercel: 'Multi-provider gateway',
+  };
+  return blurbs[provider.id] ?? provider.description;
+}
+
 /** Provider-row access hint: env var for keyed providers, free/optional copy otherwise. */
 export function providerAccessHint(provider: SetupProvider): string {
   if (provider.id === 'opencode') {
@@ -297,12 +321,12 @@ export function providerAccessHint(provider: SetupProvider): string {
 /** Subtitle for the connect step; keyless OpenCode free models read differently. */
 export function connectSubtitleFor(provider: SetupProvider): string {
   if (provider.key_required !== false) {
-    return 'Paste your API key (or use a detected one) and search the model list — everything else is handled for you.';
+    return 'Paste your API key and pick a model.';
   }
   if (provider.id === 'opencode') {
-    return "Free models run on OpenCode's public gateway — no API key needed. Optionally add an OpenCode API key for Go/Console access, then pick a model.";
+    return "Free models, no API key needed. Optional key for Go/Console.";
   }
-  return 'This custom provider can run without a key. Optionally add one and pick a model to continue.';
+  return 'No key needed. Pick a model.';
 }
 
 export function keySummaryFor(
@@ -311,7 +335,7 @@ export function keySummaryFor(
   changing: boolean,
 ): string {
   if (provider.key_source === 'environment' && !(changing && apiKey.trim().length > 0)) {
-    return `Using ${provider.env_var} from your environment`;
+    return `Using ${provider.env_var}`;
   }
   if (provider.key_source === 'stored' && !changing) {
     return 'Key saved on this device';
@@ -320,9 +344,7 @@ export function keySummaryFor(
     return 'Key ready to save';
   }
   if (!provider.key_required) {
-    return provider.id === 'opencode'
-      ? 'No key needed — free models'
-      : 'No key needed — local endpoint';
+    return provider.id === 'opencode' ? 'No key needed — free models' : 'No key needed';
   }
   return 'Key saved on this device';
 }
@@ -443,7 +465,7 @@ export function validateCustomProvider(
   const modelIds = parseModelIds(draft.modelIdsText);
 
   if (normalizedId.length === 0) {
-    errors.id = 'Enter a provider ID, for example `ollama` or `my-gateway`.';
+    errors.id = 'Enter a provider ID (e.g. ollama).';
   } else if (normalizedId.length > 40) {
     errors.id = 'Provider ID must be 40 characters or fewer.';
   } else if (bundledIds.includes(normalizedId)) {
@@ -452,9 +474,9 @@ export function validateCustomProvider(
 
   const baseUrl = draft.baseUrl.trim().replace(/\/+$/, '');
   if (baseUrl.length === 0) {
-    errors.baseUrl = 'Enter the base URL, for example `http://localhost:11434/v1`.';
+    errors.baseUrl = 'Enter a base URL (e.g. http://localhost:11434/v1).';
   } else if (/\s/.test(baseUrl) || !/^https?:\/\//i.test(baseUrl)) {
-    errors.baseUrl = 'The base URL must start with `http://` or `https://` and contain no spaces.';
+    errors.baseUrl = 'Base URL must start with http:// or https:// and contain no spaces.';
   } else {
     try {
       const parsed = new URL(baseUrl);
@@ -462,16 +484,15 @@ export function validateCustomProvider(
       const hostOk =
         host === 'localhost' || host.includes('.') || host.startsWith('[') || /^\d+\.\d+\.\d+\.\d+$/.test(host);
       if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !hostOk) {
-        errors.baseUrl =
-          'Enter a full base URL with a host, for example `http://localhost:11434/v1` or `https://api.example.com/v1`.';
+        errors.baseUrl = 'Enter a full base URL (e.g. http://localhost:11434/v1).';
       }
     } catch {
-      errors.baseUrl = 'Enter a valid base URL such as `http://localhost:11434/v1`.';
+      errors.baseUrl = 'Enter a valid base URL (e.g. http://localhost:11434/v1).';
     }
   }
 
   if (modelIds.length === 0) {
-    errors.modelIds = 'Enter at least one model ID, for example `llama3.1:8b`.';
+    errors.modelIds = 'Enter at least one model ID (e.g. llama3.1:8b).';
   } else if (modelIds.length > 64) {
     errors.modelIds = 'Add at most 64 models per custom provider.';
   } else {
@@ -485,11 +506,11 @@ export function validateCustomProvider(
   const contextText = draft.contextWindowText.trim();
   if (contextText.length > 0) {
     if (!/^\d+$/.test(contextText)) {
-      errors.contextWindow = 'Context window must be a whole number between 1,024 and 10,000,000.';
+      errors.contextWindow = 'Use a whole number from 1,024 to 10,000,000.';
     } else {
       const parsed = Number.parseInt(contextText, 10);
       if (!Number.isFinite(parsed) || parsed < 1024 || parsed > 10_000_000) {
-        errors.contextWindow = 'Context window must be a whole number between 1,024 and 10,000,000.';
+        errors.contextWindow = 'Use a whole number from 1,024 to 10,000,000.';
       } else {
         contextWindow = parsed;
       }

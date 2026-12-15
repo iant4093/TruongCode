@@ -295,7 +295,7 @@ export function ModelPickerDialog({
                 <>
                   <p className="model-picker-empty-title">No models match “{result.query}”</p>
                   <p className="model-picker-empty-hint">
-                    Try a provider like “OpenRouter”, a model name, or part of the raw id.
+                    Try a name, id or provider.
                   </p>
                   <button
                     type="button"
@@ -309,8 +309,7 @@ export function ModelPickerDialog({
                 <>
                   <p className="model-picker-empty-title">No models available</p>
                   <p className="model-picker-empty-hint">
-                    Every model is hidden, or no providers are connected yet. Manage models or
-                    connect a provider in Settings.
+                    No visible or connected models.
                   </p>
                   <button
                     type="button"

@@ -85,12 +85,12 @@ function UnavailablePanel({ phase }: { phase: ShellPhase }) {
     <div className="card settings-unavailable">
       <div className="card-body stack-sm">
         <div className="settings-card-title">
-          {phase === 'loading' ? 'The runtime is starting…' : 'Connect a provider first'}
+          {phase === 'loading' ? 'Starting…' : 'Connect a provider'}
         </div>
         <p className="muted settings-card-description">
           {phase === 'loading'
-            ? 'This page becomes available as soon as the local runtime is ready.'
-            : 'Finish guided setup to load the permission engine and configuration.'}
+            ? 'Available when the runtime is ready.'
+            : 'Finish setup to load permissions and config.'}
         </p>
       </div>
     </div>
@@ -181,8 +181,7 @@ function PermissionRuleEditor({
         </ul>
       ) : (
         <p className="muted settings-permission-rules-empty">
-          No pattern rules yet. The Allow / Ask / Deny buttons above apply one catch-all rule for
-          this action. Add a pattern to allow, ask or deny a specific command, path or URL.
+          No pattern rules. Add one for a specific command, path or URL.
         </p>
       )}
       <form className="settings-permission-rule-form" onSubmit={(event) => void submit(event)}>
@@ -224,9 +223,7 @@ function PermissionRuleEditor({
         </div>
       )}
       <p className="muted settings-permission-rules-hint">
-        Shown in the order the permission engine evaluates them: least specific first, the last
-        matching rule wins, and any matching global Deny always wins. Rules are global-only —
-        project config can still narrow them.
+        Evaluated in order; last match wins. Global Deny always wins.
       </p>
     </div>
   );
@@ -285,11 +282,6 @@ export function PermissionsPanel({
       <SectionTitle>
         <span id="settings-permissions-title">Permissions</span>
       </SectionTitle>
-      <p className="settings-panel-intro">
-        Choose what TruongCode may do without asking. Changes save to the global config and apply
-        to the active workspace immediately — no restart, and your session and transcript stay
-        intact.
-      </p>
       <div className="settings-permission-legend" aria-label="Permission effect legend">
         {PERMISSION_EFFECT_META.map((meta) => (
           <span key={meta.effect} className={`settings-permission-legend-item is-${meta.effect}`}>
@@ -300,11 +292,8 @@ export function PermissionsPanel({
         ))}
       </div>
       <p className="settings-note">
-        Project <code>opencode.toml</code> can only narrow these rules (it can add Ask/Deny
-        restrictions, never wider access); MCP servers are global-only. Global <strong>Deny</strong>{' '}
-        rules are absolute. The Allow / Ask / Deny buttons replace an action&rsquo;s existing
-        global rules (including pattern rules) with a single rule; open <strong>Pattern rules</strong>{' '}
-        under an action to add or remove exceptions.
+        Project rules only narrow. Global <strong>Deny</strong> is absolute. Allow / Ask / Deny
+        replaces pattern rules; use <strong>Pattern rules</strong> for exceptions.
       </p>
 
       {phase !== 'ready' ? (
@@ -332,13 +321,13 @@ export function PermissionsPanel({
           {busy && (
             <p className="settings-busy-note" role="status">
               <Spinner size={13} />
-              A turn is running — stop it or wait for it to finish before changing permissions.
+              Turn running — wait to change permissions.
             </p>
           )}
           {locked && (
             <p className="settings-busy-note" role="status">
               <Spinner size={13} />
-              An update is installing — permissions are locked until it finishes.
+              Update installing — locked.
             </p>
           )}
           <div className="card settings-permission-card">
@@ -454,12 +443,8 @@ export function PermissionsPanel({
             </div>
           </div>
           <p className="settings-footnote">
-            Unsaved changes are not queued: each click saves immediately. Other actions, pattern
-            rules for other actions, <code>title_model</code>, <code>default_model</code>,{' '}
-            <code>reasoning_effort</code> and MCP configuration are preserved. Adding a pattern to
-            an action that uses one Allow / Ask / Deny rule keeps that effect as the catch-all{' '}
-            <code>*</code> rule; removing the last pattern leaves the action on the engine&rsquo;s{' '}
-            <code>ask</code> fallback.
+            Each click saves immediately. Adding a pattern keeps the current effect as the
+            catch-all.
           </p>
         </>
       )}
@@ -573,17 +558,9 @@ export function McpPanel({
       <SectionTitle>
         <span id="settings-mcp-title">MCP servers</span>
       </SectionTitle>
-      <p className="settings-panel-intro">
-        Model Context Protocol servers connected for this app. Add a local stdio process or a
-        Streamable HTTP endpoint, then edit, enable/disable or remove it. Changes save to the{' '}
-        <strong>global</strong> config and reconnect MCP servers immediately — no restart, and
-        your session, model and mode stay intact.
-      </p>
       <p className="settings-note">
-        Project <code>opencode.toml</code> MCP entries are ignored for safety and are never listed
-        or auto-spawned. Environment variable and request header <em>values</em> are stored only in
-        the global config and are never shown after saving; existing keys show a masked placeholder
-        so you can leave a secret blank to keep it.
+        Global servers only. Project MCP entries are ignored. Secret values stay in the global
+        config and are never shown again.
       </p>
       {phase !== 'ready' ? (
         <UnavailablePanel phase={phase} />
@@ -607,7 +584,7 @@ export function McpPanel({
               <span className="mcp-count">
                 {servers.length} global {servers.length === 1 ? 'server' : 'servers'}
               </span>
-              <span className="muted">· changes apply live, no restart</span>
+              <span className="muted">· apply live</span>
             </div>
             <button
               type="button"
@@ -623,13 +600,13 @@ export function McpPanel({
           {busy && (
             <p className="settings-busy-note" role="status">
               <Spinner size={13} />
-              A turn is running — stop it or wait for it to finish before changing MCP servers.
+              Turn running — wait to change MCP servers.
             </p>
           )}
           {locked && (
             <p className="settings-busy-note" role="status">
               <Spinner size={13} />
-              An update is installing — MCP servers are locked until it finishes.
+              Update installing — locked.
             </p>
           )}
           {actionError !== null && (
@@ -644,11 +621,10 @@ export function McpPanel({
                   <Plug size={18} />
                 </span>
                 <div>
-                  <div className="settings-card-title">No global MCP servers configured</div>
+                  <div className="settings-card-title">No MCP servers</div>
                   <p className="muted settings-card-description">
-                    Add a stdio command or an HTTP endpoint to expose its tools as{' '}
-                    <code>&lt;server&gt;_&lt;tool&gt;</code> in this workspace. Project-level MCP
-                    entries are ignored.
+                    Add a stdio command or HTTP endpoint. Tools appear as{' '}
+                    <code>&lt;server&gt;_&lt;tool&gt;</code>.
                   </p>
                   <button
                     type="button"
@@ -752,11 +728,6 @@ export function McpPanel({
               </div>
             </div>
           )}
-          <p className="settings-footnote">
-            {servers.length} global {servers.length === 1 ? 'server' : 'servers'} · stored in the
-            global config only; environment variable and header values are never sent back to the
-            app after saving. Adding or changing a server reconnects MCP tools live.
-          </p>
           {editing !== null && (editing.mode === 'add' || editingRow !== null) && (
             <McpServerModal
               key={editing.mode === 'edit' ? `edit:${editing.name}` : 'add'}
@@ -796,10 +767,6 @@ export function ShortcutsPanel() {
       <SectionTitle>
         <span id="settings-shortcuts-title">Keyboard shortcuts</span>
       </SectionTitle>
-      <p className="settings-panel-intro">
-        Read-only reference for the shortcuts this build implements. Shortcuts are fixed in this
-        build — remapping them is not available yet.
-      </p>
       <div className="shortcut-groups">
         {groups.map((group) => (
           <div key={group.id} className="card shortcut-group" aria-labelledby={`shortcut-${group.id}`}>
@@ -832,10 +799,6 @@ export function ShortcutsPanel() {
           </div>
         ))}
       </div>
-      <p className="settings-footnote">
-        On macOS the glyphs read ⌘ Command, ⇧ Shift, ⌥ Option and ⌃ Control; on Windows/Linux the
-        same shortcuts use Ctrl, Shift, Alt and Ctrl.
-      </p>
     </section>
   );
 }

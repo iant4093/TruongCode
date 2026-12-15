@@ -1,9 +1,9 @@
 // T11: brand identity constants + the splash wordmark letter model.
 // Pure: the visual treatment is covered by Playwright QA and screenshots.
 import { describe, expect, it } from 'vitest';
+import * as brand from '../lib/brand';
 import {
   BRAND_NAME,
-  BRAND_TAGLINE,
   WORDMARK_TEXT,
   brandHomeLabel,
   splitWordmark,
@@ -14,8 +14,14 @@ describe('TruongCode brand + splash wordmark model (T11)', () => {
     expect(BRAND_NAME).toBe('TruongCode');
     expect(WORDMARK_TEXT).toBe('truongcode');
     expect(WORDMARK_TEXT).toBe(WORDMARK_TEXT.toLowerCase());
-    expect(BRAND_TAGLINE).toContain('Local-first');
+    expect(brandHomeLabel()).not.toContain('Local-first');
     expect(brandHomeLabel()).toBe('TruongCode — Home');
+  });
+
+  it('keeps the splash wordmark-only: no tagline/caption constant remains (T21)', () => {
+    expect('BRAND_TAGLINE' in brand).toBe(false);
+    expect(brandHomeLabel()).toBe('TruongCode — Home');
+    expect(Object.keys(brand).filter((key) => /TAGLINE|CAPTION/i.test(key))).toEqual([]);
   });
 
   it('splits the wordmark into staggered per-letter blocks: solid "truong" + outlined "code"', () => {

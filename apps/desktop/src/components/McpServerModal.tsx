@@ -218,9 +218,7 @@ export function McpServerModal({
           <div>
             <h3 id="mcp-dialog-title">{editing ? 'Edit MCP server' : 'Add MCP server'}</h3>
             <p id="mcp-dialog-desc" className="muted">
-              {editing
-                ? 'Changes save to the global config and reconnect MCP servers live — your session, model and mode stay intact.'
-                : 'Connect a local stdio process or a Streamable HTTP endpoint. Its tools become available immediately after saving.'}
+              {editing ? 'Changes apply live.' : 'Connect a stdio process or HTTP endpoint.'}
             </p>
           </div>
         </div>
@@ -373,8 +371,7 @@ export function McpServerModal({
                 aria-describedby="mcp-url-hint mcp-url-error"
               />
               <span id="mcp-url-hint" className="muted mcp-hint">
-                Streamable HTTP endpoint. <code>http://</code> is only for local servers; use{' '}
-                <code>https://</code> for remote hosts.
+                Streamable HTTP. <code>http://</code> for local; <code>https://</code> for remote.
               </span>
               <FieldError id="mcp-url-error" message={errors?.url ?? null} />
             </label>
@@ -384,7 +381,7 @@ export function McpServerModal({
             <KeyValueSection
               id="mcp-env-section"
               title="Environment variables"
-              description="Stored only in your global config. Values are never shown again — leave an existing key blank to keep it."
+              description="Stored in global config. Values are never shown again; leave blank to keep."
               placeholder="Add variable"
               addLabel="Add variable"
               nameLabel="Environment variable"
@@ -400,7 +397,7 @@ export function McpServerModal({
             <KeyValueSection
               id="mcp-headers-section"
               title="Request headers"
-              description="Stored only in your global config. Values are never shown again — leave an existing key blank to keep it."
+              description="Stored in global config. Values are never shown again; leave blank to keep."
               placeholder="Add header"
               addLabel="Add header"
               nameLabel="Header"
@@ -418,7 +415,7 @@ export function McpServerModal({
             <div>
               <div className="settings-card-title">Enabled</div>
               <p className="muted mcp-hint">
-                Disabled servers stay in the config but are not connected or loaded.
+                Kept in config but not connected.
               </p>
             </div>
             <ToggleSwitch
@@ -642,13 +639,11 @@ export function McpDeleteModal({
           <h3 id="mcp-delete-title">Remove MCP server “{server.name}”?</h3>
         </div>
         <p id="mcp-delete-desc">
-          This deletes the <code>[mcp.servers.{server.name}]</code> entry from your global config
-          and disconnects the {server.transport === 'http' ? 'HTTP endpoint' : 'stdio process'}{' '}
-          immediately, so its tools disappear from the workspace.
+          Deletes <code>[mcp.servers.{server.name}]</code> and disconnects the{' '}
+          {server.transport === 'http' ? 'HTTP endpoint' : 'stdio process'} immediately.
         </p>
         <p id="mcp-delete-footnote" className="delete-dialog-footnote">
-          Other MCP servers and every other config key are preserved. Any environment variables or
-          headers stored for this server are deleted with it — this cannot be undone.
+          Its env vars and headers are deleted too. This cannot be undone.
         </p>
         {error !== null && (
           <div className="error-banner workspace-inline-error delete-inline-error" role="alert">
@@ -658,7 +653,7 @@ export function McpDeleteModal({
         {busy && (
           <p className="muted workspace-busy" role="status">
             <Spinner size={13} />
-            Removing the server and reconnecting…
+            Removing…
           </p>
         )}
         <div className="confirm-actions workspace-actions">

@@ -93,7 +93,7 @@ export function HomeView({
         {initialLoading ? (
           <div className="home-loading" role="status">
             <Spinner size={15} />
-            <span>Loading projects and recent sessions…</span>
+            <span>Loading…</span>
           </div>
         ) : (
           <div className="home-columns">
@@ -114,9 +114,7 @@ export function HomeView({
                 </button>
               </div>
               {projects.length === 0 ? (
-                <p className="home-empty">
-                  No projects yet. Use the folder button to open your first workspace.
-                </p>
+                <p className="home-empty">No projects yet.</p>
               ) : (
                 <ul className="home-project-list">
                   {projects.map((project) => {
@@ -210,13 +208,9 @@ export function HomeView({
                 Recent sessions
               </h2>
               {allSessions.length === 0 ? (
-                <p className="home-empty">
-                  No sessions yet. Start a thread and it will show up here.
-                </p>
+                <p className="home-empty">No sessions yet.</p>
               ) : sessions.length === 0 ? (
-                <p className="home-empty">
-                  All sessions are archived. Open Search sessions → Show archived to restore one.
-                </p>
+                <p className="home-empty">All sessions archived.</p>
               ) : groups.length === 0 ? (
                 <p className="home-empty">No recent sessions.</p>
               ) : (

@@ -25,21 +25,21 @@ export const PERMISSION_CHOICES: readonly PermissionChoice[] = [
     label: 'Allow once',
     hint: 'Y',
     tone: 'primary',
-    description: 'Run this single action, then ask again next time.',
+    description: 'Run once, then ask again.',
   },
   {
     decision: 'allow_always',
     label: 'Always allow',
     hint: 'A',
     tone: 'secondary',
-    description: 'Remember this action for this target in this project.',
+    description: 'Always allow for this target.',
   },
   {
     decision: 'deny',
     label: 'Deny',
     hint: 'N',
     tone: 'danger',
-    description: 'Block the action and tell the agent it was denied.',
+    description: 'Block and tell the agent.',
   },
 ] as const;
 

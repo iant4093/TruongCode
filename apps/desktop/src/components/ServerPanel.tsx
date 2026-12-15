@@ -105,10 +105,7 @@ export function ServerPanel({
           <h3 id="settings-server-title" className="settings-page-title">
             Remote access
           </h3>
-          <p className="muted settings-page-sub">
-            Control this TruongCode runtime from a phone or browser on your local network or over
-            Tailscale. Off by default — no account, cloud relay or daemon.
-          </p>
+          <p className="muted settings-page-sub">Share this session on your network.</p>
         </div>
         {status && (
           <div className="settings-page-actions">
@@ -121,8 +118,7 @@ export function ServerPanel({
 
       {!runtimeReady && (
         <div className="settings-inline-note remote-note" role="status">
-          Remote control becomes available once the runtime is ready. The toggle stays disabled
-          while TruongCode is loading or in setup.
+          Available when the runtime is ready.
         </div>
       )}
 
@@ -137,19 +133,16 @@ export function ServerPanel({
 
       {loading && !status ? (
         <div className="card remote-loading" role="status">
-          <Loader2 size={15} className="spin" aria-hidden="true" /> Checking remote control status…
+          <Loader2 size={15} className="spin" aria-hidden="true" /> Checking status…
         </div>
       ) : (
         <>
           <div className="card settings-pref-card remote-control-card" role="group" aria-label="Remote control">
             <div className="settings-pref-row remote-control-row">
               <div className="settings-pref-copy">
-                <div className="settings-pref-title">Remote control server</div>
+                <div className="settings-pref-title">Remote control</div>
                 <div className="settings-pref-desc">
-                  Runs an in-process HTTP server bound to all interfaces ({`0.0.0.0`}) and shares
-                  this live runtime and session. Stopping or quitting closes the port, clears all
-                  paired clients and removes the mDNS advertisement. Pairing codes rotate on every
-                  start.
+                  Shares this session on your network. LAN HTTP is unencrypted.
                 </div>
               </div>
               <div className="remote-control-actions">
@@ -159,8 +152,9 @@ export function ServerPanel({
                     className="button remote-stop-button"
                     onClick={onStop}
                     disabled={busy}
+                    aria-label="Disable remote control"
                   >
-                    {busy && busySpinner} Disable remote control
+                    {busy && busySpinner} Disable
                   </button>
                 ) : (
                   <>
@@ -188,8 +182,9 @@ export function ServerPanel({
                       className="button button-primary remote-start-button"
                       onClick={handleStart}
                       disabled={busy || !runtimeReady}
+                      aria-label="Enable remote control"
                     >
-                      {busy && busySpinner} Enable remote control
+                      {busy && busySpinner} Enable
                     </button>
                   </>
                 )}
@@ -202,8 +197,8 @@ export function ServerPanel({
             )}
             {!running && (
               <div className="remote-off-note">
-                <Wifi size={13} aria-hidden="true" /> Default port {DEFAULT_REMOTE_PORT}. When
-                enabled, the address bar shows the exact URLs to use; LAN HTTP is unencrypted.
+                <Wifi size={13} aria-hidden="true" /> Default port {DEFAULT_REMOTE_PORT}. LAN HTTP is
+                unencrypted.
               </div>
             )}
           </div>
@@ -218,9 +213,7 @@ export function ServerPanel({
                     {status.pairingCode}
                   </div>
                   <p className="remote-hint">
-                    Enter this 6-digit code in the TruongCode Remote web app, or scan the QR code.
-                    It is shown only here and in the QR fragment — never over the network API or in
-                    logs. Treat it like a password.
+                    Enter this code in the Remote app or scan the QR. Treat it like a password.
                   </p>
                   <div className="remote-pairing-actions">
                     {status.pairingCode && copyButton('pin', 'pairing code', status.pairingCode)}
@@ -230,7 +223,7 @@ export function ServerPanel({
                       onClick={onRegeneratePin}
                       disabled={busy}
                     >
-                      <RefreshCw size={13} aria-hidden="true" /> Regenerate &amp; revoke clients
+                      <RefreshCw size={13} aria-hidden="true" /> Regenerate
                     </button>
                   </div>
                 </div>
@@ -241,12 +234,11 @@ export function ServerPanel({
                         src={qrDataUrl(status.qrSvg)}
                         width={176}
                         height={176}
-                        alt="QR code to open the TruongCode Remote web app with the pairing code prefilled"
+                        alt="QR code to open the Remote web app with the pairing code prefilled"
                       />
                     </div>
                     <figcaption>
-                      <QrCode size={12} aria-hidden="true" /> Scan to open the preferred URL with{' '}
-                      <code>#pair=…</code>
+                      <QrCode size={12} aria-hidden="true" /> Scan to open with the code prefilled
                     </figcaption>
                   </figure>
                 )}
@@ -262,14 +254,14 @@ export function ServerPanel({
                 {urls.preferredPairingUrl && copyButton('pair-url', 'pairing URL', urls.preferredPairingUrl)}
               </div>
 
-              <h4 className="settings-section-heading">Connection URLs</h4>
+              <h4 className="settings-section-heading">URLs</h4>
               <div className="card remote-urls-card" role="group" aria-label="Connection URLs">
                 {urls.tailscale && (
                   <div className="remote-url-row remote-url-tailscale">
                     <div className="remote-url-copy">
-                      <span className="remote-url-label">Tailscale HTTPS (recommended off-LAN)</span>
+                      <span className="remote-url-label">Tailscale HTTPS</span>
                       <code>{urls.tailscale}</code>
-                      <span className="remote-url-note">Encrypted via Tailscale Serve on :443.</span>
+                      <span className="remote-url-note">Encrypted via Tailscale Serve.</span>
                     </div>
                     {copyButton('url-tailscale', 'Tailscale URL', urls.tailscale)}
                   </div>
@@ -277,13 +269,12 @@ export function ServerPanel({
                 {urls.mdns && (
                   <div className="remote-url-row">
                     <div className="remote-url-copy">
-                      <span className="remote-url-label">mDNS / local network name</span>
+                      <span className="remote-url-label">Local name</span>
                       <code>{urls.mdns}</code>
                       <span className="remote-url-note">
                         {status.mdns.active
-                          ? `Advertising ${status.mdns.hostname} via ${`_http._tcp.local.`} on this network.`
-                          : status.mdns.warning ??
-                            'mDNS is not active — use the LAN address or Tailscale instead.'}
+                          ? `Advertising ${status.mdns.hostname}.`
+                          : status.mdns.warning ?? 'mDNS inactive — use LAN or Tailscale.'}
                       </span>
                     </div>
                     {copyButton('url-mdns', 'mDNS URL', urls.mdns, !status.mdns.active)}
@@ -291,11 +282,10 @@ export function ServerPanel({
                 )}
                 <div className="remote-url-row">
                   <div className="remote-url-copy">
-                    <span className="remote-url-label">LAN address</span>
-                    <code>{urls.lan ?? 'No LAN IPv4 address detected'}</code>
+                    <span className="remote-url-label">LAN</span>
+                    <code>{urls.lan ?? 'No LAN address'}</code>
                     <span className="remote-url-note">
-                      Unencrypted HTTP — anyone on this network who has the pairing code can control
-                      sessions. Use Tailscale HTTPS when you are not on a trusted LAN.
+                      Unencrypted — anyone with the code can control sessions. Use Tailscale off-LAN.
                     </span>
                   </div>
                   {urls.lan && copyButton('url-lan', 'LAN URL', urls.lan)}
@@ -303,12 +293,9 @@ export function ServerPanel({
                 {urls.directTailscale && (
                   <div className="remote-url-row">
                     <div className="remote-url-copy">
-                      <span className="remote-url-label">Tailscale IP (direct HTTP)</span>
+                      <span className="remote-url-label">Tailscale HTTP</span>
                       <code>{urls.directTailscale}</code>
-                      <span className="remote-url-note">
-                        Tailnet-only direct address; unencrypted HTTP, Tailscale still carries the
-                        traffic over your tailnet.
-                      </span>
+                      <span className="remote-url-note">Tailnet-only; unencrypted.</span>
                     </div>
                     {copyButton('url-tailscale-direct', 'Tailscale direct URL', urls.directTailscale)}
                   </div>
@@ -317,7 +304,7 @@ export function ServerPanel({
                   <div className="remote-url-copy">
                     <span className="remote-url-label">This computer</span>
                     <code>{urls.loopback}</code>
-                    <span className="remote-url-note">Loopback only; for testing on this Mac.</span>
+                    <span className="remote-url-note">Local only.</span>
                   </div>
                   {copyButton('url-loopback', 'loopback URL', urls.loopback)}
                 </div>
@@ -340,7 +327,7 @@ export function ServerPanel({
                     <div className="remote-tailscale-sub">
                       {tailscale?.connected
                         ? `Machine ${tailscale.machineName ?? '—'}${tailscale.tailnetUrl ? ` · ${tailscale.tailnetUrl}` : ''}`
-                        : 'Optional. LAN and mDNS pairing work without Tailscale.'}
+                        : 'Optional; LAN pairing works without it.'}
                     </div>
                   </div>
                   <div className="remote-tailscale-actions">
@@ -376,17 +363,15 @@ export function ServerPanel({
                 </div>
                 {tailscale?.connected && !tailscale.serveEnabled && (
                   <p className="remote-hint">
-                    Enable HTTPS runs <code>tailscale serve --bg --https=443 http://127.0.0.1:{status.port}</code>{' '}
-                    and exposes this server at your machine&apos;s <code>*.ts.net</code> name. It
-                    requires Tailscale admin/operator rights and HTTPS certificates enabled for
-                    your tailnet.
+                    Runs <code>tailscale serve --bg --https=443 http://127.0.0.1:{status.port}</code>{' '}
+                    at your machine&apos;s <code>*.ts.net</code> name. Needs Tailscale admin rights and
+                    HTTPS enabled.
                   </p>
                 )}
                 {tailscale?.serveEnabled && tailscale.tailnetUrl && (
                   <p className="remote-hint">
-                    HTTPS Serve is active: {tailscale.tailnetUrl} →{' '}
-                    <code>http://127.0.0.1:{status.port}</code>. Disabling (or stopping remote
-                    control) runs <code>tailscale serve --https=443 off</code>.
+                    Serve active: {tailscale.tailnetUrl} →{' '}
+                    <code>http://127.0.0.1:{status.port}</code>.
                   </p>
                 )}
                 {tailscale?.error && (
@@ -409,31 +394,24 @@ export function ServerPanel({
 
           <div className="card remote-security-card" role="note" aria-label="Remote control security notes">
             <div className="remote-security-title">
-              <ShieldCheck size={14} aria-hidden="true" /> Security &amp; scope
+              <ShieldCheck size={14} aria-hidden="true" /> Security
             </div>
             <ul className="remote-security-list">
               <li>
-                Only the current runtime snapshot, Home overview and pending permission prompts
-                are exposed to paired clients. API keys, config, settings and arbitrary file paths
-                stay on the desktop. Opening a project is allowlisted to the current workspace or
-                a project listed in Home.
+                Shares the current session, Home overview and pending permissions. Keys, config and
+                arbitrary files stay local.
               </li>
               <li>
-                Pairing requires the 6-digit code (constant-time check, 5 failed attempts/minute
-                per client IP → 429). Sessions use a random 256-bit <code>HttpOnly</code>,{' '}
-                <code>SameSite=Strict</code> cookie; mutating API calls also require{' '}
-                <code>X-TC-Remote: 1</code> and JSON (CSRF), and there is no permissive CORS.
+                6-digit code; 5 failed attempts/min → 429. Session cookie is <code>HttpOnly</code>{' '}
+                + <code>SameSite=Strict</code>; mutations need <code>X-TC-Remote: 1</code> and JSON.
               </li>
               <li>
-                <strong>LAN HTTP is unencrypted.</strong> Use Tailscale HTTPS off-LAN. Anyone who
-                has the pairing code and network access can control sessions; global Permissions
-                rules and auto-accept still apply exactly as on the desktop.
+                <strong>LAN HTTP is unencrypted.</strong> Use Tailscale off-LAN. Anyone with the code
+                can control sessions; Permissions and auto-accept still apply.
               </li>
               <li>
-                The code rotates on every start and when regenerated; regenerating or stopping
-                revokes all paired clients. It is never returned by the HTTP API, logged, or shown
-                to clients. Remote control is off by default each launch and stops (closing the
-                port, mDNS and any Serve rule it enabled) when disabled or when the app quits.
+                Code rotates on start/regenerate; stopping revokes clients. Off by default and stops
+                when the app quits.
               </li>
             </ul>
           </div>

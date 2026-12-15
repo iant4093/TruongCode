@@ -118,7 +118,7 @@ export function DeleteSessionModal({
         {busy && (
           <p className="muted workspace-busy" role="status">
             <Spinner size={13} />
-            Deleting the session…
+            Deleting…
           </p>
         )}
         <div className="confirm-actions workspace-actions">

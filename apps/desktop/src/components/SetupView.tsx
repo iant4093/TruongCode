@@ -78,7 +78,7 @@ import {
   providerBrowser,
   providerById,
   providerAccessHint,
-  providerShortName,
+  providerBlurb,
   validateApiKey,
   validateCustomProvider,
   validateWorkspacePath,
@@ -154,7 +154,7 @@ function Footer({
       <div className="onboarding-footer">
         <span className="onboarding-assurance muted">
           <ShieldCheck size={13} aria-hidden="true" />
-          Your key stays on this device.
+          Keys stay on this device.
         </span>
         {onCancel ? (
           <button type="button" className="button button-quiet onboarding-settings-link" onClick={onCancel}>
@@ -211,12 +211,12 @@ function ProviderRow({
             <span className="badge onboarding-free-badge">Free models</span>
           )}
         </span>
-        <span className="provider-row-desc">{provider.description}</span>
+        <span className="provider-row-desc">{providerBlurb(provider)}</span>
         <span className={`provider-row-hint${keyDetected ? ' is-ready' : ''}`}>
           {keyDetected ? (
             <>
               <Check size={12} aria-hidden="true" />
-              Key ready — no retyping needed
+              Key ready
             </>
           ) : !provider.key_required ? (
             <>
@@ -561,7 +561,7 @@ export function SetupView({
     let request;
     if (customActive) {
       if (customInput === null) {
-        setSubmitError('The custom provider details are missing. Go back and review them.');
+        setSubmitError('Custom provider details are missing. Go back and review.');
         return;
       }
       request = buildCustomSetupRequest(customInput, workspace);
@@ -594,7 +594,6 @@ export function SetupView({
           <Spinner size={18} />
           <div>
             <div className="onboarding-loading-title">Preparing setup…</div>
-            <div className="muted">Reading your model catalog and saved settings.</div>
           </div>
         </div>
       </div>
@@ -605,7 +604,7 @@ export function SetupView({
   if (info === null || !hasProviders) {
     const message =
       loadError ??
-      'The model catalog does not define any providers. Restore config/models.toml, then retry.';
+      'No providers configured. Restore config/models.toml, then retry.';
     const details = [loadError, startupError.trim()].filter(
       (entry): entry is string => typeof entry === 'string' && entry.trim().length > 0,
     );
@@ -615,8 +614,7 @@ export function SetupView({
           <span className="onboarding-eyebrow">First-run setup</span>
           <h2>Setup needs attention</h2>
           <p className="onboarding-subtitle">
-            We couldn&apos;t load your setup information. Fix the file called out below, then retry
-            — your existing settings are left untouched.
+            Couldn&apos;t load setup. Fix the error below, then retry.
           </p>
         </header>
         <div className="card onboarding-fallback">
@@ -634,7 +632,7 @@ export function SetupView({
             <div className="onboarding-actions">
               <button type="button" className="button button-quiet" onClick={onOpenSettings}>
                 <SettingsIcon size={14} aria-hidden="true" />
-                Open settings &amp; updates
+                Settings &amp; updates
               </button>
               <span className="onboarding-actions-spacer" />
               <button
@@ -661,13 +659,11 @@ export function SetupView({
       <div className="onboarding-view onboarding-provider-view">
         <header className="onboarding-head">
           <span className="onboarding-eyebrow">
-            {reconfigure ? 'MODEL & PROVIDER · STEP 1 OF 3' : PROVIDER_STEP_EYEBROW}
+            {reconfigure ? 'MODEL & PROVIDER 1/3' : PROVIDER_STEP_EYEBROW}
           </span>
           <h2>{reconfigure ? 'Update your provider' : 'Welcome to TruongCode'}</h2>
           <p className="onboarding-subtitle">
-            {reconfigure
-              ? 'Switch providers, rotate a key, or pick a different default model — search the catalog or connect a custom endpoint.'
-              : 'Choose a provider — browse the popular ones, search the full catalog, or connect any OpenAI-compatible endpoint.'}
+            {reconfigure ? 'Switch provider, key or model.' : 'Choose a provider.'}
           </p>
         </header>
 
@@ -710,8 +706,8 @@ export function SetupView({
           </div>
           <span className="onboarding-provider-count muted" aria-live="polite">
             {searching
-              ? `${browser.matching.length} of ${browser.total} providers`
-              : `${browser.total} providers · search or scroll`}
+              ? `${browser.matching.length} of ${browser.total}`
+              : `${browser.total} providers`}
           </span>
         </div>
 
@@ -723,8 +719,7 @@ export function SetupView({
                   No providers match &ldquo;{providerQuery.trim()}&rdquo;
                 </div>
                 <p className="muted">
-                  Try a provider name, model family or protocol (for example OpenRouter, Gemini,
-                  Groq), or connect a custom endpoint below.
+                  Try a name, model or protocol, or use a custom endpoint.
                 </p>
                 <div>
                   <button
@@ -817,17 +812,11 @@ export function SetupView({
           <span className="onboarding-custom-copy">
             <span className="onboarding-custom-title">{CUSTOM_PROVIDER_LABEL}</span>
             <span className="onboarding-custom-desc">
-              Ollama, LM Studio, vLLM or any hosted gateway — bring your own base URL and model
-              IDs.
+              Ollama, LM Studio, vLLM or any compatible endpoint.
             </span>
           </span>
           <ArrowRight size={15} aria-hidden="true" />
         </button>
-
-        <p className="muted onboarding-note">
-          One key, one model, one folder. Everything stays local to this device — your API key is
-          saved only in your local credentials file.
-        </p>
 
         <Footer startupError={startupError} onOpenSettings={onOpenSettings} onCancel={onCancel} />
       </div>
@@ -859,12 +848,9 @@ export function SetupView({
             {reconfigure ? 'MODEL & PROVIDER · CUSTOM' : CUSTOM_STEP_EYEBROW}
           </span>
           <h2 id="onboarding-custom-heading" ref={headingRef} tabIndex={-1}>
-            Custom OpenAI-compatible provider
+            Custom provider
           </h2>
-          <p className="onboarding-subtitle">
-            Connect any OpenAI-compatible endpoint — local (Ollama, LM Studio) or hosted. Saved to
-            your user <code>models.toml</code> and available everywhere models are picked.
-          </p>
+          <p className="onboarding-subtitle">Any OpenAI-compatible endpoint — local or hosted.</p>
         </header>
         <form
           className="card onboarding-card"
@@ -897,12 +883,11 @@ export function SetupView({
                 aria-describedby="onboarding-custom-id-hint"
               />
               <p id="onboarding-custom-id-hint" className="muted onboarding-hint">
-                A lowercase slug like <code>ollama</code> or <code>my-gateway</code>; built-in IDs
-                are reserved.
+                Lowercase ID; built-in IDs are reserved.
                 {normalizedId && normalizedId !== customDraft.id.trim() && (
                   <> Saved as <code>{normalizedId}</code>.</>
                 )}{' '}
-                Reusing an existing custom ID replaces it.
+                Reusing an ID replaces it.
                 {existingCustom && (
                   <> <strong>This updates your existing custom provider `{normalizedId}`.</strong></>
                 )}
@@ -935,8 +920,7 @@ export function SetupView({
                 aria-describedby="onboarding-custom-url-hint"
               />
               <p id="onboarding-custom-url-hint" className="muted onboarding-hint">
-                The OpenAI-compatible API root, usually ending in <code>/v1</code>. http(s) and
-                localhost are allowed.
+                OpenAI-compatible API root, usually ending in <code>/v1</code>.
               </p>
               {customErrors.baseUrl && (
                 <p className="onboarding-field-error" role="alert">
@@ -979,8 +963,7 @@ export function SetupView({
                 </button>
               </div>
               <p id="onboarding-custom-key-hint" className="muted onboarding-hint">
-                Optional for local servers — leave blank and a local placeholder key is stored.
-                Hosted endpoints usually need a real key.
+                Optional for local servers. Blank uses a local placeholder key.
               </p>
             </section>
 
@@ -1005,8 +988,7 @@ export function SetupView({
                 aria-describedby="onboarding-custom-models-hint"
               />
               <p id="onboarding-custom-models-hint" className="muted onboarding-hint">
-                Comma or newline separated; the first model becomes the default (exact IDs your
-                endpoint expects).
+                One per line or comma-separated. First is default.
               </p>
               {customErrors.modelIds && (
                 <p className="onboarding-field-error" role="alert">
@@ -1034,7 +1016,7 @@ export function SetupView({
                 aria-describedby="onboarding-custom-context-hint"
               />
               <p id="onboarding-custom-context-hint" className="muted onboarding-hint">
-                Optional — defaults to <code>128000</code> tokens for every model of this provider.
+                Defaults to <code>128000</code>.
               </p>
               {customErrors.contextWindow && (
                 <p className="onboarding-field-error" role="alert">
@@ -1044,9 +1026,7 @@ export function SetupView({
             </section>
 
             <div className="onboarding-actions">
-              <span className="muted onboarding-actions-note">
-                Nothing is saved until you press Start on the workspace step.
-              </span>
+              <span className="onboarding-actions-spacer" />
               <button type="submit" className="button button-primary onboarding-start" disabled={busy}>
                 Continue to workspace
                 <ArrowRight size={14} aria-hidden="true" />
@@ -1066,7 +1046,6 @@ export function SetupView({
     const keyStatus = keyStatusFor(selected, changing);
     const keyRequired = selected.key_required !== false;
     const modelResults = filterModels(selected, modelQuery);
-    const selectedModel = selected.models.find((model) => model.id === modelId) ?? null;
 
     return (
       <div className="onboarding-view">
@@ -1082,7 +1061,7 @@ export function SetupView({
 
         <header className="onboarding-head onboarding-connect-head">
           <span className="onboarding-eyebrow">
-            {reconfigure ? 'MODEL & PROVIDER · STEP 2 OF 3' : CONNECT_STEP_EYEBROW}
+            {reconfigure ? 'MODEL & PROVIDER 2/3' : CONNECT_STEP_EYEBROW}
           </span>
           <div className="onboarding-title-row">
             <ProviderMark providerId={selected.id} custom={selected.custom} small />
@@ -1213,12 +1192,12 @@ export function SetupView({
                   <div className="onboarding-hint-row">
                     <p id="onboarding-key-hint" className="muted onboarding-hint">
                       {changing
-                        ? 'Paste a new key to replace the one saved on this device.'
+                        ? 'Paste a new key to replace the saved one.'
                         : keyRequired
-                          ? 'Saved to your local credentials file — it never leaves this device.'
+                          ? 'Saved locally; never leaves this device.'
                           : selected.id === 'opencode'
-                            ? "Optional: leave blank to use OpenCode's public free gateway; add a key for Go/Console. A saved key stays only on this device."
-                            : 'Optional: leave blank for local servers; a local placeholder key is stored.'}
+                            ? 'Optional. Blank uses the free public gateway; a saved key stays local.'
+                            : 'Optional. Blank uses a local placeholder key.'}
                     </p>
                     {canKeepStoredKey(selected, changing) && (
                       <button
@@ -1256,7 +1235,7 @@ export function SetupView({
                   id="onboarding-model-search"
                   type="search"
                   className="text-input onboarding-model-search"
-                  placeholder="Search models by name or ID…"
+                  placeholder="Search models…"
                   aria-label="Search models"
                   value={modelQuery}
                   onChange={(event) => {
@@ -1285,7 +1264,7 @@ export function SetupView({
               {modelResults.length === 0 ? (
                 <div className="onboarding-model-empty">
                   <p className="muted">
-                    No models match &ldquo;{modelQuery.trim()}&rdquo; for {providerShortName(selected.label)}.
+                    No models match &ldquo;{modelQuery.trim()}&rdquo;.
                   </p>
                   <button
                     type="button"
@@ -1321,17 +1300,10 @@ export function SetupView({
                   {modelError}
                 </p>
               )}
-              <p className="muted onboarding-hint onboarding-model-hint">
-                {selectedModel !== null && selectedModel.id === selected.recommended_model
-                  ? 'Recommended for this provider — you can switch models any time from the composer.'
-                  : 'You can switch models any time from the composer.'}
-              </p>
             </section>
 
             <div className="onboarding-actions">
-              <span className="muted onboarding-actions-note">
-                Step 2 of 3 · Nothing is saved until you press Start.
-              </span>
+              <span className="onboarding-actions-spacer" />
               <button
                 type="submit"
                 className="button button-primary onboarding-start"
@@ -1363,7 +1335,7 @@ export function SetupView({
   }
   const summaryProvider = customActive ? customInput?.id ?? 'Custom provider' : workspaceProvider!.label;
   const summaryModelMeta = customActive
-    ? `${customInput?.modelIds[0] ?? ''} · ${formatContextWindow(customInput?.contextWindow ?? 128_000)} context · Custom OpenAI-compatible`
+    ? `${customInput?.modelIds[0] ?? ''} · ${formatContextWindow(customInput?.contextWindow ?? 128_000)} context · Custom`
     : (() => {
         const found = workspaceProvider!.models.find((model) => model.id === modelId);
         if (found === null || found === undefined) return modelId;
@@ -1373,7 +1345,7 @@ export function SetupView({
   const summaryKey = customActive
     ? customInput?.apiKey
       ? 'Key ready to save'
-      : 'No key needed — local placeholder stored'
+      : 'No key needed'
     : keySummaryFor(workspaceProvider!, apiKey, changing);
 
   return (
@@ -1390,14 +1362,12 @@ export function SetupView({
 
       <header className="onboarding-head onboarding-workspace-head">
         <span className="onboarding-eyebrow">
-          {reconfigure ? 'MODEL & PROVIDER · STEP 3 OF 3' : WORKSPACE_STEP_EYEBROW}
+          {reconfigure ? 'MODEL & PROVIDER 3/3' : WORKSPACE_STEP_EYEBROW}
         </span>
         <h2 id="onboarding-workspace-heading" ref={headingRef} tabIndex={-1}>
           Choose your workspace
         </h2>
-        <p className="onboarding-subtitle">
-          Sessions, snapshots and agent files stay in this folder. You can switch folders later.
-        </p>
+        <p className="onboarding-subtitle">Sessions and snapshots stay here.</p>
       </header>
 
       <div className="card onboarding-summary" aria-label="Setup summary">
@@ -1472,8 +1442,7 @@ export function SetupView({
               </button>
             </div>
             <p id="onboarding-workspace-hint" className="muted onboarding-hint">
-              Sessions and snapshots stay in this folder. The folder must already exist and be
-              readable.
+              Must already exist and be readable.
             </p>
             {workspaceError !== null && (
               <p className="onboarding-field-error" role="alert">
@@ -1490,9 +1459,7 @@ export function SetupView({
           )}
 
           <div className="onboarding-actions">
-            <span className="muted onboarding-actions-note">
-              You can switch models any time from the composer.
-            </span>
+            <span className="onboarding-actions-spacer" />
             <button
               type="submit"
               className="button button-primary onboarding-start"

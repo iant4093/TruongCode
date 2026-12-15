@@ -21,7 +21,7 @@ export const MAX_COMPOSER_ITEMS = 10;
 export const MAX_SLASH_ITEMS = 16;
 
 /** Placeholder for the workbench composer, matching opencode's prompt. */
-export const COMPOSER_PLACEHOLDER = 'Ask anything, / for commands, @ for context…';
+export const COMPOSER_PLACEHOLDER = 'Ask anything…';
 
 /** Prompt prefilled by `/review` (fills the draft only; never sent). */
 export const REVIEW_PROMPT =

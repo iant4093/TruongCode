@@ -224,15 +224,13 @@ describe('filterPaletteCommands', () => {
     expect(filterPaletteCommands(commands, 'JSON file').map((c) => c.id)).toEqual([
       'save-session-export',
     ]);
-    expect(filterPaletteCommands(commands, 'read-only').map((c) => c.id)).toEqual([
-      'open-file',
-      'toggle-mode',
-    ]);
+    expect(filterPaletteCommands(commands, 'read-only').map((c) => c.id)).toEqual(['toggle-mode']);
     expect(filterPaletteCommands(commands, 'find').map((c) => c.id)).toEqual([
       'search-sessions',
       'find-in-session',
     ]);
     expect(filterPaletteCommands(commands, 'quick').map((c) => c.id)).toEqual(['open-file']);
+    expect(filterPaletteCommands(commands, 'transcript').map((c) => c.id)).toEqual(['find-in-session']);
     expect(filterPaletteCommands(commands, 'mode').map((c) => c.id)).toEqual([
       'settings',
       'toggle-mode',
@@ -241,7 +239,6 @@ describe('filterPaletteCommands', () => {
     ]);
     expect(filterPaletteCommands(commands, 'project').map((c) => c.id)).toEqual([
       'home',
-      'search-sessions',
       'open-project',
     ]);
     expect(filterPaletteCommands(commands, '').map((c) => c.id)).toEqual(commands.map((c) => c.id));

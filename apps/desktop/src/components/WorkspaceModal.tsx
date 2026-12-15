@@ -140,8 +140,7 @@ export function WorkspaceModal({
       >
         <h3 id="workspace-title">Open workspace</h3>
         <p id="workspace-desc">
-          Sessions, snapshots and agent files are scoped to this directory. Paths are resolved
-          locally on this machine; nothing is uploaded.
+          Sessions and snapshots stay in this folder.
         </p>
 
         <form onSubmit={submit} noValidate>
@@ -177,8 +176,7 @@ export function WorkspaceModal({
             )}
           </div>
           <p id="workspace-path-hint" className="muted workspace-hint">
-            Absolute directory path. The active turn is cancelled before the runtime rebuilds for
-            the new workspace.
+            Absolute path. Active turn will be cancelled.
           </p>
           {validation && (
             <div className="error-banner workspace-inline-error" role="alert">
@@ -193,7 +191,7 @@ export function WorkspaceModal({
           {busy && (
             <p className="muted workspace-busy" role="status">
               <Spinner size={13} />
-              Rebuilding the local runtime for this workspace…
+              Opening workspace…
             </p>
           )}
           <div className="confirm-actions workspace-actions">
