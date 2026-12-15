@@ -70,6 +70,7 @@ import {
   type UpdateProgress,
   type WorkspaceSnapshot,
 } from './contract';
+import { BrandWordmark } from './components/BrandWordmark';
 import { CommandPalette } from './components/CommandPalette';
 import { Composer } from './components/Composer';
 import { DeleteSessionModal } from './components/DeleteSessionModal';
@@ -3102,9 +3103,7 @@ export function App() {
           {emptyThread ? (
             <section className="new-thread-stage" aria-label="New thread">
               <div className="new-thread-inner">
-                <div className="new-thread-wordmark" aria-hidden="true">
-                  truongcode
-                </div>
+                <BrandWordmark />
                 {composerDock}
                 {ledgerNotices !== null && (
                   <div className="view-content empty-notices">{ledgerNotices}</div>
