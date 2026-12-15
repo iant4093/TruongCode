@@ -197,6 +197,36 @@ export function turnFeed(turn: TurnView): TurnFeedItem[] {
   return items;
 }
 
+/**
+ * Tool names hidden from transcript tool strips. `todowrite` updates the
+ * working plan, which the inspector already renders; showing one row per todo
+ * rewrite makes the transcript read like four noisy tool calls.
+ */
+const TIMELINE_HIDDEN_TOOLS: ReadonlySet<string> = new Set(['todowrite']);
+
+/** Whether a tool row is transcript noise rather than a visible step. */
+export function isTimelineHiddenTool(name: string): boolean {
+  return TIMELINE_HIDDEN_TOOLS.has(name.trim().toLowerCase());
+}
+
+/**
+ * Tool rows shown in a transcript timeline strip: hides `todowrite` noise
+ * while leaving `turn.tools` (and therefore the inspector, selection and
+ * working-plan state) untouched.
+ */
+export function visibleToolRows(tools: readonly ToolStepView[]): ToolStepView[] {
+  return tools.filter((tool) => !isTimelineHiddenTool(tool.name));
+}
+
+/**
+ * True when a consecutive tool strip contains only hidden rows (for example a
+ * turn that only updated the working plan); the transcript renders one subtle
+ * note for it instead of an empty strip.
+ */
+export function isHiddenOnlyToolStrip(tools: readonly ToolStepView[]): boolean {
+  return tools.length > 0 && tools.every((tool) => isTimelineHiddenTool(tool.name));
+}
+
 /** Whether any turn currently holds the given tool call. */
 export function turnHasTool(turns: readonly TurnView[], callId: string | null): boolean {
   if (!callId) {

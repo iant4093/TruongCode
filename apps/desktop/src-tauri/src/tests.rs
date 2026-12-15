@@ -2657,3 +2657,331 @@ async fn complete_setup_cancels_an_active_turn_and_opens_the_chosen_model() {
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Composer menu (slash commands + @ workspace files) and /compact (T3.7)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn composer_menu_lists_builtins_custom_commands_and_workspace_files() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    fixture.write_workspace_file("README.md", "# Demo workspace\n");
+    std::fs::create_dir_all(fixture.workspace.join("src")).expect("create src dir");
+    fixture.write_workspace_file("src/main.rs", "fn main() {}\n");
+    let commands_dir = fixture.workspace.join(".opencode/commands");
+    std::fs::create_dir_all(&commands_dir).expect("create commands dir");
+    std::fs::write(
+        commands_dir.join("review.md"),
+        "---\ndescription: Review the pending diff\nargument-hint: <focus>\n---\nReview this diff carefully: $ARGUMENTS\n",
+    )
+    .expect("write custom command");
+
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let menu = runtime.composer_menu().await.expect("composer menu");
+
+    // Built-ins stay in palette order, then the custom command is appended.
+    let names: Vec<&str> = menu
+        .commands
+        .iter()
+        .map(|command| command.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["plan", "build", "compact", "undo", "clear", "model", "sessions", "review"]
+    );
+    let builtins: Vec<_> = menu.commands.iter().filter(|c| c.builtin).collect();
+    assert_eq!(builtins.len(), 7, "seven built-in commands");
+    for command in &builtins {
+        assert!(
+            !command.description.trim().is_empty(),
+            "built-in description missing: {command:?}"
+        );
+        assert_eq!(command.template, None, "built-ins carry no template");
+        assert_eq!(command.hint, None, "built-ins carry no argument hint");
+    }
+
+    let review = menu
+        .commands
+        .iter()
+        .find(|command| command.name == "review")
+        .expect("custom command present");
+    assert!(!review.builtin, "custom commands are not built in");
+    assert_eq!(review.description, "Review the pending diff");
+    assert_eq!(review.hint.as_deref(), Some("<focus>"));
+    assert_eq!(
+        review.template.as_deref(),
+        Some("Review this diff carefully: $ARGUMENTS")
+    );
+
+    // Workspace files are normalized relative paths in sorted order; hidden
+    // command files are never listed.
+    for expected in ["README.md", "src/main.rs", "opencode.toml"] {
+        assert!(
+            menu.files.iter().any(|path| path == expected),
+            "missing workspace file `{expected}` in {:?}",
+            menu.files
+        );
+    }
+    assert!(
+        menu.files
+            .iter()
+            .all(|path| !path.contains(".opencode/") && !path.starts_with('.')),
+        "hidden command files must stay out of @file listing: {:?}",
+        menu.files
+    );
+    assert!(
+        menu.files.windows(2).all(|pair| pair[0] <= pair[1]),
+        "workspace files stay sorted: {:?}",
+        menu.files
+    );
+    assert!(
+        menu.files.len() <= opencode_tui::tui::completions::MAX_WORKSPACE_FILES,
+        "workspace file list is capped"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn composer_menu_reports_an_unavailable_runtime_cleanly() {
+    let fixture = WorkspaceFixture::without_auth("http://127.0.0.1:9");
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    let error = runtime
+        .composer_menu()
+        .await
+        .expect_err("no runtime yet must be a clean error, not a panic");
+    assert!(
+        error.contains("could not start its local runtime"),
+        "clean startup error: {error}"
+    );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_now_refuses_while_busy_and_without_a_session() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::delayed(text_turn("never delivered"), Duration::from_secs(2)),
+        ScriptedTurn::new(text_turn("Summary of the cancelled prompt.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let no_session = runtime
+        .compact_now()
+        .await
+        .expect_err("no active session yet");
+    assert_eq!(no_session, "Start a conversation before compacting.");
+
+    let session = runtime.new_session().await.expect("new session");
+    runtime
+        .send_prompt("slow turn")
+        .await
+        .expect("prompt accepted");
+    wait_for_requests(&provider, 1, EVENT_TIMEOUT).await;
+
+    let busy = runtime
+        .compact_now()
+        .await
+        .expect_err("a running turn refuses compaction");
+    assert_eq!(
+        busy,
+        "Cannot compact while a turn is running; wait for it to finish or cancel it."
+    );
+
+    // Cancelling the turn makes the same session compactable again; the busy
+    // error must not leave the transition flag stuck.
+    assert!(runtime.cancel_turn().await.expect("cancel signalled"));
+    let finished = wait_for_turn_finished(&sink, session.session.id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Cancelled,
+            ..
+        }
+    ));
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(!idle.busy);
+    // The cancelled turn persisted only the user prompt; the runner is rebuilt
+    // when its cancellation token is spent, and a later compact call works.
+    let compacted = runtime
+        .compact_now()
+        .await
+        .expect("compaction after cancel is accepted");
+    assert!(
+        compacted,
+        "the cancelled prompt is still history to summarize"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_now_summarizes_the_active_session_and_reports_nothing_after() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("Answer one.")),
+        ScriptedTurn::new(text_turn("Compacted summary of the conversation.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let sent = runtime
+        .send_prompt("Explain session persistence")
+        .await
+        .expect("prompt accepted");
+    wait_for_turn_finished(&sink, sent.session_id, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    // The detached title task runs after the turn; wait for it so it cannot
+    // race the provider request counts below.
+    wait_for_event(
+        &sink,
+        |event| matches!(event, AgentEvent::SessionUpdated { title: Some(_), .. }),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("detached title updated the session");
+
+    let compacted = runtime.compact_now().await.expect("compaction succeeds");
+    assert!(compacted, "the first compaction writes a summary");
+
+    let compacted_event = wait_for_event(
+        &sink,
+        |event| matches!(event, AgentEvent::ContextCompacted { .. }),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("ContextCompacted event");
+    match compacted_event {
+        AgentEvent::ContextCompacted {
+            session_id,
+            summary,
+            compacted_up_to_message_id,
+        } => {
+            assert_eq!(session_id, sent.session_id);
+            assert_eq!(summary, "Compacted summary of the conversation.");
+            assert!(compacted_up_to_message_id != uuid::Uuid::nil());
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    let requests = provider.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|body| body.contains("You summarize a coding assistant's conversation")),
+        "compact_now sends one summarizer request"
+    );
+
+    // The compaction summary is persisted and surfaced by the next bootstrap.
+    let snapshot = runtime
+        .bootstrap()
+        .await
+        .expect("snapshot after compaction");
+    let summary = snapshot
+        .messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .find_map(|part| match part {
+            opencode_core::message::MessagePart::Compaction { summary, .. } => {
+                Some(summary.clone())
+            }
+            _ => None,
+        });
+    assert_eq!(
+        summary.as_deref(),
+        Some("Compacted summary of the conversation.")
+    );
+
+    // Everything is covered now: no provider call and `false` for nothing to do.
+    let requests_before = provider.request_count();
+    let nothing = runtime
+        .compact_now()
+        .await
+        .expect("second compaction succeeds");
+    assert!(!nothing, "nothing left to compact reports false");
+    assert_eq!(
+        provider.request_count(),
+        requests_before,
+        "nothing-to-compact must not call the provider"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn composer_and_compact_ipc_commands_are_registered_with_the_documented_wire_shape() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    fixture.write_workspace_file("README.md", "# IPC workspace\n");
+    let commands_dir = fixture.workspace.join(".opencode/commands");
+    std::fs::create_dir_all(&commands_dir).expect("create commands dir");
+    std::fs::write(
+        commands_dir.join("explain.md"),
+        "---\ndescription: Explain a file\n---\nExplain $ARGUMENTS in detail.\n",
+    )
+    .expect("write custom command");
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // `get_composer_menu` (no args) → snake_case ComposerMenu with built-ins,
+    // custom templates and workspace files.
+    let menu = invoke_ipc(&webview, "get_composer_menu", json!({})).expect("get_composer_menu IPC");
+    assert_eq!(menu["commands"][0]["name"], "plan");
+    assert_eq!(menu["commands"][0]["builtin"], true);
+    assert!(menu["commands"][0]["template"].is_null());
+    assert!(menu["commands"][0]["hint"].is_null());
+    assert!(
+        menu["commands"][0]["description"]
+            .as_str()
+            .is_some_and(|description| !description.is_empty()),
+        "built-in description: {menu}"
+    );
+    let custom = menu["commands"]
+        .as_array()
+        .expect("commands array")
+        .iter()
+        .find(|command| command["name"] == "explain")
+        .expect("custom command over IPC");
+    assert_eq!(custom["builtin"], false);
+    assert_eq!(custom["description"], "Explain a file");
+    assert_eq!(custom["template"], "Explain $ARGUMENTS in detail.");
+    assert!(custom["hint"].is_null());
+    let files = menu["files"].as_array().expect("files array");
+    assert!(
+        files.iter().any(|file| file == "README.md"),
+        "workspace files over IPC: {files:?}"
+    );
+    assert!(
+        files
+            .iter()
+            .all(|file| !file.as_str().unwrap_or_default().starts_with(".opencode/")),
+        "hidden files stay out of the IPC file list: {files:?}"
+    );
+
+    // `compact_now` is registered; without a session it rejects with the clean
+    // documented message rather than an unknown-command error.
+    let error = invoke_ipc(&webview, "compact_now", json!({}))
+        .expect_err("no active session to compact over IPC");
+    assert_eq!(
+        error.as_str(),
+        Some("Start a conversation before compacting.")
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

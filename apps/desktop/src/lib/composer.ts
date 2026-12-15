@@ -1,0 +1,377 @@
+// Pure composer completion logic: `/` slash-command detection and filtering,
+// `@` workspace-file mention detection, fuzzy ranking and draft insertion.
+//
+// No React, DOM or Tauri here so every rule is unit-testable and shared by
+// `Composer.tsx` (popup rendering) and `App.tsx` (command execution).
+
+import type { ComposerCommand, ComposerMenu } from '../contract';
+
+/** Maximum number of rows rendered in one composer popup. */
+export const MAX_COMPOSER_ITEMS = 8;
+
+/** Placeholder for the workbench composer, matching opencode's prompt. */
+export const COMPOSER_PLACEHOLDER = 'Ask anything, / for commands, @ for context…';
+
+/** Prompt prefilled by `/review` (fills the draft only; never sent). */
+export const REVIEW_PROMPT =
+  'Review the current uncommitted diff for bugs, regressions, and missed edge cases. Be specific about file and line.';
+
+/** Prompt prefilled by `/init` (fills the draft only; never sent). */
+export const INIT_PROMPT =
+  'Analyze this repository and create or update an AGENTS.md file describing its architecture, conventions, build and test commands, and the rules an AI coding agent should follow. Keep it concise and accurate to the codebase.';
+
+/** An active composer popup trigger: a slash command query or an `@` mention. */
+export type ComposerTrigger =
+  | { kind: 'slash'; query: string; start: number; end: number }
+  | { kind: 'mention'; query: string; start: number; end: number };
+
+/** A `@` mention token span in the draft. */
+export interface MentionSpan {
+  query: string;
+  start: number;
+  end: number;
+}
+
+/**
+ * Query for the slash-command menu: the draft must start with `/` and the
+ * command token must not contain whitespace yet. `/pl` → `pl`, `/` → `''`;
+ * `/plan foo` or `hello /plan` → `null` (menu closed).
+ */
+export function slashQuery(draft: string): string | null {
+  const match = /^\/(\S*)$/.exec(draft);
+  return match ? (match[1] ?? '') : null;
+}
+
+/**
+ * Detect an active `@` mention token at the caret: `@` at the start of the
+ * draft or right after whitespace, followed by non-whitespace characters up
+ * to the caret (`(?:^|\s)@([^\s]*)$`). Returns the token span so selection can
+ * replace exactly `@query` and keep any text after the caret.
+ */
+export function mentionQuery(draft: string, caret: number): MentionSpan | null {
+  const position = Math.max(
+    0,
+    Math.min(draft.length, Number.isFinite(caret) ? Math.trunc(caret) : draft.length),
+  );
+  const before = draft.slice(0, position);
+  const match = /(?:^|\s)@([^\s]*)$/.exec(before);
+  if (!match) return null;
+  const query = match[1] ?? '';
+  return { query, start: position - query.length - 1, end: position };
+}
+
+/**
+ * Active popup trigger for the current draft + caret. Slash commands win when
+ * the draft starts with `/`; otherwise an `@` token at the caret opens file
+ * suggestions. Only one popup is ever open.
+ */
+export function detectComposerTrigger(draft: string, caret: number): ComposerTrigger | null {
+  const slash = slashQuery(draft);
+  if (slash !== null) {
+    return { kind: 'slash', query: slash, start: 0, end: draft.length };
+  }
+  const mention = mentionQuery(draft, caret);
+  return mention ? { kind: 'mention', ...mention } : null;
+}
+
+/**
+ * Case-insensitive subsequence match. Returns the matched UTF-16 indices in
+ * `candidate` (in order), or `null` when `query` is not a subsequence. An
+ * empty query always matches.
+ */
+export function subsequenceMatch(query: string, candidate: string): number[] | null {
+  if (query.length === 0) return [];
+  const needle = query.toLowerCase();
+  const haystack = candidate.toLowerCase();
+  const indices: number[] = [];
+  let from = 0;
+  for (const char of needle) {
+    const found = haystack.indexOf(char, from);
+    if (found < 0) return null;
+    indices.push(found);
+    from = found + 1;
+  }
+  return indices;
+}
+
+function commandScore(command: ComposerCommand, needle: string): number | null {
+  const name = command.name.toLowerCase();
+  const description = command.description.toLowerCase();
+  let score: number | null = null;
+  if (name === needle) {
+    score = 1000;
+  } else if (name.startsWith(needle)) {
+    score = 800 - (name.length - needle.length);
+  } else {
+    const at = name.indexOf(needle);
+    if (at >= 0) {
+      score = 600 - at * 10 - (name.length - needle.length);
+    } else {
+      const indices = subsequenceMatch(needle, name);
+      if (indices) {
+        let gaps = 0;
+        for (let index = 1; index < indices.length; index += 1) {
+          gaps += indices[index] - indices[index - 1] - 1;
+        }
+        score = 400 - gaps * 5 - indices[0] * 2 - (name.length - needle.length);
+      }
+    }
+  }
+  if (description.includes(needle)) {
+    const at = description.indexOf(needle);
+    const descriptionScore = 200 - at * 2;
+    score = score === null ? descriptionScore : Math.max(score, descriptionScore);
+  }
+  return score;
+}
+
+/**
+ * Filter slash commands by the typed query, matching the command name first
+ * (exact → prefix → substring → subsequence) and the description (substring)
+ * as a fallback. Empty queries keep palette order; results are capped at
+ * `limit` (default [`MAX_COMPOSER_ITEMS`]).
+ */
+export function filterCommands(
+  commands: readonly ComposerCommand[],
+  query: string,
+  limit: number = MAX_COMPOSER_ITEMS,
+): ComposerCommand[] {
+  if (limit <= 0) return [];
+  const needle = query.trim().toLowerCase();
+  if (needle.length === 0) return commands.slice(0, limit);
+  const ranked: Array<{ command: ComposerCommand; score: number; index: number }> = [];
+  commands.forEach((command, index) => {
+    const score = commandScore(command, needle);
+    if (score !== null) {
+      ranked.push({ command, score, index });
+    }
+  });
+  ranked.sort((left, right) => right.score - left.score || left.index - right.index);
+  return ranked.slice(0, limit).map((entry) => entry.command);
+}
+
+function fileScore(path: string, needle: string): number | null {
+  const haystack = path.toLowerCase();
+  const at = haystack.indexOf(needle);
+  if (at >= 0) {
+    // Substring hits always outrank scattered subsequence hits; an earlier hit
+    // and a path closer to the query length win.
+    return 5000 - Math.min(at, 40) * 10 - Math.min(haystack.length - needle.length, 100);
+  }
+  const indices = subsequenceMatch(needle, haystack);
+  if (!indices) return null;
+  let score = 300;
+  for (let position = 0; position < indices.length; position += 1) {
+    const index = indices[position];
+    const previous = indices[position - 1];
+    const boundary =
+      index === 0 || ['/', '\\', '_', '-', '.', ' ', ':'].includes(haystack[index - 1] ?? '');
+    if (boundary) score += 15;
+    if (previous !== undefined) {
+      if (index === previous + 1) {
+        score += 20;
+      } else {
+        score -= Math.min(index - previous - 1, 20);
+      }
+    }
+  }
+  score -= Math.min(haystack.length - needle.length, 40);
+  return score;
+}
+
+/**
+ * Filter and rank workspace files for an `@` query: case-insensitive substring
+ * matches first (earlier and shorter paths rank higher), then subsequence
+ * fuzzy matches scored on boundaries/consecutive runs. Empty queries keep the
+ * host's sorted order; results are capped at `limit` (default
+ * [`MAX_COMPOSER_ITEMS`]).
+ */
+export function filterWorkspaceFiles(
+  files: readonly string[],
+  query: string,
+  limit: number = MAX_COMPOSER_ITEMS,
+): string[] {
+  if (limit <= 0) return [];
+  const needle = query.trim().toLowerCase();
+  if (needle.length === 0) return files.slice(0, limit);
+  const ranked: Array<{ path: string; score: number; index: number }> = [];
+  files.forEach((path, index) => {
+    const score = fileScore(path, needle);
+    if (score !== null) {
+      ranked.push({ path, score, index });
+    }
+  });
+  ranked.sort(
+    (left, right) =>
+      right.score - left.score ||
+      left.path.length - right.path.length ||
+      left.path.localeCompare(right.path),
+  );
+  return ranked.slice(0, limit).map((entry) => entry.path);
+}
+
+/**
+ * Replace the active `@query` token with `@path ` and return the new draft plus
+ * the caret position right after the inserted trailing space. Any text after
+ * the caret is preserved.
+ */
+export function applyMention(
+  draft: string,
+  mention: Pick<MentionSpan, 'start' | 'end'>,
+  path: string,
+): { value: string; caret: number } {
+  const start = Math.max(0, Math.min(draft.length, mention.start));
+  const end = Math.max(start, Math.min(draft.length, mention.end));
+  const insertion = `@${path} `;
+  return {
+    value: `${draft.slice(0, start)}${insertion}${draft.slice(end)}`,
+    caret: start + insertion.length,
+  };
+}
+
+/**
+ * Replace the active slash token with `replacement` (the empty string when a
+ * command consumes the query, or a command template that should be edited
+ * before sending). Returns the new draft and the caret at its end.
+ */
+export function applySlash(replacement = ''): { value: string; caret: number } {
+  return { value: replacement, caret: replacement.length };
+}
+
+/**
+ * Prompt prefilled by a template-less desktop command, or `null` when the
+ * command performs an action directly.
+ */
+export function commandPrefill(name: string): string | null {
+  switch (name.trim().toLowerCase()) {
+    case 'review':
+      return REVIEW_PROMPT;
+    case 'init':
+      return INIT_PROMPT;
+    default:
+      return null;
+  }
+}
+
+/** Fallback definitions for commands the desktop executes directly. */
+const DESKTOP_COMMANDS: Record<string, ComposerCommand> = {
+  plan: {
+    name: 'plan',
+    description: 'Switch to Plan mode (read-only)',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
+  build: {
+    name: 'build',
+    description: 'Switch to Build mode',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
+  compact: {
+    name: 'compact',
+    description: 'Compact the conversation context',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
+  undo: {
+    name: 'undo',
+    description: 'Restore the latest file snapshot',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
+  new: {
+    name: 'new',
+    description: 'Start a fresh session',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
+  review: {
+    name: 'review',
+    description: 'Review the current changes for bugs and regressions',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
+  init: {
+    name: 'init',
+    description: 'Create or update AGENTS.md for this repo',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
+  settings: {
+    name: 'settings',
+    description: 'Open Settings',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
+  model: {
+    name: 'model',
+    description: 'Switch the active model',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
+};
+
+/** Display order of the desktop command menu. */
+const DESKTOP_ORDER = [
+  'plan',
+  'build',
+  'compact',
+  'undo',
+  'new',
+  'review',
+  'init',
+  'settings',
+  'model',
+] as const;
+
+/** Backend built-ins that are aliases or are represented elsewhere in the desktop shell. */
+const HOST_BUILTIN_ALIASES: Record<string, string> = { clear: 'new' };
+const HIDDEN_HOST_BUILTINS = new Set(['sessions']);
+
+/**
+ * Merge the host's built-in + custom slash commands with the desktop-only
+ * commands. The desktop exposes opencode-like names (`/new` instead of the
+ * TUI's `/clear`; `/sessions` is omitted because the sidebar lists sessions),
+ * keeps the host's descriptions for its built-ins and appends every custom
+ * `.opencode/commands` template (a custom command shadows a same-named
+ * desktop command). Falls back to the local built-ins when the host menu is
+ * unavailable, so the composer always works.
+ */
+export function buildDesktopCommands(menu: ComposerMenu | null): ComposerCommand[] {
+  const host = menu?.commands ?? [];
+  const byName = new Map<string, ComposerCommand>();
+  for (const command of host) {
+    if (!command.builtin) continue;
+    const name = HOST_BUILTIN_ALIASES[command.name] ?? command.name;
+    if (HIDDEN_HOST_BUILTINS.has(name)) continue;
+    byName.set(name, command);
+  }
+  const customs = host.filter((command) => !command.builtin);
+  const shadowed = new Set(customs.map((command) => command.name.trim().toLowerCase()));
+  const commands: ComposerCommand[] = [];
+  for (const name of DESKTOP_ORDER) {
+    if (shadowed.has(name)) continue;
+    const fallback = DESKTOP_COMMANDS[name];
+    const hostCommand = byName.get(name);
+    commands.push(
+      hostCommand
+        ? {
+            ...fallback,
+            description: hostCommand.description.trim() || fallback.description,
+            hint: hostCommand.hint ?? fallback.hint,
+          }
+        : fallback,
+    );
+  }
+  commands.push(...customs);
+  return commands;
+}

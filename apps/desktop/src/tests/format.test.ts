@@ -8,6 +8,7 @@ import {
   formatRelativeTime,
   formatTokens,
   modeLabel,
+  modelDisplayName,
   pluralize,
   prettyJson,
   shortModelName,
@@ -59,6 +60,45 @@ describe('token / cost telemetry formatting', () => {
     expect(shortModelName('anthropic/claude-sonnet-4-5')).toBe('claude-sonnet-4-5');
     expect(shortModelName('claude-haiku-4-5')).toBe('claude-haiku-4-5');
     expect(shortModelName('  gpt-4.1  ')).toBe('gpt-4.1');
+  });
+});
+
+describe('friendly model display names', () => {
+  it('names the catalog Claude and GPT models like opencode', () => {
+    expect(modelDisplayName('claude-sonnet-4-5')).toBe('Claude Sonnet 4.5');
+    expect(modelDisplayName('claude-haiku-4-5')).toBe('Claude Haiku 4.5');
+    expect(modelDisplayName('gpt-4.1')).toBe('GPT-4.1');
+  });
+
+  it('names Muse Ember 1.1 and other reasoning models with version dots', () => {
+    expect(modelDisplayName('muse-ember-1.1')).toBe('Muse Ember 1.1');
+    expect(modelDisplayName('claude-opus-4-1')).toBe('Claude Opus 4.1');
+    expect(modelDisplayName('claude-3-5-sonnet-20241022')).toBe(
+      'Claude 3.5 Sonnet 20241022',
+    );
+    expect(modelDisplayName('o3-mini')).toBe('O3 Mini');
+    expect(modelDisplayName('deepseek-r1')).toBe('DeepSeek R1');
+    expect(modelDisplayName('gemini-2.5-flash')).toBe('Gemini 2.5 Flash');
+  });
+
+  it('drops provider namespaces so prefixed ids read the same', () => {
+    expect(modelDisplayName('anthropic/claude-sonnet-4-5')).toBe('Claude Sonnet 4.5');
+    expect(modelDisplayName('openai/gpt-4.1')).toBe('GPT-4.1');
+    expect(modelDisplayName('openrouter/muse-ember-1.1')).toBe('Muse Ember 1.1');
+  });
+
+  it('falls back to capitalized tokens for unknown and custom ids', () => {
+    expect(modelDisplayName('local/qwen3-coder')).toBe('Qwen3 Coder');
+    expect(modelDisplayName('my_custom-model-v2')).toBe('My Custom Model V2');
+    expect(modelDisplayName('llama-3.3-70b')).toBe('Llama 3.3 70B');
+    expect(modelDisplayName('gpt-4o-mini')).toBe('GPT-4o Mini');
+    expect(modelDisplayName('gpt-5-nano')).toBe('GPT-5 Nano');
+  });
+
+  it('handles whitespace and empty ids without throwing', () => {
+    expect(modelDisplayName('  gpt-4.1  ')).toBe('GPT-4.1');
+    expect(modelDisplayName('')).toBe('Unknown model');
+    expect(modelDisplayName('   ')).toBe('Unknown model');
   });
 });
 

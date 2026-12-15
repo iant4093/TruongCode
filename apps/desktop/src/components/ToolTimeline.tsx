@@ -20,7 +20,11 @@ import {
   Terminal,
   Wrench,
 } from 'lucide-react';
-import type { ToolStepView } from '../lib/ledger';
+import {
+  isHiddenOnlyToolStrip,
+  visibleToolRows,
+  type ToolStepView,
+} from '../lib/ledger';
 import { formatDuration, summarizeToolCall } from '../lib/format';
 
 const PREVIEW_LINES = 8;
@@ -81,7 +85,19 @@ export function ToolTimeline({
   onSelectTool: (callId: string) => void;
 }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const runningCount = tools.filter((tool) => tool.status === 'running').length;
+  // `todowrite` rows are working-plan bookkeeping (the inspector owns the
+  // plan); keep them out of the visible strip and its count.
+  const rows = visibleToolRows(tools);
+  if (rows.length === 0) {
+    if (!isHiddenOnlyToolStrip(tools)) return null;
+    return (
+      <div className="tool-todo-note" role="note">
+        <ListTodo size={12} aria-hidden="true" />
+        <span>Working plan updated</span>
+      </div>
+    );
+  }
+  const runningCount = rows.filter((tool) => tool.status === 'running').length;
 
   return (
     <section className="tool-timeline" aria-label="Tool calls">
@@ -89,7 +105,7 @@ export function ToolTimeline({
         <span className="tool-group-title">
           <Wrench size={12} aria-hidden="true" />
           <span>
-            {tools.length} {tools.length === 1 ? 'tool call' : 'tool calls'}
+            {rows.length} {rows.length === 1 ? 'tool call' : 'tool calls'}
           </span>
         </span>
         {runningCount > 0 && (
@@ -100,7 +116,7 @@ export function ToolTimeline({
         )}
       </div>
       <ol className="tool-steps">
-        {tools.map((tool) => {
+        {rows.map((tool) => {
           const summary = summarizeToolCall(tool.name, tool.arguments);
           const selected = selectedCallId === tool.callId;
           const previewOpen = expanded[tool.callId] === true;

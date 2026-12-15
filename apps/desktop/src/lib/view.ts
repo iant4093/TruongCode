@@ -5,7 +5,7 @@
 // reducer lives in `workbench.ts`, host I/O in `contract.ts`.
 
 import type { ModelDto, SessionDto } from '../contract';
-import { formatRelativeTime, modeLabel, shortModelName } from './format';
+import { formatRelativeTime, modeLabel, modelDisplayName } from './format';
 import type { ToolStatus } from './ledger';
 
 /** Top-level shell views reachable from the sidebar. */
@@ -81,19 +81,20 @@ export function viewTitle(view: AppView): string {
 }
 
 /**
- * Dropdown choices for the model picker. Models come from `bootstrap`; when
- * the active id is missing from the catalog it is still offered so the trigger
- * never renders blank.
+ * Dropdown choices for the model picker: raw catalog ids as values (also
+ * carried by the trigger's `title` tooltip) with friendly display labels.
+ * Models come from `bootstrap`; when the active id is missing from the catalog
+ * it is still offered so the trigger never renders blank.
  */
 export function modelOptions(
   models: readonly ModelDto[],
   modelId: string,
 ): Array<readonly [string, string]> {
   const options: Array<readonly [string, string]> = models.map(
-    (model) => [model.id, shortModelName(model.id)] as const,
+    (model) => [model.id, modelDisplayName(model.id)] as const,
   );
   if (modelId.length > 0 && !options.some(([id]) => id === modelId)) {
-    options.unshift([modelId, shortModelName(modelId)] as const);
+    options.unshift([modelId, modelDisplayName(modelId)] as const);
   }
   return options;
 }

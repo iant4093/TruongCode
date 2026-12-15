@@ -85,17 +85,25 @@ describe('view titles', () => {
 });
 
 describe('modelOptions', () => {
-  it('offers every catalog model with its short name', () => {
+  it('offers every catalog model with its friendly display name as the label', () => {
     expect(modelOptions(models, 'anthropic/claude-sonnet-4-5')).toEqual([
-      ['anthropic/claude-sonnet-4-5', 'claude-sonnet-4-5'],
-      ['openai/gpt-4.1', 'gpt-4.1'],
+      ['anthropic/claude-sonnet-4-5', 'Claude Sonnet 4.5'],
+      ['openai/gpt-4.1', 'GPT-4.1'],
     ]);
   });
 
-  it('prepends an active model missing from the catalog', () => {
+  it('prepends an active model missing from the catalog with a friendly label', () => {
     const options = modelOptions(models, 'local/qwen3-coder');
-    expect(options[0]).toEqual(['local/qwen3-coder', 'qwen3-coder']);
+    expect(options[0]).toEqual(['local/qwen3-coder', 'Qwen3 Coder']);
     expect(options).toHaveLength(3);
+  });
+
+  it('keeps raw ids as option values so model switching still sends catalog ids', () => {
+    const options = modelOptions(models, 'anthropic/claude-sonnet-4-5');
+    expect(options.map(([id]) => id)).toEqual([
+      'anthropic/claude-sonnet-4-5',
+      'openai/gpt-4.1',
+    ]);
   });
 
   it('does not duplicate an empty active id', () => {

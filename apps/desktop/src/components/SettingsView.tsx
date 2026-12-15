@@ -6,7 +6,7 @@ import { ArrowLeft, FolderOpen, KeyRound } from 'lucide-react';
 import type { WorkbenchState } from '../lib/workbench';
 import type { UpdateState } from '../lib/update';
 import { isUpdateInFlight, versionLabel } from '../lib/update';
-import { modeLabel, shortModelName } from '../lib/format';
+import { modeLabel, modelDisplayName } from '../lib/format';
 import type { ShellPhase } from './Sidebar';
 import { UpdateSettingsCard } from './UpdateSettingsCard';
 import { Badge, SectionTitle, ViewHeader } from './ui';
@@ -123,7 +123,7 @@ export function SettingsView({
             <Badge tone={runtimeTone}>{runtimeLabel}</Badge>
             {phase === 'ready' && <Badge>{modeLabel(board.mode)} mode</Badge>}
             {board.modelId && (
-              <Badge title={board.modelId}>{shortModelName(board.modelId)}</Badge>
+              <Badge title={board.modelId}>{modelDisplayName(board.modelId)}</Badge>
             )}
             {phase === 'ready' && (
               <Badge>
@@ -173,7 +173,7 @@ export function SettingsView({
           <div className="row row-wrap settings-meta">
             {providerLabel !== null && <Badge>{providerLabel}</Badge>}
             {board.modelId ? (
-              <Badge title={board.modelId}>{shortModelName(board.modelId)}</Badge>
+              <Badge title={board.modelId}>{modelDisplayName(board.modelId)}</Badge>
             ) : (
               <Badge tone="warn">No model configured</Badge>
             )}
