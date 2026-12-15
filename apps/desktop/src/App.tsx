@@ -29,6 +29,7 @@ import {
   cancelTurn,
   checkUpdateFeed,
   compactNow,
+  deleteMcpServer,
   deleteSession,
   exportSessionJson,
   forkSession,
@@ -50,16 +51,19 @@ import {
   replyPermission,
   sendPrompt,
   setModel,
+  setMcpServerEnabled,
   setPermission,
   setReasoningEffort,
   switchMode,
   undoSnapshot,
+  upsertMcpServer,
   type AgentEvent,
   type AgentMode,
   type ComposerCommand,
   type ComposerMenu,
   type HomeOverview,
   type HomeSession,
+  type McpServerInput,
   type PermissionDecision,
   type PermissionRequest,
   type PermissionEffect,
@@ -756,6 +760,99 @@ export function App() {
       const message = describeError(reason);
       update((s) => ({ ...s, permissionPending: null, permissionError: message }));
       pushToast('error', `Could not update the permission: ${message}`);
+    }
+  }
+
+  // MCP server management (T13). Each handler writes the global config on the
+  // host, reconnects MCP servers live and resolves with the refreshed overview;
+  // a running turn refuses the change cleanly. Handlers return the error
+  // message (or null on success) so the add/edit and remove dialogs can keep
+  // an inline error visible; toasts report the outcome either way.
+  async function handleUpsertMcpServer(input: McpServerInput): Promise<string | null> {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) {
+      const message = 'Settings are read-only right now; try again in a moment.';
+      pushToast('error', message);
+      return message;
+    }
+    if (cur.board.busy) {
+      const message = 'A turn is running — stop it before changing MCP servers.';
+      pushToast('error', message);
+      return message;
+    }
+    settingsSeqRef.current += 1;
+    try {
+      const overview = await upsertMcpServer(input);
+      update((s) => ({
+        ...s,
+        settingsOverview: overview,
+        settingsLoading: false,
+        settingsError: null,
+      }));
+      pushToast(
+        'success',
+        input.originalName ? `MCP server ${input.name} updated.` : `MCP server ${input.name} added.`,
+      );
+      return null;
+    } catch (reason) {
+      const message = describeError(reason);
+      pushToast('error', `Could not save the MCP server: ${message}`);
+      return message;
+    }
+  }
+
+  async function handleDeleteMcpServer(name: string): Promise<string | null> {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) {
+      return 'Settings are read-only right now; try again in a moment.';
+    }
+    if (cur.board.busy) {
+      return 'A turn is running — stop it before changing MCP servers.';
+    }
+    settingsSeqRef.current += 1;
+    try {
+      const overview = await deleteMcpServer(name);
+      update((s) => ({
+        ...s,
+        settingsOverview: overview,
+        settingsLoading: false,
+        settingsError: null,
+      }));
+      pushToast('success', `MCP server ${name} removed.`);
+      return null;
+    } catch (reason) {
+      const message = describeError(reason);
+      pushToast('error', `Could not remove the MCP server: ${message}`);
+      return message;
+    }
+  }
+
+  async function handleSetMcpServerEnabled(
+    name: string,
+    enabled: boolean,
+  ): Promise<string | null> {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) {
+      return 'Settings are read-only right now; try again in a moment.';
+    }
+    if (cur.board.busy) {
+      return 'A turn is running — stop it before changing MCP servers.';
+    }
+    settingsSeqRef.current += 1;
+    try {
+      const overview = await setMcpServerEnabled(name, enabled);
+      update((s) => ({
+        ...s,
+        settingsOverview: overview,
+        settingsLoading: false,
+        settingsError: null,
+      }));
+      pushToast('success', `MCP server ${name} ${enabled ? 'enabled' : 'disabled'}.`);
+      return null;
+    } catch (reason) {
+      const message = describeError(reason);
+      pushToast('error', `Could not update the MCP server: ${message}`);
+      return message;
     }
   }
 
@@ -3007,6 +3104,9 @@ export function App() {
         onBack={handleOpenWorkbench}
         onRefreshOverview={() => void refreshSettingsOverview()}
         onSetPermission={(action, effect) => void handleSetPermission(action, effect)}
+        onUpsertMcpServer={handleUpsertMcpServer}
+        onDeleteMcpServer={handleDeleteMcpServer}
+        onSetMcpServerEnabled={handleSetMcpServerEnabled}
       />
     </div>
   );

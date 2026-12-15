@@ -1,10 +1,16 @@
 // Settings depth panels (T6.3): global Permissions editor (7 actions, Allow /
-// Ask / Deny), read-only global MCP server list and the keyboard-shortcuts
-// reference. They sit inside the tabbed SettingsView and keep the template's
-// clean Codex Dark card language.
+// Ask / Deny), global MCP server management (T13: add/edit/enable-disable/
+// remove with confirmation) and the keyboard-shortcuts reference. They sit
+// inside the tabbed SettingsView and keep the template's clean Codex Dark card
+// language.
 import { useEffect, useRef, useState } from 'react';
-import { Check, Copy, Keyboard, Plug, RefreshCw } from 'lucide-react';
-import type { McpServerSetting, PermissionEffect, SettingsOverview } from '../contract';
+import { Check, Copy, Keyboard, Pencil, Plug, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import type {
+  McpServerInput,
+  McpServerSetting,
+  PermissionEffect,
+  SettingsOverview,
+} from '../contract';
 import { copyToClipboard } from '../lib/clipboard';
 import {
   PERMISSION_ACTION_META,
@@ -15,6 +21,8 @@ import {
   shortcutGroups,
 } from '../lib/settings';
 import type { ShellPhase } from './Sidebar';
+import { McpDeleteModal, McpServerModal } from './McpServerModal';
+import { ToggleSwitch } from './SettingsPages';
 import { Badge, SectionTitle, Spinner } from './ui';
 
 function ConfigPathRow({ path }: { path: string }) {
@@ -249,31 +257,121 @@ export function PermissionsPanel({
 
 export function McpPanel({
   phase,
+  busy,
+  locked,
   overview,
   loading,
   error,
   onRetry,
+  onUpsertServer,
+  onDeleteServer,
+  onSetServerEnabled,
 }: {
   phase: ShellPhase;
+  /** True while a turn is running; MCP changes are refused then. */
+  busy: boolean;
+  /** True while an update install is in flight. */
+  locked: boolean;
   overview: SettingsOverview | null;
   loading: boolean;
   error: string | null;
   onRetry: () => void;
+  onUpsertServer: (input: McpServerInput) => Promise<string | null>;
+  onDeleteServer: (name: string) => Promise<string | null>;
+  onSetServerEnabled: (name: string, enabled: boolean) => Promise<string | null>;
 }) {
   const servers: McpServerSetting[] = overview?.mcp_servers ?? [];
+  const [editing, setEditing] = useState<{ mode: 'add' } | { mode: 'edit'; name: string } | null>(
+    null,
+  );
+  const [deleting, setDeleting] = useState<McpServerSetting | null>(null);
+  const [pendingToggle, setPendingToggle] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const mutationBlocked = busy || locked;
+  const rowControlsDisabled =
+    mutationBlocked || pendingToggle !== null || editing !== null || deleting !== null;
+  const editingRow =
+    editing?.mode === 'edit'
+      ? servers.find((server) => server.name === editing.name) ?? null
+      : null;
+
+  // A dialog target that disappeared after a refresh (for example removed in
+  // another window) closes instead of editing a stale entry.
+  useEffect(() => {
+    if (editing?.mode === 'edit' && editingRow === null) setEditing(null);
+    if (deleting !== null && !servers.some((server) => server.name === deleting.name)) {
+      setDeleting(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [overview]);
+
+  function openAdd() {
+    if (rowControlsDisabled) return;
+    setActionError(null);
+    setEditing({ mode: 'add' });
+  }
+
+  function openEdit(server: McpServerSetting) {
+    if (rowControlsDisabled) return;
+    setActionError(null);
+    setEditing({ mode: 'edit', name: server.name });
+  }
+
+  function openDelete(server: McpServerSetting) {
+    if (rowControlsDisabled) return;
+    setActionError(null);
+    setDeleteError(null);
+    setDeleting(server);
+  }
+
+  async function handleSave(input: McpServerInput): Promise<string | null> {
+    const message = await onUpsertServer(input);
+    if (message === null) setEditing(null);
+    return message;
+  }
+
+  async function toggleServer(server: McpServerSetting) {
+    if (rowControlsDisabled) return;
+    setPendingToggle(server.name);
+    setActionError(null);
+    const message = await onSetServerEnabled(server.name, !server.enabled);
+    setPendingToggle(null);
+    if (message !== null) setActionError(message);
+  }
+
+  async function confirmDelete() {
+    const target = deleting;
+    if (target === null || deleteBusy || mutationBlocked) return;
+    setDeleteBusy(true);
+    setDeleteError(null);
+    const message = await onDeleteServer(target.name);
+    setDeleteBusy(false);
+    if (message !== null) {
+      setDeleteError(message);
+      return;
+    }
+    setDeleting(null);
+  }
+
   return (
     <section aria-labelledby="settings-mcp-title">
       <SectionTitle>
         <span id="settings-mcp-title">MCP servers</span>
       </SectionTitle>
       <p className="settings-panel-intro">
-        Model Context Protocol servers connected for this app. This list is read-only and shows the{' '}
-        <strong>global</strong> servers from your config; add, change or remove servers by editing
-        the global config file.
+        Model Context Protocol servers connected for this app. Add a local stdio process or a
+        Streamable HTTP endpoint, then edit, enable/disable or remove it. Changes save to the{' '}
+        <strong>global</strong> config and reconnect MCP servers immediately — no restart, and
+        your session, model and mode stay intact.
       </p>
       <p className="settings-note">
         Project <code>opencode.toml</code> MCP entries are ignored for safety and are never listed
-        or auto-spawned. Environment variables and request headers are never shown here.
+        or auto-spawned. Environment variable and request header <em>values</em> are stored only in
+        the global config and are never shown after saving; existing keys show a masked placeholder
+        so you can leave a secret blank to keep it.
       </p>
       {phase !== 'ready' ? (
         <UnavailablePanel phase={phase} />
@@ -292,6 +390,41 @@ export function McpPanel({
           {error !== null && (
             <RetryRow error={`Could not refresh MCP servers: ${error}`} onRetry={onRetry} />
           )}
+          <div className="mcp-toolbar">
+            <div className="mcp-toolbar-copy">
+              <span className="mcp-count">
+                {servers.length} global {servers.length === 1 ? 'server' : 'servers'}
+              </span>
+              <span className="muted">· changes apply live, no restart</span>
+            </div>
+            <button
+              type="button"
+              className="button button-primary mcp-add-server"
+              onClick={openAdd}
+              disabled={rowControlsDisabled}
+              title={busy ? 'Stop the running turn first' : 'Add an MCP server'}
+            >
+              <Plus size={14} aria-hidden="true" />
+              Add server
+            </button>
+          </div>
+          {busy && (
+            <p className="settings-busy-note" role="status">
+              <Spinner size={13} />
+              A turn is running — stop it or wait for it to finish before changing MCP servers.
+            </p>
+          )}
+          {locked && (
+            <p className="settings-busy-note" role="status">
+              <Spinner size={13} />
+              An update is installing — MCP servers are locked until it finishes.
+            </p>
+          )}
+          {actionError !== null && (
+            <div className="error-banner settings-error-row" role="alert">
+              <span>{actionError}</span>
+            </div>
+          )}
           {servers.length === 0 ? (
             <div className="card settings-mcp-empty">
               <div className="card-body settings-mcp-empty-body">
@@ -301,43 +434,141 @@ export function McpPanel({
                 <div>
                   <div className="settings-card-title">No global MCP servers configured</div>
                   <p className="muted settings-card-description">
-                    Add <code>[mcp.servers.&lt;name&gt;]</code> entries to the global config file,
-                    then choose Refresh (or reopen Settings) to see them here. Project-level MCP
+                    Add a stdio command or an HTTP endpoint to expose its tools as{' '}
+                    <code>&lt;server&gt;_&lt;tool&gt;</code> in this workspace. Project-level MCP
                     entries are ignored.
                   </p>
+                  <button
+                    type="button"
+                    className="button mcp-empty-add"
+                    onClick={openAdd}
+                    disabled={rowControlsDisabled}
+                  >
+                    <Plus size={14} aria-hidden="true" />
+                    Add server
+                  </button>
                 </div>
               </div>
             </div>
           ) : (
             <div className="card settings-mcp-card">
               <div className="settings-mcp-list">
-                {servers.map((server) => (
-                  <div key={server.name} className="mcp-row" data-server={server.name}>
-                    <span className="mcp-row-icon" aria-hidden="true">
-                      <Plug size={15} />
-                    </span>
-                    <div className="mcp-row-copy">
-                      <div className="mcp-row-title">
-                        <span className="mcp-row-name">{server.name}</span>
-                        <Badge>{mcpTransportLabel(server.transport)}</Badge>
-                        <Badge tone={server.enabled ? 'ok' : 'muted'}>
-                          {server.enabled ? 'Enabled' : 'Disabled'}
-                        </Badge>
+                {servers.map((server) => {
+                  const pending = pendingToggle === server.name;
+                  return (
+                    <div
+                      key={server.name}
+                      className={`mcp-row${pending ? ' is-pending' : ''}`}
+                      data-server={server.name}
+                      aria-busy={pending || undefined}
+                    >
+                      <span className="mcp-row-icon" aria-hidden="true">
+                        <Plug size={15} />
+                      </span>
+                      <div className="mcp-row-copy">
+                        <div className="mcp-row-title">
+                          <span className="mcp-row-name">{server.name}</span>
+                          <Badge>{mcpTransportLabel(server.transport)}</Badge>
+                          <Badge tone={server.enabled ? 'ok' : 'muted'}>
+                            {server.enabled ? 'Enabled' : 'Disabled'}
+                          </Badge>
+                        </div>
+                        <div className="mcp-row-summary mono" title={server.summary}>
+                          {server.summary}
+                        </div>
+                        <div className="mcp-row-keys muted">
+                          {server.transport === 'stdio' && server.env_keys.length > 0 && (
+                            <span>
+                              env: {server.env_keys.join(', ')} (values hidden)
+                            </span>
+                          )}
+                          {server.transport === 'http' && server.header_keys.length > 0 && (
+                            <span>
+                              headers: {server.header_keys.join(', ')} (values hidden)
+                            </span>
+                          )}
+                        </div>
                       </div>
-                      <div className="mcp-row-summary mono" title={server.summary}>
-                        {server.summary}
+                      <div className="mcp-row-actions">
+                        <button
+                          type="button"
+                          className="button button-quiet mcp-row-action"
+                          onClick={() => openEdit(server)}
+                          disabled={rowControlsDisabled}
+                          aria-label={`Edit ${server.name}`}
+                          title={`Edit ${server.name}`}
+                        >
+                          <Pencil size={13} aria-hidden="true" />
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          className="button button-quiet button-danger-quiet mcp-row-action"
+                          onClick={() => openDelete(server)}
+                          disabled={rowControlsDisabled}
+                          aria-label={`Remove ${server.name}`}
+                          title={`Remove ${server.name}`}
+                        >
+                          <Trash2 size={13} aria-hidden="true" />
+                          Remove
+                        </button>
+                        <div
+                          className="mcp-row-toggle"
+                          title={
+                            pending
+                              ? 'Applying…'
+                              : server.enabled
+                                ? 'Disable for this workspace'
+                                : 'Enable for this workspace'
+                          }
+                        >
+                          {pending && <Spinner size={12} />}
+                          <span className="muted mcp-row-toggle-label">
+                            {server.enabled ? 'On' : 'Off'}
+                          </span>
+                          <ToggleSwitch
+                            checked={server.enabled}
+                            onChange={() => void toggleServer(server)}
+                            label={`${server.name} enabled`}
+                            disabled={rowControlsDisabled}
+                          />
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
           <p className="settings-footnote">
-            {servers.length} global {servers.length === 1 ? 'server' : 'servers'} · read-only view;
-            environment variables and headers are never shown. Reopen Settings after editing the
-            config file.
+            {servers.length} global {servers.length === 1 ? 'server' : 'servers'} · stored in the
+            global config only; environment variable and header values are never sent back to the
+            app after saving. Adding or changing a server reconnects MCP tools live.
           </p>
+          {editing !== null && (editing.mode === 'add' || editingRow !== null) && (
+            <McpServerModal
+              key={editing.mode === 'edit' ? `edit:${editing.name}` : 'add'}
+              server={editing.mode === 'edit' ? editingRow : null}
+              existing={servers}
+              disabled={mutationBlocked}
+              onCancel={() => setEditing(null)}
+              onSave={handleSave}
+            />
+          )}
+          {deleting !== null && (
+            <McpDeleteModal
+              server={deleting}
+              busy={deleteBusy}
+              error={deleteError}
+              onCancel={() => {
+                if (!deleteBusy) {
+                  setDeleting(null);
+                  setDeleteError(null);
+                }
+              }}
+              onConfirm={() => void confirmDelete()}
+            />
+          )}
         </>
       )}
     </section>

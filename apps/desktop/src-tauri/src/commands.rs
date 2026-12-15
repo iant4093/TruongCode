@@ -20,6 +20,7 @@ use crate::dto::{
     ComposerMenu, HomeOverview, ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto,
     SettingsOverview, UndoResult, WorkspaceSnapshot,
 };
+use crate::settings::McpServerInput;
 use crate::setup::CustomProviderInput;
 use crate::setup::SetupInfo;
 
@@ -94,6 +95,38 @@ pub async fn set_permission(
     effect: String,
 ) -> Result<SettingsOverview, String> {
     state.inner().set_permission(&action, &effect).await
+}
+
+/// Add or edit one global MCP server (stdio or HTTP, with env/header entries);
+/// persists to the global config, reconnects MCP servers live and resolves with
+/// the refreshed overview. Blank secret values keep the stored secret.
+#[tauri::command]
+pub async fn upsert_mcp_server(
+    state: State<'_, Arc<AppRuntime>>,
+    input: McpServerInput,
+) -> Result<SettingsOverview, String> {
+    state.inner().upsert_mcp_server(input).await
+}
+
+/// Remove one global MCP server from the global config and reconnect MCP
+/// servers so its tools disappear; resolves with the refreshed overview.
+#[tauri::command]
+pub async fn delete_mcp_server(
+    state: State<'_, Arc<AppRuntime>>,
+    name: String,
+) -> Result<SettingsOverview, String> {
+    state.inner().delete_mcp_server(&name).await
+}
+
+/// Enable/disable one global MCP server (connection config preserved), reconnect
+/// live and resolve with the refreshed overview.
+#[tauri::command]
+pub async fn set_mcp_server_enabled(
+    state: State<'_, Arc<AppRuntime>>,
+    name: String,
+    enabled: bool,
+) -> Result<SettingsOverview, String> {
+    state.inner().set_mcp_server_enabled(&name, enabled).await
 }
 
 /// Fork a session in the current workspace (optionally a specific session id);
