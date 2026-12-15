@@ -6,6 +6,7 @@
 // live inside the card, while the footer shows the current project switcher
 // plus workspace path like OpenCode's `project ⌄ /path/to/project`.
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -42,7 +43,7 @@ type PopupItem =
   | { kind: 'command'; command: ComposerCommand }
   | { kind: 'file'; path: string };
 
-export function Composer({
+function ComposerImpl({
   value,
   onChange,
   busy,
@@ -480,3 +481,7 @@ export function Composer({
     </div>
   );
 }
+
+/** Memoized: streaming transcript deltas leave every composer prop stable. */
+export const Composer = memo(ComposerImpl);
+Composer.displayName = 'Composer';

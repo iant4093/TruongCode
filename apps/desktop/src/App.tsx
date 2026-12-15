@@ -73,7 +73,13 @@ import {
 import { WorkspaceModal } from './components/WorkspaceModal';
 import { Badge, ViewHeader } from './components/ui';
 import type { NoticeKind } from './lib/ledger';
-import { countDiagnostics, currentPermission, totalUsage, turnHasTool } from './lib/ledger';
+import {
+  countDiagnostics,
+  currentPermission,
+  totalUsage,
+  turnHasTool,
+  turnSelectedCallId,
+} from './lib/ledger';
 import {
   describeError,
   formatCost,
@@ -119,6 +125,12 @@ import {
   streamingLabel,
   type WorkbenchState,
 } from './lib/workbench';
+import {
+  DeltaCoalescer,
+  applyDeltaBatch,
+  isDeltaEvent,
+  type DeltaEvent,
+} from './lib/streamCoalescer';
 
 type Phase = 'loading' | 'setup' | 'ready';
 type ToastKind = NoticeKind;
@@ -250,6 +262,7 @@ export function App() {
   const lastPermissionIdRef = useRef<string | null>(null);
   const toastSeqRef = useRef(0);
   const toastTimersRef = useRef<Map<number, number>>(new Map());
+  const deltaCoalescerRef = useRef<DeltaCoalescer | null>(null);
 
   // Handlers registered once on mount read the latest closures through this
   // ref (same pattern as the template apps' store actions).
@@ -285,6 +298,8 @@ export function App() {
   // --- Resync (bootstrap is the source of truth after a turn / reconnect) --
   async function resync(): Promise<void> {
     if (ref.current.phase !== 'ready') return;
+    // Apply any buffered streaming deltas before bootstrap replaces the board.
+    flushPendingDeltas();
     if (resyncInFlightRef.current) {
       resyncQueuedRef.current = true;
       return;
@@ -378,8 +393,42 @@ export function App() {
     void resync();
   }
 
+  // --- Streaming delta coalescer ------------------------------------------
+  // Consecutive `text_delta` / `reasoning_delta` events are buffered and folded
+  // in at most one state update per animation frame (50 ms timer fallback when
+  // frames are paused in a hidden tab). Every non-delta event and every
+  // explicit action flushes synchronously first, so event ordering and the
+  // final `turn_finished` state are exact.
+  function applyPendingDeltas(events: readonly DeltaEvent[]) {
+    const current = ref.current;
+    if (current.phase !== 'ready' || events.length === 0) return;
+    const nextBoard = applyDeltaBatch(current.board, events);
+    if (nextBoard !== current.board) {
+      update((s) => ({ ...s, board: nextBoard }));
+    }
+  }
+
+  function getDeltaCoalescer(): DeltaCoalescer {
+    if (deltaCoalescerRef.current === null) {
+      deltaCoalescerRef.current = new DeltaCoalescer({ flush: applyPendingDeltas });
+    }
+    return deltaCoalescerRef.current;
+  }
+
+  function flushPendingDeltas(): void {
+    deltaCoalescerRef.current?.flushNow();
+  }
+
   // --- Agent event folding -------------------------------------------------
   function handleAgentEvent(event: AgentEvent) {
+    if (ref.current.phase !== 'ready') return;
+    if (isDeltaEvent(event)) {
+      getDeltaCoalescer().push(event);
+      return;
+    }
+    // Tool lifecycle, step/turn finish, permissions, errors and other control
+    // events must observe every delta that arrived before them — in order.
+    flushPendingDeltas();
     const cur = ref.current;
     if (cur.phase !== 'ready') return;
 
@@ -511,6 +560,7 @@ export function App() {
 
   // --- Commands ------------------------------------------------------------
   async function handleSend() {
+    flushPendingDeltas();
     const cur = ref.current;
     if (
       cur.phase !== 'ready' ||
@@ -554,6 +604,7 @@ export function App() {
   }
 
   async function handleCancel() {
+    flushPendingDeltas();
     const cur = ref.current;
     if (cur.phase !== 'ready' || !cur.board.busy || cur.board.cancelling) return;
     update((s) => ({ ...s, board: setCancelling(s.board, true) }));
@@ -579,6 +630,7 @@ export function App() {
   async function handleMode(next: AgentMode) {
     // Build and Plan are the only modes the UI ever exposes (never Explore).
     if (next !== 'build' && next !== 'plan') return;
+    flushPendingDeltas();
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.modePending || cur.resyncing || cur.board.mode === next) {
       return;
@@ -604,6 +656,7 @@ export function App() {
   }
 
   async function handleSelectModel(modelId: string) {
+    flushPendingDeltas();
     const cur = ref.current;
     if (
       cur.phase !== 'ready' ||
@@ -634,6 +687,7 @@ export function App() {
   }
 
   async function handleNewSession() {
+    flushPendingDeltas();
     const cur = ref.current;
     if (
       cur.phase !== 'ready' ||
@@ -667,6 +721,7 @@ export function App() {
   }
 
   async function handleSelectSession(sessionId: string) {
+    flushPendingDeltas();
     const cur = ref.current;
     if (
       cur.phase !== 'ready' ||
@@ -782,6 +837,7 @@ export function App() {
   }
 
   async function submitWorkspace(path: string) {
+    flushPendingDeltas();
     if (ref.current.workspaceBusy) return;
     update((s) => ({ ...s, workspaceBusy: true, workspaceError: null }));
     try {
@@ -884,6 +940,7 @@ export function App() {
   }
 
   async function handleUndo() {
+    flushPendingDeltas();
     const cur = ref.current;
     if (
       cur.phase !== 'ready' ||
@@ -918,6 +975,7 @@ export function App() {
   // `ContextCompacted`; resync right after so the transcript shows the notice.
   // Busy/no-session/refusal messages come straight from the backend.
   async function handleCompact() {
+    flushPendingDeltas();
     const cur = ref.current;
     if (
       cur.phase !== 'ready' ||
@@ -966,22 +1024,24 @@ export function App() {
   }
 
   // --- Selection / inspector ----------------------------------------------
-  function handleSelectTool(callId: string) {
+  // Stable identity: `TurnCard` is memoized and receives this callback, so a
+  // new closure per App render would defeat the memo check on every card.
+  const handleSelectTool = useCallback((callId: string) => {
     const next = ref.current.board.selectedToolCallId === callId ? null : callId;
     update((s) => ({
       ...s,
       board: selectTool(s.board, next),
       inspectorOpen: next !== null ? true : s.inspectorOpen,
     }));
-  }
+  }, [update]);
 
-  function closeInspector() {
+  const closeInspector = useCallback(() => {
     update((s) => ({
       ...s,
       inspectorOpen: false,
       board: selectTool(s.board, null),
     }));
-  }
+  }, [update]);
 
   function toggleInspector() {
     update((s) => {
@@ -998,9 +1058,9 @@ export function App() {
     update((s) => ({ ...s, draft: prompt, focusSignal: s.focusSignal + 1 }));
   }
 
-  function handleDraftChange(next: string) {
+  const handleDraftChange = useCallback((next: string) => {
     update((s) => (s.draft === next ? s : { ...s, draft: next }));
-  }
+  }, [update]);
 
   // Single top-level dispatcher for `/` commands selected from the composer
   // popup. Custom `.opencode/commands` templates and `/review` + `/init`
@@ -1203,6 +1263,38 @@ export function App() {
     void handleNewSession();
   }
 
+  // Stable callbacks for the memoized shell children (Sidebar, Composer,
+  // Inspector). Each wrapper forwards to the handler defined above, which
+  // reads live state through `ref.current`; a new closure per App render would
+  // defeat React.memo on every streaming flush.
+  const onNewSessionStable = useCallback(() => {
+    void handleNewSession();
+  }, []);
+  const onSelectSessionStable = useCallback((sessionId: string) => {
+    void handleSelectSession(sessionId);
+  }, []);
+  const onOpenSettingsStable = useCallback(() => {
+    handleOpenSettings();
+  }, []);
+  const onOpenProjectMenuStable = useCallback((anchor: HTMLElement) => {
+    openProjectMenu(anchor);
+  }, []);
+  const onModeStable = useCallback((next: AgentMode) => {
+    void handleMode(next);
+  }, []);
+  const onSelectModelStable = useCallback((modelId: string) => {
+    void handleSelectModel(modelId);
+  }, []);
+  const onSendStable = useCallback(() => {
+    void handleSend();
+  }, []);
+  const onCancelStable = useCallback(() => {
+    void handleCancel();
+  }, []);
+  const onComposerCommandStable = useCallback((command: ComposerCommand) => {
+    handleComposerCommand(command);
+  }, []);
+
   // --- Derived view state --------------------------------------------------
   const board = state.board;
   const turns = board.turns;
@@ -1247,26 +1339,12 @@ export function App() {
   );
   const composerFiles = state.composerMenu?.files ?? NO_FILES;
 
-  const contentRevision = useMemo(
-    () =>
-      board.turns
-        .map(
-          (turn) =>
-            `${turn.id}:${turn.status}:${turn.blocks.length}:${turn.tools.length}:${turn.notices.length}:` +
-            `${turn.blocks.reduce(
-              (sum, block) =>
-                sum + (block.kind === 'compaction' ? block.summary.length : block.text.length),
-              0,
-            )}:` +
-            `${turn.tools.reduce(
-              (sum, tool) => sum + tool.output.length + tool.progress.length,
-              0,
-            )}`,
-        )
-        .join('|') +
-      `::${board.activeSessionId ?? ''}::${board.turns.length}`,
-    [board.turns, board.activeSessionId],
-  );
+  // Cheap transcript change signal for the auto-follow effect. Turns are
+  // immutable: every delta, tool update, status change or resync replaces the
+  // `turns` array, so its identity is an O(1) content revision. This replaces
+  // the previous per-render walk over every turn/block/tool (~0.2 ms at 1,000
+  // turns on every render); the effect re-runs on the same transcript changes.
+  const contentRevision = turns;
 
   const runBadge: { label: string; tone: 'muted' | 'warn' | 'info' | 'ok'; spinning: boolean } =
     state.phase === 'loading'
@@ -1306,7 +1384,7 @@ export function App() {
   }, []);
 
   // Re-engage follow mode on a new request or session; otherwise keep the
-  // user's scroll position. `contentRevision` re-runs this on deltas.
+  // user's scroll position. `contentRevision` re-runs this on transcript flushes.
   useEffect(() => {
     const current = ref.current;
     if (current.phase !== 'ready') return;
@@ -1331,7 +1409,7 @@ export function App() {
         }
       });
     }
-  }, [contentRevision, state.view, state.phase, update]);
+  }, [contentRevision, board.activeSessionId, state.view, state.phase, update]);
 
   // Late layout changes (Shiki highlight swap, wrapped diff rows) must keep
   // the transcript pinned while follow mode is on.
@@ -1399,6 +1477,13 @@ export function App() {
     const onFocus = () => actionsRef.current.handleWindowFocus();
     window.addEventListener('keydown', onKeydown);
     window.addEventListener('focus', onFocus);
+    // Tab visibility: flush buffered deltas when the tab hides (animation
+    // frames pause) and when it returns (background timers may be throttled).
+    // The 50 ms fallback timer still covers a hidden tab on its own.
+    const onVisibility = () => {
+      deltaCoalescerRef.current?.flushNow();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
 
     // Version + update progress are additive: a plain browser preview (or a
     // host where the update backend is not present) must never block the app.
@@ -1437,8 +1522,12 @@ export function App() {
       mediaQuery.removeEventListener('change', applyNarrow);
       window.removeEventListener('keydown', onKeydown);
       window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
       unlisten?.();
       unlistenUpdates?.();
+      // Deliver the last buffered deltas before the shell unmounts, then stop.
+      deltaCoalescerRef.current?.dispose();
+      deltaCoalescerRef.current = null;
       for (const timer of toastTimersRef.current.values()) {
         window.clearTimeout(timer);
       }
@@ -1693,7 +1782,7 @@ export function App() {
                       <TurnCard
                         key={turn.id}
                         turn={turn}
-                        selectedCallId={board.selectedToolCallId}
+                        selectedCallId={turnSelectedCallId(turn, board.selectedToolCallId)}
                         onSelectTool={handleSelectTool}
                       />
                     ))}
@@ -1747,22 +1836,22 @@ export function App() {
                 focusSignal={state.focusSignal}
                 mode={board.mode}
                 modePending={state.modePending}
-                onMode={(next) => void handleMode(next)}
+                onMode={onModeStable}
                 modelId={board.modelId}
                 models={board.models}
                 modelBusy={state.switchingModel}
-                onSelectModel={(modelId) => void handleSelectModel(modelId)}
+                onSelectModel={onSelectModelStable}
                 modelMenuSignal={state.modelMenuSignal}
                 workspacePath={board.workspacePath}
                 projectMenuOpen={projectMenuOpen}
                 projectDisabled={projectSwitchLocked}
-                onOpenProjectMenu={openProjectMenu}
+                onOpenProjectMenu={onOpenProjectMenuStable}
                 commands={composerCommands}
                 files={composerFiles}
-                onCommand={handleComposerCommand}
+                onCommand={onComposerCommandStable}
                 onMenuOpen={handleComposerMenuOpen}
-                onSend={() => void handleSend()}
-                onCancel={() => void handleCancel()}
+                onSend={onSendStable}
+                onCancel={onCancelStable}
               />
             </div>
           </div>
@@ -1797,7 +1886,9 @@ export function App() {
         <Sidebar
           view={state.view}
           phase={state.phase}
-          board={board}
+          sessions={board.sessions}
+          activeSessionId={board.activeSessionId}
+          workspacePath={board.workspacePath}
           pendingSessionId={state.pendingSessionId}
           resyncing={state.resyncing}
           locked={updateBusy || state.setupReconfigure}
@@ -1805,10 +1896,10 @@ export function App() {
           searchFocusSignal={state.searchFocusSignal}
           projectMenuOpen={projectMenuOpen}
           projectDisabled={projectSwitchLocked}
-          onNewSession={() => void handleNewSession()}
-          onSelectSession={(sessionId) => void handleSelectSession(sessionId)}
-          onOpenProjectMenu={openProjectMenu}
-          onOpenSettings={handleOpenSettings}
+          onNewSession={onNewSessionStable}
+          onSelectSession={onSelectSessionStable}
+          onOpenProjectMenu={onOpenProjectMenuStable}
+          onOpenSettings={onOpenSettingsStable}
         />
 
         <main className="workspace">

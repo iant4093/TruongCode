@@ -5,7 +5,7 @@
 // resource card is gone: project lives here + in the composer, model/mode in
 // the composer, and status/tokens in the top bar. macOS gets a drag spacer for
 // the overlay titlebar.
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronsUpDown,
   CornerDownRight,
@@ -17,7 +17,7 @@ import {
   Settings as SettingsIcon,
   X,
 } from 'lucide-react';
-import type { WorkbenchState } from '../lib/workbench';
+import type { SessionDto } from '../contract';
 import { filterSessionRows, layoutSessions, sessionTitle } from '../lib/sessions';
 import { sessionMeta, workspaceBasename, type AppView } from '../lib/view';
 import { versionLabel } from '../lib/update';
@@ -32,10 +32,12 @@ const shortcutHint =
 const searchShortcutHint =
   typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent) ? '⌘K' : 'Ctrl K';
 
-export function Sidebar({
+function SidebarImpl({
   view,
   phase,
-  board,
+  sessions,
+  activeSessionId,
+  workspacePath,
   pendingSessionId,
   resyncing,
   locked,
@@ -50,7 +52,9 @@ export function Sidebar({
 }: {
   view: AppView;
   phase: ShellPhase;
-  board: WorkbenchState;
+  sessions: readonly SessionDto[];
+  activeSessionId: string | null;
+  workspacePath: string;
   pendingSessionId: string | null;
   resyncing: boolean;
   /** True while an update is installing; navigation/conflicting actions lock. */
@@ -72,20 +76,20 @@ export function Sidebar({
   const [query, setQuery] = useState('');
   const searchRef = useRef<HTMLInputElement>(null);
   const appliedSearchSignal = useRef(0);
-  const lastWorkspacePath = useRef(board.workspacePath);
+  const lastWorkspacePath = useRef(workspacePath);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 30_000);
     return () => window.clearInterval(timer);
   }, []);
 
-  const rows = useMemo(() => layoutSessions(board.sessions), [board.sessions]);
+  const rows = useMemo(() => layoutSessions(sessions), [sessions]);
   const visibleRows = useMemo(() => filterSessionRows(rows, query), [rows, query]);
   const pending = pendingSessionId !== null || resyncing;
   const ready = phase === 'ready';
   const versionText = versionLabel(appVersion);
-  const projectName = workspaceBasename(board.workspacePath);
-  const canSwitchProject = ready && !projectDisabled && board.workspacePath.trim().length > 0;
+  const projectName = workspaceBasename(workspacePath);
+  const canSwitchProject = ready && !projectDisabled && workspacePath.trim().length > 0;
   const showSearch = rows.length > 0;
   const filtering = query.trim().length > 0;
 
@@ -114,10 +118,10 @@ export function Sidebar({
   // Even when the new workspace already has sessions (so the list never goes
   // empty), a workspace change starts with a clean search field.
   useEffect(() => {
-    if (lastWorkspacePath.current === board.workspacePath) return;
-    lastWorkspacePath.current = board.workspacePath;
+    if (lastWorkspacePath.current === workspacePath) return;
+    lastWorkspacePath.current = workspacePath;
     setQuery('');
-  }, [board.workspacePath]);
+  }, [workspacePath]);
 
   // Cmd/Ctrl+N and `/new` create a thread through the app shell (not the
   // button below): clear the filter as soon as the new-session boot starts so
@@ -154,7 +158,7 @@ export function Sidebar({
             aria-expanded={projectMenuOpen}
             aria-controls={projectMenuOpen ? PROJECT_MENU_ID : undefined}
             aria-label={`Switch project. Current project: ${projectName}`}
-            title={board.workspacePath ? `${board.workspacePath} — switch project` : 'No workspace'}
+            title={workspacePath ? `${workspacePath} — switch project` : 'No workspace'}
             disabled={!canSwitchProject}
             onClick={(event) => onOpenProjectMenu(event.currentTarget)}
           >
@@ -242,7 +246,7 @@ export function Sidebar({
             </p>
           ) : (
             visibleRows.map((row) => {
-              const active = row.session.id === board.activeSessionId;
+              const active = row.session.id === activeSessionId;
               const loading = row.session.id === pendingSessionId;
               const title = sessionTitle(row.session);
               return (
@@ -295,3 +299,7 @@ export function Sidebar({
     </aside>
   );
 }
+
+/** Memoized: streaming transcript deltas do not change sessions/selection. */
+export const Sidebar = memo(SidebarImpl);
+Sidebar.displayName = 'Sidebar';

@@ -16,6 +16,7 @@ import {
   turnCopyText,
   turnFeed,
   turnHasTool,
+  turnSelectedCallId,
   turnStopNotice,
   visibleToolRows,
 } from '../lib/ledger';
@@ -532,5 +533,28 @@ describe('turnCopyText (response-level Copy)', () => {
     expect(turn.blocks.some((block) => block.kind === 'text')).toBe(false);
     expect(turnCopyText(turn)).toBe('');
     expect(turnCopyText({ blocks: [] })).toBe('');
+  });
+});
+
+describe('turnSelectedCallId (memo-friendly selection prop)', () => {
+  const turnWith = (callId: string) =>
+    buildTurnsFromMessages([
+      userMessage('u1', 'Read the file'),
+      assistantMessage(MESSAGE_ID, [toolCallPart(callId, 'read', { path: 'README.md' })]),
+    ])[0];
+
+  it('returns the selection only for the turn that owns the tool call', () => {
+    const first = turnWith('call_one');
+    const second = turnWith('call_two');
+    expect(turnSelectedCallId(first, 'call_one')).toBe('call_one');
+    expect(turnSelectedCallId(first, 'call_two')).toBeNull();
+    expect(turnSelectedCallId(second, 'call_one')).toBeNull();
+  });
+
+  it('returns null when nothing is selected or the selection is stale', () => {
+    const turn = turnWith('call_one');
+    expect(turnSelectedCallId(turn, null)).toBeNull();
+    expect(turnSelectedCallId(turn, 'missing-call')).toBeNull();
+    expect(turnSelectedCallId({ tools: [] }, 'call_one')).toBeNull();
   });
 });
