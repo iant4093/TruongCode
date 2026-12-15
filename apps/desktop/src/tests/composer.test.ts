@@ -311,6 +311,7 @@ describe('desktop command list', () => {
       'rename',
       'export',
       'open',
+      'fork',
       'explain',
       'review',
     ]);
@@ -350,6 +351,7 @@ describe('desktop command list', () => {
       'rename',
       'export',
       'open',
+      'fork',
     ]);
     expect(commands.every((entry) => entry.builtin && entry.template === null)).toBe(true);
     for (const entry of commands) {
@@ -360,7 +362,7 @@ describe('desktop command list', () => {
     );
   });
 
-  it('keeps every built-in slash command visible for the bare `/` query (including /open)', () => {
+  it('keeps every built-in slash command visible for the bare `/` query (including /fork)', () => {
     const commands = buildDesktopCommands(null);
     const visible = filterCommands(commands, '');
     expect(visible.map((entry) => entry.name)).toEqual([
@@ -376,15 +378,17 @@ describe('desktop command list', () => {
       'rename',
       'export',
       'open',
+      'fork',
     ]);
-    expect(visible).toHaveLength(12);
+    expect(visible).toHaveLength(13);
     expect(MAX_SLASH_ITEMS).toBeGreaterThanOrEqual(visible.length);
-    expect(visible[visible.length - 1]?.name).toBe('open');
+    expect(visible[visible.length - 1]?.name).toBe('fork');
     // The workspace-file mention cap stays at ten rows.
     expect(MAX_COMPOSER_ITEMS).toBe(10);
     expect(filterCommands(commands, 're').map((entry) => entry.name)).toContain('rename');
     expect(filterCommands(commands, 'export').map((entry) => entry.name)).toEqual(['export']);
     expect(filterCommands(commands, 'palette').map((entry) => entry.name)).toEqual(['open']);
+    expect(filterCommands(commands, 'fork').map((entry) => entry.name)).toEqual(['fork']);
   });
 
   it('prefills review and init prompts and exposes the opencode placeholder', () => {

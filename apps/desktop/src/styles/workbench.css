@@ -1667,7 +1667,7 @@
 }
 
 /* OpenCode-style `/` command and `@` file popup: a compact neutral surface
-   anchored directly above the composer. The default 420px cap fits all twelve
+   anchored directly above the composer. The default 440px cap fits all thirteen
    built-in slash commands (and up to 16 rows) without scrolling on a tall
    viewport; Composer.tsx also sets an inline max-height to the space above the
    composer so short viewports (940×640) scroll cleanly instead of clipping. */
@@ -1679,7 +1679,7 @@
   z-index: 20;
   display: flex;
   flex-direction: column;
-  max-height: 420px;
+  max-height: 440px;
   overflow-y: auto;
   padding: 4px;
   border: 1px solid var(--border);
@@ -4416,4 +4416,196 @@
 
 .composer-variant-dropdown .dropdown-menu {
   min-width: 148px;
+}
+
+/* ----------------------------------------------- session row actions -- */
+/* The row is wrapped so the quiet ⋯ trigger can overlay the right edge on
+   hover / keyboard focus / while its menu is open without changing the
+   single-line row height. */
+.session-row-wrap {
+  position: relative;
+}
+
+.session-row-actions {
+  position: absolute;
+  top: 50%;
+  right: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  min-height: 0;
+  padding: 0;
+  border-radius: 6px;
+  transform: translateY(-50%);
+  color: var(--text-muted);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 110ms ease,
+    background-color 110ms ease,
+    color 110ms ease;
+}
+
+.session-row-wrap:hover .session-row-actions,
+.session-row-wrap:focus-within .session-row-actions,
+.session-row-wrap.is-menu-open .session-row-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.session-row-wrap:hover .session-row,
+.session-row-wrap:focus-within .session-row,
+.session-row-wrap.is-menu-open .session-row {
+  padding-right: 30px;
+}
+
+.session-row-actions:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
+}
+
+.session-row-actions:focus-visible {
+  outline: 2px solid #aaa;
+  outline-offset: 1px;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.session-menu-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 6px 8px 7px;
+}
+
+.session-menu-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.session-menu-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.session-menu-meta {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.session-menu-item.is-danger .project-menu-name,
+.session-menu-item.is-danger .project-menu-item-icon {
+  color: var(--danger-text);
+}
+
+.session-menu-item.is-danger:hover:not(:disabled),
+.session-menu-item.is-danger:focus-visible {
+  background: var(--danger-bg);
+}
+
+/* ----------------------------------------------- delete confirmation -- */
+.delete-dialog {
+  width: min(460px, calc(100vw - 32px));
+  padding: 20px;
+}
+
+.delete-dialog-heading {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 9px;
+}
+
+.delete-dialog-heading h3 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.delete-dialog-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+
+.delete-dialog p {
+  margin: 0 0 10px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.delete-dialog .delete-dialog-footnote {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.delete-dialog .delete-inline-error {
+  margin: 10px 0 0;
+}
+
+.delete-dialog p.workspace-busy {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 10px 0 0;
+  font-size: 12px;
+}
+
+.delete-dialog .workspace-actions {
+  margin-top: 16px;
+}
+
+/* ------------------------------------------------- composer "+" menu -- */
+.composer-plus {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  color: var(--text-secondary);
+}
+
+.composer-plus:hover:not(:disabled),
+.composer-plus[aria-expanded='true'] {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
+}
+
+.composer-plus:focus-visible {
+  outline: 2px solid #aaa;
+  outline-offset: 1px;
+}
+
+.plus-menu-item {
+  align-items: center;
+}
+
+.plus-menu-hint {
+  flex: none;
+  margin-left: auto;
+  padding: 0 5px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.6;
 }

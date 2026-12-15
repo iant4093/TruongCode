@@ -15,6 +15,7 @@ import {
   Home,
   Loader2,
   MessageSquare,
+  MoreHorizontal,
   Plus,
   Search,
   Settings as SettingsIcon,
@@ -30,6 +31,7 @@ import {
 import { versionLabel } from '../lib/update';
 import { isTauri } from '../lib/tauri';
 import { PROJECT_MENU_ID } from './ProjectMenu';
+import { SESSION_MENU_ID } from './SessionMenu';
 
 export type ShellPhase = 'loading' | 'setup' | 'ready';
 
@@ -56,6 +58,8 @@ function SidebarImpl({
   onSelectSession,
   onOpenProjectMenu,
   onOpenSettings,
+  sessionMenuId,
+  onOpenSessionMenu,
 }: {
   view: AppView;
   phase: ShellPhase;
@@ -80,6 +84,10 @@ function SidebarImpl({
   /** Open the shared recent-project menu anchored to the sidebar switcher. */
   onOpenProjectMenu: (anchor: HTMLElement) => void;
   onOpenSettings: () => void;
+  /** Session whose row action menu is open (null when closed). */
+  sessionMenuId: string | null;
+  /** Open the row action menu (Rename / Fork / Delete) anchored to its ⋯ button. */
+  onOpenSessionMenu: (sessionId: string, anchor: HTMLElement) => void;
 }) {
   const rows = useMemo(() => layoutSessions(sessions), [sessions]);
   const pending = pendingSessionId !== null || resyncing;
@@ -172,29 +180,50 @@ function SidebarImpl({
               const active = row.session.id === activeSessionId;
               const loading = row.session.id === pendingSessionId;
               const title = sessionTitle(row.session);
+              const menuOpen = sessionMenuId === row.session.id;
               return (
-                <button
+                <div
                   key={row.session.id}
-                  type="button"
-                  className={`nav-item session-row${active ? ' is-active' : ''}${
-                    row.isChild ? ' is-child' : ''
-                  }${loading ? ' is-loading' : ''}`}
-                  aria-current={active ? 'true' : undefined}
-                  title={`${title} — ${loading ? 'Opening…' : sessionMeta(row.session)}`}
-                  disabled={!ready || pending || locked}
-                  onClick={() => onSelectSession(row.session.id)}
+                  className={`session-row-wrap${menuOpen ? ' is-menu-open' : ''}`}
                 >
-                  <span className="session-row-icon" aria-hidden="true">
-                    {loading ? (
-                      <Loader2 size={14} className="spin" />
-                    ) : row.isChild ? (
-                      <CornerDownRight size={14} />
-                    ) : (
-                      <MessageSquare size={14} />
-                    )}
-                  </span>
-                  <span className="session-row-title">{title}</span>
-                </button>
+                  <button
+                    type="button"
+                    className={`nav-item session-row${active ? ' is-active' : ''}${
+                      row.isChild ? ' is-child' : ''
+                    }${loading ? ' is-loading' : ''}`}
+                    aria-current={active ? 'true' : undefined}
+                    title={`${title} — ${loading ? 'Opening…' : sessionMeta(row.session)}`}
+                    disabled={!ready || pending || locked}
+                    onClick={() => onSelectSession(row.session.id)}
+                  >
+                    <span className="session-row-icon" aria-hidden="true">
+                      {loading ? (
+                        <Loader2 size={14} className="spin" />
+                      ) : row.isChild ? (
+                        <CornerDownRight size={14} />
+                      ) : (
+                        <MessageSquare size={14} />
+                      )}
+                    </span>
+                    <span className="session-row-title">{title}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button session-row-actions"
+                    aria-label={`Session actions for ${title}`}
+                    aria-haspopup="menu"
+                    aria-expanded={menuOpen}
+                    aria-controls={menuOpen ? SESSION_MENU_ID : undefined}
+                    title="Session actions"
+                    disabled={!ready || pending || locked}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onOpenSessionMenu(row.session.id, event.currentTarget);
+                    }}
+                  >
+                    <MoreHorizontal size={14} aria-hidden="true" />
+                  </button>
+                </div>
               );
             })
           )}

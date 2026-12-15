@@ -37,10 +37,11 @@ mod tests;
 pub use app::{AppRuntime, DesktopOptions, WORKSPACE_ENV_VAR};
 pub use bridge::{EventSink, TauriEventSink, AGENT_EVENT_NAME};
 pub use commands::{
-    bootstrap, cancel_turn, compact_now, complete_setup, export_session_json, get_composer_menu,
-    get_home_overview, get_setup_info, list_models, list_projects, list_sessions, load_session,
-    new_session, open_session_anywhere, open_workspace, rename_session, reply_permission,
-    send_prompt, set_model, set_reasoning_effort, switch_mode, undo_snapshot,
+    bootstrap, cancel_turn, compact_now, complete_setup, delete_session, export_session_json,
+    fork_session, get_composer_menu, get_home_overview, get_setup_info, list_models, list_projects,
+    list_sessions, load_session, new_session, open_session_anywhere, open_workspace,
+    rename_session, reply_permission, send_prompt, set_model, set_reasoning_effort, switch_mode,
+    undo_snapshot, workspace_relative_path,
 };
 pub use dto::{
     ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto, MessageDto, ModelDto, ProjectDto,
@@ -147,6 +148,9 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             rename_session,
             export_session_json,
             set_reasoning_effort,
+            fork_session,
+            delete_session,
+            workspace_relative_path,
             undo_snapshot,
             new_session,
             load_session,

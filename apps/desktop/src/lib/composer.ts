@@ -14,7 +14,7 @@ export const MAX_COMPOSER_ITEMS = 10;
 
 /**
  * Maximum number of slash-command rows rendered in the composer popup. The
- * twelve built-in desktop commands (ending with `/open`) plus custom commands
+ * thirteen built-in desktop commands (ending with `/fork`) plus custom commands
  * fit without truncation; the popup itself is height-capped and scrolls when
  * the composer sits low in a short viewport (e.g. 940×640 empty state).
  */
@@ -350,6 +350,13 @@ const DESKTOP_COMMANDS: Record<string, ComposerCommand> = {
     template: null,
     builtin: true,
   },
+  fork: {
+    name: 'fork',
+    description: 'Fork the current session (copy its history)',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
 };
 
 /** Display order of the desktop command menu. */
@@ -366,6 +373,7 @@ const DESKTOP_ORDER = [
   'rename',
   'export',
   'open',
+  'fork',
 ] as const;
 
 /** Backend built-ins that are aliases or are represented elsewhere in the desktop shell. */

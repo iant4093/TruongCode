@@ -1,0 +1,201 @@
+// OpenCode-style composer "+" menu (T6.2): a compact upward portal popover
+// anchored to the quiet + button, offering Commands (/), Context (@) and
+// Attach file… (native picker → workspace-relative @mention). Only real
+// actions are listed — no fake Images/Shell entries. Focus moves to the first
+// item, arrows/Home/End move, Enter/Space activate, Esc/click-away/Tab close
+// and return focus to the + button.
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { createPortal } from 'react-dom';
+import { AtSign, Paperclip, Terminal } from 'lucide-react';
+import { placePopover } from '../lib/popover';
+
+export type PlusMenuAction = 'commands' | 'context' | 'attach';
+
+export const PLUS_MENU_ID = 'composer-plus-menu';
+
+const ITEMS: ReadonlyArray<{
+  id: PlusMenuAction;
+  label: string;
+  hint: string | null;
+  description: string;
+  icon: typeof Terminal;
+}> = [
+  {
+    id: 'commands',
+    label: 'Commands',
+    hint: '/',
+    description: 'Open the slash command menu',
+    icon: Terminal,
+  },
+  {
+    id: 'context',
+    label: 'Context',
+    hint: '@',
+    description: 'Mention workspace files',
+    icon: AtSign,
+  },
+  {
+    id: 'attach',
+    label: 'Attach file…',
+    hint: null,
+    description: 'Add a workspace file as @context',
+    icon: Paperclip,
+  },
+];
+
+export function PlusMenu({
+  anchor,
+  attaching,
+  onSelect,
+  onClose,
+}: {
+  anchor: HTMLElement;
+  /** True while the native file picker is open (Attach shows a busy state). */
+  attaching: boolean;
+  onSelect: (action: PlusMenuAction) => void;
+  /** `restoreFocus` true for Esc/Tab, false for click-away/focus-out. */
+  onClose: (restoreFocus: boolean) => void;
+}) {
+  const menuRef = useRef<HTMLDivElement>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const callbacks = useRef({ onClose });
+  callbacks.current.onClose = onClose;
+  const [position, setPosition] = useState<CSSProperties>({});
+
+  useLayoutEffect(() => {
+    const place = () => {
+      if (!anchor.isConnected) {
+        callbacks.current.onClose(false);
+        return;
+      }
+      const placement = placePopover(
+        anchor.getBoundingClientRect(),
+        { width: window.innerWidth, height: window.innerHeight },
+        { minWidth: 272, preferredWidth: 288, maxHeight: 220, estimatedHeight: 160 },
+      );
+      setPosition({
+        left: placement.left,
+        width: placement.width,
+        maxHeight: placement.maxHeight,
+        ...(placement.side === 'up' ? { bottom: placement.bottom } : { top: placement.top }),
+      });
+    };
+    place();
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
+  }, [anchor]);
+
+  useEffect(() => {
+    itemRefs.current[0]?.focus();
+  }, []);
+
+  useEffect(() => {
+    const isInside = (target: EventTarget | null): boolean => {
+      if (!(target instanceof Node)) return false;
+      return Boolean(menuRef.current?.contains(target) || anchor.contains(target));
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (!isInside(event.target)) callbacks.current.onClose(false);
+    };
+    const onFocusIn = (event: FocusEvent) => {
+      if (!isInside(event.target)) callbacks.current.onClose(false);
+    };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      event.preventDefault();
+      event.stopPropagation();
+      callbacks.current.onClose(true);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('focusin', onFocusIn, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [anchor]);
+
+  function handleMenuKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    const items = itemRefs.current.filter(
+      (item): item is HTMLButtonElement => item !== null && !item.disabled,
+    );
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (items.length === 0) return;
+      const active =
+        document.activeElement instanceof HTMLButtonElement
+          ? items.indexOf(document.activeElement)
+          : -1;
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      const next = active < 0 ? 0 : (active + step + items.length) % items.length;
+      items[next]?.focus();
+      return;
+    }
+    if (event.key === 'Home' || event.key === 'End') {
+      event.preventDefault();
+      const target = event.key === 'Home' ? items[0] : items[items.length - 1];
+      target?.focus();
+      return;
+    }
+    if (event.key === 'Tab') {
+      event.preventDefault();
+      callbacks.current.onClose(true);
+    }
+  }
+
+  return createPortal(
+    <div
+      ref={menuRef}
+      id={PLUS_MENU_ID}
+      className="project-menu plus-menu"
+      role="menu"
+      aria-label="Add to prompt"
+      tabIndex={-1}
+      style={position}
+      onKeyDown={handleMenuKeyDown}
+    >
+      <div className="project-menu-label" role="presentation">
+        Add to prompt
+      </div>
+      {ITEMS.map((item, index) => {
+        const Icon = item.icon;
+        const busyItem = item.id === 'attach' && attaching;
+        return (
+          <button
+            key={item.id}
+            ref={(node) => {
+              itemRefs.current[index] = node;
+            }}
+            type="button"
+            role="menuitem"
+            className="project-menu-item plus-menu-item"
+            title={item.description}
+            tabIndex={-1}
+            disabled={busyItem}
+            onClick={() => onSelect(item.id)}
+          >
+            <span className="project-menu-item-icon" aria-hidden="true">
+              <Icon size={15} strokeWidth={1.7} />
+            </span>
+            <span className="project-menu-item-copy">
+              <span className="project-menu-name">{busyItem ? 'Choosing file…' : item.label}</span>
+              <span className="project-menu-path">{item.description}</span>
+            </span>
+            {item.hint !== null && (
+              <kbd className="plus-menu-hint" aria-hidden="true">
+                {item.hint}
+              </kbd>
+            )}
+          </button>
+        );
+      })}
+    </div>,
+    document.body,
+  );
+}
