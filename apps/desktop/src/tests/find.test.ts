@@ -1,0 +1,68 @@
+// T17 in-session find helpers: indexing, wrap navigation, status labels and
+// plain/segment splitting. DOM overlay scanning is exercised by Playwright QA.
+import { describe, expect, it } from 'vitest';
+import {
+  findMatches,
+  findStatusLabel,
+  splitFindSegments,
+  stepFindIndex,
+} from '../lib/find';
+
+describe('T17 find helpers', () => {
+  it('finds case-insensitive, non-overlapping matches with original-text offsets', () => {
+    expect(findMatches('Hello hello HELLO', 'hello')).toEqual([
+      { start: 0, end: 5 },
+      { start: 6, end: 11 },
+      { start: 12, end: 17 },
+    ]);
+    expect(findMatches('aaaa', 'aa')).toEqual([
+      { start: 0, end: 2 },
+      { start: 2, end: 4 },
+    ]);
+    expect(findMatches('Composer model composer', 'COMPOSER')).toEqual([
+      { start: 0, end: 8 },
+      { start: 15, end: 23 },
+    ]);
+    expect(findMatches('anything', '')).toEqual([]);
+    expect(findMatches('anything', '   ')).toEqual([]);
+    expect(findMatches('abc', 'zzz')).toEqual([]);
+  });
+
+  it('wraps next/previous match indices and handles empty results', () => {
+    expect(stepFindIndex(0, 3, 1)).toBe(1);
+    expect(stepFindIndex(2, 3, 1)).toBe(0);
+    expect(stepFindIndex(0, 3, -1)).toBe(2);
+    expect(stepFindIndex(1, 3, -1)).toBe(0);
+    expect(stepFindIndex(0, 1, 1)).toBe(0);
+    expect(stepFindIndex(5, 3, 1)).toBe(0);
+    expect(stepFindIndex(0, 0, 1)).toBe(-1);
+    expect(stepFindIndex(0, 0, -1)).toBe(-1);
+  });
+
+  it('renders "1 of N" and no-match status labels', () => {
+    expect(findStatusLabel(0, 3, 'hello')).toBe('1 of 3');
+    expect(findStatusLabel(2, 3, 'hello')).toBe('3 of 3');
+    expect(findStatusLabel(0, 0, 'hello')).toBe('No matches');
+    expect(findStatusLabel(0, 0, '')).toBe('');
+    expect(findStatusLabel(0, 0, '   ')).toBe('');
+    expect(findStatusLabel(9, 2, 'x')).toBe('2 of 2');
+  });
+
+  it('splits text into plain and match segments for highlighting', () => {
+    const text = 'Find the find, then find again';
+    const ranges = findMatches(text, 'find');
+    expect(ranges).toHaveLength(3);
+    const segments = splitFindSegments(text, ranges);
+    expect(segments.map((s) => [s.text, s.match, s.matchIndex])).toEqual([
+      ['Find', true, 0],
+      [' the ', false, -1],
+      ['find', true, 1],
+      [', then ', false, -1],
+      ['find', true, 2],
+      [' again', false, -1],
+    ]);
+    expect(segments.map((s) => s.text).join('')).toBe(text);
+    expect(splitFindSegments('plain', [])).toEqual([{ text: 'plain', match: false, matchIndex: -1 }]);
+    expect(splitFindSegments('', [])).toEqual([]);
+  });
+});

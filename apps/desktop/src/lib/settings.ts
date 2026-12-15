@@ -657,6 +657,18 @@ export function shortcutGroups(isMac: boolean): ShortcutGroup[] {
           description: 'Search sessions across every project',
         },
         {
+          keys: [chord('⌘F', 'Ctrl+F')],
+          description: 'Find in the current session transcript (⌘F again selects the query)',
+        },
+        {
+          keys: [chord('⌘G', 'Ctrl+G'), chord('⇧⌘G', 'Ctrl+Shift+G')],
+          description: 'Find next / previous match while the find bar is open (Enter / Shift+Enter also work)',
+        },
+        {
+          keys: [chord('⌘P', 'Ctrl+P')],
+          description: 'Quick Open a workspace file in the read-only viewer',
+        },
+        {
           keys: [chord('⌘B', 'Ctrl+B')],
           description: 'Toggle Home ↔ workbench',
         },
@@ -674,7 +686,7 @@ export function shortcutGroups(isMac: boolean): ShortcutGroup[] {
         },
         {
           keys: ['Esc', 'Ctrl+G'],
-          description: 'Esc closes the palette or menu first; either stops a running turn',
+          description: 'Esc closes find, Quick Open, the file viewer, the palette or a menu first; Ctrl+G (outside find) or Esc stops a running turn',
         },
       ],
     },

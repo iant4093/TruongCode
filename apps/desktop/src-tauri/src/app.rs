@@ -1004,6 +1004,33 @@ impl AppRuntime {
         Ok(opencode_core::normalize_path(relative))
     }
 
+    /// T17 Quick Open: search workspace files (bounded, `.gitignore`-aware)
+    /// and return `{path, name, dir}` rows. `query` empty → the bounded
+    /// workspace index; `limit` clamped to 1..=50 (default 50).
+    pub async fn search_workspace_files(
+        &self,
+        query: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<crate::workspace_files::WorkspaceFileMatch>, String> {
+        let runtime = self.require_runtime().await?;
+        Ok(crate::workspace_files::search_files(
+            &runtime.workspace_root,
+            query,
+            limit,
+        ))
+    }
+
+    /// T17 read-only file viewer: read a workspace-relative file with strict
+    /// containment, a 512 KiB cap and binary detection. Never exposes paths
+    /// outside the active workspace and never writes.
+    pub async fn read_workspace_file(
+        &self,
+        path: &str,
+    ) -> Result<crate::workspace_files::WorkspaceFileContent, String> {
+        let runtime = self.require_runtime().await?;
+        crate::workspace_files::read_file(&runtime.workspace_root, path)
+    }
+
     /// Settings overview (T6.3): the global config path, the seven permission
     /// actions' effective **global** settings and the read-only global MCP
     /// server list. Project `opencode.toml` MCP entries are never read here and

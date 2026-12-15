@@ -1,0 +1,52 @@
+// T17 Quick Open + read-only file viewer helpers (pure).
+import type { WorkspaceFileContent, WorkspaceFileMatch } from '../contract';
+
+/** Human file size: `512 B`, `1.4 KB`, `… MiB` for larger files. */
+export function formatFileSize(bytes: number): string {
+  const safe = Number.isFinite(bytes) ? Math.max(0, Math.trunc(bytes)) : 0;
+  if (safe < 1024) return `${safe} B`;
+  if (safe < 1024 * 1024) {
+    const kb = safe / 1024;
+    return `${kb >= 100 ? Math.round(kb) : kb.toFixed(1)} KB`;
+  }
+  const mb = safe / (1024 * 1024);
+  return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1)} MB`;
+}
+
+/** Split viewer content into display lines (no phantom trailing empty line). */
+export function splitFileLines(content: string): string[] {
+  if (content.length === 0) return [''];
+  const lines = content.split(/\r?\n/);
+  if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+  return lines;
+}
+
+/** Short label for the viewer header: language if known, else extension, else "Plain text". */
+export function viewerLanguageLabel(file: Pick<WorkspaceFileContent, 'language' | 'extension'> | null): string {
+  if (file === null) return 'Plain text';
+  return file.language ?? (file.extension ? file.extension.toUpperCase() : 'Plain text');
+}
+
+/** Quick Open footer count label. */
+export function quickOpenCountLabel(count: number, query: string): string {
+  const noun = count === 1 ? 'file' : 'files';
+  if (query.trim().length === 0) return `${count} workspace ${noun}`;
+  return `${count} ${noun} matching “${query.trim()}”`;
+}
+
+/** Footer for the empty state: helpful, honest hint. */
+export function quickOpenEmptyLabel(query: string): string {
+  return query.trim().length === 0
+    ? 'This workspace has no searchable files.'
+    : `No files match “${query.trim()}”`;
+}
+
+/** Accessible option id for a Quick Open row. */
+export function quickOpenOptionId(index: number): string {
+  return `quick-open-option-${index}`;
+}
+
+/** Subtitle pieces: directory (with trailing slash) + file name. */
+export function fileMatchParts(match: WorkspaceFileMatch): { dir: string; name: string } {
+  return { dir: match.dir.length > 0 ? `${match.dir}/` : '', name: match.name };
+}

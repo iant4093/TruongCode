@@ -56,6 +56,8 @@ describe('paletteCommands', () => {
       'new-session',
       'home',
       'search-sessions',
+      'find-in-session',
+      'open-file',
       'previous-session',
       'next-session',
       'open-project',
@@ -72,12 +74,16 @@ describe('paletteCommands', () => {
       'cycle-variant',
       'focus-composer',
     ]);
-    expect(commands).toHaveLength(18);
+    expect(commands).toHaveLength(20);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
     expect(byId.home?.shortcut).toBe('⌘B');
     expect(byId['search-sessions']?.shortcut).toBe('⇧⌘F');
+    expect(byId['find-in-session']?.label).toBe('Find in session');
+    expect(byId['find-in-session']?.shortcut).toBe('⌘F');
+    expect(byId['open-file']?.label).toBe('Open file…');
+    expect(byId['open-file']?.shortcut).toBe('⌘P');
     expect(byId['previous-session']?.shortcut).toBe('⌥↑');
     expect(byId['next-session']?.shortcut).toBe('⌥↓');
     expect(byId['open-project']?.shortcut).toBe('⌘O');
@@ -101,6 +107,8 @@ describe('paletteCommands', () => {
     expect(win.find((c) => c.id === 'rename-session')?.shortcut).toBe('Ctrl+R');
     expect(win.find((c) => c.id === 'open-model')?.shortcut).toBe('Ctrl+K');
     expect(win.find((c) => c.id === 'cycle-variant')?.shortcut).toBe('Ctrl+Shift+D');
+    expect(win.find((c) => c.id === 'find-in-session')?.shortcut).toBe('Ctrl+F');
+    expect(win.find((c) => c.id === 'open-file')?.shortcut).toBe('Ctrl+P');
   });
 
   it('disables session-only commands when there is no active session, but keeps them visible', () => {
@@ -205,7 +213,15 @@ describe('filterPaletteCommands', () => {
     ]);
     expect(filterPaletteCommands(commands, 'SETTINGS').map((c) => c.id)).toEqual(['settings']);
     expect(filterPaletteCommands(commands, 'clipboard').map((c) => c.id)).toEqual(['export-session']);
-    expect(filterPaletteCommands(commands, 'read-only').map((c) => c.id)).toEqual(['toggle-mode']);
+    expect(filterPaletteCommands(commands, 'read-only').map((c) => c.id)).toEqual([
+      'open-file',
+      'toggle-mode',
+    ]);
+    expect(filterPaletteCommands(commands, 'find').map((c) => c.id)).toEqual([
+      'search-sessions',
+      'find-in-session',
+    ]);
+    expect(filterPaletteCommands(commands, 'quick').map((c) => c.id)).toEqual(['open-file']);
     expect(filterPaletteCommands(commands, 'mode').map((c) => c.id)).toEqual([
       'settings',
       'toggle-mode',
@@ -286,19 +302,20 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(18);
+    expect(all.commands).toHaveLength(20);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(20);
+    expect(all.entries).toHaveLength(22);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[18]?.kind).toBe('session');
+    expect(all.entries[20]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[18] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[20] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([
       'new-session',
       'home',
       'search-sessions',
+      'find-in-session',
       'previous-session',
       'next-session',
       'rename-session',
@@ -307,9 +324,9 @@ describe('paletteResults + keyboard navigation', () => {
       'delete-session',
     ]);
     expect(filtered.sessions.map((s) => s.id)).toEqual(['aurora-1']);
-    expect(filtered.entries).toHaveLength(10);
+    expect(filtered.entries).toHaveLength(11);
     // Commands come before recent sessions in keyboard order.
-    expect(filtered.entries[9]?.kind).toBe('session');
+    expect(filtered.entries[10]?.kind).toBe('session');
   });
 
   it('returns an empty result set for an unmatched query (empty state)', () => {
@@ -323,14 +340,17 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('skips disabled commands while moving and wraps at both ends', () => {
     const all = paletteResults(commands, sessions, '');
-    // Layout: 0 new, 1 home, 2 search-sessions, 3 previous (disabled), 4 next.
-    expect(isPaletteEntrySelectable(all.entries[3] as PaletteEntry)).toBe(false);
+    // Layout: 0 new, 1 home, 2 search-sessions, 3 find-in-session, 4 open-file,
+    // 5 previous (disabled), 6 next.
+    expect(isPaletteEntrySelectable(all.entries[5] as PaletteEntry)).toBe(false);
     expect(firstSelectableIndex(all.entries)).toBe(0);
     expect(movePaletteIndex(all.entries, 0, 1)).toBe(1);
-    // From Search sessions (2) down: skips Previous session (3), lands Next (4).
-    expect(movePaletteIndex(all.entries, 2, 1)).toBe(4);
-    // Up from Next session (4) skips Previous session (3), lands Search sessions (2).
-    expect(movePaletteIndex(all.entries, 4, -1)).toBe(2);
+    // From Search sessions (2) down lands Find in session (3).
+    expect(movePaletteIndex(all.entries, 2, 1)).toBe(3);
+    // From Open file… (4) down skips Previous session (5), lands Next (6).
+    expect(movePaletteIndex(all.entries, 4, 1)).toBe(6);
+    // Up from Next session (6) skips Previous session (5), lands Open file… (4).
+    expect(movePaletteIndex(all.entries, 6, -1)).toBe(4);
     // Wrapping: up from the first entry lands on the last session; down from
     // the last lands on the first entry.
     expect(movePaletteIndex(all.entries, 0, -1)).toBe(all.entries.length - 1);

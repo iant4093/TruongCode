@@ -47,6 +47,13 @@ export interface ShortcutHints {
   nextSession: string;
   /** Ctrl+R (Ctrl on every platform) — rename the current session. */
   rename: string;
+  /** mod+f — in-session find (transcript). */
+  find: string;
+  /** mod+g / mod+shift+g — next / previous find match while find is open. */
+  findNext: string;
+  findPrevious: string;
+  /** mod+p — Quick Open workspace files (read-only viewer). */
+  quickOpen: string;
 }
 
 /**
@@ -70,6 +77,10 @@ export function shortcutHints(isMac: boolean): ShortcutHints {
       previousSession: '⌥↑',
       nextSession: '⌥↓',
       rename: '⌃R',
+      find: '⌘F',
+      findNext: '⌘G',
+      findPrevious: '⇧⌘G',
+      quickOpen: '⌘P',
     };
   }
   return {
@@ -86,6 +97,10 @@ export function shortcutHints(isMac: boolean): ShortcutHints {
     previousSession: 'Alt+↑',
     nextSession: 'Alt+↓',
     rename: 'Ctrl+R',
+    find: 'Ctrl+F',
+    findNext: 'Ctrl+G',
+    findPrevious: 'Ctrl+Shift+G',
+    quickOpen: 'Ctrl+P',
   };
 }
 

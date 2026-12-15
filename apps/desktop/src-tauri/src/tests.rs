@@ -7699,3 +7699,68 @@ async fn complete_setup_opencode_free_needs_no_key_and_runtime_sends_bearer_publ
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+// ===========================================================================
+// T17 — Quick Open file search + read-only file viewer IPC wire
+// ===========================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_file_ipc_commands_search_and_read_are_registered_and_guarded() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    std::fs::create_dir_all(fixture.workspace.join("src")).expect("create src dir");
+    fixture.write_workspace_file("src/App.tsx", "export function App() {\n  return 1;\n}\n");
+    fixture.write_workspace_file("README.md", "# Demo\n");
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // `search_workspace_files` is registered, uses camelCase args and returns
+    // snake_case `{path, name, dir}` rows from the real workspace index.
+    let hits = invoke_ipc(
+        &webview,
+        "search_workspace_files",
+        json!({"query": "App", "limit": 10}),
+    )
+    .expect("search_workspace_files IPC");
+    let rows = hits.as_array().expect("rows array");
+    assert_eq!(rows[0]["path"], "src/App.tsx");
+    assert_eq!(rows[0]["name"], "App.tsx");
+    assert_eq!(rows[0]["dir"], "src");
+
+    // `read_workspace_file` returns content + metadata for a workspace file.
+    let file = invoke_ipc(
+        &webview,
+        "read_workspace_file",
+        json!({"path": "src/App.tsx"}),
+    )
+    .expect("read_workspace_file IPC");
+    assert_eq!(file["path"], "src/App.tsx");
+    assert_eq!(file["language"], "TypeScript");
+    assert_eq!(file["extension"], "tsx");
+    assert_eq!(file["binary"], false);
+    assert_eq!(file["truncated"], false);
+    assert_eq!(file["content"], "export function App() {\n  return 1;\n}\n");
+
+    // Paths escaping the workspace are rejected cleanly over IPC too.
+    let error = invoke_ipc(
+        &webview,
+        "read_workspace_file",
+        json!({"path": "../outside.txt"}),
+    )
+    .expect_err("outside path rejected over IPC");
+    assert!(
+        error.to_string().contains("outside the workspace"),
+        "unexpected IPC error: {error}"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

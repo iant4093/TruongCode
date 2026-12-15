@@ -23,6 +23,7 @@ use crate::dto::{
 use crate::settings::McpServerInput;
 use crate::setup::CustomProviderInput;
 use crate::setup::SetupInfo;
+use crate::workspace_files::{WorkspaceFileContent, WorkspaceFileMatch};
 
 /// Runtime snapshot for initial load and for recovering from a startup error.
 #[tauri::command]
@@ -290,4 +291,24 @@ pub async fn complete_setup(
             custom_provider,
         )
         .await
+}
+
+/// T17 Quick Open: search workspace files (bounded, `.gitignore`-aware).
+#[tauri::command]
+pub async fn search_workspace_files(
+    state: State<'_, Arc<AppRuntime>>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<WorkspaceFileMatch>, String> {
+    state.inner().search_workspace_files(&query, limit).await
+}
+
+/// T17 read-only file viewer: read a workspace-relative file (path-guarded,
+/// size-capped, binary-safe).
+#[tauri::command]
+pub async fn read_workspace_file(
+    state: State<'_, Arc<AppRuntime>>,
+    path: String,
+) -> Result<WorkspaceFileContent, String> {
+    state.inner().read_workspace_file(&path).await
 }

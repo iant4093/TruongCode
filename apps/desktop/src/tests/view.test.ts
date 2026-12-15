@@ -204,6 +204,10 @@ describe('shortcutHints', () => {
       previousSession: '⌥↑',
       nextSession: '⌥↓',
       rename: '⌃R',
+      find: '⌘F',
+      findNext: '⌘G',
+      findPrevious: '⇧⌘G',
+      quickOpen: '⌘P',
     });
     expect(shortcutHints(false)).toEqual({
       home: 'Ctrl+B',
@@ -219,6 +223,10 @@ describe('shortcutHints', () => {
       previousSession: 'Alt+↑',
       nextSession: 'Alt+↓',
       rename: 'Ctrl+R',
+      find: 'Ctrl+F',
+      findNext: 'Ctrl+G',
+      findPrevious: 'Ctrl+Shift+G',
+      quickOpen: 'Ctrl+P',
     });
   });
 });
