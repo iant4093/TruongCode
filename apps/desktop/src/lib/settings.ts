@@ -24,6 +24,7 @@ export type SettingsTabId =
   | 'models'
   | 'projects'
   | 'about'
+  | 'server'
   | 'permissions'
   | 'mcp';
 
@@ -49,6 +50,7 @@ export const SETTINGS_TABS: readonly SettingsTab[] = [
   { id: 'models', label: 'Models' },
   { id: 'projects', label: 'Projects' },
   { id: 'about', label: 'About' },
+  { id: 'server', label: 'Server' },
   { id: 'permissions', label: 'Permissions' },
   { id: 'mcp', label: 'MCP servers' },
 ];

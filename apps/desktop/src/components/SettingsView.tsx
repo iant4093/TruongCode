@@ -16,6 +16,7 @@ import {
   Keyboard,
   Palette,
   Plug,
+  RadioTower,
   Server,
   ShieldCheck,
   SlidersHorizontal,
@@ -30,7 +31,9 @@ import type {
 import type { WorkbenchState } from '../lib/workbench';
 import { isUpdateInFlight, versionLabel } from '../lib/update';
 import type { UpdateState } from '../lib/update';
+import type { RemoteStatus } from '../contract';
 import { SETTINGS_TABS, type SettingsTabId } from '../lib/settings';
+import { ServerPanel } from './ServerPanel';
 import type { UiPreferences } from '../lib/preferences';
 import type { ShellPhase } from './Sidebar';
 import { McpPanel, PermissionsPanel, ShortcutsPanel } from './SettingsPanels';
@@ -54,6 +57,7 @@ const SETTINGS_TAB_ICONS = {
   models: Boxes,
   projects: Folder,
   about: Info,
+  server: RadioTower,
   permissions: ShieldCheck,
   mcp: Server,
 } as const;
@@ -98,6 +102,17 @@ export function SettingsView({
   onUpsertMcpServer,
   onDeleteMcpServer,
   onSetMcpServerEnabled,
+  remoteStatus,
+  remoteLoading,
+  remoteError,
+  remoteBusy,
+  onRefreshRemote,
+  onStartRemote,
+  onStopRemote,
+  onRegenerateRemotePin,
+  onRemoteTailscaleEnable,
+  onRemoteTailscaleDisable,
+  onRemoteTailscaleRefresh,
 }: {
   appVersion: string | null;
   phase: ShellPhase;
@@ -138,6 +153,17 @@ export function SettingsView({
   onUpsertMcpServer: (input: McpServerInput) => Promise<string | null>;
   onDeleteMcpServer: (name: string) => Promise<string | null>;
   onSetMcpServerEnabled: (name: string, enabled: boolean) => Promise<string | null>;
+  remoteStatus: RemoteStatus | null;
+  remoteLoading: boolean;
+  remoteError: string | null;
+  remoteBusy: boolean;
+  onRefreshRemote: () => void;
+  onStartRemote: (port: number) => void;
+  onStopRemote: () => void;
+  onRegenerateRemotePin: () => void;
+  onRemoteTailscaleEnable: () => void;
+  onRemoteTailscaleDisable: () => void;
+  onRemoteTailscaleRefresh: () => void;
 }) {
   const [activeTab, setActiveTab] = useState<SettingsTabId>('preferences');
   const rootRef = useRef<HTMLDivElement>(null);
@@ -318,6 +344,23 @@ export function SettingsView({
               onRequestInstall={onRequestInstall}
               onCancelInstall={onCancelInstall}
               onConfirmInstall={onConfirmInstall}
+            />
+          )}
+
+          {activeTab === 'server' && (
+            <ServerPanel
+              phase={phase}
+              status={remoteStatus}
+              loading={remoteLoading}
+              error={remoteError}
+              busy={remoteBusy}
+              onRefresh={onRefreshRemote}
+              onStart={onStartRemote}
+              onStop={onStopRemote}
+              onRegeneratePin={onRegenerateRemotePin}
+              onTailscaleEnable={onRemoteTailscaleEnable}
+              onTailscaleDisable={onRemoteTailscaleDisable}
+              onTailscaleRefresh={onRemoteTailscaleRefresh}
             />
           )}
 

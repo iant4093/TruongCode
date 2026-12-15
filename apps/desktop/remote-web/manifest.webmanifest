@@ -1,0 +1,9 @@
+{
+  "name": "TruongCode Remote",
+  "short_name": "TruongCode",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#171717",
+  "theme_color": "#171717",
+  "icons": [{ "src": "/icon.png", "sizes": "1024x1024", "type": "image/png" }]
+}

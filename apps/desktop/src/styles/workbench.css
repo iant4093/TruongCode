@@ -8303,3 +8303,439 @@ html[data-reduce-motion='on'] .brand-wordmark *::before {
     display: none;
   }
 }
+
+/* ==========================================================================
+   T14 — Settings → Server (Remote access): opt-in remote control, pairing,
+   connection URLs, Tailscale HTTPS, security notes.
+   ========================================================================== */
+
+.remote-state-badge {
+  background: #2b2b2b;
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+  padding: 3px 9px;
+  font-size: 11px;
+}
+
+.remote-state-badge.is-on {
+  background: var(--ok-bg);
+  color: var(--ok);
+  border-color: transparent;
+}
+
+.remote-control-card {
+  padding: 0;
+}
+
+.remote-control-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+}
+
+.remote-control-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: none;
+}
+
+.remote-port-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.remote-port-input {
+  width: 96px;
+  min-height: 31px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.remote-port-error {
+  margin: 0 16px 12px;
+  color: var(--danger-text);
+  font-size: 12px;
+}
+
+.remote-off-note {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 16px 13px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.remote-stop-button {
+  border-color: var(--border-button);
+  color: var(--danger-text);
+}
+
+.remote-loading {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 18px 16px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.remote-note {
+  margin-bottom: 12px;
+}
+
+.remote-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.remote-pairing-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 22px;
+  flex-wrap: wrap;
+  padding: 16px;
+  margin-bottom: 8px;
+}
+
+.remote-pairing-main {
+  flex: 1 1 300px;
+  min-width: 0;
+}
+
+.remote-label {
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.remote-pairing-code {
+  display: inline-block;
+  margin: 7px 0 8px;
+  padding: 5px 14px 6px 18px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface-input);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 34px;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+  line-height: 1.2;
+  user-select: all;
+}
+
+.remote-hint {
+  margin: 0 0 10px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.remote-hint code,
+.remote-security-list code,
+.remote-guidance code {
+  padding: 1px 5px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--surface-input);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.remote-pairing-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.remote-copy {
+  min-height: 28px;
+  padding: 5px 8px;
+  font-size: 11.5px;
+  gap: 5px;
+}
+
+.remote-qr {
+  flex: none;
+  width: 186px;
+  max-width: 100%;
+  margin: 0;
+  text-align: center;
+}
+
+.remote-qr-frame {
+  display: inline-flex;
+  padding: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: #ffffff;
+}
+
+.remote-qr-frame img {
+  display: block;
+  width: 168px;
+  height: 168px;
+}
+
+.remote-qr figcaption {
+  display: block;
+  margin: 7px auto 0;
+  max-width: 186px;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+  white-space: normal;
+  text-align: center;
+}
+
+.remote-qr figcaption svg {
+  display: inline-block;
+  vertical-align: -2px;
+  margin-right: 3px;
+}
+
+.remote-qr figcaption code {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+
+.remote-pairing-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  margin: 2px 0 6px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.remote-pairing-meta > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.remote-pairing-url {
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.remote-urls-card {
+  padding: 0;
+  margin-bottom: 4px;
+}
+
+.remote-url-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.remote-url-row:last-child {
+  border-bottom: 0;
+}
+
+.remote-url-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.remote-url-label {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.remote-url-copy > code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.remote-url-note {
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.remote-tailscale-card {
+  padding: 14px 16px;
+  margin-bottom: 4px;
+}
+
+.remote-tailscale-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.remote-tailscale-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 550;
+  flex-wrap: wrap;
+}
+
+.remote-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #6a6a6a;
+}
+
+.remote-dot.is-on {
+  background: var(--ok);
+}
+
+.remote-tailscale-state {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.remote-tailscale-sub {
+  margin-top: 3px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.remote-tailscale-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  flex: none;
+}
+
+.remote-tailscale-card .remote-hint {
+  margin-top: 10px;
+  margin-bottom: 0;
+}
+
+.remote-tailscale-error {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid #6a4646;
+  border-radius: 6px;
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.remote-guidance {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid #5a5238;
+  border-radius: 6px;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.remote-security-card {
+  margin-top: 16px;
+  padding: 14px 16px;
+}
+
+.remote-security-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.remote-security-list {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.remote-security-list li + li {
+  margin-top: 6px;
+}
+
+.remote-security-list strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+html[data-resolved-scheme='light'] .remote-state-badge {
+  background: #e8e5df;
+  color: #55524b;
+}
+
+html[data-resolved-scheme='light'] .remote-state-badge.is-on {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+html[data-resolved-scheme='light'] .remote-pairing-code {
+  background: #f7f4ee;
+}
+
+html[data-resolved-scheme='light'] .remote-dot {
+  background: #b7b1a6;
+}
+
+html[data-resolved-scheme='light'] .remote-tailscale-error {
+  border-color: #e0b5af;
+  background: var(--danger-bg);
+}
+
+html[data-resolved-scheme='light'] .remote-guidance {
+  border-color: #dfcf9f;
+  background: var(--warn-bg);
+}
+
+@media (max-width: 1050px) {
+  .remote-pairing-card {
+    gap: 14px;
+  }
+
+  .remote-pairing-code {
+    font-size: 29px;
+  }
+
+  .remote-qr-frame img {
+    width: 144px;
+    height: 144px;
+  }
+}

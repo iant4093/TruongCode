@@ -9,9 +9,10 @@
 //! [`AgentEvent`] payload. Nothing is buffered in JavaScript and no HTTP
 //! sidecar is involved.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use opencode_core::event::AgentEvent;
+use opencode_core::permission::PermissionRequest;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
@@ -52,6 +53,50 @@ impl<R: tauri::Runtime> EventSink for TauriEventSink<R> {
                 "failed to emit a runtime event to the desktop frontend"
             );
         }
+    }
+}
+
+/// Shared list of permission prompts currently awaiting an answer.
+///
+/// Populated from the live event stream (T14): the desktop modal and the
+/// remote HTTP API both answer the same engine request through
+/// [`crate::AppRuntime::reply_permission`], and the resolved event removes it.
+pub type PendingPermissions = Arc<Mutex<Vec<PermissionRequest>>>;
+
+/// Event sink wrapper that records pending permission prompts before
+/// forwarding every event to the real sink (the Tauri webview or test sink).
+///
+/// The desktop frontend's own pending queue is unchanged; this is an
+/// additional host-side record used only by the opt-in remote control server.
+pub struct PermissionCaptureSink {
+    inner: Arc<dyn EventSink>,
+    pending: PendingPermissions,
+}
+
+impl PermissionCaptureSink {
+    pub fn new(inner: Arc<dyn EventSink>, pending: PendingPermissions) -> Self {
+        Self { inner, pending }
+    }
+}
+
+impl EventSink for PermissionCaptureSink {
+    fn emit(&self, event: &AgentEvent) {
+        match event {
+            AgentEvent::PermissionRequested { request } => {
+                if let Ok(mut pending) = self.pending.lock() {
+                    if !pending.iter().any(|entry| entry.id == request.id) {
+                        pending.push(request.clone());
+                    }
+                }
+            }
+            AgentEvent::PermissionResolved { request_id, .. } => {
+                if let Ok(mut pending) = self.pending.lock() {
+                    pending.retain(|entry| entry.id != *request_id);
+                }
+            }
+            _ => {}
+        }
+        self.inner.emit(event);
     }
 }
 
@@ -210,5 +255,51 @@ pub(crate) mod test_support {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use std::sync::{Arc, Mutex};
+
+    use opencode_core::event::AgentEvent;
+    use opencode_core::permission::{PermissionAction, PermissionDecision, PermissionRequest};
+    use uuid::Uuid;
+
+    use super::{EventSink, PermissionCaptureSink};
+    use crate::bridge::test_support::RecordingSink;
+
+    #[tokio::test]
+    async fn capture_sink_tracks_requested_and_resolved_permissions() {
+        let inner = Arc::new(RecordingSink::new());
+        let pending = Arc::new(Mutex::new(Vec::new()));
+        let sink = PermissionCaptureSink::new(inner.clone(), Arc::clone(&pending));
+        let id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        let request = PermissionRequest {
+            id,
+            session_id,
+            action: PermissionAction::Edit,
+            target: "src/main.rs".to_owned(),
+            description: Some("Edit the entry point".to_owned()),
+        };
+        sink.emit(&AgentEvent::PermissionRequested {
+            request: request.clone(),
+        });
+        // Duplicate events do not duplicate the pending list.
+        sink.emit(&AgentEvent::PermissionRequested {
+            request: request.clone(),
+        });
+        let waiting = pending.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].id, id);
+        assert_eq!(waiting[0].target, "src/main.rs");
+        sink.emit(&AgentEvent::PermissionResolved {
+            request_id: id,
+            decision: PermissionDecision::Deny,
+        });
+        assert!(pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        // The real sink still saw every event in order.
+        assert_eq!(inner.events().len(), 3);
     }
 }

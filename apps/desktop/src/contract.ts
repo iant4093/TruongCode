@@ -885,3 +885,79 @@ export async function getAppVersion(): Promise<string> {
   const version = await getVersion();
   return typeof version === 'string' ? version.trim() : '';
 }
+
+// ---------------------------------------------------------------------------
+// T14 — in-process remote control server (desktop Settings → Server only)
+// ---------------------------------------------------------------------------
+
+export interface RemoteMdnsStatus {
+  active: boolean;
+  hostname: string;
+  url: string | null;
+  warning: string | null;
+}
+
+export interface RemoteTailscaleStatus {
+  available: boolean;
+  connected: boolean;
+  machineName: string | null;
+  tailnetUrl: string | null;
+  tailscaleIp: string | null;
+  serveEnabled: boolean;
+  error: string | null;
+  guidance: string | null;
+  checked: boolean;
+}
+
+export interface RemoteUrls {
+  mdns: string | null;
+  lan: string | null;
+  loopback: string;
+  tailscale: string | null;
+  directTailscale: string | null;
+  preferredPairingUrl: string | null;
+}
+
+/** Desktop-only view of the remote server. The pairing code / QR are shown
+ * only here (Tauri IPC), never over the remote HTTP API. */
+export interface RemoteStatus {
+  running: boolean;
+  port: number;
+  pairingCode: string | null;
+  qrSvg: string | null;
+  urls: RemoteUrls;
+  mdns: RemoteMdnsStatus;
+  tailscale: RemoteTailscaleStatus;
+  pairedClients: number;
+  lastError: string | null;
+}
+
+export const DEFAULT_REMOTE_PORT = 38421;
+
+export function getRemoteStatus(): Promise<RemoteStatus> {
+  return invoke<RemoteStatus>('remote_status');
+}
+
+export function startRemote(port?: number | null): Promise<RemoteStatus> {
+  return invoke<RemoteStatus>('remote_start', { port: port ?? null });
+}
+
+export function stopRemote(): Promise<RemoteStatus> {
+  return invoke<RemoteStatus>('remote_stop');
+}
+
+export function regenerateRemotePin(): Promise<RemoteStatus> {
+  return invoke<RemoteStatus>('remote_regenerate_pin');
+}
+
+export function enableRemoteTailscale(): Promise<RemoteStatus> {
+  return invoke<RemoteStatus>('remote_tailscale_enable');
+}
+
+export function disableRemoteTailscale(): Promise<RemoteStatus> {
+  return invoke<RemoteStatus>('remote_tailscale_disable');
+}
+
+export function refreshRemoteTailscale(): Promise<RemoteStatus> {
+  return invoke<RemoteStatus>('remote_tailscale_refresh');
+}

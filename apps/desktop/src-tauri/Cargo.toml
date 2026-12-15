@@ -25,6 +25,9 @@ tauri-plugin-process.workspace = true
 tauri-plugin-shell.workspace = true
 tauri-plugin-dialog.workspace = true
 tauri-plugin-notification.workspace = true
+axum.workspace = true
+mdns-sd.workspace = true
+qrcode.workspace = true
 opencode-core = { path = "../../../crates/core" }
 opencode-integrations = { path = "../../../crates/integrations" }
 opencode-storage = { path = "../../../crates/storage" }
@@ -39,3 +42,5 @@ uuid.workspace = true
 [dev-dependencies]
 tauri = { workspace = true, features = ["test"] }
 tempfile.workspace = true
+tower = { version = "=0.5.3", features = ["util"] }
+reqwest.workspace = true
