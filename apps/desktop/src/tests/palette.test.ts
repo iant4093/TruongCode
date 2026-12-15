@@ -1,0 +1,308 @@
+// Pure model behind the command palette (T5.2): command definitions, disabled
+// states, cross-project recent-session search and wrap/skip-disabled keyboard
+// navigation. No DOM or Tauri required.
+import { describe, expect, it } from 'vitest';
+import type { HomeSession } from '../contract';
+import { shortcutHints } from '../lib/view';
+import {
+  PALETTE_SESSION_LIMIT,
+  filterPaletteCommands,
+  filterPaletteSessions,
+  firstSelectableIndex,
+  isPaletteEntrySelectable,
+  movePaletteIndex,
+  paletteCommands,
+  paletteEntryKey,
+  paletteResults,
+  type PaletteCommandInput,
+  type PaletteEntry,
+} from '../lib/palette';
+
+const HINTS = shortcutHints(true);
+const BASE: PaletteCommandInput = {
+  hints: HINTS,
+  hasSession: true,
+  busy: false,
+  inspectorOpen: false,
+  mode: 'build',
+  canPrevious: true,
+  canNext: true,
+};
+const commandInput = (overrides: Partial<PaletteCommandInput> = {}) => ({ ...BASE, ...overrides });
+
+const NOW = new Date(2026, 11, 15, 12, 0, 0).getTime();
+const HOUR = 3_600_000;
+let seq = 0;
+function session(overrides: Partial<HomeSession> = {}): HomeSession {
+  seq += 1;
+  return {
+    id: `session-${seq}`,
+    parent_id: null,
+    title: `Thread ${seq}`,
+    mode: 'build',
+    model_id: 'muse-ember-1.1',
+    workspace_path: '/Users/ian/projects/aurora',
+    created_at: NOW - 5 * HOUR,
+    updated_at: NOW - HOUR,
+    ...overrides,
+  };
+}
+
+describe('paletteCommands', () => {
+  it('lists the everyday OpenCode actions in a fixed order with platform shortcut hints', () => {
+    const commands = paletteCommands(commandInput());
+    expect(commands.map((c) => c.id)).toEqual([
+      'new-session',
+      'home',
+      'search-sessions',
+      'previous-session',
+      'next-session',
+      'open-project',
+      'settings',
+      'rename-session',
+      'export-session',
+      'undo',
+      'toggle-inspector',
+      'toggle-mode',
+      'compact',
+      'open-model',
+      'focus-composer',
+    ]);
+    expect(commands).toHaveLength(15);
+    const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
+    expect(byId['new-session']?.label).toBe('New session');
+    expect(byId['new-session']?.shortcut).toBe('⌘T');
+    expect(byId.home?.shortcut).toBe('⌘B');
+    expect(byId['search-sessions']?.shortcut).toBe('⇧⌘F');
+    expect(byId['previous-session']?.shortcut).toBe('⌥↑');
+    expect(byId['next-session']?.shortcut).toBe('⌥↓');
+    expect(byId['open-project']?.shortcut).toBe('⌘O');
+    expect(byId.settings?.shortcut).toBe('⌘,');
+    expect(byId['rename-session']?.shortcut).toBe('⌃R');
+    expect(byId['export-session']?.shortcut).toBeUndefined();
+    for (const command of commands) {
+      expect(command.description.trim().length).toBeGreaterThan(0);
+      expect(command.keywords.length).toBeGreaterThan(0);
+    }
+    // Non-mac hints use Ctrl/Alt chords instead of glyphs.
+    const win = paletteCommands(commandInput({ hints: shortcutHints(false) }));
+    expect(win.find((c) => c.id === 'new-session')?.shortcut).toBe('Ctrl+T');
+    expect(win.find((c) => c.id === 'previous-session')?.shortcut).toBe('Alt+↑');
+    expect(win.find((c) => c.id === 'rename-session')?.shortcut).toBe('Ctrl+R');
+  });
+
+  it('disables session-only commands when there is no active session, but keeps them visible', () => {
+    const commands = paletteCommands(commandInput({ hasSession: false }));
+    const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
+    for (const id of ['rename-session', 'export-session', 'undo', 'toggle-inspector', 'compact']) {
+      expect(byId[id]?.disabled, id).toBe(true);
+      expect(byId[id]?.disabledReason).toBe('No active session');
+    }
+    // App-wide / composer commands stay available without a session.
+    for (const id of [
+      'new-session',
+      'home',
+      'search-sessions',
+      'open-project',
+      'settings',
+      'open-model',
+      'focus-composer',
+    ]) {
+      expect(byId[id]?.disabled, id).toBeFalsy();
+    }
+  });
+
+  it('disables turn-conflicting commands while busy and explains why; rename/export/inspector stay usable', () => {
+    const commands = paletteCommands(commandInput({ busy: true }));
+    const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
+    for (const id of ['undo', 'toggle-mode', 'compact']) {
+      expect(byId[id]?.disabled, id).toBe(true);
+      expect(byId[id]?.disabledReason).toBe('Unavailable while a turn is running');
+    }
+    for (const id of ['rename-session', 'export-session', 'toggle-inspector', 'open-model']) {
+      expect(byId[id]?.disabled, id).toBeFalsy();
+    }
+  });
+
+  it('reflects inspector state and build/plan mode in labels', () => {
+    const build = Object.fromEntries(paletteCommands(commandInput()).map((c) => [c.id, c]));
+    expect(build['toggle-inspector']?.label).toBe('Show inspector');
+    expect(build['toggle-mode']?.label).toBe('Switch to Plan mode');
+
+    const plan = Object.fromEntries(
+      paletteCommands(commandInput({ inspectorOpen: true, mode: 'plan' })).map((c) => [c.id, c]),
+    );
+    expect(plan['toggle-inspector']?.label).toBe('Hide inspector');
+    expect(plan['toggle-mode']?.label).toBe('Switch to Build mode');
+
+    const explore = Object.fromEntries(
+      paletteCommands(commandInput({ mode: 'explore' })).map((c) => [c.id, c]),
+    );
+    expect(explore['toggle-mode']?.disabled).toBe(true);
+    expect(explore['toggle-mode']?.disabledReason).toBe('Subagent sessions stay read-only');
+  });
+
+  it('disables previous/next session when no target exists', () => {
+    const byId = Object.fromEntries(
+      paletteCommands(commandInput({ canPrevious: false, canNext: false })).map((c) => [c.id, c]),
+    );
+    expect(byId['previous-session']?.disabled).toBe(true);
+    expect(byId['previous-session']?.disabledReason).toBe('No previous session');
+    expect(byId['next-session']?.disabled).toBe(true);
+    expect(byId['next-session']?.disabledReason).toBe('No next session');
+  });
+});
+
+describe('filterPaletteCommands', () => {
+  const commands = paletteCommands(commandInput());
+
+  it('matches label, description and keywords case-insensitively while keeping order', () => {
+    expect(filterPaletteCommands(commands, 'rename').map((c) => c.id)).toEqual(['rename-session']);
+    expect(filterPaletteCommands(commands, '  TITLE ').map((c) => c.id)).toEqual([
+      'search-sessions',
+      'rename-session',
+    ]);
+    expect(filterPaletteCommands(commands, 'SETTINGS').map((c) => c.id)).toEqual(['settings']);
+    expect(filterPaletteCommands(commands, 'clipboard').map((c) => c.id)).toEqual(['export-session']);
+    expect(filterPaletteCommands(commands, 'read-only').map((c) => c.id)).toEqual(['toggle-mode']);
+    expect(filterPaletteCommands(commands, 'mode').map((c) => c.id)).toEqual([
+      'settings',
+      'toggle-mode',
+      'open-model',
+    ]);
+    expect(filterPaletteCommands(commands, 'project').map((c) => c.id)).toEqual([
+      'home',
+      'search-sessions',
+      'open-project',
+    ]);
+    expect(filterPaletteCommands(commands, '').map((c) => c.id)).toEqual(commands.map((c) => c.id));
+  });
+
+  it('returns no commands for an unmatched query', () => {
+    expect(filterPaletteCommands(commands, 'zzz-not-a-command')).toEqual([]);
+  });
+});
+
+describe('filterPaletteSessions', () => {
+  const sessions = [
+    session({ title: 'Refactor the session store', workspace_path: '/work/aurora', updated_at: NOW - 30 * 60_000 }),
+    session({ title: 'Add stats module', workspace_path: '/work/tc-work', updated_at: NOW - 20 * 60_000 }),
+    session({ title: 'Review the CI workflow', workspace_path: '/work/aurora', updated_at: NOW - 10 * 60_000 }),
+    session({ title: 'Refactor the session store', workspace_path: '/work/TruongCode', updated_at: NOW - 60 * 60_000 }),
+    session({ title: 'Child thread', parent_id: 'parent-1', workspace_path: '/work/aurora', updated_at: NOW - 1000 }),
+    session({ title: 'Older thread', workspace_path: '/work/stat-lab', updated_at: NOW - 3 * HOUR }),
+  ];
+
+  it('returns newest first, excludes subagent children and respects the limit', () => {
+    const recent = filterPaletteSessions(sessions, '');
+    expect(recent.map((s) => s.title)).toEqual([
+      'Review the CI workflow',
+      'Add stats module',
+      'Refactor the session store',
+      'Refactor the session store',
+      'Older thread',
+    ]);
+    expect(recent.every((s) => s.parent_id === null)).toBe(true);
+    expect(filterPaletteSessions(sessions, '', 2).map((s) => s.title)).toEqual([
+      'Review the CI workflow',
+      'Add stats module',
+    ]);
+    expect(PALETTE_SESSION_LIMIT).toBe(8);
+  });
+
+  it('matches session titles case-insensitively across every project', () => {
+    expect(filterPaletteSessions(sessions, 'REFACTOR').map((s) => s.workspace_path)).toEqual([
+      '/work/aurora',
+      '/work/TruongCode',
+    ]);
+    expect(filterPaletteSessions(sessions, 'stats').map((s) => s.title)).toEqual(['Add stats module']);
+  });
+
+  it('matches project names as well as titles', () => {
+    expect(filterPaletteSessions(sessions, 'aurora').map((s) => s.title)).toEqual([
+      'Review the CI workflow',
+      'Refactor the session store',
+    ]);
+    expect(filterPaletteSessions(sessions, 'tc-work').map((s) => s.title)).toEqual(['Add stats module']);
+    expect(filterPaletteSessions(sessions, 'truong').map((s) => s.title)).toEqual([
+      'Refactor the session store',
+    ]);
+  });
+
+  it('never lists children and returns [] when nothing matches', () => {
+    expect(filterPaletteSessions(sessions, 'child')).toEqual([]);
+    expect(filterPaletteSessions(sessions, 'zzz')).toEqual([]);
+  });
+});
+
+describe('paletteResults + keyboard navigation', () => {
+  const commands = paletteCommands(commandInput({ canPrevious: false, busy: false }));
+  const sessions = [
+    session({ id: 'aurora-1', title: 'Refactor the session store', workspace_path: '/work/aurora', updated_at: NOW - HOUR }),
+    session({ id: 'tc-1', title: 'Add stats module', workspace_path: '/work/tc-work', updated_at: NOW - 20 * 60_000 }),
+  ];
+
+  it('orders matching commands first, then sessions, and keys entries stably', () => {
+    const all = paletteResults(commands, sessions, '');
+    expect(all.commands).toHaveLength(15);
+    expect(all.sessions).toHaveLength(2);
+    expect(all.entries).toHaveLength(17);
+    expect(all.entries[0]?.kind).toBe('command');
+    expect(all.entries[15]?.kind).toBe('session');
+    expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
+    expect(paletteEntryKey(all.entries[15] as PaletteEntry)).toBe('session:tc-1');
+
+    const filtered = paletteResults(commands, sessions, 'session');
+    expect(filtered.commands.map((c) => c.id)).toEqual([
+      'new-session',
+      'home',
+      'search-sessions',
+      'previous-session',
+      'next-session',
+      'rename-session',
+      'export-session',
+    ]);
+    expect(filtered.sessions.map((s) => s.id)).toEqual(['aurora-1']);
+    expect(filtered.entries).toHaveLength(8);
+    // Commands come before recent sessions in keyboard order.
+    expect(filtered.entries[7]?.kind).toBe('session');
+  });
+
+  it('returns an empty result set for an unmatched query (empty state)', () => {
+    const none = paletteResults(commands, sessions, 'zzz-nothing');
+    expect(none.commands).toEqual([]);
+    expect(none.sessions).toEqual([]);
+    expect(none.entries).toEqual([]);
+    expect(firstSelectableIndex(none.entries)).toBe(-1);
+    expect(movePaletteIndex(none.entries, -1, 1)).toBe(-1);
+  });
+
+  it('skips disabled commands while moving and wraps at both ends', () => {
+    const all = paletteResults(commands, sessions, '');
+    // Layout: 0 new, 1 home, 2 search-sessions, 3 previous (disabled), 4 next.
+    expect(isPaletteEntrySelectable(all.entries[3] as PaletteEntry)).toBe(false);
+    expect(firstSelectableIndex(all.entries)).toBe(0);
+    expect(movePaletteIndex(all.entries, 0, 1)).toBe(1);
+    // From Search sessions (2) down: skips Previous session (3), lands Next (4).
+    expect(movePaletteIndex(all.entries, 2, 1)).toBe(4);
+    // Up from Next session (4) skips Previous session (3), lands Search sessions (2).
+    expect(movePaletteIndex(all.entries, 4, -1)).toBe(2);
+    // Wrapping: up from the first entry lands on the last session; down from
+    // the last lands on the first entry.
+    expect(movePaletteIndex(all.entries, 0, -1)).toBe(all.entries.length - 1);
+    expect(movePaletteIndex(all.entries, all.entries.length - 1, 1)).toBe(0);
+    // Starting with nothing active: down → first, up → last selectable.
+    expect(movePaletteIndex(all.entries, -1, 1)).toBe(0);
+    expect(movePaletteIndex(all.entries, -1, -1)).toBe(all.entries.length - 1);
+  });
+
+  it('returns -1 when every entry is disabled', () => {
+    const allDisabled: PaletteEntry[] = [
+      { kind: 'command', command: { ...commands[0]!, disabled: true, disabledReason: 'No' } },
+      { kind: 'command', command: { ...commands[1]!, disabled: true, disabledReason: 'No' } },
+    ];
+    expect(firstSelectableIndex(allDisabled)).toBe(-1);
+    expect(movePaletteIndex(allDisabled, -1, 1)).toBe(-1);
+    expect(movePaletteIndex(allDisabled, 0, -1)).toBe(-1);
+  });
+});

@@ -86,6 +86,25 @@ export function adjacentSessionId(
     : null;
 }
 
+/** Maximum session-title length, matching the host's `rename_session` limit. */
+export const SESSION_TITLE_MAX_CHARS = 120;
+
+/**
+ * Client-side validation for the Rename session dialog: trimmed non-empty,
+ * at most 120 Unicode code points (matching the Rust `chars().count()` check).
+ * Returns a user-facing error message, or `null` when the title is valid.
+ */
+export function validateSessionTitle(raw: string): string | null {
+  const title = raw.trim();
+  if (title.length === 0) {
+    return 'Session title cannot be empty.';
+  }
+  if (Array.from(title).length > SESSION_TITLE_MAX_CHARS) {
+    return `Session title must be ${SESSION_TITLE_MAX_CHARS} characters or fewer.`;
+  }
+  return null;
+}
+
 /** Display title: backend leaves it empty until the detached titler lands. */
 export function sessionTitle(session: Pick<SessionDto, 'title'> | null | undefined): string {
   const title = session?.title?.trim();

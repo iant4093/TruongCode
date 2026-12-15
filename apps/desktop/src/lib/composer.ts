@@ -7,11 +7,18 @@
 import type { ComposerCommand, ComposerMenu } from '../contract';
 
 /**
- * Maximum number of rows rendered in one composer popup. The nine built-in
- * desktop slash commands (ending with `/model`) plus one custom command fit
- * without scrolling; larger sets scroll inside the popup.
+ * Maximum number of workspace-file rows (`@` mentions) rendered in the
+ * composer popup; larger sets scroll inside the popup.
  */
 export const MAX_COMPOSER_ITEMS = 10;
+
+/**
+ * Maximum number of slash-command rows rendered in the composer popup. The
+ * twelve built-in desktop commands (ending with `/open`) plus custom commands
+ * fit without truncation; the popup itself is height-capped and scrolls when
+ * the composer sits low in a short viewport (e.g. 940×640 empty state).
+ */
+export const MAX_SLASH_ITEMS = 16;
 
 /** Placeholder for the workbench composer, matching opencode's prompt. */
 export const COMPOSER_PLACEHOLDER = 'Ask anything, / for commands, @ for context…';
@@ -133,12 +140,12 @@ function commandScore(command: ComposerCommand, needle: string): number | null {
  * Filter slash commands by the typed query, matching the command name first
  * (exact → prefix → substring → subsequence) and the description (substring)
  * as a fallback. Empty queries keep palette order; results are capped at
- * `limit` (default [`MAX_COMPOSER_ITEMS`]).
+ * `limit` (default [`MAX_SLASH_ITEMS`]).
  */
 export function filterCommands(
   commands: readonly ComposerCommand[],
   query: string,
-  limit: number = MAX_COMPOSER_ITEMS,
+  limit: number = MAX_SLASH_ITEMS,
 ): ComposerCommand[] {
   if (limit <= 0) return [];
   const needle = query.trim().toLowerCase();
@@ -322,6 +329,27 @@ const DESKTOP_COMMANDS: Record<string, ComposerCommand> = {
     template: null,
     builtin: true,
   },
+  rename: {
+    name: 'rename',
+    description: 'Rename the current session',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
+  export: {
+    name: 'export',
+    description: 'Copy the current session as JSON to the clipboard',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
+  open: {
+    name: 'open',
+    description: 'Open the command palette',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
 };
 
 /** Display order of the desktop command menu. */
@@ -335,6 +363,9 @@ const DESKTOP_ORDER = [
   'init',
   'settings',
   'model',
+  'rename',
+  'export',
+  'open',
 ] as const;
 
 /** Backend built-ins that are aliases or are represented elsewhere in the desktop shell. */

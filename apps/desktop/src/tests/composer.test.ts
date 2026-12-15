@@ -6,6 +6,7 @@ import {
   COMPOSER_PLACEHOLDER,
   INIT_PROMPT,
   MAX_COMPOSER_ITEMS,
+  MAX_SLASH_ITEMS,
   REVIEW_PROMPT,
   applyMention,
   applySlash,
@@ -153,7 +154,7 @@ describe('filterCommands', () => {
     command('model', 'Switch the active model'),
   ];
 
-  it('keeps palette order for an empty query and shows all nine desktop commands', () => {
+  it('keeps palette order for an empty query and shows all desktop commands', () => {
     expect(filterCommands(commands, '').map((entry) => entry.name)).toEqual([
       'plan',
       'build',
@@ -166,8 +167,8 @@ describe('filterCommands', () => {
       'model',
     ]);
     expect(filterCommands(commands, '')).toHaveLength(9);
-    const many = Array.from({ length: 14 }, (_, index) => command(`cmd${index}`, 'x'));
-    expect(filterCommands(many, '')).toHaveLength(MAX_COMPOSER_ITEMS);
+    const many = Array.from({ length: 20 }, (_, index) => command(`cmd${index}`, 'x'));
+    expect(filterCommands(many, '')).toHaveLength(MAX_SLASH_ITEMS);
     expect(filterCommands(commands, '', 0)).toEqual([]);
     expect(filterCommands(commands, '', 3).map((entry) => entry.name)).toEqual([
       'plan',
@@ -307,6 +308,9 @@ describe('desktop command list', () => {
       'init',
       'settings',
       'model',
+      'rename',
+      'export',
+      'open',
       'explain',
       'review',
     ]);
@@ -343,6 +347,9 @@ describe('desktop command list', () => {
       'init',
       'settings',
       'model',
+      'rename',
+      'export',
+      'open',
     ]);
     expect(commands.every((entry) => entry.builtin && entry.template === null)).toBe(true);
     for (const entry of commands) {
@@ -353,7 +360,7 @@ describe('desktop command list', () => {
     );
   });
 
-  it('keeps /model visible for the bare `/` query (all nine commands under the popup cap)', () => {
+  it('keeps every built-in slash command visible for the bare `/` query (including /open)', () => {
     const commands = buildDesktopCommands(null);
     const visible = filterCommands(commands, '');
     expect(visible.map((entry) => entry.name)).toEqual([
@@ -366,10 +373,18 @@ describe('desktop command list', () => {
       'init',
       'settings',
       'model',
+      'rename',
+      'export',
+      'open',
     ]);
-    expect(visible).toHaveLength(9);
-    expect(MAX_COMPOSER_ITEMS).toBeGreaterThanOrEqual(visible.length);
-    expect(visible[visible.length - 1]?.name).toBe('model');
+    expect(visible).toHaveLength(12);
+    expect(MAX_SLASH_ITEMS).toBeGreaterThanOrEqual(visible.length);
+    expect(visible[visible.length - 1]?.name).toBe('open');
+    // The workspace-file mention cap stays at ten rows.
+    expect(MAX_COMPOSER_ITEMS).toBe(10);
+    expect(filterCommands(commands, 're').map((entry) => entry.name)).toContain('rename');
+    expect(filterCommands(commands, 'export').map((entry) => entry.name)).toEqual(['export']);
+    expect(filterCommands(commands, 'palette').map((entry) => entry.name)).toEqual(['open']);
   });
 
   it('prefills review and init prompts and exposes the opencode placeholder', () => {

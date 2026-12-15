@@ -457,6 +457,25 @@ export function getHomeOverview(): Promise<HomeOverview> {
 }
 
 /**
+ * Rename the active session (T5.2). The title is trimmed by the host and must
+ * be non-empty and at most 120 characters. Resolves with the refreshed ready
+ * `WorkspaceSnapshot`, so sidebar, breadcrumb and Home can update from one
+ * payload; model, mode and messages are preserved.
+ */
+export function renameSession(title: string): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('rename_session', { title });
+}
+
+/**
+ * Export the active session as pretty-printed, deterministic JSON: session
+ * metadata, workspace path and every stored message with its parts. No
+ * `exported_at` is added, so unchanged sessions export byte-identically.
+ */
+export function exportSessionJson(): Promise<string> {
+  return invoke<string>('export_session_json');
+}
+
+/**
  * Open a session from any workspace. When the session belongs to another
  * project the host rebuilds the runtime for that project first; resolves with
  * the ready `WorkspaceSnapshot` (same shape as `open_workspace`).

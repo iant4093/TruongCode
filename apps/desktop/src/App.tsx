@@ -31,6 +31,7 @@ import {
   cancelTurn,
   checkUpdateFeed,
   compactNow,
+  exportSessionJson,
   getAppVersion,
   getComposerMenu,
   getHomeOverview,
@@ -42,6 +43,7 @@ import {
   newSession,
   openSessionAnywhere,
   openWorkspace,
+  renameSession,
   pickWorkspaceDirectory,
   replyPermission,
   sendPrompt,
@@ -60,12 +62,14 @@ import {
   type UpdateProgress,
   type WorkspaceSnapshot,
 } from './contract';
+import { CommandPalette } from './components/CommandPalette';
 import { Composer } from './components/Composer';
 import { HomeView } from './components/HomeView';
 import { Inspector } from './components/Inspector';
 import { NoticeBanner } from './components/Notice';
 import { PermissionModal } from './components/PermissionModal';
 import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
+import { RenameSessionModal } from './components/RenameSessionModal';
 import { SearchView } from './components/SearchView';
 import { SettingsView } from './components/SettingsView';
 import { SetupView } from './components/SetupView';
@@ -96,6 +100,8 @@ import {
 import { buildDesktopCommands, commandPrefill } from './lib/composer';
 import { sameProjectPath, shellBreadcrumb } from './lib/projects';
 import { adjacentSessionId, sessionTitle } from './lib/sessions';
+import { paletteCommands, type PaletteCommandId } from './lib/palette';
+import { copyToClipboard } from './lib/clipboard';
 import { isTauri } from './lib/tauri';
 import {
   PROMPT_SUGGESTIONS,
@@ -165,6 +171,12 @@ interface AppState {
   overview: HomeOverview | null;
   overviewLoading: boolean;
   overviewError: string | null;
+  /** App-wide command palette (mod+k / mod+shift+p). */
+  paletteOpen: boolean;
+  /** Rename session dialog (Ctrl+R, palette, `/rename`). */
+  renameOpen: boolean;
+  renameBusy: boolean;
+  renameError: string | null;
   /** Host slash commands + workspace files for the composer popups. */
   composerMenu: ComposerMenu | null;
   /** Recent projects from session history for the shared project switcher. */
@@ -242,6 +254,10 @@ function initialAppState(): AppState {
     overview: null,
     overviewLoading: false,
     overviewError: null,
+    paletteOpen: false,
+    renameOpen: false,
+    renameBusy: false,
+    renameError: null,
     composerMenu: null,
     projects: [],
     projectMenuAnchor: null,
@@ -409,6 +425,8 @@ export function App() {
   // last good overview stays visible while refreshing.
   const overviewAtRef = useRef(0);
   const overviewSeqRef = useRef(0);
+  /** Element focused before the command palette opened (restored on dismiss). */
+  const paletteReturnFocusRef = useRef<HTMLElement | null>(null);
   async function refreshHomeOverview(force = false): Promise<void> {
     if (ref.current.phase !== 'ready') return;
     const now = Date.now();
@@ -513,18 +531,24 @@ export function App() {
         return;
       }
       // One modal owns focus: close the workspace dialog, back out of an
-      // unconfirmed update restart and bring the workbench into view if the
-      // user is in Settings.
+      // unconfirmed update restart, dismiss the palette / rename dialog / project
+      // menu and bring the workbench into view if the user is in Settings.
       const nextUpdate =
         cur.update.phase === 'confirming'
           ? updateReducer(cur.update, { type: 'install-cancelled' })
           : cur.update;
       const closeWorkspace = cur.workspaceOpen && !cur.workspaceBusy;
+      paletteReturnFocusRef.current = null;
       update((s) => ({
         ...s,
         update: nextUpdate,
         workspaceOpen: closeWorkspace ? false : s.workspaceOpen,
         workspaceError: closeWorkspace ? null : s.workspaceError,
+        paletteOpen: false,
+        renameOpen: false,
+        renameBusy: false,
+        renameError: null,
+        projectMenuAnchor: null,
         view: 'workbench',
       }));
     }
@@ -981,6 +1005,221 @@ export function App() {
     openWorkspaceDialog();
   }
 
+  // --- Command palette + rename/export (T5.2) ------------------------------
+  function openPalette() {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.setupReconfigure ||
+      cur.paletteOpen ||
+      cur.renameOpen ||
+      cur.workspaceOpen ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase) ||
+      currentPermission(cur.board.permissions) !== null
+    ) {
+      return;
+    }
+    const active = document.activeElement;
+    paletteReturnFocusRef.current =
+      active instanceof HTMLElement && active !== document.body ? active : null;
+    update((s) => ({
+      ...s,
+      paletteOpen: true,
+      projectMenuAnchor: null,
+    }));
+    // Recent sessions come from the same cross-workspace overview as Home.
+    void refreshHomeOverview(true);
+  }
+
+  /** Close the palette; restore the remembered focus on dismiss (not on run). */
+  function closePalette(restoreFocus = true) {
+    if (!ref.current.paletteOpen) return;
+    const anchor = paletteReturnFocusRef.current;
+    paletteReturnFocusRef.current = null;
+    update((s) => ({ ...s, paletteOpen: false }));
+    if (restoreFocus && anchor) {
+      // One frame so the frame's `inert` attribute is removed before focusing.
+      requestAnimationFrame(() => {
+        if (anchor.isConnected) anchor.focus();
+      });
+    }
+  }
+
+  function openModelMenuFromPalette() {
+    const cur = ref.current;
+    if (cur.switchingModel || cur.resyncing) {
+      pushToast('info', 'The model is busy switching; try again in a moment.');
+      return;
+    }
+    if (cur.board.models.length === 0) {
+      pushToast('warning', 'No models are available in this workspace.');
+      return;
+    }
+    const alreadyThere = cur.view === 'workbench';
+    update((s) => ({
+      ...s,
+      view: 'workbench',
+      setupReconfigure: false,
+    }));
+    if (alreadyThere) {
+      update((s) => ({ ...s, modelMenuSignal: s.modelMenuSignal + 1 }));
+      return;
+    }
+    // The composer (and its model dropdown) mounts on the next commit; bump the
+    // open signal after mount so the dropdown effect opens and focuses it.
+    window.setTimeout(() => {
+      update((s) => ({ ...s, modelMenuSignal: s.modelMenuSignal + 1 }));
+    }, 90);
+  }
+
+  function runPaletteCommand(id: PaletteCommandId) {
+    const cur = ref.current;
+    closePalette(false);
+    switch (id) {
+      case 'new-session':
+        if (cur.pendingSessionId !== null || cur.resyncing) {
+          pushToast('info', 'Another session change is in progress; try again in a moment.');
+          return;
+        }
+        void handleNewSession();
+        return;
+      case 'home':
+        handleOpenHome();
+        return;
+      case 'search-sessions':
+        handleOpenSearch('');
+        return;
+      case 'previous-session':
+      case 'next-session': {
+        const target = adjacentSessionId(
+          cur.board.sessions,
+          cur.board.activeSessionId,
+          id === 'previous-session' ? 'previous' : 'next',
+        );
+        if (target === null || target === cur.board.activeSessionId) return;
+        void handleSelectSession(target, { focusComposer: false });
+        return;
+      }
+      case 'open-project':
+        openProjectSwitcherFromShortcut();
+        return;
+      case 'settings':
+        handleOpenSettings();
+        return;
+      case 'rename-session':
+        handleOpenRename();
+        return;
+      case 'export-session':
+        void handleExportSession();
+        return;
+      case 'undo':
+        if (cur.board.busy || cur.undoing) return;
+        update((s) => ({ ...s, view: 'workbench' }));
+        void handleUndo();
+        return;
+      case 'toggle-inspector':
+        update((s) => ({ ...s, view: 'workbench', inspectorOpen: !s.inspectorOpen }));
+        return;
+      case 'toggle-mode': {
+        const next = cur.board.mode === 'plan' ? 'build' : 'plan';
+        if (cur.board.busy || cur.modePending || cur.board.mode === 'explore') return;
+        update((s) => ({ ...s, view: 'workbench' }));
+        void handleMode(next);
+        return;
+      }
+      case 'compact':
+        update((s) => ({ ...s, view: 'workbench' }));
+        void handleCompact();
+        return;
+      case 'open-model':
+        openModelMenuFromPalette();
+        return;
+      case 'focus-composer':
+        update((s) => ({
+          ...s,
+          view: 'workbench',
+          setupReconfigure: false,
+          focusSignal: s.focusSignal + 1,
+        }));
+        return;
+      default:
+        return;
+    }
+  }
+
+  function handleOpenRename() {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || isUpdateInFlight(cur.update.phase) || cur.resyncing) return;
+    if (cur.board.activeSessionId === null) {
+      pushToast('info', 'Start a conversation before renaming.');
+      return;
+    }
+    update((s) => ({
+      ...s,
+      paletteOpen: false,
+      renameOpen: true,
+      renameBusy: false,
+      renameError: null,
+      projectMenuAnchor: null,
+    }));
+  }
+
+  function closeRename() {
+    if (ref.current.renameBusy) return;
+    update((s) => ({
+      ...s,
+      renameOpen: false,
+      renameError: null,
+      focusSignal: s.focusSignal + 1,
+    }));
+  }
+
+  async function submitRename(title: string) {
+    if (ref.current.renameBusy || !ref.current.renameOpen) return;
+    update((s) => ({ ...s, renameBusy: true, renameError: null }));
+    try {
+      const snapshot = await renameSession(title);
+      update((s) => ({
+        ...s,
+        board: stateFromSnapshot(snapshot, s.board),
+        renameOpen: false,
+        renameBusy: false,
+        renameError: null,
+        focusSignal: s.focusSignal + 1,
+      }));
+      void refreshProjects(true);
+      void refreshHomeOverview(true);
+      pushToast('success', 'Session renamed.');
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        renameBusy: false,
+        renameError: describeError(reason),
+      }));
+    }
+  }
+
+  async function handleExportSession() {
+    const cur = ref.current;
+    if (cur.board.activeSessionId === null) {
+      pushToast('info', 'Start a conversation before exporting.');
+      return;
+    }
+    try {
+      const json = await exportSessionJson();
+      const copied = await copyToClipboard(json);
+      if (!copied) {
+        pushToast('error', 'Could not copy the session JSON to the clipboard.');
+        return;
+      }
+      pushToast('success', 'Session JSON copied to clipboard');
+    } catch (reason) {
+      pushToast('error', `Could not export the session: ${describeError(reason)}`);
+    }
+  }
+
   function openWorkspaceDialog() {
     const cur = ref.current;
     if (
@@ -1239,12 +1478,22 @@ export function App() {
       update((s) => ({ ...s, draft: template, focusSignal: s.focusSignal + 1 }));
       return;
     }
-    // Direct commands consume the slash text and keep the composer focused.
-    const resetDraft = () =>
-      update((s) => ({ ...s, draft: '', focusSignal: s.focusSignal + 1 }));
+    // Direct commands consume the slash text and keep the composer focused —
+    // except `/open`, which hands focus to the palette's search field.
+    const resetDraft = (focus = true) =>
+      update((s) => ({
+        ...s,
+        draft: '',
+        focusSignal: focus ? s.focusSignal + 1 : s.focusSignal,
+      }));
     if (isUpdateInFlight(cur.update.phase)) {
       resetDraft();
       pushToast('warning', 'An update is installing — commands are unavailable until it finishes.');
+      return;
+    }
+    if (name === 'open') {
+      resetDraft(false);
+      openPalette();
       return;
     }
     resetDraft();
@@ -1296,6 +1545,20 @@ export function App() {
           return;
         }
         update((s) => ({ ...s, modelMenuSignal: s.modelMenuSignal + 1 }));
+        return;
+      case 'rename':
+        if (cur.board.activeSessionId === null) {
+          pushToast('info', 'Start a conversation before renaming.');
+          return;
+        }
+        handleOpenRename();
+        return;
+      case 'export':
+        if (cur.board.activeSessionId === null) {
+          pushToast('info', 'Start a conversation before exporting.');
+          return;
+        }
+        void handleExportSession();
         return;
       default:
         return;
@@ -1379,15 +1642,42 @@ export function App() {
   }
 
   // --- Global shortcuts (OpenCode keymap) ----------------------------------
-  // mod+shift+f Search sessions · mod+b Home toggle · mod+t / mod+n new session
-  // · mod+, Settings · mod+shift+o / mod+o project switcher · alt+up/down
-  // previous/next top-level session. mod+k is intentionally left unbound for
-  // the future command palette (session search moved to mod+shift+f).
+  // mod+k / mod+shift+p palette · mod+shift+f Search sessions · mod+b Home
+  // toggle · mod+t / mod+n new session · mod+, Settings · mod+o / mod+shift+o
+  // project switcher · Ctrl+R rename (Ctrl on every platform; Cmd+R does not
+  // reload) · alt+up/down previous/next session · Esc stops a running turn
+  // (after closing the palette; composer/menu/dialog Esc handlers win first).
   function handleKeydown(event: KeyboardEvent) {
     const cur = ref.current;
     if (event.defaultPrevented || cur.phase !== 'ready') return;
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
+
+    // The palette is modal: only its own search field (or the fallback Esc
+    // below) handles keys; no shell shortcut fires behind it.
+    if (cur.paletteOpen) {
+      if (event.key === 'Escape' && !mod && !event.altKey && !event.shiftKey) {
+        event.preventDefault();
+        closePalette(true);
+      }
+      return;
+    }
+    // Permission/workspace/rename dialogs own their Escape/Tab handling.
+    if (cur.renameOpen) return;
+
+    // Esc: close the palette (above), otherwise stop a running turn like
+    // OpenCode's prompt.stop. Composer popups, dropdowns, the project menu and
+    // template dialogs handle Escape first and stop propagation; a modal that
+    // reaches here is left to its own handler.
+    if (event.key === 'Escape' && !mod && !event.altKey && !event.shiftKey) {
+      if (currentPermission(cur.board.permissions) !== null || cur.workspaceOpen) return;
+      if (cur.board.busy && !cur.board.cancelling) {
+        event.preventDefault();
+        void handleCancel();
+      }
+      return;
+    }
+
     const busyGuard =
       currentPermission(cur.board.permissions) !== null ||
       cur.workspaceOpen ||
@@ -1425,8 +1715,28 @@ export function App() {
 
     if (!mod || event.altKey) return;
 
-    // mod+shift+f → global Search sessions; mod+shift+o → project switcher.
+    // Ctrl+R (Ctrl on every platform, matching OpenCode) renames the current
+    // session. Cmd+R is swallowed so the webview never reloads.
+    if (key === 'r' && !event.shiftKey && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      if (event.metaKey && !event.ctrlKey) return;
+      if (busyGuard || cur.workspaceBusy) return;
+      if (cur.board.activeSessionId === null) {
+        pushToast('info', 'Start a conversation before renaming.');
+        return;
+      }
+      handleOpenRename();
+      return;
+    }
+
+    // mod+shift+p palette · mod+shift+f Search sessions · mod+shift+o project switcher.
     if (event.shiftKey) {
+      if (key === 'p') {
+        if (busyGuard) return;
+        event.preventDefault();
+        openPalette();
+        return;
+      }
       if (key === 'f') {
         if (busyGuard) return;
         event.preventDefault();
@@ -1442,6 +1752,12 @@ export function App() {
     }
 
     switch (key) {
+      case 'k': {
+        if (busyGuard) return;
+        event.preventDefault();
+        openPalette();
+        return;
+      }
       case 'b': {
         if (busyGuard) return;
         event.preventDefault();
@@ -1468,9 +1784,6 @@ export function App() {
         openProjectSwitcherFromShortcut();
         return;
       }
-      case 'k':
-        // Reserved for the command palette follow-up; intentionally unbound.
-        return;
       default:
         return;
     }
@@ -1522,7 +1835,11 @@ export function App() {
       ? 'New thread'
       : sessionTitle(board.activeSession);
   const statusText = streamingLabel(board);
-  const modalOpen = permissionRequest !== null || state.workspaceOpen;
+  const modalOpen =
+    permissionRequest !== null ||
+    state.workspaceOpen ||
+    state.paletteOpen ||
+    state.renameOpen;
   const updateBusy = isUpdateInFlight(state.update.phase);
   const breadcrumb = shellBreadcrumb({
     view: state.view,
@@ -1532,6 +1849,15 @@ export function App() {
     sessionTitle: activeTitle,
   });
   const projectMenuOpen = state.projectMenuAnchor !== null;
+  const paletteCommandList = paletteCommands({
+    hints: SHORTCUTS,
+    hasSession: board.activeSessionId !== null,
+    busy: board.busy,
+    inspectorOpen: state.inspectorOpen,
+    mode: board.mode,
+    canPrevious: adjacentSessionId(board.sessions, board.activeSessionId, 'previous') !== null,
+    canNext: adjacentSessionId(board.sessions, board.activeSessionId, 'next') !== null,
+  });
   const projectSwitchLocked =
     state.phase !== 'ready' ||
     state.setupReconfigure ||
@@ -2202,6 +2528,30 @@ export function App() {
           key={permissionRequest.id}
           request={permissionRequest}
           onDecide={(decision) => handlePermissionDecision(permissionRequest, decision)}
+        />
+      )}
+
+      {state.paletteOpen && state.phase === 'ready' && !state.setupReconfigure && (
+        <CommandPalette
+          commands={paletteCommandList}
+          sessions={state.overview?.sessions ?? NO_SESSIONS}
+          onDismiss={() => closePalette(true)}
+          onCommand={runPaletteCommand}
+          onOpenSession={(sessionId) => {
+            closePalette(false);
+            void handleOpenSession(sessionId);
+          }}
+        />
+      )}
+
+      {state.renameOpen && state.phase === 'ready' && (
+        <RenameSessionModal
+          key={board.activeSessionId ?? 'no-session'}
+          currentTitle={board.activeSession?.title ?? ''}
+          busy={state.renameBusy}
+          error={state.renameError}
+          onCancel={closeRename}
+          onSubmit={submitRename}
         />
       )}
 

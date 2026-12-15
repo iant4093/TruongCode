@@ -139,6 +139,23 @@ pub struct HomeOverview {
     pub sessions: Vec<HomeSessionDto>,
 }
 
+/// Deterministic export payload for the active session (`export_session_json`).
+///
+/// `session` is the same [`SessionDto`] the UI already receives; `messages`
+/// reuses [`MessageDto`] so every stored part (text, tool calls, tool results,
+/// step metadata, compaction summaries) round-trips exactly as the transcript
+/// shows it. No `exported_at` timestamp is included: exporting an unchanged
+/// session twice yields byte-identical JSON.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionExport {
+    /// Session metadata (id, title, mode, model, timestamps).
+    pub session: SessionDto,
+    /// Normalized (`/`) canonical workspace path the session belongs to.
+    pub workspace_path: String,
+    /// Every stored message, oldest first, with its parts.
+    pub messages: Vec<MessageDto>,
+}
+
 /// One stored transcript message.
 ///
 /// `parts` uses the frozen [`MessagePart`] JSON (internally tagged with
@@ -478,6 +495,38 @@ mod tests {
         let round_trip: ProjectDto =
             serde_json::from_value(value).expect("deserialize project dto");
         assert_eq!(round_trip, dto);
+    }
+
+    #[test]
+    fn session_export_serializes_metadata_workspace_and_messages() {
+        let export = SessionExport {
+            session: SessionDto::from(&sample_session()),
+            workspace_path: "/work/demo".to_owned(),
+            messages: vec![MessageDto::from(&Message {
+                id: Uuid::parse_str("33333333-3333-4333-8333-333333333333").expect("uuid"),
+                session_id: Uuid::parse_str("11111111-1111-4111-8111-111111111111").expect("uuid"),
+                role: Role::Assistant,
+                parts: vec![MessagePart::Text {
+                    text: "Done.".to_owned(),
+                }],
+                created_at: 1_700_000_001_000,
+            })],
+        };
+        let value = serde_json::to_value(&export).expect("serialize session export");
+        assert_eq!(
+            value["session"]["id"],
+            "11111111-1111-4111-8111-111111111111"
+        );
+        assert_eq!(value["session"]["title"], "Fix the build");
+        assert_eq!(value["workspace_path"], "/work/demo");
+        assert_eq!(value["messages"][0]["role"], "assistant");
+        assert_eq!(value["messages"][0]["parts"][0]["type"], "text");
+        let pretty = serde_json::to_string_pretty(&export).expect("pretty export");
+        assert!(pretty.contains("\n  \"session\": {"), "{pretty}");
+        assert!(pretty.contains("\n  \"messages\": ["), "{pretty}");
+        let round_trip: SessionExport =
+            serde_json::from_str(&pretty).expect("deserialize session export");
+        assert_eq!(round_trip, export);
     }
 
     #[test]

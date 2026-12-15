@@ -1,0 +1,294 @@
+// Pure model for the app-wide Command palette (T5.2): the everyday OpenCode
+// commands, context-dependent disabled states, cross-project session search
+// ("Recent sessions") and keyboard-navigation helpers (wrap + skip disabled).
+// No React/DOM/Tauri here so filtering/order/selection are unit-testable and
+// shared by `CommandPalette.tsx` and `App.tsx`.
+
+import type { AgentMode, HomeSession } from '../contract';
+import { homeSessionProject, homeSessionTitle, sortHomeSessions } from './home';
+import type { ShortcutHints } from './view';
+
+/** Maximum number of recent-session rows shown in the palette (per query). */
+export const PALETTE_SESSION_LIMIT = 8;
+
+export type PaletteCommandId =
+  | 'new-session'
+  | 'home'
+  | 'search-sessions'
+  | 'previous-session'
+  | 'next-session'
+  | 'open-project'
+  | 'settings'
+  | 'rename-session'
+  | 'export-session'
+  | 'undo'
+  | 'toggle-inspector'
+  | 'toggle-mode'
+  | 'compact'
+  | 'open-model'
+  | 'focus-composer';
+
+export interface PaletteCommand {
+  id: PaletteCommandId;
+  /** Primary row label (dynamic for toggle-inspector / toggle-mode). */
+  label: string;
+  /** One-line explanation used for search + the row tooltip. */
+  description: string;
+  /** Extra search terms (synonyms, related nouns). */
+  keywords: string[];
+  /** Platform shortcut hint shown at the right edge, when one exists. */
+  shortcut?: string;
+  /** Context-dependent commands stay visible but cannot be invoked. */
+  disabled?: boolean;
+  /** Why the command is disabled (tooltip + accessible description). */
+  disabledReason?: string;
+}
+
+export interface PaletteCommandInput {
+  hints: ShortcutHints;
+  /** True when the workspace has an active session to act on. */
+  hasSession: boolean;
+  /** True while a turn is running. */
+  busy: boolean;
+  inspectorOpen: boolean;
+  mode: AgentMode;
+  /** True when alt+up / alt+down has a target session. */
+  canPrevious: boolean;
+  canNext: boolean;
+}
+
+/**
+ * Build the everyday command list in fixed display order. Commands that do
+ * not apply are kept visible but disabled with a reason, so the list does not
+ * jump around and keyboard navigation can skip them.
+ */
+export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
+  const { hints, hasSession, busy, inspectorOpen, mode, canPrevious, canNext } = input;
+  const noSession = hasSession ? undefined : 'No active session';
+  const busyReason = busy ? 'Unavailable while a turn is running' : undefined;
+  const commands: PaletteCommand[] = [
+    {
+      id: 'new-session',
+      label: 'New session',
+      description: 'Start a fresh thread in this workspace',
+      keywords: ['new', 'create', 'thread', 'start'],
+      shortcut: hints.newSession,
+    },
+    {
+      id: 'home',
+      label: 'Home',
+      description: 'Projects and recent sessions across workspaces',
+      keywords: ['overview', 'projects', 'dashboard'],
+      shortcut: hints.home,
+    },
+    {
+      id: 'search-sessions',
+      label: 'Search sessions',
+      description: 'Search session titles across every project',
+      keywords: ['find', 'filter', 'global'],
+      shortcut: hints.search,
+    },
+    {
+      id: 'previous-session',
+      label: 'Previous session',
+      description: 'Open the previous thread in this workspace',
+      keywords: ['older', 'up', 'back'],
+      shortcut: hints.previousSession,
+      disabled: !canPrevious,
+      disabledReason: canPrevious ? undefined : 'No previous session',
+    },
+    {
+      id: 'next-session',
+      label: 'Next session',
+      description: 'Open the next thread in this workspace',
+      keywords: ['newer', 'down', 'forward'],
+      shortcut: hints.nextSession,
+      disabled: !canNext,
+      disabledReason: canNext ? undefined : 'No next session',
+    },
+    {
+      id: 'open-project',
+      label: 'Open project…',
+      description: 'Switch workspace or open another folder',
+      keywords: ['workspace', 'folder', 'switch', 'recent'],
+      shortcut: hints.openProject,
+    },
+    {
+      id: 'settings',
+      label: 'Settings',
+      description: 'Providers, models and updates',
+      keywords: ['preferences', 'config', 'configuration'],
+      shortcut: hints.settings,
+    },
+    {
+      id: 'rename-session',
+      label: 'Rename session…',
+      description: 'Give the current thread a new title',
+      keywords: ['title', 'edit', 'name'],
+      shortcut: hints.rename,
+      disabled: !hasSession,
+      disabledReason: noSession,
+    },
+    {
+      id: 'export-session',
+      label: 'Export session JSON',
+      description: 'Copy the current session metadata and transcript as JSON',
+      keywords: ['copy', 'clipboard', 'download', 'json', 'backup'],
+      disabled: !hasSession,
+      disabledReason: noSession,
+    },
+    {
+      id: 'undo',
+      label: 'Undo latest snapshot',
+      description: 'Restore files captured by the latest snapshot',
+      keywords: ['restore', 'revert', 'rollback', 'files'],
+      disabled: !hasSession || busy,
+      disabledReason: noSession ?? busyReason,
+    },
+    {
+      id: 'toggle-inspector',
+      label: inspectorOpen ? 'Hide inspector' : 'Show inspector',
+      description: 'Toggle the tool and diff inspector',
+      keywords: ['diff', 'tools', 'panel', 'drawer'],
+      disabled: !hasSession,
+      disabledReason: noSession,
+    },
+    {
+      id: 'toggle-mode',
+      label: mode === 'plan' ? 'Switch to Build mode' : 'Switch to Plan mode',
+      description: mode === 'plan' ? 'Allow edits and commands again' : 'Read-only planning before edits',
+      keywords: ['plan', 'build', 'mode', 'read-only'],
+      disabled: mode === 'explore' || busy,
+      disabledReason: mode === 'explore' ? 'Subagent sessions stay read-only' : busyReason,
+    },
+    {
+      id: 'compact',
+      label: 'Compact context',
+      description: 'Summarize the conversation into a compaction block',
+      keywords: ['summarize', 'compress', 'summarise', 'context'],
+      disabled: !hasSession || busy,
+      disabledReason: noSession ?? busyReason,
+    },
+    {
+      id: 'open-model',
+      label: 'Open model menu',
+      description: 'Switch the model for this workspace',
+      keywords: ['model', 'llm', 'provider', 'switch'],
+    },
+    {
+      id: 'focus-composer',
+      label: 'Focus composer',
+      description: 'Jump to the prompt input and start typing',
+      keywords: ['prompt', 'input', 'type', 'write', 'ask'],
+    },
+  ];
+  return commands;
+}
+
+function commandHaystack(command: PaletteCommand): string {
+  return [command.id, command.label, command.description, ...command.keywords]
+    .join(' ')
+    .toLowerCase();
+}
+
+/**
+ * Filter commands by query (trimmed, case-insensitive substring across id,
+ * label, description and keywords). Empty queries keep the fixed order.
+ */
+export function filterPaletteCommands(
+  commands: readonly PaletteCommand[],
+  query: string,
+): PaletteCommand[] {
+  const needle = query.trim().toLowerCase();
+  if (needle.length === 0) return [...commands];
+  return commands.filter((command) => commandHaystack(command).includes(needle));
+}
+
+/**
+ * Filter recent sessions by title or project name (trimmed, case-insensitive,
+ * newest first). Empty queries return the newest `limit` sessions; matching
+ * queries return up to `limit` hits. Subagent child rows are never listed.
+ */
+export function filterPaletteSessions(
+  sessions: readonly HomeSession[],
+  query: string,
+  limit: number = PALETTE_SESSION_LIMIT,
+): HomeSession[] {
+  const needle = query.trim().toLowerCase();
+  const sorted = sortHomeSessions(sessions.filter((session) => session.parent_id === null));
+  const matched =
+    needle.length === 0
+      ? sorted
+      : sorted.filter((session) => {
+          const title = homeSessionTitle(session).toLowerCase();
+          const project = homeSessionProject(session).toLowerCase();
+          return title.includes(needle) || project.includes(needle);
+        });
+  return matched.slice(0, Math.max(0, Math.trunc(limit)));
+}
+
+export type PaletteEntry =
+  | { kind: 'command'; command: PaletteCommand }
+  | { kind: 'session'; session: HomeSession };
+
+/** Stable React key / aria option id for an entry. */
+export function paletteEntryKey(entry: PaletteEntry): string {
+  return entry.kind === 'command' ? `command:${entry.command.id}` : `session:${entry.session.id}`;
+}
+
+/** Session rows are always selectable; commands only when enabled. */
+export function isPaletteEntrySelectable(entry: PaletteEntry): boolean {
+  return entry.kind === 'session' || entry.command.disabled !== true;
+}
+
+export interface PaletteResults {
+  commands: PaletteCommand[];
+  sessions: HomeSession[];
+  /** Flat keyboard order: matching commands first, then matching sessions. */
+  entries: PaletteEntry[];
+}
+
+/** Compute the palette's two sections and one flat keyboard-navigation list. */
+export function paletteResults(
+  commands: readonly PaletteCommand[],
+  sessions: readonly HomeSession[],
+  query: string,
+): PaletteResults {
+  const matchedCommands = filterPaletteCommands(commands, query);
+  const matchedSessions = filterPaletteSessions(sessions, query);
+  return {
+    commands: matchedCommands,
+    sessions: matchedSessions,
+    entries: [
+      ...matchedCommands.map((command) => ({ kind: 'command' as const, command })),
+      ...matchedSessions.map((session) => ({ kind: 'session' as const, session })),
+    ],
+  };
+}
+
+/** First selectable index (command list order, then sessions), or -1. */
+export function firstSelectableIndex(entries: readonly PaletteEntry[]): number {
+  return entries.findIndex((entry) => isPaletteEntrySelectable(entry));
+}
+
+/**
+ * Move the active index by `direction` (+1 down / -1 up), wrapping at both
+ * ends and skipping disabled commands. Starting from -1 (nothing active):
+ * down lands on the first selectable entry, up on the last selectable entry.
+ * Returns -1 when no entry is selectable.
+ */
+export function movePaletteIndex(
+  entries: readonly PaletteEntry[],
+  current: number,
+  direction: 1 | -1,
+): number {
+  const count = entries.length;
+  if (count === 0) return -1;
+  const start = current < 0 ? (direction === 1 ? -1 : 0) : current;
+  for (let step = 1; step <= count; step += 1) {
+    const index = (((start + direction * step) % count) + count) % count;
+    const entry = entries[index];
+    if (entry && isPaletteEntrySelectable(entry)) return index;
+  }
+  return -1;
+}
