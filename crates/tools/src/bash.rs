@@ -12,6 +12,8 @@
 //! `strip-ansi-escapes`, and exactly one `Exit code: <n>` line is appended.
 
 use std::io::Read;
+#[cfg(windows)]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -171,6 +173,29 @@ async fn run_command(
     // Close this process's copy of the slave side so the reader observes EOF
     // once the shell and every process attached to the terminal have exited.
     drop(slave);
+
+    // portable-pty 0.9.0 creates ConPTY with PSEUDOCONSOLE_INHERIT_CURSOR. The
+    // console host then sends a Device Status Report cursor-position query
+    // (`ESC[6n`) and blocks the child until the terminal host answers. There is
+    // no real terminal here, so answer it ourselves with a Cursor Position
+    // Report (`ESC[1;1R`). Without this, every Windows command hangs before
+    // producing output.
+    //
+    // Keep the writer alive for the lifetime of the command: closing ConPTY
+    // stdin early terminates the child on Windows.
+    #[cfg(windows)]
+    let _pty_writer = {
+        let mut writer = master
+            .take_writer()
+            .map_err(|error| ToolError::Io(format!("failed to take PTY writer: {error}")))?;
+        writer.write_all(b"\x1b[1;1R").map_err(|error| {
+            ToolError::Io(format!("failed to answer ConPTY cursor query: {error}"))
+        })?;
+        writer.flush().map_err(|error| {
+            ToolError::Io(format!("failed to flush ConPTY cursor reply: {error}"))
+        })?;
+        writer
+    };
 
     let mut guard = TreeGuard::new(
         ProcessTree::from_child(child.as_ref()),
