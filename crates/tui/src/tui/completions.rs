@@ -10,15 +10,104 @@
 //! * [`fuzzy_match`] and [`filter_files`] implement the `@file` subsequence
 //!   matcher and ranking;
 //! * [`list_workspace_files`] walks the workspace through the `ignore` crate so
-//!   `.gitignore` / hidden-file rules are respected.
+//!   `.gitignore` / hidden-file rules are respected. The walk is bounded and
+//!   the returned slice is chosen directory-diversely (round-robin across the
+//!   directory tree) instead of taking an alphabetical prefix;
+//! * [`search_workspace_files`] is the pure server-side ranked search helper
+//!   (bounded walk + [`filter_files`]) so a host can answer `@` queries
+//!   without shipping the whole index.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use opencode_integrations::config::CommandDefinition;
 
 /// Upper bound on workspace files indexed for `@file` completion.
 pub const MAX_WORKSPACE_FILES: usize = 200;
+
+/// Maximum number of candidate paths collected from one workspace walk before
+/// the directory-diverse selection picks the `limit` entries to return.
+///
+/// The walk stops as soon as the budget is reached; together with the
+/// per-bucket quota and the wall-clock budget this bounds huge repositories.
+/// 4,096 candidates are enough to give every two-level directory bucket
+/// representation in the `@` menu.
+pub const MAX_WORKSPACE_CANDIDATES: usize = 4096;
+
+/// Wall-clock safety net for one workspace walk. A 50k-file workspace is
+/// capped by this budget instead of walking every file; it also stops very
+/// slow (network) filesystems from stalling the caller.
+pub const WORKSPACE_WALK_TIME_BUDGET: Duration = Duration::from_millis(20);
+
+/// Per-directory-bucket candidate quota used by [`list_workspace_files`].
+///
+/// A bucket is the first two directory components of a path (`crates/tui`,
+/// `apps/desktop`, `src/components`, ...). The walk keeps at most this many
+/// files per bucket (the lexicographically smallest ones), so a single huge
+/// folder cannot swallow the candidate budget — the first version of the
+/// parallel walk returned only `src/` and `tests/` candidates on a 10k-file
+/// workspace because one worker filled the whole budget first.
+const WORKSPACE_BUCKET_QUOTA: usize = 16;
+
+/// Candidate budget for [`search_workspace_files`]. It is much larger than the
+/// menu index so a query for a rare, deep path still finds it: `@` search does
+/// not use bucket quotas and walks the whole tree when it fits the budget.
+pub const MAX_SEARCH_CANDIDATES: usize = 65536;
+
+/// Wall-clock safety net for [`search_workspace_files`].
+pub const SEARCH_WALK_TIME_BUDGET: Duration = Duration::from_millis(50);
+
+/// Directory-bucket key of a normalized directory path: its first up to two
+/// components (the empty string for the workspace root).
+fn dir_bucket_key(directory: &str) -> &str {
+    match directory.find('/') {
+        Some(second) => {
+            let rest = &directory[second + 1..];
+            match rest.find('/') {
+                Some(third) => &directory[..second + 1 + third],
+                None => directory,
+            }
+        }
+        None => directory,
+    }
+}
+
+/// Directory-bucket key of a normalized file path: its parent directory
+/// truncated to the first up to two components (root files use `""`).
+fn file_bucket_key(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(separator) => dir_bucket_key(&path[..separator]),
+        None => "",
+    }
+}
+
+/// Insert one path into its two-level directory bucket, keeping at most
+/// `quota` lexicographically smallest paths per bucket. Returns `true` when
+/// the bucket grew (the path was kept without replacing another one).
+fn quota_insert(buckets: &mut HashMap<String, Vec<String>>, path: String, quota: usize) -> bool {
+    let key = file_bucket_key(&path).to_owned();
+    let Some(bucket) = buckets.get_mut(key.as_str()) else {
+        buckets.insert(key, vec![path]);
+        return true;
+    };
+    if bucket.len() < quota {
+        bucket.push(path);
+        return true;
+    }
+    let mut worst = 0usize;
+    for index in 1..bucket.len() {
+        if bucket[index] > bucket[worst] {
+            worst = index;
+        }
+    }
+    if path < bucket[worst] {
+        bucket[worst] = path;
+    }
+    false
+}
 
 /// Upper bound on items shown in one completion popup.
 pub const MAX_COMPLETION_ITEMS: usize = 8;
@@ -332,18 +421,71 @@ pub fn filter_slash_commands(commands: &[SlashCommand], query: &str) -> Vec<usiz
     ranked.into_iter().map(|(index, _)| index).collect()
 }
 
-/// Walk `root` with the `ignore` crate and return up to `limit` workspace
-/// files as normalized (`/`) relative paths.
+/// Return up to `limit` workspace files as normalized (`/`) relative paths,
+/// spread across the directory tree for `@file` completion.
+///
+/// The walk is bounded: at most [`MAX_WORKSPACE_CANDIDATES`] candidate paths
+/// are collected (and at most [`WORKSPACE_WALK_TIME_BUDGET`] is spent) using
+/// the parallel `ignore` walker, so a monorepo with tens of thousands of files
+/// costs a few milliseconds instead of a full-tree sort. Selection is then
+/// round-robin across the directory tree: root files first, then one file from
+/// each top-level directory, then one from each nested directory, and so on.
+/// That keeps `crates/...`, `src/...`, `docs/...` and `tests/...` reachable
+/// instead of selecting only the alphabetically-first directory (the old
+/// `sort()` + `truncate(limit)` behaviour, which starved every other folder on
+/// a 10k-file monorepo). The selected paths are then sorted, preserving the
+/// historical "sorted list" contract callers and tests rely on.
 ///
 /// Hidden files, `.gitignore`/`.git/info/exclude`/global ignore rules are
 /// honoured (`require_git(false)` keeps `.gitignore` working in non-Git
 /// folders too). Walk errors are logged at debug level and skipped; listing
-/// never fails or panics.
+/// never fails or panics. For a workspace that fits within the candidate
+/// budget the result is deterministic; for larger workspaces the candidate
+/// pool is whichever paths the bounded walk saw first (still spread across
+/// directories by the selection).
 pub fn list_workspace_files(root: &Path, limit: usize) -> Vec<String> {
     if limit == 0 {
         return Vec::new();
     }
-    let mut files: Vec<String> = Vec::new();
+    let candidates = collect_workspace_candidates(
+        root,
+        MAX_WORKSPACE_CANDIDATES,
+        WORKSPACE_WALK_TIME_BUDGET,
+        Some(WORKSPACE_BUCKET_QUOTA),
+    );
+    let mut selected = select_directory_diverse(candidates, limit);
+    selected.sort();
+    selected
+}
+
+/// Search the workspace for `query` and return the best `limit` fuzzy matches.
+///
+/// This is the server-side counterpart to [`list_workspace_files`] followed by
+/// [`filter_files`]: a host can answer an `@` query directly instead of
+/// shipping the whole index to the UI and filtering there. The walk uses a
+/// larger candidate budget than the menu index so rare deep paths are found on
+/// big repositories; ranking is exactly [`filter_files`]'s (same fuzzy scorer
+/// and tie-breaks). A `limit` of zero or an empty workspace yields no matches.
+pub fn search_workspace_files(root: &Path, query: &str, limit: usize) -> Vec<FileMatch> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let candidates =
+        collect_workspace_candidates(root, MAX_SEARCH_CANDIDATES, SEARCH_WALK_TIME_BUDGET, None);
+    filter_files(&candidates, query, limit)
+}
+
+/// Number of threads used for one workspace walk: a few workers keep the walk
+/// short on big trees without paying the cost of a full CPU-sized pool for the
+/// common small-workspace case.
+fn workspace_walk_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|parallelism| parallelism.get().clamp(2, 8))
+        .unwrap_or(4)
+}
+
+/// Build an `ignore` walker with the workspace listing's filter rules.
+fn workspace_walk_builder(root: &Path) -> ignore::WalkBuilder {
     let mut builder = ignore::WalkBuilder::new(root);
     builder
         .hidden(true)
@@ -354,30 +496,290 @@ pub fn list_workspace_files(root: &Path, limit: usize) -> Vec<String> {
         .ignore(true)
         .require_git(false)
         .follow_links(false);
+    builder
+}
+
+/// Collect up to `budget` workspace-relative file paths, stopping as soon as
+/// the candidate or time budget is hit.
+///
+/// Two modes:
+///
+/// * `bucket_quota = Some(quota)` — the menu index. Top-level directories are
+///   enumerated first (honouring hidden/ignore rules) and then walked in
+///   parallel, one worker per directory. Every kept bucket holds at most
+///   `quota` files (the lexicographically smallest ones), so a huge folder can
+///   neither swallow the candidate budget nor starve the other top-level
+///   directories, and the result does not depend on worker scheduling. A
+///   workspace whose files all fit within the time budget is deterministic; a
+///   very large one stops at the budget with whatever its workers saw first
+///   (still spread across directories).
+/// * `bucket_quota = None` — a flat bounded walk over the whole tree used by
+///   [`search_workspace_files`], where a rarely matching deep path matters
+///   more than directory balance.
+///
+/// Walk errors are logged at debug level and skipped. Ordered selection is
+/// [`select_directory_diverse`]'s job for the menu and [`filter_files`]'s for
+/// search.
+fn collect_workspace_candidates(
+    root: &Path,
+    budget: usize,
+    time_budget: Duration,
+    bucket_quota: Option<usize>,
+) -> Vec<String> {
+    if budget == 0 {
+        return Vec::new();
+    }
+    let deadline = Instant::now() + time_budget;
+    match bucket_quota {
+        Some(quota) => collect_bucketed_candidates(root, budget, quota, deadline),
+        None => collect_flat_candidates(root, budget, deadline),
+    }
+}
+
+/// Enumerate the top-level files and directories of `root`, honouring the same
+/// hidden/ignore rules as the full walk.
+fn walk_top_level(root: &Path) -> (Vec<String>, Vec<PathBuf>) {
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    let mut builder = workspace_walk_builder(root);
+    builder.max_depth(Some(1));
     for entry in builder.build() {
-        match entry {
-            Ok(entry) => {
-                let is_file = entry.file_type().is_some_and(|kind| kind.is_file());
-                if !is_file {
-                    continue;
-                }
-                if let Ok(relative) = entry.path().strip_prefix(root) {
-                    let normalized = opencode_core::normalize_path(relative);
-                    if !normalized.is_empty() {
-                        files.push(normalized);
-                    }
-                }
-            }
+        let entry = match entry {
+            Ok(entry) => entry,
             Err(error) => {
                 tracing::debug!(%error, "skipping workspace entry for @file completion");
+                continue;
+            }
+        };
+        if entry.depth() == 0 {
+            continue;
+        }
+        let Ok(relative) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            dirs.push(entry.path().to_path_buf());
+        } else if entry.file_type().is_some_and(|kind| kind.is_file()) {
+            let normalized = opencode_core::normalize_path(relative);
+            if !normalized.is_empty() {
+                files.push(normalized);
             }
         }
     }
-    files.sort();
-    if files.len() > limit {
-        files.truncate(limit);
+    (files, dirs)
+}
+
+/// Directory-fair candidate collection for the menu index: one walker per
+/// top-level directory, run in parallel, with a per two-level bucket quota.
+fn collect_bucketed_candidates(
+    root: &Path,
+    budget: usize,
+    quota: usize,
+    deadline: Instant,
+) -> Vec<String> {
+    let (mut root_files, dirs) = walk_top_level(root);
+    root_files.sort();
+    root_files.truncate(quota);
+    let collected: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+    let total = AtomicUsize::new(root_files.len());
+    let next_dir = AtomicUsize::new(0);
+    let workers = dirs.len().min(workspace_walk_threads());
+    if workers > 0 {
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let dirs = &dirs;
+                let collected = &collected;
+                let total = &total;
+                let next_dir = &next_dir;
+                scope.spawn(move || loop {
+                    let index = next_dir.fetch_add(1, Ordering::Relaxed);
+                    let Some(dir) = dirs.get(index) else {
+                        break;
+                    };
+                    if total.load(Ordering::Relaxed) >= budget || Instant::now() >= deadline {
+                        break;
+                    }
+                    let mut buckets: HashMap<String, Vec<String>> = HashMap::new();
+                    let builder = workspace_walk_builder(dir);
+                    for entry in builder.build() {
+                        if Instant::now() >= deadline || total.load(Ordering::Relaxed) >= budget {
+                            break;
+                        }
+                        let entry = match entry {
+                            Ok(entry) => entry,
+                            Err(error) => {
+                                tracing::debug!(
+                                    %error,
+                                    "skipping workspace entry for @file completion"
+                                );
+                                continue;
+                            }
+                        };
+                        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                            continue;
+                        }
+                        let Ok(relative) = entry.path().strip_prefix(root) else {
+                            continue;
+                        };
+                        let normalized = opencode_core::normalize_path(relative);
+                        if normalized.is_empty() {
+                            continue;
+                        }
+                        if quota_insert(&mut buckets, normalized, quota) {
+                            total.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    let merged: Vec<String> = buckets.into_values().flatten().collect();
+                    if let Ok(mut guard) = collected.lock() {
+                        guard.push(merged);
+                    }
+                });
+            }
+        });
     }
-    files
+    let mut candidates = root_files;
+    let mut merged = collected
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for bucket_files in merged.drain(..) {
+        candidates.extend(bucket_files);
+    }
+    candidates.truncate(budget);
+    candidates
+}
+
+/// Flat bounded walk used by [`search_workspace_files`]: collect up to `budget`
+/// paths from the whole tree (parallel `ignore` walker) until the budget or
+/// deadline is reached.
+fn collect_flat_candidates(root: &Path, budget: usize, deadline: Instant) -> Vec<String> {
+    let mut builder = workspace_walk_builder(root);
+    builder.threads(workspace_walk_threads());
+    let candidates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let shared_candidates = Arc::clone(&candidates);
+    let shared_stop = Arc::clone(&stop);
+    builder.build_parallel().run(move || {
+        let candidates = Arc::clone(&shared_candidates);
+        let stop = Arc::clone(&shared_stop);
+        Box::new(move |entry| {
+            if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                stop.store(true, Ordering::Relaxed);
+                return ignore::WalkState::Quit;
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::debug!(%error, "skipping workspace entry for @file completion");
+                    return ignore::WalkState::Continue;
+                }
+            };
+            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                return ignore::WalkState::Continue;
+            }
+            let Ok(relative) = entry.path().strip_prefix(root) else {
+                return ignore::WalkState::Continue;
+            };
+            let normalized = opencode_core::normalize_path(relative);
+            if normalized.is_empty() {
+                return ignore::WalkState::Continue;
+            }
+            let mut guard = candidates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.len() >= budget {
+                stop.store(true, Ordering::Relaxed);
+                return ignore::WalkState::Quit;
+            }
+            guard.push(normalized);
+            if guard.len() >= budget {
+                stop.store(true, Ordering::Relaxed);
+                return ignore::WalkState::Quit;
+            }
+            ignore::WalkState::Continue
+        })
+    });
+    let guard = candidates
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.clone()
+}
+
+/// Directory tree used to order candidate paths round-robin by directory.
+#[derive(Default)]
+struct DirectoryTrie {
+    /// Files directly inside this directory (full workspace-relative paths).
+    files: Vec<String>,
+    /// Child directories keyed by their name (sorted iteration order).
+    children: BTreeMap<String, DirectoryTrie>,
+}
+
+impl DirectoryTrie {
+    /// Insert one normalized workspace-relative path.
+    fn insert(&mut self, path: &str) {
+        self.insert_at(path, path);
+    }
+
+    fn insert_at(&mut self, full: &str, rest: &str) {
+        match rest.split_once('/') {
+            Some((directory, tail)) => {
+                self.children
+                    .entry(directory.to_owned())
+                    .or_default()
+                    .insert_at(full, tail);
+            }
+            None => self.files.push(full.to_owned()),
+        }
+    }
+
+    /// Append paths in directory round-robin order: files directly in this
+    /// directory (sorted), then one file from each child directory, then a
+    /// second from each child, and so on. Every child sequence is itself in
+    /// round-robin order, so deep directories are reached early.
+    fn round_robin_into(&self, out: &mut Vec<String>) {
+        let mut buckets: Vec<Vec<String>> = Vec::with_capacity(self.children.len() + 1);
+        if !self.files.is_empty() {
+            let mut files = self.files.clone();
+            files.sort();
+            buckets.push(files);
+        }
+        for child in self.children.values() {
+            let mut child_paths = Vec::new();
+            child.round_robin_into(&mut child_paths);
+            if !child_paths.is_empty() {
+                buckets.push(child_paths);
+            }
+        }
+        let mut round = 0;
+        loop {
+            let mut emitted = false;
+            for bucket in &buckets {
+                if let Some(path) = bucket.get(round) {
+                    out.push(path.clone());
+                    emitted = true;
+                }
+            }
+            if !emitted {
+                break;
+            }
+            round += 1;
+        }
+    }
+}
+
+/// Turn a bounded candidate pool into a deterministic, directory-diverse
+/// ordering and keep the first `limit` entries.
+fn select_directory_diverse(candidates: Vec<String>, limit: usize) -> Vec<String> {
+    if limit == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut trie = DirectoryTrie::default();
+    for candidate in &candidates {
+        trie.insert(candidate);
+    }
+    let mut ordered = Vec::new();
+    trie.round_robin_into(&mut ordered);
+    ordered.truncate(limit);
+    ordered
 }
 
 #[cfg(test)]
@@ -513,5 +915,172 @@ mod tests {
         let limited = list_workspace_files(root, 1);
         assert_eq!(limited.len(), 1);
         assert!(list_workspace_files(root, 0).is_empty());
+    }
+    /// A miniature monorepo: one noisy directory with many alphabetically
+    /// early files plus sparse files in the other top-level directories.
+    fn monorepo_fixture() -> tempfile::TempDir {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let components = root.join("apps/desktop/src/components");
+        std::fs::create_dir_all(&components).expect("mkdir components");
+        for index in 0..80 {
+            std::fs::write(components.join(format!("a_{index:03}.tsx")), "").expect("write app");
+        }
+        for (path, body) in [
+            ("crates/tui/src/main.rs", "fn main() {}"),
+            ("crates/tui/src/tui.rs", "pub fn tui() {}"),
+            ("src/main.rs", "fn main() {}"),
+            ("docs/guide.md", "# guide"),
+            ("tests/foo.rs", "#[test] fn foo() {}"),
+        ] {
+            let target = root.join(path);
+            std::fs::create_dir_all(target.parent().expect("parent")).expect("mkdir dir");
+            std::fs::write(target, body).expect("write file");
+        }
+        let ignored = root.join("node_modules/pkg");
+        std::fs::create_dir_all(&ignored).expect("mkdir ignored");
+        for index in 0..20 {
+            std::fs::write(ignored.join(format!("m_{index}.js")), "").expect("write ignored");
+        }
+        std::fs::write(root.join(".gitignore"), "node_modules/\n").expect("write gitignore");
+        temp
+    }
+
+    #[test]
+    fn workspace_listing_is_directory_diverse_not_an_alphabetical_prefix() {
+        let temp = monorepo_fixture();
+        let root = temp.path();
+        let files = list_workspace_files(root, 12);
+        assert_eq!(files.len(), 12);
+        for prefix in ["apps/", "crates/tui/", "src/", "docs/", "tests/"] {
+            assert!(
+                files.iter().any(|path| path.starts_with(prefix)),
+                "top-level directory `{prefix}` must be represented: {files:?}"
+            );
+        }
+        assert!(
+            !files.iter().all(|path| path.starts_with("apps/")),
+            "the alphabetical apps/ prefix must not starve the rest: {files:?}"
+        );
+        assert!(
+            filter_files(&files, "tui", 5)
+                .iter()
+                .any(|matched| matched.path == "crates/tui/src/tui.rs"),
+            "a deep @tui query must match inside the listing: {files:?}"
+        );
+        assert!(!files.iter().any(|path| path.starts_with("node_modules/")));
+        assert!(!files.iter().any(|path| path.contains(".gitignore")));
+    }
+
+    #[test]
+    fn workspace_listing_is_unique_and_deterministic_for_small_workspaces() {
+        let temp = monorepo_fixture();
+        let root = temp.path();
+        let first = list_workspace_files(root, MAX_WORKSPACE_FILES);
+        let second = list_workspace_files(root, MAX_WORKSPACE_FILES);
+        assert_eq!(
+            first, second,
+            "stable directory-diverse selection and ordering"
+        );
+        let mut unique = first.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), first.len(), "no duplicate paths: {first:?}");
+        assert!(first.len() <= MAX_WORKSPACE_FILES);
+    }
+
+    #[test]
+    fn candidate_budget_bounds_the_workspace_walk() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        for index in 0..40 {
+            let dir = root.join(format!("dir_{:02}", index % 7));
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            std::fs::write(dir.join(format!("file_{index:02}.txt")), "x").expect("write");
+        }
+        assert!(collect_workspace_candidates(root, 0, Duration::from_secs(5), Some(16)).is_empty());
+        let bounded = collect_workspace_candidates(root, 5, Duration::from_secs(5), Some(16));
+        assert!(!bounded.is_empty(), "the walk should collect something");
+        assert!(
+            bounded.len() <= 5,
+            "candidate budget must cap the walk, got {} paths",
+            bounded.len()
+        );
+    }
+
+    #[test]
+    fn search_workspace_files_ranks_deep_matches_and_respects_limit() {
+        let temp = monorepo_fixture();
+        let root = temp.path();
+        let tui = search_workspace_files(root, "tui", 5);
+        assert_eq!(
+            tui.first().map(|matched| matched.path.as_str()),
+            Some("crates/tui/src/tui.rs"),
+            "deep @tui search must rank the exact path first: {tui:?}"
+        );
+        assert!(tui
+            .iter()
+            .all(|matched| matched.path != "apps/desktop/src/components/a_000.tsx"));
+        let guide = search_workspace_files(root, "guide", 5);
+        assert!(guide.iter().any(|matched| matched.path == "docs/guide.md"));
+        assert!(search_workspace_files(root, "zzzz-no-such-file", 5).is_empty());
+        assert!(search_workspace_files(root, "tui", 0).is_empty());
+        assert_eq!(search_workspace_files(root, "", 3).len(), 3);
+        assert_eq!(search_workspace_files(root, "tui", 1).len(), 1);
+    }
+    #[test]
+    fn bucket_quota_keeps_flat_directories_from_swallowing_the_walk() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        for index in 0..30 {
+            let dir = root.join("apps/big/sub_0");
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            std::fs::write(dir.join(format!("f_{index:02}.tsx")), "").expect("write");
+        }
+        for index in 0..30 {
+            let dir = root.join("apps/big/sub_1");
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            std::fs::write(dir.join(format!("g_{index:02}.tsx")), "").expect("write");
+        }
+        for relative in [
+            "crates/tui/src/tui.rs",
+            "crates/tui/src/main.rs",
+            "crates/tui/src/other.rs",
+            "docs/guide.md",
+            "src/main.rs",
+        ] {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, "").expect("write");
+        }
+
+        let limited: Vec<String> =
+            collect_workspace_candidates(root, 4096, Duration::from_secs(5), Some(3));
+        let apps: Vec<&String> = limited
+            .iter()
+            .filter(|path| path.starts_with("apps/big/"))
+            .collect();
+        assert_eq!(
+            apps.len(),
+            3,
+            "a flat bucket must be capped at the quota: {apps:?}"
+        );
+        assert!(
+            limited.contains(&"crates/tui/src/tui.rs".to_owned()),
+            "other buckets must still be collected: {limited:?}"
+        );
+        assert!(limited.contains(&"docs/guide.md".to_owned()));
+        assert!(limited.contains(&"src/main.rs".to_owned()));
+
+        // Without a quota the same walk collects every file.
+        let unlimited: Vec<String> =
+            collect_workspace_candidates(root, 4096, Duration::from_secs(5), None);
+        assert_eq!(
+            unlimited
+                .iter()
+                .filter(|path| path.starts_with("apps/big/"))
+                .count(),
+            60
+        );
     }
 }

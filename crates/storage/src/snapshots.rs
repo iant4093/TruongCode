@@ -271,7 +271,7 @@ impl Inner {
         }
 
         self.ensure_git_dir()?;
-        self.run_git(&["add", "-A"])?;
+        self.stage_snapshot_paths(&files)?;
         let tree_output = self.run_git(&["write-tree"])?;
         let git_tree_oid = String::from_utf8_lossy(&tree_output).trim().to_owned();
         if git_tree_oid.is_empty() {
@@ -291,6 +291,69 @@ impl Inner {
         let connection = self.open_database()?;
         insert_snapshot(&connection, &record)?;
         Ok(record)
+    }
+
+    /// Stage the workspace state for one snapshot.
+    ///
+    /// The **first** snapshot of a workspace seeds the hidden repository's
+    /// index with a full `git add -A`, so its tree contains every non-ignored
+    /// file and later restores of that snapshot see the whole workspace.
+    ///
+    /// Every later snapshot only restages the paths passed to
+    /// [`SnapshotManager::snapshot`] (plus tracked paths that have since
+    /// disappeared, so deletions are captured). The index persists between
+    /// snapshots, so untouched files stay in later trees with their seeded
+    /// content and `write-tree` stays O(touched paths) instead of O(workspace).
+    /// Callers snapshot *before* mutating, so affected files normally exist;
+    /// a missing untracked path is a not-yet-created target and there is
+    /// nothing to stage for it yet.
+    ///
+    /// `--literal-pathspecs` keeps file names containing glob characters
+    /// (`*`, `?`, `[`) from being interpreted as pathspec patterns.
+    fn stage_snapshot_paths(&self, files: &[String]) -> Result<(), SnapshotError> {
+        let index_seeded = self.git_dir.join("index").is_file();
+        if !index_seeded || files.is_empty() {
+            self.run_git(&["add", "-A"])?;
+            return Ok(());
+        }
+
+        let mut stageable: Vec<String> = Vec::new();
+        let mut missing: Vec<&str> = Vec::new();
+        for relative in files {
+            if self
+                .workspace_root
+                .join(relative)
+                .symlink_metadata()
+                .is_ok()
+            {
+                stageable.push(relative.clone());
+            } else {
+                missing.push(relative.as_str());
+            }
+        }
+        // A missing path that is still tracked was deleted: stage the removal.
+        // `git ls-files` stays silent (and succeeds) when nothing matches, so
+        // not-yet-created targets are skipped without an error.
+        if !missing.is_empty() {
+            let mut args: Vec<&str> = vec!["ls-files", "-z", "--"];
+            args.extend(missing.iter().copied());
+            let output = self.run_git(&args)?;
+            for entry in output.split(|byte| *byte == 0) {
+                let Ok(tracked) = std::str::from_utf8(entry) else {
+                    continue;
+                };
+                if missing.contains(&tracked) {
+                    stageable.push(tracked.to_owned());
+                }
+            }
+        }
+        if stageable.is_empty() {
+            return Ok(());
+        }
+        let mut args: Vec<&str> = vec!["--literal-pathspecs", "add", "-A", "--"];
+        args.extend(stageable.iter().map(String::as_str));
+        self.run_git(&args)?;
+        Ok(())
     }
 
     fn restore_blocking(&self, snapshot_id: Uuid) -> Result<(), SnapshotError> {
@@ -608,6 +671,13 @@ impl Inner {
             .map_err(|error| {
                 SnapshotError::Storage(format!("enable sqlite foreign keys: {error}"))
             })?;
+        // Best-effort WAL: the snapshot connection shares the database with the
+        // repository (which enables WAL centrally). In-memory, temporary or
+        // read-only databases keep their existing journal mode and the open
+        // still succeeds. NORMAL drops the per-commit fsyncs that made short
+        // snapshot writes ~4x slower on the rollback journal.
+        let _ = connection.execute_batch("PRAGMA journal_mode = WAL;");
+        let _ = connection.execute_batch("PRAGMA synchronous = NORMAL;");
         migrate_database(&connection)?;
         Ok(connection)
     }
