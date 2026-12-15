@@ -116,17 +116,37 @@ pub const MODEL_PROMPT_RULES: &[ModelPromptRule] = &[
 pub fn optimize_system_prompt(base: &str, model_id: &str) -> String {
     let model_id = model_id.to_lowercase();
     let mut prompt = base.to_owned();
+    let mut normalized = false;
     for rule in MODEL_PROMPT_RULES {
         if !model_id.contains(rule.model_id_contains) {
             continue;
+        }
+        if !normalized {
+            // Windows checkouts / hand-edited prompts may contain CRLF. Normalize
+            // only once a model rule matches, so non-Muse prompts stay
+            // byte-for-byte unchanged as documented.
+            prompt = normalize_newlines(&prompt);
+            normalized = true;
         }
         prompt = combine_prompt(&prompt, rule.addendum, rule.mode);
     }
     prompt
 }
 
+/// Normalize CRLF/CR line endings to LF for prompt composition.
+fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 /// Apply `addendum` to `base` using the requested combine mode.
 fn combine_prompt(base: &str, addendum: &str, mode: PromptCombineMode) -> String {
+    let normalized_addendum;
+    let addendum = if addendum.contains('\r') {
+        normalized_addendum = normalize_newlines(addendum);
+        normalized_addendum.as_str()
+    } else {
+        addendum
+    };
     let addendum = addendum.trim();
     if addendum.is_empty() {
         return base.to_owned();
@@ -384,6 +404,22 @@ mod tests {
         assert!(
             ember_position < harness_position,
             "the missing Ember addendum still goes after the first line"
+        );
+    }
+
+    #[test]
+    fn crlf_prompts_are_normalized_before_combining() {
+        let base = "Opening line.\r\n\r\n# Harness\r\n- Rule.\r\n";
+        let out = optimize_system_prompt(base, "muse-ember-1.1");
+        assert!(!out.contains('\r'), "CRLF must normalize to LF: {out:?}");
+        assert!(out.starts_with("Opening line.\n\n# Behavior - Scope"));
+        assert!(out.contains("\n# Harness\n- Rule."));
+        // Non-Muse prompts remain byte-for-byte unchanged.
+        assert_eq!(optimize_system_prompt(base, "claude-sonnet-4-5"), base);
+        let addendum = "  # Addendum\r\n- Rule.\r\n";
+        assert_eq!(
+            combine_prompt("Base", addendum, PromptCombineMode::Append),
+            "Base\n\n# Addendum\n- Rule."
         );
     }
 

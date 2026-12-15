@@ -1,0 +1,4 @@
+# Prompt and documentation assets are read at compile time; keep them LF on every
+# platform so model-aware prompt composition and its tests are byte-identical.
+*.md text eol=lf
+*.toml text eol=lf

@@ -529,10 +529,9 @@ fn collect_workspace_candidates(
     if budget == 0 {
         return Vec::new();
     }
-    let deadline = Instant::now() + time_budget;
     match bucket_quota {
-        Some(quota) => collect_bucketed_candidates(root, budget, quota, deadline),
-        None => collect_flat_candidates(root, budget, deadline),
+        Some(quota) => collect_bucketed_candidates(root, budget, quota, time_budget),
+        None => collect_flat_candidates(root, budget, time_budget),
     }
 }
 
@@ -575,7 +574,7 @@ fn collect_bucketed_candidates(
     root: &Path,
     budget: usize,
     quota: usize,
-    deadline: Instant,
+    time_budget: Duration,
 ) -> Vec<String> {
     let (mut root_files, dirs) = walk_top_level(root);
     root_files.sort();
@@ -591,47 +590,54 @@ fn collect_bucketed_candidates(
                 let collected = &collected;
                 let total = &total;
                 let next_dir = &next_dir;
-                scope.spawn(move || loop {
-                    let index = next_dir.fetch_add(1, Ordering::Relaxed);
-                    let Some(dir) = dirs.get(index) else {
-                        break;
-                    };
-                    if total.load(Ordering::Relaxed) >= budget || Instant::now() >= deadline {
-                        break;
-                    }
-                    let mut buckets: HashMap<String, Vec<String>> = HashMap::new();
-                    let builder = workspace_walk_builder(dir);
-                    for entry in builder.build() {
-                        if Instant::now() >= deadline || total.load(Ordering::Relaxed) >= budget {
+                scope.spawn(move || {
+                    // Start the budget when this worker actually runs. Starting
+                    // it before thread scheduling let slow/loaded CI runners
+                    // expire the budget before reading even a tiny workspace.
+                    let deadline = Instant::now() + time_budget;
+                    loop {
+                        let index = next_dir.fetch_add(1, Ordering::Relaxed);
+                        let Some(dir) = dirs.get(index) else {
+                            break;
+                        };
+                        if total.load(Ordering::Relaxed) >= budget || Instant::now() >= deadline {
                             break;
                         }
-                        let entry = match entry {
-                            Ok(entry) => entry,
-                            Err(error) => {
-                                tracing::debug!(
-                                    %error,
-                                    "skipping workspace entry for @file completion"
-                                );
+                        let mut buckets: HashMap<String, Vec<String>> = HashMap::new();
+                        let builder = workspace_walk_builder(dir);
+                        for entry in builder.build() {
+                            if Instant::now() >= deadline || total.load(Ordering::Relaxed) >= budget
+                            {
+                                break;
+                            }
+                            let entry = match entry {
+                                Ok(entry) => entry,
+                                Err(error) => {
+                                    tracing::debug!(
+                                        %error,
+                                        "skipping workspace entry for @file completion"
+                                    );
+                                    continue;
+                                }
+                            };
+                            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
                                 continue;
                             }
-                        };
-                        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                            continue;
+                            let Ok(relative) = entry.path().strip_prefix(root) else {
+                                continue;
+                            };
+                            let normalized = opencode_core::normalize_path(relative);
+                            if normalized.is_empty() {
+                                continue;
+                            }
+                            if quota_insert(&mut buckets, normalized, quota) {
+                                total.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
-                        let Ok(relative) = entry.path().strip_prefix(root) else {
-                            continue;
-                        };
-                        let normalized = opencode_core::normalize_path(relative);
-                        if normalized.is_empty() {
-                            continue;
+                        let merged: Vec<String> = buckets.into_values().flatten().collect();
+                        if let Ok(mut guard) = collected.lock() {
+                            guard.push(merged);
                         }
-                        if quota_insert(&mut buckets, normalized, quota) {
-                            total.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    let merged: Vec<String> = buckets.into_values().flatten().collect();
-                    if let Ok(mut guard) = collected.lock() {
-                        guard.push(merged);
                     }
                 });
             }
@@ -651,7 +657,7 @@ fn collect_bucketed_candidates(
 /// Flat bounded walk used by [`search_workspace_files`]: collect up to `budget`
 /// paths from the whole tree (parallel `ignore` walker) until the budget or
 /// deadline is reached.
-fn collect_flat_candidates(root: &Path, budget: usize, deadline: Instant) -> Vec<String> {
+fn collect_flat_candidates(root: &Path, budget: usize, time_budget: Duration) -> Vec<String> {
     let mut builder = workspace_walk_builder(root);
     builder.threads(workspace_walk_threads());
     let candidates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -661,6 +667,8 @@ fn collect_flat_candidates(root: &Path, budget: usize, deadline: Instant) -> Vec
     builder.build_parallel().run(move || {
         let candidates = Arc::clone(&shared_candidates);
         let stop = Arc::clone(&shared_stop);
+        // Per-worker deadline: see collect_bucketed_candidates.
+        let deadline = Instant::now() + time_budget;
         Box::new(move |entry| {
             if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
                 stop.store(true, Ordering::Relaxed);
