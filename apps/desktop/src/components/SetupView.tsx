@@ -87,9 +87,12 @@ function TechnicalDetails({ startupError }: { startupError: string }) {
 function Footer({
   startupError,
   onOpenSettings,
+  onCancel,
 }: {
   startupError: string;
   onOpenSettings: () => void;
+  /** Present only while re-opening setup from Settings; replaces the settings shortcut. */
+  onCancel?: () => void;
 }) {
   return (
     <div className="onboarding-footer-wrap">
@@ -98,10 +101,17 @@ function Footer({
           <ShieldCheck size={13} aria-hidden="true" />
           Your key stays on this device.
         </span>
-        <button type="button" className="button button-quiet onboarding-settings-link" onClick={onOpenSettings}>
-          <SettingsIcon size={13} aria-hidden="true" />
-          Settings &amp; updates
-        </button>
+        {onCancel ? (
+          <button type="button" className="button button-quiet onboarding-settings-link" onClick={onCancel}>
+            <ArrowLeft size={13} aria-hidden="true" />
+            Cancel setup
+          </button>
+        ) : (
+          <button type="button" className="button button-quiet onboarding-settings-link" onClick={onOpenSettings}>
+            <SettingsIcon size={13} aria-hidden="true" />
+            Settings &amp; updates
+          </button>
+        )}
       </div>
       <TechnicalDetails startupError={startupError} />
     </div>
@@ -113,6 +123,8 @@ export function SetupView({
   onReady,
   onOpenSettings,
   onPickDirectory = pickWorkspaceDirectory,
+  reconfigure = false,
+  onCancel,
 }: {
   /** The last `bootstrap()` error; shown only in collapsed technical details. */
   startupError: string;
@@ -120,6 +132,10 @@ export function SetupView({
   onReady: (snapshot: WorkspaceSnapshot) => void;
   onOpenSettings: () => void;
   onPickDirectory?: () => Promise<string | null>;
+  /** Re-opened from Settings while the workbench is already running. */
+  reconfigure?: boolean;
+  /** Return to Settings while reconfiguring. */
+  onCancel?: () => void;
 }) {
   const [attempt, setAttempt] = useState(0);
   const [info, setInfo] = useState<SetupInfo | null>(null);
@@ -367,10 +383,14 @@ export function SetupView({
     return (
       <div className="onboarding-view">
         <header className="onboarding-head">
-          <span className="onboarding-eyebrow">{PROVIDER_STEP_EYEBROW}</span>
-          <h2>Welcome to TruongCode</h2>
+          <span className="onboarding-eyebrow">
+            {reconfigure ? 'MODEL & PROVIDER · STEP 1 OF 2' : PROVIDER_STEP_EYEBROW}
+          </span>
+          <h2>{reconfigure ? 'Update your provider' : 'Welcome to TruongCode'}</h2>
           <p className="onboarding-subtitle">
-            Pick a provider and paste a key — we&apos;ll handle the config.
+            {reconfigure
+              ? 'Switch providers, rotate a key, or pick a different default model.'
+              : "Pick a provider and paste a key — we'll handle the config."}
           </p>
         </header>
 
@@ -431,10 +451,14 @@ export function SetupView({
         </div>
 
         <p className="muted onboarding-note">
-          One key, one model, one folder. You can change any of it later in Settings.
+          One key, one model, one folder. Everything stays local to this device.
         </p>
 
-        <Footer startupError={startupError} onOpenSettings={onOpenSettings} />
+        <Footer
+          startupError={startupError}
+          onOpenSettings={onOpenSettings}
+          onCancel={onCancel}
+        />
       </div>
     );
   }
@@ -472,7 +496,9 @@ export function SetupView({
       </button>
 
       <header className="onboarding-head onboarding-connect-head">
-        <span className="onboarding-eyebrow">{CONNECT_STEP_EYEBROW}</span>
+        <span className="onboarding-eyebrow">
+          {reconfigure ? 'MODEL & PROVIDER · STEP 2 OF 2' : CONNECT_STEP_EYEBROW}
+        </span>
         <div className="onboarding-title-row">
           <ProviderMark providerId={selected.id} small />
           <h2 id="onboarding-connect-heading" ref={headingRef} tabIndex={-1}>
@@ -704,7 +730,7 @@ export function SetupView({
 
           <div className="onboarding-actions">
             <span className="muted onboarding-actions-note">
-              You can change these later in Settings.
+              You can switch models any time from the workbench header.
             </span>
             <button
               type="submit"
@@ -723,7 +749,11 @@ export function SetupView({
         </div>
       </form>
 
-      <Footer startupError={startupError} onOpenSettings={onOpenSettings} />
+      <Footer
+        startupError={startupError}
+        onOpenSettings={onOpenSettings}
+        onCancel={onCancel}
+      />
     </div>
   );
 }

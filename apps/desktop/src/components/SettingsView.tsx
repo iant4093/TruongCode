@@ -1,7 +1,8 @@
 // Settings view: template `.settings-view` with the Updates card (signed
-// GitHub Releases) and a Workspace card. Reachable in loading/setup/ready so
-// updates can be checked before the runtime is ready.
-import { ArrowLeft, FolderOpen } from 'lucide-react';
+// GitHub Releases), a Workspace card and a Model & provider entry that reopens
+// the guided setup. Reachable in loading/setup/ready so updates can be checked
+// before the runtime is ready.
+import { ArrowLeft, FolderOpen, KeyRound } from 'lucide-react';
 import type { WorkbenchState } from '../lib/workbench';
 import type { UpdateState } from '../lib/update';
 import { isUpdateInFlight, versionLabel } from '../lib/update';
@@ -20,6 +21,7 @@ export function SettingsView({
   onCancelInstall,
   onConfirmInstall,
   onOpenWorkspace,
+  onOpenSetup,
   onBack,
 }: {
   appVersion: string | null;
@@ -31,6 +33,7 @@ export function SettingsView({
   onCancelInstall: () => void;
   onConfirmInstall: () => void;
   onOpenWorkspace: () => void;
+  onOpenSetup: () => void;
   onBack: () => void;
 }) {
   const current = versionLabel(appVersion);
@@ -38,6 +41,16 @@ export function SettingsView({
   const runtimeTone = phase === 'ready' ? 'ok' : phase === 'setup' ? 'warn' : 'muted';
   const runtimeLabel =
     phase === 'ready' ? 'Connected' : phase === 'setup' ? 'Get started' : 'Starting…';
+  const activeModel = board.models.find((model) => model.id === board.modelId) ?? null;
+  const providerLabel =
+    activeModel === null
+      ? null
+      : activeModel.provider === 'anthropic'
+        ? 'Anthropic'
+        : activeModel.provider === 'openai'
+          ? 'OpenAI'
+          : activeModel.provider;
+  const canChangeSetup = phase === 'ready' && !board.busy && !inFlight;
 
   return (
     <div className="settings-view">
@@ -121,6 +134,52 @@ export function SettingsView({
               <span className="muted">
                 Connect a provider in the workbench to start a session; updates stay available
                 here.
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <SectionTitle>Model &amp; provider</SectionTitle>
+      <div className="card">
+        <div className="card-body stack-md">
+          <div className="row-between">
+            <div>
+              <div className="settings-card-title">Provider, API key and default model</div>
+              <div className="muted settings-card-description">
+                Connect a different provider, rotate your API key, or choose another default
+                model.
+              </div>
+            </div>
+            <button
+              type="button"
+              className="button"
+              onClick={onOpenSetup}
+              disabled={!canChangeSetup}
+              title={
+                phase !== 'ready'
+                  ? 'Finish first-run setup before changing the provider'
+                  : board.busy
+                    ? 'Cancel or finish the active turn before changing setup'
+                    : inFlight
+                      ? 'An update is installing — the app will relaunch when it finishes'
+                      : 'Open guided setup to change provider, API key or default model'
+              }
+            >
+              <KeyRound size={14} aria-hidden="true" />
+              Change setup
+            </button>
+          </div>
+          <div className="row row-wrap settings-meta">
+            {providerLabel !== null && <Badge>{providerLabel}</Badge>}
+            {board.modelId ? (
+              <Badge title={board.modelId}>{shortModelName(board.modelId)}</Badge>
+            ) : (
+              <Badge tone="warn">No model configured</Badge>
+            )}
+            {canChangeSetup && (
+              <span className="muted">
+                The same guided flow can switch provider, key, model and workspace at any time.
               </span>
             )}
           </div>

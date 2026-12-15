@@ -127,6 +127,8 @@ interface AppState {
   view: AppView;
   board: WorkbenchState;
   startupError: string;
+  /** Re-opened onboarding from Settings while the runtime is already ready. */
+  setupReconfigure: boolean;
   draft: string;
   focusSignal: number;
   inspectorOpen: boolean;
@@ -177,6 +179,7 @@ function initialAppState(): AppState {
     view: 'workbench',
     board: initialState(),
     startupError: '',
+    setupReconfigure: false,
     draft: '',
     focusSignal: 0,
     inspectorOpen: !narrow,
@@ -399,6 +402,7 @@ export function App() {
   // returned the ready snapshot, so switch straight to the workbench without a
   // restart (the agent-event listener registered at mount keeps running).
   function handleSetupReady(snapshot: WorkspaceSnapshot) {
+    const reconfigured = ref.current.setupReconfigure;
     lastResyncAtRef.current = Date.now();
     lastTurnCountRef.current = 0;
     lastSessionKeyRef.current = null;
@@ -407,13 +411,17 @@ export function App() {
       board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
       startupError: '',
       phase: 'ready',
+      setupReconfigure: false,
       view: 'workbench',
       inspectorOpen: !s.narrow,
       followLatest: true,
       showJump: false,
       focusSignal: s.focusSignal + 1,
     }));
-    pushToast('success', "You're all set — start a thread.");
+    pushToast(
+      'success',
+      reconfigured ? 'Setup saved — your new model is active.' : "You're all set — start a thread.",
+    );
   }
 
   // --- Commands ------------------------------------------------------------
@@ -845,7 +853,7 @@ export function App() {
   // --- View switching ------------------------------------------------------
   function handleOpenSettings() {
     if (isUpdateInFlight(ref.current.update.phase)) return;
-    update((s) => ({ ...s, view: 'settings' }));
+    update((s) => ({ ...s, view: 'settings', setupReconfigure: false }));
   }
 
   function handleOpenWorkbench() {
@@ -853,8 +861,41 @@ export function App() {
     update((s) => ({
       ...s,
       view: 'workbench',
+      setupReconfigure: false,
       followLatest: true,
       showJump: false,
+    }));
+  }
+
+  // Re-open guided setup from Settings while the runtime is already running:
+  // switch provider, rotate an API key or choose another default model.
+  function openSetupFromSettings() {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.setupReconfigure ||
+      cur.board.busy ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    update((s) => ({
+      ...s,
+      view: 'workbench',
+      setupReconfigure: true,
+      inspectorOpen: false,
+      followLatest: true,
+      showJump: false,
+    }));
+  }
+
+  function cancelSetupReconfigure() {
+    update((s) => ({
+      ...s,
+      setupReconfigure: false,
+      view: 'settings',
+      focusSignal: s.focusSignal + 1,
     }));
   }
 
@@ -931,6 +972,8 @@ export function App() {
   const runBadge: { label: string; tone: 'muted' | 'warn' | 'info' | 'ok'; spinning: boolean } =
     state.phase === 'loading'
       ? { label: 'Starting', tone: 'muted', spinning: true }
+      : state.setupReconfigure
+        ? { label: 'Setup', tone: 'warn', spinning: false }
       : state.phase === 'setup'
         ? { label: 'Get started', tone: 'info', spinning: false }
         : board.cancelling
@@ -1209,6 +1252,8 @@ export function App() {
         onReady={handleSetupReady}
         onOpenSettings={handleOpenSettings}
         onPickDirectory={pickWorkspaceDirectory}
+        reconfigure={state.setupReconfigure}
+        onCancel={state.setupReconfigure ? cancelSetupReconfigure : undefined}
       />
     </div>
   );
@@ -1225,6 +1270,7 @@ export function App() {
         onCancelInstall={handleCancelInstall}
         onConfirmInstall={() => void handleConfirmInstall()}
         onOpenWorkspace={openWorkspaceDialog}
+        onOpenSetup={openSetupFromSettings}
         onBack={handleOpenWorkbench}
       />
     </div>
@@ -1391,7 +1437,9 @@ export function App() {
   );
 
   const body =
-    state.view === 'settings'
+    state.setupReconfigure
+      ? setupView
+      : state.view === 'settings'
       ? settingsView
       : state.phase === 'loading'
         ? loadingView
@@ -1408,7 +1456,7 @@ export function App() {
           board={board}
           pendingSessionId={state.pendingSessionId}
           resyncing={state.resyncing}
-          locked={updateBusy}
+          locked={updateBusy || state.setupReconfigure}
           appVersion={state.appVersion}
           onNewSession={() => void handleNewSession()}
           onSelectSession={(sessionId) => void handleSelectSession(sessionId)}
