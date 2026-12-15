@@ -39,7 +39,7 @@
 //! held for short bookkeeping sections, and the rebuild/shutdown waits happen
 //! after it has been released.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -63,8 +63,9 @@ use uuid::Uuid;
 
 use crate::bridge::{spawn_event_bridge, BridgeHandle, EventSink};
 use crate::dto::{
-    project_name, ComposerCommand, ComposerMenu, MessageDto, ModelDto, ProjectDto,
-    SendPromptResult, SessionDetail, SessionDto, UndoResult, WorkspaceSnapshot,
+    project_name, ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto, MessageDto,
+    ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto, UndoResult,
+    WorkspaceSnapshot,
 };
 use crate::setup::{
     apply_onboarding_config, build_setup_info, persist_default_model, read_global_config,
@@ -83,6 +84,9 @@ pub const WORKSPACE_ENV_VAR: &str = "TRUONGCODE_WORKSPACE";
 /// Upper bound on waiting for a cancelled turn to finish during a runtime
 /// rebuild or shutdown. A turn that does not wind down in time is aborted.
 const TURN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum number of recent top-level sessions returned by `home_overview`.
+pub const HOME_SESSION_LIMIT: usize = 200;
 
 /// Options used to build (and rebuild) the in-process runtime.
 ///
@@ -423,6 +427,74 @@ impl AppRuntime {
         workspace_projects(&runtime)
     }
 
+    /// Home overview: the used-project list plus recent top-level sessions
+    /// across every listed project, newest first (capped at
+    /// [`HOME_SESSION_LIMIT`]).
+    ///
+    /// `projects` reuses the exact `list_projects` grouping/order (current
+    /// pinned first, stale directories excluded, top-level session counts).
+    /// `sessions` only includes sessions that belong to a listed project, so
+    /// every row can actually be opened from Home / Search.
+    pub async fn home_overview(&self) -> Result<HomeOverview, String> {
+        let runtime = self.require_runtime().await?;
+        home_overview_for(&runtime)
+    }
+
+    /// Open a session from any workspace and make it active.
+    ///
+    /// The frontend uses this from Home / global Search: when the session
+    /// belongs to another project the runtime is rebuilt for that project
+    /// (keeping the current model when the catalog resolves it, otherwise the
+    /// project's configured default), then the session is loaded exactly like
+    /// `load_session`. Returns the ready [`WorkspaceSnapshot`] so the caller can
+    /// replace workspace, sessions, models and transcript in one step.
+    pub async fn open_session_anywhere(
+        &self,
+        session_id: &str,
+    ) -> Result<WorkspaceSnapshot, String> {
+        let id = parse_session_id(session_id)?;
+        self.begin_transition().await?;
+        let result: Result<(), String> = async {
+            let workspace_key = {
+                let runtime = self.require_runtime().await?;
+                let session = runtime
+                    .repository
+                    .get_session(id)
+                    .map_err(|error| format!("failed to load session `{id}`: {error}"))?
+                    .ok_or_else(|| format!("session `{id}` was not found"))?;
+                session.workspace_path
+            };
+            let current_key = self.require_runtime().await?.workspace_key.clone();
+            if workspace_key != current_key {
+                let workspace = PathBuf::from(&workspace_key);
+                if !workspace.is_dir() {
+                    return Err(format!(
+                        "cannot open workspace `{workspace_key}`: the directory no longer exists"
+                    ));
+                }
+                let (mode, preferred) = {
+                    let state = self.inner.lock().await;
+                    (
+                        state.mode,
+                        state
+                            .runtime
+                            .as_ref()
+                            .map(|runtime| runtime.model.id.clone())
+                            .or_else(|| self.options.model.clone()),
+                    )
+                };
+                let runtime = self.build_preferred(&workspace, preferred, mode).await?;
+                self.install_runtime(runtime).await?;
+            }
+            self.activate_session(id).await?;
+            Ok(())
+        }
+        .await;
+        self.end_transition().await;
+        result?;
+        self.snapshot().await
+    }
+
     /// Models in the loaded catalog.
     pub async fn list_models(&self) -> Result<Vec<ModelDto>, String> {
         let runtime = self.require_runtime().await?;
@@ -475,80 +547,84 @@ impl AppRuntime {
     /// model is no longer in the catalog the current model is kept and the
     /// returned `model_id` reports the effective one.
     pub async fn load_session(&self, session_id: &str) -> Result<SessionDetail, String> {
-        let id = Uuid::parse_str(session_id.trim())
-            .map_err(|error| format!("invalid session id `{session_id}`: {error}"))?;
+        let id = parse_session_id(session_id)?;
         self.begin_transition().await?;
-        let result = async {
-            let mut runtime = self.require_runtime().await?;
-            let session = runtime
-                .repository
-                .get_session(id)
-                .map_err(|error| format!("failed to load session `{id}`: {error}"))?
-                .ok_or_else(|| format!("session `{id}` was not found"))?;
-            if session.workspace_path != runtime.workspace_key {
-                return Err(format!(
-                    "session `{id}` belongs to a different workspace (`{}`)",
-                    session.workspace_path
-                ));
-            }
-            let messages = runtime
-                .repository
-                .load_messages(id)
-                .map_err(|error| format!("failed to load messages for session `{id}`: {error}"))?;
-
-            if session.model_id != runtime.model.id
-                && runtime.loaded.catalog.model(&session.model_id).is_some()
-            {
-                let new_runtime = build_runtime(
-                    &self.options,
-                    &runtime.workspace_root,
-                    Some(session.model_id.clone()),
-                    session.mode,
-                )
-                .await
-                .map_err(|error| {
-                    format!(
-                        "failed to switch to the session model `{}`: {error}",
-                        session.model_id
-                    )
-                })?;
-                let (new_runtime, new_bridge) = self.adopt_runtime(new_runtime);
-                let (old_runtime, old_bridge) = {
-                    let mut state = self.inner.lock().await;
-                    // Shutdown may have raced with the rebuild: never install
-                    // a runtime after `shutdown` already took ownership.
-                    if state.retired {
-                        drop(state);
-                        retire_runtime(Some(new_bridge), Some(new_runtime)).await;
-                        return Err("the TruongCode runtime has been shut down".to_owned());
-                    }
-                    (
-                        state.runtime.replace(Arc::clone(&new_runtime)),
-                        state.bridge.replace(new_bridge),
-                    )
-                };
-                retire_runtime(old_bridge, old_runtime).await;
-                runtime = new_runtime;
-            }
-
-            let runner = runtime.runner_for(&session);
-            {
-                let mut state = self.inner.lock().await;
-                state.session = Some(session.clone());
-                state.runner = Some(Arc::new(runner));
-                state.mode = session.mode;
-                state.busy = false;
-            }
-            Ok(SessionDetail {
-                session: SessionDto::from(&session),
-                messages: messages.iter().map(MessageDto::from).collect(),
-                model_id: runtime.model.id.clone(),
-                mode: session.mode,
-            })
-        }
-        .await;
+        let result = self.activate_session(id).await;
         self.end_transition().await;
         result
+    }
+
+    /// Shared body of `load_session` / `open_session_anywhere`: activate one
+    /// session in the *current* runtime. The caller must hold the transition
+    /// flag. Rebuilds the runtime for the session's recorded model when the
+    /// catalog still resolves it, then installs its runner and transcript.
+    async fn activate_session(&self, id: Uuid) -> Result<SessionDetail, String> {
+        let mut runtime = self.require_runtime().await?;
+        let session = runtime
+            .repository
+            .get_session(id)
+            .map_err(|error| format!("failed to load session `{id}`: {error}"))?
+            .ok_or_else(|| format!("session `{id}` was not found"))?;
+        if session.workspace_path != runtime.workspace_key {
+            return Err(format!(
+                "session `{id}` belongs to a different workspace (`{}`)",
+                session.workspace_path
+            ));
+        }
+        let messages = runtime
+            .repository
+            .load_messages(id)
+            .map_err(|error| format!("failed to load messages for session `{id}`: {error}"))?;
+
+        if session.model_id != runtime.model.id
+            && runtime.loaded.catalog.model(&session.model_id).is_some()
+        {
+            let new_runtime = build_runtime(
+                &self.options,
+                &runtime.workspace_root,
+                Some(session.model_id.clone()),
+                session.mode,
+            )
+            .await
+            .map_err(|error| {
+                format!(
+                    "failed to switch to the session model `{}`: {error}",
+                    session.model_id
+                )
+            })?;
+            let (new_runtime, new_bridge) = self.adopt_runtime(new_runtime);
+            let (old_runtime, old_bridge) = {
+                let mut state = self.inner.lock().await;
+                // Shutdown may have raced with the rebuild: never install
+                // a runtime after `shutdown` already took ownership.
+                if state.retired {
+                    drop(state);
+                    retire_runtime(Some(new_bridge), Some(new_runtime)).await;
+                    return Err("the TruongCode runtime has been shut down".to_owned());
+                }
+                (
+                    state.runtime.replace(Arc::clone(&new_runtime)),
+                    state.bridge.replace(new_bridge),
+                )
+            };
+            retire_runtime(old_bridge, old_runtime).await;
+            runtime = new_runtime;
+        }
+
+        let runner = runtime.runner_for(&session);
+        {
+            let mut state = self.inner.lock().await;
+            state.session = Some(session.clone());
+            state.runner = Some(Arc::new(runner));
+            state.mode = session.mode;
+            state.busy = false;
+        }
+        Ok(SessionDetail {
+            session: SessionDto::from(&session),
+            messages: messages.iter().map(MessageDto::from).collect(),
+            model_id: runtime.model.id.clone(),
+            mode: session.mode,
+        })
     }
 
     /// Rebuild the runtime for another catalog model, keeping the workspace,
@@ -1244,6 +1320,49 @@ fn workspace_sessions(runtime: &Runtime) -> Result<Vec<SessionDto>, String> {
         .list_sessions_for_workspace(&runtime.workspace_key, None)
         .map_err(|error| format!("failed to list sessions: {error}"))?;
     Ok(sessions.iter().map(SessionDto::from).collect())
+}
+
+/// Parse a session id argument or return the clean, user-facing error.
+fn parse_session_id(session_id: &str) -> Result<Uuid, String> {
+    Uuid::parse_str(session_id.trim())
+        .map_err(|error| format!("invalid session id `{session_id}`: {error}"))
+}
+
+/// Build the Home overview for `runtime`: projects from the same grouping as
+/// `list_projects`, plus the newest top-level sessions across every listed
+/// project (stale workspaces excluded, current included, capped at
+/// [`HOME_SESSION_LIMIT`]).
+fn home_overview_for(runtime: &Runtime) -> Result<HomeOverview, String> {
+    let sessions = runtime
+        .repository
+        .list_sessions()
+        .map_err(|error| format!("failed to list sessions: {error}"))?;
+    let current = runtime.workspace_key.as_str();
+    let projects = projects_from_sessions(&sessions, current);
+    let visible: BTreeSet<&str> = projects
+        .iter()
+        .map(|project| project.path.as_str())
+        .collect();
+    let mut recent: Vec<HomeSessionDto> = sessions
+        .iter()
+        .filter(|session| {
+            session.parent_id.is_none() && visible.contains(session.workspace_path.as_str())
+        })
+        .map(HomeSessionDto::from)
+        .collect();
+    recent.sort_by(|left, right| {
+        right
+            .updated_at
+            .cmp(&left.updated_at)
+            .then_with(|| right.created_at.cmp(&left.created_at))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    recent.truncate(HOME_SESSION_LIMIT);
+    Ok(HomeOverview {
+        workspace_path: runtime.workspace_key.clone(),
+        projects,
+        sessions: recent,
+    })
 }
 
 /// Group persisted sessions into recent-project entries for the active

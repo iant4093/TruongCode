@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionDto } from '../contract';
 import {
+  adjacentSessionId,
   filterSessionRows,
   layoutSessions,
   sessionTitle,
@@ -183,5 +184,48 @@ describe('filterSessionRows (session search)', () => {
     const result = filterSessionRows(rows, 'refactor');
     expect(result.map((row) => row.session.id)).toEqual(['parent', 'child-a', 'child-b']);
     expect(rows.map((row) => row.session.id)).toEqual(before);
+  });
+});
+
+describe('adjacentSessionId (Alt+Up / Alt+Down)', () => {
+  const make = (id: string, updatedAt: number, parentId: string | null = null) => ({
+    id,
+    parent_id: parentId,
+    title: id,
+    mode: 'build' as const,
+    model_id: 'muse-ember-1.1',
+    created_at: updatedAt - 10,
+    updated_at: updatedAt,
+  });
+  // Display order newest first: newest, middle, oldest (+ a child of newest).
+  const sessions = [
+    make('oldest', 100),
+    make('middle', 200),
+    make('child', 999, 'newest'),
+    make('newest', 300),
+  ];
+
+  it('moves previous (up) and next (down) through top-level sessions', () => {
+    expect(adjacentSessionId(sessions, 'middle', 'previous')).toBe('newest');
+    expect(adjacentSessionId(sessions, 'middle', 'next')).toBe('oldest');
+    expect(adjacentSessionId(sessions, 'newest', 'next')).toBe('middle');
+    expect(adjacentSessionId(sessions, 'oldest', 'previous')).toBe('middle');
+  });
+
+  it('skips subagent children and returns null at either end (no wrap)', () => {
+    expect(adjacentSessionId(sessions, 'newest', 'previous')).toBeNull();
+    expect(adjacentSessionId(sessions, 'oldest', 'next')).toBeNull();
+    expect(adjacentSessionId(sessions, 'child', 'next')).toBe('newest');
+  });
+
+  it('starts from the newest top-level session when nothing (or a child) is active', () => {
+    expect(adjacentSessionId(sessions, null, 'previous')).toBe('newest');
+    expect(adjacentSessionId(sessions, null, 'next')).toBe('newest');
+    expect(adjacentSessionId(sessions, 'unknown-id', 'previous')).toBe('newest');
+  });
+
+  it('returns null for an empty workspace or one with only children', () => {
+    expect(adjacentSessionId([], 'x', 'next')).toBeNull();
+    expect(adjacentSessionId([make('child', 5, 'missing-parent')], null, 'next')).toBeNull();
   });
 });

@@ -1,0 +1,98 @@
+// Pure helpers for the Home overview and global Search sessions view (T5.1):
+// local-day grouping for recent sessions, newest-first ordering, title search
+// across projects and row labels. No DOM or Tauri access.
+
+import type { HomeSession } from '../contract';
+import { formatRelativeTime } from './format';
+import { workspaceBasename } from './view';
+
+export interface HomeSessionGroup {
+  key: 'today' | 'older';
+  label: string;
+  sessions: HomeSession[];
+}
+
+/** Session display title: the host leaves titles empty until the titler lands. */
+export function homeSessionTitle(session: Pick<HomeSession, 'title'>): string {
+  const title = session.title.trim();
+  return title.length > 0 ? title : 'Untitled';
+}
+
+/** Project display name for a cross-workspace session row. */
+export function homeSessionProject(session: Pick<HomeSession, 'workspace_path'>): string {
+  return workspaceBasename(session.workspace_path);
+}
+
+/** Local midnight (ms) for the day containing `nowMs`. */
+export function startOfLocalDay(nowMs: number): number {
+  const date = new Date(nowMs);
+  date.setHours(0, 0, 0, 0);
+  return date.getTime();
+}
+
+/** Newest first: `updated_at` desc, then `created_at` desc, then id. */
+export function sortHomeSessions(sessions: readonly HomeSession[]): HomeSession[] {
+  return [...sessions].sort((left, right) => {
+    if (right.updated_at !== left.updated_at) {
+      return right.updated_at - left.updated_at;
+    }
+    if (right.created_at !== left.created_at) {
+      return right.created_at - left.created_at;
+    }
+    return left.id.localeCompare(right.id);
+  });
+}
+
+/**
+ * Group recent top-level sessions into OpenCode-style `Today` / `Older`
+ * buckets, each capped at `perGroupLimit` (default 8). Only top-level rows
+ * (`parent_id === null`) are included; groups are always returned in order,
+ * possibly empty, so the view can decide whether to render a heading.
+ */
+export function groupSessionRecents(
+  sessions: readonly HomeSession[],
+  nowMs: number = Date.now(),
+  perGroupLimit: number = 8,
+): HomeSessionGroup[] {
+  const limit = Math.max(0, Math.trunc(perGroupLimit));
+  const dayStart = startOfLocalDay(nowMs);
+  const topLevel = sortHomeSessions(sessions.filter((session) => session.parent_id === null));
+  const today: HomeSession[] = [];
+  const older: HomeSession[] = [];
+  for (const session of topLevel) {
+    if (session.updated_at >= dayStart) {
+      if (today.length < limit) today.push(session);
+    } else if (older.length < limit) {
+      older.push(session);
+    }
+  }
+  return [
+    { key: 'today', label: 'Today', sessions: today },
+    { key: 'older', label: 'Older', sessions: older },
+  ];
+}
+
+/**
+ * Global title search across every project: trimmed, case-insensitive title
+ * substring match, newest first. An empty query returns every session in
+ * newest-first order (the Search view shows that as its recent list).
+ */
+export function searchHomeSessions(
+  sessions: readonly HomeSession[],
+  query: string,
+): HomeSession[] {
+  const needle = query.trim().toLowerCase();
+  const sorted = sortHomeSessions(sessions);
+  if (needle.length === 0) {
+    return sorted;
+  }
+  return sorted.filter((session) => homeSessionTitle(session).toLowerCase().includes(needle));
+}
+
+/** `project · 5m ago` row meta for Home/Search session rows. */
+export function homeSessionMeta(
+  session: Pick<HomeSession, 'workspace_path' | 'updated_at'>,
+  nowMs: number = Date.now(),
+): string {
+  return `${homeSessionProject(session)} · ${formatRelativeTime(session.updated_at, nowMs)}`;
+}

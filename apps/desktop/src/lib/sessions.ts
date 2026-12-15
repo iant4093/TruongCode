@@ -56,6 +56,36 @@ export function layoutSessions(sessions: readonly SessionDto[]): SessionRow[] {
   return rows;
 }
 
+/**
+ * Adjacent top-level session in display order (newest first) for the
+ * `Alt+Up` / `Alt+Down` previous/next shortcuts.
+ *
+ * `previous` moves up the rail (towards newer threads), `next` moves down.
+ * Subagent children are skipped (they are opened from their parent's thread);
+ * a missing active session falls back to the newest top-level thread, and
+ * moving past either end returns `null` (no wrap-around).
+ */
+export function adjacentSessionId(
+  sessions: readonly SessionDto[],
+  activeId: string | null,
+  direction: 'previous' | 'next',
+): string | null {
+  const topLevel = sortSessionsNewestFirst(sessions).filter(
+    (session) => session.parent_id === null,
+  );
+  if (topLevel.length === 0) {
+    return null;
+  }
+  const index = activeId === null ? -1 : topLevel.findIndex((session) => session.id === activeId);
+  if (index < 0) {
+    return topLevel[0]?.id ?? null;
+  }
+  const nextIndex = direction === 'previous' ? index - 1 : index + 1;
+  return nextIndex >= 0 && nextIndex < topLevel.length
+    ? (topLevel[nextIndex]?.id ?? null)
+    : null;
+}
+
 /** Display title: backend leaves it empty until the detached titler lands. */
 export function sessionTitle(session: Pick<SessionDto, 'title'> | null | undefined): string {
   const title = session?.title?.trim();

@@ -1607,6 +1607,309 @@ async fn list_projects_groups_sessions_with_counts_order_current_and_stale_exclu
 }
 
 // ---------------------------------------------------------------------------
+// Home overview + cross-workspace session opening (T5.1)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn home_overview_lists_projects_and_recent_top_level_sessions_across_workspaces() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    // Workspace A (startup): two top-level sessions.
+    let a_first = runtime.new_session().await.expect("A1");
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let a_second = runtime.new_session().await.expect("A2");
+    let a_key = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap A")
+        .workspace_path;
+
+    // A subagent child in A (newer than A2, must never appear in the overview).
+    let db_path = fixture
+        .paths
+        .data_dir
+        .join(opencode_tui::runtime::DB_FILENAME);
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("open repo");
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    repository
+        .create_session(
+            &opencode_storage::repository::NewSession::new(a_key.as_str(), TEST_MODEL)
+                .with_parent_id(a_first.session.id),
+        )
+        .expect("child in A");
+
+    // Workspace B gets one top-level session; it is the active project.
+    let workspace_b = fixture.add_workspace("workspace-b");
+    let b_key = runtime
+        .open_workspace(&workspace_b.to_string_lossy())
+        .await
+        .expect("open B")
+        .workspace_path;
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let b_first = runtime.new_session().await.expect("B1");
+
+    // Stale workspace: a session exists, the directory is gone → excluded.
+    let workspace_stale = fixture.add_workspace("workspace-stale");
+    let stale_key = opencode_core::normalize_path(
+        &opencode_tui::runtime::canonicalize_workspace(&workspace_stale)
+            .expect("canonicalize stale"),
+    );
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    repository
+        .create_session(&opencode_storage::repository::NewSession::new(
+            stale_key.as_str(),
+            TEST_MODEL,
+        ))
+        .expect("stale session");
+    std::fs::remove_dir_all(&workspace_stale).expect("remove stale dir");
+
+    // Workspace C exists on disk and only surfaces through session history.
+    let workspace_c = fixture.add_workspace("workspace-c");
+    let c_key = opencode_core::normalize_path(
+        &opencode_tui::runtime::canonicalize_workspace(&workspace_c).expect("canonicalize C"),
+    );
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let c_session = repository
+        .create_session(
+            &opencode_storage::repository::NewSession::new(c_key.as_str(), TEST_MODEL)
+                .with_title("History-only thread"),
+        )
+        .expect("session in C");
+    drop(repository);
+
+    let overview = runtime.home_overview().await.expect("home overview");
+    assert_eq!(overview.workspace_path, b_key);
+    // Projects: current B pinned first, then newest-used C, then A; stale omitted.
+    let project_paths: Vec<&str> = overview
+        .projects
+        .iter()
+        .map(|project| project.path.as_str())
+        .collect();
+    assert_eq!(
+        project_paths,
+        vec![b_key.as_str(), c_key.as_str(), a_key.as_str()],
+        "current first, then newest used; stale excluded"
+    );
+    let counts: Vec<u32> = overview
+        .projects
+        .iter()
+        .map(|project| project.session_count)
+        .collect();
+    assert_eq!(
+        counts,
+        vec![1, 1, 2],
+        "top-level counts (A's child excluded)"
+    );
+    // Sessions: top-level only, across all listed projects, newest first.
+    let session_ids: Vec<Uuid> = overview.sessions.iter().map(|s| s.id).collect();
+    assert_eq!(
+        session_ids,
+        vec![
+            c_session.id,
+            b_first.session.id,
+            a_second.session.id,
+            a_first.session.id
+        ],
+        "newest first across workspaces; child + stale sessions excluded"
+    );
+    assert!(overview.sessions.iter().all(|s| s.parent_id.is_none()));
+    assert!(overview
+        .sessions
+        .iter()
+        .all(|s| s.workspace_path != stale_key));
+    assert_eq!(overview.sessions[0].title, "History-only thread");
+    assert_eq!(overview.sessions[0].workspace_path, c_key);
+    assert_eq!(overview.sessions[1].workspace_path, b_key);
+    assert_eq!(overview.sessions[2].workspace_path, a_key);
+    assert_eq!(overview.sessions[2].model_id, TEST_MODEL);
+    assert_eq!(overview.sessions[2].mode, AgentMode::Build);
+    assert!(overview
+        .sessions
+        .windows(2)
+        .all(|pair| pair[0].updated_at >= pair[1].updated_at));
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn home_overview_caps_recent_sessions_at_the_host_limit_newest_first() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let key = runtime.bootstrap().await.expect("bootstrap").workspace_path;
+    let db_path = fixture
+        .paths
+        .data_dir
+        .join(opencode_tui::runtime::DB_FILENAME);
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("open repo");
+    let mut ids = Vec::new();
+    let total = crate::app::HOME_SESSION_LIMIT + 5;
+    for index in 0..total {
+        let created = repository
+            .create_session(
+                &opencode_storage::repository::NewSession::new(key.as_str(), TEST_MODEL)
+                    .with_title(format!("Thread {index}")),
+            )
+            .expect("create session");
+        // Sleep past the millisecond tick, then bump updated_at so every row's
+        // timestamp is strictly newer than the previous row's.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        repository
+            .update_session_title(created.id, format!("Thread {index}"))
+            .expect("bump updated_at");
+        ids.push(created.id);
+    }
+    drop(repository);
+
+    let overview = runtime.home_overview().await.expect("home overview");
+    assert_eq!(overview.sessions.len(), crate::app::HOME_SESSION_LIMIT);
+    let expected: Vec<Uuid> = ids
+        .iter()
+        .rev()
+        .take(crate::app::HOME_SESSION_LIMIT)
+        .copied()
+        .collect();
+    assert_eq!(
+        overview.sessions.iter().map(|s| s.id).collect::<Vec<_>>(),
+        expected,
+        "newest 200 sessions, newest first"
+    );
+    assert!(overview
+        .sessions
+        .windows(2)
+        .all(|pair| pair[0].updated_at >= pair[1].updated_at));
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_session_anywhere_switches_projects_and_opens_the_session() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    // A: two sessions (the first becomes the cross-workspace target).
+    let a_first = runtime.new_session().await.expect("A1");
+    runtime.new_session().await.expect("A2");
+    let a_key = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap A")
+        .workspace_path;
+
+    // B: one session; B is made current.
+    let workspace_b = fixture.add_workspace("workspace-b");
+    let b_key = runtime
+        .open_workspace(&workspace_b.to_string_lossy())
+        .await
+        .expect("open B")
+        .workspace_path;
+    let b_first = runtime.new_session().await.expect("B1");
+
+    // From B, open A's first session: the runtime switches project + activates it.
+    let opened = runtime
+        .open_session_anywhere(&a_first.session.id.to_string())
+        .await
+        .expect("open A session from B");
+    assert_eq!(opened.workspace_path, a_key);
+    assert_eq!(
+        opened.session.as_ref().map(|session| session.id),
+        Some(a_first.session.id)
+    );
+    assert_eq!(opened.sessions.len(), 2);
+    assert!(opened.messages.is_empty());
+    assert_eq!(opened.model_id, TEST_MODEL);
+    assert_eq!(opened.mode, AgentMode::Build);
+    assert_eq!(
+        runtime.list_sessions().await.expect("list sessions").len(),
+        2,
+        "the workspace really switched to A"
+    );
+
+    // Cross back to B's session.
+    let back = runtime
+        .open_session_anywhere(&b_first.session.id.to_string())
+        .await
+        .expect("open B session from A");
+    assert_eq!(back.workspace_path, b_key);
+    assert_eq!(
+        back.session.as_ref().map(|session| session.id),
+        Some(b_first.session.id)
+    );
+    assert_eq!(back.sessions.len(), 1);
+
+    // A session already in the current workspace works as well.
+    let same = runtime
+        .open_session_anywhere(&b_first.session.id.to_string())
+        .await
+        .expect("same-workspace open");
+    assert_eq!(same.workspace_path, b_key);
+    assert_eq!(
+        same.session.as_ref().map(|session| session.id),
+        Some(b_first.session.id)
+    );
+
+    // Unknown / malformed ids are clean errors and leave B active.
+    let unknown = runtime
+        .open_session_anywhere(&Uuid::new_v4().to_string())
+        .await
+        .expect_err("unknown session id");
+    assert!(unknown.contains("was not found"), "{unknown}");
+    let malformed = runtime
+        .open_session_anywhere("not-a-uuid")
+        .await
+        .expect_err("malformed session id");
+    assert!(malformed.contains("invalid session id"), "{malformed}");
+    assert_eq!(
+        runtime.bootstrap().await.expect("still B").workspace_path,
+        b_key
+    );
+
+    // A session whose workspace directory vanished fails cleanly and keeps B active.
+    let stale_dir = fixture.add_workspace("workspace-stale");
+    let stale_key = opencode_core::normalize_path(
+        &opencode_tui::runtime::canonicalize_workspace(&stale_dir).expect("canonicalize stale"),
+    );
+    let repository = opencode_storage::repository::SqliteRepository::open(
+        fixture
+            .paths
+            .data_dir
+            .join(opencode_tui::runtime::DB_FILENAME),
+    )
+    .expect("open repo");
+    let stale_session = repository
+        .create_session(&opencode_storage::repository::NewSession::new(
+            stale_key.as_str(),
+            TEST_MODEL,
+        ))
+        .expect("stale session");
+    drop(repository);
+    std::fs::remove_dir_all(&stale_dir).expect("remove stale dir");
+    let stale = runtime
+        .open_session_anywhere(&stale_session.id.to_string())
+        .await
+        .expect_err("stale workspace session");
+    assert!(stale.contains("directory no longer exists"), "{stale}");
+    assert_eq!(
+        runtime
+            .bootstrap()
+            .await
+            .expect("still B after stale")
+            .workspace_path,
+        b_key
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
 // Undo + shutdown
 // ---------------------------------------------------------------------------
 
@@ -3230,6 +3533,142 @@ async fn list_projects_ipc_command_is_registered_with_the_documented_wire_shape(
     assert_eq!(projects[1]["name"], "workspace");
     assert_eq!(projects[1]["session_count"], 1);
     assert_ne!(projects[1]["path"], second_key.as_str());
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn home_and_cross_workspace_session_ipc_commands_are_registered_with_the_documented_wire_shape(
+) {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    let a_created = invoke_ipc(&webview, "new_session", json!({})).expect("new A session");
+    let a_id = a_created["session"]["id"]
+        .as_str()
+        .expect("A session id")
+        .to_owned();
+    let a_path = invoke_ipc(&webview, "bootstrap", json!({})).expect("bootstrap A")
+        ["workspace_path"]
+        .as_str()
+        .expect("A path")
+        .to_owned();
+
+    let workspace_b = fixture.add_workspace("workspace-two");
+    invoke_ipc(
+        &webview,
+        "open_workspace",
+        json!({"path": workspace_b.to_string_lossy()}),
+    )
+    .expect("open B over IPC");
+    let b_created = invoke_ipc(&webview, "new_session", json!({})).expect("new B session");
+    let b_id = b_created["session"]["id"]
+        .as_str()
+        .expect("B session id")
+        .to_owned();
+    let b_path = invoke_ipc(&webview, "bootstrap", json!({})).expect("bootstrap B")
+        ["workspace_path"]
+        .as_str()
+        .expect("B path")
+        .to_owned();
+
+    // `get_home_overview` (no args) → current workspace, projects + cross-workspace sessions.
+    let overview =
+        invoke_ipc(&webview, "get_home_overview", json!({})).expect("get_home_overview IPC ok");
+    assert_eq!(overview["workspace_path"], b_path.as_str());
+    let projects = overview["projects"].as_array().expect("overview projects");
+    assert_eq!(projects.len(), 2);
+    assert_eq!(projects[0]["path"], b_path.as_str());
+    assert_eq!(projects[0]["session_count"], 1);
+    assert_eq!(projects[1]["path"], a_path.as_str());
+    assert_eq!(projects[1]["session_count"], 1);
+    let sessions = overview["sessions"].as_array().expect("overview sessions");
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0]["id"], b_id.as_str());
+    assert_eq!(sessions[0]["workspace_path"], b_path.as_str());
+    assert_eq!(sessions[1]["id"], a_id.as_str());
+    assert_eq!(sessions[1]["workspace_path"], a_path.as_str());
+    assert!(sessions[0]["parent_id"].is_null());
+    let object = sessions[0].as_object().expect("home session object");
+    assert_eq!(
+        object.len(),
+        8,
+        "exactly the documented home-session fields: {object:?}"
+    );
+    for key in [
+        "id",
+        "parent_id",
+        "title",
+        "mode",
+        "model_id",
+        "workspace_path",
+        "created_at",
+        "updated_at",
+    ] {
+        assert!(
+            object.contains_key(key),
+            "missing home-session key `{key}`: {object:?}"
+        );
+    }
+
+    // `open_session_anywhere` takes camelCase `{ sessionId }` and resolves with a
+    // ready WorkspaceSnapshot on the session's workspace.
+    let opened = invoke_ipc(
+        &webview,
+        "open_session_anywhere",
+        json!({"sessionId": a_id}),
+    )
+    .expect("open_session_anywhere IPC ok");
+    assert_eq!(opened["workspace_path"], a_path.as_str());
+    assert_eq!(opened["session"]["id"], a_id.as_str());
+    assert_eq!(opened["sessions"].as_array().map(Vec::len), Some(1));
+
+    // Unknown id rejects cleanly across IPC and keeps the current workspace.
+    let missing = invoke_ipc(
+        &webview,
+        "open_session_anywhere",
+        json!({"sessionId": Uuid::new_v4().to_string()}),
+    )
+    .expect_err("unknown session id over IPC");
+    assert!(
+        missing
+            .as_str()
+            .unwrap_or_default()
+            .contains("was not found"),
+        "clean error payload: {missing}"
+    );
+    let after =
+        invoke_ipc(&webview, "get_home_overview", json!({})).expect("get_home_overview after open");
+    assert_eq!(after["workspace_path"], a_path.as_str());
+    assert_eq!(after["projects"][0]["path"], a_path.as_str());
+    // Sessions stay cross-workspace and newest-first: B's newer thread, then A's.
+    let after_sessions = after["sessions"].as_array().expect("sessions after open");
+    assert_eq!(after_sessions.len(), 2);
+    assert_eq!(after_sessions[0]["id"], b_id.as_str());
+    assert_eq!(after_sessions[1]["id"], a_id.as_str());
+
+    // Tauri's default argument renaming is camelCase: snake_case is rejected.
+    let wrong_case = invoke_ipc(
+        &webview,
+        "open_session_anywhere",
+        json!({"session_id": b_id}),
+    )
+    .expect_err("snake_case session_id is not the JS invoke contract");
+    assert!(
+        wrong_case.is_string() || wrong_case.is_object(),
+        "unexpected IPC error payload: {wrong_case}"
+    );
 
     runtime.shutdown().await;
     provider.shutdown().await;

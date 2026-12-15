@@ -17,8 +17,8 @@ use tauri::State;
 
 use crate::app::AppRuntime;
 use crate::dto::{
-    ComposerMenu, ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto, UndoResult,
-    WorkspaceSnapshot,
+    ComposerMenu, HomeOverview, ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto,
+    UndoResult, WorkspaceSnapshot,
 };
 use crate::setup::SetupInfo;
 
@@ -73,6 +73,21 @@ pub async fn list_sessions(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<Sess
 #[tauri::command]
 pub async fn list_projects(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<ProjectDto>, String> {
     state.inner().list_projects().await
+}
+
+/// Home overview: used projects plus recent top-level sessions across workspaces.
+#[tauri::command]
+pub async fn get_home_overview(state: State<'_, Arc<AppRuntime>>) -> Result<HomeOverview, String> {
+    state.inner().home_overview().await
+}
+
+/// Open a session from any workspace, switching the runtime to its project.
+#[tauri::command]
+pub async fn open_session_anywhere(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+) -> Result<WorkspaceSnapshot, String> {
+    state.inner().open_session_anywhere(&session_id).await
 }
 
 /// Built-in + custom slash commands and `@` workspace files for the composer.

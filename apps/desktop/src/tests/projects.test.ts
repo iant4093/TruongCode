@@ -247,6 +247,25 @@ describe('shellBreadcrumb', () => {
     ).toEqual({ project: null, title: 'Workbench' });
   });
 
+  it('uses the view title for Home and Search sessions', () => {
+    expect(
+      shellBreadcrumb({
+        view: 'home',
+        ready: true,
+        workspacePath: '/work/aurora',
+        sessionTitle: 'Harden the AgentRunner step counter',
+      }),
+    ).toEqual({ project: null, title: 'Home' });
+    expect(
+      shellBreadcrumb({
+        view: 'search',
+        ready: true,
+        workspacePath: '/work/aurora',
+        sessionTitle: 'Harden the AgentRunner step counter',
+      }),
+    ).toEqual({ project: null, title: 'Search sessions' });
+  });
+
   it('falls back to the view title while loading, in setup and in Settings', () => {
     expect(
       shellBreadcrumb({

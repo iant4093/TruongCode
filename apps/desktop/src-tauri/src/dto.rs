@@ -84,6 +84,61 @@ pub fn project_name(path: &str) -> String {
         .unwrap_or_else(|| raw.to_owned())
 }
 
+/// One top-level session in the cross-workspace Home / Search lists.
+///
+/// Carries the workspace path so a row can be opened from any project without
+/// first loading that project's session list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeSessionDto {
+    /// Session UUID.
+    pub id: Uuid,
+    /// Always `None` today (the overview lists top-level sessions only); kept
+    /// so a row can become subagent-aware without a wire change.
+    pub parent_id: Option<Uuid>,
+    /// Human-readable title (empty until the detached titler lands).
+    pub title: String,
+    /// Mode the session runs under (`build` / `plan` / `explore`).
+    pub mode: AgentMode,
+    /// Model catalog id recorded on the session row.
+    pub model_id: String,
+    /// Normalized (`/`) canonical workspace path this session belongs to.
+    pub workspace_path: String,
+    /// Creation time, Unix epoch milliseconds.
+    pub created_at: i64,
+    /// Last mutation time, Unix epoch milliseconds.
+    pub updated_at: i64,
+}
+
+impl From<&SessionRecord> for HomeSessionDto {
+    fn from(record: &SessionRecord) -> Self {
+        Self {
+            id: record.id,
+            parent_id: record.parent_id,
+            title: record.title.clone(),
+            mode: record.mode,
+            model_id: record.model_id.clone(),
+            workspace_path: record.workspace_path.clone(),
+            created_at: record.created_at,
+            updated_at: record.updated_at,
+        }
+    }
+}
+
+/// Home overview returned by `get_home_overview`.
+///
+/// `projects` uses the same grouping/order as `list_projects`; `sessions` is
+/// the newest-first, cross-workspace top-level session list (capped by the
+/// host, currently 200 rows).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeOverview {
+    /// Normalized (`/`) canonical path of the active workspace.
+    pub workspace_path: String,
+    /// Used projects (current included, stale directories excluded, current pinned first).
+    pub projects: Vec<ProjectDto>,
+    /// Recent top-level sessions across every listed project, newest first.
+    pub sessions: Vec<HomeSessionDto>,
+}
+
 /// One stored transcript message.
 ///
 /// `parts` uses the frozen [`MessagePart`] JSON (internally tagged with
@@ -423,6 +478,62 @@ mod tests {
         let round_trip: ProjectDto =
             serde_json::from_value(value).expect("deserialize project dto");
         assert_eq!(round_trip, dto);
+    }
+
+    #[test]
+    fn home_overview_serializes_projects_and_cross_workspace_sessions() {
+        let record = sample_session();
+        let session = HomeSessionDto::from(&record);
+        let value = serde_json::to_value(&session).expect("serialize home session");
+        assert_eq!(
+            value,
+            json!({
+                "id": "11111111-1111-4111-8111-111111111111",
+                "parent_id": "22222222-2222-4222-8222-222222222222",
+                "title": "Fix the build",
+                "mode": "plan",
+                "model_id": "claude-sonnet-4-5",
+                "workspace_path": "/work/demo",
+                "created_at": 1700000000000_i64,
+                "updated_at": 1700000001000_i64,
+            })
+        );
+        let overview = HomeOverview {
+            workspace_path: "/work/demo".to_owned(),
+            projects: vec![ProjectDto {
+                path: "/work/demo".to_owned(),
+                name: "demo".to_owned(),
+                session_count: 2,
+                updated_at: 1_700_000_001_000,
+            }],
+            sessions: vec![session],
+        };
+        let value = serde_json::to_value(&overview).expect("serialize home overview");
+        assert_eq!(
+            value,
+            json!({
+                "workspace_path": "/work/demo",
+                "projects": [{
+                    "path": "/work/demo",
+                    "name": "demo",
+                    "session_count": 2,
+                    "updated_at": 1700000001000_i64,
+                }],
+                "sessions": [{
+                    "id": "11111111-1111-4111-8111-111111111111",
+                    "parent_id": "22222222-2222-4222-8222-222222222222",
+                    "title": "Fix the build",
+                    "mode": "plan",
+                    "model_id": "claude-sonnet-4-5",
+                    "workspace_path": "/work/demo",
+                    "created_at": 1700000000000_i64,
+                    "updated_at": 1700000001000_i64,
+                }],
+            })
+        );
+        let round_trip: HomeOverview =
+            serde_json::from_value(value).expect("deserialize home overview");
+        assert_eq!(round_trip, overview);
     }
 
     #[test]

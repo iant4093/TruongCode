@@ -1,25 +1,32 @@
-// Template Codex Dark sidebar, OpenCode-style: brand, a compact current-project
-// switcher (opens the shared recent-project menu), New session, scrollable
-// single-line session list (nested subagent children) with title search
-// (Cmd/Ctrl+K), and a quiet Settings + version footer. Row metadata (mode/time)
-// lives in the tooltip rather than a second line, and there is no extra
-// "Sessions" section label: the search field + list read for themselves.
+// Template Codex Dark sidebar, OpenCode-style navigation: brand, primary nav
+// (Home · Search sessions · New session with shortcut hints + active states),
+// a compact current-project switcher, a scrollable single-line session list
+// (subagent children nested) for the current workspace, and a quiet Settings +
+// version footer. The inline session-search field is gone: global search lives
+// in the dedicated Search sessions view (mod+shift+f).
+//
+// Row metadata (mode/time) lives in the row tooltip rather than a second line.
 // macOS gets a drag spacer for the overlay titlebar.
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useMemo } from 'react';
 import {
   ChevronsUpDown,
   CornerDownRight,
   Folder,
+  Home,
   Loader2,
   MessageSquare,
   Plus,
   Search,
   Settings as SettingsIcon,
-  X,
 } from 'lucide-react';
 import type { SessionDto } from '../contract';
-import { filterSessionRows, layoutSessions, sessionTitle } from '../lib/sessions';
-import { sessionMeta, workspaceBasename, type AppView } from '../lib/view';
+import { layoutSessions, sessionTitle } from '../lib/sessions';
+import {
+  sessionMeta,
+  shortcutHints,
+  workspaceBasename,
+  type AppView,
+} from '../lib/view';
 import { versionLabel } from '../lib/update';
 import { isTauri } from '../lib/tauri';
 import { PROJECT_MENU_ID } from './ProjectMenu';
@@ -27,10 +34,9 @@ import { PROJECT_MENU_ID } from './ProjectMenu';
 export type ShellPhase = 'loading' | 'setup' | 'ready';
 
 const nativeMacTitlebar = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
-const shortcutHint =
-  typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent) ? '⌘N' : 'Ctrl N';
-const searchShortcutHint =
-  typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent) ? '⌘K' : 'Ctrl K';
+const hints = shortcutHints(
+  typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent),
+);
 
 function SidebarImpl({
   view,
@@ -42,9 +48,10 @@ function SidebarImpl({
   resyncing,
   locked,
   appVersion,
-  searchFocusSignal,
   projectMenuOpen,
   projectDisabled,
+  onOpenHome,
+  onOpenSearch,
   onNewSession,
   onSelectSession,
   onOpenProjectMenu,
@@ -60,81 +67,29 @@ function SidebarImpl({
   /** True while an update is installing; navigation/conflicting actions lock. */
   locked: boolean;
   appVersion: string | null;
-  /** Monotonic signal from Cmd/Ctrl+K: focus and select the session search field. */
-  searchFocusSignal: number;
   /** True while the shared recent-project menu is open. */
   projectMenuOpen: boolean;
   /** True while sync/switch/update state blocks switching projects. */
   projectDisabled: boolean;
+  /** Open the Home overview. */
+  onOpenHome: () => void;
+  /** Open the global Search sessions view. */
+  onOpenSearch: () => void;
   onNewSession: () => void;
   onSelectSession: (sessionId: string) => void;
   /** Open the shared recent-project menu anchored to the sidebar switcher. */
   onOpenProjectMenu: (anchor: HTMLElement) => void;
   onOpenSettings: () => void;
 }) {
-  const [query, setQuery] = useState('');
-  const searchRef = useRef<HTMLInputElement>(null);
-  const appliedSearchSignal = useRef(0);
-  const lastWorkspacePath = useRef(workspacePath);
-
   const rows = useMemo(() => layoutSessions(sessions), [sessions]);
-  const visibleRows = useMemo(() => filterSessionRows(rows, query), [rows, query]);
   const pending = pendingSessionId !== null || resyncing;
   const ready = phase === 'ready';
   const versionText = versionLabel(appVersion);
   const projectName = workspaceBasename(workspacePath);
   const canSwitchProject = ready && !projectDisabled && workspacePath.trim().length > 0;
-  const showSearch = rows.length > 0;
-  const filtering = query.trim().length > 0;
-
-  // Cmd/Ctrl+K bumps `searchFocusSignal` in the app shell (which owns the
-  // modal/loading/update guards); focus the field and select the current query
-  // so typing starts a fresh search.
-  useEffect(() => {
-    if (searchFocusSignal === appliedSearchSignal.current) return;
-    appliedSearchSignal.current = searchFocusSignal;
-    if (searchFocusSignal <= 0) return;
-    const input = searchRef.current;
-    if (input) {
-      input.focus();
-      input.select();
-    }
-  }, [searchFocusSignal, showSearch]);
-
-  // A workspace switch clears the session list; drop any stale query so the
-  // next workspace's threads are never hidden by it.
-  useEffect(() => {
-    if (rows.length === 0 && query.length > 0) {
-      setQuery('');
-    }
-  }, [rows.length, query]);
-
-  // Even when the new workspace already has sessions (so the list never goes
-  // empty), a workspace change starts with a clean search field.
-  useEffect(() => {
-    if (lastWorkspacePath.current === workspacePath) return;
-    lastWorkspacePath.current = workspacePath;
-    setQuery('');
-  }, [workspacePath]);
-
-  // Cmd/Ctrl+N and `/new` create a thread through the app shell (not the
-  // button below): clear the filter as soon as the new-session boot starts so
-  // the fresh active thread is visible instead of hidden by a stale query.
-  useEffect(() => {
-    if (pendingSessionId === '__new__' && query.length > 0) {
-      setQuery('');
-    }
-  }, [pendingSessionId, query]);
-
-  // Starting a fresh thread clears the filter so the new active session is
-  // visible even if a previous search would have hidden it.
-  function handleNewSession() {
-    setQuery('');
-    onNewSession();
-  }
 
   return (
-    <aside className="app-sidebar" aria-label="Projects and sessions">
+    <aside className="app-sidebar" aria-label="Navigation, projects and sessions">
       {isTauri() && nativeMacTitlebar && (
         <div className="sidebar-titlebar" data-tauri-drag-region />
       )}
@@ -144,6 +99,47 @@ function SidebarImpl({
       </div>
 
       <nav aria-label="Primary navigation" className="sidebar-nav">
+        <div className="sidebar-primary-nav" role="group" aria-label="Views">
+          <button
+            type="button"
+            className={`nav-item sidebar-nav-item${view === 'home' ? ' is-active' : ''}`}
+            aria-current={view === 'home' ? 'page' : undefined}
+            aria-keyshortcuts="Meta+B Control+B"
+            disabled={!ready || locked}
+            title={`Home (${hints.home})`}
+            onClick={onOpenHome}
+          >
+            <Home size={16} strokeWidth={1.7} aria-hidden="true" />
+            <span>Home</span>
+            <span className="nav-item-aside">{hints.home}</span>
+          </button>
+          <button
+            type="button"
+            className={`nav-item sidebar-nav-item${view === 'search' ? ' is-active' : ''}`}
+            aria-current={view === 'search' ? 'page' : undefined}
+            aria-keyshortcuts="Meta+Shift+F Control+Shift+F"
+            disabled={!ready || locked}
+            title={`Search sessions (${hints.search})`}
+            onClick={onOpenSearch}
+          >
+            <Search size={16} strokeWidth={1.7} aria-hidden="true" />
+            <span>Search sessions</span>
+            <span className="nav-item-aside">{hints.search}</span>
+          </button>
+          <button
+            type="button"
+            className="nav-item sidebar-nav-item new-session-item"
+            aria-keyshortcuts="Meta+T Meta+N Control+T Control+N"
+            onClick={onNewSession}
+            disabled={!ready || pending || locked}
+            title={`New session (${hints.newSession} or ${hints.newSession.replace('T', 'N')})`}
+          >
+            <Plus size={16} strokeWidth={1.8} aria-hidden="true" />
+            <span>New session</span>
+            <span className="nav-item-aside">{hints.newSession}</span>
+          </button>
+        </div>
+
         {ready && (
           <button
             type="button"
@@ -152,7 +148,7 @@ function SidebarImpl({
             aria-expanded={projectMenuOpen}
             aria-controls={projectMenuOpen ? PROJECT_MENU_ID : undefined}
             aria-label={`Switch project. Current project: ${projectName}`}
-            title={workspacePath ? `${workspacePath} — switch project` : 'No workspace'}
+            title={workspacePath ? `${workspacePath} — switch project (${hints.projectSwitch})` : 'No workspace'}
             disabled={!canSwitchProject}
             onClick={(event) => onOpenProjectMenu(event.currentTarget)}
           >
@@ -162,68 +158,7 @@ function SidebarImpl({
           </button>
         )}
 
-        <button
-          type="button"
-          className="nav-item new-session-item"
-          onClick={handleNewSession}
-          disabled={!ready || pending || locked}
-          title={shortcutHint ? `New session (${shortcutHint})` : 'New session'}
-        >
-          <Plus size={16} strokeWidth={1.8} aria-hidden="true" />
-          <span>New session</span>
-          <span className="nav-item-aside">{shortcutHint}</span>
-        </button>
-
-        {showSearch && (
-          <div className="session-search">
-            <Search size={13} className="session-search-icon" aria-hidden="true" />
-            <input
-              ref={searchRef}
-              type="search"
-              className="session-search-input"
-              placeholder="Search sessions…"
-              aria-label="Search sessions"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === 'Escape' && query.length > 0) {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setQuery('');
-                }
-              }}
-              autoComplete="off"
-              spellCheck={false}
-              enterKeyHint="search"
-            />
-            {query.length > 0 ? (
-              <button
-                type="button"
-                className="session-search-clear"
-                aria-label="Clear session search"
-                title="Clear search"
-                onClick={() => {
-                  setQuery('');
-                  searchRef.current?.focus();
-                }}
-              >
-                <X size={12} aria-hidden="true" />
-              </button>
-            ) : (
-              <kbd className="session-search-kbd" aria-hidden="true" title={`Focus search (${searchShortcutHint})`}>
-                {searchShortcutHint}
-              </kbd>
-            )}
-          </div>
-        )}
-
-        {showSearch && filtering && visibleRows.length > 0 && (
-          <div className="session-search-meta">
-            {visibleRows.length} of {rows.length} {rows.length === 1 ? 'session' : 'sessions'}
-          </div>
-        )}
-
-        <div className="session-list" aria-label="Session history">
+        <div className="session-list" aria-label="Current project sessions">
           {rows.length === 0 ? (
             <p className="sidebar-empty">
               {ready
@@ -232,12 +167,8 @@ function SidebarImpl({
                   ? 'Sessions appear once you connect a provider.'
                   : 'Reading sessions…'}
             </p>
-          ) : visibleRows.length === 0 ? (
-            <p className="sidebar-empty session-search-empty" role="status">
-              No sessions match “{query.trim()}”
-            </p>
           ) : (
-            visibleRows.map((row) => {
+            rows.map((row) => {
               const active = row.session.id === activeSessionId;
               const loading = row.session.id === pendingSessionId;
               const title = sessionTitle(row.session);
@@ -274,7 +205,9 @@ function SidebarImpl({
             type="button"
             className={`nav-item${view === 'settings' ? ' is-active' : ''}`}
             aria-current={view === 'settings' ? 'page' : undefined}
+            aria-keyshortcuts="Meta+, Control+,"
             disabled={locked && view !== 'settings'}
+            title={`Settings (${hints.settings})`}
             onClick={onOpenSettings}
           >
             <SettingsIcon size={16} strokeWidth={1.6} aria-hidden="true" />
