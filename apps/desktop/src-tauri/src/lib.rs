@@ -18,11 +18,16 @@
 //! event bus and spawning the bridge before any session exists), registers the
 //! invoke handler and, on [`tauri::RunEvent::Exit`], cancels any active turn
 //! and awaits [`AppRuntime::shutdown`] so LSP/MCP children stop.
+//!
+//! The signed-release updater commands live in [`updater`]: they serialize
+//! installs behind an atomic lock, emit throttled download progress and call
+//! [`AppRuntime::shutdown`] before replacing the application bundle.
 
 pub mod app;
 pub mod bridge;
 pub mod commands;
 pub mod dto;
+pub mod updater;
 
 #[cfg(test)]
 mod tests;
@@ -36,6 +41,9 @@ pub use commands::{
 pub use dto::{
     MessageDto, ModelDto, SendPromptResult, SessionDetail, SessionDto, UndoResult,
     WorkspaceSnapshot,
+};
+pub use updater::{
+    check_update_feed, install_native_update, UpdateFeedStatus, UPDATE_PROGRESS_EVENT,
 };
 
 use std::sync::Arc;
@@ -76,18 +84,26 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 /// Parameterized over the Tauri runtime so the same command table can be
 /// exercised by the mock-runtime IPC tests as well as the real application.
 fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
-    builder.invoke_handler(tauri::generate_handler![
-        bootstrap,
-        send_prompt,
-        cancel_turn,
-        reply_permission,
-        switch_mode,
-        list_sessions,
-        undo_snapshot,
-        new_session,
-        load_session,
-        list_models,
-        set_model,
-        open_workspace,
-    ])
+    builder
+        // The plugins are registered in Rust only: their raw commands are never
+        // exposed through `capabilities/default.json`. All update checks,
+        // downloads, installs and relaunches go through the two commands below.
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .invoke_handler(tauri::generate_handler![
+            bootstrap,
+            send_prompt,
+            cancel_turn,
+            reply_permission,
+            switch_mode,
+            list_sessions,
+            undo_snapshot,
+            new_session,
+            load_session,
+            list_models,
+            set_model,
+            open_workspace,
+            check_update_feed,
+            install_native_update,
+        ])
 }

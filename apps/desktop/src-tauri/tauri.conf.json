@@ -40,6 +40,21 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "createUpdaterArtifacts": true,
+    "macOS": {
+      "signingIdentity": "-"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDFFMEM5Mzk1Rjc1RUJCOEYKUldTUHUxNzNsWk1NSHUxUUhoT2VYSFF4WkRUSDhGbGtjd1V5V3pxV1pZN3pYdXhnSTh3TSthNWwK",
+      "endpoints": [
+        "https://github.com/iant4093/TruongCode/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

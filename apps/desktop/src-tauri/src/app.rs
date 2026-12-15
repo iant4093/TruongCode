@@ -40,6 +40,7 @@
 //! after it has been released.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -61,6 +62,7 @@ use crate::dto::{
     MessageDto, ModelDto, SendPromptResult, SessionDetail, SessionDto, UndoResult,
     WorkspaceSnapshot,
 };
+use crate::updater::UpdateLockGuard;
 
 /// Environment variable that overrides the workspace opened at startup.
 ///
@@ -176,6 +178,9 @@ pub struct AppRuntime {
     options: DesktopOptions,
     sink: Arc<dyn EventSink>,
     inner: Arc<Mutex<Inner>>,
+    /// One-at-a-time guard for [`AppRuntime::try_lock_update`]. A separate
+    /// atomic so install coordination never takes the state mutex.
+    update_in_progress: Arc<AtomicBool>,
 }
 
 impl AppRuntime {
@@ -206,6 +211,7 @@ impl AppRuntime {
             options,
             sink,
             inner: Arc::new(Mutex::new(inner)),
+            update_in_progress: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -326,6 +332,15 @@ impl AppRuntime {
             }
             None => Ok(false),
         }
+    }
+
+    /// Try to acquire the one-at-a-time update installation lock.
+    ///
+    /// Returns `None` while another install (check, download, verify, bundle
+    /// swap, relaunch) holds the lock. The guard releases it on drop, so error
+    /// returns never leave a stuck lock behind.
+    pub fn try_lock_update(&self) -> Option<UpdateLockGuard> {
+        UpdateLockGuard::try_acquire(&self.update_in_progress)
     }
 
     /// Answer a pending permission prompt.
