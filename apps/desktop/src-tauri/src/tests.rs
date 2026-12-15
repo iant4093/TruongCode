@@ -34,7 +34,7 @@ use crate::app::{AppRuntime, DesktopOptions};
 use crate::bridge::test_support::{wait_for_event, RecordingSink};
 use crate::bridge::{EventSink, TauriEventSink};
 use crate::dto::WorkspaceSnapshot;
-use crate::setup::KeySource;
+use crate::setup::{read_global_config, KeySource};
 
 /// Provider env var name used by the test catalog; unique so the host
 /// environment cannot accidentally supply a key.
@@ -1258,6 +1258,14 @@ async fn set_model_rebuilds_the_runtime_and_keeps_the_session_on_failure() {
     assert_eq!(
         switched.session.as_ref().map(|s| s.id),
         Some(session.session.id)
+    );
+    assert_eq!(
+        read_global_config(&fixture.paths.global_config)
+            .expect("read global config")
+            .get("default_model")
+            .and_then(toml::Value::as_str),
+        Some(CHEAP_MODEL),
+        "the picked model is remembered as the default for future sessions"
     );
 
     // Re-selecting the current model is a no-op.

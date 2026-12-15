@@ -66,8 +66,9 @@ use crate::dto::{
     SessionDto, UndoResult, WorkspaceSnapshot,
 };
 use crate::setup::{
-    apply_onboarding_config, build_setup_info, read_global_config, serialize_global_config,
-    validate_api_key, validate_provider_model, validate_workspace, write_global_config, SetupInfo,
+    apply_onboarding_config, build_setup_info, persist_default_model, read_global_config,
+    serialize_global_config, validate_api_key, validate_provider_model, validate_workspace,
+    write_global_config, SetupInfo,
 };
 use crate::updater::UpdateLockGuard;
 
@@ -576,6 +577,20 @@ impl AppRuntime {
                 {
                     new_runtime.shutdown().await;
                     return Err(format!("failed to update the session model: {error}"));
+                }
+            }
+            // Remember the pick as the global default so new sessions and the
+            // next launch start on the same model (opencode's last-used-model
+            // behavior). A config write problem must not undo an otherwise
+            // successful in-memory switch; surface it in the debug log only.
+            match self.paths_for(&new_runtime.workspace_root) {
+                Ok(paths) => {
+                    if let Err(error) = persist_default_model(&paths, model_id) {
+                        tracing::warn!(%error, %model_id, "failed to remember the selected model");
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, %model_id, "failed to resolve config paths for the selected model");
                 }
             }
             let (new_runtime, new_bridge) = self.adopt_runtime(new_runtime);

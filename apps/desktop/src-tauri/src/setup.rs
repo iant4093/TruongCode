@@ -409,6 +409,21 @@ pub fn apply_onboarding_config(config: &mut toml::Table, model: &str) {
     }
 }
 
+/// Remember a model picked from the workbench as the default for future
+/// sessions, matching opencode's last-used-model behavior.
+///
+/// Only `default_model` is changed; every other key is preserved as written.
+/// Project-level config still wins over this global default on the next launch.
+pub fn persist_default_model(paths: &ConfigPaths, model: &str) -> Result<(), String> {
+    let mut config = read_global_config(&paths.global_config)?;
+    config.insert(
+        "default_model".to_owned(),
+        toml::Value::String(model.to_owned()),
+    );
+    let serialized = serialize_global_config(&config)?;
+    write_global_config(&paths.global_config, &serialized)
+}
+
 /// Serialize a global config table ready for writing.
 pub fn serialize_global_config(config: &toml::Table) -> Result<String, String> {
     toml::to_string_pretty(config)
@@ -868,6 +883,44 @@ shell = "deny"
         assert_eq!(
             validate_api_key(&auth, provider, Some("  ")).expect("blank paste keeps stored key"),
             None
+        );
+    }
+
+    #[test]
+    fn persist_default_model_updates_only_the_default_and_preserves_other_keys() {
+        let (_root, _workspace, paths) = workspace_fixture();
+        fs::create_dir_all(
+            paths
+                .global_config
+                .parent()
+                .expect("global config has a parent"),
+        )
+        .expect("create config dir");
+        fs::write(
+            &paths.global_config,
+            "default_model = \"old-model\"\n\n[permissions]\nedit = \"ask\"\n",
+        )
+        .expect("seed global config");
+
+        persist_default_model(&paths, "new-model").expect("persist default model");
+
+        let text = fs::read_to_string(&paths.global_config).expect("read global config");
+        let parsed: toml::Table = toml::from_str(&text).expect("parse global config");
+        assert_eq!(
+            parsed.get("default_model").and_then(toml::Value::as_str),
+            Some("new-model")
+        );
+        let permissions = parsed
+            .get("permissions")
+            .and_then(toml::Value::as_table)
+            .expect("permissions table preserved");
+        assert_eq!(
+            permissions.get("edit").and_then(toml::Value::as_str),
+            Some("ask")
+        );
+        assert!(
+            !permissions.contains_key("read"),
+            "model switches must not add onboarding defaults"
         );
     }
 }
