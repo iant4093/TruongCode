@@ -128,10 +128,7 @@ export function RenameSessionModal({
         tabIndex={-1}
       >
         <h3 id="rename-title">Rename session</h3>
-        <p id="rename-desc">
-          Give this thread a clear title. The sidebar, top-bar breadcrumb and Home overview update
-          as soon as you save.
-        </p>
+        <p id="rename-desc">Updates everywhere after saving.</p>
 
         <form onSubmit={submit} noValidate>
           <label className="settings-field" htmlFor="rename-title-input">
@@ -144,7 +141,7 @@ export function RenameSessionModal({
             type="text"
             value={value}
             onChange={(event) => change(event.target.value)}
-            placeholder="e.g. Fix the flaky auth tests"
+            placeholder="e.g. Fix flaky tests"
             spellCheck={false}
             autoComplete="off"
             autoCapitalize="off"
@@ -154,7 +151,7 @@ export function RenameSessionModal({
           />
           <div className="rename-meta">
             <span id="rename-title-hint" className="muted">
-              Trimmed before saving. Empty titles are not allowed.
+              Trimmed before saving. Empty not allowed.
             </span>
             <span
               className={`rename-count tabular${over ? ' is-over' : ''}`}
@@ -171,7 +168,7 @@ export function RenameSessionModal({
           {busy && (
             <p className="muted workspace-busy" role="status">
               <Spinner size={13} />
-              Saving the new title…
+              Saving…
             </p>
           )}
           <div className="confirm-actions workspace-actions">

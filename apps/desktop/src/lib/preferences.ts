@@ -94,7 +94,7 @@ export const COLOR_SCHEME_OPTIONS: ReadonlyArray<readonly [ColorSchemePref, stri
 ];
 
 export const COLOR_SCHEME_NOTE =
-  'Dark and Light are the bundled TruongCode schemes; System follows your OS appearance live.';
+  'System follows OS appearance.';
 
 export const UI_FONT_OPTIONS: ReadonlyArray<readonly [UiFontId, string]> = [
   ['system', 'System'],
@@ -389,10 +389,10 @@ export function setProviderModelsVisible(
 export function reduceMotionDescription(pref: ReduceMotionPref): string {
   switch (pref) {
     case 'on':
-      return 'Animations and transitions are disabled across the whole app.';
+      return 'No animations.';
     case 'off':
-      return 'Animations and transitions are enabled, even if your system prefers reduced motion.';
+      return 'Animations always on.';
     default:
-      return 'Follows your system reduced-motion setting.';
+      return 'Follow system setting.';
   }
 }

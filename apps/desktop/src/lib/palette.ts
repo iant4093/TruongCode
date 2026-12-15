@@ -80,42 +80,42 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     {
       id: 'new-session',
       label: 'New session',
-      description: 'Start a fresh thread in this workspace',
+      description: 'Start a fresh thread',
       keywords: ['new', 'create', 'thread', 'start'],
       shortcut: hints.newSession,
     },
     {
       id: 'home',
       label: 'Home',
-      description: 'Projects and recent sessions across workspaces',
+      description: 'Projects and recent sessions',
       keywords: ['overview', 'projects', 'dashboard'],
       shortcut: hints.home,
     },
     {
       id: 'search-sessions',
       label: 'Search sessions',
-      description: 'Search session titles across every project',
+      description: 'Search session titles',
       keywords: ['find', 'filter', 'global'],
       shortcut: hints.search,
     },
     {
       id: 'find-in-session',
       label: 'Find in session',
-      description: 'Search the visible transcript and step through matches',
+      description: 'Find in transcript',
       keywords: ['find', 'search', 'transcript', 'match', 'highlight', 'ctrl+f'],
       shortcut: hints.find,
     },
     {
       id: 'open-file',
       label: 'Open file…',
-      description: 'Quick open a workspace file in the read-only viewer',
+      description: 'Quick open a file',
       keywords: ['quick', 'open', 'file', 'workspace', 'view', 'preview', 'browse'],
       shortcut: hints.quickOpen,
     },
     {
       id: 'previous-session',
       label: 'Previous session',
-      description: 'Open the previous thread in this workspace',
+      description: 'Previous thread',
       keywords: ['older', 'up', 'back'],
       shortcut: hints.previousSession,
       disabled: !canPrevious,
@@ -124,7 +124,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     {
       id: 'next-session',
       label: 'Next session',
-      description: 'Open the next thread in this workspace',
+      description: 'Next thread',
       keywords: ['newer', 'down', 'forward'],
       shortcut: hints.nextSession,
       disabled: !canNext,
@@ -133,7 +133,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     {
       id: 'open-project',
       label: 'Open project…',
-      description: 'Switch workspace or open another folder',
+      description: 'Switch workspace',
       keywords: ['workspace', 'folder', 'switch', 'recent'],
       shortcut: hints.openProject,
     },
@@ -147,7 +147,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     {
       id: 'rename-session',
       label: 'Rename session…',
-      description: 'Give the current thread a new title',
+      description: 'Rename thread',
       keywords: ['title', 'edit', 'name'],
       shortcut: hints.rename,
       disabled: !hasSession,
@@ -156,7 +156,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     {
       id: 'export-session',
       label: 'Export session JSON',
-      description: 'Copy the current session metadata and transcript as JSON',
+      description: 'Copy session JSON',
       keywords: ['copy', 'clipboard', 'json', 'backup'],
       disabled: !hasSession,
       disabledReason: noSession,
@@ -164,7 +164,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     {
       id: 'save-session-export',
       label: 'Save session JSON…',
-      description: 'Save the current session as a JSON file',
+      description: 'Save session JSON',
       keywords: ['file', 'disk', 'save', 'dialog', 'json', 'export', 'backup'],
       disabled: !hasSession,
       disabledReason: noSession,
@@ -172,7 +172,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     {
       id: 'fork-session',
       label: 'Fork session',
-      description: 'Create a copy of the current thread with its history',
+      description: 'Duplicate thread',
       keywords: ['copy', 'duplicate', 'branch', 'clone', 'fork'],
       disabled: !hasSession,
       disabledReason: noSession,
@@ -180,7 +180,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     {
       id: 'delete-session',
       label: 'Delete session…',
-      description: 'Delete the current session after confirmation',
+      description: 'Delete thread',
       keywords: ['remove', 'trash', 'erase', 'delete', 'archive'],
       disabled: !hasSession,
       disabledReason: noSession,
@@ -188,7 +188,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     {
       id: 'undo',
       label: 'Undo latest snapshot',
-      description: 'Restore files captured by the latest snapshot',
+      description: 'Restore latest snapshot',
       keywords: ['restore', 'revert', 'rollback', 'files'],
       disabled: !hasSession || busy,
       disabledReason: noSession ?? busyReason,
@@ -196,7 +196,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     {
       id: 'toggle-inspector',
       label: inspectorOpen ? 'Hide inspector' : 'Show inspector',
-      description: 'Toggle the tool and diff inspector',
+      description: 'Toggle inspector',
       keywords: ['diff', 'tools', 'panel', 'drawer'],
       disabled: !hasSession,
       disabledReason: noSession,
@@ -220,14 +220,14 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     {
       id: 'open-model',
       label: 'Open model menu',
-      description: 'Switch the model for this workspace',
+      description: 'Switch model',
       keywords: ['model', 'llm', 'provider', 'switch'],
       shortcut: hints.modelPicker,
     },
     {
       id: 'cycle-variant',
       label: 'Cycle reasoning variant',
-      description: 'Switch the active model to its next reasoning effort',
+      description: 'Next reasoning effort',
       keywords: ['model', 'reasoning', 'effort', 'thinking', 'variant', 'cycle', 'next'],
       shortcut: hints.cycleVariant,
       disabled: !canCycleVariant,
@@ -236,7 +236,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     {
       id: 'focus-composer',
       label: 'Focus composer',
-      description: 'Jump to the prompt input and start typing',
+      description: 'Jump to prompt',
       keywords: ['prompt', 'input', 'type', 'write', 'ask'],
     },
   ];

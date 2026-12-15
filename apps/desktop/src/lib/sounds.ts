@@ -23,19 +23,19 @@ export const SOUND_TOGGLES: ReadonlyArray<{
     kind: 'agent',
     key: 'soundAgent',
     label: 'Agent',
-    description: 'Play a subtle chime when the agent is complete or needs attention.',
+    description: 'Chime when the agent finishes.',
   },
   {
     kind: 'permissions',
     key: 'soundPermissions',
     label: 'Permissions',
-    description: 'Play a subtle chime when a permission is required.',
+    description: 'Chime when permission is required.',
   },
   {
     kind: 'errors',
     key: 'soundErrors',
     label: 'Errors',
-    description: 'Play a subtle chime when an error occurs.',
+    description: 'Chime on errors.',
   },
   {
     kind: 'interface',

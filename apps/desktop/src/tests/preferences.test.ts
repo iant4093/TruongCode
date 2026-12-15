@@ -202,9 +202,9 @@ describe('document application: zoom, reduce motion, colour scheme', () => {
     );
     expect(root.dataset.reduceMotion).toBe('on');
     expect(root.dataset.colorScheme).toBe('system');
-    expect(reduceMotionDescription('system')).toContain('system reduced-motion');
-    expect(reduceMotionDescription('on')).toContain('disabled across the whole app');
-    expect(reduceMotionDescription('off')).toContain('enabled');
+    expect(reduceMotionDescription('system')).toBe('Follow system setting.');
+    expect(reduceMotionDescription('on')).toBe('No animations.');
+    expect(reduceMotionDescription('off')).toBe('Animations always on.');
   });
 });
 

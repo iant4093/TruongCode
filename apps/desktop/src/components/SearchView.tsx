@@ -86,7 +86,6 @@ export function SearchView({
       <div className="view-content search-content">
         <header className="search-head">
           <h1 className="search-title">Search sessions</h1>
-          <p className="search-sub">Across every project</p>
         </header>
 
         <div className={`search-field${filtering ? ' is-filtering' : ''}`}>
@@ -95,7 +94,7 @@ export function SearchView({
             ref={inputRef}
             type="search"
             className="search-field-input"
-            placeholder="Search sessions by title…"
+            placeholder="Search sessions…"
             aria-label="Search sessions"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
@@ -143,27 +142,27 @@ export function SearchView({
         {initialLoading ? (
           <div className="search-loading" role="status">
             <Spinner size={15} />
-            <span>Loading sessions…</span>
+            <span>Loading…</span>
           </div>
         ) : sessions.length === 0 ? (
-          <p className="search-empty">No sessions yet. Start a thread and it will show up here.</p>
+          <p className="search-empty">No sessions yet.</p>
         ) : (
           <>
             <div className="search-tools">
               <div className="search-summary" role="status" aria-live="polite">
                 {filtering
                   ? results.length === 0
-                    ? `No sessions match “${trimmed}”`
-                    : `${results.length} ${results.length === 1 ? 'session' : 'sessions'} matching “${trimmed}”`
-                  : `${results.length} ${results.length === 1 ? 'session' : 'sessions'} across all projects${
-                      showArchived && archivedCount > 0 ? ' (including archived)' : ''
+                    ? 'No matches'
+                    : `${results.length} ${results.length === 1 ? 'session' : 'sessions'}`
+                  : `${results.length} ${results.length === 1 ? 'session' : 'sessions'}${
+                      showArchived && archivedCount > 0 ? ' · incl. archived' : ''
                     }`}
               </div>
               <button
                 type="button"
                 className="search-archived-toggle"
                 aria-pressed={showArchived}
-                title="Include archived sessions in results"
+                title="Include archived sessions"
                 onClick={() => setShowArchived((current) => !current)}
               >
                 <Archive size={12} aria-hidden="true" />
@@ -174,21 +173,16 @@ export function SearchView({
             {results.length === 0 ? (
               allArchivedHidden ? (
                 <div className="search-no-results">
-                  <p className="search-no-results-title">All sessions are archived</p>
-                  <p className="search-no-results-hint">
-                    Turn on “Show archived” to see archived sessions and restore them here.
-                  </p>
+                  <p className="search-no-results-title">All sessions archived</p>
+                  <p className="search-no-results-hint">Turn on “Show archived” to restore one.</p>
                 </div>
               ) : (
                 <div className="search-no-results">
                   <p className="search-no-results-title">No sessions match “{trimmed}”</p>
                   <p className="search-no-results-hint">
-                    Search looks at session titles across every project. Try a different word or
-                    clear the search to see recent sessions.
+                    Try another word or clear search.
                     {archivedCount > 0 && !showArchived
-                      ? ` ${archivedCount} archived ${
-                          archivedCount === 1 ? 'session is' : 'sessions are'
-                        } hidden — turn on “Show archived” to include them.`
+                      ? ` ${archivedCount} archived hidden.`
                       : ''}
                   </p>
                   <button type="button" className="button" onClick={() => setQuery('')}>

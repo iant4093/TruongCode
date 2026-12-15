@@ -2731,10 +2731,10 @@ export function App() {
       const json = await exportSessionJson();
       const copied = await copyToClipboard(json);
       if (!copied) {
-        pushToast('error', 'Could not copy the session JSON to the clipboard.');
+        pushToast('error', 'Couldn’t copy JSON.');
         return;
       }
-      pushToast('success', 'Session JSON copied to clipboard');
+      pushToast('success', 'JSON copied.');
     } catch (reason) {
       pushToast('error', `Could not export the session: ${describeError(reason)}`);
     }

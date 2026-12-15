@@ -239,7 +239,7 @@ export function CommandPalette({
             aria-autocomplete="list"
             aria-controls={LISTBOX_ID}
             aria-activedescendant={activeOptionId}
-            placeholder="Search commands and sessions…"
+            placeholder="Search…"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={handleInputKeydown}
@@ -277,11 +277,8 @@ export function CommandPalette({
         >
           {nothing ? (
             <div className="palette-empty" role="status">
-              <p className="palette-empty-title">No matching commands or sessions</p>
-              <p className="palette-empty-hint">
-                Try a command like “settings”, “mode” or “export”, or part of a session title or
-                project name.
-              </p>
+              <p className="palette-empty-title">No matches</p>
+              <p className="palette-empty-hint">Try a command or session title.</p>
               <button
                 type="button"
                 className="button palette-empty-clear"

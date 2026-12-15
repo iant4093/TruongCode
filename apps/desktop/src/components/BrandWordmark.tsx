@@ -4,7 +4,8 @@
 // a rounded heavy lowercase `truongcode` split into a solid gradient "truong"
 // half and a stroked "code" half, layered over an offset outline echo, with a
 // small real app-icon mark, a fine dot-grid + soft aura, a one-shot light
-// sweep and staggered letter rise/fade on mount. Decorative only: the wrapper
+// sweep and staggered letter rise/fade on mount. Nothing else sits under the
+// wordmark (T21 removed the tagline/caption and rules for a quieter splash). Decorative only: the wrapper
 // is aria-hidden and the surrounding new-thread section already labels the
 // view; keyboard/composer semantics are untouched. The `new-thread-wordmark`
 // class stays on the root for existing hooks and the Interface chime trigger.
@@ -51,11 +52,6 @@ export function BrandWordmark({ className = '' }: { className?: string }) {
           <WordmarkLetters layer="solid" />
         </span>
       </div>
-      <span className="brand-wordmark-caption">
-        <span className="brand-wordmark-rule" />
-        <span className="brand-wordmark-tag">Local-first · Native runtime</span>
-        <span className="brand-wordmark-rule" />
-      </span>
     </div>
   );
 }

@@ -392,7 +392,7 @@ describe('desktop command list', () => {
   });
 
   it('prefills review and init prompts and exposes the opencode placeholder', () => {
-    expect(COMPOSER_PLACEHOLDER).toBe('Ask anything, / for commands, @ for context…');
+    expect(COMPOSER_PLACEHOLDER).toBe('Ask anything…');
     expect(commandPrefill('review')).toBe(REVIEW_PROMPT);
     expect(commandPrefill('INIT')).toBe(INIT_PROMPT);
     expect(commandPrefill('plan')).toBeNull();

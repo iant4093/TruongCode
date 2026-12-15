@@ -31,6 +31,7 @@ import {
   modelOptionsFor,
   parseModelIds,
   providerAccessHint,
+  providerBlurb,
   providerBrowser,
   providerById,
   providerChoices,
@@ -152,10 +153,10 @@ describe('provider and step copy', () => {
   it('derives the connect heading and three-step eyebrows', () => {
     expect(connectHeading(anthropic())).toBe('Connect Anthropic (Claude)');
     expect(connectHeading(openAi())).toBe('Connect OpenAI (GPT)');
-    expect(PROVIDER_STEP_EYEBROW).toContain('Step 1 of 3');
-    expect(CONNECT_STEP_EYEBROW).toContain('Step 2 of 3');
-    expect(WORKSPACE_STEP_EYEBROW).toContain('Step 3 of 3');
-    expect(CUSTOM_STEP_EYEBROW).toContain('Custom provider');
+    expect(PROVIDER_STEP_EYEBROW).toBe('Setup 1/3');
+    expect(CONNECT_STEP_EYEBROW).toBe('Setup 2/3');
+    expect(WORKSPACE_STEP_EYEBROW).toBe('Setup 3/3');
+    expect(CUSTOM_STEP_EYEBROW).toBe('Setup · Custom');
   });
 
   it('shortens provider labels for inline validation copy only', () => {
@@ -222,8 +223,8 @@ describe('API key state', () => {
     const provider = anthropic({ key_source: 'environment' });
     const status = keyStatusFor(provider, false);
     expect(status.kind).toBe('environment');
-    expect(status.message).toBe('Using ANTHROPIC_API_KEY from your environment');
-    expect(status.detail).toContain('take precedence');
+    expect(status.message).toBe('Using ANTHROPIC_API_KEY');
+    expect(status.detail).toBe('Overrides saved keys.');
     expect(keyStatusFor(provider, true).kind).toBe('environment');
     expect(keyInputNeeded(provider, false)).toBe(false);
     expect(keyInputNeeded(provider, true)).toBe(false);
@@ -235,8 +236,8 @@ describe('API key state', () => {
     const provider = openAi({ key_source: 'stored' });
     const status = keyStatusFor(provider, false);
     expect(status.kind).toBe('stored');
-    expect(status.message).toBe('API key saved on this device');
-    expect(status.detail).toContain('credentials');
+    expect(status.message).toBe('Key saved on this device');
+    expect(status.detail).toBe('Saved locally.');
     expect(canChangeStoredKey(provider, false)).toBe(true);
     expect(keyInputNeeded(provider, false)).toBe(false);
     expect(canKeepStoredKey(provider, false)).toBe(false);
@@ -261,10 +262,10 @@ describe('API key state', () => {
 
   it('validates a non-empty key inline only when the input is actually shown', () => {
     expect(validateApiKey('', true, 'Anthropic (Claude)')).toBe(
-      'Paste your Anthropic API key to continue.',
+      'Paste your Anthropic API key.',
     );
     expect(validateApiKey('   ', true, 'OpenAI (GPT)')).toBe(
-      'Paste your OpenAI API key to continue.',
+      'Paste your OpenAI API key.',
     );
     expect(validateApiKey('sk-ant-abc', true, 'Anthropic (Claude)')).toBeNull();
     expect(validateApiKey('  sk-ant-abc  ', true, 'Anthropic (Claude)')).toBeNull();
@@ -275,8 +276,8 @@ describe('API key state', () => {
 
 describe('workspace validation and submit payload', () => {
   it('requires a non-empty workspace path and trims before validating', () => {
-    expect(validateWorkspacePath('')).toBe('Choose a workspace folder to continue.');
-    expect(validateWorkspacePath('   ')).toBe('Choose a workspace folder to continue.');
+    expect(validateWorkspacePath('')).toBe('Choose a workspace folder.');
+    expect(validateWorkspacePath('   ')).toBe('Choose a workspace folder.');
     expect(validateWorkspacePath('/Users/ian/projects/truongcode')).toBeNull();
     expect(validateWorkspacePath('  /Users/ian/projects/truongcode  ')).toBeNull();
   });
@@ -511,10 +512,10 @@ describe('searchable model list (T7)', () => {
   it('reports local key summary for key-optional custom providers', () => {
     expect(keySummaryFor(customOllama(), '', false)).toBe('Key saved on this device');
     expect(keySummaryFor(customOllama({ key_source: 'missing' }), '', false)).toBe(
-      'No key needed — local endpoint',
+      'No key needed',
     );
     expect(keySummaryFor(anthropic({ key_source: 'environment' }), '', false)).toBe(
-      'Using ANTHROPIC_API_KEY from your environment',
+      'Using ANTHROPIC_API_KEY',
     );
     expect(keySummaryFor(anthropic({ key_source: 'missing' }), 'sk-pasted', false)).toBe(
       'Key ready to save',
@@ -629,7 +630,7 @@ describe('custom provider validation and payload (T7)', () => {
     expect(keyInputNeeded(custom, false)).toBe(true);
     expect(validateApiKey('', true, custom.label, custom.key_required)).toBeNull();
     expect(validateApiKey('', true, 'Anthropic (Claude)', true)).toBe(
-      'Paste your Anthropic API key to continue.',
+      'Paste your Anthropic API key.',
     );
     // A saved custom/provider key is treated like any stored key (Change key flow).
     expect(keyInputNeeded(customOllama(), false)).toBe(false);
@@ -671,19 +672,21 @@ describe('T16 free-models onboarding', () => {
   it('keeps the OpenCode free gateway key-optional in Popular onboarding', () => {
     const provider = opencode();
     expect(providerAccessHint(provider)).toBe('No key needed — free models');
+    expect(providerBlurb(provider)).toBe('Free models, no key needed');
+    expect(providerBlurb(customOllama())).toBe(customOllama().description);
     expect(keyDetectedLabel(provider)).toBeNull();
     expect(keyInputNeeded(provider, false)).toBe(true);
     expect(validateApiKey('', true, provider.label, false)).toBeNull();
     expect(validateApiKey('   ', true, provider.label, false)).toBeNull();
     expect(validateApiKey('sk-opencode-real', true, provider.label, false)).toBeNull();
     expect(keySummaryFor(provider, '', false)).toBe('No key needed — free models');
-    expect(connectSubtitleFor(provider)).toContain("OpenCode's public gateway");
+    expect(connectSubtitleFor(provider)).toContain('Free models');
     expect(connectSubtitleFor(provider)).toContain('no API key needed');
     expect(connectHeading(provider)).toBe('Connect OpenCode (Free models)');
     // Custom-key-optional wording stays specific to custom endpoints.
     expect(providerAccessHint(customOllama())).toBe('API key optional');
-    expect(connectSubtitleFor(customOllama())).toContain('custom provider can run without a key');
-    expect(connectSubtitleFor(anthropic())).toContain('Paste your API key');
+    expect(connectSubtitleFor(customOllama())).toBe('No key needed. Pick a model.');
+    expect(connectSubtitleFor(anthropic())).toBe('Paste your API key and pick a model.');
     // POPULAR_PROVIDER_IDS places OpenCode right after Anthropic.
     expect(POPULAR_PROVIDER_IDS.indexOf('opencode')).toBe(1);
     expect(POPULAR_PROVIDER_IDS.indexOf('anthropic')).toBe(0);

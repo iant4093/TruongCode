@@ -53,12 +53,12 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
     {
       id: 'rename',
       label: 'Rename',
-      description: 'Give this thread a new title',
+      description: 'New title',
     },
     {
       id: 'fork',
       label: 'Fork session',
-      description: 'Copy this thread and its history',
+      description: 'Copy thread and history',
     },
   ];
   if (!options.isChild) {
@@ -67,15 +67,15 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
         id: 'pin',
         label: options.pinned ? 'Unpin from top' : 'Pin to top',
         description: options.pinned
-          ? 'Return this thread to the normal newest-first order'
-          : 'Keep this thread first in the sidebar, Home and Search',
+          ? 'Back to newest-first'
+          : 'Keep first in sidebar, Home and Search',
       },
       {
         id: 'archive',
         label: options.archived ? 'Unarchive session' : 'Archive session',
         description: options.archived
-          ? 'Show this thread in the sidebar and recents again'
-          : 'Hide this thread from the sidebar, Home, Search and palette (nothing is deleted)',
+          ? 'Show in sidebar and recents'
+          : 'Hide from sidebar, Home and Search. Nothing is deleted.',
       },
     );
   }
@@ -88,17 +88,17 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
         {
           id: 'copy-id',
           label: 'Copy session ID',
-          description: 'Copy this session’s full UUID to the clipboard',
+          description: 'Copy full UUID',
         },
         {
           id: 'copy-title',
           label: 'Copy session title',
-          description: 'Copy the displayed session title to the clipboard',
+          description: 'Copy title',
         },
         {
           id: 'copy-project',
           label: 'Copy project path',
-          description: 'Copy this thread’s workspace path to the clipboard',
+          description: 'Copy workspace path',
         },
       ],
     },
@@ -108,7 +108,7 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
         {
           id: 'save-json',
           label: 'Save session JSON…',
-          description: 'Choose a file and save this session’s JSON export',
+          description: 'Save JSON to a file',
         },
       ],
     },
@@ -147,18 +147,15 @@ export function deleteConfirmCopy(
   const count = Math.max(0, Math.trunc(remainingCount));
   let footnote: string;
   if (!isActive) {
-    footnote = 'The session you are viewing stays open.';
+    footnote = 'The current thread stays open.';
   } else if (count > 0) {
-    footnote = `The newest remaining thread will open (${count} ${
-      count === 1 ? 'thread' : 'threads'
-    } left in this workspace).`;
+    footnote = `${count} other ${count === 1 ? 'thread remains' : 'threads remain'}; the newest opens.`;
   } else {
-    footnote =
-      'This is the last thread in this workspace — you will return to a fresh new-thread workbench.';
+    footnote = 'No other threads remain.';
   }
   return {
     heading: 'Delete session?',
-    description: `“${name}” will be permanently deleted, along with its messages and snapshots. This cannot be undone.`,
+    description: `“${name}” and its messages and snapshots will be permanently deleted. This cannot be undone.`,
     footnote,
   };
 }

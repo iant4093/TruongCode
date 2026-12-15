@@ -163,8 +163,7 @@ export function PermissionModal({
           <div>
             <h3 id="permission-title">Permission required</h3>
             <p id="permission-desc">
-              TruongCode paused this turn before running the action below. Nothing happens to your
-              workspace until you choose.
+              Paused before the action below. Choose how to continue.
             </p>
           </div>
         </div>

@@ -3,7 +3,6 @@
 // without a DOM; the visual treatment lives in BrandWordmark.tsx/workbench.css.
 
 export const BRAND_NAME = 'TruongCode';
-export const BRAND_TAGLINE = 'Local-first AI coding workbench';
 /** Lowercase splash wordmark shown only on the new-thread draft. */
 export const WORDMARK_TEXT = 'truongcode';
 

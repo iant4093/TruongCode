@@ -192,7 +192,7 @@ function SidebarImpl({
               {ready
                 ? 'No sessions yet. Send a prompt to start the first thread.'
                 : phase === 'setup'
-                  ? 'Sessions appear once you connect a provider.'
+                  ? 'No sessions yet.'
                   : 'Reading sessions…'}
             </p>
           ) : (

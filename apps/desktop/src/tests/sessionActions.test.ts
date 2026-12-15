@@ -79,16 +79,16 @@ describe('sessionMenuSections', () => {
   it('accurately describes clipboard, path, JSON-file and archive behavior', () => {
     const byId = Object.fromEntries(flat().map((item) => [item.id, item]));
     expect(byId['copy-id']?.description).toContain('UUID');
-    expect(byId['copy-id']?.description).toContain('clipboard');
-    expect(byId['copy-title']?.description).toContain('clipboard');
+    expect(byId['copy-id']?.description).toBe('Copy full UUID');
+    expect(byId['copy-title']?.description).toBe('Copy title');
     expect(byId['copy-project']?.description).toContain('workspace path');
     expect(byId['copy-project']?.description).not.toContain('project ID');
     expect(byId['save-json']?.description).toMatch(/file/i);
     expect(byId['save-json']?.label).toBe('Save session JSON…');
-    expect(byId.archive?.description).toContain('nothing is deleted');
+    expect(byId.archive?.description).toMatch(/nothing is deleted/i);
     expect(byId.archive?.description).toContain('Hide');
     expect(flat({ pinned: false, archived: true, isChild: false })[3]?.description).toContain(
-      'Show this thread',
+      'Show in sidebar',
     );
   });
 });
@@ -100,27 +100,26 @@ describe('deleteConfirmCopy', () => {
     expect(copy.description).toContain('“Harden the AgentRunner step counter”');
     expect(copy.description).toContain('messages and snapshots');
     expect(copy.description).toContain('cannot be undone');
-    expect(copy.footnote).toBe('The session you are viewing stays open.');
+    expect(copy.footnote).toBe('The current thread stays open.');
   });
 
   it('explains the fallback when deleting the active thread and others remain', () => {
     expect(deleteConfirmCopy('Active thread', true, 2).footnote).toBe(
-      'The newest remaining thread will open (2 threads left in this workspace).',
+      '2 other threads remain; the newest opens.',
     );
     expect(deleteConfirmCopy('Active thread', true, 1).footnote).toBe(
-      'The newest remaining thread will open (1 thread left in this workspace).',
+      '1 other thread remains; the newest opens.',
     );
   });
 
   it('explains the clean new-thread fallback when deleting the last thread', () => {
     const copy = deleteConfirmCopy('Last thread', true, 0);
-    expect(copy.footnote).toContain('last thread in this workspace');
-    expect(copy.footnote).toContain('fresh new-thread workbench');
+    expect(copy.footnote).toBe('No other threads remain.');
   });
 
   it('falls back to Untitled session for an empty title and clamps negative counts', () => {
     const copy = deleteConfirmCopy('   ', true, -4);
     expect(copy.description).toContain('“Untitled session”');
-    expect(copy.footnote).toContain('last thread');
+    expect(copy.footnote).toBe('No other threads remain.');
   });
 });
