@@ -235,8 +235,8 @@ fn missing_config_files_use_documented_defaults() {
     assert_eq!(loaded.system_prompt.content, BUNDLED_SYSTEM_PROMPT);
     assert_eq!(loaded.system_prompt.source, SystemPromptSource::Bundled);
     assert_eq!(loaded.system_prompt.path, None);
-    assert_eq!(loaded.catalog.providers.len(), 2);
-    assert_eq!(loaded.catalog.models.len(), 3);
+    assert_eq!(loaded.catalog.providers.len(), 3);
+    assert_eq!(loaded.catalog.models.len(), 4);
     assert_eq!(
         loaded
             .catalog
@@ -262,7 +262,7 @@ fn bundled_model_catalog_parses_and_matches_the_bundled_source() {
         .iter()
         .map(|provider| provider.id.as_str())
         .collect();
-    assert_eq!(provider_ids, ["anthropic", "openai"]);
+    assert_eq!(provider_ids, ["anthropic", "openai", "meta"]);
     let model_ids: Vec<&str> = catalog
         .models
         .iter()
@@ -270,7 +270,12 @@ fn bundled_model_catalog_parses_and_matches_the_bundled_source() {
         .collect();
     assert_eq!(
         model_ids,
-        ["claude-sonnet-4-5", "claude-haiku-4-5", "gpt-4.1"]
+        [
+            "claude-sonnet-4-5",
+            "claude-haiku-4-5",
+            "gpt-4.1",
+            "muse-ember-1.1"
+        ]
     );
     let sonnet = catalog.model("claude-sonnet-4-5").expect("sonnet model");
     assert_eq!(sonnet.provider, "anthropic");

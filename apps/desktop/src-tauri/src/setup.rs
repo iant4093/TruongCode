@@ -128,6 +128,13 @@ fn provider_presentation(provider_id: &str) -> ProviderPresentation {
             key_url: Some(OPENAI_KEY_URL.to_owned()),
             key_placeholder: "sk-…".to_owned(),
         },
+        "meta" => ProviderPresentation {
+            label: "Meta (Muse)".to_owned(),
+            description: "Muse Ember models for long-context, reasoning-heavy coding tasks."
+                .to_owned(),
+            key_url: None,
+            key_placeholder: "Paste your Muse API key".to_owned(),
+        },
         other => ProviderPresentation {
             label: other.to_owned(),
             description: format!("Use your `{other}` API key with the models in your catalog."),
@@ -149,8 +156,9 @@ pub fn provider_short_label(label: &str) -> String {
 /// Friendly display name for a catalog model id.
 ///
 /// `claude-sonnet-4-5` → `Claude Sonnet 4.5`, `claude-haiku-4-5` → `Claude
-/// Haiku 4.5`, `gpt-4.1` → `GPT-4.1`. Unknown ids are returned unchanged so
-/// custom catalog entries always render something meaningful.
+/// Haiku 4.5`, `gpt-4.1` → `GPT-4.1`, `muse-ember-1.1` → `Muse Ember 1.1`.
+/// Unknown ids are returned unchanged so custom catalog entries always render
+/// something meaningful.
 pub fn model_label(model_id: &str) -> String {
     if let Some(rest) = model_id.strip_prefix("claude-") {
         let tokens: Vec<&str> = rest
@@ -184,6 +192,22 @@ pub fn model_label(model_id: &str) -> String {
     if let Some(rest) = model_id.strip_prefix("gpt-") {
         if !rest.is_empty() {
             return format!("GPT-{rest}");
+        }
+    }
+    if let Some(rest) = model_id.strip_prefix("muse-") {
+        let words: Vec<String> = rest
+            .split('-')
+            .filter(|token| !token.is_empty())
+            .map(|token| {
+                if token.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                    token.to_owned()
+                } else {
+                    capitalize(token)
+                }
+            })
+            .collect();
+        if !words.is_empty() {
+            return format!("Muse {}", words.join(" "));
         }
     }
     model_id.to_owned()
@@ -489,6 +513,8 @@ mod tests {
         assert_eq!(model_label("claude-sonnet-4-5"), "Claude Sonnet 4.5");
         assert_eq!(model_label("claude-haiku-4-5"), "Claude Haiku 4.5");
         assert_eq!(model_label("gpt-4.1"), "GPT-4.1");
+        assert_eq!(model_label("muse-ember-1.1"), "Muse Ember 1.1");
+        assert_eq!(model_label("muse-spark-1.3"), "Muse Spark 1.3");
     }
 
     #[test]
@@ -515,6 +541,11 @@ mod tests {
         assert_eq!(openai.label, "OpenAI (GPT)");
         assert_eq!(openai.key_url.as_deref(), Some(OPENAI_KEY_URL));
         assert_eq!(openai.key_placeholder, "sk-…");
+
+        let meta = provider_presentation("meta");
+        assert_eq!(meta.label, "Meta (Muse)");
+        assert!(meta.key_url.is_none());
+        assert_eq!(meta.key_placeholder, "Paste your Muse API key");
 
         let custom = provider_presentation("acme");
         assert_eq!(custom.label, "acme");
@@ -545,7 +576,7 @@ mod tests {
         assert_eq!(info.configured_model.as_deref(), Some("gpt-4.1"));
         assert_eq!(info.preferred_provider.as_deref(), Some("openai"));
         let ids: Vec<&str> = info.providers.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, ["anthropic", "openai"]);
+        assert_eq!(ids, ["anthropic", "openai", "meta"]);
 
         let anthropic = &info.providers[0];
         assert_eq!(anthropic.label, "Anthropic (Claude)");

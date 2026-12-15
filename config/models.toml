@@ -20,6 +20,12 @@ kind = "openai_compat"
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
 
+[[providers]]
+id = "meta"
+kind = "openai_compat"
+base_url = "https://api.meta.ai/v1"
+api_key_env = "META_API_KEY"
+
 [[models]]
 id = "claude-sonnet-4-5"
 provider = "anthropic"
@@ -49,3 +55,14 @@ supports_thinking = false
 supports_caching = false
 input_cost_per_mtok = 2.0
 output_cost_per_mtok = 8.0
+
+[[models]]
+id = "muse-ember-1.1"
+provider = "meta"
+context_window = 1048576
+max_output = 32768
+supports_thinking = false
+supports_caching = false
+# Muse Ember 1.1 is free during the preview; adjust when Meta publishes prices.
+input_cost_per_mtok = 0.0
+output_cost_per_mtok = 0.0
