@@ -1,0 +1,4066 @@
+/* TruongCode Remote — dependency-free companion web app.
+ *
+ * Plain browser JavaScript, no build step, no frameworks and no external
+ * requests. All state comes from the local TruongCode remote HTTP API; the
+ * session cookie is HttpOnly and never visible to this script. Every piece of
+ * server or transcript text is inserted with textContent / DOM nodes, never
+ * unsanitised HTML.
+ */
+(function () {
+  'use strict';
+
+  /* ================================================================ constants */
+
+  var POLL_MS = 700;
+  var HIDDEN_POLL_MS = 5000;
+  var REQUEST_TIMEOUT_MS = 9000;
+  var OFFLINE_AFTER_FAILURES = 3;
+  var MAX_ERROR_LEN = 240;
+  var STORE_PREFIX = 'truongcode-remote:';
+  var DRAFT_PREFIX = STORE_PREFIX + 'draft:';
+
+  /* ================================================================== dom refs */
+
+  function $(id) {
+    return document.getElementById(id);
+  }
+
+  var bootView = $('bootView');
+  var loginView = $('loginView');
+  var loginForm = $('loginForm');
+  var pinInput = $('pinInput');
+  var loginError = $('loginError');
+  var loginNotice = $('loginNotice');
+  var loginNoticeText = $('loginNoticeText');
+  var loginProgress = $('loginProgress');
+  var pairBtn = $('pairBtn');
+  var loginVersion = $('loginVersion');
+
+  var remoteApp = $('remoteApp');
+  var drawerScrim = $('drawerScrim');
+  var sidebar = $('sidebar');
+  var sidebarBrandBtn = $('sidebarBrandBtn');
+  var drawerCloseBtn = $('drawerCloseBtn');
+  var newSessionBtn = $('newSessionBtn');
+  var homeBtn = $('homeBtn');
+  var projectList = $('projectList');
+  var sessionList = $('sessionList');
+  var sessionListEmpty = $('sessionListEmpty');
+  var projectsCount = $('projectsCount');
+  var seeAllBtn = $('seeAllBtn');
+  var sidebarWorkspace = $('sidebarWorkspace');
+  var logoutBtn = $('logoutBtn');
+  var sidebarVersion = $('sidebarVersion');
+  var drawerError = $('drawerError');
+
+  var mainEl = $('main');
+  var mobileBrandBtn = $('mobileBrandBtn');
+  var sessionTitle = $('sessionTitle');
+  var renameBtn = $('renameBtn');
+  var busyBadge = $('busyBadge');
+  var statusPill = $('statusPill');
+  var statusText = $('statusText');
+  var newSessionIconBtn = $('newSessionIconBtn');
+  var menuBtn = $('menuBtn');
+  var banners = $('banners');
+
+  var sessionPane = $('sessionPane');
+  var modelChip = $('modelChip');
+  var modelChipLabel = $('modelChipLabel');
+  var variantChip = $('variantChip');
+  var variantChipLabel = $('variantChipLabel');
+  var modeExplore = $('modeExplore');
+  var modeBuild = $('modeBuild');
+  var modePlan = $('modePlan');
+  var newSessionTopBtn = $('newSessionTopBtn');
+
+  var transcriptScroll = $('transcriptScroll');
+  var transcriptEl = $('transcript');
+  var jumpLatest = $('jumpLatest');
+
+  var composerForm = $('composer');
+  var promptInput = $('promptInput');
+  var composerWorking = $('composerWorking');
+  var composerWorkingText = $('composerWorkingText');
+  var composerHint = $('composerHint');
+  var sendBtn = $('sendBtn');
+  var stopBtn = $('stopBtn');
+
+  var homePane = $('homePane');
+
+  var permissionOverlay = $('permissionOverlay');
+  var permissionDialog = permissionOverlay.querySelector('.permission-dialog');
+  var permissionAction = $('permissionAction');
+  var permissionTarget = $('permissionTarget');
+  var permissionDescRow = $('permissionDescRow');
+  var permissionDetail = $('permissionDetail');
+  var permissionQueue = $('permissionQueue');
+  var permissionError = $('permissionError');
+  var permissionFoot = $('permissionFoot');
+  var permAllowBtn = $('permAllowBtn');
+  var permAlwaysBtn = $('permAlwaysBtn');
+  var permDenyBtn = $('permDenyBtn');
+  var permButtons = [permAllowBtn, permAlwaysBtn, permDenyBtn];
+
+  var modelOverlay = $('modelOverlay');
+  var modelSheet = modelOverlay.querySelector('.sheet');
+  var modelCloseBtn = $('modelCloseBtn');
+  var modelSearch = $('modelSearch');
+  var modelSearchClear = $('modelSearchClear');
+  var modelList = $('modelList');
+  var modelEmpty = $('modelEmpty');
+  var modelError = $('modelError');
+
+  var variantOverlay = $('variantOverlay');
+  var variantSheet = variantOverlay.querySelector('.sheet');
+  var variantCloseBtn = $('variantCloseBtn');
+  var variantDesc = $('variantDesc');
+  var variantList = $('variantList');
+  var variantError = $('variantError');
+
+  var renameOverlay = $('renameOverlay');
+  var renameDialog = renameOverlay.querySelector('.dialog');
+  var renameForm = $('renameForm');
+  var renameInput = $('renameInput');
+  var renameError = $('renameError');
+  var renameCloseBtn = $('renameCloseBtn');
+  var renameCancelBtn = $('renameCancelBtn');
+  var renameSaveBtn = $('renameSaveBtn');
+
+  var liveRegion = $('liveRegion');
+  var toastRegion = $('toastRegion');
+
+  /* ==================================================================== state */
+
+  var state = {
+    authenticated: false,
+    connection: 'connecting',
+    pollFailures: 0,
+    refreshQueued: false,
+    data: null,
+    epoch: 0,
+    actionInFlight: null,
+    actionError: null,
+    view: 'session',
+    draftKey: '__new__',
+    drafts: {},
+    transferDraft: false,
+    openDetails: {},
+    pinnedToBottom: true,
+    scrollAdjusting: false,
+    scrollAdjustTimer: null,
+    transcriptSig: null,
+    navSig: null,
+    homeSig: null,
+    bannerSig: null,
+    modelQuery: '',
+    modelPendingId: null,
+    modelReturnFocus: null,
+    modelListSig: null,
+    variantPendingId: null,
+    variantReturnFocus: null,
+    variantListSig: null,
+    renameReturnFocus: null,
+    drawerOpen: false,
+    drawerReturnFocus: null,
+    permission: {
+      open: false,
+      requestId: null,
+      submitting: false,
+      awaiting: false,
+      chosen: null,
+      error: null,
+      previousFocus: null,
+    },
+    health: null,
+    versionLabel: '',
+  };
+
+  var login = {
+    submitting: false,
+    lockedUntil: 0,
+    lockTimer: null,
+    lockBase: '',
+  };
+
+  var pollTimer = null;
+  var pollInFlight = false;
+  var scrollRaf = 0;
+
+  /* ================================================================= utilities */
+
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function icon(name, cls) {
+    var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'icon' + (cls ? ' ' + cls : ''));
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    var use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    use.setAttribute('href', '#i-' + name);
+    svg.appendChild(use);
+    return svg;
+  }
+
+  function str(value, fallback) {
+    if (typeof value === 'string') return value;
+    if (typeof value === 'number' && isFinite(value)) return String(value);
+    if (typeof value === 'boolean') return String(value);
+    return fallback === undefined ? '' : fallback;
+  }
+
+  function pick(obj) {
+    if (!obj || typeof obj !== 'object') return undefined;
+    for (var i = 1; i < arguments.length; i++) {
+      var v = obj[arguments[i]];
+      if (v !== undefined && v !== null) return v;
+    }
+    return undefined;
+  }
+
+  function finiteNumber(value, fallback) {
+    var n = typeof value === 'number' ? value : Number(value);
+    return typeof n === 'number' && isFinite(n) ? n : fallback;
+  }
+
+  function clampInt(value, fallback, min, max) {
+    var n = Math.round(finiteNumber(value, fallback));
+    if (min !== undefined && n < min) n = min;
+    if (max !== undefined && n > max) n = max;
+    return n;
+  }
+
+  function safeErrorText(raw, fallback) {
+    var s = typeof raw === 'string' ? raw : '';
+    s = s
+      .replace(/<[^>]*>/g, ' ')
+      .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!s) s = fallback || 'Something went wrong. Please try again.';
+    if (s.length > MAX_ERROR_LEN) s = s.slice(0, MAX_ERROR_LEN - 1).trimEnd() + '…';
+    return s;
+  }
+
+  function oneLine(value, max) {
+    var t = str(value).replace(/\s+/g, ' ').trim();
+    if (max && t.length > max) t = t.slice(0, max - 1).trimEnd() + '…';
+    return t;
+  }
+
+  function clipText(value, max) {
+    var s = str(value);
+    if (s.length <= max) return s;
+    return s.slice(0, max).replace(/\s+$/, '') + '\n… (truncated for display)';
+  }
+
+  function announce(message) {
+    if (!liveRegion) return;
+    liveRegion.textContent = '';
+    window.setTimeout(function () {
+      liveRegion.textContent = str(message);
+    }, 30);
+  }
+
+  function showToast(text) {
+    if (!toastRegion) return;
+    var node = el('div', 'toast', text);
+    toastRegion.appendChild(node);
+    window.setTimeout(function () {
+      if (node.parentNode) node.parentNode.removeChild(node);
+    }, 1700);
+  }
+
+  function baseName(path) {
+    var s = str(path).replace(/[\\/]+$/, '');
+    if (!s) return '';
+    var parts = s.split(/[\\/]/);
+    return parts[parts.length - 1] || s;
+  }
+
+  function shortenWorkspacePath(path) {
+    var s = str(path);
+    if (!s) return '';
+    var parts = s.split(/[\\/]+/).filter(Boolean);
+    if (parts.length <= 2) return s;
+    return '\u2026/' + parts.slice(-2).join('/');
+  }
+
+  function formatRelative(ms) {
+    var t = finiteNumber(ms, 0);
+    if (!t) return '';
+    var now = Date.now();
+    var diff = now - t;
+    if (diff < 0) return 'just now';
+    var sec = Math.floor(diff / 1000);
+    if (sec < 45) return 'just now';
+    var min = Math.floor(sec / 60);
+    if (min < 60) return min + 'm ago';
+    var hr = Math.floor(min / 60);
+    if (hr < 24) return hr + 'h ago';
+    var days = Math.floor(hr / 24);
+    if (days === 1) return 'yesterday';
+    if (days < 7) return days + 'd ago';
+    var d = new Date(t);
+    var sameYear = d.getFullYear() === new Date().getFullYear();
+    try {
+      return d.toLocaleDateString(undefined, sameYear ? { month: 'short', day: 'numeric' } : { year: 'numeric', month: 'short', day: 'numeric' });
+    } catch (_) {
+      return days + 'd ago';
+    }
+  }
+
+  function formatAbsolute(ms) {
+    var t = finiteNumber(ms, 0);
+    if (!t) return '';
+    try {
+      return new Date(t).toLocaleString();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function formatTokenCount(value) {
+    var n = finiteNumber(value, 0);
+    if (n <= 0) return '';
+    if (n >= 1000000) return (Math.round(n / 100000) / 10).toFixed(1).replace(/\.0$/, '') + 'M';
+    if (n >= 1000) return (Math.round(n / 100) / 10).toFixed(1).replace(/\.0$/, '') + 'k';
+    return String(Math.round(n));
+  }
+
+  function formatCost(value) {
+    var n = finiteNumber(value, 0);
+    if (n <= 0) return '';
+    if (n >= 1) return '$' + n.toFixed(2);
+    if (n >= 0.01) return '$' + n.toFixed(3);
+    return '$' + n.toFixed(4);
+  }
+
+  function trimPrice(value) {
+    var n = finiteNumber(value, NaN);
+    if (!isFinite(n)) return '';
+    if (n === 0) return '$0';
+    var fixed = n >= 1 ? n.toFixed(2) : n.toFixed(3);
+    fixed = fixed.replace(/0+$/, '').replace(/\.$/, '');
+    return '$' + fixed;
+  }
+
+  function safeHref(rawUrl) {
+    var s = str(rawUrl).trim();
+    if (!s) return null;
+    try {
+      var u = new URL(s, window.location.origin);
+      if (u.protocol === 'http:' || u.protocol === 'https:') return u.href;
+    } catch (_) {
+      /* fall through */
+    }
+    return null;
+  }
+
+  function copyText(text) {
+    var value = str(text);
+    if (!value) return Promise.resolve(false);
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(value).then(
+        function () {
+          return true;
+        },
+        function () {
+          return legacyCopy(value);
+        }
+      );
+    }
+    return Promise.resolve(legacyCopy(value));
+  }
+
+  function legacyCopy(value) {
+    var ta = null;
+    try {
+      ta = document.createElement('textarea');
+      ta.value = value;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-1000px';
+      ta.style.left = '0';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, value.length);
+      return document.execCommand('copy');
+    } catch (_) {
+      return false;
+    } finally {
+      if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+    }
+  }
+
+  /* ================================================================== labels */
+
+  var PROVIDER_LABELS = {
+    anthropic: 'Anthropic',
+    openai: 'OpenAI',
+    google: 'Google',
+    openrouter: 'OpenRouter',
+    meta: 'Meta',
+    deepseek: 'DeepSeek',
+    xai: 'xAI',
+    groq: 'Groq',
+    mistral: 'Mistral',
+    ollama: 'Ollama',
+    custom: 'Custom',
+  };
+
+  var MODEL_WORDS = {
+    gpt: 'GPT',
+    ai: 'AI',
+    vl: 'VL',
+    oss: 'OSS',
+    glm: 'GLM',
+    api: 'API',
+    url: 'URL',
+    mcp: 'MCP',
+    deepseek: 'DeepSeek',
+    openai: 'OpenAI',
+    openrouter: 'OpenRouter',
+    xai: 'xAI',
+    claude: 'Claude',
+    gemini: 'Gemini',
+    llama: 'Llama',
+    qwen: 'Qwen',
+    kimi: 'Kimi',
+    grok: 'Grok',
+    mistral: 'Mistral',
+    muse: 'Muse',
+    gemma: 'Gemma',
+  };
+
+  var EFFORT_LABELS = {
+    default: 'Default',
+    low: 'Low',
+    medium: 'Medium',
+    high: 'High',
+    xhigh: 'XHigh',
+    max: 'Max',
+  };
+
+  var EFFORT_HINTS = {
+    default: 'Let the model decide',
+    low: 'Quick, light reasoning',
+    medium: 'Balanced thinking',
+    high: 'Deeper reasoning',
+    xhigh: 'Extended reasoning',
+    max: 'Most thorough reasoning',
+  };
+
+  var ACTION_LABELS = {
+    read: 'Read',
+    edit: 'Edit',
+    write: 'Write',
+    glob: 'Find files',
+    grep: 'Search',
+    list: 'List',
+    shell: 'Shell',
+    bash: 'Shell',
+    webfetch: 'Web fetch',
+    subagent: 'Subagent',
+    task: 'Subagent',
+    todowrite: 'Update todos',
+    apply_patch: 'Apply patch',
+  };
+
+  var TOOL_LABELS = {
+    read: 'Read',
+    write: 'Write',
+    edit: 'Edit',
+    apply_patch: 'Apply patch',
+    bash: 'Shell',
+    shell: 'Shell',
+    glob: 'Find files',
+    grep: 'Search',
+    list: 'List',
+    webfetch: 'Web fetch',
+    todowrite: 'Todos',
+    task: 'Subagent',
+    subagent: 'Subagent',
+  };
+
+  var TOOL_ICONS = {
+    read: 'file-text',
+    write: 'edit',
+    edit: 'edit',
+    apply_patch: 'edit',
+    bash: 'terminal',
+    shell: 'terminal',
+    glob: 'folder',
+    grep: 'search',
+    list: 'folder',
+    webfetch: 'globe',
+    todowrite: 'list-checks',
+    task: 'bot',
+    subagent: 'bot',
+  };
+
+  function providerLabel(id) {
+    var key = str(id).toLowerCase();
+    if (!key) return 'Other';
+    if (PROVIDER_LABELS[key]) return PROVIDER_LABELS[key];
+    return key.charAt(0).toUpperCase() + key.slice(1);
+  }
+
+  function providerInitials(id) {
+    var label = providerLabel(id).replace(/[^A-Za-z0-9]/g, '');
+    return (label.slice(0, 2) || '?').toUpperCase();
+  }
+
+  function humanizeModelId(rawId) {
+    var s = str(rawId).trim();
+    if (!s) return 'Model';
+    var slash = s.lastIndexOf('/');
+    if (slash >= 0) s = s.slice(slash + 1);
+    s = s.replace(/:[A-Za-z0-9._-]+$/, '');
+    var parts = s.split(/[-_]+/).filter(Boolean);
+    if (!parts.length) return s || 'Model';
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var tok = parts[i];
+      if (/^\d+$/.test(tok) && /^\d+$/.test(parts[i + 1] || '')) {
+        var version = tok;
+        while (/^\d+$/.test(parts[i + 1] || '')) {
+          i += 1;
+          version += '.' + parts[i];
+        }
+        out.push(version);
+        continue;
+      }
+      var lower = tok.toLowerCase();
+      if (MODEL_WORDS[lower]) out.push(MODEL_WORDS[lower]);
+      else if (/^v\d+(\.\d+)*$/i.test(tok)) out.push('V' + tok.slice(1));
+      else if (/^[a-z]\d+[a-z]?$/i.test(tok)) out.push(tok.toUpperCase());
+      else out.push(tok.charAt(0).toUpperCase() + tok.slice(1));
+    }
+    return out.join(' ');
+  }
+
+  function modelLabelFromId(id, provider) {
+    var s = str(id);
+    if (!s) return 'Model';
+    var p = str(provider).toLowerCase();
+    if (p && s.toLowerCase().indexOf(p + '/') === 0) s = s.slice(p.length + 1);
+    return humanizeModelId(s);
+  }
+
+  function modeLabel(mode) {
+    var m = str(mode).toLowerCase();
+    if (m === 'build') return 'Build';
+    if (m === 'plan') return 'Plan';
+    if (m === 'explore') return 'Explore';
+    return m ? m.charAt(0).toUpperCase() + m.slice(1) : 'Build';
+  }
+
+  function actionLabel(action) {
+    var raw = str(action).trim();
+    if (!raw) return 'Action';
+    var key = raw.toLowerCase();
+    if (ACTION_LABELS[key]) return ACTION_LABELS[key];
+    var colon = key.indexOf(':');
+    if (colon > 0 && ACTION_LABELS[key.slice(0, colon)]) return ACTION_LABELS[key.slice(0, colon)];
+    return key.replace(/[_-]+/g, ' ').replace(/\b\w/g, function (c) {
+      return c.toUpperCase();
+    });
+  }
+
+  function toolDisplayName(name) {
+    var raw = str(name).trim() || 'Tool';
+    var key = raw.toLowerCase();
+    if (TOOL_LABELS[key]) return TOOL_LABELS[key];
+    return raw.replace(/[_-]+/g, ' ').replace(/\b\w/g, function (c) {
+      return c.toUpperCase();
+    });
+  }
+
+  function toolIconName(name) {
+    var k = str(name).toLowerCase();
+    if (TOOL_ICONS[k]) return TOOL_ICONS[k];
+    if (k.indexOf('search') >= 0 || k.indexOf('grep') >= 0) return 'search';
+    if (k.indexOf('read') >= 0 || k.indexOf('fetch') >= 0 && k.indexOf('web') < 0) return 'file-text';
+    if (k.indexOf('web') >= 0) return 'globe';
+    if (k.indexOf('edit') >= 0 || k.indexOf('write') >= 0 || k.indexOf('patch') >= 0) return 'edit';
+    if (k.indexOf('bash') >= 0 || k.indexOf('shell') >= 0 || k.indexOf('exec') >= 0) return 'terminal';
+    if (k.indexOf('todo') >= 0) return 'list-checks';
+    if (k.indexOf('agent') >= 0 || k.indexOf('task') >= 0) return 'bot';
+    return 'wrench';
+  }
+
+  function effortLabel(id) {
+    var key = str(id).toLowerCase();
+    if (!key || key === 'default') return 'Default';
+    if (EFFORT_LABELS[key]) return EFFORT_LABELS[key];
+    return key.charAt(0).toUpperCase() + key.slice(1);
+  }
+
+  /* ================================================================= markdown */
+
+  var INLINE_RE = /(`+)([^`\n]+?)\1|\*\*([^\n]+?)\*\*|\*([^*\n]+?)\*|\[([^\]\n]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()]+)/g;
+
+  function appendInline(parent, text) {
+    var src = str(text);
+    if (!src) return;
+    // A fresh regex per call keeps recursive inline parsing (bold/italic/link
+    // labels) isolated from the outer scan.
+    var re = new RegExp(INLINE_RE.source, 'g');
+    var last = 0;
+    var m;
+    while ((m = re.exec(src)) !== null) {
+      if (m.index > last) parent.appendChild(document.createTextNode(src.slice(last, m.index)));
+      if (m[1] !== undefined) {
+        var code = el('code', '', String(m[2]).replace(/^ (.+) $/, '$1'));
+        parent.appendChild(code);
+      } else if (m[3] !== undefined) {
+        var strong = el('strong');
+        appendInline(strong, m[3]);
+        parent.appendChild(strong);
+      } else if (m[4] !== undefined) {
+        if (/^\s|\s$/.test(m[4])) {
+          parent.appendChild(document.createTextNode(m[0]));
+        } else {
+          var em = el('em');
+          appendInline(em, m[4]);
+          parent.appendChild(em);
+        }
+      } else if (m[5] !== undefined) {
+        appendLink(parent, m[5], m[6]);
+      } else if (m[7] !== undefined) {
+        var rawUrl = m[7];
+        var tail = '';
+        while (/[.,;:!?]$/.test(rawUrl)) {
+          tail = rawUrl.slice(-1) + tail;
+          rawUrl = rawUrl.slice(0, -1);
+        }
+        while (rawUrl.charAt(rawUrl.length - 1) === ')' && (rawUrl.match(/\(/g) || []).length < (rawUrl.match(/\)/g) || []).length) {
+          tail = ')' + tail;
+          rawUrl = rawUrl.slice(0, -1);
+        }
+        var href = safeHref(rawUrl);
+        if (href) {
+          var a = el('a');
+          a.href = href;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.textContent = rawUrl;
+          parent.appendChild(a);
+        } else {
+          parent.appendChild(document.createTextNode(rawUrl));
+        }
+        if (tail) parent.appendChild(document.createTextNode(tail));
+      }
+      last = re.lastIndex;
+      if (m[0].length === 0) re.lastIndex += 1;
+    }
+    if (last < src.length) parent.appendChild(document.createTextNode(src.slice(last)));
+  }
+
+  function appendLink(parent, label, rawUrl) {
+    var href = safeHref(rawUrl);
+    if (href) {
+      var a = el('a');
+      a.href = href;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      appendInline(a, label || rawUrl);
+      parent.appendChild(a);
+    } else {
+      appendInline(parent, label || '');
+      if (rawUrl) parent.appendChild(document.createTextNode(' (' + str(rawUrl) + ')'));
+    }
+  }
+
+  function appendInlineLines(parent, lines) {
+    for (var i = 0; i < lines.length; i++) {
+      if (i > 0) parent.appendChild(document.createElement('br'));
+      appendInline(parent, lines[i]);
+    }
+  }
+
+  function buildCodeBlock(codeText, info, isOpen) {
+    var wrap = el('div', 'code-block' + (isOpen ? ' is-streaming' : ''));
+    var head = el('div', 'code-head');
+    var langRaw = str(info).trim().split(/\s+/)[0] || '';
+    var lang = langRaw.replace(/[^A-Za-z0-9_+#.-]/g, '').slice(0, 20);
+    head.appendChild(el('span', 'code-lang', lang || 'code'));
+    var copyBtn = el('button', 'code-copy');
+    copyBtn.type = 'button';
+    copyBtn.setAttribute('data-copy-code', '1');
+    copyBtn.setAttribute('aria-label', 'Copy code block');
+    copyBtn.appendChild(icon('copy'));
+    copyBtn.appendChild(el('span', 'code-copy-label', 'Copy'));
+    head.appendChild(copyBtn);
+    wrap.appendChild(head);
+    var pre = el('pre');
+    var code = el('code', '', codeText);
+    pre.appendChild(code);
+    wrap.appendChild(pre);
+    return wrap;
+  }
+
+  function renderMarkdown(text) {
+    var frag = document.createDocumentFragment();
+    var src = str(text).replace(/\r\n?/g, '\n');
+    var lines = src.split('\n');
+    var i = 0;
+    var para = [];
+
+    function flushPara() {
+      if (!para.length) return;
+      var p = el('p');
+      appendInlineLines(p, para);
+      frag.appendChild(p);
+      para = [];
+    }
+
+    while (i < lines.length) {
+      var line = lines[i];
+
+      // Fenced code blocks (also tolerate an unterminated fence while streaming)
+      var fence = line.match(/^\s{0,3}(`{3,}|~{3,})\s*([^`]*)$/);
+      if (fence) {
+        flushPara();
+        var marker = fence[1].charAt(0);
+        var markerLen = fence[1].length;
+        var info = fence[2] || '';
+        var closeRe = new RegExp('^\\s{0,3}' + (marker === '`' ? '`' : '~') + '{' + markerLen + ',}\\s*$');
+        var codeLines = [];
+        i += 1;
+        var closed = false;
+        while (i < lines.length) {
+          if (closeRe.test(lines[i])) {
+            closed = true;
+            i += 1;
+            break;
+          }
+          codeLines.push(lines[i]);
+          i += 1;
+        }
+        frag.appendChild(buildCodeBlock(codeLines.join('\n'), info, !closed));
+        continue;
+      }
+
+      // ATX headings
+      var heading = line.match(/^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/);
+      if (heading) {
+        flushPara();
+        var level = heading[1].length;
+        var tag = level <= 2 ? 'h3' : level === 3 ? 'h4' : 'h5';
+        var h = el(tag);
+        appendInline(h, heading[2]);
+        frag.appendChild(h);
+        i += 1;
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line)) {
+        flushPara();
+        frag.appendChild(el('hr'));
+        i += 1;
+        continue;
+      }
+
+      // Blockquote (lightweight: one paragraph)
+      if (/^\s{0,3}>\s?/.test(line)) {
+        flushPara();
+        var quoteLines = [];
+        while (i < lines.length && /^\s{0,3}>\s?/.test(lines[i])) {
+          quoteLines.push(lines[i].replace(/^\s{0,3}>\s?/, ''));
+          i += 1;
+        }
+        var bq = el('blockquote');
+        appendInlineLines(bq, quoteLines);
+        frag.appendChild(bq);
+        continue;
+      }
+
+      // Lists
+      var itemMatch = line.match(/^\s{0,3}([-*+]|\d{1,3}[.)])\s+(.*)$/);
+      if (itemMatch) {
+        flushPara();
+        var ordered = /\d/.test(itemMatch[1]);
+        var list = el(ordered ? 'ol' : 'ul');
+        if (ordered) {
+          var startNum = parseInt(itemMatch[1], 10);
+          if (isFinite(startNum) && startNum !== 1) list.setAttribute('start', String(startNum));
+        }
+        while (i < lines.length) {
+          var im = lines[i].match(/^\s{0,3}([-*+]|\d{1,3}[.)])\s+(.*)$/);
+          if (!im || /\d/.test(im[1]) !== ordered) break;
+          var itemLines = [im[2]];
+          i += 1;
+          while (
+            i < lines.length &&
+            !/^\s*$/.test(lines[i]) &&
+            !/^\s{0,3}([-*+]|\d{1,3}[.)])\s+/.test(lines[i]) &&
+            !/^\s{0,3}(`{3,}|~{3,})/.test(lines[i]) &&
+            !/^\s{0,3}#{1,6}\s+/.test(lines[i]) &&
+            !/^\s{0,3}>\s?/.test(lines[i])
+          ) {
+            itemLines.push(lines[i].replace(/^\s{1,6}/, ''));
+            i += 1;
+          }
+          var li = el('li');
+          appendInlineLines(li, itemLines);
+          list.appendChild(li);
+        }
+        frag.appendChild(list);
+        continue;
+      }
+
+      // Blank line ends a paragraph
+      if (/^\s*$/.test(line)) {
+        flushPara();
+        i += 1;
+        continue;
+      }
+
+      para.push(line);
+      i += 1;
+    }
+
+    flushPara();
+    return frag;
+  }
+
+  /* =============================================================== API client */
+
+  function ApiError(kind, message, status, data, retryAfterSeconds) {
+    this.name = 'ApiError';
+    this.kind = kind;
+    this.message = message;
+    this.status = status || 0;
+    this.data = data || null;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+  ApiError.prototype = Object.create(Error.prototype);
+  ApiError.prototype.constructor = ApiError;
+
+  function defaultHttpMessage(status) {
+    if (status === 401) return 'Your session has ended. Pair again to reconnect.';
+    if (status === 403) return 'The server refused that request.';
+    if (status === 404) return 'That item could not be found on the server.';
+    if (status === 409) return 'The server is busy right now. Try again in a moment.';
+    if (status === 413) return 'That request is too large for the server.';
+    if (status === 429) return 'Too many attempts.';
+    if (status >= 500) return 'The TruongCode server hit an unexpected error.';
+    return 'The server rejected that request (HTTP ' + status + ').';
+  }
+
+  function request(path, opts) {
+    opts = opts || {};
+    var method = opts.method || 'GET';
+    var controller = new AbortController();
+    var timedOut = false;
+    var timer = window.setTimeout(function () {
+      timedOut = true;
+      try {
+        controller.abort();
+      } catch (_) {}
+    }, opts.timeoutMs || REQUEST_TIMEOUT_MS);
+    var headers = { Accept: 'application/json' };
+    var init = {
+      method: method,
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: headers,
+      signal: controller.signal,
+    };
+    if (method !== 'GET') {
+      headers['Content-Type'] = 'application/json';
+      headers['X-TC-Remote'] = '1';
+      init.body = JSON.stringify(opts.body === undefined ? {} : opts.body);
+    }
+    return fetch(path, init)
+      .then(
+        function (res) {
+          window.clearTimeout(timer);
+          var ct = (res.headers.get('content-type') || '').toLowerCase();
+          var parse = ct.indexOf('application/json') >= 0 || ct.indexOf('+json') >= 0 ? res.json() : res.text().then(function (t) {
+            if (!t) return null;
+            try {
+              return JSON.parse(t);
+            } catch (_) {
+              return null;
+            }
+          });
+          return parse
+            .catch(function () {
+              return null;
+            })
+            .then(function (data) {
+              if (res.ok) return data;
+              var raw = data && typeof data === 'object' ? (data.error !== undefined ? data.error : data.message) : null;
+              var retry = null;
+              if (data && typeof data === 'object' && data.retryAfterSeconds != null) {
+                retry = finiteNumber(data.retryAfterSeconds, null);
+              }
+              if (retry === null) {
+                var headerRetry = res.headers.get('retry-after');
+                if (headerRetry != null) retry = finiteNumber(headerRetry, null);
+              }
+              var kind = res.status === 401 ? 'unauthorized' : 'http';
+              throw new ApiError(kind, safeErrorText(raw, defaultHttpMessage(res.status)), res.status, data, retry);
+            });
+        },
+        function (err) {
+          window.clearTimeout(timer);
+          if (err && err.name === 'AbortError') {
+            throw new ApiError('timeout', timedOut ? 'The server took too long to respond.' : 'The request was cancelled.', 0);
+          }
+          throw new ApiError('network', "Couldn't reach the TruongCode server.", 0);
+        }
+      )
+      .catch(function (err) {
+        window.clearTimeout(timer);
+        if (err instanceof ApiError) throw err;
+        throw new ApiError('network', "Couldn't reach the TruongCode server.", 0);
+      });
+  }
+
+  function isStatePayload(data) {
+    return !!(data && typeof data === 'object' && data.snapshot && typeof data.snapshot === 'object' && !Array.isArray(data.snapshot));
+  }
+
+  function buildState(raw) {
+    var snapRaw = raw && raw.snapshot && typeof raw.snapshot === 'object' ? raw.snapshot : {};
+    var homeRaw = raw && raw.home && typeof raw.home === 'object' ? raw.home : {};
+    var snapshot = Object.assign({}, snapRaw);
+    snapshot.session = snapRaw.session && typeof snapRaw.session === 'object' ? snapRaw.session : null;
+    snapshot.sessions = Array.isArray(snapRaw.sessions) ? snapRaw.sessions : [];
+    snapshot.messages = Array.isArray(snapRaw.messages) ? snapRaw.messages : [];
+    snapshot.models = Array.isArray(snapRaw.models) ? snapRaw.models : [];
+    snapshot.reasoningVariants = Array.isArray(snapRaw.reasoningVariants) ? snapRaw.reasoningVariants.filter(function (v) {
+      return v && typeof v === 'object' && v.id != null;
+    }) : [];
+    snapshot.warnings = Array.isArray(snapRaw.warnings) ? snapRaw.warnings.filter(function (w) {
+      return typeof w === 'string' && w.trim().length > 0;
+    }) : [];
+    snapshot.busy = !!snapRaw.busy;
+    snapshot.mode = str(snapRaw.mode, 'build');
+    snapshot.modelId = str(snapRaw.modelId);
+    snapshot.workspacePath = str(snapRaw.workspacePath);
+    snapshot.reasoningEffort = snapRaw.reasoningEffort == null ? null : String(snapRaw.reasoningEffort);
+    var home = Object.assign({}, homeRaw);
+    home.workspacePath = str(homeRaw.workspacePath, snapshot.workspacePath);
+    home.projects = Array.isArray(homeRaw.projects) ? homeRaw.projects.filter(function (p) {
+      return p && typeof p === 'object';
+    }) : [];
+    home.sessions = Array.isArray(homeRaw.sessions) ? homeRaw.sessions.filter(function (s) {
+      return s && typeof s === 'object';
+    }) : [];
+    var pending = Array.isArray(raw && raw.pendingPermissions) ? raw.pendingPermissions.filter(function (p) {
+      return p && typeof p === 'object' && p.id != null;
+    }) : [];
+    return { snapshot: snapshot, home: home, pendingPermissions: pending };
+  }
+
+  /* ============================================================== state views */
+
+  function snapshot() {
+    return state.data && state.data.snapshot ? state.data.snapshot : null;
+  }
+
+  function homeData() {
+    return state.data && state.data.home ? state.data.home : null;
+  }
+
+  function pendingPermissions() {
+    return state.data && Array.isArray(state.data.pendingPermissions) ? state.data.pendingPermissions : [];
+  }
+
+  function canMutate() {
+    return !!(state.authenticated && state.data && state.connection === 'live' && state.actionInFlight === null);
+  }
+
+  function connectionIssueMessage() {
+    if (state.connection === 'live') return '';
+    if (state.connection === 'offline') return "You're offline. Reconnect, then try again.";
+    if (state.connection === 'reconnecting') return 'Connection lost — reconnecting. Try again in a moment.';
+    return 'Still connecting to TruongCode. Try again in a moment.';
+  }
+
+  function currentModel() {
+    var snap = snapshot();
+    if (!snap || !snap.modelId) return null;
+    var models = snap.models || [];
+    for (var i = 0; i < models.length; i++) {
+      if (models[i] && models[i].id === snap.modelId) return models[i];
+    }
+    return { id: snap.modelId, provider: '', reasoningVariants: snap.reasoningVariants || [] };
+  }
+
+  function effortOptions(snap) {
+    var raw = snap && Array.isArray(snap.reasoningVariants) ? snap.reasoningVariants : [];
+    var options = [{ id: 'default', label: 'Default', hint: EFFORT_HINTS.default }];
+    var seen = { default: true };
+    for (var i = 0; i < raw.length; i++) {
+      var v = raw[i];
+      if (!v || v.id == null) continue;
+      var id = String(v.id);
+      var key = id.toLowerCase();
+      if (seen[key]) continue;
+      seen[key] = true;
+      options.push({ id: id, label: str(v.label).trim() || effortLabel(id), hint: EFFORT_HINTS[key] || '' });
+    }
+    return options;
+  }
+
+  function currentEffortId(snap) {
+    var effort = snap ? snap.reasoningEffort : null;
+    if (!effort || String(effort).toLowerCase() === 'default') return 'default';
+    return String(effort);
+  }
+
+  function currentEffortLabel(snap) {
+    var current = currentEffortId(snap);
+    if (current === 'default') return 'Default';
+    var options = effortOptions(snap);
+    for (var i = 0; i < options.length; i++) {
+      if (String(options[i].id).toLowerCase() === current.toLowerCase()) return options[i].label;
+    }
+    return effortLabel(current);
+  }
+
+  function messagesForActive() {
+    var snap = snapshot();
+    if (!snap) return [];
+    var list = Array.isArray(snap.messages) ? snap.messages : [];
+    var sid = snap.session && snap.session.id != null ? String(snap.session.id) : '';
+    var tagged = false;
+    for (var i = 0; i < list.length; i++) {
+      var m = list[i];
+      if (m && (m.sessionId !== undefined || m.session_id !== undefined)) {
+        tagged = true;
+        break;
+      }
+    }
+    if (!tagged) return sid ? list : [];
+    if (!sid) return [];
+    return list.filter(function (m) {
+      return m && (String(m.sessionId) === sid || String(m.session_id) === sid);
+    });
+  }
+
+  function deriveNavigation() {
+    var snap = snapshot();
+    var h = homeData();
+    var workspacePath = snap ? str(snap.workspacePath) : h ? str(h.workspacePath) : '';
+    var currentSessionId = snap && snap.session && snap.session.id != null ? String(snap.session.id) : null;
+    var rawProjects = h && Array.isArray(h.projects) ? h.projects : [];
+    var projects = [];
+    rawProjects.forEach(function (p) {
+      if (!p || (!p.path && !p.name)) return;
+      var path = str(p.path);
+      projects.push({
+        path: path,
+        name: str(p.name).trim() || baseName(path) || 'Workspace',
+        sessionCount: clampInt(p.sessionCount, 0, 0, 100000),
+        updatedAt: finiteNumber(p.updatedAt, 0),
+      });
+    });
+    if (!projects.length && workspacePath) {
+      projects.push({
+        path: workspacePath,
+        name: baseName(workspacePath) || 'Workspace',
+        sessionCount: snap && Array.isArray(snap.sessions) ? snap.sessions.length : 0,
+        updatedAt: 0,
+      });
+    }
+    var nameByPath = {};
+    projects.forEach(function (p) {
+      if (p.path) nameByPath[p.path] = p.name;
+    });
+    var rawSessions = h && Array.isArray(h.sessions) ? h.sessions : [];
+    if (!rawSessions.length && snap && Array.isArray(snap.sessions)) {
+      rawSessions = snap.sessions.map(function (s) {
+        return Object.assign({ workspacePath: workspacePath }, s);
+      });
+    }
+    var sessions = [];
+    rawSessions.forEach(function (s) {
+      if (!s || s.id == null) return;
+      var wsPath = str(s.workspacePath) || workspacePath;
+      sessions.push({
+        id: String(s.id),
+        parentId: s.parentId != null && s.parentId !== '' ? String(s.parentId) : null,
+        title: str(s.title).trim() || 'Untitled session',
+        mode: str(s.mode, 'build'),
+        workspacePath: wsPath,
+        updatedAt: finiteNumber(s.updatedAt, 0),
+        projectName: nameByPath[wsPath] || baseName(wsPath) || 'Workspace',
+      });
+    });
+    sessions.sort(function (a, b) {
+      return b.updatedAt - a.updatedAt;
+    });
+    return {
+      projects: projects,
+      sessions: sessions,
+      workspacePath: workspacePath,
+      currentSessionId: currentSessionId,
+      nameByPath: nameByPath,
+    };
+  }
+
+  /* ================================================================== drafts */
+
+  function loadDraft(key) {
+    if (Object.prototype.hasOwnProperty.call(state.drafts, key)) return state.drafts[key];
+    var value = '';
+    try {
+      var stored = window.localStorage.getItem(DRAFT_PREFIX + key);
+      if (stored != null) value = String(stored);
+    } catch (_) {}
+    state.drafts[key] = value;
+    return value;
+  }
+
+  function saveDraft(key, value) {
+    var v = str(value);
+    state.drafts[key] = v;
+    try {
+      if (v) window.localStorage.setItem(DRAFT_PREFIX + key, v);
+      else window.localStorage.removeItem(DRAFT_PREFIX + key);
+    } catch (_) {}
+  }
+
+  function clearDraft(key) {
+    delete state.drafts[key];
+    try {
+      window.localStorage.removeItem(DRAFT_PREFIX + key);
+    } catch (_) {}
+  }
+
+  function clearAllDrafts() {
+    state.drafts = {};
+    try {
+      var keys = [];
+      for (var i = 0; i < window.localStorage.length; i++) {
+        var k = window.localStorage.key(i);
+        if (k && k.indexOf(DRAFT_PREFIX) === 0) keys.push(k);
+      }
+      keys.forEach(function (k) {
+        window.localStorage.removeItem(k);
+      });
+    } catch (_) {}
+  }
+
+  /* ============================================================ status & chrome */
+
+  var CONNECTION_LABELS = {
+    connecting: 'Connecting…',
+    live: 'Live',
+    reconnecting: 'Reconnecting…',
+    offline: 'Offline',
+  };
+
+  function updateStatusPill() {
+    var conn = state.connection;
+    var label = CONNECTION_LABELS[conn] || 'Connecting…';
+    statusText.textContent = label;
+    statusPill.classList.remove('is-connecting', 'is-live', 'is-reconnecting', 'is-offline');
+    statusPill.classList.add('is-' + (CONNECTION_LABELS[conn] ? conn : 'connecting'));
+    statusPill.setAttribute('aria-label', 'Connection: ' + label);
+    statusPill.title = 'Connection: ' + label;
+  }
+
+  function setConnection(next) {
+    state.connection = next;
+    updateStatusPill();
+    renderBanners();
+    updateHeader();
+    updateComposer();
+  }
+
+  function updateVersionLabels() {
+    var version = state.health && typeof state.health.version === 'string' ? state.health.version.trim().slice(0, 24) : '';
+    if (version) {
+      loginVersion.textContent = 'TruongCode Remote · Server v' + version;
+      loginVersion.hidden = false;
+      sidebarVersion.textContent = 'v' + version;
+      state.versionLabel = 'v' + version;
+    } else {
+      loginVersion.hidden = true;
+      loginVersion.textContent = '';
+      sidebarVersion.textContent = '';
+      state.versionLabel = '';
+    }
+  }
+
+  function focusComposer() {
+    if (state.view !== 'session') return;
+    if (!permissionOverlay.hidden) return;
+    try {
+      promptInput.focus({ preventScroll: true });
+    } catch (_) {}
+  }
+
+  function focusTranscript() {
+    try {
+      transcriptScroll.focus({ preventScroll: true });
+    } catch (_) {}
+  }
+
+  function focusPinInput() {
+    try {
+      pinInput.focus({ preventScroll: true });
+    } catch (_) {}
+  }
+
+  /* =========================================================== header updates */
+
+  function updateHeader() {
+    var snap = snapshot();
+    var isHome = state.view === 'home';
+    var hasSession = !!(snap && snap.session);
+    var title = 'Loading…';
+    if (snap) {
+      if (isHome) title = 'Home';
+      else if (snap.session) title = str(snap.session.title).trim() || 'Untitled session';
+      else title = 'New session';
+    }
+    if (sessionTitle.textContent !== title) sessionTitle.textContent = title;
+    sessionTitle.classList.toggle('is-home-title', isHome);
+    renameBtn.hidden = isHome || !hasSession;
+    renameBtn.disabled = !hasSession || !canMutate();
+    busyBadge.hidden = !(snap && snap.busy);
+
+    var model = currentModel();
+    var modelText = snap ? (model && model.id ? modelLabelFromId(model.id, model.provider) : 'Model') : 'Model';
+    if (modelChipLabel.textContent !== modelText) modelChipLabel.textContent = modelText;
+    modelChip.disabled = !snap || state.actionInFlight !== null;
+    modelChip.setAttribute('aria-label', 'Choose model' + (snap && model && model.id ? ': ' + modelText : ''));
+    modelChip.title = snap && model && model.id ? 'Model: ' + modelText : 'Choose model';
+
+    var variants = snap && Array.isArray(snap.reasoningVariants) ? snap.reasoningVariants : [];
+    var showVariant = variants.length > 1;
+    variantChip.hidden = !showVariant;
+    if (showVariant) {
+      var effortText = currentEffortLabel(snap);
+      if (variantChipLabel.textContent !== effortText) variantChipLabel.textContent = effortText;
+      variantChip.setAttribute('aria-label', 'Reasoning effort: ' + effortText);
+      variantChip.title = 'Reasoning effort: ' + effortText;
+    }
+    variantChip.disabled = !snap || state.actionInFlight !== null;
+
+    var mode = snap ? str(snap.mode, 'build') : '';
+    modeExplore.hidden = mode !== 'explore';
+    modeBuild.setAttribute('aria-pressed', mode === 'build' ? 'true' : 'false');
+    modePlan.setAttribute('aria-pressed', mode === 'plan' ? 'true' : 'false');
+    var mutate = canMutate();
+    modeExplore.disabled = true;
+    modeBuild.disabled = !mutate;
+    modePlan.disabled = !mutate;
+
+    newSessionBtn.disabled = !mutate;
+    newSessionTopBtn.disabled = !mutate;
+    newSessionIconBtn.disabled = !mutate;
+    logoutBtn.disabled = state.actionInFlight !== null;
+
+    homeBtn.classList.toggle('is-active', isHome);
+    homeBtn.setAttribute('aria-current', isHome ? 'page' : 'false');
+    sessionPane.hidden = isHome;
+    homePane.hidden = !isHome;
+
+    var workspace = snap ? str(snap.workspacePath) : '';
+    sidebarWorkspace.textContent = workspace ? shortenWorkspacePath(workspace) : state.data ? 'No workspace' : '…';
+    sidebarWorkspace.title = workspace || 'Active workspace';
+    if (sidebarVersion.textContent !== state.versionLabel) sidebarVersion.textContent = state.versionLabel;
+    updateDocumentTitle();
+  }
+
+  function updateDocumentTitle() {
+    if (!state.authenticated || !state.data) {
+      document.title = 'TruongCode Remote';
+      return;
+    }
+    if (state.view === 'home') {
+      document.title = 'Home · TruongCode Remote';
+      return;
+    }
+    var snap = state.data.snapshot;
+    var t = snap && snap.session ? str(snap.session.title).trim() : '';
+    document.title = t ? t + ' · TruongCode Remote' : 'TruongCode Remote';
+  }
+
+  /* ================================================================= banners */
+
+  function setActionError(message, fallback) {
+    state.actionError = { message: safeErrorText(message, fallback || 'Something went wrong. Please try again.') };
+    renderBanners();
+  }
+
+  function clearActionError() {
+    if (!state.actionError) return;
+    state.actionError = null;
+    renderBanners();
+  }
+
+  function renderBanners() {
+    var warnings = state.data && state.data.snapshot && Array.isArray(state.data.snapshot.warnings) ? state.data.snapshot.warnings : [];
+    var sig = JSON.stringify([
+      state.authenticated,
+      state.connection,
+      state.actionError ? state.actionError.message : '',
+      warnings,
+    ]);
+    if (sig === state.bannerSig) {
+      renderDrawerError();
+      return;
+    }
+    state.bannerSig = sig;
+    var frag = document.createDocumentFragment();
+    if (state.authenticated) {
+      if (state.connection === 'reconnecting' || state.connection === 'offline') {
+        var isOffline = state.connection === 'offline';
+        var connBanner = el('div', 'banner ' + (isOffline ? 'banner-error' : 'banner-warn'));
+        connBanner.setAttribute('role', isOffline ? 'alert' : 'status');
+        connBanner.appendChild(icon(isOffline ? 'wifi-off' : 'refresh'));
+        connBanner.appendChild(el('span', 'banner-text', isOffline ? "You're offline. Showing the last synced view." : 'Connection lost. Reconnecting…'));
+        var retry = el('button', 'banner-action');
+        retry.type = 'button';
+        retry.appendChild(icon('refresh'));
+        retry.appendChild(el('span', '', 'Retry'));
+        retry.addEventListener('click', retryConnection);
+        connBanner.appendChild(retry);
+        frag.appendChild(connBanner);
+      }
+      if (state.actionError) {
+        var errBanner = el('div', 'banner banner-error');
+        errBanner.setAttribute('role', 'alert');
+        errBanner.appendChild(icon('alert-circle'));
+        errBanner.appendChild(el('span', 'banner-text', state.actionError.message));
+        var dismiss = el('button', 'banner-dismiss');
+        dismiss.type = 'button';
+        dismiss.setAttribute('aria-label', 'Dismiss error');
+        dismiss.appendChild(icon('x'));
+        dismiss.addEventListener('click', function () {
+          state.actionError = null;
+          renderBanners();
+        });
+        errBanner.appendChild(dismiss);
+        frag.appendChild(errBanner);
+      }
+      warnings.forEach(function (warning) {
+        var w = el('div', 'banner banner-warn');
+        w.setAttribute('role', 'status');
+        w.appendChild(icon('alert-triangle'));
+        w.appendChild(el('span', 'banner-text', warning));
+        frag.appendChild(w);
+      });
+    }
+    banners.replaceChildren(frag);
+    renderDrawerError();
+  }
+
+  function renderDrawerError() {
+    if (!drawerError) return;
+    var show = !!(state.actionError && state.drawerOpen);
+    drawerError.hidden = !show;
+    drawerError.textContent = show ? state.actionError.message : '';
+  }
+
+  function retryConnection() {
+    if (!state.authenticated) return;
+    announce('Reconnecting…');
+    if (state.connection === 'offline' && typeof navigator !== 'undefined' && navigator.onLine === false) {
+      // The browser knows it is offline; polling will recover once the network is back.
+    }
+    queueRefresh();
+  }
+
+  /* ============================================================== transcript */
+
+  function partsOf(msg) {
+    if (!msg || !Array.isArray(msg.parts)) return [];
+    return msg.parts.filter(function (p) {
+      return p && typeof p === 'object';
+    });
+  }
+
+  function partType(part) {
+    return str(part && part.type).toLowerCase();
+  }
+
+  function readToolCall(part) {
+    return {
+      callId: str(pick(part, 'call_id', 'callId')),
+      name: str(pick(part, 'name', 'tool', 'toolName'), 'tool'),
+      args: pick(part, 'arguments', 'args', 'input'),
+    };
+  }
+
+  function stringifyOutput(value) {
+    if (value === undefined || value === null) return '';
+    if (typeof value === 'string') return value;
+    try {
+      return JSON.stringify(value, null, 2);
+    } catch (_) {
+      return String(value);
+    }
+  }
+
+  function readToolResult(part) {
+    return {
+      callId: str(pick(part, 'call_id', 'callId')),
+      name: str(pick(part, 'name', 'tool', 'toolName'), 'tool'),
+      output: stringifyOutput(pick(part, 'output', 'result', 'content')),
+      isError: !!pick(part, 'is_error', 'isError'),
+      truncated: !!pick(part, 'truncated'),
+    };
+  }
+
+  function parseArgs(raw) {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw === 'string') {
+      var t = raw.trim();
+      if (!t) return null;
+      if ((t.charAt(0) === '{' && t.charAt(t.length - 1) === '}') || (t.charAt(0) === '[' && t.charAt(t.length - 1) === ']')) {
+        try {
+          return JSON.parse(t);
+        } catch (_) {
+          return raw;
+        }
+      }
+      return raw;
+    }
+    return raw;
+  }
+
+  function argValue(args, keys) {
+    for (var i = 0; i < keys.length; i++) {
+      var v = args[keys[i]];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+      if (typeof v === 'number' && isFinite(v)) return String(v);
+    }
+    return '';
+  }
+
+  function compactArgs(args) {
+    try {
+      return Object.keys(args)
+        .slice(0, 4)
+        .map(function (key) {
+          var v = args[key];
+          if (v !== null && typeof v === 'object') v = JSON.stringify(v);
+          return key + '=' + oneLine(v, 60);
+        })
+        .join(', ');
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function summarizeArgs(name, rawArgs) {
+    var args = parseArgs(rawArgs);
+    if (args === null || args === undefined) return '';
+    if (typeof args === 'string') return oneLine(args, 140);
+    if (Array.isArray(args)) {
+      return oneLine(
+        args
+          .map(function (v) {
+            return v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v);
+          })
+          .join(', '),
+        140
+      );
+    }
+    if (typeof args !== 'object') return oneLine(args, 140);
+    if (!Object.keys(args).length) return '';
+    var k = str(name).toLowerCase();
+    var path = argValue(args, ['filePath', 'file_path', 'path', 'file', 'filename', 'target']);
+    var cmd = argValue(args, ['command', 'cmd', 'script']);
+    var pattern = argValue(args, ['pattern', 'query', 'regex', 'glob']);
+    var url = argValue(args, ['url', 'uri']);
+    if (k === 'read') {
+      var offset = argValue(args, ['offset', 'start']);
+      var limit = argValue(args, ['limit']);
+      return (path || 'file') + (offset ? ':' + offset : '') + (limit ? '+' + limit : '');
+    }
+    if (k === 'bash' || k === 'shell') return oneLine(cmd || path || compactArgs(args), 160);
+    if (k === 'grep') return oneLine((pattern ? '"' + pattern + '"' : '') + (path ? ' in ' + path : ''), 160) || compactArgs(args);
+    if (k === 'glob') return oneLine((pattern || '') + (path ? ' in ' + path : ''), 160) || compactArgs(args);
+    if (k === 'webfetch' || k === 'fetch') return oneLine(url || compactArgs(args), 160);
+    if (k === 'todowrite' || k === 'todo') {
+      var todos = args.todos || args.items;
+      if (Array.isArray(todos)) return todos.length + (todos.length === 1 ? ' item' : ' items');
+      return compactArgs(args);
+    }
+    if (k === 'task' || k === 'subagent') return oneLine(argValue(args, ['description', 'title', 'prompt', 'agent']) || compactArgs(args), 140);
+    if (path) return oneLine(path, 150);
+    for (var i = 0; i < ['path', 'filePath', 'file_path', 'command', 'pattern', 'url', 'query', 'description', 'title', 'reason'].length; i++) {
+      var key = ['path', 'filePath', 'file_path', 'command', 'pattern', 'url', 'query', 'description', 'title', 'reason'][i];
+      if (typeof args[key] === 'string' && args[key].trim()) return oneLine(args[key], 140);
+    }
+    return oneLine(compactArgs(args), 160);
+  }
+
+  function formatArgsForDisplay(rawArgs) {
+    var parsed = parseArgs(rawArgs);
+    if (parsed === null || parsed === undefined) return '';
+    if (typeof parsed === 'string') return clipText(parsed, 12000);
+    try {
+      return clipText(JSON.stringify(parsed, null, 2), 12000);
+    } catch (_) {
+      return clipText(String(parsed), 12000);
+    }
+  }
+
+  function firstOutputLine(result) {
+    if (!result) return '';
+    var lines = str(result.output).split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      var t = lines[i].trim();
+      if (t) return oneLine(t, 90);
+    }
+    return '';
+  }
+
+  function buildToolRow(detailKey, call, result, busy) {
+    var details = el('details', 'tool-row');
+    details.setAttribute('data-key', detailKey);
+    if (state.openDetails[detailKey]) details.open = true;
+    var name = str(call && call.name) || str(result && result.name) || 'tool';
+    var args = call ? call.args : undefined;
+    var summary = el('summary');
+    summary.appendChild(icon('chevron-right', 'tool-chevron'));
+    var iconWrap = el('span', 'tool-icon');
+    iconWrap.appendChild(icon(toolIconName(name)));
+    summary.appendChild(iconWrap);
+    summary.appendChild(el('span', 'tool-name', toolDisplayName(name)));
+    var targetText = summarizeArgs(name, args);
+    if (!targetText && result) targetText = firstOutputLine(result);
+    var target = el('span', 'tool-target', targetText || '\u00a0');
+    target.title = targetText || toolDisplayName(name);
+    summary.appendChild(target);
+
+    var status = el('span', 'tool-status');
+    if (result) {
+      if (result.isError) {
+        status.classList.add('is-error');
+        status.appendChild(icon('x-circle'));
+        status.appendChild(el('span', 'sr-only', 'Failed'));
+      } else {
+        status.classList.add('is-done');
+        status.appendChild(icon('check'));
+        status.appendChild(el('span', 'sr-only', 'Completed'));
+      }
+    } else if (busy) {
+      status.classList.add('is-running');
+      var spinner = el('span', 'spinner');
+      spinner.setAttribute('aria-hidden', 'true');
+      status.appendChild(spinner);
+      status.appendChild(el('span', 'sr-only', 'Running'));
+    } else {
+      status.appendChild(icon('circle'));
+      status.appendChild(el('span', 'sr-only', 'No result recorded'));
+    }
+    summary.appendChild(status);
+    details.appendChild(summary);
+
+    var detail = el('div', 'tool-detail');
+    var argsText = formatArgsForDisplay(args);
+    if (argsText) {
+      var argsGroup = el('div', 'tool-detail-group');
+      argsGroup.appendChild(el('p', 'tool-detail-label', 'Arguments'));
+      argsGroup.appendChild(el('pre', 'tool-pre', argsText));
+      detail.appendChild(argsGroup);
+    }
+    if (result) {
+      var outGroup = el('div', 'tool-detail-group');
+      outGroup.appendChild(el('p', 'tool-detail-label', result.isError ? 'Error output' : 'Result'));
+      outGroup.appendChild(el('pre', 'tool-pre' + (result.isError ? ' is-error' : ''), result.output ? clipText(result.output, 16000) : '(no output)'));
+      if (result.truncated) outGroup.appendChild(el('p', 'tool-note', 'Output was truncated by the tool.'));
+      detail.appendChild(outGroup);
+    } else if (busy) {
+      detail.appendChild(el('p', 'tool-empty', 'Waiting for the tool to finish…'));
+    } else {
+      detail.appendChild(el('p', 'tool-empty', 'No result was recorded for this call.'));
+    }
+    details.appendChild(detail);
+    details.addEventListener('toggle', function () {
+      if (details.open) state.openDetails[detailKey] = true;
+      else delete state.openDetails[detailKey];
+    });
+    return details;
+  }
+
+  function buildStepMetaChip(part) {
+    var modelId = str(pick(part, 'model_id', 'modelId'));
+    var modelName = modelId ? modelLabelFromId(modelId) : '';
+    var input = finiteNumber(pick(part, 'input_tokens', 'inputTokens'), 0);
+    var output = finiteNumber(pick(part, 'output_tokens', 'outputTokens'), 0);
+    var cacheRead = finiteNumber(pick(part, 'cache_read_tokens', 'cacheReadTokens'), 0);
+    var cacheWrite = finiteNumber(pick(part, 'cache_write_tokens', 'cacheWriteTokens'), 0);
+    var cost = finiteNumber(pick(part, 'cost_usd', 'costUsd'), 0);
+    var bits = [];
+    if (modelName) bits.push(modelName);
+    var inTok = formatTokenCount(input);
+    var outTok = formatTokenCount(output);
+    if (inTok) bits.push(inTok + ' in');
+    if (outTok) bits.push(outTok + ' out');
+    var costText = formatCost(cost);
+    if (costText) bits.push(costText);
+    if (!bits.length) bits.push('Step');
+    var chip = el('span', 'meta-chip');
+    chip.appendChild(icon('sparkles'));
+    chip.appendChild(el('span', '', bits.join(' · ')));
+    var titleBits = ['Step'];
+    if (modelId) titleBits.push('model ' + modelId);
+    titleBits.push('input ' + Math.round(input) + ' tokens');
+    titleBits.push('output ' + Math.round(output) + ' tokens');
+    if (cacheRead) titleBits.push('cache read ' + Math.round(cacheRead));
+    if (cacheWrite) titleBits.push('cache write ' + Math.round(cacheWrite));
+    if (cost) titleBits.push('cost ' + formatCost(cost));
+    chip.title = titleBits.join(' · ');
+    return chip;
+  }
+
+  function appendMetaChip(body, chip) {
+    var last = body.lastElementChild;
+    if (!last || !last.classList || !last.classList.contains('meta-row')) {
+      last = el('div', 'meta-row');
+      body.appendChild(last);
+    }
+    last.appendChild(chip);
+  }
+
+  function buildReasoning(part, key) {
+    var text = str(part.text);
+    if (!text.trim()) return null;
+    var details = el('details', 'reasoning');
+    details.setAttribute('data-key', key);
+    if (state.openDetails[key]) details.open = true;
+    var summary = el('summary');
+    summary.appendChild(icon('sparkles', 'reason-icon'));
+    summary.appendChild(el('span', '', 'Reasoning'));
+    var preview = oneLine(text.replace(/[#*_`>]/g, ''), 90);
+    summary.appendChild(el('span', 'reasoning-preview', preview));
+    summary.appendChild(icon('chevron-right', 'reason-chevron'));
+    details.appendChild(summary);
+    var body = el('div', 'reasoning-body md');
+    body.appendChild(renderMarkdown(text));
+    details.appendChild(body);
+    details.addEventListener('toggle', function () {
+      if (details.open) state.openDetails[key] = true;
+      else delete state.openDetails[key];
+    });
+    return details;
+  }
+
+  function buildCompaction(part, key) {
+    var summaryText = str(pick(part, 'summary', 'text'));
+    var details = el('details', 'compaction');
+    details.setAttribute('data-key', key);
+    if (state.openDetails[key]) details.open = true;
+    var summary = el('summary');
+    summary.appendChild(icon('layers'));
+    summary.appendChild(el('span', '', 'Context compacted'));
+    summary.appendChild(icon('chevron-right', 'reason-chevron'));
+    details.appendChild(summary);
+    var body = el('div', 'compaction-body md');
+    if (summaryText.trim()) body.appendChild(renderMarkdown(summaryText));
+    else body.appendChild(el('p', '', 'Earlier context was compacted into a summary.'));
+    details.appendChild(body);
+    details.addEventListener('toggle', function () {
+      if (details.open) state.openDetails[key] = true;
+      else delete state.openDetails[key];
+    });
+    return details;
+  }
+
+  function buildEmptyState(snap, workspaceName) {
+    var wrap = el('div', 'empty-state');
+    var mark = el('div', 'empty-mark');
+    mark.appendChild(icon('sparkles'));
+    wrap.appendChild(mark);
+    wrap.appendChild(el('h2', 'empty-title', 'Start a prompt'));
+    var sub = snap && snap.session
+      ? 'TruongCode is ready in ' + workspaceName + '. Ask for a change, a review, or a quick question.'
+      : 'Send a message and TruongCode will start a new session' + (workspaceName ? ' in ' + workspaceName : '') + '.';
+    wrap.appendChild(el('p', 'empty-sub', sub));
+    var suggestions = ['Explain this codebase', 'Find and fix a failing test', 'Review my latest changes'];
+    var row = el('div', 'suggestion-row');
+    suggestions.forEach(function (text) {
+      var b = el('button', 'suggestion');
+      b.type = 'button';
+      b.setAttribute('data-suggestion', text);
+      b.appendChild(icon('arrow-up'));
+      b.appendChild(el('span', '', text));
+      row.appendChild(b);
+    });
+    wrap.appendChild(row);
+    return wrap;
+  }
+
+  function buildTypingRow() {
+    var row = el('div', 'typing-row');
+    row.setAttribute('aria-hidden', 'true');
+    var dots = el('span', 'typing-dots');
+    dots.appendChild(el('span'));
+    dots.appendChild(el('span'));
+    dots.appendChild(el('span'));
+    row.appendChild(dots);
+    row.appendChild(el('span', '', 'TruongCode is working…'));
+    return row;
+  }
+
+  function buildUserMessage(msg, msgKey) {
+    var parts = partsOf(msg);
+    var bubble = el('div', 'user-bubble');
+    var md = el('div', 'md');
+    var added = false;
+    parts.forEach(function (part) {
+      var type = partType(part);
+      if (type === 'text' || (type !== 'reasoning' && type !== 'tool_call' && type !== 'tool_result' && type !== 'step_meta' && type !== 'compaction' && typeof part.text === 'string')) {
+        var text = str(part.text);
+        if (text.trim()) {
+          md.appendChild(renderMarkdown(text));
+          added = true;
+        }
+      }
+    });
+    if (!added) return null;
+    bubble.appendChild(md);
+    var article = el('article', 'msg msg-user');
+    article.setAttribute('aria-label', 'You');
+    article.setAttribute('data-msg-key', msgKey);
+    article.appendChild(bubble);
+    return article;
+  }
+
+  function buildAssistantMessage(msg, msgKey, results, consumed, busy) {
+    var parts = partsOf(msg);
+    var body = el('div', 'assistant-body');
+    var toolGroup = null;
+
+    function ensureToolGroup() {
+      if (!toolGroup) {
+        toolGroup = el('div', 'tool-group');
+        body.appendChild(toolGroup);
+      }
+      return toolGroup;
+    }
+
+    function standaloneResult(result, key) {
+      if (!result) return;
+      if (result.callId && consumed[result.callId]) return;
+      if (result.callId) consumed[result.callId] = true;
+      ensureToolGroup().appendChild(buildToolRow(key, null, result, busy));
+    }
+
+    parts.forEach(function (part, index) {
+      var type = partType(part);
+      var key = msgKey + ':' + index;
+      if (type !== 'tool_call') toolGroup = null;
+      if (type === 'text') {
+        var text = str(part.text);
+        if (!text.trim()) return;
+        var md = el('div', 'md');
+        md.appendChild(renderMarkdown(text));
+        body.appendChild(md);
+        return;
+      }
+      if (type === 'reasoning') {
+        var reasoning = buildReasoning(part, key);
+        if (reasoning) body.appendChild(reasoning);
+        return;
+      }
+      if (type === 'tool_call') {
+        var call = readToolCall(part);
+        var result = call.callId ? results[call.callId] : null;
+        if (result && call.callId) consumed[call.callId] = true;
+        ensureToolGroup().appendChild(buildToolRow(key, call, result || null, busy));
+        return;
+      }
+      if (type === 'tool_result') {
+        standaloneResult(readToolResult(part), key);
+        return;
+      }
+      if (type === 'step_meta') {
+        appendMetaChip(body, buildStepMetaChip(part));
+        return;
+      }
+      if (type === 'compaction') {
+        body.appendChild(buildCompaction(part, key));
+        return;
+      }
+      // Unknown part types: render their text when they carry one, otherwise
+      // ignore them quietly so newer servers never break the transcript.
+      if (typeof part.text === 'string' && part.text.trim()) {
+        var fallback = el('div', 'md');
+        fallback.appendChild(renderMarkdown(part.text));
+        body.appendChild(fallback);
+      }
+    });
+
+    if (!body.childNodes.length) return null;
+    var article = el('article', 'msg msg-assistant');
+    article.setAttribute('aria-label', 'TruongCode');
+    article.setAttribute('data-msg-key', msgKey);
+    article.appendChild(body);
+    return article;
+  }
+
+  function buildToolMessage(msg, msgKey, results, consumed, busy) {
+    var parts = partsOf(msg);
+    var body = el('div', 'assistant-body');
+    var group = el('div', 'tool-group');
+    var any = false;
+    parts.forEach(function (part, index) {
+      var type = partType(part);
+      if (type === 'tool_result') {
+        var result = readToolResult(part);
+        if (result.callId && consumed[result.callId]) return;
+        if (result.callId) consumed[result.callId] = true;
+        group.appendChild(buildToolRow(msgKey + ':' + index, null, result, busy));
+        any = true;
+      } else if (type === 'text') {
+        var text = str(part.text);
+        if (text.trim()) {
+          var md = el('div', 'md');
+          md.appendChild(renderMarkdown(text));
+          body.appendChild(md);
+          any = true;
+        }
+      }
+    });
+    if (group.childNodes.length) body.appendChild(group);
+    if (!any || !body.childNodes.length) return null;
+    var article = el('article', 'msg msg-tool');
+    article.setAttribute('aria-label', 'Tool output');
+    article.appendChild(body);
+    return article;
+  }
+
+  function buildSystemMessage(msg, msgKey) {
+    var parts = partsOf(msg);
+    var text = parts
+      .map(function (p) {
+        return str(p.text);
+      })
+      .filter(function (t) {
+        return t.trim();
+      })
+      .join('\n');
+    if (!text.trim()) return null;
+    var article = el('article', 'msg msg-system');
+    article.setAttribute('aria-label', 'System note');
+    var chip = el('div', 'system-chip');
+    chip.appendChild(icon('info'));
+    chip.appendChild(el('span', '', oneLine(text, 600)));
+    article.appendChild(chip);
+    return article;
+  }
+
+  function scrollToBottom(smooth) {
+    if (state.view !== 'session') return;
+    state.scrollAdjusting = true;
+    try {
+      transcriptScroll.scrollTo({ top: transcriptScroll.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+    } catch (_) {
+      transcriptScroll.scrollTop = transcriptScroll.scrollHeight;
+    }
+    window.clearTimeout(state.scrollAdjustTimer);
+    state.scrollAdjustTimer = window.setTimeout(
+      function () {
+        state.scrollAdjusting = false;
+        evaluateScrollPosition();
+      },
+      smooth ? 420 : 70
+    );
+  }
+
+  function updateJumpButton() {
+    var snap = snapshot();
+    var hasContent = messagesForActive().length > 0 || !!(snap && snap.busy);
+    var show = state.view === 'session' && state.authenticated && !state.pinnedToBottom && hasContent;
+    jumpLatest.hidden = !show;
+  }
+
+  function evaluateScrollPosition() {
+    if (state.view !== 'session') {
+      updateJumpButton();
+      return;
+    }
+    var dist = transcriptScroll.scrollHeight - transcriptScroll.scrollTop - transcriptScroll.clientHeight;
+    if (dist <= 72) {
+      state.pinnedToBottom = true;
+    } else if (!state.scrollAdjusting) {
+      state.pinnedToBottom = false;
+    }
+    updateJumpButton();
+  }
+
+  function captureFocusKey(root) {
+    var active = document.activeElement;
+    if (!active || !root || !root.contains(active)) return null;
+    var holder = active.closest ? active.closest('[data-focus-key]') : null;
+    return holder ? holder.getAttribute('data-focus-key') : null;
+  }
+
+  function restoreFocusKey(root, key) {
+    if (!key || !root) return;
+    var nodes = root.querySelectorAll('[data-focus-key]');
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].getAttribute('data-focus-key') === key) {
+        try {
+          if (!nodes[i].disabled) nodes[i].focus({ preventScroll: true });
+        } catch (_) {}
+        return;
+      }
+    }
+  }
+
+  function renderTranscript() {
+    var snap = snapshot();
+    var loading = !snap;
+    var messages = messagesForActive();
+    var busy = !!(snap && snap.busy);
+    var sig;
+    if (loading) {
+      sig = 'loading';
+    } else {
+      try {
+        sig = JSON.stringify([
+          state.draftKey,
+          busy,
+          messages.map(function (m) {
+            return [m.id != null ? m.id : '', m.role || '', m.parts || []];
+          }),
+        ]);
+      } catch (_) {
+        sig = String(Date.now());
+      }
+    }
+    if (sig === state.transcriptSig) {
+      updateJumpButton();
+      return;
+    }
+    var wasPinned = state.pinnedToBottom;
+    var prevTop = transcriptScroll.scrollTop;
+    var focusKey = null;
+    var active = document.activeElement;
+    if (active && transcriptEl.contains(active)) {
+      var holder = active.closest ? active.closest('[data-key]') : null;
+      if (holder) focusKey = holder.getAttribute('data-key');
+    }
+    state.transcriptSig = sig;
+
+    var frag = document.createDocumentFragment();
+    if (loading) {
+      var wait = el('div', 'transcript-loading');
+      wait.appendChild(el('span', 'spinner'));
+      wait.appendChild(el('span', '', 'Loading your session…'));
+      frag.appendChild(wait);
+    } else if (!messages.length) {
+      if (!busy) {
+        var nav = deriveNavigation();
+        var wsName = baseName(nav.workspacePath) || 'your workspace';
+        frag.appendChild(buildEmptyState(snap, wsName));
+      }
+      if (busy) frag.appendChild(buildTypingRow());
+    } else {
+      var results = {};
+      messages.forEach(function (msg) {
+        partsOf(msg).forEach(function (part) {
+          if (partType(part) === 'tool_result') {
+            var r = readToolResult(part);
+            if (r.callId && !results[r.callId]) results[r.callId] = r;
+          }
+        });
+      });
+      var consumed = {};
+      messages.forEach(function (msg, msgIndex) {
+        if (!msg || typeof msg !== 'object') return;
+        var msgKey = 'm' + (msg.id != null ? String(msg.id) : '#' + msgIndex);
+        var role = str(msg.role, 'assistant').toLowerCase();
+        var built = null;
+        if (role === 'user') built = buildUserMessage(msg, msgKey);
+        else if (role === 'tool') built = buildToolMessage(msg, msgKey, results, consumed, busy);
+        else if (role === 'system') built = buildSystemMessage(msg, msgKey);
+        else built = buildAssistantMessage(msg, msgKey, results, consumed, busy);
+        if (built) frag.appendChild(built);
+      });
+      if (busy) frag.appendChild(buildTypingRow());
+    }
+    transcriptEl.replaceChildren(frag);
+
+    if (state.view === 'session') {
+      if (wasPinned) {
+        scrollToBottom(false);
+      } else {
+        transcriptScroll.scrollTop = prevTop;
+      }
+    }
+    if (focusKey) {
+      var restored = transcriptEl.querySelector('[data-key="' + (window.CSS && CSS.escape ? CSS.escape(focusKey) : focusKey.replace(/"/g, '\\"')) + '"] > summary');
+      if (restored) {
+        try {
+          restored.focus({ preventScroll: true });
+        } catch (_) {}
+      }
+    }
+    updateJumpButton();
+  }
+
+  /* =============================================================== composer */
+
+  function autoGrowComposer() {
+    var ta = promptInput;
+    if (!ta) return;
+    ta.style.height = 'auto';
+    var next = Math.max(42, Math.min(ta.scrollHeight || 42, 148));
+    ta.style.height = next + 'px';
+    ta.style.overflowY = (ta.scrollHeight || 0) > 148 ? 'auto' : 'hidden';
+  }
+
+  function setComposerValue(value, opts) {
+    opts = opts || {};
+    promptInput.value = str(value);
+    autoGrowComposer();
+    if (!opts.silent) saveDraft(state.draftKey, promptInput.value);
+    updateComposer();
+  }
+
+  function updateComposer() {
+    var snap = snapshot();
+    var busy = !!(snap && snap.busy);
+    var live = state.connection === 'live';
+    var hasText = promptInput.value.trim().length > 0;
+    var sending = state.actionInFlight === 'prompt';
+    var cancelling = state.actionInFlight === 'cancel';
+    var sendAllowed = !!snap && live && !busy && hasText && state.actionInFlight === null;
+
+    sendBtn.hidden = busy;
+    sendBtn.disabled = !sendAllowed;
+    sendBtn.setAttribute('aria-disabled', sendAllowed ? 'false' : 'true');
+
+    stopBtn.hidden = !busy;
+    stopBtn.disabled = !busy || !live || state.actionInFlight !== null;
+    stopBtn.classList.toggle('is-busy', cancelling);
+    stopBtn.setAttribute('aria-busy', cancelling ? 'true' : 'false');
+    var stopSpinner = stopBtn.querySelector('.stop-spinner');
+    if (stopSpinner) stopSpinner.hidden = !cancelling;
+
+    var statusMsg = '';
+    if (sending) statusMsg = 'Sending…';
+    else if (busy) statusMsg = 'Working…';
+    else if (state.authenticated && state.connection === 'offline') statusMsg = 'Offline';
+    else if (state.authenticated && state.connection === 'reconnecting') statusMsg = 'Reconnecting…';
+    else if (state.authenticated && state.connection === 'connecting') statusMsg = 'Connecting…';
+    composerWorking.hidden = !statusMsg;
+    composerWorkingText.textContent = statusMsg;
+    composerHint.hidden = !(live && !busy && !sending && state.actionInFlight === null);
+    composerForm.setAttribute('aria-busy', busy || sending ? 'true' : 'false');
+    updateJumpButton();
+  }
+
+  function updateChrome() {
+    updateHeader();
+    updateComposer();
+  }
+
+  /* ============================================================== navigation */
+
+  function buildProjectNavItem(project, nav) {
+    var li = el('li');
+    var btn = el('button', 'nav-item project-item');
+    btn.type = 'button';
+    var current = !!project.path && project.path === nav.workspacePath;
+    btn.classList.toggle('is-current', current);
+    btn.dataset.projectPath = project.path;
+    btn.dataset.focusKey = 'project:' + project.path;
+    if (current) btn.setAttribute('aria-current', 'true');
+    btn.title = project.path || project.name;
+    btn.appendChild(icon('folder'));
+    var main = el('span', 'nav-item-main');
+    main.appendChild(el('span', 'nav-item-title', project.name));
+    var meta = [];
+    if (project.sessionCount != null) meta.push(project.sessionCount + (project.sessionCount === 1 ? ' session' : ' sessions'));
+    var rel = formatRelative(project.updatedAt);
+    if (rel) meta.push(rel);
+    main.appendChild(el('span', 'nav-item-meta', meta.join(' · ') || project.path));
+    btn.appendChild(main);
+    if (current) btn.appendChild(el('span', 'current-tag', 'Current'));
+    btn.addEventListener('click', function () {
+      void handleProjectClick(project.path);
+    });
+    li.appendChild(btn);
+    return li;
+  }
+
+  function buildSessionNavItem(session, nav) {
+    var li = el('li');
+    var btn = el('button', 'nav-item session-item');
+    btn.type = 'button';
+    var current = !!nav.currentSessionId && session.id === nav.currentSessionId;
+    btn.classList.toggle('is-current', current);
+    btn.dataset.sessionId = session.id;
+    btn.dataset.focusKey = 'session:' + session.id;
+    if (current) btn.setAttribute('aria-current', 'true');
+    btn.title = session.title;
+    btn.appendChild(icon(session.parentId ? 'bot' : 'chat'));
+    var main = el('span', 'nav-item-main');
+    main.appendChild(el('span', 'nav-item-title', session.title));
+    var meta = [session.projectName];
+    if (session.parentId) meta.push('Subagent');
+    var rel = formatRelative(session.updatedAt);
+    if (rel) meta.push(rel);
+    main.appendChild(el('span', 'nav-item-meta', meta.join(' · ')));
+    btn.appendChild(main);
+    if (current) btn.appendChild(el('span', 'current-tag', 'Current'));
+    btn.addEventListener('click', function () {
+      void handleSessionClick(session.id);
+    });
+    li.appendChild(btn);
+    return li;
+  }
+
+  function renderNavigation() {
+    var snap = snapshot();
+    var nav = deriveNavigation();
+    var sig;
+    try {
+      sig = JSON.stringify([
+        snap ? str(snap.workspacePath) : '',
+        nav.currentSessionId,
+        state.view,
+        nav.projects.map(function (p) {
+          return [p.path, p.name, p.sessionCount, p.updatedAt];
+        }),
+        nav.sessions.map(function (s) {
+          return [s.id, s.title, s.projectName, s.mode, s.updatedAt, s.parentId];
+        }),
+      ]);
+    } catch (_) {
+      sig = String(Date.now());
+    }
+    if (sig === state.navSig) return;
+    var focusKey = captureFocusKey(sidebar);
+    state.navSig = sig;
+
+    projectsCount.textContent = nav.projects.length ? String(nav.projects.length) : '';
+    projectList.replaceChildren();
+    if (!nav.projects.length) {
+      var emptyLi = el('li');
+      emptyLi.appendChild(el('p', 'nav-empty', snap ? 'No projects are shared with this server yet.' : 'Loading projects…'));
+      projectList.appendChild(emptyLi);
+    } else {
+      nav.projects.forEach(function (project) {
+        projectList.appendChild(buildProjectNavItem(project, nav));
+      });
+    }
+
+    var visible = nav.sessions.slice(0, 8);
+    sessionList.replaceChildren();
+    sessionListEmpty.hidden = !!visible.length;
+    if (!visible.length) {
+      sessionListEmpty.textContent = snap ? 'No sessions yet. Start one above.' : 'Loading sessions…';
+    }
+    visible.forEach(function (session) {
+      sessionList.appendChild(buildSessionNavItem(session, nav));
+    });
+    seeAllBtn.hidden = !nav.sessions.length;
+    restoreFocusKey(sidebar, focusKey);
+  }
+
+  /* ================================================================== home */
+
+  function renderHome() {
+    if (state.view !== 'home') return;
+    var snap = snapshot();
+    var nav = deriveNavigation();
+    var sig;
+    try {
+      sig = JSON.stringify([
+        nav.workspacePath,
+        nav.currentSessionId,
+        !!snap,
+        nav.projects.map(function (p) {
+          return [p.path, p.name, p.sessionCount, p.updatedAt];
+        }),
+        nav.sessions.map(function (s) {
+          return [s.id, s.title, s.projectName, s.mode, s.updatedAt, s.parentId];
+        }),
+      ]);
+    } catch (_) {
+      sig = String(Date.now());
+    }
+    if (sig === state.homeSig) return;
+    var focusKey = captureFocusKey(homePane);
+    state.homeSig = sig;
+
+    var inner = el('div', 'home-inner');
+
+    var head = el('div', 'home-head');
+    var copy = el('div', 'home-head-copy');
+    copy.appendChild(el('p', 'home-eyebrow', 'Overview'));
+    copy.appendChild(el('h2', 'home-title', 'Your workspace'));
+    var sub = el('p', 'home-sub');
+    sub.appendChild(document.createTextNode('Workspace'));
+    if (nav.workspacePath) {
+      var wsChip = el('span', 'home-workspace', nav.workspacePath);
+      wsChip.title = nav.workspacePath;
+      sub.appendChild(wsChip);
+    }
+    sub.appendChild(
+      el('span', '', '· ' + nav.projects.length + (nav.projects.length === 1 ? ' project' : ' projects') + ' · ' + nav.sessions.length + (nav.sessions.length === 1 ? ' session' : ' sessions'))
+    );
+    copy.appendChild(sub);
+    head.appendChild(copy);
+
+    var actions = el('div', 'home-head-actions');
+    if (nav.currentSessionId) {
+      var resume = el('button', 'button');
+      resume.type = 'button';
+      resume.appendChild(icon('arrow-left'));
+      resume.appendChild(el('span', '', 'Resume session'));
+      resume.addEventListener('click', function () {
+        setView('session', { focus: true, focusTranscript: true });
+      });
+      actions.appendChild(resume);
+    } else {
+      var start = el('button', 'button button-primary');
+      start.type = 'button';
+      start.appendChild(icon('plus'));
+      start.appendChild(el('span', '', 'New session'));
+      start.addEventListener('click', function () {
+        void createNewSession();
+      });
+      actions.appendChild(start);
+    }
+    head.appendChild(actions);
+    inner.appendChild(head);
+
+    // Projects
+    var projectsSection = el('section', 'home-section');
+    projectsSection.setAttribute('aria-labelledby', 'homeProjectsTitle');
+    var pHead = el('div', 'home-section-head');
+    var pTitle = el('h3', '', 'Projects');
+    pTitle.id = 'homeProjectsTitle';
+    pHead.appendChild(pTitle);
+    pHead.appendChild(el('span', 'home-section-count', String(nav.projects.length)));
+    projectsSection.appendChild(pHead);
+    if (nav.projects.length) {
+      var grid = el('div', 'project-grid');
+      nav.projects.forEach(function (project) {
+        var isCurrent = !!project.path && project.path === nav.workspacePath;
+        var card = el('button', 'project-card' + (isCurrent ? ' is-current' : ''));
+        card.type = 'button';
+        card.dataset.projectPath = project.path;
+        card.dataset.focusKey = 'home-project:' + project.path;
+        card.title = project.path ? 'Open ' + project.name + ' — ' + project.path : 'Open ' + project.name;
+        var cardIcon = el('span', 'project-card-icon');
+        cardIcon.appendChild(icon('folder'));
+        card.appendChild(cardIcon);
+        var main = el('span', 'project-card-main');
+        var nameRow = el('span', 'project-card-name');
+        nameRow.appendChild(el('span', '', project.name));
+        if (isCurrent) nameRow.appendChild(el('span', 'current-tag', 'Current'));
+        main.appendChild(nameRow);
+        var bits = [];
+        bits.push(project.sessionCount + (project.sessionCount === 1 ? ' session' : ' sessions'));
+        var rel = formatRelative(project.updatedAt);
+        if (rel) bits.push('updated ' + rel);
+        main.appendChild(el('span', 'project-card-meta', bits.join(' · ')));
+        if (project.path) main.appendChild(el('span', 'project-card-path', project.path));
+        card.appendChild(main);
+        card.appendChild(icon('chevron-right', 'project-card-arrow'));
+        card.addEventListener('click', function () {
+          void handleProjectClick(project.path);
+        });
+        grid.appendChild(card);
+      });
+      projectsSection.appendChild(grid);
+    } else {
+      projectsSection.appendChild(el('p', 'home-empty', snap ? 'No projects are available yet. Start a session to create one.' : 'Loading projects…'));
+    }
+    inner.appendChild(projectsSection);
+
+    // Recent sessions
+    var sessionsSection = el('section', 'home-section');
+    sessionsSection.setAttribute('aria-labelledby', 'homeSessionsTitle');
+    var sHead = el('div', 'home-section-head');
+    var sTitle = el('h3', '', 'Recent sessions');
+    sTitle.id = 'homeSessionsTitle';
+    sHead.appendChild(sTitle);
+    sHead.appendChild(el('span', 'home-section-count', String(nav.sessions.length)));
+    sessionsSection.appendChild(sHead);
+    if (nav.sessions.length) {
+      var list = el('div', 'home-session-list');
+      nav.sessions.forEach(function (session) {
+        var isCurrent = !!nav.currentSessionId && session.id === nav.currentSessionId;
+        var row = el('button', 'home-session' + (isCurrent ? ' is-current' : ''));
+        row.type = 'button';
+        row.dataset.sessionId = session.id;
+        row.dataset.focusKey = 'home-session:' + session.id;
+        row.title = session.title;
+        if (isCurrent) row.setAttribute('aria-current', 'true');
+        var iconWrap = el('span', 'home-session-icon');
+        iconWrap.appendChild(icon(session.parentId ? 'bot' : 'chat'));
+        row.appendChild(iconWrap);
+        var main = el('span', 'home-session-main');
+        main.appendChild(el('span', 'home-session-title', session.title));
+        var metaBits = [session.projectName, modeLabel(session.mode)];
+        var rel = formatRelative(session.updatedAt);
+        if (rel) metaBits.push(rel);
+        main.appendChild(el('span', 'home-session-meta', metaBits.join(' · ')));
+        row.appendChild(main);
+        var right = el('span', 'home-session-right');
+        if (isCurrent) right.appendChild(el('span', 'current-tag', 'Current'));
+        row.appendChild(right);
+        row.addEventListener('click', function () {
+          void handleSessionClick(session.id);
+        });
+        list.appendChild(row);
+      });
+      sessionsSection.appendChild(list);
+    } else {
+      sessionsSection.appendChild(el('p', 'home-empty', snap ? 'No sessions yet. Start a new session to see it here.' : 'Loading sessions…'));
+    }
+    inner.appendChild(sessionsSection);
+
+    homePane.replaceChildren(inner);
+    restoreFocusKey(homePane, focusKey);
+  }
+
+  /* ================================================================== views */
+
+  function setView(view, opts) {
+    opts = opts || {};
+    var next = view === 'home' ? 'home' : 'session';
+    var previous = state.view;
+    state.view = next;
+    updateHeader();
+    renderNavigation();
+    renderHome();
+    updateComposer();
+    updateJumpButton();
+    if (next === 'session') {
+      autoGrowComposer();
+      if (previous !== 'session' && state.pinnedToBottom) {
+        window.requestAnimationFrame(function () {
+          scrollToBottom(false);
+        });
+      }
+      if (opts.focusTranscript) focusTranscript();
+      if (opts.focusComposer) focusComposer();
+    } else {
+      homePane.scrollTop = 0;
+      if (opts.focus !== false) {
+        try {
+          homePane.focus({ preventScroll: true });
+        } catch (_) {}
+      }
+    }
+    renderBanners();
+  }
+
+  function openHome() {
+    closeDrawer(false);
+    setView('home', { focus: true });
+  }
+
+  /* ============================================================ drawer & inert */
+
+  function isMobile() {
+    try {
+      return window.matchMedia('(max-width: 899px)').matches;
+    } catch (_) {
+      return window.innerWidth < 900;
+    }
+  }
+
+  function overlayIsOpen() {
+    return !permissionOverlay.hidden || !modelOverlay.hidden || !variantOverlay.hidden || !renameOverlay.hidden;
+  }
+
+  function syncInert() {
+    var mobile = isMobile();
+    if (!mobile && state.drawerOpen) {
+      state.drawerOpen = false;
+      remoteApp.classList.remove('drawer-open');
+      drawerScrim.hidden = true;
+      menuBtn.setAttribute('aria-expanded', 'false');
+    }
+    var overlays = overlayIsOpen();
+    remoteApp.inert = overlays;
+    sidebar.inert = mobile && !state.drawerOpen;
+    mainEl.inert = mobile && state.drawerOpen && !overlays;
+    if (mobile && state.drawerOpen) {
+      sidebar.setAttribute('role', 'dialog');
+      sidebar.setAttribute('aria-modal', 'true');
+    } else {
+      sidebar.removeAttribute('role');
+      sidebar.removeAttribute('aria-modal');
+    }
+  }
+
+  function openDrawer() {
+    if (!isMobile() || state.drawerOpen || overlayIsOpen()) return;
+    state.drawerOpen = true;
+    state.drawerReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : menuBtn;
+    closeDrawerErrorReset();
+    drawerScrim.hidden = false;
+    remoteApp.classList.add('drawer-open');
+    menuBtn.setAttribute('aria-expanded', 'true');
+    syncInert();
+    renderDrawerError();
+    window.requestAnimationFrame(function () {
+      try {
+        drawerCloseBtn.focus({ preventScroll: true });
+      } catch (_) {}
+    });
+  }
+
+  function closeDrawerErrorReset() {
+    if (drawerError) {
+      drawerError.hidden = true;
+      drawerError.textContent = '';
+    }
+  }
+
+  function closeDrawer(restoreFocus) {
+    if (!state.drawerOpen) {
+      if (restoreFocus === undefined) restoreFocus = false;
+      return;
+    }
+    state.drawerOpen = false;
+    remoteApp.classList.remove('drawer-open');
+    drawerScrim.hidden = true;
+    menuBtn.setAttribute('aria-expanded', 'false');
+    renderDrawerError();
+    syncInert();
+    if (restoreFocus === undefined) restoreFocus = true;
+    if (restoreFocus) {
+      var target = state.drawerReturnFocus || menuBtn;
+      state.drawerReturnFocus = null;
+      if (target && target.isConnected && !target.closest('[inert]')) {
+        try {
+          target.focus({ preventScroll: true });
+        } catch (_) {}
+      } else if (isMobile()) {
+        try {
+          menuBtn.focus({ preventScroll: true });
+        } catch (_) {}
+      }
+    } else {
+      state.drawerReturnFocus = null;
+    }
+  }
+
+  /* ============================================================== model sheet */
+
+  function clearModelError() {
+    modelError.hidden = true;
+    modelError.textContent = '';
+  }
+
+  function showModelError(message) {
+    modelError.textContent = safeErrorText(message, "Couldn't change the model. Please try again.");
+    modelError.hidden = false;
+  }
+
+  function filteredModels() {
+    var snap = snapshot();
+    var models = snap && Array.isArray(snap.models) ? snap.models.slice() : [];
+    var q = state.modelQuery.trim().toLowerCase();
+    var filtered = !q
+      ? models
+      : models.filter(function (m) {
+          if (!m || m.id == null) return false;
+          var text = [str(m.id), modelLabelFromId(m.id, m.provider), providerLabel(m.provider)].join(' ').toLowerCase();
+          return text.indexOf(q) >= 0;
+        });
+    var current = currentModel();
+    // Order groups by first appearance in the server's catalog.
+    var groups = [];
+    var index = {};
+    filtered.forEach(function (m) {
+      if (!m || m.id == null) return;
+      var provider = str(m.provider) || 'other';
+      if (!index[provider]) {
+        index[provider] = { provider: provider, label: providerLabel(provider), models: [] };
+        groups.push(index[provider]);
+      }
+      index[provider].models.push(m);
+    });
+    return { groups: groups, currentId: current ? current.id : '', total: models.length };
+  }
+
+  function modelSecondary(model) {
+    var bits = [];
+    var ctx = finiteNumber(model.contextWindow, 0);
+    if (ctx > 0) bits.push(formatTokenCount(ctx) + ' context');
+    var tin = finiteNumber(model.inputCostPerMtok, NaN);
+    var tout = finiteNumber(model.outputCostPerMtok, NaN);
+    if (isFinite(tin) || isFinite(tout)) {
+      var priceIn = trimPrice(isFinite(tin) ? tin : 0);
+      var priceOut = trimPrice(isFinite(tout) ? tout : 0);
+      if (priceIn === '$0' && priceOut === '$0') bits.push('Free');
+      else bits.push(priceIn + ' / ' + priceOut + ' per Mtok');
+    }
+    if (model.supportsThinking) bits.push('Reasoning');
+    if (model.supportsCaching) bits.push('Caching');
+    return bits.join(' · ');
+  }
+
+  function renderModelList() {
+    var snap = snapshot();
+    if (!snap) return;
+    var data = filteredModels();
+    var busy = state.actionInFlight === 'model';
+    var sig;
+    try {
+      sig = JSON.stringify([
+        state.modelQuery,
+        state.modelPendingId,
+        busy,
+        data.currentId,
+        data.groups.map(function (g) {
+          return [g.provider, g.models.map(function (m) { return m.id; })];
+        }),
+      ]);
+    } catch (_) {
+      sig = String(Date.now());
+    }
+    if (sig === state.modelListSig) return;
+    state.modelListSig = sig;
+    var frag = document.createDocumentFragment();
+    data.groups.forEach(function (group) {
+      var wrap = el('div', 'model-group');
+      var heading = el('div', 'model-group-title');
+      heading.appendChild(el('span', '', group.label));
+      heading.appendChild(el('span', '', '· ' + group.models.length));
+      wrap.appendChild(heading);
+      group.models.forEach(function (model) {
+        var id = String(model.id);
+        var isCurrent = id === data.currentId;
+        var pending = busy && state.modelPendingId === id;
+        var row = el('button', 'model-row' + (isCurrent ? ' is-current' : ''));
+        row.type = 'button';
+        row.dataset.modelId = id;
+        row.dataset.focusKey = 'model:' + id;
+        row.disabled = busy || state.actionInFlight !== null;
+        row.setAttribute('aria-pressed', isCurrent ? 'true' : 'false');
+        var iconWrap = el('span', 'model-icon', providerInitials(model.provider));
+        iconWrap.setAttribute('aria-hidden', 'true');
+        row.appendChild(iconWrap);
+        var main = el('span', 'model-main');
+        main.appendChild(el('span', 'model-name', modelLabelFromId(id, model.provider)));
+        var sub = modelSecondary(model);
+        if (sub) main.appendChild(el('span', 'model-sub', sub));
+        row.appendChild(main);
+        if (pending) {
+          var sp = el('span', 'spinner');
+          sp.setAttribute('aria-hidden', 'true');
+          row.appendChild(sp);
+        }
+        row.appendChild(icon('check', 'model-check'));
+        row.addEventListener('click', function () {
+          void chooseModel(id);
+        });
+        wrap.appendChild(row);
+      });
+      frag.appendChild(wrap);
+    });
+    modelList.replaceChildren(frag);
+    modelEmpty.hidden = data.groups.length > 0 || data.total === 0;
+    if (data.total === 0) {
+      modelEmpty.textContent = 'No models are available from the server.';
+      modelEmpty.hidden = false;
+    } else if (!data.groups.length) {
+      modelEmpty.textContent = 'No models match that search.';
+      modelEmpty.hidden = false;
+    }
+  }
+
+  function openModelSheet() {
+    if (state.actionInFlight || !snapshot()) return;
+    state.modelReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : modelChip;
+    state.modelQuery = '';
+    modelSearch.value = '';
+    modelSearchClear.hidden = true;
+    state.modelListSig = null;
+    state.modelPendingId = null;
+    clearModelError();
+    closeDrawer(false);
+    modelOverlay.hidden = false;
+    modelChip.setAttribute('aria-expanded', 'true');
+    syncInert();
+    renderModelList();
+    window.requestAnimationFrame(function () {
+      try {
+        modelSearch.focus({ preventScroll: true });
+      } catch (_) {}
+    });
+  }
+
+  function closeModelSheet(restoreFocus) {
+    if (modelOverlay.hidden) {
+      state.modelPendingId = null;
+      return;
+    }
+    modelOverlay.hidden = true;
+    modelChip.setAttribute('aria-expanded', 'false');
+    state.modelPendingId = null;
+    state.modelListSig = null;
+    clearModelError();
+    syncInert();
+    if (restoreFocus !== false) {
+      var target = state.modelReturnFocus || modelChip;
+      state.modelReturnFocus = null;
+      if (target && target.isConnected && !target.closest('[inert]')) {
+        try {
+          target.focus({ preventScroll: true });
+        } catch (_) {}
+      } else {
+        try {
+          modelChip.focus({ preventScroll: true });
+        } catch (_) {}
+      }
+    } else {
+      state.modelReturnFocus = null;
+    }
+  }
+
+  function focusModelRow(id) {
+    var rows = modelList.querySelectorAll('.model-row');
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].dataset.modelId === id && !rows[i].disabled) {
+        try {
+          rows[i].focus({ preventScroll: true });
+        } catch (_) {}
+        return;
+      }
+    }
+    try {
+      modelSheet.focus({ preventScroll: true });
+    } catch (_) {}
+  }
+
+  /* ============================================================ variant sheet */
+
+  function clearVariantError() {
+    variantError.hidden = true;
+    variantError.textContent = '';
+  }
+
+  function showVariantError(message) {
+    variantError.textContent = safeErrorText(message, "Couldn't change the reasoning effort. Please try again.");
+    variantError.hidden = false;
+  }
+
+  function renderVariantList() {
+    var snap = snapshot();
+    if (!snap) return;
+    var options = effortOptions(snap);
+    var current = currentEffortId(snap);
+    var busy = state.actionInFlight === 'variant';
+    var sig;
+    try {
+      sig = JSON.stringify([current, state.variantPendingId, busy, options]);
+    } catch (_) {
+      sig = String(Date.now());
+    }
+    if (sig === state.variantListSig) return;
+    state.variantListSig = sig;
+    var frag = document.createDocumentFragment();
+    options.forEach(function (option) {
+      var isCurrent = String(option.id).toLowerCase() === current.toLowerCase();
+      var pending = busy && state.variantPendingId === option.id;
+      var row = el('button', 'variant-row' + (isCurrent ? ' is-current' : ''));
+      row.type = 'button';
+      row.dataset.effortId = option.id;
+      row.dataset.focusKey = 'effort:' + option.id;
+      row.disabled = busy || state.actionInFlight !== null;
+      row.setAttribute('aria-pressed', isCurrent ? 'true' : 'false');
+      row.appendChild(el('span', 'variant-radio'));
+      var main = el('span', 'variant-main');
+      main.appendChild(el('span', 'variant-name', option.label));
+      if (option.hint) main.appendChild(el('span', 'variant-hint', option.hint));
+      row.appendChild(main);
+      if (pending) {
+        var sp = el('span', 'spinner');
+        sp.setAttribute('aria-hidden', 'true');
+        row.appendChild(sp);
+      }
+      row.appendChild(icon('check', 'variant-check'));
+      row.addEventListener('click', function () {
+        void chooseVariant(option.id);
+      });
+      frag.appendChild(row);
+    });
+    variantList.replaceChildren(frag);
+    variantDesc.textContent = 'How much thinking ' + (currentModel() ? modelLabelFromId(currentModel().id, currentModel().provider) : 'the model') + ' does before it answers.';
+  }
+
+  function openVariantSheet() {
+    var snap = snapshot();
+    if (state.actionInFlight || !snap) return;
+    if (!(snap.reasoningVariants && snap.reasoningVariants.length > 1)) return;
+    state.variantReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : variantChip;
+    state.variantListSig = null;
+    state.variantPendingId = null;
+    clearVariantError();
+    closeDrawer(false);
+    variantOverlay.hidden = false;
+    variantChip.setAttribute('aria-expanded', 'true');
+    syncInert();
+    renderVariantList();
+    window.requestAnimationFrame(function () {
+      var current = currentEffortId(snapshot());
+      var rows = variantList.querySelectorAll('.variant-row');
+      var target = null;
+      for (var i = 0; i < rows.length; i++) {
+        if (rows[i].dataset.effortId === current) target = rows[i];
+      }
+      try {
+        (target || variantList.querySelector('.variant-row') || variantSheet).focus({ preventScroll: true });
+      } catch (_) {}
+    });
+  }
+
+  function closeVariantSheet(restoreFocus) {
+    if (variantOverlay.hidden) {
+      state.variantPendingId = null;
+      return;
+    }
+    variantOverlay.hidden = true;
+    variantChip.setAttribute('aria-expanded', 'false');
+    state.variantPendingId = null;
+    state.variantListSig = null;
+    clearVariantError();
+    syncInert();
+    if (restoreFocus !== false) {
+      var target = state.variantReturnFocus || variantChip;
+      state.variantReturnFocus = null;
+      if (target && target.isConnected && !target.closest('[inert]')) {
+        try {
+          target.focus({ preventScroll: true });
+        } catch (_) {}
+      } else {
+        try {
+          variantChip.focus({ preventScroll: true });
+        } catch (_) {}
+      }
+    } else {
+      state.variantReturnFocus = null;
+    }
+  }
+
+  function focusVariantRow(id) {
+    var rows = variantList.querySelectorAll('.variant-row');
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].dataset.effortId === id && !rows[i].disabled) {
+        try {
+          rows[i].focus({ preventScroll: true });
+        } catch (_) {}
+        return;
+      }
+    }
+    try {
+      variantSheet.focus({ preventScroll: true });
+    } catch (_) {}
+  }
+
+  /* ============================================================= rename dialog */
+
+  function showRenameError(message) {
+    renameError.textContent = safeErrorText(message, "Couldn't rename the session. Please try again.");
+    renameError.hidden = false;
+  }
+
+  function clearRenameError() {
+    renameError.hidden = true;
+    renameError.textContent = '';
+  }
+
+  function openRenameDialog() {
+    var snap = snapshot();
+    if (!snap || !snap.session || state.actionInFlight) return;
+    state.renameReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : renameBtn;
+    renameInput.value = str(snap.session.title);
+    clearRenameError();
+    renameOverlay.hidden = false;
+    syncInert();
+    window.requestAnimationFrame(function () {
+      try {
+        renameInput.focus({ preventScroll: true });
+        renameInput.select();
+      } catch (_) {}
+    });
+  }
+
+  function closeRenameDialog(restoreFocus, force) {
+    if (renameOverlay.hidden) return;
+    if (!force && state.actionInFlight === 'rename') return;
+    renameOverlay.hidden = true;
+    clearRenameError();
+    syncInert();
+    if (restoreFocus !== false) {
+      var target = state.renameReturnFocus || renameBtn;
+      state.renameReturnFocus = null;
+      if (target && target.isConnected && !target.closest('[inert]') && !target.hidden) {
+        try {
+          target.focus({ preventScroll: true });
+        } catch (_) {}
+      } else if (!renameBtn.hidden && !renameBtn.disabled) {
+        try {
+          renameBtn.focus({ preventScroll: true });
+        } catch (_) {}
+      }
+    } else {
+      state.renameReturnFocus = null;
+    }
+  }
+
+  function syncRenamePending() {
+    if (renameOverlay.hidden) return;
+    var busy = state.actionInFlight === 'rename';
+    renameSaveBtn.disabled = busy;
+    renameCancelBtn.disabled = busy;
+    renameCloseBtn.disabled = busy;
+    renameInput.disabled = busy;
+    var sp = renameSaveBtn.querySelector('.btn-spinner');
+    if (sp) sp.hidden = !busy;
+    renameSaveBtn.setAttribute('aria-busy', busy ? 'true' : 'false');
+  }
+
+  /* ============================================================ permission UI */
+
+  var PERMISSION_DEFAULT_FOOT = 'Allow once runs this action now. Always allow remembers this target for the project. Nothing runs until you choose.';
+
+  function resetPermissionState() {
+    state.permission = {
+      open: false,
+      requestId: null,
+      submitting: false,
+      awaiting: false,
+      chosen: null,
+      error: null,
+      previousFocus: null,
+    };
+  }
+
+  function syncPermissionButtons() {
+    var p = state.permission;
+    var busy = p.submitting || p.awaiting;
+    permButtons.forEach(function (btn) {
+      var chosen = p.chosen === btn.dataset.decision;
+      btn.disabled = busy;
+      btn.classList.toggle('is-busy', busy && chosen);
+      btn.setAttribute('aria-busy', busy && chosen ? 'true' : 'false');
+      var sp = btn.querySelector('.btn-spinner');
+      if (sp) sp.hidden = !(busy && chosen);
+    });
+    permissionError.hidden = !p.error;
+    permissionError.textContent = p.error || '';
+    if (p.error) permissionFoot.textContent = 'Nothing has run yet. Choose again, or deny the request.';
+    else if (p.submitting) permissionFoot.textContent = 'Sending your decision…';
+    else if (p.awaiting) permissionFoot.textContent = 'Decision sent. Waiting for TruongCode to continue…';
+    else permissionFoot.textContent = PERMISSION_DEFAULT_FOOT;
+  }
+
+  function closePermission() {
+    var overlayWasOpen = !permissionOverlay.hidden;
+    var previous = state.permission.previousFocus;
+    permissionOverlay.hidden = true;
+    resetPermissionState();
+    permissionError.hidden = true;
+    permissionError.textContent = '';
+    syncInert();
+    if (!overlayWasOpen) return;
+    if (previous && previous.isConnected && !previous.closest('[inert]') && !previous.closest('[hidden]')) {
+      try {
+        previous.focus({ preventScroll: true });
+      } catch (_) {}
+    } else if (state.authenticated) {
+      focusComposer();
+    }
+  }
+
+  function renderPermission() {
+    var pending = pendingPermissions();
+    if (!state.authenticated || !pending.length) {
+      if (!permissionOverlay.hidden || state.permission.open) closePermission();
+      return;
+    }
+    var req = pending[0];
+    var reqId = req.id != null ? String(req.id) : '';
+    var isNew = !state.permission.open || state.permission.requestId !== reqId;
+    if (isNew) {
+      var prevFocus = document.activeElement && remoteApp.contains(document.activeElement) ? document.activeElement : null;
+      closeDrawer(false);
+      closeModelSheet(false);
+      closeVariantSheet(false);
+      closeRenameDialog(false, true);
+      state.permission = {
+        open: true,
+        requestId: reqId,
+        submitting: false,
+        awaiting: false,
+        chosen: null,
+        error: null,
+        previousFocus: prevFocus,
+      };
+      permissionOverlay.hidden = false;
+      syncInert();
+    }
+    permissionAction.textContent = actionLabel(req.action);
+    var target = str(req.target);
+    permissionTarget.textContent = target || '(not specified)';
+    permissionTarget.title = target;
+    var detail = str(pick(req, 'description', 'detail', 'reason'));
+    permissionDescRow.hidden = !detail;
+    permissionDetail.textContent = detail;
+    if (pending.length > 1) {
+      permissionQueue.hidden = false;
+      permissionQueue.textContent = '1 of ' + pending.length;
+    } else {
+      permissionQueue.hidden = true;
+      permissionQueue.textContent = '';
+    }
+    syncPermissionButtons();
+    if (isNew) {
+      announce('Permission required: ' + actionLabel(req.action) + (target ? ' — ' + target : ''));
+      window.requestAnimationFrame(function () {
+        if (!permissionOverlay.hidden) {
+          try {
+            permAllowBtn.focus({ preventScroll: true });
+          } catch (_) {}
+        }
+      });
+    }
+  }
+
+  function syncPendingUi() {
+    syncRenamePending();
+    if (!modelOverlay.hidden) renderModelList();
+    if (!variantOverlay.hidden) renderVariantList();
+    syncPermissionButtons();
+  }
+
+  /* ============================================================== API actions */
+
+  function refreshActionUi() {
+    updateHeader();
+    updateComposer();
+    syncPendingUi();
+  }
+
+  async function performAction(name, path, body, opts) {
+    opts = opts || {};
+    if (state.actionInFlight) return { ok: false, skipped: true };
+    state.actionInFlight = name;
+    if (!opts.keepError) clearActionError();
+    refreshActionUi();
+    try {
+      var data = await request(path, { method: 'POST', body: body || {} });
+      if (!isStatePayload(data)) throw new ApiError('bad', 'The server returned an unexpected response.', 0);
+      state.pollFailures = 0;
+      if (state.connection !== 'live') setConnection('live');
+      if (typeof opts.onState === 'function') opts.onState(data);
+      else applyState(data);
+      return { ok: true, data: data };
+    } catch (err) {
+      if (err && err.kind === 'unauthorized') {
+        handleUnauthorized();
+        return { ok: false, error: err };
+      }
+      if (err && (err.kind === 'network' || err.kind === 'timeout')) registerNetworkFailure(false);
+      var message = err && err.message ? err.message : opts.fallback || 'Something went wrong. Please try again.';
+      if (!opts.silent) {
+        setActionError(opts.prefix ? opts.prefix + ' ' + message : message, opts.fallback || 'Something went wrong. Please try again.');
+      }
+      return { ok: false, error: err };
+    } finally {
+      state.actionInFlight = null;
+      refreshActionUi();
+      if (state.authenticated) queueRefresh();
+    }
+  }
+
+  async function handleSessionClick(sessionId) {
+    if (!sessionId || state.actionInFlight) return;
+    var issue = connectionIssueMessage();
+    if (issue) {
+      setActionError(issue);
+      return;
+    }
+    var wasDrawer = state.drawerOpen;
+    var res = await performAction('open-session', '/api/session/open', { sessionId: sessionId }, { prefix: 'Couldn’t open that session.' });
+    if (res.ok) {
+      closeDrawer(false);
+      setView('session', { focusTranscript: wasDrawer || state.view === 'home' });
+      if (wasDrawer || isMobile()) focusTranscript();
+      updateHeader();
+    }
+  }
+
+  async function handleProjectClick(path) {
+    if (!path || state.actionInFlight) return;
+    var issue = connectionIssueMessage();
+    if (issue) {
+      setActionError(issue);
+      return;
+    }
+    var wasDrawer = state.drawerOpen;
+    var res = await performAction('open-project', '/api/project/open', { path: path }, { prefix: 'Couldn’t open that project.' });
+    if (res.ok) {
+      closeDrawer(false);
+      setView('session', { focusTranscript: true });
+      if (wasDrawer || isMobile()) focusTranscript();
+    }
+  }
+
+  async function createNewSession() {
+    if (state.actionInFlight) return;
+    var issue = connectionIssueMessage();
+    if (issue) {
+      setActionError(issue);
+      return;
+    }
+    var wasDrawer = state.drawerOpen;
+    var res = await performAction('new-session', '/api/session/new', {}, { prefix: 'Couldn’t start a new session.' });
+    if (res.ok) {
+      closeDrawer(false);
+      setView('session', { focusComposer: true });
+      if (wasDrawer) focusComposer();
+      announce('New session started.');
+    }
+  }
+
+  async function setMode(mode) {
+    var snap = snapshot();
+    if (!snap || state.actionInFlight) return;
+    if (snap.mode === mode) return;
+    var issue = connectionIssueMessage();
+    if (issue) {
+      setActionError(issue);
+      return;
+    }
+    var res = await performAction('mode', '/api/mode', { mode: mode }, { prefix: 'Couldn’t switch mode.' });
+    if (res.ok) announce('Mode set to ' + modeLabel(mode) + '.');
+  }
+
+  async function chooseModel(modelId) {
+    var snap = snapshot();
+    if (!snap || state.actionInFlight || modelOverlay.hidden) return;
+    if (modelId === snap.modelId) {
+      closeModelSheet(true);
+      return;
+    }
+    var issue = connectionIssueMessage();
+    if (issue) {
+      clearModelError();
+      showModelError(issue);
+      focusModelRow(modelId);
+      return;
+    }
+    clearModelError();
+    state.modelPendingId = modelId;
+    state.modelListSig = null;
+    var res = await performAction('model', '/api/model', { modelId: modelId }, { silent: true });
+    state.modelPendingId = null;
+    state.modelListSig = null;
+    if (res.ok) {
+      closeModelSheet(true);
+      announce('Model set to ' + modelLabelFromId(modelId) + '.');
+    } else if (state.authenticated) {
+      var message = res.error && res.error.message ? res.error.message : "Couldn't change the model. Please try again.";
+      if (!modelOverlay.hidden) {
+        showModelError(message);
+        renderModelList();
+        focusModelRow(modelId);
+      }
+    }
+  }
+
+  async function chooseVariant(effortId) {
+    var snap = snapshot();
+    if (!snap || state.actionInFlight || variantOverlay.hidden) return;
+    if (String(effortId).toLowerCase() === currentEffortId(snap).toLowerCase()) {
+      closeVariantSheet(true);
+      return;
+    }
+    var issue = connectionIssueMessage();
+    if (issue) {
+      clearVariantError();
+      showVariantError(issue);
+      focusVariantRow(effortId);
+      return;
+    }
+    clearVariantError();
+    state.variantPendingId = String(effortId);
+    state.variantListSig = null;
+    var body = { modelId: snap.modelId, reasoningEffort: String(effortId).toLowerCase() === 'default' ? null : effortId };
+    var res = await performAction('variant', '/api/model', body, { silent: true });
+    state.variantPendingId = null;
+    state.variantListSig = null;
+    if (res.ok) {
+      closeVariantSheet(true);
+      announce('Reasoning effort set to ' + effortLabel(effortId) + '.');
+    } else if (state.authenticated) {
+      var message = res.error && res.error.message ? res.error.message : "Couldn't change the reasoning effort. Please try again.";
+      if (!variantOverlay.hidden) {
+        showVariantError(message);
+        renderVariantList();
+        focusVariantRow(effortId);
+      }
+    }
+  }
+
+  async function submitRename() {
+    if (state.actionInFlight) return;
+    var title = renameInput.value.trim();
+    clearRenameError();
+    if (!title) {
+      showRenameError('Enter a session title.');
+      try {
+        renameInput.focus({ preventScroll: true });
+      } catch (_) {}
+      return;
+    }
+    var snap = snapshot();
+    if (!snap || !snap.session) return;
+    var issue = connectionIssueMessage();
+    if (issue) {
+      showRenameError(issue);
+      return;
+    }
+    var res = await performAction('rename', '/api/session/rename', { title: title }, { silent: true });
+    if (res.ok) {
+      closeRenameDialog(true);
+      announce('Session renamed to ' + title + '.');
+    } else if (state.authenticated) {
+      var message = res.error && res.error.message ? res.error.message : "Couldn't rename the session. Please try again.";
+      if (!renameOverlay.hidden) {
+        showRenameError(message);
+        window.requestAnimationFrame(function () {
+          if (renameOverlay.hidden) return;
+          if (!renameOverlay.contains(document.activeElement)) {
+            try {
+              renameInput.focus({ preventScroll: true });
+            } catch (_) {}
+          }
+        });
+      }
+    }
+  }
+
+  async function sendPrompt() {
+    if (state.actionInFlight) return;
+    var snap = snapshot();
+    if (!snap || state.data.snapshot.busy) return;
+    var rawValue = promptInput.value;
+    var text = rawValue.trim();
+    if (!text) return;
+    var issue = connectionIssueMessage();
+    if (issue) {
+      setActionError(issue);
+      updateComposer();
+      return;
+    }
+    var sentKey = state.draftKey;
+    var sessionCreated = false;
+    state.actionInFlight = 'prompt';
+    state.transferDraft = !snap.session;
+    clearActionError();
+    updateChrome();
+    try {
+      if (!state.data.snapshot.session) {
+        var created = await request('/api/session/new', { method: 'POST', body: {} });
+        if (!isStatePayload(created)) throw new ApiError('bad', 'The server returned an unexpected response.', 0);
+        sessionCreated = true;
+        state.pollFailures = 0;
+        if (state.connection !== 'live') setConnection('live');
+        applyState(created);
+        if (!state.data.snapshot.session) throw new ApiError('bad', 'TruongCode could not start a new session. Please try again.', 0);
+      }
+      var data = await request('/api/prompt', { method: 'POST', body: { prompt: text } });
+      if (!isStatePayload(data)) throw new ApiError('bad', 'The server returned an unexpected response.', 0);
+      state.pollFailures = 0;
+      if (state.connection !== 'live') setConnection('live');
+      applyState(data);
+      if (promptInput.value === rawValue) {
+        setComposerValue('', { silent: true });
+        clearDraft(state.draftKey);
+        clearDraft(sentKey);
+      }
+      state.pinnedToBottom = true;
+      window.requestAnimationFrame(function () {
+        scrollToBottom(false);
+      });
+      announce('Prompt sent. TruongCode is working.');
+    } catch (err) {
+      if (err && err.kind === 'unauthorized') {
+        handleUnauthorized();
+        return;
+      }
+      if (err && (err.kind === 'network' || err.kind === 'timeout')) registerNetworkFailure(false);
+      var reason = err && err.message ? err.message : 'Please try again.';
+      var prefix = sessionCreated ? 'TruongCode started a session, but couldn’t send your prompt.' : 'Couldn’t send your prompt.';
+      setActionError(prefix + ' ' + reason, 'Couldn’t send your prompt. Please try again.');
+      saveDraft(state.draftKey, promptInput.value);
+    } finally {
+      state.transferDraft = false;
+      state.actionInFlight = null;
+      updateChrome();
+      if (state.authenticated) queueRefresh();
+      if (state.authenticated && promptInput.value === '' && state.view === 'session' && permissionOverlay.hidden) {
+        focusComposer();
+      }
+    }
+  }
+
+  async function cancelPrompt() {
+    if (state.actionInFlight) return;
+    var snap = snapshot();
+    if (!snap || !snap.busy) return;
+    var issue = connectionIssueMessage();
+    if (issue) {
+      setActionError(issue);
+      return;
+    }
+    var res = await performAction('cancel', '/api/cancel', {}, { prefix: 'Couldn’t stop TruongCode.' });
+    if (res.ok) {
+      announce('Stop requested.');
+      state.pinnedToBottom = true;
+      window.requestAnimationFrame(function () {
+        scrollToBottom(false);
+      });
+    }
+  }
+
+  async function submitPermission(decision) {
+    var p = state.permission;
+    if (!p.open || p.submitting || p.awaiting) return;
+    var pending = pendingPermissions();
+    var req = pending[0];
+    if (!req) return;
+    p.submitting = true;
+    p.chosen = decision;
+    p.error = null;
+    clearActionError();
+    state.actionInFlight = 'permission';
+    updateChrome();
+    syncPermissionButtons();
+    var requestId = req.id;
+    try {
+      var data = await request('/api/permission', { method: 'POST', body: { requestId: requestId, decision: decision } });
+      if (!isStatePayload(data)) throw new ApiError('bad', 'The server returned an unexpected response.', 0);
+      state.pollFailures = 0;
+      if (state.connection !== 'live') setConnection('live');
+      applyState(data);
+      if (state.permission.open && state.permission.requestId === String(requestId)) {
+        state.permission.submitting = false;
+        state.permission.awaiting = true;
+        syncPermissionButtons();
+      }
+      announce(decision === 'deny' ? 'Permission denied.' : decision === 'allow_always' ? 'Permission always allowed.' : 'Permission allowed once.');
+    } catch (err) {
+      if (err && err.kind === 'unauthorized') {
+        handleUnauthorized();
+        return;
+      }
+      if (err && (err.kind === 'network' || err.kind === 'timeout')) registerNetworkFailure(false);
+      if (state.permission.open) {
+        state.permission.submitting = false;
+        state.permission.awaiting = false;
+        state.permission.chosen = null;
+        state.permission.error = err && err.message ? err.message : 'Couldn’t send your decision. Please try again.';
+        syncPermissionButtons();
+        window.requestAnimationFrame(function () {
+          if (permissionOverlay.hidden) return;
+          if (!permissionOverlay.contains(document.activeElement)) {
+            try {
+              permAllowBtn.focus({ preventScroll: true });
+            } catch (_) {}
+          }
+        });
+      }
+    } finally {
+      state.actionInFlight = null;
+      updateChrome();
+      if (state.authenticated) queueRefresh();
+    }
+  }
+
+  async function handleLogout() {
+    if (state.actionInFlight) return;
+    state.actionInFlight = 'logout';
+    clearActionError();
+    updateChrome();
+    try {
+      await request('/api/auth/logout', { method: 'POST', body: {} });
+      state.actionInFlight = null;
+      enterLoggedOut('Disconnected. Pair again to reconnect.');
+    } catch (err) {
+      state.actionInFlight = null;
+      if (err && err.kind === 'unauthorized') {
+        enterLoggedOut('Session ended. Pair again to reconnect.');
+        return;
+      }
+      if (err && (err.kind === 'network' || err.kind === 'timeout')) registerNetworkFailure(false);
+      setActionError('Couldn’t disconnect. ' + (err && err.message ? err.message : 'Please try again.'), 'Couldn’t disconnect. Please try again.');
+      updateChrome();
+    }
+  }
+
+  /* ============================================================ state applying */
+
+  function applyState(raw) {
+    var prev = state.data;
+    var prevSnap = prev && prev.snapshot ? prev.snapshot : null;
+    var prevBusy = !!(prevSnap && prevSnap.busy);
+    state.data = buildState(raw);
+    state.epoch += 1;
+    var snap = state.data.snapshot;
+    var nextSessionId = snap.session && snap.session.id != null ? String(snap.session.id) : null;
+    var oldKey = state.draftKey;
+    var newKey = nextSessionId || '__new__';
+    if (newKey !== oldKey) {
+      if (state.transferDraft) {
+        saveDraft(newKey, promptInput.value);
+        state.draftKey = newKey;
+      } else {
+        saveDraft(oldKey, promptInput.value);
+        state.draftKey = newKey;
+        var loaded = loadDraft(newKey);
+        setComposerValue(loaded, { silent: true });
+      }
+      state.pinnedToBottom = true;
+      state.openDetails = {};
+      state.transcriptSig = null;
+    }
+    updateHeader();
+    renderNavigation();
+    renderHome();
+    renderTranscript();
+    renderBanners();
+    renderPermission();
+    updateComposer();
+    updateDocumentTitle();
+    if (prevSnap) {
+      if (!prevBusy && snap.busy) announce('TruongCode is working.');
+      else if (prevBusy && !snap.busy) announce('TruongCode finished working.');
+    }
+  }
+
+  function renderAll() {
+    updateHeader();
+    renderNavigation();
+    renderHome();
+    renderTranscript();
+    renderBanners();
+    renderPermission();
+    updateComposer();
+    updateDocumentTitle();
+  }
+
+  /* ============================================================= polling sync */
+
+  function schedulePoll(delay) {
+    if (pollTimer) {
+      window.clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    if (!state.authenticated) return;
+    var hidden = typeof document !== 'undefined' && !!document.hidden;
+    var ms;
+    if (typeof delay === 'number') ms = delay;
+    else if (state.connection === 'live') ms = hidden ? HIDDEN_POLL_MS : POLL_MS;
+    else ms = hidden ? HIDDEN_POLL_MS : Math.min(2400, POLL_MS + state.pollFailures * 450);
+    pollTimer = window.setTimeout(function () {
+      pollTimer = null;
+      void pollState();
+    }, Math.max(0, ms));
+  }
+
+  function queueRefresh() {
+    if (!state.authenticated) return;
+    state.refreshQueued = true;
+    if (!pollInFlight) {
+      state.refreshQueued = false;
+      schedulePoll(0);
+    }
+  }
+
+  function registerNetworkFailure(fromPoll) {
+    state.pollFailures = Math.min(99, state.pollFailures + 1);
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      state.pollFailures = Math.max(state.pollFailures, OFFLINE_AFTER_FAILURES);
+    }
+    setConnection(state.pollFailures >= OFFLINE_AFTER_FAILURES ? 'offline' : 'reconnecting');
+    if (!fromPoll) schedulePoll(450);
+  }
+
+  async function pollState() {
+    if (!state.authenticated || pollInFlight) return;
+    if (state.actionInFlight) {
+      schedulePoll(120);
+      return;
+    }
+    pollInFlight = true;
+    var epochAtStart = state.epoch;
+    try {
+      var data = await request('/api/state', { timeoutMs: 6500 });
+      if (!state.authenticated) return;
+      if (!isStatePayload(data)) throw new ApiError('bad', 'The server returned an unexpected response.', 0);
+      if (epochAtStart === state.epoch) applyState(data);
+      state.pollFailures = 0;
+      if (state.connection !== 'live') setConnection('live');
+    } catch (err) {
+      if (!state.authenticated) return;
+      if (err && err.kind === 'unauthorized') {
+        handleUnauthorized();
+        return;
+      }
+      registerNetworkFailure(true);
+    } finally {
+      pollInFlight = false;
+      if (state.authenticated) {
+        if (state.refreshQueued) {
+          state.refreshQueued = false;
+          schedulePoll(0);
+        } else {
+          schedulePoll();
+        }
+      }
+    }
+  }
+
+  async function loadInitialState() {
+    state.connection = 'connecting';
+    updateStatusPill();
+    updateChrome();
+    renderBanners();
+    try {
+      var data = await request('/api/state', { timeoutMs: 8000 });
+      if (!state.authenticated) return;
+      if (!isStatePayload(data)) throw new ApiError('bad', 'The server returned an unexpected response.', 0);
+      applyState(data);
+      state.pollFailures = 0;
+      setConnection('live');
+    } catch (err) {
+      if (!state.authenticated) return;
+      if (err && err.kind === 'unauthorized') {
+        handleUnauthorized();
+        return;
+      }
+      registerNetworkFailure(false);
+    }
+  }
+
+  /* ================================================================ login flow */
+
+  function setLoginError(message) {
+    var text = safeErrorText(message, 'Pairing failed. Please try again.');
+    loginError.textContent = text;
+    loginError.hidden = false;
+  }
+
+  function hideLoginError() {
+    loginError.hidden = true;
+    loginError.textContent = '';
+  }
+
+  function clearLoginLock() {
+    if (login.lockTimer) {
+      window.clearInterval(login.lockTimer);
+      login.lockTimer = null;
+    }
+    login.lockBase = '';
+  }
+
+  function updateLoginControls() {
+    var digits = pinInput.value.replace(/\D/g, '');
+    var locked = login.lockedUntil > Date.now();
+    var submitting = login.submitting;
+    pinInput.disabled = submitting || locked;
+    pairBtn.disabled = submitting || locked || digits.length !== 6;
+    pairBtn.setAttribute('aria-busy', submitting ? 'true' : 'false');
+    var spinner = pairBtn.querySelector('.btn-spinner');
+    if (spinner) spinner.hidden = !submitting;
+    var label = pairBtn.querySelector('.btn-label');
+    if (label) label.textContent = submitting ? 'Pairing…' : 'Pair';
+    var iconEl = pairBtn.querySelector('.login-submit-icon');
+    if (iconEl) iconEl.hidden = submitting;
+  }
+
+  function startLoginLockout(seconds, serverMessage) {
+    clearLoginLock();
+    var secs = clampInt(seconds, 30, 1, 3600);
+    var base = safeErrorText(serverMessage, 'Too many attempts.');
+    base = base.replace(/[.\s]+$/, '');
+    login.lockBase = base;
+    login.lockedUntil = Date.now() + secs * 1000;
+    setLoginError(base + '. Try again in ' + secs + 's.');
+    updateLoginControls();
+    login.lockTimer = window.setInterval(function () {
+      var remaining = Math.ceil((login.lockedUntil - Date.now()) / 1000);
+      if (remaining <= 0) {
+        clearLoginLock();
+        login.lockedUntil = 0;
+        hideLoginError();
+        updateLoginControls();
+        focusPinInput();
+        return;
+      }
+      loginError.textContent = login.lockBase + '. Try again in ' + remaining + 's.';
+    }, 250);
+  }
+
+  function showLoginNotice(notice) {
+    if (notice) {
+      loginNoticeText.textContent = notice;
+      loginNotice.hidden = false;
+    } else {
+      loginNoticeText.textContent = '';
+      loginNotice.hidden = true;
+    }
+  }
+
+  function showLogin(notice) {
+    bootView.hidden = true;
+    remoteApp.hidden = true;
+    loginView.hidden = false;
+    document.title = 'TruongCode Remote';
+    login.submitting = false;
+    clearLoginLock();
+    login.lockedUntil = 0;
+    hideLoginError();
+    pinInput.value = '';
+    loginProgress.textContent = '';
+    showLoginNotice(notice || '');
+    updateLoginControls();
+    updateVersionLabels();
+    window.requestAnimationFrame(focusPinInput);
+  }
+
+  function hideLogin() {
+    loginView.hidden = true;
+    bootView.hidden = true;
+    remoteApp.hidden = false;
+  }
+
+  function enterLoggedOut(notice) {
+    state.authenticated = false;
+    state.actionInFlight = null;
+    state.epoch += 1;
+    if (pollTimer) {
+      window.clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    state.refreshQueued = false;
+    closeAllOverlays();
+    clearAllDrafts();
+    state.data = null;
+    state.transcriptSig = null;
+    state.navSig = null;
+    state.homeSig = null;
+    state.bannerSig = null;
+    state.draftKey = '__new__';
+    state.pinnedToBottom = true;
+    state.openDetails = {};
+    state.actionError = null;
+    state.view = 'session';
+    state.pollFailures = 0;
+    state.connection = 'connecting';
+    promptInput.value = '';
+    autoGrowComposer();
+    renderDrawerError();
+    showLogin(notice || 'Your session ended. Pair again to reconnect.');
+    announce('Signed out. Pair again to reconnect.');
+  }
+
+  function handleUnauthorized() {
+    if (!state.authenticated) return;
+    enterLoggedOut('Your session ended. Pair again to reconnect.');
+  }
+
+  function closeAllOverlays() {
+    closeDrawer(false);
+    closeModelSheet(false);
+    closeVariantSheet(false);
+    closeRenameDialog(false, true);
+    if (!permissionOverlay.hidden) {
+      permissionOverlay.hidden = true;
+      permissionError.hidden = true;
+      permissionError.textContent = '';
+      resetPermissionState();
+    }
+    syncInert();
+  }
+
+  async function submitPin(rawCode, opts) {
+    opts = opts || {};
+    if (login.submitting) return;
+    if (Date.now() < login.lockedUntil) return;
+    var pin = str(rawCode).replace(/\D/g, '').slice(0, 6);
+    if (pin.length !== 6) {
+      setLoginError('Enter the 6 digits shown in TruongCode → Settings → Server.');
+      focusPinInput();
+      return;
+    }
+    login.submitting = true;
+    hideLoginError();
+    updateLoginControls();
+    loginProgress.textContent = 'Pairing this device…';
+    try {
+      await request('/api/auth', { method: 'POST', body: { pin: pin }, timeoutMs: 9000 });
+      login.submitting = false;
+      loginProgress.textContent = '';
+      pinInput.value = '';
+      await enterAppFromLogin();
+    } catch (err) {
+      login.submitting = false;
+      loginProgress.textContent = '';
+      if (err && err.status === 429) {
+        startLoginLockout(err.retryAfterSeconds != null ? err.retryAfterSeconds : 30, err.message || 'Too many attempts.');
+      } else if (err && err.status === 401) {
+        pinInput.value = '';
+        setLoginError(err.message || 'That pairing code isn’t right. Check Settings → Server and try again.');
+        updateLoginControls();
+        focusPinInput();
+      } else if (err && (err.kind === 'network' || err.kind === 'timeout')) {
+        setLoginError("Can't reach the TruongCode server. Check that you're on the same network and try again.");
+        updateLoginControls();
+      } else {
+        setLoginError(err && err.message ? err.message : 'Pairing failed. Please try again.');
+        updateLoginControls();
+      }
+    }
+  }
+
+  async function enterAppFromLogin() {
+    state.authenticated = true;
+    state.actionInFlight = null;
+    state.actionError = null;
+    state.data = null;
+    state.epoch += 1;
+    state.connection = 'connecting';
+    state.pollFailures = 0;
+    state.refreshQueued = false;
+    state.view = 'session';
+    state.transcriptSig = null;
+    state.navSig = null;
+    state.homeSig = null;
+    state.bannerSig = null;
+    state.draftKey = '__new__';
+    state.pinnedToBottom = true;
+    state.openDetails = {};
+    hideLogin();
+    syncInert();
+    updateStatusPill();
+    renderAll();
+    await loadInitialState();
+    if (!state.authenticated) return;
+    schedulePoll();
+    if (state.view === 'session' && permissionOverlay.hidden) focusComposer();
+  }
+
+  /* ======================================================== hash deep link */
+
+  function consumePairHash() {
+    var hash = str(window.location.hash);
+    if (!hash || hash.length < 2) return { present: false, code: '' };
+    var params;
+    try {
+      params = new URLSearchParams(hash.replace(/^#/, ''));
+    } catch (_) {
+      return { present: false, code: '' };
+    }
+    if (!params.has('pair')) return { present: false, code: '' };
+    var raw = params.get('pair') || '';
+    try {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    } catch (_) {
+      try {
+        window.location.hash = '';
+      } catch (__) {}
+    }
+    return { present: true, code: raw.replace(/\D/g, '').slice(0, 6) };
+  }
+
+  async function fetchHealth() {
+    try {
+      var data = await request('/api/health', { timeoutMs: 4000 });
+      if (data && typeof data === 'object' && data.app === 'truongcode' && typeof data.version === 'string') {
+        state.health = { ok: !!data.ok, app: data.app, version: data.version.slice(0, 40) };
+        updateVersionLabels();
+      }
+    } catch (_) {
+      /* Health is optional branding; pairing still works without it. */
+    }
+  }
+
+  async function fetchAuthStatus() {
+    try {
+      var data = await request('/api/auth/status', { timeoutMs: 4500 });
+      if (data && typeof data === 'object' && typeof data.authenticated === 'boolean') return data.authenticated;
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function boot() {
+    var pair = consumePairHash();
+    var results = await Promise.all([
+      fetchAuthStatus(),
+      fetchHealth(),
+    ]);
+    var authed = results[0];
+    state.booted = true;
+    if (authed === true) {
+      state.authenticated = true;
+      hideLogin();
+      syncInert();
+      updateStatusPill();
+      renderAll();
+      await loadInitialState();
+      if (!state.authenticated) return;
+      schedulePoll();
+      if (state.view === 'session' && permissionOverlay.hidden) focusComposer();
+      return;
+    }
+    state.authenticated = false;
+    bootView.hidden = true;
+    showLogin(authed === null ? "Can't reach the TruongCode server. Check that you're on the same network, then try again." : '');
+    if (pair.present) {
+      if (pair.code.length === 6) {
+        pinInput.value = pair.code;
+        updateLoginControls();
+        void submitPin(pair.code, { auto: true });
+      } else {
+        pinInput.value = pair.code;
+        updateLoginControls();
+        setLoginError('That pairing link is incomplete. Enter the 6-digit code shown in TruongCode → Settings → Server.');
+        focusPinInput();
+      }
+    }
+  }
+
+  /* ============================================================ drawer events */
+
+  function bindUi() {
+    // Login
+    pinInput.addEventListener('input', function () {
+      var digits = pinInput.value.replace(/\D/g, '').slice(0, 6);
+      if (pinInput.value !== digits) pinInput.value = digits;
+      if (!loginError.hidden && Date.now() >= login.lockedUntil) hideLoginError();
+      updateLoginControls();
+    });
+    pinInput.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (!pairBtn.disabled) void submitPin(pinInput.value);
+      }
+    });
+    loginForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (!pairBtn.disabled) void submitPin(pinInput.value);
+    });
+
+    // Header / navigation
+    newSessionBtn.addEventListener('click', function () { void createNewSession(); });
+    newSessionTopBtn.addEventListener('click', function () { void createNewSession(); });
+    newSessionIconBtn.addEventListener('click', function () { void createNewSession(); });
+    logoutBtn.addEventListener('click', function () { void handleLogout(); });
+    homeBtn.addEventListener('click', openHome);
+    sidebarBrandBtn.addEventListener('click', openHome);
+    mobileBrandBtn.addEventListener('click', openHome);
+    seeAllBtn.addEventListener('click', openHome);
+    menuBtn.addEventListener('click', function () {
+      if (state.drawerOpen) closeDrawer(true);
+      else openDrawer();
+    });
+    drawerCloseBtn.addEventListener('click', function () { closeDrawer(true); });
+    drawerScrim.addEventListener('click', function () { closeDrawer(true); });
+    modeBuild.addEventListener('click', function () { void setMode('build'); });
+    modePlan.addEventListener('click', function () { void setMode('plan'); });
+
+    // Model picker
+    modelChip.addEventListener('click', openModelSheet);
+    modelCloseBtn.addEventListener('click', function () { closeModelSheet(true); });
+    modelOverlay.addEventListener('click', function (e) {
+      if (e.target === modelOverlay) closeModelSheet(true);
+    });
+    modelSearch.addEventListener('input', function () {
+      state.modelQuery = modelSearch.value || '';
+      modelSearchClear.hidden = !state.modelQuery;
+      state.modelListSig = null;
+      clearModelError();
+      renderModelList();
+    });
+    modelSearchClear.addEventListener('click', function () {
+      modelSearch.value = '';
+      state.modelQuery = '';
+      modelSearchClear.hidden = true;
+      state.modelListSig = null;
+      renderModelList();
+      try {
+        modelSearch.focus({ preventScroll: true });
+      } catch (_) {}
+    });
+
+    // Reasoning picker
+    variantChip.addEventListener('click', openVariantSheet);
+    variantCloseBtn.addEventListener('click', function () { closeVariantSheet(true); });
+    variantOverlay.addEventListener('click', function (e) {
+      if (e.target === variantOverlay) closeVariantSheet(true);
+    });
+
+    // Rename dialog
+    renameBtn.addEventListener('click', openRenameDialog);
+    renameForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      void submitRename();
+    });
+    renameCloseBtn.addEventListener('click', function () { closeRenameDialog(true); });
+    renameCancelBtn.addEventListener('click', function () { closeRenameDialog(true); });
+    renameInput.addEventListener('input', function () {
+      if (!renameError.hidden) clearRenameError();
+    });
+    renameOverlay.addEventListener('click', function (e) {
+      if (e.target === renameOverlay) closeRenameDialog(true);
+    });
+
+    // Permission alertdialog
+    permButtons.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        void submitPermission(btn.dataset.decision);
+      });
+    });
+    permissionOverlay.addEventListener('click', function (e) {
+      // The permission dialog is deliberately blocking: backdrop clicks do not dismiss it.
+      if (e.target === permissionOverlay) e.preventDefault();
+    });
+
+    // Composer
+    promptInput.addEventListener('input', function () {
+      saveDraft(state.draftKey, promptInput.value);
+      autoGrowComposer();
+      updateComposer();
+    });
+    promptInput.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        if (!sendBtn.disabled && !sendBtn.hidden) void sendPrompt();
+      }
+    });
+    composerForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (!sendBtn.disabled && !sendBtn.hidden) void sendPrompt();
+    });
+    sendBtn.addEventListener('click', function (e) {
+      e.preventDefault();
+      if (!sendBtn.disabled && !sendBtn.hidden) void sendPrompt();
+    });
+    stopBtn.addEventListener('click', function () { void cancelPrompt(); });
+    jumpLatest.addEventListener('click', function () {
+      state.pinnedToBottom = true;
+      scrollToBottom(true);
+      updateJumpButton();
+      try {
+        transcriptScroll.focus({ preventScroll: true });
+      } catch (_) {}
+    });
+
+    // Transcript delegated clicks (copy buttons and prompt suggestions)
+    transcriptEl.addEventListener('click', function (e) {
+      var target = e.target instanceof Element ? e.target : null;
+      if (!target) return;
+      var copyBtn = target.closest('[data-copy-code]');
+      if (copyBtn && transcriptEl.contains(copyBtn)) {
+        var block = copyBtn.closest('.code-block');
+        var codeNode = block ? block.querySelector('pre code') : null;
+        var text = codeNode ? codeNode.textContent || '' : '';
+        copyText(text).then(function (ok) {
+          if (!copyBtn.isConnected) return;
+          var label = copyBtn.querySelector('.code-copy-label');
+          if (label) label.textContent = ok ? 'Copied' : 'Copy failed';
+          copyBtn.classList.toggle('is-copied', !!ok);
+          copyBtn.setAttribute('aria-label', ok ? 'Code copied' : 'Copy failed');
+          showToast(ok ? 'Copied to clipboard' : 'Copy failed');
+          announce(ok ? 'Code copied to clipboard.' : 'Copy failed.');
+          window.setTimeout(function () {
+            if (!copyBtn.isConnected) return;
+            if (label) label.textContent = 'Copy';
+            copyBtn.classList.remove('is-copied');
+            copyBtn.setAttribute('aria-label', 'Copy code block');
+          }, 1600);
+        });
+        return;
+      }
+      var suggestion = target.closest('[data-suggestion]');
+      if (suggestion && transcriptEl.contains(suggestion)) {
+        var value = suggestion.getAttribute('data-suggestion') || '';
+        setComposerValue(value);
+        saveDraft(state.draftKey, value);
+        try {
+          promptInput.focus({ preventScroll: true });
+          promptInput.setSelectionRange(value.length, value.length);
+        } catch (_) {}
+      }
+    });
+
+    // Transcript scroll tracking
+    transcriptScroll.addEventListener(
+      'scroll',
+      function () {
+        if (state.scrollAdjusting) return;
+        evaluateScrollPosition();
+      },
+      { passive: true }
+    );
+
+    // Global keyboard handling for overlays (focus trap + Escape)
+    document.addEventListener('keydown', onGlobalKeydown, true);
+
+    // Visibility, connection and viewport events
+    document.addEventListener('visibilitychange', function () {
+      if (!state.authenticated) return;
+      if (document.hidden) {
+        schedulePoll(HIDDEN_POLL_MS);
+      } else {
+        schedulePoll(0);
+      }
+    });
+    window.addEventListener('online', function () {
+      if (!state.authenticated) return;
+      announce('Network restored. Reconnecting…');
+      schedulePoll(0);
+    });
+    window.addEventListener('offline', function () {
+      if (!state.authenticated) return;
+      state.pollFailures = Math.max(state.pollFailures, OFFLINE_AFTER_FAILURES);
+      setConnection('offline');
+    });
+    window.addEventListener('resize', function () {
+      if (scrollRaf) return;
+      scrollRaf = window.requestAnimationFrame(function () {
+        scrollRaf = 0;
+        if (!isMobile() && state.drawerOpen) closeDrawer(false);
+        syncInert();
+      });
+    });
+  }
+
+  function overlayContainer() {
+    if (!permissionOverlay.hidden) return { root: permissionDialog, kind: 'permission' };
+    if (!renameOverlay.hidden) return { root: renameDialog, kind: 'rename' };
+    if (!variantOverlay.hidden) return { root: variantSheet, kind: 'variant' };
+    if (!modelOverlay.hidden) return { root: modelSheet, kind: 'model' };
+    if (state.drawerOpen) return { root: sidebar, kind: 'drawer' };
+    return null;
+  }
+
+  function getFocusable(root) {
+    if (!root) return [];
+    var nodes = root.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), summary, [tabindex]:not([tabindex="-1"])'
+    );
+    var out = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      if (node.hasAttribute('hidden') || node.getAttribute('aria-hidden') === 'true' || node.closest('[hidden]')) continue;
+      if (node.getClientRects().length === 0) continue;
+      out.push(node);
+    }
+    return out;
+  }
+
+  function trapTab(e, root) {
+    var list = getFocusable(root);
+    if (!list.length) {
+      e.preventDefault();
+      try {
+        root.focus({ preventScroll: true });
+      } catch (_) {}
+      return;
+    }
+    var first = list[0];
+    var last = list[list.length - 1];
+    var active = document.activeElement;
+    var inside = !!active && root.contains(active);
+    if (e.shiftKey) {
+      if (!inside || active === first || active === root) {
+        e.preventDefault();
+        try {
+          last.focus({ preventScroll: true });
+        } catch (_) {}
+      }
+    } else if (!inside || active === last) {
+      e.preventDefault();
+      try {
+        first.focus({ preventScroll: true });
+      } catch (_) {}
+    }
+  }
+
+  function onGlobalKeydown(e) {
+    if (e.key === 'Escape') {
+      if (!permissionOverlay.hidden) {
+        // A pending permission is blocking: Escape must not silently deny or dismiss it.
+        e.preventDefault();
+        return;
+      }
+      if (!renameOverlay.hidden) {
+        e.preventDefault();
+        closeRenameDialog(true);
+        return;
+      }
+      if (!variantOverlay.hidden) {
+        e.preventDefault();
+        closeVariantSheet(true);
+        return;
+      }
+      if (!modelOverlay.hidden) {
+        e.preventDefault();
+        closeModelSheet(true);
+        return;
+      }
+      if (state.drawerOpen) {
+        e.preventDefault();
+        closeDrawer(true);
+        return;
+      }
+      return;
+    }
+    if (e.key === 'Tab') {
+      var overlay = overlayContainer();
+      if (overlay) trapTab(e, overlay.root);
+    }
+  }
+
+  /* ==================================================================== init */
+
+  function init() {
+    bindUi();
+    updateLoginControls();
+    syncInert();
+    updateVersionLabels();
+    void boot();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();
