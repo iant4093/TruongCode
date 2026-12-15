@@ -14,7 +14,7 @@ import { Badge, SectionTitle, SegmentedControl, Spinner } from './ui';
 import { UpdateSettingsCard } from './UpdateSettingsCard';
 import { versionLabel } from '../lib/update';
 import type { UpdateState } from '../lib/update';
-import { modeLabel } from '../lib/format';
+import { modeLabel, modelDisplayName } from '../lib/format';
 import { modelDisplayLabel, providerLabel } from '../lib/view';
 import { sameProjectPath } from '../lib/projects';
 import { openExternalUrl } from '../lib/tauri';
@@ -26,6 +26,7 @@ import {
   UI_FONT_OPTIONS,
   ZOOM_OPTIONS,
   modelVisibilityCounts,
+  providerVisibilitySummary,
   reduceMotionDescription,
   type CodeFontId,
   type UiFontId,
@@ -387,17 +388,42 @@ export function ModelsPanel({
   preferences,
   onToggleModel,
   onShowAllModels,
+  onSetProviderVisibility,
+  titleModel,
+  titleModelReady,
+  titleModelPending,
+  titleModelError,
+  titleBusy,
+  locked,
+  onSetTitleModel,
 }: {
   models: readonly ModelDto[];
   preferences: UiPreferences;
   onToggleModel: (modelId: string) => void;
   onShowAllModels: () => void;
+  onSetProviderVisibility: (providerId: string, visible: boolean) => void;
+  /** Current global `title_model` (null = Automatic). */
+  titleModel: string | null;
+  /** False until the settings overview has loaded the saved `title_model`. */
+  titleModelReady: boolean;
+  /** True while `set_title_model` is in flight. */
+  titleModelPending: boolean;
+  titleModelError: string | null;
+  /** True while a chat turn is running (title changes are refused then). */
+  titleBusy: boolean;
+  /** True while an app update is installing. */
+  locked: boolean;
+  onSetTitleModel: (model: string | null) => void;
 }) {
   const [query, setQuery] = useState('');
   const hidden = preferences.hiddenModels;
   const counts = modelVisibilityCounts(models, hidden);
   const grouping = useMemo(() => groupModelsByProvider(models, query), [models, query]);
+  const allGrouping = useMemo(() => groupModelsByProvider(models, ''), [models]);
   const filtering = query.trim().length > 0;
+  const titleControlsDisabled = !titleModelReady || titleModelPending || titleBusy || locked;
+  const titleMissingFromCatalog =
+    titleModel !== null && !models.some((model) => model.id === titleModel);
   return (
     <section aria-labelledby="settings-models-title">
       <div className="settings-page-head">
@@ -417,6 +443,74 @@ export function ModelsPanel({
             </button>
           )}
         </div>
+      </div>
+
+      <div className="card settings-title-model-card">
+        <div className="settings-title-model-row">
+          <div className="settings-title-model-copy">
+            <label htmlFor="settings-title-model" className="settings-card-title">
+              Title generation model
+            </label>
+            <p className="muted settings-card-description">
+              Model used for automatic session titles after the first reply.{' '}
+              <strong>Automatic</strong> follows the explore model (or the chat model). The main
+              chat model and subagents are never changed.
+            </p>
+          </div>
+          <div className="settings-title-model-control">
+            <select
+              id="settings-title-model"
+              className="text-input settings-title-model-select"
+              aria-label="Title generation model"
+              value={titleModel ?? ''}
+              onChange={(event) =>
+                onSetTitleModel(event.target.value === '' ? null : event.target.value)
+              }
+              disabled={titleControlsDisabled}
+              aria-busy={titleModelPending || undefined}
+            >
+              <option value="">Automatic</option>
+              {allGrouping.groups.map((group) => (
+                <optgroup key={group.providerId} label={group.providerLabel}>
+                  {group.models.map((model) => (
+                    <option key={model.id} value={model.id}>
+                      {modelDisplayName(model.id)}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+              {titleMissingFromCatalog && titleModel !== null && (
+                <option value={titleModel}>{modelDisplayName(titleModel)} (not in catalog)</option>
+              )}
+            </select>
+            {titleModelPending && <Spinner size={14} />}
+          </div>
+        </div>
+        {titleModelError !== null && (
+          <div className="error-banner settings-title-model-error" role="alert">
+            {titleModelError}
+          </div>
+        )}
+        {!titleModelReady ? (
+          <p className="muted settings-title-model-hint">
+            The saved title-generation setting isn’t available yet — retry after the global config
+            loads.
+          </p>
+        ) : titleBusy ? (
+          <p className="settings-title-model-hint is-warn" role="status">
+            A turn is running — stop it or wait for it to finish before changing the
+            title-generation model.
+          </p>
+        ) : locked ? (
+          <p className="settings-title-model-hint is-warn" role="status">
+            An update is installing — title generation is locked until it finishes.
+          </p>
+        ) : (
+          <p className="muted settings-title-model-hint">
+            If the chosen model’s provider isn’t connected, titles fall back to Automatic. A title
+            failure always falls back to the first prompt, never to an error.
+          </p>
+        )}
       </div>
 
       <div className="settings-models-toolbar">
@@ -468,19 +562,42 @@ export function ModelsPanel({
         </div>
       ) : (
         <div className="settings-model-groups">
-          {grouping.groups.map((group) => (
+          {grouping.groups.map((group) => {
+            const providerModels = models.filter((model) => model.provider === group.providerId);
+            const summary = providerVisibilitySummary(providerModels, hidden);
+            const bulkVisible = !summary.allVisible;
+            const bulkLabel = summary.allVisible
+              ? `Hide all ${group.providerLabel} models`
+              : `Show all ${group.providerLabel} models`;
+            return (
             <section
               key={group.providerId}
               className="card settings-model-group"
               aria-labelledby={`settings-models-${group.providerId}`}
             >
               <div className="settings-model-group-head">
-                <h4 id={`settings-models-${group.providerId}`} className="settings-model-group-title">
-                  {group.providerLabel}
-                </h4>
-                <span className="settings-model-group-count muted">
-                  {group.models.length} model{group.models.length === 1 ? '' : 's'}
-                </span>
+                <div className="settings-model-group-heading">
+                  <h4
+                    id={`settings-models-${group.providerId}`}
+                    className="settings-model-group-title"
+                  >
+                    {group.providerLabel}
+                  </h4>
+                  <span className="settings-model-group-count muted">
+                    {summary.visible}/{summary.total} visible
+                    {filtering ? ` · ${group.models.length} matching` : ''}
+                  </span>
+                </div>
+                <div className="settings-model-group-actions">
+                  <span className="settings-model-group-toggle-label muted" aria-hidden="true">
+                    {summary.allVisible ? 'All shown' : 'Show all'}
+                  </span>
+                  <ToggleSwitch
+                    checked={summary.allVisible}
+                    onChange={() => onSetProviderVisibility(group.providerId, bulkVisible)}
+                    label={bulkLabel}
+                  />
+                </div>
               </div>
               <div className="settings-model-list">
                 {group.models.map((model) => {
@@ -506,15 +623,18 @@ export function ModelsPanel({
                 })}
               </div>
             </section>
-          ))}
+            );
+          })}
         </div>
       )}
 
       <p className="settings-footnote">
         Hidden models are removed from the composer model dropdown (and therefore from{' '}
         <code>/model</code> and the palette’s “Open model menu”). The currently active model stays
-        visible as the selected label if you hide it. Title-generation model selection is not
-        available in this build.
+        visible as the selected label if you hide it. Provider switches show or hide every model of
+        that provider — even while a model search is active — and the per-provider count always
+        covers the whole provider. Changing the title-generation model never changes the chat
+        model.
       </p>
     </section>
   );

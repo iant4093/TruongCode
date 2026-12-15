@@ -7,6 +7,7 @@ import type { McpServerSetting, ModelDto, SetupProvider } from '../contract';
 import {
   PERMISSION_ACTION_META,
   PERMISSION_EFFECT_META,
+  PERMISSION_PATTERN_MAX_CHARS,
   SETTINGS_TABS,
   filterSetupProviders,
   groupModelsByProvider,
@@ -23,11 +24,14 @@ import {
   permissionLabel,
   permissionMeta,
   permissionPatternNote,
+  permissionRulesLabel,
   providerKeySourceLabel,
   providerModelCount,
   shortcutGroups,
   splitMcpArgs,
   splitProvidersByConnection,
+  titleModelLabel,
+  validatePermissionPattern,
   validateMcpServerForm,
 } from '../lib/settings';
 
@@ -562,5 +566,50 @@ describe('keyboard shortcuts reference', () => {
     }
     expect(keys.some((key) => /[⌘⇧⌥⌃]/.test(key))).toBe(false);
     expect(groups.find((group) => group.id === 'composer')?.rows.some((row) => row.keys.includes('Shift+Enter'))).toBe(true);
+  });
+});
+
+describe('permission pattern rules + title model helpers (T19)', () => {
+  it('validates pattern input like the host: non-empty, bounded and control-free', () => {
+    expect(validatePermissionPattern('git *')).toBeNull();
+    expect(validatePermissionPattern('  src/**  ')).toBeNull();
+    expect(validatePermissionPattern('https://*.example.test')).toBeNull();
+    expect(validatePermissionPattern('')).toContain('Enter a permission pattern');
+    expect(validatePermissionPattern('   ')).toContain('Enter a permission pattern');
+    expect(validatePermissionPattern('a'.repeat(PERMISSION_PATTERN_MAX_CHARS))).toBeNull();
+    expect(validatePermissionPattern('a'.repeat(PERMISSION_PATTERN_MAX_CHARS + 1))).toContain(
+      'characters or fewer',
+    );
+    expect(validatePermissionPattern('git *\nrm *')).toContain('control characters');
+    expect(validatePermissionPattern('git *\u0007')).toContain('control characters');
+  });
+
+  it('labels the expandable pattern-rules toggle with the rule count', () => {
+    expect(permissionRulesLabel({ rules: [] })).toBe('Pattern rules');
+    expect(
+      permissionRulesLabel({
+        rules: [{ action: 'shell', pattern: 'git *', effect: 'allow' }],
+      }),
+    ).toBe('Pattern rules (1)');
+    expect(
+      permissionRulesLabel({
+        rules: [
+          { action: 'shell', pattern: '*', effect: 'ask' },
+          { action: 'shell', pattern: 'git *', effect: 'allow' },
+        ],
+      }),
+    ).toBe('Pattern rules (2)');
+  });
+
+  it('labels the title-generation model as Automatic or Provider / friendly name', () => {
+    const models = [
+      model({ id: 'muse-ember-1.1', provider: 'meta' }),
+      model({ id: 'claude-fable-5-2', provider: 'anthropic' }),
+    ];
+    expect(titleModelLabel(models, null)).toBe('Automatic');
+    expect(titleModelLabel(models, 'muse-ember-1.1')).toBe('Meta / Muse Ember 1.1');
+    expect(titleModelLabel(models, 'claude-fable-5-2')).toBe('Anthropic / Claude Fable 5.2');
+    // A removed/unknown configured id still renders something readable.
+    expect(titleModelLabel(models, 'removed-model').length).toBeGreaterThan(0);
   });
 });

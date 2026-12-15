@@ -97,6 +97,49 @@ pub async fn set_permission(
     state.inner().set_permission(&action, &effect).await
 }
 
+/// Set the dedicated title-generation model (`null`/blank = Automatic); persists
+/// to the global config, rebuilds the runtime so the active session's runner
+/// picks it up, and resolves with the refreshed overview.
+#[tauri::command]
+pub async fn set_title_model(
+    state: State<'_, Arc<AppRuntime>>,
+    model: Option<String>,
+) -> Result<SettingsOverview, String> {
+    state.inner().set_title_model(model.as_deref()).await
+}
+
+/// Add (or update) one global permission pattern rule for an action; persists
+/// to the global config, applies to the live runtime and resolves with the
+/// refreshed overview.
+#[tauri::command]
+pub async fn add_permission_rule(
+    state: State<'_, Arc<AppRuntime>>,
+    action: String,
+    pattern: String,
+    effect: String,
+) -> Result<SettingsOverview, String> {
+    state
+        .inner()
+        .add_permission_rule(&action, &pattern, &effect)
+        .await
+}
+
+/// Remove one global permission pattern rule for an action; persists to the
+/// global config, applies to the live runtime and resolves with the refreshed
+/// overview.
+#[tauri::command]
+pub async fn remove_permission_rule(
+    state: State<'_, Arc<AppRuntime>>,
+    action: String,
+    pattern: String,
+    effect: String,
+) -> Result<SettingsOverview, String> {
+    state
+        .inner()
+        .remove_permission_rule(&action, &pattern, &effect)
+        .await
+}
+
 /// Add or edit one global MCP server (stdio or HTTP, with env/header entries);
 /// persists to the global config, reconnects MCP servers live and resolves with
 /// the refreshed overview. Blank secret values keep the stored secret.

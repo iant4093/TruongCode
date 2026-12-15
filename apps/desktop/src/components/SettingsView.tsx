@@ -76,12 +76,16 @@ export function SettingsView({
   overviewError,
   permissionPending,
   permissionError,
+  titleModelPending,
+  titleModelError,
   preferences,
   onChangePreferences,
   notificationsPermission,
   onRequestNotificationPermission,
   onToggleModelVisibility,
   onShowAllModels,
+  onSetProviderVisibility,
+  onSetTitleModel,
   setupInfo,
   setupLoading,
   setupError,
@@ -103,6 +107,8 @@ export function SettingsView({
   onBack,
   onRefreshOverview,
   onSetPermission,
+  onAddPermissionRule,
+  onRemovePermissionRule,
   onUpsertMcpServer,
   onDeleteMcpServer,
   onSetMcpServerEnabled,
@@ -130,12 +136,16 @@ export function SettingsView({
   overviewError: string | null;
   permissionPending: string | null;
   permissionError: string | null;
+  titleModelPending: boolean;
+  titleModelError: string | null;
   preferences: UiPreferences;
   onChangePreferences: (patch: Partial<UiPreferences>) => void;
   notificationsPermission: 'unknown' | 'granted' | 'denied' | 'unsupported';
   onRequestNotificationPermission: () => void;
   onToggleModelVisibility: (modelId: string) => void;
   onShowAllModels: () => void;
+  onSetProviderVisibility: (providerId: string, visible: boolean) => void;
+  onSetTitleModel: (model: string | null) => void;
   setupInfo: SetupInfo | null;
   setupLoading: boolean;
   setupError: string | null;
@@ -157,6 +167,16 @@ export function SettingsView({
   onBack: () => void;
   onRefreshOverview: () => void;
   onSetPermission: (action: string, effect: PermissionEffect) => void;
+  onAddPermissionRule: (
+    action: string,
+    pattern: string,
+    effect: PermissionEffect,
+  ) => Promise<boolean>;
+  onRemovePermissionRule: (
+    action: string,
+    pattern: string,
+    effect: PermissionEffect,
+  ) => Promise<boolean>;
   onUpsertMcpServer: (input: McpServerInput) => Promise<string | null>;
   onDeleteMcpServer: (name: string) => Promise<string | null>;
   onSetMcpServerEnabled: (name: string, enabled: boolean) => Promise<string | null>;
@@ -317,6 +337,19 @@ export function SettingsView({
               preferences={preferences}
               onToggleModel={onToggleModelVisibility}
               onShowAllModels={onShowAllModels}
+              onSetProviderVisibility={onSetProviderVisibility}
+              titleModel={overview?.title_model ?? null}
+              titleModelReady={overview !== null}
+              titleModelPending={titleModelPending}
+              titleModelError={
+                titleModelError ??
+                (overview === null && overviewError !== null
+                  ? `Could not load the saved title-generation setting: ${overviewError}`
+                  : null)
+              }
+              titleBusy={board.busy}
+              locked={inFlight}
+              onSetTitleModel={onSetTitleModel}
             />
           )}
 
@@ -382,6 +415,8 @@ export function SettingsView({
               actionError={permissionError}
               onRetry={onRefreshOverview}
               onSetPermission={onSetPermission}
+              onAddPermissionRule={onAddPermissionRule}
+              onRemovePermissionRule={onRemovePermissionRule}
             />
           )}
 

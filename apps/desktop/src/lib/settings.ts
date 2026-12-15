@@ -11,8 +11,10 @@ import type {
   McpTransport,
   ModelDto,
   PermissionEffect,
+  PermissionSetting,
   SetupProvider,
 } from '../contract';
+import { modelDisplayName } from './format';
 import { modelDisplayLabel, providerLabel } from './view';
 
 export type SettingsTabId =
@@ -265,6 +267,47 @@ export function permissionPatternNote(
   if (!setting.has_pattern_rules) return null;
   const count = Math.max(0, Math.trunc(setting.pattern_count));
   return `Replaces ${count} pattern ${count === 1 ? 'rule' : 'rules'} for this action with one rule.`;
+}
+
+/** Largest accepted permission pattern length; mirrors the Rust host. */
+export const PERMISSION_PATTERN_MAX_CHARS = 200;
+
+/**
+ * Client-side validation for the permission pattern input: non-empty, bounded
+ * and free of control characters. Glob syntax is validated by the host with the
+ * same `globset` compiler the permission engine uses, and its error is shown
+ * inline via the action error banner.
+ */
+export function validatePermissionPattern(raw: string): string | null {
+  const pattern = raw.trim();
+  if (pattern.length === 0) {
+    return 'Enter a permission pattern, for example `git *`, `src/**` or `https://*.example.test`.';
+  }
+  if (pattern.length > PERMISSION_PATTERN_MAX_CHARS) {
+    return `Permission patterns must be ${PERMISSION_PATTERN_MAX_CHARS} characters or fewer.`;
+  }
+  if (/[\u0000-\u001f\u007f]/.test(pattern)) {
+    return 'Permission patterns cannot contain control characters or line breaks.';
+  }
+  return null;
+}
+
+/** Toggle label for one action's expandable pattern-rule editor. */
+export function permissionRulesLabel(setting: Pick<PermissionSetting, 'rules'>): string {
+  const count = setting.rules.length;
+  return count === 0 ? 'Pattern rules' : `Pattern rules (${count})`;
+}
+
+/**
+ * Friendly label for the configured title-generation model (`null` =
+ * Automatic). The Models select renders `Automatic` plus catalog options in
+ * provider groups; this is used for summaries/toasts.
+ */
+export function titleModelLabel(models: readonly ModelDto[], modelId: string | null): string {
+  if (modelId === null) return 'Automatic';
+  const model = models.find((entry) => entry.id === modelId);
+  if (!model) return modelDisplayName(modelId);
+  return `${providerLabel(model.provider)} / ${modelDisplayName(modelId)}`;
 }
 
 /** Friendly transport label for the MCP list (`stdio` / `HTTP`). */

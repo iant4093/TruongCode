@@ -74,8 +74,9 @@ use crate::dto::{
     SettingsOverview, UndoResult, WorkspaceSnapshot,
 };
 use crate::settings::{
-    apply_mcp_server, apply_permission, build_settings_overview, canonical_action,
-    canonical_effect, permission_setting, remove_mcp_server, set_mcp_server_enabled,
+    add_permission_rule, apply_mcp_server, apply_permission, apply_title_model,
+    build_settings_overview, canonical_action, canonical_effect, permission_setting,
+    remove_mcp_server, remove_permission_rule, set_mcp_server_enabled, title_model_setting,
     McpServerInput,
 };
 use crate::setup::{
@@ -1122,6 +1123,167 @@ impl AppRuntime {
         ))
     }
 
+    /// Add one global permission pattern rule (T19) and apply it live.
+    ///
+    /// `pattern` is validated as a `globset` glob (same compiler as the
+    /// permission engine), trimmed and bounded; `effect` is `allow`/`ask`/
+    /// `deny`; `action` is one of the seven canonical actions. Adding a rule to
+    /// an action that currently uses a single string shorthand converts the
+    /// action to a pattern table and keeps the shorthand effect as the
+    /// catch-all `"*"` rule, so `shell = "ask"` + `git *` allow allows `git …`
+    /// while everything else keeps asking. Only the global `[permissions]`
+    /// table is touched (other actions, unrelated keys and project config are
+    /// untouched) and the runtime is rebuilt/adopted like [`Self::set_permission`]
+    /// (busy turns are refused; session/transcript/model/mode are preserved; a
+    /// failed rebuild restores the previous config text). Adding an existing
+    /// pattern with the same effect is a no-op overview.
+    pub async fn add_permission_rule(
+        &self,
+        action: &str,
+        pattern: &str,
+        effect: &str,
+    ) -> Result<SettingsOverview, String> {
+        self.mutate_permission_rule(|table| add_permission_rule(table, action, pattern, effect))
+            .await
+    }
+
+    /// Remove one global permission pattern rule (T19) and apply it live.
+    ///
+    /// The rule must exist for `action` with the given `pattern` and `effect`
+    /// (a stale UI gets a clean error instead of removing something else).
+    /// Removing the last pattern removes the action's table key entirely so the
+    /// action falls back to the engine's `ask` default. Only the global
+    /// `[permissions]` table is touched and the runtime is rebuilt/adopted like
+    /// [`Self::set_permission`]; a running turn is refused cleanly.
+    pub async fn remove_permission_rule(
+        &self,
+        action: &str,
+        pattern: &str,
+        effect: &str,
+    ) -> Result<SettingsOverview, String> {
+        self.mutate_permission_rule(|table| {
+            remove_permission_rule(table, action, pattern, effect).map(|()| true)
+        })
+        .await
+    }
+
+    /// Shared guarded write + live runtime rebuild for permission pattern-rule
+    /// edits. `mutate` returns `false` for a no-op (no write, no rebuild).
+    async fn mutate_permission_rule<F>(&self, mutate: F) -> Result<SettingsOverview, String>
+    where
+        F: Fn(&mut toml::Table) -> Result<bool, String>,
+    {
+        self.mutate_live_config(
+            "Cannot change permissions while a turn is running; wait for it to finish or stop it first.",
+            "permission change",
+            mutate,
+        )
+        .await
+    }
+
+    /// Set the dedicated title-generation model (T19).
+    ///
+    /// `model` is a catalog model id, or `None` (also blank) for **Automatic**
+    /// (the explore/subagent model, else the chat model). The id must resolve
+    /// against the live catalog (model and provider); unknown ids are clean
+    /// errors and nothing changes. A model whose provider has no key yet is
+    /// still persisted — the runtime then falls back to Automatic titling until
+    /// the provider is connected.
+    ///
+    /// The choice is written to the global config (`title_model`) before the
+    /// runtime is rebuilt for the same workspace/model/mode, so the active
+    /// session's runner picks it up immediately and the next launch uses it.
+    /// The active session, transcript, main chat model/mode and every other
+    /// config key are preserved; a running turn is refused cleanly; a failed
+    /// rebuild restores the previous config text and keeps the old runtime.
+    pub async fn set_title_model(&self, model: Option<&str>) -> Result<SettingsOverview, String> {
+        let requested = match model.map(str::trim) {
+            Some(value) if !value.is_empty() => Some(value.to_owned()),
+            _ => None,
+        };
+        {
+            let state = self.inner.lock().await;
+            let runtime = match &state.runtime {
+                Some(runtime) => Arc::clone(runtime),
+                None => return Err(state.unavailable_error()),
+            };
+            if state.busy {
+                return Err(
+                    "Cannot change the title-generation model while a turn is running; wait for it to finish or stop it first."
+                        .to_owned(),
+                );
+            }
+            let raw = read_global_config(&runtime.loaded.paths.global_config)?;
+            if title_model_setting(&raw) == requested {
+                let path = runtime.loaded.paths.global_config.clone();
+                drop(state);
+                return Ok(build_settings_overview(&path, &raw));
+            }
+        }
+        self.begin_transition().await?;
+        let result: Result<(), String> = async {
+            let runtime = self.require_runtime().await?;
+            // Validate against the live catalog before writing anything.
+            if let Some(model_id) = requested.as_deref() {
+                runtime.loaded.resolve_model(model_id).map_err(|error| {
+                    format!(
+                        "unknown title-generation model `{model_id}`: {error}. Choose a model from the catalog or Automatic."
+                    )
+                })?;
+            }
+            let paths = runtime.loaded.paths.clone();
+            let previous_text = std::fs::read_to_string(&paths.global_config).ok();
+            let mut raw = read_global_config(&paths.global_config)?;
+            apply_title_model(&mut raw, requested.as_deref())?;
+            let serialized = serialize_global_config(&raw)?;
+            write_global_config(&paths.global_config, &serialized)?;
+            let mode = self.inner.lock().await.mode;
+            let model_id = runtime.model.id.clone();
+            let new_runtime =
+                match build_runtime(&self.options, &runtime.workspace_root, Some(model_id), mode)
+                    .await
+                {
+                    Ok(new_runtime) => new_runtime,
+                    Err(error) => {
+                        let _ =
+                            restore_global_config(&paths.global_config, previous_text.as_deref());
+                        return Err(format!(
+                            "failed to apply the title-generation model: {error}"
+                        ));
+                    }
+                };
+            let (new_runtime, new_bridge) = self.adopt_runtime(new_runtime);
+            let (old_runtime, old_bridge) = {
+                let mut state = self.inner.lock().await;
+                if state.retired {
+                    drop(state);
+                    retire_runtime(Some(new_bridge), Some(new_runtime)).await;
+                    let _ = restore_global_config(&paths.global_config, previous_text.as_deref());
+                    return Err("the TruongCode runtime has been shut down".to_owned());
+                }
+                let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
+                let old_bridge = state.bridge.replace(new_bridge);
+                if let Some(session) = state.session.clone() {
+                    let runner = new_runtime.runner_for(&session);
+                    if runner.mode() != state.mode {
+                        runner.set_mode(state.mode);
+                    }
+                    state.runner = Some(Arc::new(runner));
+                } else {
+                    state.runner = None;
+                }
+                state.busy = false;
+                (old_runtime, old_bridge)
+            };
+            retire_runtime(old_bridge, old_runtime).await;
+            Ok(())
+        }
+        .await;
+        self.end_transition().await;
+        result?;
+        self.settings_overview().await
+    }
+
     /// Apply one MCP server config edit to the global config and the live runtime.
     ///
     /// `mutate` validates and edits the parsed global config table, returning
@@ -1137,6 +1299,32 @@ impl AppRuntime {
     where
         F: Fn(&mut toml::Table) -> Result<bool, String>,
     {
+        self.mutate_live_config(
+            "Cannot change MCP servers while a turn is running; wait for it to finish or stop it first.",
+            "MCP server change",
+            mutate,
+        )
+        .await
+    }
+
+    /// Shared guarded global-config write + live runtime rebuild used by
+    /// permission pattern-rule edits and MCP server mutations.
+    ///
+    /// `busy_message` is the clean refusal while a turn is running;
+    /// `change_label` names the change in rebuild-failure messages
+    /// (`failed to apply the {change_label}: …`). `mutate` returns `false` for
+    /// a no-op (no write, no rebuild). Every other config key, the active
+    /// session/transcript/model/mode and project config are preserved; a failed
+    /// rebuild restores the previous config text and keeps the old runtime.
+    async fn mutate_live_config<F>(
+        &self,
+        busy_message: &str,
+        change_label: &str,
+        mutate: F,
+    ) -> Result<SettingsOverview, String>
+    where
+        F: Fn(&mut toml::Table) -> Result<bool, String>,
+    {
         {
             let state = self.inner.lock().await;
             let runtime = match &state.runtime {
@@ -1144,10 +1332,7 @@ impl AppRuntime {
                 None => return Err(state.unavailable_error()),
             };
             if state.busy {
-                return Err(
-                    "Cannot change MCP servers while a turn is running; wait for it to finish or stop it first."
-                        .to_owned(),
-                );
+                return Err(busy_message.to_owned());
             }
             let mut raw = read_global_config(&runtime.loaded.paths.global_config)?;
             if !mutate(&mut raw)? {
@@ -1177,7 +1362,7 @@ impl AppRuntime {
                     Err(error) => {
                         let _ =
                             restore_global_config(&paths.global_config, previous_text.as_deref());
-                        return Err(format!("failed to apply the MCP server change: {error}"));
+                        return Err(format!("failed to apply the {change_label}: {error}"));
                     }
                 };
             let (new_runtime, new_bridge) = self.adopt_runtime(new_runtime);

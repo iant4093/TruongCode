@@ -13,9 +13,11 @@ import {
   loadPreferences,
   modelVisibilityCounts,
   parsePreferences,
+  providerVisibilitySummary,
   reduceMotionDescription,
   savePreferences,
   toggleFavouriteModel,
+  setProviderModelsVisible,
   toggleHiddenModel,
   type PreferenceStorage,
   type UiPreferences,
@@ -266,5 +268,64 @@ describe('model visibility helpers', () => {
     expect(toggleFavouriteModel(['a'], '   ')).toEqual(['a']);
     // Backward-compatible prefs without favouriteModels default to no favourites.
     expect(parsePreferences({ hiddenModels: ['a'] }).favouriteModels).toEqual([]);
+  });
+
+  it('computes per-provider visibility and bulk-sets every model of one provider (T19)', () => {
+    const providerModels = [{ id: 'claude-a' }, { id: 'claude-b' }, { id: 'claude-c' }];
+    expect(providerVisibilitySummary(providerModels, [])).toEqual({
+      visible: 3,
+      hidden: 0,
+      total: 3,
+      allVisible: true,
+      noneVisible: false,
+    });
+    expect(providerVisibilitySummary(providerModels, ['claude-b'])).toEqual({
+      visible: 2,
+      hidden: 1,
+      total: 3,
+      allVisible: false,
+      noneVisible: false,
+    });
+    expect(
+      providerVisibilitySummary(providerModels, ['claude-a', 'claude-b', 'claude-c']),
+    ).toEqual({ visible: 0, hidden: 3, total: 3, allVisible: false, noneVisible: true });
+    // Unknown hidden ids never change the count of a provider's known models.
+    expect(providerVisibilitySummary(providerModels, ['ghost']).visible).toBe(3);
+    expect(providerVisibilitySummary([], [])).toEqual({
+      visible: 0,
+      hidden: 0,
+      total: 0,
+      allVisible: false,
+      noneVisible: false,
+    });
+
+    // Hide all: adds the provider's ids, keeps other providers' and unknown ids,
+    // and collapses duplicates in the existing hidden list.
+    expect(
+      setProviderModelsVisible(
+        ['other-model', 'claude-a', 'claude-a'],
+        ['claude-a', 'claude-b', 'claude-c'],
+        false,
+      ),
+    ).toEqual(['other-model', 'claude-a', 'claude-b', 'claude-c']);
+    // Show all: removes only this provider's ids.
+    expect(
+      setProviderModelsVisible(
+        ['other-model', 'claude-b', 'claude-c', 'ghost'],
+        ['claude-a', 'claude-b', 'claude-c'],
+        true,
+      ),
+    ).toEqual(['other-model', 'ghost']);
+    // All hidden → show all restores exactly the provider's models.
+    expect(
+      setProviderModelsVisible(
+        ['claude-a', 'claude-b', 'claude-c'],
+        ['claude-a', 'claude-b', 'claude-c'],
+        true,
+      ),
+    ).toEqual([]);
+    // Blank ids are ignored; bulk actions never touch unrelated hidden ids.
+    expect(setProviderModelsVisible(['keep'], [' ', 'x'], false)).toEqual(['keep', 'x']);
+    expect(setProviderModelsVisible(['keep'], [' ', 'x'], true)).toEqual(['keep']);
   });
 });

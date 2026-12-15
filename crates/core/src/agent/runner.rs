@@ -273,6 +273,16 @@ pub struct AgentRunnerConfig {
     /// the cheap model does not answer in time the title falls back to the
     /// first 60 characters of the first user prompt.
     pub title_timeout: Duration,
+    /// Optional provider/model override used **only** for detached session
+    /// titling.
+    ///
+    /// When set, the detached title task asks this provider/model for the
+    /// title instead of the [`Self::subagent`] explore wiring. The main turn,
+    /// compaction summaries and the `subagent` tool keep using
+    /// [`Self::provider`]/[`Self::model`] and [`Self::subagent`]. When `None`
+    /// (the default), titling falls back to the `subagent` provider/model, or
+    /// to the first-prompt fallback when no subagent is configured.
+    pub title_model: Option<(Arc<dyn Provider>, ModelSpec)>,
     /// Optional cheap explore provider/model wiring.
     ///
     /// When set, [`AgentRunner::new`] registers the built-in read-only
@@ -327,6 +337,7 @@ impl AgentRunnerConfig {
             tool_output_dir: None,
             compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
             title_timeout: DEFAULT_TITLE_TIMEOUT,
+            title_model: None,
             subagent: None,
         }
     }
@@ -430,6 +441,18 @@ impl AgentRunnerConfig {
         self
     }
 
+    /// Use a dedicated provider/model for detached session titling only.
+    ///
+    /// The main chat turn, compaction summaries and the `subagent` tool are
+    /// unaffected: only the detached title task calls `provider` with `model`.
+    /// The override is ignored for a model without a usable provider; callers
+    /// resolve catalog/auth availability and simply leave the override unset
+    /// to fall back to the `subagent` explore wiring (Automatic).
+    pub fn with_title_model(mut self, provider: Arc<dyn Provider>, model: ModelSpec) -> Self {
+        self.title_model = Some((provider, model));
+        self
+    }
+
     /// Configure the cheap explore provider/model and register the built-in
     /// `subagent` tool automatically.
     ///
@@ -463,6 +486,13 @@ impl fmt::Debug for AgentRunnerConfig {
             .field("tool_output_dir", &self.tool_output_dir)
             .field("compaction_threshold", &self.compaction_threshold)
             .field("title_timeout", &self.title_timeout)
+            .field(
+                "title_model",
+                &self
+                    .title_model
+                    .as_ref()
+                    .map(|(_, model)| model.id.as_str()),
+            )
             .field(
                 "subagent_model",
                 &self
@@ -498,6 +528,10 @@ impl Clone for AgentRunnerConfig {
             tool_output_dir: self.tool_output_dir.clone(),
             compaction_threshold: self.compaction_threshold,
             title_timeout: self.title_timeout,
+            title_model: self
+                .title_model
+                .as_ref()
+                .map(|(provider, model)| (Arc::clone(provider), model.clone())),
             subagent: self.subagent.clone(),
         }
     }
@@ -1136,11 +1170,19 @@ impl AgentRunner {
                 return;
             }
         }
+        // A dedicated title model wins over the shared explore/subagent wiring;
+        // without one, titling keeps its existing Automatic behavior.
         let cheap = self
             .config
-            .subagent
+            .title_model
             .as_ref()
-            .map(|subagent| (Arc::clone(&subagent.provider), subagent.model.clone()));
+            .map(|(provider, model)| (Arc::clone(provider), model.clone()))
+            .or_else(|| {
+                self.config
+                    .subagent
+                    .as_ref()
+                    .map(|subagent| (Arc::clone(&subagent.provider), subagent.model.clone()))
+            });
         title::spawn_title_task(
             session_id,
             first_user_prompt.unwrap_or_default().to_owned(),

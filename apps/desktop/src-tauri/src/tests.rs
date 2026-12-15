@@ -36,7 +36,7 @@ use uuid::Uuid;
 use crate::app::{AppRuntime, DesktopOptions};
 use crate::bridge::test_support::{wait_for_event, RecordingSink};
 use crate::bridge::{EventSink, TauriEventSink};
-use crate::dto::WorkspaceSnapshot;
+use crate::dto::{PermissionPatternDto, WorkspaceSnapshot};
 use crate::settings::{McpKeyValueInput, McpServerInput};
 use crate::setup::{read_global_config, KeySource};
 
@@ -190,6 +190,42 @@ fn openai_text_turn(text: &str) -> Vec<String> {
         chunk(json!({"content": text}), Value::Null),
         chunk(json!({}), json!("stop")),
         "data: [DONE]\n\n".to_owned(),
+    ]
+}
+
+/// One assistant tool-use turn calling the built-in `bash` tool (T19 shell
+/// pattern-rule live-apply test).
+fn bash_tool_turn(command: &str) -> Vec<String> {
+    let arguments = serde_json::to_string(&json!({"command": command})).expect("bash args");
+    vec![
+        message_start(),
+        sse(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_desktop_bash",
+                    "name": "bash",
+                    "input": {},
+                },
+            }),
+        ),
+        sse(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": arguments},
+            }),
+        ),
+        sse(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ),
+        message_delta("tool_use", 22),
+        message_stop(),
     ]
 }
 
@@ -508,6 +544,65 @@ fn write_project_config(workspace: &Path) {
     std::fs::write(workspace.join("opencode.toml"), config).expect("write opencode.toml");
 }
 
+/// Two-provider catalog for T19 title-model tests: the main `anthropic`
+/// provider at `main_url` (models `test-model` + `cheap-model`) and a separate
+/// `titleprov` provider at `title_url` (model `title-model`). The project config
+/// keeps `[agents.explore] model = "cheap-model"` so Automatic titling and the
+/// dedicated title override are distinguishable.
+fn write_title_provider_models(path: &Path, main_url: &str, title_url: &str) {
+    let main = main_url.trim_end_matches('/');
+    let title = title_url.trim_end_matches('/');
+    let catalog = format!(
+        "[[providers]]\n\
+         id = \"anthropic\"\n\
+         kind = \"anthropic\"\n\
+         base_url = \"{main}\"\n\
+         api_key_env = \"{TEST_API_KEY_ENV}\"\n\n\
+         [[providers]]\n\
+         id = \"titleprov\"\n\
+         kind = \"anthropic\"\n\
+         base_url = \"{title}\"\n\
+         api_key_env = \"TRUONGCODE_DESKTOP_TEST_TITLE_API_KEY\"\n\n\
+         [[models]]\n\
+         id = \"{TEST_MODEL}\"\n\
+         provider = \"anthropic\"\n\
+         context_window = 200000\n\
+         max_output = 16384\n\
+         supports_thinking = false\n\
+         supports_caching = false\n\
+         input_cost_per_mtok = 1.0\n\
+         output_cost_per_mtok = 2.0\n\n\
+         [[models]]\n\
+         id = \"{CHEAP_MODEL}\"\n\
+         provider = \"anthropic\"\n\
+         context_window = 100000\n\
+         max_output = 8192\n\
+         supports_thinking = false\n\
+         supports_caching = false\n\
+         input_cost_per_mtok = 0.5\n\
+         output_cost_per_mtok = 1.0\n\n\
+         [[models]]\n\
+         id = \"title-model\"\n\
+         provider = \"titleprov\"\n\
+         context_window = 100000\n\
+         max_output = 8192\n\
+         supports_thinking = false\n\
+         supports_caching = false\n\
+         input_cost_per_mtok = 0.2\n\
+         output_cost_per_mtok = 0.8\n"
+    );
+    std::fs::write(path, catalog).expect("write two-provider models.toml");
+}
+
+/// `model` field of a captured Anthropic request body.
+fn request_model(body: &str) -> String {
+    let value: Value = serde_json::from_str(body).expect("request body is JSON");
+    value["model"]
+        .as_str()
+        .expect("request body carries a model")
+        .to_owned()
+}
+
 // ---------------------------------------------------------------------------
 // Guided-setup fixture (no project config, two providers, unique env vars)
 // ---------------------------------------------------------------------------
@@ -667,6 +762,20 @@ async fn wait_until_idle(runtime: &AppRuntime, timeout: Duration) -> WorkspaceSn
         assert!(Instant::now() < deadline, "runtime stayed busy");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// Persisted title for one session. The detached titler writes the store and
+/// emits `SessionUpdated`; the in-memory active-session snapshot used by
+/// `bootstrap()` is not retroactively rewritten, so title assertions read the
+/// persisted session list.
+async fn persisted_title(runtime: &AppRuntime, session_id: Uuid) -> Option<String> {
+    runtime
+        .list_sessions()
+        .await
+        .expect("list sessions")
+        .into_iter()
+        .find(|session| session.id == session_id)
+        .map(|session| session.title)
 }
 
 async fn wait_for_turn_finished(
@@ -3311,6 +3420,7 @@ future_key = "keep-me"
 [permissions]
 read = "allow"
 edit = "allow"
+shell = "ask"
 
 [permissions.glob]
 "**/*.rs" = "deny"
@@ -3361,6 +3471,10 @@ async fn settings_overview_reports_global_permissions_and_mcp_without_secrets_or
         overview.config_path
     );
     assert_eq!(
+        overview.title_model, None,
+        "missing title_model is Automatic"
+    );
+    assert_eq!(
         overview
             .permissions
             .iter()
@@ -3377,12 +3491,17 @@ async fn settings_overview_reports_global_permissions_and_mcp_without_secrets_or
     };
     assert_eq!(by_action("read").effect, "allow");
     assert!(!by_action("read").has_pattern_rules);
+    assert!(
+        by_action("read").rules.is_empty(),
+        "string shorthand has no explicit pattern rules"
+    );
     assert_eq!(
         by_action("edit").effect,
         "allow",
         "overview reports the global setting, not the narrowed project rule"
     );
     assert!(!by_action("edit").has_pattern_rules);
+    assert!(by_action("edit").rules.is_empty());
     let glob = by_action("glob");
     assert_eq!(
         glob.effect, "deny",
@@ -3390,6 +3509,15 @@ async fn settings_overview_reports_global_permissions_and_mcp_without_secrets_or
     );
     assert!(glob.has_pattern_rules);
     assert_eq!(glob.pattern_count, 1);
+    assert_eq!(
+        glob.rules,
+        vec![PermissionPatternDto {
+            action: "glob".to_owned(),
+            pattern: "**/*.rs".to_owned(),
+            effect: "deny".to_owned(),
+        }],
+        "overview exposes actual global pattern rules in engine order"
+    );
     for action in ["grep", "shell", "webfetch", "subagent"] {
         assert_eq!(
             by_action(action).effect,
@@ -6824,10 +6952,15 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 3, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 4, "exact overview keys: {object:?}");
     assert!(object.contains_key("config_path"));
+    assert!(object.contains_key("title_model"));
     assert!(object.contains_key("permissions"));
     assert!(object.contains_key("mcp_servers"));
+    assert!(
+        overview["title_model"].is_null(),
+        "missing title_model is Automatic"
+    );
     let config_path = overview["config_path"].as_str().expect("config path");
     assert!(config_path.ends_with("config.toml"), "{config_path}");
     let permissions = overview["permissions"]
@@ -6842,15 +6975,22 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let edit_keys = edit.as_object().expect("edit row object");
     assert_eq!(
         edit_keys.len(),
-        4,
+        5,
         "exact permission row keys: {edit_keys:?}"
     );
-    for key in ["action", "effect", "has_pattern_rules", "pattern_count"] {
+    for key in [
+        "action",
+        "effect",
+        "has_pattern_rules",
+        "pattern_count",
+        "rules",
+    ] {
         assert!(
             edit_keys.contains_key(key),
             "missing permission key `{key}`"
         );
     }
+    assert_eq!(edit["rules"], json!([]));
     let glob = permissions
         .iter()
         .find(|row| row["action"] == "glob")
@@ -6858,6 +6998,11 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     assert_eq!(glob["effect"], "deny");
     assert_eq!(glob["has_pattern_rules"], true);
     assert_eq!(glob["pattern_count"], 1);
+    assert_eq!(
+        glob["rules"],
+        json!([{"action": "glob", "pattern": "**/*.rs", "effect": "deny"}]),
+        "pattern rules use the documented snake_case wire shape"
+    );
     let mcp = overview["mcp_servers"].as_array().expect("mcp array");
     assert_eq!(mcp.len(), 2);
     let names: Vec<&str> = mcp.iter().filter_map(|row| row["name"].as_str()).collect();
@@ -6972,6 +7117,879 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
         .find(|row| row["action"] == "edit")
         .expect("edit row");
     assert_eq!(edit_still["effect"], "deny");
+
+    // T19: pattern-rule commands over IPC: add converts the string shorthand
+    // into a catch-all + pattern table, invalid input rejects cleanly, and
+    // remove deletes only the matching rule.
+    let added = invoke_ipc(
+        &webview,
+        "add_permission_rule",
+        json!({"action": "shell", "pattern": "git *", "effect": "allow"}),
+    )
+    .expect("add_permission_rule IPC ok");
+    let shell = added["permissions"]
+        .as_array()
+        .expect("permissions")
+        .iter()
+        .find(|row| row["action"] == "shell")
+        .expect("shell row");
+    assert_eq!(shell["effect"], "ask");
+    assert_eq!(shell["has_pattern_rules"], true);
+    assert_eq!(shell["pattern_count"], 2);
+    assert_eq!(
+        shell["rules"],
+        json!([
+            {"action": "shell", "pattern": "*", "effect": "ask"},
+            {"action": "shell", "pattern": "git *", "effect": "allow"}
+        ]),
+        "engine order: catch-all first, specific git rule last"
+    );
+    let bad_pattern = invoke_ipc(
+        &webview,
+        "add_permission_rule",
+        json!({"action": "shell", "pattern": "[", "effect": "allow"}),
+    )
+    .expect_err("invalid glob over IPC");
+    assert!(
+        bad_pattern.as_str().unwrap_or_default().contains("pattern"),
+        "{bad_pattern}"
+    );
+    let bad_rule_action = invoke_ipc(
+        &webview,
+        "add_permission_rule",
+        json!({"action": "plugin", "pattern": "git *", "effect": "allow"}),
+    )
+    .expect_err("invalid rule action over IPC");
+    assert!(
+        bad_rule_action
+            .as_str()
+            .unwrap_or_default()
+            .contains("unknown permission action"),
+        "{bad_rule_action}"
+    );
+    let bad_rule_effect = invoke_ipc(
+        &webview,
+        "add_permission_rule",
+        json!({"action": "shell", "pattern": "git *", "effect": "always"}),
+    )
+    .expect_err("invalid rule effect over IPC");
+    assert!(
+        bad_rule_effect
+            .as_str()
+            .unwrap_or_default()
+            .contains("unknown permission effect"),
+        "{bad_rule_effect}"
+    );
+    let removed = invoke_ipc(
+        &webview,
+        "remove_permission_rule",
+        json!({"action": "shell", "pattern": "git *", "effect": "allow"}),
+    )
+    .expect("remove_permission_rule IPC ok");
+    let shell_after = removed["permissions"]
+        .as_array()
+        .expect("permissions")
+        .iter()
+        .find(|row| row["action"] == "shell")
+        .expect("shell row");
+    assert_eq!(
+        shell_after["rules"],
+        json!([{"action": "shell", "pattern": "*", "effect": "ask"}])
+    );
+    let stale_remove = invoke_ipc(
+        &webview,
+        "remove_permission_rule",
+        json!({"action": "shell", "pattern": "git *", "effect": "allow"}),
+    )
+    .expect_err("stale remove over IPC");
+    assert!(
+        stale_remove
+            .as_str()
+            .unwrap_or_default()
+            .contains("was not found"),
+        "{stale_remove}"
+    );
+    let raw: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+    )
+    .expect("parse config");
+    let shell_table = raw
+        .get("permissions")
+        .and_then(toml::Value::as_table)
+        .and_then(|p| p.get("shell"))
+        .and_then(toml::Value::as_table)
+        .expect("shell pattern table");
+    assert_eq!(
+        shell_table.get("*").and_then(toml::Value::as_str),
+        Some("ask")
+    );
+    assert!(!shell_table.contains_key("git *"));
+
+    // T19: title-generation model over IPC: a catalog model persists globally,
+    // unknown ids reject without changing anything, null restores Automatic.
+    let title_set = invoke_ipc(&webview, "set_title_model", json!({"model": "cheap-model"}))
+        .expect("set_title_model IPC ok");
+    assert_eq!(title_set["title_model"], "cheap-model");
+    let raw: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+    )
+    .expect("parse config");
+    assert_eq!(
+        raw.get("title_model").and_then(toml::Value::as_str),
+        Some("cheap-model")
+    );
+    assert_eq!(
+        raw.get("reasoning_effort").and_then(toml::Value::as_str),
+        Some("high"),
+        "title model write preserves other keys"
+    );
+    let ghost = invoke_ipc(&webview, "set_title_model", json!({"model": "ghost-model"}))
+        .expect_err("unknown title model over IPC");
+    assert!(
+        ghost
+            .as_str()
+            .unwrap_or_default()
+            .contains("unknown title-generation model `ghost-model`"),
+        "{ghost}"
+    );
+    let still_set =
+        invoke_ipc(&webview, "get_settings_overview", json!({})).expect("overview after bad set");
+    assert_eq!(
+        still_set["title_model"], "cheap-model",
+        "failed title-model set leaves the overview unchanged"
+    );
+    let automatic = invoke_ipc(&webview, "set_title_model", json!({"model": null}))
+        .expect("set automatic IPC ok");
+    assert!(automatic["title_model"].is_null());
+    let raw: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+    )
+    .expect("parse config");
+    assert!(
+        raw.get("title_model").is_none(),
+        "Automatic removes the title_model key"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T19: title-generation model
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn title_model_uses_the_chosen_provider_and_automatic_keeps_the_explore_model() {
+    let main_provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("Answer one")),
+        ScriptedTurn::new(text_turn("Answer two")),
+        ScriptedTurn::delayed(text_turn("Answer three"), Duration::from_millis(600)),
+        ScriptedTurn::new(text_turn("Answer four")),
+    ])
+    .await;
+    let title_provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&main_provider.base_url);
+    write_title_provider_models(
+        fixture
+            .paths
+            .model_catalog
+            .as_deref()
+            .expect("fixture model catalog"),
+        &main_provider.base_url,
+        &title_provider.base_url,
+    );
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("titleprov", "title-test-key")
+        .expect("seed title provider auth");
+    std::fs::create_dir_all(
+        fixture
+            .paths
+            .global_config
+            .parent()
+            .expect("global config parent"),
+    )
+    .expect("create config dir");
+    std::fs::write(&fixture.paths.global_config, "future_key = \"keep-me\"\n")
+        .expect("seed global config");
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    // --- Automatic: existing behavior (explore model) is unchanged ------------
+    assert_eq!(
+        runtime
+            .settings_overview()
+            .await
+            .expect("overview")
+            .title_model,
+        None
+    );
+    let first = runtime
+        .send_prompt("Please fix the login bug")
+        .await
+        .expect("first prompt");
+    let finished = wait_for_turn_finished(&sink, first.session_id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let updated = wait_for_event(
+        &sink,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::SessionUpdated { session_id, title: Some(_), .. }
+                    if *session_id == first.session_id
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("automatic session title");
+    assert!(
+        matches!(updated, AgentEvent::SessionUpdated { title: Some(ref title), .. } if title == "Mock session title")
+    );
+    let after_first = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(after_first.model_id, TEST_MODEL);
+    assert_eq!(
+        persisted_title(&runtime, first.session_id).await.as_deref(),
+        Some("Mock session title")
+    );
+    assert_eq!(
+        title_provider.request_count(),
+        0,
+        "Automatic never calls the unchosen title provider"
+    );
+    let first_requests = main_provider.requests();
+    assert_eq!(
+        first_requests.len(),
+        2,
+        "one chat request plus one Automatic title request on the main provider"
+    );
+    assert_eq!(request_model(&first_requests[0]), TEST_MODEL);
+    assert_eq!(
+        request_model(&first_requests[1]),
+        CHEAP_MODEL,
+        "Automatic keeps using the explore/subagent model for titling"
+    );
+    assert!(first_requests[1].contains("You create short titles"));
+    assert!(!first_requests[0].contains("You create short titles"));
+
+    // --- Unknown title model: clean error, nothing written -------------------
+    let config_before = std::fs::read_to_string(&fixture.paths.global_config).expect("config");
+    let unknown = runtime
+        .set_title_model(Some("ghost-model"))
+        .await
+        .expect_err("unknown title model");
+    assert!(
+        unknown.contains("unknown title-generation model `ghost-model`"),
+        "{unknown}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config"),
+        config_before,
+        "a rejected title model never writes the config"
+    );
+    assert_eq!(
+        runtime
+            .settings_overview()
+            .await
+            .expect("overview")
+            .title_model,
+        None
+    );
+
+    // --- Explicit title model: persisted globally + active session preserved --
+    let before_switch = runtime.bootstrap().await.expect("bootstrap before switch");
+    let switched = runtime
+        .set_title_model(Some(" title-model "))
+        .await
+        .expect("set title model");
+    assert_eq!(switched.title_model.as_deref(), Some("title-model"));
+    let raw: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+    )
+    .expect("parse config");
+    assert_eq!(
+        raw.get("title_model").and_then(toml::Value::as_str),
+        Some("title-model")
+    );
+    assert_eq!(
+        raw.get("future_key").and_then(toml::Value::as_str),
+        Some("keep-me"),
+        "title model write preserves unrelated keys"
+    );
+    let after_switch = runtime.bootstrap().await.expect("bootstrap after switch");
+    let active_id = before_switch
+        .session
+        .as_ref()
+        .expect("active session before switch")
+        .id;
+    assert_eq!(
+        after_switch.session.as_ref().map(|session| session.id),
+        before_switch.session.as_ref().map(|session| session.id),
+        "active session preserved across the title-model rebuild"
+    );
+    assert_eq!(
+        persisted_title(&runtime, active_id).await.as_deref(),
+        Some("Mock session title")
+    );
+    assert_eq!(
+        after_switch.messages.len(),
+        before_switch.messages.len(),
+        "transcript preserved across the title-model rebuild"
+    );
+    assert_eq!(
+        after_switch.model_id, TEST_MODEL,
+        "the main chat model is unchanged"
+    );
+    assert_eq!(after_switch.mode, before_switch.mode);
+    assert_eq!(
+        after_switch.reasoning_effort,
+        before_switch.reasoning_effort
+    );
+
+    // --- New turn: the detached title request targets the chosen provider -----
+    runtime.new_session().await.expect("second session");
+    let second = runtime
+        .send_prompt("Please add a regression test")
+        .await
+        .expect("second prompt");
+    wait_for_turn_finished(&sink, second.session_id, EVENT_TIMEOUT).await;
+    let updated = wait_for_event(
+        &sink,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::SessionUpdated { session_id, title: Some(_), .. }
+                    if *session_id == second.session_id
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("chosen-model session title");
+    assert!(
+        matches!(updated, AgentEvent::SessionUpdated { title: Some(ref title), .. } if title == "Mock session title")
+    );
+    let after_second = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(after_second.model_id, TEST_MODEL);
+    assert_eq!(
+        persisted_title(&runtime, second.session_id)
+            .await
+            .as_deref(),
+        Some("Mock session title")
+    );
+    assert_eq!(
+        title_provider.request_count(),
+        1,
+        "the chosen title provider received exactly the title request"
+    );
+    let title_requests = title_provider.requests();
+    assert_eq!(
+        request_model(&title_requests[0]),
+        "title-model",
+        "title request targets the chosen model id"
+    );
+    assert!(title_requests[0].contains("You create short titles"));
+    assert!(title_requests[0].contains("Please add a regression test"));
+    assert!(
+        !title_requests[0].contains("Answer two"),
+        "title request carries the first prompt, not the chat answer"
+    );
+    let title_heads = title_provider.request_heads();
+    assert!(
+        title_heads[0]
+            .to_ascii_lowercase()
+            .contains("x-api-key: title-test-key"),
+        "the chosen provider's own auth is used: {}",
+        title_heads[0]
+    );
+    let main_requests = main_provider.requests();
+    assert_eq!(
+        main_requests.len(),
+        3,
+        "the main provider only saw the second chat turn; titling went to the title provider"
+    );
+    assert_eq!(request_model(&main_requests[2]), TEST_MODEL);
+    assert!(!main_requests[2].contains("You create short titles"));
+
+    // --- Busy: a running turn refuses the title-model change cleanly ----------
+    runtime
+        .send_prompt("slow turn")
+        .await
+        .expect("start slow turn");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let busy_error = runtime
+        .set_title_model(None)
+        .await
+        .expect_err("busy title-model change");
+    assert!(
+        busy_error.contains("while a turn is running"),
+        "{busy_error}"
+    );
+    let raw_during: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+    )
+    .expect("parse config");
+    assert_eq!(
+        raw_during.get("title_model").and_then(toml::Value::as_str),
+        Some("title-model"),
+        "a refused busy change leaves the config untouched"
+    );
+    runtime.cancel_turn().await.expect("cancel slow turn");
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    // --- Automatic again (blank = null): title requests return to explore ------
+    let back = runtime
+        .set_title_model(Some("   "))
+        .await
+        .expect("clear title model");
+    assert_eq!(back.title_model, None);
+    let raw: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+    )
+    .expect("parse config");
+    assert!(
+        raw.get("title_model").is_none(),
+        "Automatic removes only the title_model key"
+    );
+    assert_eq!(
+        raw.get("future_key").and_then(toml::Value::as_str),
+        Some("keep-me")
+    );
+    runtime.new_session().await.expect("fourth session");
+    let fourth = runtime
+        .send_prompt("Final automatic prompt")
+        .await
+        .expect("fourth prompt");
+    wait_for_turn_finished(&sink, fourth.session_id, EVENT_TIMEOUT).await;
+    let updated = wait_for_event(
+        &sink,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::SessionUpdated { session_id, title: Some(_), .. }
+                    if *session_id == fourth.session_id
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("automatic session title after clearing");
+    assert!(
+        matches!(updated, AgentEvent::SessionUpdated { title: Some(ref title), .. } if title == "Mock session title")
+    );
+    let after_fourth = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(after_fourth.model_id, TEST_MODEL);
+    assert_eq!(
+        persisted_title(&runtime, fourth.session_id)
+            .await
+            .as_deref(),
+        Some("Mock session title")
+    );
+    assert_eq!(
+        title_provider.request_count(),
+        1,
+        "no more title-provider calls after Automatic"
+    );
+    let main_requests = main_provider.requests();
+    let last_two = &main_requests[main_requests.len() - 2..];
+    assert_eq!(request_model(&last_two[0]), TEST_MODEL);
+    assert_eq!(
+        request_model(&last_two[1]),
+        CHEAP_MODEL,
+        "Automatic titling is back on the explore model"
+    );
+
+    runtime.shutdown().await;
+    main_provider.shutdown().await;
+    title_provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unavailable_configured_title_model_falls_back_to_automatic_titling() {
+    let provider =
+        MockProvider::start(vec![ScriptedTurn::new(text_turn("Answer with fallback"))]).await;
+    let title_provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    write_title_provider_models(
+        fixture
+            .paths
+            .model_catalog
+            .as_deref()
+            .expect("fixture model catalog"),
+        &provider.base_url,
+        &title_provider.base_url,
+    );
+    // No auth is seeded for `titleprov`: the model resolves in the catalog, but
+    // its provider key is unavailable, so the runtime must fall back to
+    // Automatic instead of failing startup or titling.
+    std::fs::create_dir_all(
+        fixture
+            .paths
+            .global_config
+            .parent()
+            .expect("global config parent"),
+    )
+    .expect("create config dir");
+    std::fs::write(
+        &fixture.paths.global_config,
+        "title_model = \"title-model\"\n",
+    )
+    .expect("seed title model");
+    let (runtime, sink) = start_runtime(&fixture).await;
+    assert_eq!(
+        runtime
+            .settings_overview()
+            .await
+            .expect("overview")
+            .title_model
+            .as_deref(),
+        Some("title-model"),
+        "the raw global preference is still reported"
+    );
+    let accepted = runtime
+        .send_prompt("Explain the fallback path")
+        .await
+        .expect("prompt");
+    wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+    let updated = wait_for_event(
+        &sink,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::SessionUpdated { session_id, title: Some(_), .. }
+                    if *session_id == accepted.session_id
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("fallback session title");
+    assert!(
+        matches!(updated, AgentEvent::SessionUpdated { title: Some(ref title), .. } if title == "Mock session title")
+    );
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(snapshot.model_id, TEST_MODEL);
+    assert_eq!(
+        persisted_title(&runtime, accepted.session_id)
+            .await
+            .as_deref(),
+        Some("Mock session title")
+    );
+    assert_eq!(
+        title_provider.request_count(),
+        0,
+        "a provider without a key is never called"
+    );
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(request_model(&requests[0]), TEST_MODEL);
+    assert_eq!(
+        request_model(&requests[1]),
+        CHEAP_MODEL,
+        "unavailable title model falls back to the existing Automatic explore model"
+    );
+    runtime.shutdown().await;
+    provider.shutdown().await;
+    title_provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T19: permission pattern rules (live engine apply)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_pattern_rules_are_editable_applied_live_and_preserve_state() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_tool_turn("git --version")),
+        ScriptedTurn::new(text_turn("Git allowed done.")),
+        ScriptedTurn::new(bash_tool_turn("git --version")),
+        ScriptedTurn::new(text_turn("Git asked done.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    std::fs::create_dir_all(
+        fixture
+            .paths
+            .global_config
+            .parent()
+            .expect("global config parent"),
+    )
+    .expect("create config dir");
+    std::fs::write(
+        &fixture.paths.global_config,
+        r#"reasoning_effort = "high"
+future_key = "keep-me"
+
+[permissions]
+read = "allow"
+shell = "ask"
+
+[permissions.glob]
+"**/*.rs" = "deny"
+
+[permissions.edit]
+"src/**" = "allow"
+"#,
+    )
+    .expect("seed permissions config");
+    let project_before =
+        std::fs::read_to_string(&fixture.paths.project_config).expect("project config before");
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let created = runtime.new_session().await.expect("session");
+    runtime
+        .rename_session("Pattern session")
+        .await
+        .expect("rename");
+    let before = runtime.bootstrap().await.expect("bootstrap before");
+
+    // Add `git *` allow to `shell = "ask"`: the shorthand becomes the catch-all
+    // `* = ask`, the new specific rule joins the table, and other actions/keys
+    // stay untouched.
+    let added = runtime
+        .add_permission_rule("shell", "git *", "allow")
+        .await
+        .expect("add shell pattern");
+    let shell = added
+        .permissions
+        .iter()
+        .find(|row| row.action == "shell")
+        .expect("shell row");
+    assert_eq!(shell.effect, "ask");
+    assert!(shell.has_pattern_rules);
+    assert_eq!(shell.pattern_count, 2);
+    assert_eq!(
+        shell
+            .rules
+            .iter()
+            .map(|rule| (
+                rule.action.as_str(),
+                rule.pattern.as_str(),
+                rule.effect.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        vec![("shell", "*", "ask"), ("shell", "git *", "allow")]
+    );
+    let after_add = runtime.bootstrap().await.expect("bootstrap after add");
+    assert_eq!(
+        after_add.session.as_ref().map(|session| session.id),
+        before.session.as_ref().map(|session| session.id),
+        "active session preserved"
+    );
+    assert_eq!(
+        after_add
+            .session
+            .as_ref()
+            .map(|session| session.title.as_str()),
+        Some("Pattern session")
+    );
+    assert_eq!(after_add.model_id, before.model_id);
+    assert_eq!(after_add.mode, before.mode);
+
+    // Adding the exact same rule again is a no-op overview.
+    let raw_before_noop = std::fs::read_to_string(&fixture.paths.global_config).expect("config");
+    runtime
+        .add_permission_rule("shell", "git *", "allow")
+        .await
+        .expect("duplicate add is a no-op");
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config"),
+        raw_before_noop,
+        "a no-op add does not rewrite the config"
+    );
+
+    // Validation errors are clean and leave the config untouched.
+    for (action, pattern, effect, expected) in [
+        ("shell", "", "allow", "Enter a permission pattern"),
+        ("shell", "   ", "allow", "Enter a permission pattern"),
+        ("shell", "[", "allow", "pattern"),
+        ("shell", "git *", "always", "unknown permission effect"),
+        ("plugin", "git *", "allow", "unknown permission action"),
+    ] {
+        let error = runtime
+            .add_permission_rule(action, pattern, effect)
+            .await
+            .expect_err("invalid rule rejected");
+        assert!(error.contains(expected), "`{pattern}`: {error}");
+    }
+    let stale_remove = runtime
+        .remove_permission_rule("shell", "git *", "deny")
+        .await
+        .expect_err("stale effect remove");
+    assert!(
+        stale_remove.contains("is `allow`, not `deny`"),
+        "{stale_remove}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config"),
+        raw_before_noop,
+        "failed rule edits never mutate the config"
+    );
+
+    // Live engine: with `* ask` + `git *` allow, a bash tool call running
+    // `git --version` is allowed silently (no permission prompt).
+    let prompts_before = sink
+        .events()
+        .iter()
+        .filter(|event| matches!(event, AgentEvent::PermissionRequested { .. }))
+        .count();
+    runtime
+        .send_prompt("run git version")
+        .await
+        .expect("send allowed git");
+    wait_for_turn_finished(&sink, created.session.id, EVENT_TIMEOUT).await;
+    let after_git_allowed = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let prompts_after = sink
+        .events()
+        .iter()
+        .filter(|event| matches!(event, AgentEvent::PermissionRequested { .. }))
+        .count();
+    assert_eq!(
+        prompts_after, prompts_before,
+        "a shell pattern rule allow must not raise a permission prompt"
+    );
+    let git_result = after_git_allowed
+        .messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            MessagePart::ToolResult {
+                output, is_error, ..
+            } => Some((output.clone(), *is_error)),
+            _ => None,
+        })
+        .find(|(output, _)| output.contains("git version"))
+        .expect("bash tool ran git --version");
+    assert!(
+        !git_result.1,
+        "allowed git command is not an error: {git_result:?}"
+    );
+
+    // Remove the specific rule: the catch-all `* ask` remains.
+    let removed = runtime
+        .remove_permission_rule("shell", "git *", "allow")
+        .await
+        .expect("remove shell pattern");
+    let shell = removed
+        .permissions
+        .iter()
+        .find(|row| row.action == "shell")
+        .expect("shell row");
+    assert_eq!(shell.effect, "ask");
+    assert_eq!(
+        shell
+            .rules
+            .iter()
+            .map(|rule| (rule.pattern.as_str(), rule.effect.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("*", "ask")]
+    );
+
+    // Live engine again: `git --version` now hits the catch-all ask and raises
+    // a real permission prompt for the shell action; deny it and the turn ends.
+    runtime
+        .send_prompt("run git version again")
+        .await
+        .expect("send asked git");
+    let requested = wait_for_event(
+        &sink,
+        |event| matches!(event, AgentEvent::PermissionRequested { .. }),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("removed pattern restores the ask prompt");
+    let request = match requested {
+        AgentEvent::PermissionRequested { request } => request,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    assert_eq!(request.action, PermissionAction::Shell);
+    assert_eq!(request.target, "git --version");
+    let answered = runtime
+        .reply_permission(&request.id.to_string(), PermissionDecision::Deny)
+        .await
+        .expect("deny git");
+    assert!(answered);
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    // Simple Allow/Ask/Deny still replaces all pattern rules for the action.
+    let replaced = runtime
+        .set_permission("shell", "deny")
+        .await
+        .expect("set shell deny");
+    let shell = replaced
+        .permissions
+        .iter()
+        .find(|row| row.action == "shell")
+        .expect("shell row");
+    assert_eq!(shell.effect, "deny");
+    assert!(!shell.has_pattern_rules);
+    assert_eq!(shell.pattern_count, 0);
+    assert!(shell.rules.is_empty());
+
+    // Everything else was preserved: other actions' rules, unrelated global keys,
+    // project config, active session/transcript, model and mode.
+    let raw: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+    )
+    .expect("parse config");
+    assert_eq!(
+        raw.get("reasoning_effort").and_then(toml::Value::as_str),
+        Some("high")
+    );
+    assert_eq!(
+        raw.get("future_key").and_then(toml::Value::as_str),
+        Some("keep-me")
+    );
+    let permissions = raw
+        .get("permissions")
+        .and_then(toml::Value::as_table)
+        .expect("permissions table");
+    assert_eq!(
+        permissions.get("shell").and_then(toml::Value::as_str),
+        Some("deny")
+    );
+    assert_eq!(
+        permissions.get("read").and_then(toml::Value::as_str),
+        Some("allow")
+    );
+    assert_eq!(
+        permissions
+            .get("glob")
+            .and_then(toml::Value::as_table)
+            .and_then(|table| table.get("**/*.rs"))
+            .and_then(toml::Value::as_str),
+        Some("deny")
+    );
+    assert_eq!(
+        permissions
+            .get("edit")
+            .and_then(toml::Value::as_table)
+            .and_then(|table| table.get("src/**"))
+            .and_then(toml::Value::as_str),
+        Some("allow")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).expect("project config"),
+        project_before,
+        "project config is never touched"
+    );
+    let after = runtime.bootstrap().await.expect("bootstrap after");
+    assert_eq!(
+        after.session.as_ref().map(|session| session.id),
+        Some(created.session.id)
+    );
+    assert_eq!(
+        after.session.as_ref().map(|session| session.title.as_str()),
+        Some("Pattern session")
+    );
+    assert_eq!(after.model_id, before.model_id);
+    assert_eq!(after.mode, before.mode);
+    assert!(!after.busy);
 
     runtime.shutdown().await;
     provider.shutdown().await;

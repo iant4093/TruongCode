@@ -224,6 +224,9 @@ impl SubagentTool {
             tool_output_dir: runtime.tool_output_dir.clone(),
             compaction_threshold: runtime.compaction_threshold,
             title_timeout: runtime.title_timeout,
+            // The detached titler only runs for the top-level session; an
+            // Explore child never titles (and never inherits a title override).
+            title_model: None,
             // Never recursive: an Explore child has no subagent configuration
             // and no `subagent` tool in its registry.
             subagent: None,

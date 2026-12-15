@@ -222,6 +222,7 @@ fn missing_config_files_use_documented_defaults() {
     assert_eq!(loaded.config.compaction_threshold(), 0.80);
     assert_eq!(loaded.config.max_steps(), 50);
     assert_eq!(loaded.config.reasoning_effort, None);
+    assert_eq!(loaded.config.title_model, None);
     assert_eq!(loaded.config.agents.build, None);
     assert_eq!(loaded.config.agents.plan, None);
     assert_eq!(loaded.config.agents.explore, None);
@@ -1446,6 +1447,65 @@ fn reasoning_effort_parses_default_known_variants_and_project_override() {
         Some("muse-ember-1.1")
     );
     assert!(!loaded.config.permissions.is_empty());
+}
+
+#[test]
+fn title_model_is_optional_trimmed_and_project_overridable() {
+    // Missing key (and therefore Automatic) is the default.
+    let fixture = Fixture::new();
+    assert_eq!(fixture.load().config.title_model, None);
+
+    // Global persistence: trimmed non-empty model ids parse.
+    fixture.write_global("title_model = \"  claude-haiku-4-5  \"\n");
+    assert_eq!(
+        fixture.load().config.title_model.as_deref(),
+        Some("claude-haiku-4-5")
+    );
+
+    // Project scalar overrides the global preference, like other scalars.
+    fixture.write_project("title_model = \"gpt-4.1\"\n");
+    assert_eq!(
+        fixture.load().config.title_model.as_deref(),
+        Some("gpt-4.1")
+    );
+    // A project without title_model keeps the global value.
+    fixture.write_project("default_model = \"gpt-4.1\"\n");
+    assert_eq!(
+        fixture.load().config.title_model.as_deref(),
+        Some("claude-haiku-4-5")
+    );
+
+    // Unrelated keys keep working next to title_model. An unknown-but-non-empty
+    // model id is accepted at load time; the runtime resolves it against the
+    // catalog and falls back to Automatic when it is unavailable.
+    let fresh = Fixture::new();
+    fresh.write_global(
+        "title_model = \"some-future-model\"\nreasoning_effort = \"high\"\n\n[permissions]\nedit = \"ask\"\n",
+    );
+    let loaded = fresh.load();
+    assert_eq!(
+        loaded.config.title_model.as_deref(),
+        Some("some-future-model")
+    );
+    assert_eq!(loaded.config.reasoning_effort, Some(ReasoningEffort::High));
+    assert!(!loaded.config.permissions.is_empty());
+}
+
+#[test]
+fn blank_title_model_is_a_clean_config_error() {
+    for source in ["title_model = \"\"\n", "title_model = \"   \"\n"] {
+        let fixture = Fixture::new();
+        fixture.write_global(source);
+        match fixture.load_result() {
+            Err(ConfigError::Invalid { message, .. }) => {
+                assert!(
+                    message.contains("`title_model` must not be empty"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected ConfigError::Invalid, got {other:?}"),
+        }
+    }
 }
 
 #[test]

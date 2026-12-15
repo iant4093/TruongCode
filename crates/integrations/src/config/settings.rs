@@ -6,7 +6,8 @@
 //! the project config (`<workspace_root>/opencode.toml`) second:
 //!
 //! * project scalars (`default_model`, `compaction_threshold`,
-//!   `max_steps_per_turn`, `reasoning_effort`) override global scalars when present;
+//!   `max_steps_per_turn`, `reasoning_effort`, `title_model`) override global
+//!   scalars when present;
 //! * `[agents.*]` merge per field, so a project `[agents.build] model` keeps a
 //!   global `[agents.explore] model` (and a project agent without `model` keeps
 //!   the global one);
@@ -100,8 +101,8 @@ impl AgentModels {
 ///
 /// Defaults when no config files exist: `default_model: None`,
 /// `compaction_threshold: 0.80`, `max_steps_per_turn: 50`,
-/// `reasoning_effort: None` (Default variant), no agent overrides, no
-/// permission rules and no MCP servers.
+/// `reasoning_effort: None` (Default variant), `title_model: None`
+/// (Automatic), no agent overrides, no permission rules and no MCP servers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     /// Model id used when a mode has no explicit `[agents.<mode>] model`.
@@ -116,6 +117,13 @@ pub struct Config {
     /// only applies it when the selected model supports that variant, otherwise
     /// it falls back to Default safely.
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Optional dedicated model id for detached session title generation
+    /// (T19). Top-level `title_model = "<catalog model id>"`; missing/blank
+    /// means **Automatic** (the explore/subagent model, else the chat model).
+    /// The id is only checked for non-emptiness at load time; the runtime
+    /// resolves it against the catalog and falls back to Automatic when the
+    /// model or its provider/auth is unavailable.
+    pub title_model: Option<String>,
     /// Per-agent model overrides for `build`, `plan` and `explore`.
     pub agents: AgentModels,
     /// Ordered permission rules: every global rule first, then every project
@@ -133,6 +141,7 @@ impl Default for Config {
             compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
             max_steps_per_turn: DEFAULT_MAX_STEPS_PER_TURN,
             reasoning_effort: None,
+            title_model: None,
             agents: AgentModels::default(),
             permissions: Vec::new(),
             mcp_servers: BTreeMap::new(),
@@ -212,6 +221,8 @@ struct RawConfig {
     /// Raw string so `"default"` (and blank) can map to `None` cleanly while
     /// unknown values fail with a helpful message.
     reasoning_effort: Option<String>,
+    /// Optional dedicated title-generation model id; missing = Automatic.
+    title_model: Option<String>,
     agents: BTreeMap<String, RawAgent>,
     permissions: Option<toml::Table>,
     mcp: Option<toml::Value>,
@@ -247,6 +258,7 @@ struct ConfigLayer {
     compaction_threshold: Option<f64>,
     max_steps_per_turn: Option<usize>,
     reasoning_effort: Option<ReasoningEffort>,
+    title_model: Option<String>,
     agents: AgentModels,
     permissions: Vec<PermissionRule>,
     mcp_servers: BTreeMap<String, RawMcpServer>,
@@ -259,6 +271,7 @@ fn load_layer(path: &Path, scope: PermissionScope) -> Result<ConfigLayer, Config
             compaction_threshold: None,
             max_steps_per_turn: None,
             reasoning_effort: None,
+            title_model: None,
             agents: AgentModels::default(),
             permissions: Vec::new(),
             mcp_servers: BTreeMap::new(),
@@ -291,6 +304,10 @@ fn parse_layer(
         .map(|value| parse_reasoning_effort(value, path))
         .transpose()?
         .flatten();
+    let title_model = raw
+        .title_model
+        .map(|value| validate_model_id(value, "title_model", path))
+        .transpose()?;
 
     let mut agents = AgentModels::default();
     for (name, agent) in raw.agents {
@@ -357,6 +374,7 @@ fn parse_layer(
         compaction_threshold,
         max_steps_per_turn: raw.max_steps_per_turn,
         reasoning_effort,
+        title_model,
         agents,
         permissions,
         mcp_servers,
@@ -511,6 +529,7 @@ fn merge_layers(
         .or(global.max_steps_per_turn)
         .unwrap_or(DEFAULT_MAX_STEPS_PER_TURN);
     let reasoning_effort = project.reasoning_effort.or(global.reasoning_effort);
+    let title_model = project.title_model.or(global.title_model);
     let agents = AgentModels {
         build: project.agents.build.or(global.agents.build),
         plan: project.agents.plan.or(global.agents.plan),
@@ -541,6 +560,7 @@ fn merge_layers(
         compaction_threshold,
         max_steps_per_turn,
         reasoning_effort,
+        title_model,
         agents,
         permissions,
         mcp_servers,
