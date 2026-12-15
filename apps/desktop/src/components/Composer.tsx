@@ -18,13 +18,15 @@ import {
   useState,
 } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
-import { ChevronsUpDown, FileText, Folder, Send, Square, Terminal } from 'lucide-react';
-import type {
-  AgentMode,
-  ComposerCommand,
-  ModelDto,
-  ReasoningEffort,
-  ReasoningVariant,
+import { ChevronsUpDown, FileText, Folder, Plus, Send, Square, Terminal } from 'lucide-react';
+import {
+  pickWorkspaceFile,
+  workspaceRelativePath,
+  type AgentMode,
+  type ComposerCommand,
+  type ModelDto,
+  type ReasoningEffort,
+  type ReasoningVariant,
 } from '../contract';
 import {
   COMPOSER_PLACEHOLDER,
@@ -35,8 +37,11 @@ import {
   filterCommands,
   filterWorkspaceFiles,
 } from '../lib/composer';
+import { describeError } from '../lib/format';
+import { isTauri } from '../lib/tauri';
 import { modelDisplayLabel, modelOptions, workspaceBasename } from '../lib/view';
 import { Dropdown } from './Dropdown';
+import { PLUS_MENU_ID, PlusMenu, type PlusMenuAction } from './PlusMenu';
 import { PROJECT_MENU_ID } from './ProjectMenu';
 import { SegmentedControl, Spinner } from './ui';
 
@@ -81,6 +86,7 @@ function ComposerImpl({
   onOpenProjectMenu,
   onCommand,
   onMenuOpen,
+  onAttachError,
   onSend,
   onCancel,
 }: {
@@ -124,22 +130,27 @@ function ComposerImpl({
   onCommand: (command: ComposerCommand) => void;
   /** Called when a popup opens so the host can refresh workspace files. */
   onMenuOpen?: () => void;
+  /** Surface an attach failure (outside workspace, unreadable file) as a toast. */
+  onAttachError: (message: string) => void;
   onSend: () => void;
   onCancel: () => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const plusRef = useRef<HTMLButtonElement>(null);
+  const [plusOpen, setPlusOpen] = useState(false);
+  const [attaching, setAttaching] = useState(false);
   const listId = useId();
   const appliedSignal = useRef(-1);
   const pendingCaret = useRef<number | null>(null);
   const [caret, setCaret] = useState(value.length);
   const [dismissed, setDismissed] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
-  // Height budget for the popup: at most 420px, but never taller than the space
+  // Height budget for the popup: at most 440px, but never taller than the space
   // above the composer in the current viewport (e.g. 940×640 empty state), so
   // a 13-row slash list scrolls inside the popup instead of clipping off-screen.
-  const [popupMaxHeight, setPopupMaxHeight] = useState(420);
+  const [popupMaxHeight, setPopupMaxHeight] = useState(440);
   const modelChoices = useMemo(() => modelOptions(models, modelId), [models, modelId]);
   const projectName = workspaceBasename(workspacePath);
 
@@ -171,7 +182,7 @@ function ComposerImpl({
     if (!popupOpen) return;
     const place = () => {
       const top = wrapRef.current?.getBoundingClientRect().top ?? window.innerHeight;
-      setPopupMaxHeight(Math.max(160, Math.min(420, Math.round(top - 16))));
+      setPopupMaxHeight(Math.max(160, Math.min(440, Math.round(top - 16))));
     };
     place();
     window.addEventListener('resize', place);
@@ -285,6 +296,81 @@ function ComposerImpl({
     });
   }
 
+  // --- "+" menu (T6.2): Commands / Context / Attach file -------------------
+  function applyInsert(start: number, end: number, inserted: string, base: string = value) {
+    const next = base.slice(0, start) + inserted + base.slice(end);
+    const caretPos = start + inserted.length;
+    pendingCaret.current = caretPos;
+    setDismissed(false);
+    setCaret(caretPos);
+    onChange(next);
+    queueMicrotask(() => {
+      const textarea = textareaRef.current;
+      if (!textarea || textarea.disabled) return;
+      textarea.focus();
+      const position = Math.min(caretPos, textarea.value.length);
+      textarea.setSelectionRange(position, position);
+    });
+  }
+
+  function caretSpan(): { start: number; end: number; base: string } {
+    const el = textareaRef.current;
+    const base = el?.value ?? value;
+    return {
+      start: el?.selectionStart ?? base.length,
+      end: el?.selectionEnd ?? base.length,
+      base,
+    };
+  }
+
+  /** Prefix a space when the token would otherwise merge into the previous word. */
+  function spaceBefore(base: string, start: number): string {
+    return start > 0 && !/\s/.test(base[start - 1] ?? '') ? ' ' : '';
+  }
+
+  function selectPlusAction(action: PlusMenuAction) {
+    setPlusOpen(false);
+    if (action === 'commands') {
+      const { start, end, base } = caretSpan();
+      applyInsert(start, end, '/', base);
+      return;
+    }
+    if (action === 'context') {
+      const { start, end, base } = caretSpan();
+      applyInsert(start, end, `${spaceBefore(base, start)}@`, base);
+      return;
+    }
+    void attachFile();
+  }
+
+  async function attachFile() {
+    if (attaching) return;
+    setPlusOpen(false);
+    if (!isTauri()) {
+      // Plain browser preview: no native picker; open the @ context menu instead.
+      const { start, end, base } = caretSpan();
+      applyInsert(start, end, `${spaceBefore(base, start)}@`, base);
+      return;
+    }
+    setAttaching(true);
+    try {
+      const picked = await pickWorkspaceFile();
+      if (picked === null || picked.trim().length === 0) return; // cancelled: no-op
+      const relative = await workspaceRelativePath(picked);
+      const { start, end, base } = caretSpan();
+      applyInsert(start, end, `${spaceBefore(base, start)}@${relative} `, base);
+    } catch (reason) {
+      onAttachError(`Could not attach the file: ${describeError(reason)}`);
+    } finally {
+      setAttaching(false);
+    }
+  }
+
+  function closePlus(restoreFocus = true) {
+    setPlusOpen(false);
+    if (restoreFocus) requestAnimationFrame(() => plusRef.current?.focus());
+  }
+
   function handleKeydown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (popupOpen) {
       if (event.key === 'ArrowDown') {
@@ -341,6 +427,14 @@ function ComposerImpl({
 
   return (
     <div className="composer-wrap" ref={wrapRef}>
+      {plusOpen && plusRef.current && (
+        <PlusMenu
+          anchor={plusRef.current}
+          attaching={attaching}
+          onSelect={selectPlusAction}
+          onClose={(restoreFocus) => closePlus(restoreFocus)}
+        />
+      )}
       {popupOpen && (
         <div
           ref={popupRef}
@@ -418,6 +512,27 @@ function ComposerImpl({
         />
         <div className="composer-toolbar">
           <div className="composer-toolbar-main">
+            <button
+              ref={plusRef}
+              type="button"
+              className="icon-button composer-plus"
+              aria-label="Add to prompt"
+              aria-haspopup="menu"
+              aria-expanded={plusOpen}
+              aria-controls={plusOpen ? PLUS_MENU_ID : undefined}
+              title="Add commands, context or a workspace file"
+              disabled={locked || attaching}
+              onClick={() => {
+                if (plusOpen) {
+                  closePlus();
+                } else {
+                  setDismissed(true);
+                  setPlusOpen(true);
+                }
+              }}
+            >
+              {attaching ? <Spinner size={13} /> : <Plus size={16} strokeWidth={1.8} aria-hidden="true" />}
+            </button>
             {mode === 'explore' ? (
               <span
                 className="composer-readonly-note"

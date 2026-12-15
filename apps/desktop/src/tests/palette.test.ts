@@ -61,6 +61,8 @@ describe('paletteCommands', () => {
       'settings',
       'rename-session',
       'export-session',
+      'fork-session',
+      'delete-session',
       'undo',
       'toggle-inspector',
       'toggle-mode',
@@ -68,7 +70,7 @@ describe('paletteCommands', () => {
       'open-model',
       'focus-composer',
     ]);
-    expect(commands).toHaveLength(15);
+    expect(commands).toHaveLength(17);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -80,6 +82,10 @@ describe('paletteCommands', () => {
     expect(byId.settings?.shortcut).toBe('⌘,');
     expect(byId['rename-session']?.shortcut).toBe('⌃R');
     expect(byId['export-session']?.shortcut).toBeUndefined();
+    expect(byId['fork-session']?.label).toBe('Fork session');
+    expect(byId['fork-session']?.shortcut).toBeUndefined();
+    expect(byId['delete-session']?.label).toBe('Delete session…');
+    expect(byId['delete-session']?.shortcut).toBeUndefined();
     for (const command of commands) {
       expect(command.description.trim().length).toBeGreaterThan(0);
       expect(command.keywords.length).toBeGreaterThan(0);
@@ -94,7 +100,15 @@ describe('paletteCommands', () => {
   it('disables session-only commands when there is no active session, but keeps them visible', () => {
     const commands = paletteCommands(commandInput({ hasSession: false }));
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
-    for (const id of ['rename-session', 'export-session', 'undo', 'toggle-inspector', 'compact']) {
+    for (const id of [
+      'rename-session',
+      'export-session',
+      'fork-session',
+      'delete-session',
+      'undo',
+      'toggle-inspector',
+      'compact',
+    ]) {
       expect(byId[id]?.disabled, id).toBe(true);
       expect(byId[id]?.disabledReason).toBe('No active session');
     }
@@ -119,7 +133,14 @@ describe('paletteCommands', () => {
       expect(byId[id]?.disabled, id).toBe(true);
       expect(byId[id]?.disabledReason).toBe('Unavailable while a turn is running');
     }
-    for (const id of ['rename-session', 'export-session', 'toggle-inspector', 'open-model']) {
+    for (const id of [
+      'rename-session',
+      'export-session',
+      'fork-session',
+      'delete-session',
+      'toggle-inspector',
+      'open-model',
+    ]) {
       expect(byId[id]?.disabled, id).toBeFalsy();
     }
   });
@@ -244,13 +265,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(15);
+    expect(all.commands).toHaveLength(17);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(17);
+    expect(all.entries).toHaveLength(19);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[15]?.kind).toBe('session');
+    expect(all.entries[17]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[15] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[17] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([
@@ -261,11 +282,13 @@ describe('paletteResults + keyboard navigation', () => {
       'next-session',
       'rename-session',
       'export-session',
+      'fork-session',
+      'delete-session',
     ]);
     expect(filtered.sessions.map((s) => s.id)).toEqual(['aurora-1']);
-    expect(filtered.entries).toHaveLength(8);
+    expect(filtered.entries).toHaveLength(10);
     // Commands come before recent sessions in keyboard order.
-    expect(filtered.entries[7]?.kind).toBe('session');
+    expect(filtered.entries[9]?.kind).toBe('session');
   });
 
   it('returns an empty result set for an unmatched query (empty state)', () => {

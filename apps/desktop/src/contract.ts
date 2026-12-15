@@ -497,6 +497,35 @@ export function renameSession(title: string): Promise<WorkspaceSnapshot> {
 }
 
 /**
+ * Fork a session in the current workspace (T6.2). `sessionId` selects any
+ * session in the workspace; `undefined`/`null` forks the active session. The
+ * host copies the history with fresh message ids, makes the fork active and
+ * resolves with a ready `WorkspaceSnapshot`; the source is untouched.
+ */
+export function forkSession(sessionId?: string | null): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('fork_session', { sessionId: sessionId ?? null });
+}
+
+/**
+ * Delete a session in the current workspace (T6.2). The host cancels and
+ * awaits a busy turn when deleting the active session, then activates the
+ * newest remaining top-level session, or clears to the clean new-thread state
+ * (`session: null`) when none remain. Resolves with the refreshed snapshot.
+ */
+export function deleteSession(sessionId: string): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('delete_session', { sessionId });
+}
+
+/**
+ * Resolve a native-picker file path into a `/`-separated path relative to the
+ * active workspace (T6.2 composer attach). Canonicalized containment rejects
+ * paths outside the workspace, missing paths and the workspace folder itself.
+ */
+export function workspaceRelativePath(path: string): Promise<string> {
+  return invoke<string>('workspace_relative_path', { path });
+}
+
+/**
  * Export the active session as pretty-printed, deterministic JSON: session
  * metadata, workspace path and every stored message with its parts. No
  * `exported_at` is added, so unchanged sessions export byte-identically.
@@ -591,6 +620,30 @@ export async function pickWorkspaceDirectory(): Promise<string | null> {
       directory: true,
       multiple: false,
       title: 'Choose a workspace folder',
+    });
+    return typeof selected === 'string' && selected.trim().length > 0 ? selected : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Native file picker for the composer's `+` → `Attach file…` action (T6.2).
+ * Uses the same `tauri-plugin-dialog` `open` command and `dialog:allow-open`
+ * capability as the folder picker. Resolves to the chosen absolute file path,
+ * or `null` when the user cancels or outside Tauri (plain browser preview —
+ * callers fall back to the `@` context picker).
+ */
+export async function pickWorkspaceFile(): Promise<string | null> {
+  if (!isTauri()) {
+    return null;
+  }
+  try {
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      title: 'Attach a workspace file',
     });
     return typeof selected === 'string' && selected.trim().length > 0 ? selected : null;
   } catch {

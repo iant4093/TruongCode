@@ -21,6 +21,8 @@ export type PaletteCommandId =
   | 'settings'
   | 'rename-session'
   | 'export-session'
+  | 'fork-session'
+  | 'delete-session'
   | 'undo'
   | 'toggle-inspector'
   | 'toggle-mode'
@@ -134,6 +136,22 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       label: 'Export session JSON',
       description: 'Copy the current session metadata and transcript as JSON',
       keywords: ['copy', 'clipboard', 'download', 'json', 'backup'],
+      disabled: !hasSession,
+      disabledReason: noSession,
+    },
+    {
+      id: 'fork-session',
+      label: 'Fork session',
+      description: 'Create a copy of the current thread with its history',
+      keywords: ['copy', 'duplicate', 'branch', 'clone', 'fork'],
+      disabled: !hasSession,
+      disabledReason: noSession,
+    },
+    {
+      id: 'delete-session',
+      label: 'Delete session…',
+      description: 'Delete the current session after confirmation',
+      keywords: ['remove', 'trash', 'erase', 'delete', 'archive'],
       disabled: !hasSession,
       disabledReason: noSession,
     },

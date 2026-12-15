@@ -39,13 +39,14 @@
 //! held for short bookkeeping sections, and the rebuild/shutdown waits happen
 //! after it has been released.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
 use opencode_core::agent::AgentRunner;
+use opencode_core::message::{Message, MessagePart};
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::engine::PermissionMode;
 use opencode_core::permission::PermissionDecision;
@@ -703,6 +704,272 @@ impl AppRuntime {
         };
         serde_json::to_string_pretty(&export)
             .map_err(|error| format!("failed to serialize session export: {error}"))
+    }
+
+    /// Fork a session (T6.2): create a new top-level session in the same
+    /// workspace with copied history.
+    ///
+    /// `session_id` selects any session in the current workspace; `None` forks
+    /// the active session. Messages are copied in order with fresh message
+    /// UUIDs and all parts preserved verbatim (text, tool calls/results, step
+    /// metadata, compaction summaries); tool-call ids stay the same inside the
+    /// new session and compaction pointers are remapped to the copied message
+    /// ids. The fork inherits the source's mode, model and workspace, gets a
+    /// fresh title (`"{title} (fork)"`, truncated to 120 characters; untitled
+    /// sources become `"Untitled session (fork)"`), becomes the active session
+    /// and returns a ready snapshot. The source is untouched. Snapshots and
+    /// permission approvals are workspace/session-scoped and are **not**
+    /// copied (the fork starts without undo history; approvals are per
+    /// workspace and still apply). The source must belong to the current
+    /// workspace; unknown/malformed ids are clean errors.
+    pub async fn fork_session(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<WorkspaceSnapshot, String> {
+        let explicit = match session_id {
+            Some(raw) => Some(parse_session_id(raw)?),
+            None => None,
+        };
+        self.begin_transition().await?;
+        let result: Result<(), String> = async {
+            let runtime = self.require_runtime().await?;
+            let source = match explicit {
+                Some(id) => runtime
+                    .repository
+                    .get_session(id)
+                    .map_err(|error| format!("failed to load session `{id}`: {error}"))?
+                    .ok_or_else(|| format!("session `{id}` was not found"))?,
+                None => {
+                    let state = self.inner.lock().await;
+                    state
+                        .session
+                        .clone()
+                        .ok_or_else(|| "There is no active session to fork.".to_owned())?
+                }
+            };
+            if source.workspace_path != runtime.workspace_key {
+                return Err(format!(
+                    "session `{}` belongs to a different workspace (`{}`)",
+                    source.id, source.workspace_path
+                ));
+            }
+            let messages = runtime
+                .repository
+                .load_messages(source.id)
+                .map_err(|error| {
+                    format!(
+                        "failed to load messages for session `{}`: {error}",
+                        source.id
+                    )
+                })?;
+            let new_session =
+                NewSession::new(runtime.workspace_key.clone(), source.model_id.clone())
+                    .with_mode(source.mode)
+                    .with_title(fork_title(&source.title));
+            let fork = runtime
+                .repository
+                .create_session(&new_session)
+                .map_err(|error| format!("failed to create the forked session: {error}"))?;
+            let id_map: HashMap<Uuid, Uuid> = messages
+                .iter()
+                .map(|message| (message.id, Uuid::new_v4()))
+                .collect();
+            for message in &messages {
+                let Some(new_id) = id_map.get(&message.id).copied() else {
+                    continue;
+                };
+                let mut parts = message.parts.clone();
+                for part in &mut parts {
+                    if let MessagePart::Compaction {
+                        compacted_up_to_message_id,
+                        ..
+                    } = part
+                    {
+                        if let Some(mapped) = id_map.get(compacted_up_to_message_id) {
+                            *compacted_up_to_message_id = *mapped;
+                        }
+                    }
+                }
+                if let Err(error) = runtime.repository.append_message(&Message {
+                    id: new_id,
+                    session_id: fork.id,
+                    role: message.role,
+                    parts,
+                    created_at: message.created_at,
+                }) {
+                    let _ = runtime.repository.delete_session(fork.id);
+                    return Err(format!("failed to copy the session history: {error}"));
+                }
+            }
+            runtime.announce_session(&fork);
+            let runner = runtime.runner_for(&fork);
+            {
+                let mut state = self.inner.lock().await;
+                if state.retired {
+                    let _ = runtime.repository.delete_session(fork.id);
+                    return Err("the TruongCode runtime has been shut down".to_owned());
+                }
+                state.session = Some(fork.clone());
+                state.runner = Some(Arc::new(runner));
+                state.mode = fork.mode;
+                state.busy = false;
+            }
+            Ok(())
+        }
+        .await;
+        self.end_transition().await;
+        result?;
+        self.snapshot().await
+    }
+
+    /// Delete a session in the current workspace (T6.2).
+    ///
+    /// Only sessions belonging to the active workspace can be deleted; a
+    /// session from another workspace, an unknown id or a malformed id is a
+    /// clean error. The repository removes the row and (via `ON DELETE
+    /// CASCADE`) its messages, parts, snapshots and subagent children.
+    ///
+    /// * **Active session:** a busy turn is cancelled and awaited first; then
+    ///   the newest remaining top-level session in the workspace is activated.
+    ///   If none remains, the runtime returns to the clean new-thread state
+    ///   (`session: None`, empty sessions/messages) keeping the current mode
+    ///   for the next session.
+    /// * **Non-active session:** the active session, its runner and transcript
+    ///   are kept intact; deleting another session while a turn is running is
+    ///   refused with a clean error (no surprise cancellation). Deleting a
+    ///   parent of the active child removes the child too, so the same
+    ///   replacement logic runs when the active session disappears.
+    pub async fn delete_session(&self, session_id: &str) -> Result<WorkspaceSnapshot, String> {
+        let id = parse_session_id(session_id)?;
+        {
+            let state = self.inner.lock().await;
+            let runtime = match &state.runtime {
+                Some(runtime) => Arc::clone(runtime),
+                None => return Err(state.unavailable_error()),
+            };
+            let target = runtime
+                .repository
+                .get_session(id)
+                .map_err(|error| format!("failed to load session `{id}`: {error}"))?
+                .ok_or_else(|| format!("session `{id}` was not found"))?;
+            if target.workspace_path != runtime.workspace_key {
+                return Err(format!(
+                    "session `{id}` belongs to a different workspace (`{}`)",
+                    target.workspace_path
+                ));
+            }
+            let is_active = state
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id == id);
+            if state.busy && !is_active {
+                return Err(
+                    "cannot delete another session while a turn is running; wait for it to finish or stop it first"
+                        .to_owned(),
+                );
+            }
+        }
+        self.begin_transition().await?;
+        let result: Result<(), String> = async {
+            let runtime = self.require_runtime().await?;
+            let active_before = self.inner.lock().await.session.clone();
+            let deleted = runtime
+                .repository
+                .delete_session(id)
+                .map_err(|error| format!("failed to delete session `{id}`: {error}"))?;
+            if !deleted {
+                return Err(format!("session `{id}` was not found"));
+            }
+            // The active session is gone when it was the target itself, or when
+            // deleting a parent cascaded to the active subagent child.
+            let active_survived = match &active_before {
+                Some(active) => runtime
+                    .repository
+                    .get_session(active.id)
+                    .map_err(|error| format!("failed to load session `{}`: {error}", active.id))?
+                    .is_some(),
+                None => true,
+            };
+            let mut state = self.inner.lock().await;
+            if state.retired {
+                return Err("the TruongCode runtime has been shut down".to_owned());
+            }
+            if !active_survived {
+                let mut remaining: Vec<SessionRecord> = runtime
+                    .repository
+                    .list_sessions_for_workspace(&runtime.workspace_key, None)
+                    .map_err(|error| format!("failed to list sessions: {error}"))?
+                    .into_iter()
+                    .filter(|session| session.parent_id.is_none())
+                    .collect();
+                remaining.sort_by(|left, right| {
+                    right
+                        .updated_at
+                        .cmp(&left.updated_at)
+                        .then_with(|| right.created_at.cmp(&left.created_at))
+                        .then_with(|| left.id.cmp(&right.id))
+                });
+                match remaining.into_iter().next() {
+                    Some(next) => {
+                        let runner = runtime.runner_for(&next);
+                        state.mode = next.mode;
+                        state.session = Some(next);
+                        state.runner = Some(Arc::new(runner));
+                    }
+                    None => {
+                        // Clean new-thread state; the next prompt creates a
+                        // fresh session with the current mode/model.
+                        state.session = None;
+                        state.runner = None;
+                    }
+                }
+            }
+            state.busy = false;
+            Ok(())
+        }
+        .await;
+        self.end_transition().await;
+        result?;
+        self.snapshot().await
+    }
+
+    /// Resolve an absolute (or workspace-relative) file path chosen by the
+    /// native picker into a `/`-separated path relative to the active
+    /// workspace (T6.2 composer "Attach file…"). The target is canonicalized
+    /// first so symlinks escaping the workspace are rejected; files outside the
+    /// workspace, missing paths, the workspace folder itself and empty input
+    /// are clean errors. Read-only: no filesystem writes and no session state
+    /// changes.
+    pub async fn workspace_relative_path(&self, path: &str) -> Result<String, String> {
+        let raw = path.trim();
+        if raw.is_empty() {
+            return Err("Choose a file to attach first.".to_owned());
+        }
+        let runtime = self.require_runtime().await?;
+        let root = runtime.workspace_root.clone();
+        let candidate = PathBuf::from(raw);
+        let candidate = if candidate.is_absolute() {
+            candidate
+        } else {
+            root.join(candidate)
+        };
+        let canonical = canonicalize_workspace(&candidate)
+            .map_err(|_| format!("file `{raw}` was not found or cannot be opened"))?;
+        if !canonical.starts_with(&root) {
+            return Err(format!(
+                "`{raw}` is outside the workspace `{}`; only workspace files can be attached",
+                runtime.workspace_key
+            ));
+        }
+        let relative = canonical
+            .strip_prefix(&root)
+            .map_err(|_| format!("`{raw}` is outside the workspace"))?;
+        if relative.as_os_str().is_empty() {
+            return Err(
+                "Choose a file inside the workspace, not the workspace folder itself.".to_owned(),
+            );
+        }
+        Ok(opencode_core::normalize_path(relative))
     }
 
     /// Change the reasoning-effort variant for the active model (T6.1).
@@ -1512,6 +1779,25 @@ fn workspace_sessions(runtime: &Runtime) -> Result<Vec<SessionDto>, String> {
 fn parse_session_id(session_id: &str) -> Result<Uuid, String> {
     Uuid::parse_str(session_id.trim())
         .map_err(|error| format!("invalid session id `{session_id}`: {error}"))
+}
+
+/// Fork title: `"{source} (fork)"`, truncating the source part so the whole
+/// title stays within [`SESSION_TITLE_MAX_CHARS`]. Untitled sources become
+/// `"Untitled session (fork)"`.
+fn fork_title(source_title: &str) -> String {
+    const SUFFIX: &str = " (fork)";
+    let trimmed = source_title.trim();
+    let base = if trimmed.is_empty() {
+        "Untitled session"
+    } else {
+        trimmed
+    };
+    let max_base = SESSION_TITLE_MAX_CHARS.saturating_sub(SUFFIX.chars().count());
+    let mut truncated: String = base.chars().take(max_base).collect();
+    while truncated.chars().last().is_some_and(char::is_whitespace) {
+        truncated.pop();
+    }
+    format!("{truncated}{SUFFIX}")
 }
 
 /// Parse a `set_reasoning_effort` argument: `None`, blank or `"default"` map

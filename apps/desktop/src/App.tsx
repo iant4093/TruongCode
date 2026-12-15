@@ -31,7 +31,9 @@ import {
   cancelTurn,
   checkUpdateFeed,
   compactNow,
+  deleteSession,
   exportSessionJson,
+  forkSession,
   getAppVersion,
   getComposerMenu,
   getHomeOverview,
@@ -66,6 +68,7 @@ import {
 } from './contract';
 import { CommandPalette } from './components/CommandPalette';
 import { Composer } from './components/Composer';
+import { DeleteSessionModal } from './components/DeleteSessionModal';
 import { HomeView } from './components/HomeView';
 import { Inspector } from './components/Inspector';
 import { NoticeBanner } from './components/Notice';
@@ -73,6 +76,7 @@ import { PermissionModal } from './components/PermissionModal';
 import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
 import { RenameSessionModal } from './components/RenameSessionModal';
 import { SearchView } from './components/SearchView';
+import { SessionMenu } from './components/SessionMenu';
 import { SettingsView } from './components/SettingsView';
 import { SetupView } from './components/SetupView';
 import { Sidebar } from './components/Sidebar';
@@ -103,6 +107,7 @@ import { buildDesktopCommands, commandPrefill } from './lib/composer';
 import { sameProjectPath, shellBreadcrumb } from './lib/projects';
 import { adjacentSessionId, sessionTitle } from './lib/sessions';
 import { paletteCommands, type PaletteCommandId } from './lib/palette';
+import type { SessionActionId } from './lib/sessionActions';
 import { copyToClipboard } from './lib/clipboard';
 import { isTauri } from './lib/tauri';
 import {
@@ -200,6 +205,12 @@ interface AppState {
   switchingModel: boolean;
   /** True while `set_reasoning_effort` is rebuilding the runtime (T6.1). */
   switchingEffort: boolean;
+  /** Session row action menu (Rename / Fork / Delete) + its anchor (T6.2). */
+  sessionMenu: { sessionId: string; anchor: HTMLElement } | null;
+  /** Target of the destructive delete confirmation (T6.2). */
+  deleteTarget: { id: string; title: string } | null;
+  deleting: boolean;
+  deleteError: string | null;
   modePending: boolean;
   undoing: boolean;
   resyncing: boolean;
@@ -277,6 +288,10 @@ function initialAppState(): AppState {
     pendingSessionId: null,
     switchingModel: false,
     switchingEffort: false,
+    sessionMenu: null,
+    deleteTarget: null,
+    deleting: false,
+    deleteError: null,
     modePending: false,
     undoing: false,
     resyncing: false,
@@ -904,6 +919,212 @@ export function App() {
     }
   }
 
+  // --- Session row actions + delete confirmation (T6.2) -------------------
+  function openSessionMenu(sessionId: string, anchor: HTMLElement) {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.setupReconfigure ||
+      cur.workspaceOpen ||
+      cur.renameOpen ||
+      cur.deleteTarget !== null ||
+      cur.paletteOpen ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    if (cur.sessionMenu?.sessionId === sessionId && cur.sessionMenu.anchor === anchor) {
+      closeSessionMenu(true);
+      return;
+    }
+    update((s) => ({
+      ...s,
+      sessionMenu: { sessionId, anchor },
+      projectMenuAnchor: null,
+    }));
+  }
+
+  /** Close the row action menu; `restoreFocus` returns focus to its ⋯ button. */
+  function closeSessionMenu(restoreFocus = true) {
+    const menu = ref.current.sessionMenu;
+    if (menu === null) return;
+    update((s) => (s.sessionMenu === null ? s : { ...s, sessionMenu: null }));
+    if (restoreFocus) {
+      requestAnimationFrame(() => {
+        if (menu.anchor.isConnected) menu.anchor.focus();
+      });
+    }
+  }
+
+  function handleSessionAction(action: SessionActionId) {
+    const menu = ref.current.sessionMenu;
+    if (menu === null) return;
+    const sessionId = menu.sessionId;
+    closeSessionMenu(false);
+    if (action === 'rename') {
+      void handleSessionMenuRename(sessionId);
+      return;
+    }
+    if (action === 'fork') {
+      void handleForkSession(sessionId);
+      return;
+    }
+    handleOpenDelete(sessionId);
+  }
+
+  // Rename targets the active session through the existing modal. For a
+  // non-active row, open that thread first (so the modal edits the right one)
+  // and only then show the modal.
+  async function handleSessionMenuRename(sessionId: string) {
+    const cur = ref.current;
+    if (cur.board.activeSessionId !== sessionId) {
+      if (cur.board.busy) {
+        pushToast('info', 'Wait for the current turn to finish before renaming another session.');
+        return;
+      }
+      await handleSelectSession(sessionId, { focusComposer: false });
+      const after = ref.current;
+      if (after.board.activeSessionId !== sessionId || after.board.busy) return;
+    }
+    handleOpenRename();
+  }
+
+  async function handleForkSession(sessionId?: string) {
+    const cur = ref.current;
+    const target = sessionId ?? cur.board.activeSessionId;
+    if (target === null || target === undefined) {
+      pushToast('info', 'Start a conversation before forking.');
+      return;
+    }
+    if (
+      cur.phase !== 'ready' ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      cur.workspaceBusy ||
+      cur.renameOpen ||
+      cur.deleteTarget !== null ||
+      cur.workspaceOpen ||
+      currentPermission(cur.board.permissions) !== null ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    flushPendingDeltas();
+    update((s) => ({
+      ...s,
+      pendingSessionId: target,
+      sessionMenu: null,
+      projectMenuAnchor: null,
+    }));
+    try {
+      const snapshot = await forkSession(target);
+      lastResyncAtRef.current = Date.now();
+      lastTurnCountRef.current = 0;
+      lastSessionKeyRef.current = null;
+      update((s) => ({
+        ...s,
+        board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+        pendingSessionId: null,
+        view: 'workbench',
+        inspectorOpen: false,
+        followLatest: true,
+        showJump: false,
+        focusSignal: s.focusSignal + 1,
+      }));
+      void refreshProjects(true);
+      void refreshHomeOverview(true);
+      void refreshComposerMenu(true);
+      pushToast('success', 'Session forked.');
+    } catch (reason) {
+      update((s) => ({ ...s, pendingSessionId: null }));
+      pushToast('error', `Could not fork the session: ${describeError(reason)}`);
+    }
+  }
+
+  function handleOpenDelete(sessionId: string | null) {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.deleteTarget !== null ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    if (sessionId === null) {
+      pushToast('info', 'Start a conversation before deleting.');
+      return;
+    }
+    const session =
+      cur.board.sessions.find((entry) => entry.id === sessionId) ??
+      (cur.board.activeSession?.id === sessionId ? cur.board.activeSession : null);
+    if (!session) {
+      pushToast('error', 'That session is no longer available.');
+      return;
+    }
+    update((s) => ({
+      ...s,
+      deleteTarget: { id: session.id, title: sessionTitle(session) },
+      deleteError: null,
+      deleting: false,
+      sessionMenu: null,
+      projectMenuAnchor: null,
+    }));
+  }
+
+  function closeDeleteModal() {
+    if (ref.current.deleting) return;
+    update((s) => ({
+      ...s,
+      deleteTarget: null,
+      deleteError: null,
+      focusSignal: s.focusSignal + 1,
+    }));
+  }
+
+  async function confirmDeleteSession() {
+    const cur = ref.current;
+    const target = cur.deleteTarget;
+    if (!target || cur.deleting) return;
+    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) {
+      update((s) => ({ ...s, deleteError: 'The workspace is busy; try again in a moment.' }));
+      return;
+    }
+    update((s) => ({ ...s, deleting: true, deleteError: null }));
+    try {
+      const snapshot = await deleteSession(target.id);
+      lastResyncAtRef.current = Date.now();
+      lastTurnCountRef.current = 0;
+      lastSessionKeyRef.current = null;
+      update((s) => ({
+        ...s,
+        board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+        deleteTarget: null,
+        deleting: false,
+        deleteError: null,
+        view: 'workbench',
+        inspectorOpen: false,
+        followLatest: true,
+        showJump: false,
+        pendingSessionId: null,
+        focusSignal: s.focusSignal + 1,
+      }));
+      void refreshProjects(true);
+      void refreshHomeOverview(true);
+      void refreshComposerMenu(true);
+      pushToast('success', 'Session deleted.');
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        deleting: false,
+        deleteError: describeError(reason),
+      }));
+    }
+  }
+
   // --- Project switcher / workspace ---------------------------------------
   // One shared recent-project menu serves the sidebar header, the composer
   // footer and the top-bar breadcrumb; the anchor element decides placement.
@@ -922,7 +1143,7 @@ export function App() {
       update((s) => ({ ...s, projectMenuAnchor: null }));
       return;
     }
-    update((s) => ({ ...s, projectMenuAnchor: anchor }));
+    update((s) => ({ ...s, projectMenuAnchor: anchor, sessionMenu: null }));
     void refreshProjects(true);
   }
 
@@ -1018,6 +1239,7 @@ export function App() {
       ...s,
       view: 'home',
       projectMenuAnchor: null,
+      sessionMenu: null,
       searchInitialQuery: '',
     }));
     void refreshHomeOverview(true);
@@ -1032,6 +1254,7 @@ export function App() {
       ...s,
       view: 'search',
       projectMenuAnchor: null,
+      sessionMenu: null,
       searchInitialQuery: query,
       searchFocusSignal: s.searchFocusSignal + 1,
     }));
@@ -1065,6 +1288,7 @@ export function App() {
       cur.setupReconfigure ||
       cur.paletteOpen ||
       cur.renameOpen ||
+      cur.deleteTarget !== null ||
       cur.workspaceOpen ||
       cur.pendingSessionId !== null ||
       cur.resyncing ||
@@ -1080,6 +1304,7 @@ export function App() {
       ...s,
       paletteOpen: true,
       projectMenuAnchor: null,
+      sessionMenu: null,
     }));
     // Recent sessions come from the same cross-workspace overview as Home.
     void refreshHomeOverview(true);
@@ -1166,6 +1391,15 @@ export function App() {
       case 'export-session':
         void handleExportSession();
         return;
+      case 'fork-session': {
+        const target = cur.board.activeSessionId;
+        if (target !== null) void handleForkSession(target);
+        return;
+      }
+      case 'delete-session': {
+        handleOpenDelete(cur.board.activeSessionId);
+        return;
+      }
       case 'undo':
         if (cur.board.busy || cur.undoing) return;
         update((s) => ({ ...s, view: 'workbench' }));
@@ -1215,6 +1449,7 @@ export function App() {
       renameBusy: false,
       renameError: null,
       projectMenuAnchor: null,
+      sessionMenu: null,
     }));
   }
 
@@ -1612,6 +1847,13 @@ export function App() {
         }
         void handleExportSession();
         return;
+      case 'fork':
+        if (cur.board.activeSessionId === null) {
+          pushToast('info', 'Start a conversation before forking.');
+          return;
+        }
+        void handleForkSession(cur.board.activeSessionId);
+        return;
       default:
         return;
     }
@@ -1646,6 +1888,7 @@ export function App() {
       view: 'settings',
       setupReconfigure: false,
       projectMenuAnchor: null,
+      sessionMenu: null,
     }));
   }
 
@@ -1714,8 +1957,8 @@ export function App() {
       }
       return;
     }
-    // Permission/workspace/rename dialogs own their Escape/Tab handling.
-    if (cur.renameOpen) return;
+    // Permission/workspace/rename/delete dialogs own their Escape/Tab handling.
+    if (cur.renameOpen || cur.deleteTarget !== null) return;
 
     // Esc: close the palette (above), otherwise stop a running turn like
     // OpenCode's prompt.stop. Composer popups, dropdowns, the project menu and
@@ -1746,7 +1989,7 @@ export function App() {
       !event.shiftKey &&
       (event.key === 'ArrowUp' || event.key === 'ArrowDown')
     ) {
-      if (busyGuard || cur.workspaceBusy) return;
+      if (busyGuard || cur.workspaceBusy || cur.sessionMenu !== null) return;
       const target = event.target;
       if (
         target instanceof HTMLElement &&
@@ -1766,6 +2009,8 @@ export function App() {
     }
 
     if (!mod || event.altKey) return;
+    // A shell shortcut closes the row action menu before acting on the shell.
+    if (cur.sessionMenu !== null) closeSessionMenu(false);
 
     // Ctrl+R (Ctrl on every platform, matching OpenCode) renames the current
     // session. Cmd+R is swallowed so the webview never reloads.
@@ -1857,6 +2102,12 @@ export function App() {
   const onOpenProjectMenuStable = useCallback((anchor: HTMLElement) => {
     openProjectMenu(anchor);
   }, []);
+  const onOpenSessionMenuStable = useCallback((sessionId: string, anchor: HTMLElement) => {
+    openSessionMenu(sessionId, anchor);
+  }, []);
+  const onAttachErrorStable = useCallback((message: string) => {
+    pushToast('error', message);
+  }, []);
   const onModeStable = useCallback((next: AgentMode) => {
     void handleMode(next);
   }, []);
@@ -1894,7 +2145,8 @@ export function App() {
     permissionRequest !== null ||
     state.workspaceOpen ||
     state.paletteOpen ||
-    state.renameOpen;
+    state.renameOpen ||
+    state.deleteTarget !== null;
   const updateBusy = isUpdateInFlight(state.update.phase);
   const breadcrumb = shellBreadcrumb({
     view: state.view,
@@ -1904,6 +2156,15 @@ export function App() {
     sessionTitle: activeTitle,
   });
   const projectMenuOpen = state.projectMenuAnchor !== null;
+  const sessionMenuSession =
+    state.sessionMenu === null
+      ? null
+      : (board.sessions.find((session) => session.id === state.sessionMenu?.sessionId) ?? null);
+  const deleteRemainingCount = state.deleteTarget
+    ? board.sessions.filter(
+        (session) => session.parent_id === null && session.id !== state.deleteTarget?.id,
+      ).length
+    : 0;
   const paletteCommandList = paletteCommands({
     hints: SHORTCUTS,
     hasSession: board.activeSessionId !== null,
@@ -2449,6 +2710,7 @@ export function App() {
                 reasoningVariants={board.reasoningVariants}
                 reasoningPending={state.switchingEffort}
                 onReasoningEffort={onReasoningEffortStable}
+                onAttachError={onAttachErrorStable}
                 workspacePath={board.workspacePath}
                 projectMenuOpen={projectMenuOpen}
                 projectDisabled={projectSwitchLocked}
@@ -2551,6 +2813,8 @@ export function App() {
           onSelectSession={onSelectSessionStable}
           onOpenProjectMenu={onOpenProjectMenuStable}
           onOpenSettings={onOpenSettingsStable}
+          sessionMenuId={state.sessionMenu?.sessionId ?? null}
+          onOpenSessionMenu={onOpenSessionMenuStable}
         />
 
         <main className="workspace">
@@ -2587,6 +2851,29 @@ export function App() {
           key={permissionRequest.id}
           request={permissionRequest}
           onDecide={(decision) => handlePermissionDecision(permissionRequest, decision)}
+        />
+      )}
+
+      {sessionMenuSession && state.sessionMenu && (
+        <SessionMenu
+          anchor={state.sessionMenu.anchor}
+          session={sessionMenuSession}
+          isActive={board.activeSessionId === sessionMenuSession.id}
+          onClose={(restoreFocus) => closeSessionMenu(restoreFocus)}
+          onAction={(action) => handleSessionAction(action)}
+        />
+      )}
+
+      {state.deleteTarget !== null && state.phase === 'ready' && (
+        <DeleteSessionModal
+          key={state.deleteTarget.id}
+          title={state.deleteTarget.title}
+          isActive={board.activeSessionId === state.deleteTarget.id}
+          remainingCount={deleteRemainingCount}
+          busy={state.deleting}
+          error={state.deleteError}
+          onCancel={closeDeleteModal}
+          onConfirm={() => void confirmDeleteSession()}
         />
       )}
 

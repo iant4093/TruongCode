@@ -75,6 +75,36 @@ pub async fn list_projects(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<Proj
     state.inner().list_projects().await
 }
 
+/// Fork a session in the current workspace (optionally a specific session id);
+/// resolves with a ready snapshot whose active session is the new fork.
+#[tauri::command]
+pub async fn fork_session(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: Option<String>,
+) -> Result<WorkspaceSnapshot, String> {
+    state.inner().fork_session(session_id.as_deref()).await
+}
+
+/// Delete a session in the current workspace; resolves with the refreshed
+/// snapshot (newest remaining thread is active, or the clean new-thread state).
+#[tauri::command]
+pub async fn delete_session(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+) -> Result<WorkspaceSnapshot, String> {
+    state.inner().delete_session(&session_id).await
+}
+
+/// Resolve a native-picker file path to a `/`-separated workspace-relative path
+/// (canonicalized containment check; read-only).
+#[tauri::command]
+pub async fn workspace_relative_path(
+    state: State<'_, Arc<AppRuntime>>,
+    path: String,
+) -> Result<String, String> {
+    state.inner().workspace_relative_path(&path).await
+}
+
 /// Change the reasoning-effort variant for the active model; persists globally
 /// and resolves with the refreshed workspace snapshot.
 #[tauri::command]

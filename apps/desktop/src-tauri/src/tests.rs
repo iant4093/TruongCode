@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use opencode_core::event::{AgentEvent, TurnStopReason};
+use opencode_core::message::{Message, MessagePart, Role};
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::PermissionAction;
 use opencode_core::permission::PermissionDecision;
@@ -2569,6 +2570,660 @@ async fn set_reasoning_effort_persists_globally_and_reaches_runner_requests() {
 }
 
 // ---------------------------------------------------------------------------
+// Session actions: fork, delete, workspace-relative path (T6.2)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_session_copies_history_with_fresh_message_ids_and_leaves_the_source_untouched() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let source = runtime.new_session().await.expect("source session");
+    let source_id = source.session.id;
+    runtime
+        .rename_session("Source thread")
+        .await
+        .expect("rename source");
+    let db_path = fixture
+        .paths
+        .data_dir
+        .join(opencode_tui::runtime::DB_FILENAME);
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("open repo");
+    let m1 = Uuid::new_v4();
+    let m2 = Uuid::new_v4();
+    let m3 = Uuid::new_v4();
+    let step_meta: MessagePart = serde_json::from_value(json!({
+        "type": "step_meta",
+        "model_id": "test-model",
+        "input_tokens": 100,
+        "output_tokens": 20,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "cost_usd": 0.001,
+    }))
+    .expect("step meta part");
+    let source_messages = vec![
+        Message {
+            id: m1,
+            session_id: source_id,
+            role: Role::User,
+            parts: vec![MessagePart::Text {
+                text: "Hello fork".to_owned(),
+            }],
+            created_at: 1_700_000_000_000,
+        },
+        Message {
+            id: m2,
+            session_id: source_id,
+            role: Role::Assistant,
+            parts: vec![
+                MessagePart::Text {
+                    text: "Answer with tools".to_owned(),
+                },
+                MessagePart::ToolCall {
+                    call_id: "call-1".to_owned(),
+                    name: "read".to_owned(),
+                    arguments: json!({"path": "README.md"}),
+                },
+            ],
+            created_at: 1_700_000_001_000,
+        },
+        Message {
+            id: m3,
+            session_id: source_id,
+            role: Role::User,
+            parts: vec![
+                MessagePart::ToolResult {
+                    call_id: "call-1".to_owned(),
+                    name: "read".to_owned(),
+                    output: "file body".to_owned(),
+                    is_error: false,
+                    truncated: false,
+                },
+                MessagePart::Compaction {
+                    summary: "Summary of the source".to_owned(),
+                    compacted_up_to_message_id: m1,
+                },
+                step_meta,
+            ],
+            created_at: 1_700_000_002_000,
+        },
+    ];
+    for message in &source_messages {
+        repository
+            .append_message(message)
+            .expect("append source message");
+    }
+    let source_before = repository
+        .get_session(source_id)
+        .expect("get source")
+        .expect("source exists");
+    let source_message_ids_before: Vec<Uuid> = repository
+        .load_messages(source_id)
+        .expect("load source messages")
+        .iter()
+        .map(|message| message.id)
+        .collect();
+    drop(repository);
+    let workspace_key = runtime.bootstrap().await.expect("bootstrap").workspace_path;
+
+    // Fork the active session explicitly by id.
+    let fork = runtime
+        .fork_session(Some(&source_id.to_string()))
+        .await
+        .expect("fork session");
+    let fork_id = fork.session.as_ref().expect("active fork").id;
+    assert_ne!(fork_id, source_id, "fork is a new session");
+    assert_eq!(
+        fork.session.as_ref().map(|session| session.title.as_str()),
+        Some("Source thread (fork)")
+    );
+    assert_eq!(
+        fork.session.as_ref().map(|session| session.parent_id),
+        Some(None),
+        "fork is top-level"
+    );
+    assert_eq!(fork.workspace_path, workspace_key);
+    assert_eq!(fork.mode, AgentMode::Build);
+    assert_eq!(fork.model_id, TEST_MODEL);
+    assert_eq!(fork.sessions.len(), 2);
+    assert_eq!(
+        fork.sessions
+            .iter()
+            .filter(|session| session.id == fork_id)
+            .count(),
+        1
+    );
+    assert!(fork.sessions.iter().any(|session| session.id == source_id));
+    // Message fidelity: same count/order/roles/parts, fresh ids.
+    assert_eq!(fork.messages.len(), 3);
+    assert_eq!(
+        fork.messages
+            .iter()
+            .map(|message| message.role)
+            .collect::<Vec<_>>(),
+        vec![Role::User, Role::Assistant, Role::User]
+    );
+    let fork_ids: Vec<Uuid> = fork.messages.iter().map(|message| message.id).collect();
+    assert!(fork_ids
+        .iter()
+        .all(|id| !source_message_ids_before.contains(id)));
+    let unique: std::collections::BTreeSet<Uuid> = fork_ids.iter().copied().collect();
+    assert_eq!(unique.len(), 3, "fresh message ids are unique");
+    assert_eq!(
+        serde_json::to_value(&fork.messages[1].parts).expect("fork parts json"),
+        serde_json::to_value(&source_messages[1].parts).expect("source parts json"),
+        "all part types (text, tool call) are copied verbatim"
+    );
+    assert_eq!(fork.messages[2].parts.len(), 3);
+    assert_eq!(
+        serde_json::to_value(&fork.messages[2].parts[0]).expect("tool result json"),
+        serde_json::to_value(&source_messages[2].parts[0]).expect("source tool result json"),
+        "tool results keep call ids/name/output/error flags"
+    );
+    assert_eq!(
+        serde_json::to_value(&fork.messages[2].parts[2]).expect("step meta json"),
+        serde_json::to_value(&source_messages[2].parts[2]).expect("source step meta json"),
+        "step metadata is copied verbatim"
+    );
+    let MessagePart::Compaction {
+        summary,
+        compacted_up_to_message_id,
+    } = &fork.messages[2].parts[1]
+    else {
+        panic!("fork compaction part missing");
+    };
+    assert_eq!(summary, "Summary of the source");
+    assert_eq!(
+        *compacted_up_to_message_id, fork_ids[0],
+        "compaction pointer is remapped to the copied first message"
+    );
+    assert_ne!(*compacted_up_to_message_id, m1);
+
+    // The source is untouched (title, updated_at, messages, compaction target).
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("reopen repo");
+    let source_after = repository
+        .get_session(source_id)
+        .expect("get source after fork")
+        .expect("source still exists");
+    assert_eq!(source_after.title, "Source thread");
+    assert_eq!(source_after.updated_at, source_before.updated_at);
+    let source_after_messages = repository
+        .load_messages(source_id)
+        .expect("load source after fork");
+    assert_eq!(
+        source_after_messages
+            .iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        source_message_ids_before
+    );
+    let MessagePart::Compaction {
+        compacted_up_to_message_id: source_target,
+        ..
+    } = &source_after_messages[2].parts[1]
+    else {
+        panic!("source compaction part missing");
+    };
+    assert_eq!(*source_target, m1);
+    let fresh_source = runtime.bootstrap().await.expect("bootstrap after fork");
+    assert_eq!(
+        fresh_source.session.as_ref().map(|session| session.id),
+        Some(fork_id),
+        "the fork becomes the active session"
+    );
+    assert_eq!(fresh_source.messages.len(), 3);
+
+    // Forking the active session via `None` works for an empty history too.
+    let empty_source = runtime.new_session().await.expect("empty source");
+    let empty_fork = runtime.fork_session(None).await.expect("fork active empty");
+    assert_ne!(
+        empty_fork.session.as_ref().map(|session| session.id),
+        Some(empty_source.session.id)
+    );
+    assert_eq!(
+        empty_fork
+            .session
+            .as_ref()
+            .map(|session| session.title.as_str()),
+        Some("Untitled session (fork)")
+    );
+    assert!(empty_fork.messages.is_empty());
+
+    // Long source titles are truncated so "{title} (fork)" fits in 120 chars.
+    let long_title = "a".repeat(120);
+    let long_source = repository
+        .create_session(
+            &opencode_storage::repository::NewSession::new(workspace_key.as_str(), TEST_MODEL)
+                .with_title(long_title),
+        )
+        .expect("long source");
+    let long_fork = runtime
+        .fork_session(Some(&long_source.id.to_string()))
+        .await
+        .expect("fork long title");
+    let long_fork_title = long_fork
+        .session
+        .as_ref()
+        .map(|session| session.title.clone())
+        .expect("long fork active");
+    assert_eq!(ArrayChars(&long_fork_title).count(), 120);
+    assert!(long_fork_title.ends_with(" (fork)"));
+    assert_eq!(
+        long_fork_title.chars().take(113).collect::<String>(),
+        "a".repeat(113)
+    );
+    drop(repository);
+
+    // Unknown, malformed and cross-workspace ids are clean errors.
+    let unknown = runtime
+        .fork_session(Some(&Uuid::new_v4().to_string()))
+        .await
+        .expect_err("unknown fork id");
+    assert!(unknown.contains("was not found"), "{unknown}");
+    let malformed = runtime
+        .fork_session(Some("not-a-uuid"))
+        .await
+        .expect_err("malformed");
+    assert!(malformed.contains("invalid session id"), "{malformed}");
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("reopen repo");
+    let foreign = repository
+        .create_session(
+            &opencode_storage::repository::NewSession::new("/somewhere/else", TEST_MODEL)
+                .with_title("Foreign thread"),
+        )
+        .expect("foreign session");
+    drop(repository);
+    let rejected = runtime
+        .fork_session(Some(&foreign.id.to_string()))
+        .await
+        .expect_err("cross-workspace fork");
+    assert!(
+        rejected.contains("belongs to a different workspace"),
+        "{rejected}"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+/// Small helper for counting Unicode code points in a test title.
+struct ArrayChars<'a>(&'a str);
+impl Iterator for ArrayChars<'_> {
+    type Item = char;
+    fn next(&mut self) -> Option<char> {
+        let mut chars = self.0.chars();
+        let first = chars.next()?;
+        self.0 = chars.as_str();
+        Some(first)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_session_active_falls_back_to_newest_thread_and_last_delete_clears_to_new_thread() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let first = runtime.new_session().await.expect("first session");
+    runtime
+        .rename_session("First thread")
+        .await
+        .expect("rename first");
+    let first_id = first.session.id;
+    let db_path = fixture
+        .paths
+        .data_dir
+        .join(opencode_tui::runtime::DB_FILENAME);
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("open repo");
+    repository
+        .append_message(&Message {
+            id: Uuid::new_v4(),
+            session_id: first_id,
+            role: Role::User,
+            parts: vec![MessagePart::Text {
+                text: "First message".to_owned(),
+            }],
+            created_at: 1_700_000_000_000,
+        })
+        .expect("append first message");
+    let workspace_key = runtime.bootstrap().await.expect("bootstrap").workspace_path;
+    drop(repository);
+
+    // Active = second; deleting it activates the newest remaining thread (first).
+    let second = runtime.new_session().await.expect("second session");
+    runtime
+        .rename_session("Second thread")
+        .await
+        .expect("rename second");
+    let second_id = second.session.id;
+    let after_active = runtime
+        .delete_session(&second_id.to_string())
+        .await
+        .expect("delete active session");
+    assert_eq!(
+        after_active.session.as_ref().map(|session| session.id),
+        Some(first_id),
+        "newest remaining top-level session becomes active"
+    );
+    assert_eq!(after_active.sessions.len(), 1);
+    assert_eq!(after_active.sessions[0].id, first_id);
+    assert_eq!(
+        after_active.messages.len(),
+        1,
+        "replacement transcript is loaded"
+    );
+    assert!(!after_active.busy);
+    assert_eq!(
+        after_active
+            .session
+            .as_ref()
+            .map(|session| session.title.as_str()),
+        Some("First thread")
+    );
+
+    // Non-active delete keeps the active session intact.
+    let third = runtime.new_session().await.expect("third session");
+    runtime
+        .rename_session("Third thread")
+        .await
+        .expect("rename third");
+    let third_id = third.session.id;
+    let after_non_active = runtime
+        .delete_session(&first_id.to_string())
+        .await
+        .expect("delete non-active session");
+    assert_eq!(
+        after_non_active.session.as_ref().map(|session| session.id),
+        Some(third_id)
+    );
+    assert_eq!(after_non_active.sessions.len(), 1);
+    assert_eq!(after_non_active.messages.len(), 0);
+    assert!(runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap")
+        .sessions
+        .iter()
+        .all(|session| session.id != first_id));
+
+    // Unknown, malformed and cross-workspace ids are clean errors; a foreign
+    // session row is never deleted.
+    let unknown = runtime
+        .delete_session(&Uuid::new_v4().to_string())
+        .await
+        .expect_err("unknown session");
+    assert!(unknown.contains("was not found"), "{unknown}");
+    let malformed = runtime.delete_session("nope").await.expect_err("malformed");
+    assert!(malformed.contains("invalid session id"), "{malformed}");
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("reopen repo");
+    let foreign = repository
+        .create_session(
+            &opencode_storage::repository::NewSession::new("/somewhere/else", TEST_MODEL)
+                .with_title("Foreign thread"),
+        )
+        .expect("foreign session");
+    drop(repository);
+    let rejected = runtime
+        .delete_session(&foreign.id.to_string())
+        .await
+        .expect_err("cross-workspace delete");
+    assert!(
+        rejected.contains("belongs to a different workspace"),
+        "{rejected}"
+    );
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("reopen repo");
+    assert!(
+        repository
+            .get_session(foreign.id)
+            .expect("get foreign")
+            .is_some(),
+        "foreign-workspace session must not be deleted"
+    );
+    drop(repository);
+    assert_eq!(
+        runtime
+            .bootstrap()
+            .await
+            .expect("still third")
+            .session
+            .as_ref()
+            .map(|s| s.id),
+        Some(third_id)
+    );
+
+    // Deleting the last active session returns the clean new-thread state.
+    let empty = runtime
+        .delete_session(&third_id.to_string())
+        .await
+        .expect("delete last session");
+    assert!(
+        empty.session.is_none(),
+        "clean new-thread state: no active session"
+    );
+    assert!(empty.sessions.is_empty());
+    assert!(empty.messages.is_empty());
+    assert!(!empty.busy);
+    assert_eq!(empty.workspace_path, workspace_key);
+
+    // A fresh session can be created afterwards (normal new-thread flow).
+    let fresh = runtime.new_session().await.expect("fresh after empty");
+    assert_eq!(fresh.model_id, TEST_MODEL);
+    assert_eq!(fresh.mode, AgentMode::Build);
+    let fresh_id = fresh.session.id;
+
+    // Deleting a parent cascades to the active subagent child; the same
+    // fallback then activates the newest remaining top-level thread.
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("reopen repo");
+    let parent = repository
+        .create_session(
+            &opencode_storage::repository::NewSession::new(workspace_key.as_str(), TEST_MODEL)
+                .with_title("Parent thread"),
+        )
+        .expect("parent");
+    let child = repository
+        .create_session(
+            &opencode_storage::repository::NewSession::new(workspace_key.as_str(), TEST_MODEL)
+                .with_title("Child thread")
+                .with_parent_id(parent.id),
+        )
+        .expect("child");
+    drop(repository);
+    runtime
+        .load_session(&child.id.to_string())
+        .await
+        .expect("activate child");
+    let after_cascade = runtime
+        .delete_session(&parent.id.to_string())
+        .await
+        .expect("delete parent of active child");
+    assert_eq!(
+        after_cascade.session.as_ref().map(|session| session.id),
+        Some(fresh_id),
+        "active child cascaded away → newest remaining top-level thread is activated"
+    );
+    assert_eq!(after_cascade.sessions.len(), 1);
+    assert!(after_cascade
+        .sessions
+        .iter()
+        .all(|session| session.id != parent.id && session.id != child.id));
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("reopen repo");
+    assert!(repository
+        .get_session(child.id)
+        .expect("get child")
+        .is_none());
+    drop(repository);
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_active_session_cancels_a_busy_turn_while_non_active_delete_is_refused_while_busy() {
+    let provider = MockProvider::start(vec![ScriptedTurn::delayed(
+        text_turn("slow reply"),
+        Duration::from_millis(600),
+    )])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let keep = runtime.new_session().await.expect("keep session");
+    runtime
+        .rename_session("Keep thread")
+        .await
+        .expect("rename keep");
+    let keep_id = keep.session.id;
+    let doomed = runtime.new_session().await.expect("doomed session");
+    runtime
+        .rename_session("Doomed thread")
+        .await
+        .expect("rename doomed");
+    let doomed_id = doomed.session.id;
+    let accepted = runtime
+        .send_prompt("slow prompt on doomed session")
+        .await
+        .expect("start slow turn");
+    assert_eq!(accepted.session_id, doomed_id);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Deleting a non-active session while a turn runs is refused without
+    // cancelling the turn or touching anything.
+    let refused = runtime
+        .delete_session(&keep_id.to_string())
+        .await
+        .expect_err("non-active delete while busy");
+    assert!(
+        refused.contains("cannot delete another session while a turn is running"),
+        "{refused}"
+    );
+    let still = runtime.bootstrap().await.expect("still busy");
+    assert!(still.busy, "turn is still running");
+    assert_eq!(still.sessions.len(), 2);
+    assert_eq!(
+        still.session.as_ref().map(|session| session.id),
+        Some(doomed_id)
+    );
+    let repository = opencode_storage::repository::SqliteRepository::open(
+        fixture
+            .paths
+            .data_dir
+            .join(opencode_tui::runtime::DB_FILENAME),
+    )
+    .expect("repo check");
+    assert!(repository.get_session(keep_id).expect("get keep").is_some());
+    drop(repository);
+
+    // Deleting the active session cancels/awaits the busy turn and returns a
+    // ready snapshot with the remaining thread active.
+    let after = runtime
+        .delete_session(&doomed_id.to_string())
+        .await
+        .expect("delete busy active session");
+    assert!(!after.busy, "busy turn was cancelled and awaited");
+    assert_eq!(
+        after.session.as_ref().map(|session| session.id),
+        Some(keep_id),
+        "remaining thread becomes active"
+    );
+    assert_eq!(after.sessions.len(), 1);
+    assert_eq!(after.sessions[0].id, keep_id);
+    assert!(after.sessions.iter().all(|session| session.id != doomed_id));
+    assert_eq!(
+        after.session.as_ref().map(|session| session.title.as_str()),
+        Some("Keep thread")
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_relative_path_resolves_workspace_files_and_rejects_escapes() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let root = fixture.workspace.clone();
+    std::fs::create_dir_all(root.join("src/nested")).expect("create nested dir");
+    std::fs::write(root.join("src/nested/app.rs"), "fn main() {}").expect("write inside file");
+    std::fs::write(root.join("README.md"), "# demo").expect("write root file");
+    let nested = root.join("src/nested/app.rs");
+
+    assert_eq!(
+        runtime
+            .workspace_relative_path(nested.to_str().expect("nested path"))
+            .await
+            .expect("absolute inside path"),
+        "src/nested/app.rs"
+    );
+    assert_eq!(
+        runtime
+            .workspace_relative_path("src/nested/app.rs")
+            .await
+            .expect("workspace-relative path"),
+        "src/nested/app.rs"
+    );
+    assert_eq!(
+        runtime
+            .workspace_relative_path(root.join("README.md").to_str().expect("root file"))
+            .await
+            .expect("root file"),
+        "README.md"
+    );
+    // No file or directory is created/modified by the helper.
+    assert!(root.join("src/nested/app.rs").exists());
+
+    let outside_dir = TempDir::new().expect("outside temp dir");
+    let outside_file = outside_dir.path().join("secret.txt");
+    std::fs::write(&outside_file, "outside").expect("write outside file");
+    let outside = runtime
+        .workspace_relative_path(outside_file.to_str().expect("outside path"))
+        .await
+        .expect_err("outside workspace");
+    assert!(outside.contains("outside the workspace"), "{outside}");
+    let missing = runtime
+        .workspace_relative_path(root.join("src/nope.rs").to_str().expect("missing path"))
+        .await
+        .expect_err("missing file");
+    assert!(missing.contains("was not found"), "{missing}");
+    let folder = runtime
+        .workspace_relative_path(root.to_str().expect("root path"))
+        .await
+        .expect_err("workspace folder itself");
+    assert!(
+        folder.contains("not the workspace folder itself"),
+        "{folder}"
+    );
+    let empty = runtime
+        .workspace_relative_path("   ")
+        .await
+        .expect_err("empty path");
+    assert!(empty.contains("Choose a file to attach first."), "{empty}");
+
+    #[cfg(unix)]
+    {
+        // A symlink inside the workspace pointing outside must be rejected after
+        // canonicalization (containment is not lexical).
+        let link = root.join("escape.txt");
+        std::os::unix::fs::symlink(&outside_file, &link).expect("create symlink");
+        let escaped = runtime
+            .workspace_relative_path(link.to_str().expect("link path"))
+            .await
+            .expect_err("symlink escape");
+        assert!(escaped.contains("outside the workspace"), "{escaped}");
+    }
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
 // Undo + shutdown
 // ---------------------------------------------------------------------------
 
@@ -4548,6 +5203,180 @@ async fn set_reasoning_effort_ipc_command_is_registered_with_the_documented_wire
     let missing = invoke_ipc(&webview, "set_reasoning_effort", json!({}))
         .expect("missing effort maps to default");
     assert!(missing["reasoning_effort"].is_null());
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_delete_and_workspace_relative_path_ipc_commands_are_registered_with_the_documented_wire_shape(
+) {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    let created = invoke_ipc(&webview, "new_session", json!({})).expect("new session");
+    let source_id = created["session"]["id"]
+        .as_str()
+        .expect("source id")
+        .to_owned();
+    invoke_ipc(&webview, "rename_session", json!({"title": "IPC source"})).expect("rename source");
+    let repository = opencode_storage::repository::SqliteRepository::open(
+        fixture
+            .paths
+            .data_dir
+            .join(opencode_tui::runtime::DB_FILENAME),
+    )
+    .expect("open repo");
+    repository
+        .append_message(&Message {
+            id: Uuid::new_v4(),
+            session_id: Uuid::parse_str(&source_id).expect("uuid"),
+            role: Role::User,
+            parts: vec![MessagePart::Text {
+                text: "Fork this message".to_owned(),
+            }],
+            created_at: 1_700_000_000_000,
+        })
+        .expect("append source message");
+    drop(repository);
+
+    // `fork_session` takes optional camelCase `sessionId` and resolves with a
+    // ready snapshot whose active session is the new fork (fresh id + history).
+    let forked = invoke_ipc(&webview, "fork_session", json!({"sessionId": source_id}))
+        .expect("fork_session IPC ok");
+    let fork_id = forked["session"]["id"]
+        .as_str()
+        .expect("fork id")
+        .to_owned();
+    assert_ne!(fork_id, source_id);
+    assert_eq!(forked["session"]["title"], "IPC source (fork)");
+    assert_eq!(forked["session"]["parent_id"], Value::Null);
+    assert_eq!(forked["messages"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        forked["messages"][0]["parts"][0]["text"],
+        "Fork this message"
+    );
+    assert_eq!(forked["sessions"].as_array().map(Vec::len), Some(2));
+    for key in [
+        "workspace_path",
+        "model_id",
+        "mode",
+        "reasoning_effort",
+        "reasoning_variants",
+        "busy",
+        "session",
+        "sessions",
+        "messages",
+        "models",
+        "warnings",
+    ] {
+        assert!(forked.get(key).is_some(), "snapshot missing `{key}`");
+    }
+
+    // Forking the active session via `{}` works and is a second independent fork.
+    let second_fork = invoke_ipc(&webview, "fork_session", json!({})).expect("fork active IPC ok");
+    let second_id = second_fork["session"]["id"]
+        .as_str()
+        .expect("second fork id")
+        .to_owned();
+    assert_ne!(second_id, fork_id);
+    assert_eq!(second_fork["session"]["title"], "IPC source (fork) (fork)");
+    assert_eq!(second_fork["messages"].as_array().map(Vec::len), Some(1));
+    assert_eq!(second_fork["sessions"].as_array().map(Vec::len), Some(3));
+
+    // `delete_session` takes `{ sessionId }`: non-active delete keeps the active fork.
+    let after_non_active = invoke_ipc(&webview, "delete_session", json!({"sessionId": fork_id}))
+        .expect("delete non-active over IPC");
+    assert_eq!(after_non_active["session"]["id"], second_id.as_str());
+    assert_eq!(
+        after_non_active["sessions"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert!(after_non_active["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .all(|session| session["id"] != fork_id.as_str()));
+
+    // Active delete activates the newest remaining top-level thread (source).
+    let after_active = invoke_ipc(&webview, "delete_session", json!({"sessionId": second_id}))
+        .expect("delete active over IPC");
+    assert_eq!(after_active["session"]["id"], source_id.as_str());
+    assert_eq!(after_active["sessions"].as_array().map(Vec::len), Some(1));
+    assert_eq!(after_active["messages"].as_array().map(Vec::len), Some(1));
+
+    // Deleting the last session clears to the clean new-thread snapshot.
+    let empty = invoke_ipc(&webview, "delete_session", json!({"sessionId": source_id}))
+        .expect("delete last over IPC");
+    assert!(empty["session"].is_null());
+    assert_eq!(empty["sessions"].as_array().map(Vec::len), Some(0));
+    assert_eq!(empty["messages"].as_array().map(Vec::len), Some(0));
+    assert_eq!(empty["busy"], false);
+
+    // Unknown / malformed ids are clean IPC errors; camelCase is the contract.
+    let unknown = invoke_ipc(
+        &webview,
+        "delete_session",
+        json!({"sessionId": Uuid::new_v4().to_string()}),
+    )
+    .expect_err("unknown delete id");
+    assert!(
+        unknown
+            .as_str()
+            .unwrap_or_default()
+            .contains("was not found"),
+        "{unknown}"
+    );
+    let malformed = invoke_ipc(&webview, "fork_session", json!({"sessionId": "nope"}))
+        .expect_err("malformed fork id");
+    assert!(
+        malformed
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid session id"),
+        "{malformed}"
+    );
+    let wrong_case = invoke_ipc(&webview, "delete_session", json!({"session_id": source_id}))
+        .expect_err("snake_case session_id is not the JS invoke contract");
+    assert!(wrong_case.is_string() || wrong_case.is_object());
+
+    // `workspace_relative_path` takes `{ path }` and returns the normalized
+    // workspace-relative path; outside paths reject cleanly.
+    let inside_file = fixture.workspace.join("attach-me.txt");
+    std::fs::write(&inside_file, "hello").expect("write attach file");
+    let relative = invoke_ipc(
+        &webview,
+        "workspace_relative_path",
+        json!({"path": inside_file.to_string_lossy()}),
+    )
+    .expect("workspace_relative_path inside IPC ok");
+    assert_eq!(relative, "attach-me.txt");
+    let outside_dir = TempDir::new().expect("outside temp dir");
+    let outside_file = outside_dir.path().join("outside.txt");
+    std::fs::write(&outside_file, "nope").expect("write outside file");
+    let outside = invoke_ipc(
+        &webview,
+        "workspace_relative_path",
+        json!({"path": outside_file.to_string_lossy()}),
+    )
+    .expect_err("outside path over IPC");
+    assert!(
+        outside
+            .as_str()
+            .unwrap_or_default()
+            .contains("outside the workspace"),
+        "{outside}"
+    );
 
     runtime.shutdown().await;
     provider.shutdown().await;
