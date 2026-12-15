@@ -1,0 +1,129 @@
+// Lazy Shiki highlighter for fenced Markdown code blocks.
+//
+// Uses Shiki's JavaScript regex engine (`shiki/engine/javascript`) instead of
+// the Oniguruma wasm build: the Tauri CSP is `default-src 'self'` (no
+// `wasm-unsafe-eval`), so pure-JS tokenization keeps the strict CSP untouched
+// and avoids shipping a second wasm asset. Language and theme registrations are
+// dynamic imports so they are code-split and fetched only when the first
+// assistant code block mounts.
+//
+// Highlighting is always an enhancement: `highlightCode` returns `null` until
+// the highlighter is ready (or when a language is not in the bundled subset),
+// and callers fall back to escaped plaintext. Nothing here can block or break
+// streaming Markdown.
+
+import type { createHighlighterCore } from 'shiki/core';
+
+/** Theme tuned for the ink code surface (`houston`: amber keywords, mint strings). */
+export const SHIKI_THEME = 'houston';
+
+type Highlighter = Awaited<ReturnType<typeof createHighlighterCore>>;
+
+// Explicit static import thunks keep Vite/Rollup code-splitting per language.
+const LANGUAGE_LOADERS = [
+  () => import('@shikijs/langs/typescript'),
+  () => import('@shikijs/langs/tsx'),
+  () => import('@shikijs/langs/javascript'),
+  () => import('@shikijs/langs/jsx'),
+  () => import('@shikijs/langs/json'),
+  () => import('@shikijs/langs/rust'),
+  () => import('@shikijs/langs/bash'),
+  () => import('@shikijs/langs/python'),
+  () => import('@shikijs/langs/markdown'),
+  () => import('@shikijs/langs/html'),
+  () => import('@shikijs/langs/css'),
+  () => import('@shikijs/langs/scss'),
+  () => import('@shikijs/langs/toml'),
+  () => import('@shikijs/langs/yaml'),
+  () => import('@shikijs/langs/sql'),
+  () => import('@shikijs/langs/go'),
+  () => import('@shikijs/langs/diff'),
+  () => import('@shikijs/langs/svelte'),
+] as const;
+
+/** Fenced languages rendered as plain escaped text without Shiki. */
+const PLAIN_LANGUAGES = new Set(['', 'text', 'txt', 'plain', 'plaintext', 'console', 'output']);
+
+let highlighter: Highlighter | null = null;
+let loading: Promise<boolean> | null = null;
+let failed = false;
+
+/** True once the lazy highlighter has loaded and can highlight synchronously. */
+export function isHighlighterReady(): boolean {
+  return highlighter !== null;
+}
+
+/** Load Shiki + the bundled language subset once. Never rejects. */
+export async function ensureHighlighter(): Promise<boolean> {
+  if (highlighter !== null) {
+    return true;
+  }
+  if (failed) {
+    return false;
+  }
+  if (loading === null) {
+    loading = (async () => {
+      try {
+        const [{ createHighlighterCore }, { createJavaScriptRegexEngine }, theme, ...langs] =
+          await Promise.all([
+            import('shiki/core'),
+            import('shiki/engine/javascript'),
+            import('@shikijs/themes/houston'),
+            ...LANGUAGE_LOADERS.map((load) => load()),
+          ]);
+        highlighter = await createHighlighterCore({
+          themes: [theme],
+          langs,
+          engine: createJavaScriptRegexEngine(),
+        });
+        return true;
+      } catch (error) {
+        failed = true;
+        // Highlighting is optional; plain escaped code remains usable.
+        console.warn(
+          'TruongCode: Shiki highlighter unavailable; code blocks stay plain text.',
+          error,
+        );
+        return false;
+      }
+    })();
+  }
+  return loading;
+}
+
+/**
+ * Normalize a fenced info string (`{.ts} title="x"` → `ts`) into a language id.
+ * Mirrors the TUI's fence parsing so the same fences highlight on both surfaces.
+ */
+export function normalizeLanguage(raw: string | null | undefined): string {
+  const first = (raw ?? '').trim().split(/\s+/)[0] ?? '';
+  return first.replace(/[{},.]/g, '').toLowerCase();
+}
+
+/** Whether a fenced language should always render as plain escaped text. */
+export function isPlainLanguage(rawLang: string | null | undefined): boolean {
+  return PLAIN_LANGUAGES.has(normalizeLanguage(rawLang));
+}
+
+/**
+ * Highlight `code` with Shiki. Returns the highlighted `<pre>` HTML, or `null`
+ * when the highlighter is still loading / the language is not bundled.
+ */
+export function highlightCode(code: string, rawLang: string): string | null {
+  if (highlighter === null) {
+    return null;
+  }
+  const lang = normalizeLanguage(rawLang);
+  if (PLAIN_LANGUAGES.has(lang)) {
+    return null;
+  }
+  try {
+    if (!highlighter.getLoadedLanguages().includes(lang)) {
+      return null;
+    }
+    return highlighter.codeToHtml(code, { lang, theme: SHIKI_THEME });
+  } catch (error) {
+    console.warn(`TruongCode: could not highlight \`${lang}\` code; using plain text.`, error);
+    return null;
+  }
+}

@@ -1,0 +1,103 @@
+// Presentation metadata for the permission modal.
+//
+// The Rust permission engine owns the request lifecycle and the final
+// allow/allow_always/deny decision. This module only pins the three choices,
+// their keyboard shortcuts and their human labels so the modal and the event
+// reducer agree on them.
+
+import type { PermissionAction, PermissionDecision } from '../contract';
+
+export type PermissionTone = 'primary' | 'secondary' | 'danger';
+
+export interface PermissionChoice {
+  decision: PermissionDecision;
+  label: string;
+  /** Single-key shortcut shown in the modal keycap. */
+  hint: string;
+  tone: PermissionTone;
+  description: string;
+}
+
+/** The only three answers the modal can send to `reply_permission`. */
+export const PERMISSION_CHOICES: readonly PermissionChoice[] = [
+  {
+    decision: 'allow',
+    label: 'Allow once',
+    hint: 'Y',
+    tone: 'primary',
+    description: 'Run this single action, then ask again next time.',
+  },
+  {
+    decision: 'allow_always',
+    label: 'Always allow',
+    hint: 'A',
+    tone: 'secondary',
+    description: 'Remember this action for this target in this project.',
+  },
+  {
+    decision: 'deny',
+    label: 'Deny',
+    hint: 'N',
+    tone: 'danger',
+    description: 'Block the action and tell the agent it was denied.',
+  },
+] as const;
+
+const DENY_CHOICE = PERMISSION_CHOICES[2] as PermissionChoice;
+
+/**
+ * Map a keyboard key to a permission choice: `y` → allow, `a` → allow_always,
+ * `n` or `Escape` → deny. Returns `null` for any other key.
+ */
+export function choiceForKey(key: string): PermissionChoice | null {
+  switch (key.length === 1 ? key.toLowerCase() : key) {
+    case 'y':
+      return PERMISSION_CHOICES[0] as PermissionChoice;
+    case 'a':
+      return PERMISSION_CHOICES[1] as PermissionChoice;
+    case 'n':
+    case 'Escape':
+    case 'Esc':
+      return DENY_CHOICE;
+    default:
+      return null;
+  }
+}
+
+/** Past-tense label used in the ledger notice once a request is resolved. */
+export function permissionDecisionLabel(decision: PermissionDecision): string {
+  switch (decision) {
+    case 'allow':
+      return 'Allowed once';
+    case 'allow_always':
+      return 'Always allowed';
+    case 'deny':
+      return 'Denied';
+  }
+}
+
+/** Human action label (`Edit`, `Shell`, `Web fetch`, …). */
+export function permissionActionLabel(action: PermissionAction): string {
+  switch (action) {
+    case 'read':
+      return 'Read';
+    case 'edit':
+      return 'Edit';
+    case 'glob':
+      return 'Glob';
+    case 'grep':
+      return 'Grep';
+    case 'shell':
+      return 'Shell';
+    case 'webfetch':
+      return 'Web fetch';
+    case 'subagent':
+      return 'Subagent';
+  }
+}
+
+/** Tone for a chosen answer (used for modal button styling). */
+export function permissionDecisionTone(decision: PermissionDecision): PermissionTone {
+  const match = PERMISSION_CHOICES.find((choice) => choice.decision === decision);
+  return match?.tone ?? 'secondary';
+}

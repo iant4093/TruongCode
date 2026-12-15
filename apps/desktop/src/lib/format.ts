@@ -1,0 +1,261 @@
+// Pure display formatting for the Copper Tide workbench.
+//
+// Nothing here holds state or talks to the runtime: the Rust host owns token
+// accounting, costs, durations and timestamps. These helpers only shape those
+// numbers into compact ledger labels so every surface (rail, header, turn
+// card, inspector) formats them the same way.
+
+import type { AgentMode } from '../contract';
+
+/** Coerce an unknown rejection / thrown value into a readable message. */
+export function describeError(reason: unknown): string {
+  if (reason instanceof Error) {
+    return reason.message.trim() || reason.name || 'Unexpected error';
+  }
+  if (typeof reason === 'string') {
+    return reason.trim() || 'Unexpected error';
+  }
+  if (reason === null || reason === undefined) {
+    return 'Unexpected error';
+  }
+  try {
+    const encoded = JSON.stringify(reason);
+    if (encoded && encoded !== '{}') {
+      return encoded;
+    }
+  } catch {
+    // fall through to String()
+  }
+  return String(reason);
+}
+
+function trimZero(value: string): string {
+  return value.replace(/\.0+$/, '');
+}
+
+/**
+ * Compact token count for the telemetry strip: `842`, `1.2k`, `12.3k`,
+ * `123k`, `1M`, `2.5M`.
+ */
+export function formatTokens(count: number): string {
+  const value = Number.isFinite(count) ? Math.max(0, count) : 0;
+  if (value < 1_000) {
+    return String(Math.round(value));
+  }
+  if (value < 1_000_000) {
+    const k = value / 1_000;
+    // Round half-up at one decimal for sub-100k values so 6,050 reads 6.1k.
+    return `${k >= 100 ? Math.round(k) : trimZero((Math.round(k * 10) / 10).toFixed(1))}k`;
+  }
+  const m = value / 1_000_000;
+  return `${m >= 100 ? Math.round(m) : trimZero(m.toFixed(1))}M`;
+}
+
+/** USD cost, ledger-precise below a dollar and rounded above it. */
+export function formatCost(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) {
+    return '$0.00';
+  }
+  if (usd < 0.0001) {
+    return '<$0.0001';
+  }
+  if (usd < 1) {
+    return `$${usd.toFixed(4)}`;
+  }
+  return `$${usd.toFixed(2)}`;
+}
+
+/** Human duration: `12ms`, `1.2s`, `1m 5s`. */
+export function formatDuration(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) {
+    return '—';
+  }
+  if (ms < 1_000) {
+    return `${Math.round(ms)}ms`;
+  }
+  if (ms < 60_000) {
+    return `${trimZero((ms / 1_000).toFixed(1))}s`;
+  }
+  const minutes = Math.floor(ms / 60_000);
+  const seconds = Math.round((ms % 60_000) / 1_000);
+  return seconds === 0 ? `${minutes}m` : `${minutes}m ${seconds}s`;
+}
+
+const MONTHS = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+] as const;
+
+/** Relative timestamp for the session rail: `just now`, `2m ago`, `Dec 12`. */
+export function formatRelativeTime(timestampMs: number, nowMs: number = Date.now()): string {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) {
+    return '—';
+  }
+  const delta = nowMs - timestampMs;
+  if (delta < 45_000) {
+    return 'just now';
+  }
+  if (delta < 3_600_000) {
+    return `${Math.max(1, Math.round(delta / 60_000))}m ago`;
+  }
+  if (delta < 86_400_000) {
+    return `${Math.floor(delta / 3_600_000)}h ago`;
+  }
+  if (delta < 7 * 86_400_000) {
+    return `${Math.floor(delta / 86_400_000)}d ago`;
+  }
+  const date = new Date(timestampMs);
+  const label = `${MONTHS[date.getMonth()] ?? ''} ${date.getDate()}`;
+  const sameYear = new Date(nowMs).getFullYear() === date.getFullYear();
+  return sameYear ? label : `${label}, ${date.getFullYear()}`;
+}
+
+/** Local 24-hour clock label (`14:02`) for turn headers. */
+export function formatClock(timestampMs: number | null | undefined): string {
+  if (timestampMs === null || timestampMs === undefined || !Number.isFinite(timestampMs)) {
+    return '';
+  }
+  const date = new Date(timestampMs);
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+}
+
+/** Model id without a provider namespace (`anthropic/claude-…` → `claude-…`). */
+export function shortModelName(modelId: string): string {
+  const trimmed = modelId.trim();
+  const slash = trimmed.lastIndexOf('/');
+  return slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+}
+
+/** Compact context-window label: `200k`, `1M`, `8k`. */
+export function formatContextWindow(tokens: number): string {
+  const value = Number.isFinite(tokens) ? Math.max(0, tokens) : 0;
+  if (value < 1_000) {
+    return String(Math.round(value));
+  }
+  if (value >= 1_000_000) {
+    return `${trimZero((value / 1_000_000).toFixed(1))}M`;
+  }
+  return `${Math.round(value / 1_000)}k`;
+}
+
+/** Pretty-print arbitrary tool arguments without ever throwing. */
+export function prettyJson(value: unknown): string {
+  if (value === undefined) {
+    return 'null';
+  }
+  try {
+    return JSON.stringify(value, null, 2) ?? 'null';
+  } catch {
+    return String(value);
+  }
+}
+
+/** Collapse whitespace and clip a long single-line label. */
+export function truncate(text: string, max: number): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= max) {
+    return clean;
+  }
+  return `${clean.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+}
+
+function argString(args: unknown, key: string): string | null {
+  if (args === null || typeof args !== 'object') {
+    return null;
+  }
+  const value = (args as Record<string, unknown>)[key];
+  return typeof value === 'string' ? value : null;
+}
+
+/**
+ * One-line argument summary for the timeline strip and inspector subtitle.
+ * Purely presentational: the full JSON stays available in the inspector.
+ */
+export function summarizeToolCall(name: string, args: unknown): string {
+  const tool = name.toLowerCase();
+  const path = argString(args, 'path') ?? argString(args, 'file_path') ?? argString(args, 'filePath');
+  switch (tool) {
+    case 'read':
+    case 'edit':
+    case 'write':
+      return path ? truncate(path, 84) : '';
+    case 'bash':
+    case 'shell': {
+      const command = argString(args, 'command');
+      return command ? truncate(command, 96) : '';
+    }
+    case 'glob':
+    case 'grep': {
+      const pattern = argString(args, 'pattern') ?? '';
+      const where = argString(args, 'path');
+      return truncate(where ? `${pattern} · ${where}` : pattern, 84);
+    }
+    case 'list':
+      return path ? truncate(path, 84) : '.';
+    case 'webfetch':
+      return truncate(argString(args, 'url') ?? '', 96);
+    case 'todowrite': {
+      const todos =
+        args !== null && typeof args === 'object'
+          ? (args as Record<string, unknown>).todos
+          : undefined;
+      return Array.isArray(todos)
+        ? `${todos.length} ${todos.length === 1 ? 'task' : 'tasks'}`
+        : '';
+    }
+    case 'apply_patch': {
+      const patch = argString(args, 'patch') ?? '';
+      const files = [...patch.matchAll(/^\+\+\+ (?:b\/)?(.+)$/gm)]
+        .map((match) => match[1].trim())
+        .filter((file) => file.length > 0 && file !== '/dev/null');
+      if (files.length === 0) {
+        return 'patch';
+      }
+      return truncate(
+        files.length > 1 ? `${files[0]} +${files.length - 1} more` : files[0],
+        84,
+      );
+    }
+    case 'subagent': {
+      const prompt = argString(args, 'prompt');
+      return prompt ? truncate(prompt, 72) : '';
+    }
+    default: {
+      if (args !== null && typeof args === 'object') {
+        for (const value of Object.values(args as Record<string, unknown>)) {
+          if (typeof value === 'string' && value.trim().length > 0) {
+            return truncate(value, 84);
+          }
+        }
+      }
+      return '';
+    }
+  }
+}
+
+/** `1 step` / `2 steps`. */
+export function pluralize(count: number, singular: string, plural?: string): string {
+  return `${count} ${count === 1 ? singular : (plural ?? `${singular}s`)}`;
+}
+
+/** Display label for an agent mode. Explore is only ever shown read-only. */
+export function modeLabel(mode: AgentMode): string {
+  switch (mode) {
+    case 'build':
+      return 'Build';
+    case 'plan':
+      return 'Plan';
+    case 'explore':
+      return 'Explore';
+  }
+}

@@ -1,0 +1,928 @@
+// Workbench state reducer for the Copper Tide desktop UI.
+//
+// Rust owns the agent loop, permissions, sessions, snapshots and token
+// accounting. This module is a pure *projection*: it folds `AgentEvent`s into
+// ledger view models for live streaming and rebuilds the same models from
+// `bootstrap` / `load_session` snapshots so the UI can always resync.
+//
+// Design rules:
+//  * Every state transition returns a new object (Svelte 5 `$state` friendly).
+//  * Events are routed by session id. Stale events from a previous turn or a
+//    subagent child session never leak into the visible transcript.
+//  * `turn_finished` clears optimistic streaming state; the host then calls
+//    `bootstrap()` and applies the snapshot. Per-turn stop notices and live-only
+//    tool diffs/durations are carried across that resync (the frozen
+//    `tool_result` message part does not persist a diff).
+//  * No business logic lives here: no permission decisions, no accounting, no
+//    session persistence. The reducer only mirrors what Rust reported.
+
+import type {
+  AgentEvent,
+  AgentMode,
+  LspDiagnostic,
+  ModelDto,
+  PermissionRequest,
+  SessionDetail,
+  SessionDto,
+  TodoItem,
+  WorkspaceSnapshot,
+} from '../contract';
+import {
+  addUsage,
+  buildTurnsFromMessages,
+  collectToolExtras,
+  createTurn,
+  turnHasTool,
+  turnStopNotice,
+  type LedgerBlock,
+  type NoticeKind,
+  type NoticeView,
+  type ToolStepView,
+  type TurnView,
+} from './ledger';
+import { permissionActionLabel, permissionDecisionLabel } from './permission';
+import { sessionTitle, sortSessionsNewestFirst, upsertSession } from './sessions';
+
+/** Everything the workbench renders for the active workspace. */
+export interface WorkbenchState {
+  workspacePath: string;
+  modelId: string;
+  mode: AgentMode;
+  busy: boolean;
+  cancelling: boolean;
+  activeSessionId: string | null;
+  activeSession: SessionDto | null;
+  sessions: SessionDto[];
+  models: ModelDto[];
+  warnings: string[];
+  turns: TurnView[];
+  todos: TodoItem[];
+  diagnostics: Record<string, LspDiagnostic[]>;
+  /** FIFO queue of permission requests; the head is the open modal. */
+  permissions: PermissionRequest[];
+  /** Dismissible inline banners at the top of the ledger. */
+  alerts: NoticeView[];
+  /** Inline ledger notices not attached to a turn (command rejections, …). */
+  ledgerNotices: NoticeView[];
+  selectedToolCallId: string | null;
+  /** Screen-reader status announcement for the last meaningful transition. */
+  announcement: string;
+  /** Turn currently receiving deltas (optimistic send or live events). */
+  streamingTurnId: string | null;
+  /** Monotonic id source for notices / live turns. */
+  counter: number;
+}
+
+export function initialState(): WorkbenchState {
+  return {
+    workspacePath: '',
+    modelId: '',
+    mode: 'build',
+    busy: false,
+    cancelling: false,
+    activeSessionId: null,
+    activeSession: null,
+    sessions: [],
+    models: [],
+    warnings: [],
+    turns: [],
+    todos: [],
+    diagnostics: {},
+    permissions: [],
+    alerts: [],
+    ledgerNotices: [],
+    selectedToolCallId: null,
+    announcement: '',
+    streamingTurnId: null,
+    counter: 0,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Small immutable helpers
+// ---------------------------------------------------------------------------
+
+function nextId(state: WorkbenchState, prefix: string): { id: string; counter: number } {
+  const counter = state.counter + 1;
+  return { id: `${prefix}-${counter}`, counter };
+}
+
+function updateTurn(
+  state: WorkbenchState,
+  turnId: string,
+  update: (turn: TurnView) => TurnView,
+): WorkbenchState {
+  const index = state.turns.findIndex((turn) => turn.id === turnId);
+  if (index < 0) {
+    return state;
+  }
+  const turns = state.turns.slice();
+  turns[index] = update(turns[index]);
+  return { ...state, turns };
+}
+
+/** The turn that inline notices/errors should attach to. */
+function activeTurnId(state: WorkbenchState): string | null {
+  if (state.streamingTurnId !== null) {
+    const streaming = state.turns.find((turn) => turn.id === state.streamingTurnId);
+    if (streaming) {
+      return streaming.id;
+    }
+  }
+  return state.turns.length > 0 ? state.turns[state.turns.length - 1].id : null;
+}
+
+/** Whether streaming events may open/extend a turn (guards late events). */
+function acceptsStreamingEvents(state: WorkbenchState): boolean {
+  if (state.busy || state.streamingTurnId !== null) {
+    return true;
+  }
+  if (state.turns.length === 0) {
+    return true;
+  }
+  return state.turns[state.turns.length - 1].status === 'streaming';
+}
+
+/** Session-scoped events only apply to the visible session. */
+function sessionMatches(state: WorkbenchState, sessionId: string): boolean {
+  if (state.activeSessionId !== null) {
+    return state.activeSessionId === sessionId;
+  }
+  return state.busy || state.streamingTurnId !== null || state.turns.length === 0;
+}
+
+function ensureStreamingTurn(
+  state: WorkbenchState,
+  now: number,
+): { state: WorkbenchState; turnId: string } {
+  if (state.streamingTurnId !== null) {
+    const existing = state.turns.find((turn) => turn.id === state.streamingTurnId);
+    if (existing) {
+      if (existing.status !== 'streaming') {
+        return {
+          state: updateTurn(state, existing.id, (turn) => ({ ...turn, status: 'streaming' })),
+          turnId: existing.id,
+        };
+      }
+      return { state, turnId: existing.id };
+    }
+  }
+  const last = state.turns[state.turns.length - 1];
+  if (last && last.status === 'streaming') {
+    return { state: { ...state, streamingTurnId: last.id }, turnId: last.id };
+  }
+  const counter = state.counter + 1;
+  const turnId = `live-${counter}`;
+  const turn = createTurn(turnId, null, now);
+  return {
+    state: {
+      ...state,
+      counter,
+      turns: [...state.turns, turn],
+      streamingTurnId: turnId,
+      busy: true,
+      cancelling: false,
+    },
+    turnId,
+  };
+}
+
+/** Append text/reasoning deltas to the trailing block of the same kind/message. */
+function appendDelta(
+  turn: TurnView,
+  kind: 'text' | 'reasoning',
+  messageId: string,
+  delta: string,
+): TurnView {
+  const last = turn.blocks[turn.blocks.length - 1];
+  if (last && last.kind === kind && last.messageId === messageId) {
+    const blocks = turn.blocks.slice();
+    blocks[blocks.length - 1] = { ...last, text: last.text + delta };
+    return { ...turn, blocks };
+  }
+  const seq = turn.sequence;
+  const block: LedgerBlock =
+    kind === 'text'
+      ? {
+          kind: 'text',
+          id: `${messageId}:text:${seq}`,
+          seq,
+          messageId,
+          text: delta,
+        }
+      : {
+          kind: 'reasoning',
+          id: `${messageId}:reasoning:${seq}`,
+          seq,
+          messageId,
+          text: delta,
+        };
+  return {
+    ...turn,
+    blocks: [...turn.blocks, block],
+    sequence: seq + 1,
+  };
+}
+
+function updateToolByCallId(
+  state: WorkbenchState,
+  callId: string,
+  update: (tool: ToolStepView) => ToolStepView,
+): WorkbenchState {
+  for (let turnIndex = state.turns.length - 1; turnIndex >= 0; turnIndex -= 1) {
+    const turn = state.turns[turnIndex];
+    const toolIndex = turn.tools.findIndex((tool) => tool.callId === callId);
+    if (toolIndex < 0) {
+      continue;
+    }
+    const tools = turn.tools.slice();
+    tools[toolIndex] = update(tools[toolIndex]);
+    const turns = state.turns.slice();
+    turns[turnIndex] = { ...turn, tools };
+    return { ...state, turns };
+  }
+  return state;
+}
+
+function startToolCall(
+  turn: TurnView,
+  event: Extract<AgentEvent, { type: 'tool_call_started' }>,
+  now: number,
+): TurnView {
+  const existingIndex = turn.tools.findIndex((tool) => tool.callId === event.call_id);
+  if (existingIndex >= 0) {
+    const existing = turn.tools[existingIndex];
+    const tools = turn.tools.slice();
+    tools[existingIndex] = {
+      ...existing,
+      messageId: event.message_id,
+      name: event.name,
+      arguments: event.arguments ?? null,
+      argumentsText: prettyJsonArguments(event.arguments),
+      startedAt: existing.startedAt ?? now,
+    };
+    return { ...turn, tools };
+  }
+  const seq = turn.sequence;
+  const tool: ToolStepView = {
+    callId: event.call_id,
+    messageId: event.message_id,
+    name: event.name,
+    arguments: event.arguments ?? null,
+    argumentsText: prettyJsonArguments(event.arguments),
+    status: 'running',
+    progress: '',
+    output: '',
+    isError: false,
+    truncated: false,
+    diff: null,
+    durationMs: null,
+    startedAt: now,
+    finishedAt: null,
+    seq,
+  };
+  return { ...turn, sequence: seq + 1, tools: [...turn.tools, tool] };
+}
+
+function prettyJsonArguments(value: unknown): string {
+  try {
+    return JSON.stringify(value, null, 2) ?? 'null';
+  } catch {
+    return 'null';
+  }
+}
+
+function completeToolCall(
+  turn: TurnView,
+  event: Extract<AgentEvent, { type: 'tool_call_completed' }>,
+  now: number,
+): TurnView {
+  const index = turn.tools.findIndex((tool) => tool.callId === event.call_id);
+  const previous = index >= 0 ? turn.tools[index] : null;
+  const seq = previous ? previous.seq : turn.sequence;
+  const completed: ToolStepView = {
+    callId: event.call_id,
+    messageId: event.message_id ?? previous?.messageId ?? null,
+    name: event.name || previous?.name || 'tool',
+    arguments: previous?.arguments ?? null,
+    argumentsText: previous?.argumentsText ?? 'null',
+    status: event.is_error ? 'error' : 'completed',
+    progress: '',
+    output: event.output,
+    isError: event.is_error,
+    truncated: event.truncated,
+    diff: event.diff ?? previous?.diff ?? null,
+    durationMs:
+      previous?.startedAt !== null && previous?.startedAt !== undefined
+        ? Math.max(0, now - previous.startedAt)
+        : (previous?.durationMs ?? null),
+    startedAt: previous?.startedAt ?? null,
+    finishedAt: now,
+    seq,
+  };
+  const tools = previous
+    ? [...turn.tools.slice(0, index), completed, ...turn.tools.slice(index + 1)]
+    : [...turn.tools, completed];
+  return {
+    ...turn,
+    tools,
+    sequence: previous ? turn.sequence : turn.sequence + 1,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Notices / alerts
+// ---------------------------------------------------------------------------
+
+/** Append one inline notice (to a turn when known, otherwise to the ledger). */
+export function addNotice(
+  state: WorkbenchState,
+  turnId: string | null,
+  kind: NoticeKind,
+  text: string,
+  options: { alert?: boolean } = {},
+): WorkbenchState {
+  const { id, counter } = nextId(state, 'notice');
+  const notice: NoticeView = { id, kind, text };
+  let next: WorkbenchState = { ...state, counter };
+  if (turnId) {
+    next = updateTurn(next, turnId, (turn) => ({
+      ...turn,
+      notices: [...turn.notices, notice],
+    }));
+  } else {
+    next = { ...next, ledgerNotices: [...next.ledgerNotices, notice] };
+  }
+  if (options.alert) {
+    next = { ...next, alerts: [...next.alerts, { ...notice, id: `${id}-alert` }] };
+  }
+  return next;
+}
+
+/** Add a dismissible top-of-ledger banner. */
+export function pushAlert(state: WorkbenchState, kind: NoticeKind, text: string): WorkbenchState {
+  const { id, counter } = nextId(state, 'alert');
+  return {
+    ...state,
+    counter,
+    alerts: [...state.alerts, { id, kind, text }],
+  };
+}
+
+/** Add an inline ledger notice (not tied to a turn). */
+export function pushLedgerNotice(
+  state: WorkbenchState,
+  kind: NoticeKind,
+  text: string,
+): WorkbenchState {
+  const { id, counter } = nextId(state, 'ledger');
+  return {
+    ...state,
+    counter,
+    ledgerNotices: [...state.ledgerNotices, { id, kind, text }],
+  };
+}
+
+export function dismissAlert(state: WorkbenchState, id: string): WorkbenchState {
+  const alerts = state.alerts.filter((alert) => alert.id !== id);
+  return alerts.length === state.alerts.length ? state : { ...state, alerts };
+}
+
+export function dismissLedgerNotice(state: WorkbenchState, id: string): WorkbenchState {
+  const ledgerNotices = state.ledgerNotices.filter((notice) => notice.id !== id);
+  return ledgerNotices.length === state.ledgerNotices.length
+    ? state
+    : { ...state, ledgerNotices };
+}
+
+/** Drop one queued permission request (used when the runtime says it is stale). */
+export function dismissPermission(state: WorkbenchState, requestId: string): WorkbenchState {
+  const permissions = state.permissions.filter((request) => request.id !== requestId);
+  return permissions.length === state.permissions.length ? state : { ...state, permissions };
+}
+
+/**
+ * Render a command rejection in both places the card requires: an accessible
+ * banner above the ledger and an inline ledger notice.
+ */
+export function commandFailed(state: WorkbenchState, message: string): WorkbenchState {
+  const withAlert = pushAlert(state, 'error', message);
+  return addNotice(withAlert, null, 'error', message);
+}
+
+export function setCancelling(state: WorkbenchState, cancelling: boolean): WorkbenchState {
+  return state.cancelling === cancelling ? state : { ...state, cancelling };
+}
+
+export function selectTool(state: WorkbenchState, callId: string | null): WorkbenchState {
+  if (state.selectedToolCallId === callId) {
+    return state;
+  }
+  return { ...state, selectedToolCallId: callId };
+}
+
+/** Apply the effective mode returned by `switch_mode` to the visible state. */
+export function setMode(state: WorkbenchState, mode: AgentMode): WorkbenchState {
+  const activeSession =
+    state.activeSession && state.activeSession.id === state.activeSessionId
+      ? { ...state.activeSession, mode }
+      : state.activeSession;
+  const sessions = state.sessions.map((session) =>
+    session.id === state.activeSessionId ? { ...session, mode } : session,
+  );
+  return { ...state, mode, activeSession, sessions, announcement: `Mode set to ${mode}.` };
+}
+
+// ---------------------------------------------------------------------------
+// Optimistic send + command transitions
+// ---------------------------------------------------------------------------
+
+/**
+ * Add an optimistic request card before `send_prompt` resolves. The runtime
+ * persists the real user message; the first streaming event attaches to this
+ * turn and a post-turn `bootstrap` replaces it with the stored transcript.
+ */
+export function beginOptimisticTurn(
+  state: WorkbenchState,
+  prompt: string,
+  now: number = Date.now(),
+): WorkbenchState {
+  const counter = state.counter + 1;
+  const id = `optimistic-${counter}`;
+  const turn = createTurn(id, { id: null, text: prompt, createdAt: now }, now);
+  return {
+    ...state,
+    counter,
+    busy: true,
+    cancelling: false,
+    streamingTurnId: id,
+    turns: [...state.turns, turn],
+  };
+}
+
+/** Undo an optimistic turn when `send_prompt` rejects before starting. */
+export function rollbackOptimisticTurn(state: WorkbenchState, turnId: string): WorkbenchState {
+  const turns = state.turns.filter((turn) => turn.id !== turnId);
+  return {
+    ...state,
+    turns,
+    busy: false,
+    cancelling: false,
+    streamingTurnId: state.streamingTurnId === turnId ? null : state.streamingTurnId,
+  };
+}
+
+/**
+ * Adopt the session returned by `send_prompt` when no session was active yet.
+ * Never overrides a session the user has already switched to.
+ */
+export function adoptSentSession(
+  state: WorkbenchState,
+  sessionId: string,
+  now: number = Date.now(),
+): WorkbenchState {
+  if (state.activeSessionId !== null) {
+    return state;
+  }
+  const existing = state.sessions.find((session) => session.id === sessionId) ?? null;
+  const created_at = existing?.created_at ?? now;
+  const activeSession: SessionDto = existing ?? {
+    id: sessionId,
+    parent_id: null,
+    title: '',
+    mode: state.mode,
+    model_id: state.modelId,
+    created_at,
+    updated_at: now,
+  };
+  return {
+    ...state,
+    activeSessionId: sessionId,
+    activeSession,
+    sessions: upsertSession(state.sessions, activeSession),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot / session-detail hydration
+// ---------------------------------------------------------------------------
+
+export interface SnapshotOptions {
+  /** Drop session-scoped extras (used when switching workspace/session). */
+  fresh?: boolean;
+}
+
+/**
+ * Hydrate from `bootstrap` / `set_model` / `open_workspace`.
+ *
+ * For a same-session resync (`fresh` false) this carries over:
+ *  * inline notices + stop status for turns that already finished,
+ *  * todo list and diagnostics (not part of `WorkspaceSnapshot`),
+ *  * banner/ledger notices,
+ *  * live-only tool diff text + measured duration (merged by call id).
+ */
+export function stateFromSnapshot(
+  snapshot: WorkspaceSnapshot,
+  previous?: WorkbenchState,
+  options: SnapshotOptions = {},
+): WorkbenchState {
+  const fresh = options.fresh === true || previous === undefined;
+  const previousTools = previous && !fresh ? collectToolExtras(previous.turns) : undefined;
+  let turns = buildTurnsFromMessages(snapshot.messages, previousTools);
+
+  if (previous && !fresh) {
+    turns = turns.map((turn, index) => {
+      const old = previous.turns[index];
+      if (!old || old.status === 'streaming') {
+        return turn;
+      }
+      return {
+        ...turn,
+        status: old.status,
+        notices: old.notices,
+        finishedAt: old.finishedAt,
+      };
+    });
+  }
+
+  let streamingTurnId: string | null = null;
+  if (snapshot.busy && turns.length > 0) {
+    const lastIndex = turns.length - 1;
+    const previousTurn = previous && !fresh ? previous.turns[lastIndex] : undefined;
+    const wasStreaming = !previous || fresh || previousTurn?.status === 'streaming';
+    if (wasStreaming) {
+      if (turns[lastIndex].status !== 'streaming') {
+        turns = [
+          ...turns.slice(0, lastIndex),
+          { ...turns[lastIndex], status: 'streaming' },
+        ];
+      }
+      streamingTurnId = turns[lastIndex].id;
+    }
+  }
+
+  const sessions = sortSessionsNewestFirst(snapshot.sessions);
+  const activeSession = snapshot.session
+    ? (sessions.find((session) => session.id === snapshot.session?.id) ?? snapshot.session)
+    : null;
+  const base = previous ?? initialState();
+
+  return {
+    workspacePath: snapshot.workspace_path,
+    modelId: snapshot.model_id,
+    mode: snapshot.mode,
+    busy: snapshot.busy,
+    cancelling: false,
+    activeSessionId: snapshot.session?.id ?? null,
+    activeSession,
+    sessions,
+    models: snapshot.models,
+    warnings: snapshot.warnings,
+    turns,
+    todos: fresh ? [] : base.todos,
+    diagnostics: fresh ? {} : base.diagnostics,
+    permissions: [],
+    alerts: fresh ? [] : base.alerts,
+    ledgerNotices: fresh ? [] : base.ledgerNotices,
+    selectedToolCallId:
+      !fresh && previous && turnHasTool(turns, previous.selectedToolCallId)
+        ? previous.selectedToolCallId
+        : null,
+    announcement: fresh ? '' : base.announcement,
+    streamingTurnId,
+    counter: base.counter,
+  };
+}
+
+/**
+ * Hydrate from `load_session` / `new_session`: replaces the transcript,
+ * session, effective mode and model, and closes every overlay/selection.
+ */
+export function stateFromSessionDetail(
+  state: WorkbenchState,
+  detail: SessionDetail,
+): WorkbenchState {
+  const session = detail.session;
+  return {
+    ...state,
+    activeSessionId: session.id,
+    activeSession: session,
+    sessions: upsertSession(state.sessions, session),
+    mode: detail.mode,
+    modelId: detail.model_id,
+    busy: false,
+    cancelling: false,
+    turns: buildTurnsFromMessages(detail.messages),
+    todos: [],
+    diagnostics: {},
+    permissions: [],
+    alerts: [],
+    ledgerNotices: [],
+    selectedToolCallId: null,
+    streamingTurnId: null,
+    announcement: `Loaded ${sessionTitle(session)}.`,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// `AgentEvent` reducer
+// ---------------------------------------------------------------------------
+
+function applySessionCreated(
+  state: WorkbenchState,
+  event: Extract<AgentEvent, { type: 'session_created' }>,
+): WorkbenchState {
+  const session: SessionDto = {
+    id: event.session_id,
+    parent_id: event.parent_id,
+    title: event.title,
+    mode: event.mode,
+    model_id: event.model_id,
+    created_at: event.created_at,
+    updated_at: event.created_at,
+  };
+  const sessions = upsertSession(state.sessions, session);
+  // Child sessions (subagent Explore runs) are listed under their parent but
+  // never become the visible session.
+  const isTopLevel = event.parent_id === null;
+  const shouldAdopt =
+    isTopLevel && (state.activeSessionId === null || state.activeSessionId === event.session_id);
+  if (!shouldAdopt) {
+    return { ...state, sessions };
+  }
+  return {
+    ...state,
+    sessions,
+    activeSessionId: event.session_id,
+    activeSession: session,
+    mode: event.mode,
+    modelId: event.model_id,
+  };
+}
+
+function applySessionUpdated(
+  state: WorkbenchState,
+  event: Extract<AgentEvent, { type: 'session_updated' }>,
+): WorkbenchState {
+  const title = event.title?.trim();
+  let next = state;
+  const existing = state.sessions.find((session) => session.id === event.session_id);
+  if (existing) {
+    const updated: SessionDto = {
+      ...existing,
+      updated_at: event.updated_at,
+      ...(title ? { title } : {}),
+    };
+    next = {
+      ...next,
+      sessions: sortSessionsNewestFirst(
+        next.sessions.map((session) => (session.id === event.session_id ? updated : session)),
+      ),
+    };
+    if (next.activeSession?.id === event.session_id) {
+      next = { ...next, activeSession: updated };
+    }
+  } else if (state.activeSession?.id === event.session_id) {
+    next = {
+      ...next,
+      activeSession: {
+        ...state.activeSession,
+        updated_at: event.updated_at,
+        ...(title ? { title } : {}),
+      },
+    };
+  }
+  return next;
+}
+
+function enqueuePermission(state: WorkbenchState, request: PermissionRequest): WorkbenchState {
+  if (state.permissions.some((queued) => queued.id === request.id)) {
+    return state;
+  }
+  return {
+    ...state,
+    permissions: [...state.permissions, request],
+    announcement: `Permission requested: ${permissionActionLabel(request.action)} ${request.target}`,
+  };
+}
+
+function resolvePermission(
+  state: WorkbenchState,
+  event: Extract<AgentEvent, { type: 'permission_resolved' }>,
+): WorkbenchState {
+  const request = state.permissions.find((queued) => queued.id === event.request_id) ?? null;
+  const permissions = state.permissions.filter((queued) => queued.id !== event.request_id);
+  let next: WorkbenchState = { ...state, permissions };
+  const label = permissionDecisionLabel(event.decision);
+  if (request) {
+    const text = `${label} — ${permissionActionLabel(request.action)} · ${request.target}`;
+    next = addNotice(next, activeTurnId(next), event.decision === 'deny' ? 'warning' : 'info', text);
+  }
+  return { ...next, announcement: `Permission ${label.toLowerCase()}.` };
+}
+
+function applyErrorEvent(
+  state: WorkbenchState,
+  event: Extract<AgentEvent, { type: 'error' }>,
+): WorkbenchState {
+  if (event.session_id !== null && !sessionMatches(state, event.session_id)) {
+    return state;
+  }
+  let next = state;
+  if (event.session_id !== null && next.activeSessionId === null) {
+    next = { ...next, activeSessionId: event.session_id };
+  }
+  const kind: NoticeKind = event.fatal ? 'error' : 'warning';
+  next = addNotice(next, activeTurnId(next), kind, event.message, { alert: event.fatal });
+  return {
+    ...next,
+    announcement: `${event.fatal ? 'Error' : 'Warning'}: ${event.message}`,
+  };
+}
+
+function applyTurnFinished(
+  state: WorkbenchState,
+  event: Extract<AgentEvent, { type: 'turn_finished' }>,
+  now: number,
+): WorkbenchState {
+  const turnId = activeTurnId(state);
+  const notice = turnStopNotice(event.reason, event.steps);
+  let next: WorkbenchState = {
+    ...state,
+    busy: false,
+    cancelling: false,
+    streamingTurnId: null,
+    // A finished turn can no longer wait on a permission prompt; the engine
+    // publishes `permission_resolved` before `turn_finished`, so anything left
+    // is stale.
+    permissions: [],
+  };
+  if (turnId) {
+    next = updateTurn(next, turnId, (turn) => ({
+      ...turn,
+      status: event.reason,
+      steps: Math.max(turn.steps, event.steps),
+      finishedAt: now,
+    }));
+    next = addNotice(next, turnId, notice.kind, notice.text);
+  } else {
+    next = pushLedgerNotice(next, notice.kind, notice.text);
+  }
+  return { ...next, announcement: notice.text };
+}
+
+/**
+ * Fold one `agent-event` payload into the workbench state.
+ *
+ * `now` is injectable so tool durations and stop timestamps are deterministic
+ * in tests.
+ */
+export function applyAgentEvent(
+  state: WorkbenchState,
+  event: AgentEvent,
+  now: number = Date.now(),
+): WorkbenchState {
+  switch (event.type) {
+    case 'session_created':
+      return applySessionCreated(state, event);
+    case 'session_updated':
+      return applySessionUpdated(state, event);
+    case 'permission_requested':
+      return enqueuePermission(state, event.request);
+    case 'permission_resolved':
+      return resolvePermission(state, event);
+    case 'error':
+      return applyErrorEvent(state, event);
+    default:
+      break;
+  }
+
+  const sessionId = event.session_id;
+  if (!sessionMatches(state, sessionId)) {
+    return state;
+  }
+  const scoped: WorkbenchState =
+    state.activeSessionId === null ? { ...state, activeSessionId: sessionId } : state;
+
+  switch (event.type) {
+    case 'text_delta':
+    case 'reasoning_delta': {
+      if (!acceptsStreamingEvents(scoped)) {
+        return scoped;
+      }
+      const ensured = ensureStreamingTurn(scoped, now);
+      const kind = event.type === 'text_delta' ? 'text' : 'reasoning';
+      return updateTurn(ensured.state, ensured.turnId, (turn) =>
+        appendDelta(turn, kind, event.message_id, event.delta),
+      );
+    }
+    case 'tool_call_started': {
+      if (!acceptsStreamingEvents(scoped)) {
+        return scoped;
+      }
+      const ensured = ensureStreamingTurn(scoped, now);
+      return updateTurn(ensured.state, ensured.turnId, (turn) =>
+        startToolCall(turn, event, now),
+      );
+    }
+    case 'tool_call_progress':
+      return updateToolByCallId(scoped, event.call_id, (tool) =>
+        tool.status === 'running' ? { ...tool, progress: tool.progress + event.delta } : tool,
+      );
+    case 'tool_call_completed': {
+      if (!acceptsStreamingEvents(scoped)) {
+        return scoped;
+      }
+      const ensured = ensureStreamingTurn(scoped, now);
+      return updateTurn(ensured.state, ensured.turnId, (turn) =>
+        completeToolCall(turn, event, now),
+      );
+    }
+    case 'diagnostics_updated':
+      return {
+        ...scoped,
+        diagnostics: { ...scoped.diagnostics, [event.path]: event.diagnostics },
+      };
+    case 'context_compacted': {
+      if (!acceptsStreamingEvents(scoped)) {
+        return scoped;
+      }
+      const ensured = ensureStreamingTurn(scoped, now);
+      return updateTurn(ensured.state, ensured.turnId, (turn) => {
+        const seq = turn.sequence;
+        return {
+          ...turn,
+          sequence: seq + 1,
+          blocks: [
+            ...turn.blocks,
+            { kind: 'compaction', id: `compaction-${seq}`, seq, summary: event.summary },
+          ],
+        };
+      });
+    }
+    case 'todo_list_updated':
+      return { ...scoped, todos: event.todos };
+    case 'step_finished': {
+      if (!acceptsStreamingEvents(scoped)) {
+        return scoped;
+      }
+      const ensured = ensureStreamingTurn(scoped, now);
+      return updateTurn(ensured.state, ensured.turnId, (turn) => ({
+        ...turn,
+        steps: Math.max(turn.steps, event.step),
+        usage: addUsage(turn.usage, event.usage, event.cost_usd),
+      }));
+    }
+    case 'turn_finished':
+      return applyTurnFinished(scoped, event, now);
+    default:
+      return scoped;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Derived labels
+// ---------------------------------------------------------------------------
+
+/** Short status line for the header / composer while a turn is running. */
+export function streamingLabel(state: WorkbenchState): string {
+  if (!state.busy) {
+    return '';
+  }
+  const turn =
+    (state.streamingTurnId !== null
+      ? state.turns.find((entry) => entry.id === state.streamingTurnId)
+      : undefined) ?? state.turns[state.turns.length - 1];
+  if (!turn) {
+    return 'Starting turn…';
+  }
+  if (state.cancelling) {
+    return 'Stopping…';
+  }
+  const running = [...turn.tools].reverse().find((tool) => tool.status === 'running');
+  if (running) {
+    return `Running ${running.name}…`;
+  }
+  const last = turn.blocks[turn.blocks.length - 1];
+  if (last && last.kind === 'reasoning') {
+    return 'Thinking…';
+  }
+  if (last && last.kind === 'text') {
+    return 'Responding…';
+  }
+  return 'Waiting for the first token…';
+}
+
+/** Whether a selected tool still exists in the transcript. */
+export function selectedTool(state: WorkbenchState): ToolStepView | null {
+  if (!state.selectedToolCallId) {
+    return null;
+  }
+  for (const turn of state.turns) {
+    const tool = turn.tools.find((entry) => entry.callId === state.selectedToolCallId);
+    if (tool) {
+      return tool;
+    }
+  }
+  return null;
+}
