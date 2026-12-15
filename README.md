@@ -95,7 +95,7 @@ The desktop studio in the shared **Codex Dark** theme — neutral-gray surfaces,
 - Modes: Build, Plan (read-only), Explore (read-only subagent); runtime mode switching
 - Built-in read-only `subagent` tool running a cheap Explore child session with inherited cancellation and summary-only return
 - Auto-compaction at 0.80 context usage and explicit `compact_now`; todo list survives compaction
-- Non-blocking async session titling using the cheap explore model, with a reasoning-model-safe 1024-token title budget and a 60-character prompt fallback
+- Non-blocking async session titling using the cheap explore model, with a reasoning-model-safe 2048-token title budget, a 30-second detached timeout and a 60-character prompt fallback
 
 **Built-in tools (11)**
 

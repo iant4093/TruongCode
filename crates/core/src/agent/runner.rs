@@ -269,9 +269,9 @@ pub struct AgentRunnerConfig {
     /// [`AgentRunner::compact_now`] for explicit compaction.
     pub compaction_threshold: f64,
     /// Timeout for one detached title-generation provider call. Defaults to
-    /// [`DEFAULT_TITLE_TIMEOUT`] (10 seconds); when the cheap model does not
-    /// answer in time the title falls back to the first 60 characters of the
-    /// first user prompt.
+    /// [`DEFAULT_TITLE_TIMEOUT`] (30 seconds); the call is detached, and when
+    /// the cheap model does not answer in time the title falls back to the
+    /// first 60 characters of the first user prompt.
     pub title_timeout: Duration,
     /// Optional cheap explore provider/model wiring.
     ///

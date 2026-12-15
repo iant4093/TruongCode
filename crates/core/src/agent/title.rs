@@ -43,7 +43,12 @@ pub const TITLE_MAX_CHARS: usize = 80;
 pub const TITLE_FALLBACK_CHARS: usize = 60;
 
 /// Default timeout for one title generation provider call.
-pub const DEFAULT_TITLE_TIMEOUT: Duration = Duration::from_secs(10);
+///
+/// The call is detached and never blocks the turn; 30 seconds leaves slow
+/// reasoning models (Muse Ember 1.1 can spend several seconds thinking about
+/// the title) room to finish instead of permanently falling back to the first
+/// prompt characters.
+pub const DEFAULT_TITLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Title used when the first user prompt has no visible text.
 pub const UNTITLED_FALLBACK_TITLE: &str = "Untitled session";
@@ -55,13 +60,13 @@ const TITLE_INPUT_MAX_CHARS: usize = 2_000;
 /// `max_output`).
 ///
 /// Reasoning models spend tokens thinking before they emit visible text
-/// (Muse Ember 1.1 burns roughly 500 reasoning tokens on this prompt), so a
+/// (Muse Ember 1.1 can burn 300–1,000+ reasoning tokens on this prompt), so a
 /// small budget like 64 leaves them with nothing to answer: the stream ends
 /// with empty text and titling falls back to the first prompt characters.
-/// 1024 tokens gives thinking models enough headroom to reach the short title
+/// 2048 tokens gives thinking models enough headroom to reach the short title
 /// the system prompt asks for while keeping the call cheap; non-reasoning
 /// models stop at the title itself.
-const TITLE_MAX_TOKENS: u32 = 1024;
+const TITLE_MAX_TOKENS: u32 = 2048;
 
 /// System instruction sent to the title model.
 const TITLE_SYSTEM_PROMPT: &str = "You create short titles for coding-assistant conversations. Reply with only \
@@ -235,8 +240,10 @@ mod tests {
         // Reasoning models (for example Muse Ember 1.1) spend hundreds of
         // tokens thinking before emitting visible text. The old 64-token
         // budget ended the stream with empty text and fell back to the first
-        // 60 prompt characters; 1024 tokens lets them reach the short title.
-        assert_eq!(TITLE_MAX_TOKENS, 1024);
+        // 60 prompt characters; 2048 tokens plus a 30-second timeout lets
+        // them reach the short title even when they think for a while first.
+        assert_eq!(TITLE_MAX_TOKENS, 2048);
+        assert_eq!(DEFAULT_TITLE_TIMEOUT, Duration::from_secs(30));
     }
 
     #[test]
