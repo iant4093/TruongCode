@@ -1,20 +1,29 @@
-//! Settings overview helpers (T6.3): read-only projection of the **global**
-//! config for the Permissions editor and MCP server list, plus the safe
-//! in-place permission write used by `set_permission`.
+//! Settings overview helpers (T6.3/T13): projection of the **global** config
+//! for the Permissions editor and MCP server list, plus the safe in-place
+//! permission and MCP server writes used by `set_permission`,
+//! `upsert_mcp_server`, `delete_mcp_server` and `set_mcp_server_enabled`.
 //!
 //! Security notes:
 //! * only the global config file is read here; project `opencode.toml`
 //!   `[mcp.servers]` are never surfaced (project MCP is ignored by the loader);
 //! * MCP `env` and `headers` values are intentionally never copied into the
-//!   overview DTO — only name, transport, command/args or URL and enabled;
+//!   overview DTO — only name, transport, command/args or URL, enabled and the
+//!   configured **key names** (so the edit form can leave a secret blank to
+//!   keep it) are returned. Values never leave the backend;
+//! * editing an MCP server preserves existing secrets for keys whose value is
+//!   left blank, replaces/adds provided values, removes only explicitly listed
+//!   keys and preserves every other config key (permissions, reasoning_effort,
+//!   default_model, custom providers, unrelated tables, other servers);
 //! * setting a permission replaces only that action's global rules with a
 //!   single `action = "allow|ask|deny"` entry. Other actions, pattern tables
 //!   for other actions, `default_model`, `reasoning_effort`, MCP servers and
 //!   every unrelated key are preserved. Project rules remain narrowing-only.
-//! * `set_permission` never touches project config.
+//! * none of these writes ever touch project config.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+use serde::{Deserialize, Serialize};
 
 use crate::dto::{McpServerSettingDto, PermissionSettingDto, SettingsOverview};
 
@@ -25,6 +34,21 @@ pub const PERMISSION_ACTIONS: [&str; 7] = [
 
 /// Accepted permission effects.
 pub const PERMISSION_EFFECTS: [&str; 3] = ["allow", "ask", "deny"];
+
+/// Largest accepted MCP server name (the `[mcp.servers.<name>]` slug) length.
+pub const MCP_NAME_MAX_CHARS: usize = 64;
+/// Largest accepted number of args, env entries or header entries per server.
+pub const MCP_LIST_MAX_ENTRIES: usize = 64;
+/// Largest accepted stdio command length.
+pub const MCP_COMMAND_MAX_CHARS: usize = 1024;
+/// Largest accepted single argument length.
+pub const MCP_ARG_MAX_CHARS: usize = 2048;
+/// Largest accepted HTTP URL length.
+pub const MCP_URL_MAX_CHARS: usize = 2048;
+/// Largest accepted env/header key length.
+pub const MCP_KEY_MAX_CHARS: usize = 128;
+/// Largest accepted env/header value length.
+pub const MCP_VALUE_MAX_CHARS: usize = 16_384;
 
 /// Normalize/validate a permission action. Unknown values are clean errors.
 pub fn canonical_action(action: &str) -> Result<&'static str, String> {
@@ -132,12 +156,16 @@ pub fn permission_settings(table: &toml::Table) -> Vec<PermissionSettingDto> {
         .collect()
 }
 
-/// Global MCP servers for the read-only settings list.
+/// Global MCP servers for the Settings → MCP servers list (T13).
 ///
 /// Reads only the global config's `[mcp.servers]` table; project MCP entries are
-/// never consulted. `env` and `headers` are never read or returned. The
-/// transport is normalized to `stdio` or `http`; `summary` is `command args…`
-/// for stdio and the URL for HTTP servers. Names are sorted.
+/// never consulted. `env` and `headers` **values** are never read or returned —
+/// only the configured key names (`env_keys` / `header_keys`) so the edit form
+/// can offer "configured — leave blank to keep" rows. The transport is
+/// normalized to `stdio` or `http`; `summary` is `command args…` for stdio and
+/// the URL for HTTP servers. The exact `command`/`args`/`url` are included for
+/// the edit form (they are the same non-secret data as `summary`). Names are
+/// sorted.
 pub fn mcp_server_settings(table: &toml::Table) -> Vec<McpServerSettingDto> {
     let mut servers: Vec<McpServerSettingDto> = Vec::new();
     let Some(entries) = table
@@ -164,33 +192,54 @@ pub fn mcp_server_settings(table: &toml::Table) -> Vec<McpServerSettingDto> {
             .get("enabled")
             .and_then(toml::Value::as_bool)
             .unwrap_or(true);
+        let command = entry
+            .get("command")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let args: Vec<String> = entry
+            .get("args")
+            .and_then(toml::Value::as_array)
+            .map(|args| {
+                args.iter()
+                    .filter_map(toml::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let url = entry
+            .get("url")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let mut env_keys: Vec<String> = entry
+            .get("env")
+            .and_then(toml::Value::as_table)
+            .map(|env| env.keys().cloned().collect())
+            .unwrap_or_default();
+        env_keys.sort();
+        let mut header_keys: Vec<String> = entry
+            .get("headers")
+            .and_then(toml::Value::as_table)
+            .map(|headers| headers.keys().cloned().collect())
+            .unwrap_or_default();
+        header_keys.sort();
         let summary = if http {
-            entry
-                .get("url")
-                .and_then(toml::Value::as_str)
-                .map(str::trim)
-                .filter(|url| !url.is_empty())
-                .unwrap_or("(no URL configured)")
-                .to_owned()
-        } else {
-            let command = entry
-                .get("command")
-                .and_then(toml::Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if command.is_empty() {
-                "(no command configured)".to_owned()
+            if url.is_empty() {
+                "(no URL configured)"
             } else {
-                let args: Vec<&str> = entry
-                    .get("args")
-                    .and_then(toml::Value::as_array)
-                    .map(|args| args.iter().filter_map(toml::Value::as_str).collect())
-                    .unwrap_or_default();
-                if args.is_empty() {
-                    command.to_owned()
-                } else {
-                    format!("{command} {}", args.join(" "))
-                }
+                url.as_str()
+            }
+            .to_owned()
+        } else if command.is_empty() {
+            "(no command configured)".to_owned()
+        } else {
+            if args.is_empty() {
+                command.clone()
+            } else {
+                format!("{command} {}", args.join(" "))
             }
         };
         servers.push(McpServerSettingDto {
@@ -198,10 +247,573 @@ pub fn mcp_server_settings(table: &toml::Table) -> Vec<McpServerSettingDto> {
             transport,
             summary,
             enabled,
+            command: if http { String::new() } else { command },
+            args: if http { Vec::new() } else { args },
+            url: if http { url } else { String::new() },
+            env_keys: if http { Vec::new() } else { env_keys },
+            header_keys: if http { header_keys } else { Vec::new() },
         });
     }
     servers.sort_by(|left, right| left.name.cmp(&right.name));
     servers
+}
+
+/// Add or edit one **global** MCP server in a parsed global config table.
+///
+/// `input.original_name` selects the edit target (`None`/blank = add). A new
+/// server whose name already exists is rejected as a collision; an edit of a
+/// missing server is rejected with a refresh hint. Only
+/// `[mcp.servers.<name>]` is written — every other key/table is preserved.
+///
+/// For an edit, previously stored `env`/`headers` entries are preserved unless
+/// explicitly listed in `remove_env_keys`/`remove_header_keys`. Provided
+/// entries with a blank value keep the stored secret for an already-configured
+/// key; non-blank values replace/add it. Switching transport drops the other
+/// transport's fields (`env` for HTTP, `headers` for stdio).
+pub fn apply_mcp_server(table: &mut toml::Table, input: &McpServerInput) -> Result<String, String> {
+    let prepared = prepare_mcp_server(table, input)?;
+    let mcp = table
+        .entry("mcp".to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let Some(mcp) = mcp.as_table_mut() else {
+        return Err(
+            "`mcp` in the global config is not a table; fix or remove it before editing MCP servers."
+                .to_owned(),
+        );
+    };
+    let servers = mcp
+        .entry("servers".to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let Some(servers) = servers.as_table_mut() else {
+        return Err(
+            "`[mcp.servers]` in the global config is not a table; fix it before editing MCP servers."
+                .to_owned(),
+        );
+    };
+    if let Some(old) = prepared.original_name.as_deref() {
+        if old != prepared.name {
+            servers.remove(old);
+        }
+    }
+    servers.insert(prepared.name.clone(), toml::Value::Table(prepared.entry));
+    Ok(prepared.name)
+}
+
+/// Remove only `[mcp.servers.<name>]` from the parsed global config table.
+///
+/// Other servers and every unrelated key are preserved. Empty `[mcp.servers]`
+/// / `[mcp]` tables are cleaned up once their last entry is removed. A missing
+/// server or a malformed `mcp` table is a clean error (nothing is changed).
+pub fn remove_mcp_server(table: &mut toml::Table, raw_name: &str) -> Result<String, String> {
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return Err("Choose an MCP server to remove.".to_owned());
+    }
+    let Some(mcp) = table.get_mut("mcp") else {
+        return Err(mcp_not_found(name));
+    };
+    let Some(mcp) = mcp.as_table_mut() else {
+        return Err(
+            "`mcp` in the global config is not a table; fix or remove it before editing MCP servers."
+                .to_owned(),
+        );
+    };
+    let Some(servers) = mcp.get_mut("servers") else {
+        return Err(mcp_not_found(name));
+    };
+    let Some(servers) = servers.as_table_mut() else {
+        return Err(
+            "`[mcp.servers]` in the global config is not a table; fix it before editing MCP servers."
+                .to_owned(),
+        );
+    };
+    let removed = servers.remove(name).is_some();
+    let servers_empty = servers.is_empty();
+    if !removed {
+        return Err(mcp_not_found(name));
+    }
+    if servers_empty {
+        mcp.remove("servers");
+    }
+    if mcp.is_empty() {
+        table.remove("mcp");
+    }
+    Ok(name.to_owned())
+}
+
+/// Enable or disable one global MCP server, leaving its connection config
+/// untouched. Returns `true` when the persisted value changed, `false` when it
+/// was already at the requested value (so the caller can skip a runtime
+/// rebuild). A missing server or malformed `mcp` table is a clean error.
+pub fn set_mcp_server_enabled(
+    table: &mut toml::Table,
+    raw_name: &str,
+    enabled: bool,
+) -> Result<bool, String> {
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return Err("Choose an MCP server to update.".to_owned());
+    }
+    let Some(mcp) = table.get_mut("mcp") else {
+        return Err(mcp_not_found(name));
+    };
+    let Some(mcp) = mcp.as_table_mut() else {
+        return Err(
+            "`mcp` in the global config is not a table; fix or remove it before editing MCP servers."
+                .to_owned(),
+        );
+    };
+    let Some(servers) = mcp.get_mut("servers") else {
+        return Err(mcp_not_found(name));
+    };
+    let Some(servers) = servers.as_table_mut() else {
+        return Err(
+            "`[mcp.servers]` in the global config is not a table; fix it before editing MCP servers."
+                .to_owned(),
+        );
+    };
+    let Some(entry) = servers.get_mut(name) else {
+        return Err(mcp_not_found(name));
+    };
+    let Some(entry) = entry.as_table_mut() else {
+        return Err(format!(
+            "MCP server `{name}` in the global config is not a table; fix it in the config file first."
+        ));
+    };
+    let current = entry.get("enabled").and_then(toml::Value::as_bool);
+    if current == Some(enabled) {
+        return Ok(false);
+    }
+    entry.insert("enabled".to_owned(), toml::Value::Boolean(enabled));
+    Ok(true)
+}
+
+fn mcp_not_found(name: &str) -> String {
+    format!(
+        "MCP server `{name}` was not found in the global config; refresh the list and try again."
+    )
+}
+
+/// One `key`/`value` row from the MCP server form. A blank `value` means "keep
+/// the existing secret for this key" when the key is already configured.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpKeyValueInput {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub value: String,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+/// Add/edit payload for `upsert_mcp_server` (camelCase JS keys; response DTOs
+/// stay snake_case).
+///
+/// `original_name` is the config key being edited; `None`/blank means "add a
+/// new server" and rejects an existing name as a collision. `remove_*_keys`
+/// explicitly drops previously configured entries; entries left with a blank
+/// value keep their stored secret, and non-blank values replace it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerInput {
+    pub name: String,
+    #[serde(default)]
+    pub original_name: Option<String>,
+    pub transport: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub env: Vec<McpKeyValueInput>,
+    #[serde(default)]
+    pub headers: Vec<McpKeyValueInput>,
+    #[serde(default)]
+    pub remove_env_keys: Vec<String>,
+    #[serde(default)]
+    pub remove_header_keys: Vec<String>,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+/// A validated MCP server entry ready to be inserted into `[mcp.servers]`.
+struct PreparedMcpServer {
+    name: String,
+    original_name: Option<String>,
+    entry: toml::Table,
+}
+
+/// Validate/normalize an MCP server name (the `[mcp.servers.<name>]` slug):
+/// lowercase letters, numbers, `-` or `_`, starting with a letter or number,
+/// at most [`MCP_NAME_MAX_CHARS`] characters.
+pub fn validate_mcp_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("Enter a server name, for example `linear` or `local-tools`.".to_owned());
+    }
+    if name.chars().count() > MCP_NAME_MAX_CHARS {
+        return Err(format!(
+            "Server names must be {MCP_NAME_MAX_CHARS} characters or fewer."
+        ));
+    }
+    let mut chars = name.chars();
+    let first_ok = chars
+        .next()
+        .map(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+        .unwrap_or(false);
+    let rest_ok =
+        chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_');
+    if !first_ok || !rest_ok {
+        return Err(
+            "Use lowercase letters, numbers, `-` or `_` for the server name (start with a letter or number)."
+                .to_owned(),
+        );
+    }
+    Ok(name.to_owned())
+}
+
+/// Normalize/validate an MCP transport: `stdio` or `http` (the loader also
+/// accepts `streamable_http`; both HTTP spellings normalize to `http`).
+pub fn validate_mcp_transport(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stdio" => Ok("stdio"),
+        "http" | "streamable_http" => Ok("http"),
+        _ => Err(format!(
+            "Unsupported MCP transport `{raw}`; expected `stdio` or `http`."
+        )),
+    }
+}
+
+fn validate_mcp_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Enter the server URL, for example `http://localhost:3000/mcp` or `https://mcp.example.com/mcp`."
+                .to_owned(),
+        );
+    }
+    if trimmed.chars().count() > MCP_URL_MAX_CHARS {
+        return Err(format!(
+            "The server URL must be {MCP_URL_MAX_CHARS} characters or fewer."
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("The server URL cannot contain spaces or control characters.".to_owned());
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| "The server URL must start with `http://` or `https://`.".to_owned())?;
+    if trimmed.matches("://").count() != 1 {
+        return Err("Enter a valid server URL such as `https://mcp.example.com/mcp`.".to_owned());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = match authority.rsplit_once('@') {
+        Some((_, host)) => host,
+        None => authority,
+    };
+    let host_only = host.split(':').next().unwrap_or("");
+    if host_only.is_empty()
+        || (!host_only.contains('.') && host_only != "localhost" && !host_only.starts_with('['))
+    {
+        return Err(
+            "Enter a full server URL with a host, for example `http://localhost:3000/mcp` or `https://mcp.example.com/mcp`."
+                .to_owned(),
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_env_key(key: &str) -> Result<(), String> {
+    let mut chars = key.chars();
+    let first_ok = chars
+        .next()
+        .map(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        .unwrap_or(false);
+    let rest_ok = chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+    if !first_ok || !rest_ok {
+        return Err(format!(
+            "Invalid environment variable name `{key}`: use letters, numbers and `_`, starting with a letter or `_`."
+        ));
+    }
+    Ok(())
+}
+
+fn validate_header_key(key: &str) -> Result<(), String> {
+    let allowed = |ch: char| ch.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(ch);
+    if key.is_empty() || !key.chars().all(allowed) {
+        return Err(format!(
+            "Invalid header name `{key}`: use letters, numbers and `-` (for example `Authorization`)."
+        ));
+    }
+    Ok(())
+}
+
+/// Existing secret map for one server field. Non-string values are a clean
+/// error rather than being silently dropped or echoed back.
+fn existing_mcp_entries(
+    entry: Option<&toml::Table>,
+    field: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let Some(value) = entry.and_then(|table| table.get(field)) else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(map) = value.as_table() else {
+        return Err(format!(
+            "`{field}` for this MCP server in the global config is not a table; fix it in the config file first."
+        ));
+    };
+    let mut entries = BTreeMap::new();
+    for (key, value) in map {
+        let Some(text) = value.as_str() else {
+            return Err(format!(
+                "`{field}.{key}` for this MCP server in the global config is not a string; fix it in the config file first."
+            ));
+        };
+        entries.insert(key.clone(), text.to_owned());
+    }
+    Ok(entries)
+}
+
+fn merge_mcp_entries(
+    kind: &str,
+    field: &str,
+    existing: BTreeMap<String, String>,
+    provided: &[McpKeyValueInput],
+    remove_keys: &[String],
+) -> Result<BTreeMap<String, String>, String> {
+    let mut merged = existing;
+    for raw in remove_keys {
+        let key = raw.trim();
+        if !key.is_empty() {
+            merged.remove(key);
+        }
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for entry in provided {
+        let key = entry.key.trim();
+        let value = entry.value.as_str();
+        let blank_value = value.trim().is_empty();
+        if key.is_empty() {
+            if blank_value {
+                continue;
+            }
+            return Err(format!("Enter a name for each {kind}, or remove the row."));
+        }
+        if key.chars().count() > MCP_KEY_MAX_CHARS {
+            return Err(format!(
+                "The {kind} name must be {MCP_KEY_MAX_CHARS} characters or fewer."
+            ));
+        }
+        if field == "env" {
+            validate_env_key(key)?;
+        } else {
+            validate_header_key(key)?;
+        }
+        if !seen.insert(key.to_owned()) {
+            return Err(format!("Duplicate {kind} `{key}`; list each key once."));
+        }
+        if blank_value {
+            if merged.contains_key(key) {
+                continue;
+            }
+            return Err(format!(
+                "Enter a value for {kind} `{key}`, or remove the row."
+            ));
+        }
+        if value.chars().count() > MCP_VALUE_MAX_CHARS {
+            return Err(format!(
+                "The value for {kind} `{key}` must be {MCP_VALUE_MAX_CHARS} characters or fewer."
+            ));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(format!(
+                "The value for {kind} `{key}` cannot contain control characters or line breaks."
+            ));
+        }
+        merged.insert(key.to_owned(), value.to_owned());
+    }
+    if merged.len() > MCP_LIST_MAX_ENTRIES {
+        return Err(format!(
+            "Add at most {MCP_LIST_MAX_ENTRIES} {kind}s per server."
+        ));
+    }
+    Ok(merged)
+}
+
+fn prepare_mcp_server(
+    table: &toml::Table,
+    input: &McpServerInput,
+) -> Result<PreparedMcpServer, String> {
+    let name = validate_mcp_name(&input.name)?;
+    let original_name = input
+        .original_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let servers = match table.get("mcp") {
+        None => None,
+        Some(mcp) => {
+            let Some(mcp) = mcp.as_table() else {
+                return Err(
+                    "`mcp` in the global config is not a table; fix or remove it before editing MCP servers."
+                        .to_owned(),
+                );
+            };
+            match mcp.get("servers") {
+                None => None,
+                Some(servers) => {
+                    let Some(servers) = servers.as_table() else {
+                        return Err(
+                            "`[mcp.servers]` in the global config is not a table; fix it before editing MCP servers."
+                                .to_owned(),
+                        );
+                    };
+                    Some(servers)
+                }
+            }
+        }
+    };
+    let existing_entry: Option<&toml::Table> = match original_name.as_deref() {
+        Some(old) => {
+            if old != name && servers.and_then(|map| map.get(&name)).is_some() {
+                return Err(format!(
+                    "An MCP server named `{name}` already exists. Choose a different name."
+                ));
+            }
+            match servers.and_then(|map| map.get(old)) {
+                None => {
+                    return Err(format!(
+                        "MCP server `{old}` no longer exists; refresh the list and try again."
+                    ));
+                }
+                Some(value) => match value.as_table() {
+                    Some(entry) => Some(entry),
+                    None => {
+                        return Err(format!(
+                            "MCP server `{old}` in the global config is not a table; fix it in the config file first."
+                        ));
+                    }
+                },
+            }
+        }
+        None => {
+            if servers.and_then(|map| map.get(&name)).is_some() {
+                return Err(format!(
+                    "An MCP server named `{name}` already exists. Edit it instead, or choose a different name."
+                ));
+            }
+            None
+        }
+    };
+
+    let transport = validate_mcp_transport(&input.transport)?;
+    let mut entry = toml::Table::new();
+    entry.insert(
+        "transport".to_owned(),
+        toml::Value::String(transport.to_owned()),
+    );
+    match transport {
+        "stdio" => {
+            let command = input.command.trim();
+            if command.is_empty() {
+                return Err("Enter the command to run for this stdio server.".to_owned());
+            }
+            if command.chars().count() > MCP_COMMAND_MAX_CHARS {
+                return Err(format!(
+                    "The command must be {MCP_COMMAND_MAX_CHARS} characters or fewer."
+                ));
+            }
+            if command.chars().any(char::is_control) {
+                return Err("The command cannot contain control characters.".to_owned());
+            }
+            entry.insert(
+                "command".to_owned(),
+                toml::Value::String(command.to_owned()),
+            );
+            let mut args: Vec<toml::Value> = Vec::new();
+            for raw in &input.args {
+                let arg = raw.trim();
+                if arg.is_empty() {
+                    continue;
+                }
+                if arg.chars().count() > MCP_ARG_MAX_CHARS {
+                    return Err(format!(
+                        "Each argument must be {MCP_ARG_MAX_CHARS} characters or fewer."
+                    ));
+                }
+                if arg.chars().any(char::is_control) {
+                    return Err("Arguments cannot contain control characters.".to_owned());
+                }
+                args.push(toml::Value::String(arg.to_owned()));
+            }
+            if args.len() > MCP_LIST_MAX_ENTRIES {
+                return Err(format!(
+                    "Add at most {MCP_LIST_MAX_ENTRIES} arguments per server."
+                ));
+            }
+            if !args.is_empty() {
+                entry.insert("args".to_owned(), toml::Value::Array(args));
+            }
+            let existing = existing_mcp_entries(existing_entry, "env")?;
+            let env = merge_mcp_entries(
+                "environment variable",
+                "env",
+                existing,
+                &input.env,
+                &input.remove_env_keys,
+            )?;
+            if !env.is_empty() {
+                entry.insert(
+                    "env".to_owned(),
+                    toml::Value::Table(
+                        env.into_iter()
+                            .map(|(key, value)| (key, toml::Value::String(value)))
+                            .collect(),
+                    ),
+                );
+            }
+        }
+        "http" => {
+            let url = validate_mcp_url(&input.url)?;
+            entry.insert("url".to_owned(), toml::Value::String(url));
+            let existing = existing_mcp_entries(existing_entry, "headers")?;
+            let headers = merge_mcp_entries(
+                "header",
+                "headers",
+                existing,
+                &input.headers,
+                &input.remove_header_keys,
+            )?;
+            if !headers.is_empty() {
+                entry.insert(
+                    "headers".to_owned(),
+                    toml::Value::Table(
+                        headers
+                            .into_iter()
+                            .map(|(key, value)| (key, toml::Value::String(value)))
+                            .collect(),
+                    ),
+                );
+            }
+        }
+        _ => return Err("Unsupported MCP transport; expected `stdio` or `http`.".to_owned()),
+    }
+    entry.insert("enabled".to_owned(), toml::Value::Boolean(input.enabled));
+    Ok(PreparedMcpServer {
+        name,
+        original_name,
+        entry,
+    })
 }
 
 /// Build the settings overview from the global config path + parsed table.
@@ -300,7 +912,7 @@ read = "allow"
     }
 
     #[test]
-    fn mcp_overview_is_global_only_and_never_exposes_env_or_headers() {
+    fn mcp_overview_is_global_only_and_never_exposes_env_or_header_values() {
         let parsed = table(
             r#"
 [mcp.servers.zeta]
@@ -323,17 +935,29 @@ enabled = false
         assert_eq!(servers[0].transport, "http");
         assert_eq!(servers[0].summary, "https://mcp.example.test/sse");
         assert!(!servers[0].enabled);
+        assert_eq!(servers[0].url, "https://mcp.example.test/sse");
+        assert!(servers[0].command.is_empty());
+        assert!(servers[0].args.is_empty());
+        assert_eq!(servers[0].header_keys, vec!["Authorization"]);
+        assert!(servers[0].env_keys.is_empty());
         assert_eq!(servers[1].name, "zeta");
         assert_eq!(servers[1].transport, "stdio");
         assert_eq!(servers[1].summary, "zeta-mcp --stdio --verbose");
+        assert_eq!(servers[1].command, "zeta-mcp");
+        assert_eq!(servers[1].args, vec!["--stdio", "--verbose"]);
+        assert!(servers[1].url.is_empty());
+        assert_eq!(servers[1].env_keys, vec!["ZETA_SECRET"]);
+        assert!(servers[1].header_keys.is_empty());
         assert!(servers[1].enabled);
         let json = serde_json::to_string(&servers).expect("serialize servers");
         assert!(
-            !json.contains("secret"),
+            !json.contains("top-secret-value") && !json.contains("super-secret-token"),
             "no env/header values in DTO: {json}"
         );
-        assert!(!json.contains("Authorization"));
-        assert!(!json.contains("ZETA_SECRET"));
+        // Key *names* (not values) are exposed so the edit form can show
+        // "configured — leave blank to keep" rows without receiving a secret.
+        assert!(json.contains("ZETA_SECRET"));
+        assert!(json.contains("Authorization"));
     }
 
     #[test]
@@ -415,5 +1039,610 @@ command = "demo"
             error.contains("`permissions` in the global config is not a table"),
             "{error}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // T13: MCP server management
+    // -----------------------------------------------------------------------
+
+    fn kv(key: &str, value: &str) -> McpKeyValueInput {
+        McpKeyValueInput {
+            key: key.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
+    fn stdio_input(name: &str, command: &str, args: &[&str]) -> McpServerInput {
+        McpServerInput {
+            name: name.to_owned(),
+            original_name: None,
+            transport: "stdio".to_owned(),
+            command: command.to_owned(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            url: String::new(),
+            env: Vec::new(),
+            headers: Vec::new(),
+            remove_env_keys: Vec::new(),
+            remove_header_keys: Vec::new(),
+            enabled: true,
+        }
+    }
+
+    fn http_input(name: &str, url: &str) -> McpServerInput {
+        McpServerInput {
+            name: name.to_owned(),
+            original_name: None,
+            transport: "http".to_owned(),
+            command: String::new(),
+            args: Vec::new(),
+            url: url.to_owned(),
+            env: Vec::new(),
+            headers: Vec::new(),
+            remove_env_keys: Vec::new(),
+            remove_header_keys: Vec::new(),
+            enabled: true,
+        }
+    }
+
+    fn edit(target: &McpServerInput) -> McpServerInput {
+        let mut next = target.clone();
+        next.original_name = Some(target.name.clone());
+        next
+    }
+
+    fn sample_config() -> toml::Table {
+        table(
+            r#"
+default_model = "muse-ember-1.1"
+reasoning_effort = "high"
+compaction_threshold = 0.7
+future_key = "keep-me"
+
+[permissions]
+read = "allow"
+edit = "deny"
+
+[permissions.shell]
+"*" = "ask"
+
+[agents.build]
+model = "muse-ember-1.1"
+
+[future_table]
+nested = [1, 2, 3]
+flag = true
+
+[mcp.servers.existing]
+transport = "stdio"
+command = "existing-mcp"
+args = ["--serve"]
+env = { EXISTING_TOKEN = "existing-secret-value" }
+enabled = true
+"#,
+        )
+    }
+
+    #[test]
+    fn mcp_add_edit_toggle_remove_round_trip_preserves_other_keys_and_secrets() {
+        let mut parsed = sample_config();
+        let baseline = parsed.clone();
+
+        // --- add a stdio server with env secrets --------------------------
+        let mut add = stdio_input("local", "node", &["server.js", "--stdio"]);
+        add.env = vec![
+            kv("API_TOKEN", "env-secret-one"),
+            kv("MODE", "test"),
+            kv("BAD-NAME", "x"),
+        ];
+        let error = apply_mcp_server(&mut parsed, &add).expect_err("bad env key");
+        assert!(
+            error.contains("Invalid environment variable name"),
+            "{error}"
+        );
+        assert_eq!(parsed, baseline, "validation error leaves config untouched");
+        add.env.retain(|entry| entry.key != "BAD-NAME");
+        assert_eq!(
+            apply_mcp_server(&mut parsed, &add).expect("add local"),
+            "local"
+        );
+        let overview = mcp_server_settings(&parsed);
+        let local = overview
+            .iter()
+            .find(|server| server.name == "local")
+            .expect("local listed");
+        assert_eq!(local.transport, "stdio");
+        assert_eq!(local.command, "node");
+        assert_eq!(local.args, vec!["server.js", "--stdio"]);
+        assert_eq!(local.summary, "node server.js --stdio");
+        assert_eq!(local.env_keys, vec!["API_TOKEN", "MODE"]);
+        assert!(local.header_keys.is_empty());
+        assert!(local.enabled);
+        let wire = serde_json::to_string(&overview).expect("serialize overview");
+        assert!(
+            !wire.contains("env-secret-one"),
+            "env value must not leak: {wire}"
+        );
+        assert!(!wire.contains("existing-secret-value"));
+        assert!(
+            wire.contains("API_TOKEN"),
+            "key name is exposed for the form"
+        );
+
+        // Adding the same name again is a collision, not an overwrite.
+        let collision = apply_mcp_server(&mut parsed, &add).expect_err("add collision");
+        assert!(collision.contains("already exists"), "{collision}");
+
+        // --- edit: keep blank secret, replace provided, add keys -----------
+        let mut edit_local = edit(&add);
+        edit_local.args = vec!["server-v2.js".to_owned()];
+        edit_local.env = vec![
+            kv("API_TOKEN", ""),
+            kv("MODE", "prod"),
+            kv("NEW_TOKEN", "env-secret-two"),
+        ];
+        apply_mcp_server(&mut parsed, &edit_local).expect("edit local");
+        let env = parsed
+            .get("mcp")
+            .and_then(toml::Value::as_table)
+            .and_then(|mcp| mcp.get("servers"))
+            .and_then(toml::Value::as_table)
+            .and_then(|servers| servers.get("local"))
+            .and_then(toml::Value::as_table)
+            .and_then(|entry| entry.get("env"))
+            .and_then(toml::Value::as_table)
+            .expect("local env table");
+        assert_eq!(
+            env.get("API_TOKEN").and_then(toml::Value::as_str),
+            Some("env-secret-one"),
+            "blank value keeps the stored secret"
+        );
+        assert_eq!(
+            env.get("MODE").and_then(toml::Value::as_str),
+            Some("prod"),
+            "provided value replaces the stored value"
+        );
+        assert_eq!(
+            env.get("NEW_TOKEN").and_then(toml::Value::as_str),
+            Some("env-secret-two")
+        );
+        let local = mcp_server_settings(&parsed)
+            .into_iter()
+            .find(|server| server.name == "local")
+            .expect("local listed");
+        assert_eq!(local.args, vec!["server-v2.js"]);
+
+        // Explicit removal drops only the listed key.
+        let mut remove_mode = edit_local;
+        remove_mode.env = vec![kv("API_TOKEN", "")];
+        remove_mode.remove_env_keys = vec!["MODE".to_owned(), "NEW_TOKEN".to_owned()];
+        apply_mcp_server(&mut parsed, &remove_mode).expect("remove MODE + NEW_TOKEN");
+        let local = mcp_server_settings(&parsed)
+            .into_iter()
+            .find(|server| server.name == "local")
+            .expect("local listed");
+        assert_eq!(local.env_keys, vec!["API_TOKEN"]);
+        // Re-providing a key with a value after listing it for removal re-adds it.
+        let mut readd = edit(&remove_mode);
+        readd.remove_env_keys = vec!["MODE".to_owned()];
+        readd.env = vec![kv("API_TOKEN", ""), kv("MODE", "back")];
+        apply_mcp_server(&mut parsed, &readd).expect("re-add removed key");
+        let env = parsed
+            .get("mcp")
+            .and_then(toml::Value::as_table)
+            .and_then(|mcp| mcp.get("servers"))
+            .and_then(toml::Value::as_table)
+            .and_then(|servers| servers.get("local"))
+            .and_then(toml::Value::as_table)
+            .and_then(|entry| entry.get("env"))
+            .and_then(toml::Value::as_table)
+            .expect("local env table");
+        assert_eq!(env.get("MODE").and_then(toml::Value::as_str), Some("back"));
+        assert_eq!(
+            env.get("API_TOKEN").and_then(toml::Value::as_str),
+            Some("env-secret-one")
+        );
+
+        // Editing a server that no longer exists is a clean refresh hint.
+        let mut missing = edit(&add);
+        missing.name = "ghost".to_owned();
+        missing.original_name = Some("ghost".to_owned());
+        let error = apply_mcp_server(&mut parsed, &missing).expect_err("missing edit");
+        assert!(error.contains("no longer exists"), "{error}");
+        let mut rename_collision = edit(&add);
+        rename_collision.name = "existing".to_owned();
+        let error = apply_mcp_server(&mut parsed, &rename_collision).expect_err("rename collision");
+        assert!(error.contains("already exists"), "{error}");
+
+        // --- switch to HTTP: env is dropped, headers are kept as secrets ----
+        let mut to_http = http_input("local", "https://mcp.example.test/mcp");
+        to_http.original_name = Some("local".to_owned());
+        to_http.headers = vec![
+            kv("Authorization", "Bearer header-secret-one"),
+            kv("X-Trace", "on"),
+        ];
+        apply_mcp_server(&mut parsed, &to_http).expect("switch local to http");
+        let local = mcp_server_settings(&parsed)
+            .into_iter()
+            .find(|server| server.name == "local")
+            .expect("local listed");
+        assert_eq!(local.transport, "http");
+        assert_eq!(local.summary, "https://mcp.example.test/mcp");
+        assert_eq!(local.url, "https://mcp.example.test/mcp");
+        assert!(local.command.is_empty());
+        assert!(local.args.is_empty());
+        assert!(
+            local.env_keys.is_empty(),
+            "stdio env dropped on transport switch"
+        );
+        assert_eq!(local.header_keys, vec!["Authorization", "X-Trace"]);
+        let local_entry = parsed
+            .get("mcp")
+            .and_then(toml::Value::as_table)
+            .and_then(|mcp| mcp.get("servers"))
+            .and_then(toml::Value::as_table)
+            .and_then(|servers| servers.get("local"))
+            .and_then(toml::Value::as_table)
+            .expect("local entry");
+        assert!(
+            local_entry.get("env").is_none(),
+            "stdio env must not linger on an HTTP server"
+        );
+        let headers = local_entry
+            .get("headers")
+            .and_then(toml::Value::as_table)
+            .expect("headers");
+        assert_eq!(
+            headers.get("Authorization").and_then(toml::Value::as_str),
+            Some("Bearer header-secret-one")
+        );
+
+        // HTTP edit: keep blank Authorization, add X-New, remove X-Trace via list.
+        let mut edit_http = edit(&to_http);
+        edit_http.headers = vec![kv("Authorization", ""), kv("X-New", "new-header-value")];
+        edit_http.remove_header_keys = vec!["X-Trace".to_owned()];
+        apply_mcp_server(&mut parsed, &edit_http).expect("edit http");
+        let headers = parsed
+            .get("mcp")
+            .and_then(toml::Value::as_table)
+            .and_then(|mcp| mcp.get("servers"))
+            .and_then(toml::Value::as_table)
+            .and_then(|servers| servers.get("local"))
+            .and_then(toml::Value::as_table)
+            .and_then(|entry| entry.get("headers"))
+            .and_then(toml::Value::as_table)
+            .expect("headers");
+        assert_eq!(
+            headers.get("Authorization").and_then(toml::Value::as_str),
+            Some("Bearer header-secret-one"),
+            "blank header keeps the stored secret"
+        );
+        assert_eq!(
+            headers.get("X-New").and_then(toml::Value::as_str),
+            Some("new-header-value")
+        );
+        assert!(headers.get("X-Trace").is_none(), "explicit removal wins");
+        let wire = serde_json::to_string(&mcp_server_settings(&parsed)).expect("serialize");
+        assert!(!wire.contains("header-secret-one"), "{wire}");
+        assert!(!wire.contains("new-header-value"), "{wire}");
+        assert!(wire.contains("Authorization"));
+
+        // --- toggle: only the enabled flag changes --------------------------
+        assert!(set_mcp_server_enabled(&mut parsed, "local", false).expect("disable"));
+        assert!(!set_mcp_server_enabled(&mut parsed, "local", false).expect("already disabled"));
+        let local = mcp_server_settings(&parsed)
+            .into_iter()
+            .find(|server| server.name == "local")
+            .expect("local listed");
+        assert!(!local.enabled);
+        let entry = parsed
+            .get("mcp")
+            .and_then(toml::Value::as_table)
+            .and_then(|mcp| mcp.get("servers"))
+            .and_then(toml::Value::as_table)
+            .and_then(|servers| servers.get("local"))
+            .and_then(toml::Value::as_table)
+            .expect("entry");
+        assert_eq!(
+            entry.get("url").and_then(toml::Value::as_str),
+            Some("https://mcp.example.test/mcp")
+        );
+        assert_eq!(
+            entry
+                .get("headers")
+                .and_then(toml::Value::as_table)
+                .and_then(|headers| headers.get("Authorization"))
+                .and_then(toml::Value::as_str),
+            Some("Bearer header-secret-one"),
+            "disable preserves connection config"
+        );
+        assert!(set_mcp_server_enabled(&mut parsed, "local", true).expect("enable"));
+        assert!(
+            mcp_server_settings(&parsed)
+                .iter()
+                .find(|server| server.name == "local")
+                .expect("local")
+                .enabled
+        );
+
+        // --- add a second server and remove only the target -----------------
+        let mut zeta = stdio_input("zeta", "zeta-mcp", &[]);
+        zeta.enabled = false;
+        apply_mcp_server(&mut parsed, &zeta).expect("add zeta");
+        assert_eq!(
+            remove_mcp_server(&mut parsed, "local").expect("remove local"),
+            "local"
+        );
+        let overview = mcp_server_settings(&parsed);
+        assert_eq!(
+            overview
+                .iter()
+                .map(|server| server.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["existing", "zeta"],
+            "only local removed; existing and zeta kept"
+        );
+        assert_eq!(
+            remove_mcp_server(&mut parsed, "zeta").expect("remove zeta"),
+            "zeta"
+        );
+        assert!(remove_mcp_server(&mut parsed, "zeta")
+            .expect_err("already removed")
+            .contains("was not found"));
+        assert_eq!(
+            mcp_server_settings(&parsed)
+                .iter()
+                .map(|server| server.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["existing"]
+        );
+        // Existing server's secret is intact after all the unrelated edits.
+        let existing = parsed
+            .get("mcp")
+            .and_then(toml::Value::as_table)
+            .and_then(|mcp| mcp.get("servers"))
+            .and_then(toml::Value::as_table)
+            .and_then(|servers| servers.get("existing"))
+            .and_then(toml::Value::as_table)
+            .and_then(|entry| entry.get("env"))
+            .and_then(toml::Value::as_table)
+            .expect("existing env");
+        assert_eq!(
+            existing.get("EXISTING_TOKEN").and_then(toml::Value::as_str),
+            Some("existing-secret-value")
+        );
+        // Removing the last server cleans up empty mcp tables but keeps everything else.
+        remove_mcp_server(&mut parsed, "existing").expect("remove existing");
+        assert!(parsed.get("mcp").is_none(), "empty mcp tables cleaned up");
+        let mut expected = baseline;
+        expected.remove("mcp");
+        assert_eq!(
+            parsed, expected,
+            "only MCP servers changed; every other key preserved"
+        );
+    }
+
+    #[test]
+    fn mcp_validation_errors_are_clean_and_do_not_mutate_the_config() {
+        let mut parsed = sample_config();
+        let before = parsed.clone();
+
+        for bad_name in [
+            "",
+            "   ",
+            "Bad",
+            "has space",
+            "_leading",
+            "-leading",
+            "dot.name",
+            "Ünicode",
+        ] {
+            let input = stdio_input(bad_name, "node", &[]);
+            let error = apply_mcp_server(&mut parsed, &input).expect_err("bad name");
+            assert!(
+                error.contains("server name") || error.contains("Server name"),
+                "name `{bad_name}`: {error}"
+            );
+        }
+        let long_name = "a".repeat(MCP_NAME_MAX_CHARS + 1);
+        assert!(
+            apply_mcp_server(&mut parsed, &stdio_input(&long_name, "node", &[]))
+                .expect_err("long name")
+                .contains("characters or fewer")
+        );
+
+        let mut bad_transport = stdio_input("ok", "node", &[]);
+        bad_transport.transport = "sse".to_owned();
+        assert!(apply_mcp_server(&mut parsed, &bad_transport)
+            .expect_err("bad transport")
+            .contains("Unsupported MCP transport"));
+
+        // stdio: command required, args bounded, control chars rejected.
+        let mut no_command = stdio_input("ok", "   ", &[]);
+        no_command.command = "  ".to_owned();
+        assert!(apply_mcp_server(&mut parsed, &no_command)
+            .expect_err("missing command")
+            .contains("Enter the command"));
+        let too_many_args: Vec<String> = (0..=MCP_LIST_MAX_ENTRIES)
+            .map(|index| format!("--arg{index}"))
+            .collect();
+        let mut many_args = stdio_input("ok", "node", &[]);
+        many_args.args = too_many_args;
+        assert!(apply_mcp_server(&mut parsed, &many_args)
+            .expect_err("too many args")
+            .contains("at most"));
+        let mut control_arg = stdio_input("ok", "node", &[]);
+        control_arg.args = vec!["bad\u{0007}arg".to_owned()];
+        assert!(apply_mcp_server(&mut parsed, &control_arg)
+            .expect_err("control arg")
+            .contains("control characters"));
+
+        // http: URL required, http/https only, full host, no whitespace.
+        for bad_url in [
+            "",
+            "ftp://mcp.example.test/sse",
+            "https://",
+            "https:///path",
+            "https://mcp example.test/sse",
+            "mcp.example.test/sse",
+        ] {
+            let error =
+                apply_mcp_server(&mut parsed, &http_input("ok", bad_url)).expect_err("bad url");
+            assert!(
+                error.contains("URL") || error.contains("url"),
+                "url `{bad_url}`: {error}"
+            );
+        }
+        // Accepted URL spellings: https host, http localhost, http IPv4.
+        for good_url in [
+            "https://mcp.example.test/sse",
+            "http://localhost:3000/mcp",
+            "http://127.0.0.1:8080/mcp",
+        ] {
+            let mut fresh = toml::Table::new();
+            apply_mcp_server(&mut fresh, &http_input("ok", good_url)).expect("valid url");
+            assert!(set_mcp_server_enabled(&mut fresh, "ok", false).expect("toggle"));
+        }
+
+        // env/header entries: key format, value required for new keys, duplicates.
+        let mut bad_env = stdio_input("ok", "node", &[]);
+        bad_env.env = vec![kv("NOT-VALID", "x")];
+        assert!(apply_mcp_server(&mut parsed, &bad_env)
+            .expect_err("bad env key")
+            .contains("Invalid environment variable name"));
+        let mut missing_value = stdio_input("ok", "node", &[]);
+        missing_value.env = vec![kv("NEW_SECRET", "   ")];
+        assert!(apply_mcp_server(&mut parsed, &missing_value)
+            .expect_err("blank new value")
+            .contains("Enter a value for environment variable `NEW_SECRET`"));
+        let mut duplicate = stdio_input("ok", "node", &[]);
+        duplicate.env = vec![kv("A", "1"), kv("A", "2")];
+        assert!(apply_mcp_server(&mut parsed, &duplicate)
+            .expect_err("duplicate")
+            .contains("Duplicate environment variable `A`"));
+        let mut control_value = stdio_input("ok", "node", &[]);
+        control_value.env = vec![kv("A", "line1\nline2")];
+        assert!(apply_mcp_server(&mut parsed, &control_value)
+            .expect_err("control value")
+            .contains("control characters"));
+        let mut huge_value = stdio_input("ok", "node", &[]);
+        huge_value.env = vec![kv("A", &"x".repeat(MCP_VALUE_MAX_CHARS + 1))];
+        assert!(apply_mcp_server(&mut parsed, &huge_value)
+            .expect_err("huge value")
+            .contains("characters or fewer"));
+        let mut bad_header = http_input("ok", "https://mcp.example.test/sse");
+        bad_header.headers = vec![kv("Bad Header", "x")];
+        assert!(apply_mcp_server(&mut parsed, &bad_header)
+            .expect_err("bad header")
+            .contains("Invalid header name"));
+        let mut empty_key = stdio_input("ok", "node", &[]);
+        empty_key.env = vec![kv("  ", "orphan")];
+        assert!(apply_mcp_server(&mut parsed, &empty_key)
+            .expect_err("empty key")
+            .contains("Enter a name"));
+
+        assert_eq!(parsed, before, "failed validation never mutates the config");
+
+        // Toggling/removing unknown servers is a clean not-found error.
+        assert!(set_mcp_server_enabled(&mut parsed, "missing", true)
+            .expect_err("missing toggle")
+            .contains("was not found"));
+        assert!(remove_mcp_server(&mut parsed, "missing")
+            .expect_err("missing remove")
+            .contains("was not found"));
+        assert!(remove_mcp_server(&mut parsed, "   ")
+            .expect_err("blank remove")
+            .contains("Choose an MCP server"));
+        assert_eq!(parsed, before);
+    }
+
+    #[test]
+    fn malformed_mcp_config_is_a_clean_error_and_never_overwritten() {
+        let mut mcp_not_table = table("mcp = \"oops\"\n");
+        let original = mcp_not_table.clone();
+        let error = apply_mcp_server(&mut mcp_not_table, &stdio_input("ok", "node", &[]))
+            .expect_err("mcp not a table");
+        assert!(
+            error.contains("`mcp` in the global config is not a table"),
+            "{error}"
+        );
+        assert!(set_mcp_server_enabled(&mut mcp_not_table, "ok", true).is_err());
+        assert!(remove_mcp_server(&mut mcp_not_table, "ok").is_err());
+        assert_eq!(mcp_not_table, original);
+
+        let mut servers_not_table = table("[mcp]\nservers = \"oops\"\n");
+        let original = servers_not_table.clone();
+        let error = apply_mcp_server(&mut servers_not_table, &stdio_input("ok", "node", &[]))
+            .expect_err("servers not a table");
+        assert!(
+            error.contains("`[mcp.servers]` in the global config is not a table"),
+            "{error}"
+        );
+        assert_eq!(servers_not_table, original);
+
+        let mut entry_not_table = table("[mcp]\nservers = { bad = \"oops\" }\n");
+        let error = set_mcp_server_enabled(&mut entry_not_table, "bad", false)
+            .expect_err("entry not a table");
+        assert!(error.contains("is not a table"), "{error}");
+
+        let mut malformed_env =
+            table("[mcp.servers.bad]\ntransport = \"stdio\"\ncommand = \"node\"\nenv = \"oops\"\n");
+        let mut edit_bad = stdio_input("bad", "node", &[]);
+        edit_bad.original_name = Some("bad".to_owned());
+        let error = apply_mcp_server(&mut malformed_env, &edit_bad).expect_err("env not a table");
+        assert!(error.contains("`env` for this MCP server"), "{error}");
+
+        let mut non_string_env = table(
+            "[mcp.servers.bad]\ntransport = \"stdio\"\ncommand = \"node\"\n[mcp.servers.bad.env]\nTOKEN = 42\n",
+        );
+        let mut edit_bad = stdio_input("bad", "node", &[]);
+        edit_bad.original_name = Some("bad".to_owned());
+        let error = apply_mcp_server(&mut non_string_env, &edit_bad).expect_err("env not string");
+        assert!(error.contains("`env.TOKEN` for this MCP server"), "{error}");
+
+        // An existing entry without `transport` is repaired by editing it through
+        // the form, which writes a valid complete entry.
+        let mut legacy = table("[mcp.servers.legacy]\ncommand = \"legacy-mcp\"\n");
+        let mut legacy_edit = stdio_input("legacy", "legacy-mcp", &[]);
+        legacy_edit.original_name = Some("legacy".to_owned());
+        apply_mcp_server(&mut legacy, &legacy_edit).expect("repair legacy entry");
+        assert_eq!(
+            legacy
+                .get("mcp")
+                .and_then(toml::Value::as_table)
+                .and_then(|mcp| mcp.get("servers"))
+                .and_then(toml::Value::as_table)
+                .and_then(|servers| servers.get("legacy"))
+                .and_then(toml::Value::as_table)
+                .and_then(|entry| entry.get("transport"))
+                .and_then(toml::Value::as_str),
+            Some("stdio")
+        );
+    }
+
+    #[test]
+    fn mcp_input_deserializes_from_camel_case_form_payloads() {
+        let input: McpServerInput = serde_json::from_value(serde_json::json!({
+            "name": "local",
+            "originalName": "local",
+            "transport": "http",
+            "url": "https://mcp.example.test/mcp",
+            "headers": [{ "key": "Authorization", "value": "" }],
+            "removeHeaderKeys": ["X-Old"],
+            "enabled": false
+        }))
+        .expect("camelCase input");
+        assert_eq!(input.original_name.as_deref(), Some("local"));
+        assert_eq!(input.remove_header_keys, vec!["X-Old"]);
+        assert!(!input.enabled);
+        // `enabled` omitted defaults to true.
+        let minimal: McpServerInput = serde_json::from_value(serde_json::json!({
+            "name": "min",
+            "transport": "stdio",
+            "command": "min-mcp"
+        }))
+        .expect("minimal input");
+        assert!(minimal.enabled);
+        assert!(minimal.original_name.is_none());
+        assert!(minimal.args.is_empty());
     }
 }

@@ -207,10 +207,14 @@ pub struct PermissionSettingDto {
     pub pattern_count: u32,
 }
 
-/// One **global** MCP server for the read-only Settings → MCP servers list.
+/// One **global** MCP server for the Settings → MCP servers list (T6.3, made
+/// manageable in T13).
 ///
-/// `env` and `headers` are intentionally absent: secrets are never exposed to
-/// the webview. Project `opencode.toml` MCP entries are ignored and never listed.
+/// `env` and `headers` **values** are intentionally absent: secrets are never
+/// exposed to the webview. Only the configured entry *names* are exposed
+/// (`env_keys` / `header_keys`) so the edit form can show "configured — leave
+/// blank to keep" rows without ever receiving a secret. Project
+/// `opencode.toml` MCP entries are ignored and never listed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerSettingDto {
     /// Config map key (`[mcp.servers.<name>]`).
@@ -221,6 +225,17 @@ pub struct McpServerSettingDto {
     pub summary: String,
     /// Whether the global config enables this server.
     pub enabled: bool,
+    /// Exact stdio command (empty for HTTP servers) — same data as `summary`,
+    /// needed to prefill the edit form.
+    pub command: String,
+    /// Exact stdio arguments (empty for HTTP servers).
+    pub args: Vec<String>,
+    /// Exact HTTP URL (empty for stdio servers).
+    pub url: String,
+    /// Sorted names of configured environment variables — **never** values.
+    pub env_keys: Vec<String>,
+    /// Sorted names of configured request headers — **never** values.
+    pub header_keys: Vec<String>,
 }
 
 /// Settings overview returned by `get_settings_overview` / `set_permission` (T6.3).

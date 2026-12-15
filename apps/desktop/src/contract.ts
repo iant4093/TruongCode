@@ -535,17 +535,62 @@ export interface PermissionSetting {
   pattern_count: number;
 }
 
-/** One read-only global MCP server entry (never includes env/header secrets). */
+/** Normalized MCP transport exposed by the host (`http` covers streamable HTTP). */
+export type McpTransport = 'stdio' | 'http';
+
+/**
+ * One global MCP server entry (T13). `env` / `headers` **values** are never
+ * sent to the webview — only the configured key names (`env_keys` /
+ * `header_keys`) so the edit form can leave a secret blank to keep it.
+ */
 export interface McpServerSetting {
   name: string;
   /** Normalized transport: `stdio` or `http`. */
-  transport: 'stdio' | 'http';
+  transport: McpTransport;
   /** `command args…` for stdio or the URL for HTTP servers. */
   summary: string;
   enabled: boolean;
+  /** Exact stdio command (empty for HTTP servers). */
+  command: string;
+  /** Exact stdio arguments (empty for HTTP servers). */
+  args: string[];
+  /** Exact HTTP URL (empty for stdio servers). */
+  url: string;
+  /** Names of configured environment variables — never values. */
+  env_keys: string[];
+  /** Names of configured request headers — never values. */
+  header_keys: string[];
 }
 
-/** Settings overview returned by `get_settings_overview` / `set_permission`. */
+/** One key/value row in the MCP add/edit form. */
+export interface McpKeyValueInput {
+  key: string;
+  /** Blank means "keep the stored secret" when `key` is already configured. */
+  value: string;
+}
+
+/**
+ * Add/edit payload for `upsert_mcp_server` (camelCase JS keys; response DTOs
+ * stay snake_case). `originalName` is the config key being edited; omit/null
+ * to add a new server (an existing name is a collision, never an overwrite).
+ * `removeEnvKeys` / `removeHeaderKeys` explicitly drop stored entries; blank
+ * values for other configured keys keep their stored secret.
+ */
+export interface McpServerInput {
+  name: string;
+  originalName?: string | null;
+  transport: McpTransport;
+  command?: string;
+  args?: string[];
+  url?: string;
+  env?: McpKeyValueInput[];
+  headers?: McpKeyValueInput[];
+  removeEnvKeys?: string[];
+  removeHeaderKeys?: string[];
+  enabled?: boolean;
+}
+
+/** Settings overview returned by `get_settings_overview` / `set_permission` / MCP mutations. */
 export interface SettingsOverview {
   /** Absolute path of the global config file. */
   config_path: string;
@@ -573,6 +618,35 @@ export function setPermission(
   effect: PermissionEffect,
 ): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_permission', { action, effect });
+}
+
+/**
+ * Add or edit one global MCP server (T13). The host validates the payload,
+ * writes only `[mcp.servers.<name>]` in the global config (preserving other
+ * keys and blank-value secrets), rebuilds the runtime so MCP tools reconnect
+ * live (busy turns are refused), and resolves with the refreshed overview.
+ */
+export function upsertMcpServer(input: McpServerInput): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('upsert_mcp_server', { input });
+}
+
+/**
+ * Remove one global MCP server from the global config and reconnect MCP
+ * servers so its tools disappear; resolves with the refreshed overview.
+ */
+export function deleteMcpServer(name: string): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('delete_mcp_server', { name });
+}
+
+/**
+ * Enable or disable one global MCP server (connection config preserved) and
+ * reconnect live; resolves with the refreshed overview.
+ */
+export function setMcpServerEnabled(
+  name: string,
+  enabled: boolean,
+): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('set_mcp_server_enabled', { name, enabled });
 }
 
 /**

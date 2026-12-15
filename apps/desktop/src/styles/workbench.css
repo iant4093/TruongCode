@@ -5036,6 +5036,346 @@
   line-height: 1.45;
 }
 
+/* ---------------------------------------------------- T13 MCP management -- */
+.mcp-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  margin: 2px 0 10px;
+}
+
+.mcp-toolbar-copy {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  font-size: 12px;
+}
+
+.mcp-count {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.mcp-add-server {
+  flex: none;
+  min-height: 30px;
+  padding: 5px 11px;
+}
+
+.mcp-empty-add {
+  margin-top: 10px;
+  min-height: 30px;
+  padding: 5px 11px;
+}
+
+.mcp-row {
+  flex-wrap: wrap;
+}
+
+.mcp-row.is-pending {
+  opacity: 0.75;
+}
+
+.mcp-row-copy {
+  flex: 1 1 200px;
+}
+
+.mcp-row-keys {
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.mcp-row-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 2px;
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+.mcp-row-action {
+  min-height: 27px;
+  padding: 3px 7px;
+  font-size: 11.5px;
+  gap: 5px;
+}
+
+.mcp-row-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 4px;
+}
+
+.mcp-row-toggle-label {
+  font-size: 11px;
+  min-width: 16px;
+  text-align: right;
+}
+
+/* Add/edit dialog */
+.confirm-dialog.mcp-dialog {
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  padding: 20px;
+}
+
+.mcp-dialog-heading {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.mcp-dialog-heading h3 {
+  margin: 0 0 3px;
+  font-size: 16px;
+}
+
+.mcp-dialog-heading p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.mcp-dialog-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--surface-stage);
+  color: var(--text-secondary);
+}
+
+.mcp-form {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mcp-field {
+  margin-bottom: 10px;
+}
+
+.settings-field > span.mcp-hint,
+.mcp-hint {
+  display: block;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.45;
+}
+
+.mcp-required {
+  color: var(--danger-text);
+  margin-left: 1px;
+}
+
+.mcp-field-error {
+  margin-top: 4px;
+  color: var(--danger-text);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.mcp-transport-group {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.mcp-transport-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--surface-stage);
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s;
+}
+
+.mcp-transport-option:hover {
+  border-color: var(--border-strong);
+}
+
+.mcp-transport-option.is-active {
+  border-color: var(--border-strong);
+  background: var(--surface-input);
+}
+
+.mcp-transport-option input[type='radio'] {
+  margin: 2px 0 0;
+  accent-color: var(--text-primary);
+}
+
+.mcp-transport-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mcp-transport-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.mcp-transport-hint {
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.mcp-args {
+  min-height: 74px;
+  resize: vertical;
+  line-height: 1.5;
+}
+
+.mcp-kv-section {
+  margin: 2px 0 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  background: var(--surface-stage);
+}
+
+.mcp-kv-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.mcp-kv-head .settings-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.mcp-add-row {
+  flex: none;
+  min-height: 27px;
+  padding: 3px 7px;
+  font-size: 11.5px;
+  gap: 4px;
+}
+
+.mcp-kv-empty {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+}
+
+.mcp-kv-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.mcp-kv-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mcp-kv-key {
+  flex: 0 0 38%;
+  min-width: 0;
+  font-size: 12px;
+  min-height: 31px;
+  padding: 5px 8px;
+}
+
+.mcp-kv-row.is-configured .mcp-kv-key {
+  background: var(--surface-card);
+  color: var(--text-secondary);
+  border-style: dashed;
+  cursor: default;
+}
+
+.mcp-kv-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  min-height: 31px;
+  padding: 5px 8px;
+}
+
+.mcp-kv-remove {
+  flex: none;
+  width: 27px;
+  height: 27px;
+  color: var(--text-muted);
+}
+
+.mcp-kv-row.is-configured .mcp-kv-remove {
+  color: var(--danger-text);
+}
+
+.mcp-enabled-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0 4px;
+}
+
+.mcp-enabled-row .settings-card-title {
+  font-size: 12.5px;
+}
+
+.mcp-enabled-row .mcp-hint {
+  margin: 2px 0 0;
+}
+
+.mcp-form-error {
+  margin-top: 6px;
+}
+
+.mcp-dialog-actions {
+  margin-top: 10px;
+}
+
+.mcp-dialog-actions .button {
+  min-height: 32px;
+}
+
+/* Remove confirmation reuses the delete-dialog styles. */
+.mcp-delete-dialog code {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 1100px) {
+  .mcp-row-actions {
+    width: 100%;
+    justify-content: flex-start;
+    margin-left: 36px;
+  }
+}
+
 .shortcut-groups {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

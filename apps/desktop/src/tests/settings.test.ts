@@ -3,15 +3,21 @@
 // read-only shortcuts reference, and the Models/Providers page grouping helpers.
 // No DOM or Tauri required.
 import { describe, expect, it } from 'vitest';
-import type { ModelDto, SetupProvider } from '../contract';
+import type { McpServerSetting, ModelDto, SetupProvider } from '../contract';
 import {
   PERMISSION_ACTION_META,
   PERMISSION_EFFECT_META,
   SETTINGS_TABS,
   filterSetupProviders,
   groupModelsByProvider,
+  mcpAddRow,
+  mcpFormFromServer,
+  mcpFormHasErrors,
+  mcpRemoveRow,
+  mcpServerInputFromForm,
   mcpServerMeta,
   mcpTransportLabel,
+  mcpUpdateRow,
   permissionEffectLabel,
   permissionEffectMeta,
   permissionLabel,
@@ -20,7 +26,9 @@ import {
   providerKeySourceLabel,
   providerModelCount,
   shortcutGroups,
+  splitMcpArgs,
   splitProvidersByConnection,
+  validateMcpServerForm,
 } from '../lib/settings';
 
 describe('settings tabs', () => {
@@ -203,6 +211,299 @@ describe('MCP display helpers', () => {
     expect(mcpTransportLabel('http')).toBe('HTTP');
     expect(mcpServerMeta({ transport: 'stdio', enabled: true })).toBe('stdio · Enabled');
     expect(mcpServerMeta({ transport: 'http', enabled: false })).toBe('HTTP · Disabled');
+  });
+});
+
+describe('MCP management helpers (T13)', () => {
+  const stdioServer: McpServerSetting = {
+    name: 'local',
+    transport: 'stdio',
+    summary: 'node server.js --stdio',
+    enabled: true,
+    command: 'node',
+    args: ['server.js', '--stdio'],
+    url: '',
+    env_keys: ['API_TOKEN', 'MODE'],
+    header_keys: [],
+  };
+  const httpServer: McpServerSetting = {
+    name: 'remote',
+    transport: 'http',
+    summary: 'https://mcp.example.test/mcp',
+    enabled: false,
+    command: '',
+    args: [],
+    url: 'https://mcp.example.test/mcp',
+    env_keys: [],
+    header_keys: ['Authorization'],
+  };
+
+  it('builds a clean add form and prefills edit fields without any stored secret', () => {
+    const blank = mcpFormFromServer(null);
+    expect(blank).toMatchObject({
+      name: '',
+      transport: 'stdio',
+      command: '',
+      argsText: '',
+      url: '',
+      enabled: true,
+      originalName: null,
+      envRows: [],
+      headerRows: [],
+    });
+    const edit = mcpFormFromServer(stdioServer);
+    expect(edit.originalName).toBe('local');
+    expect(edit.name).toBe('local');
+    expect(edit.command).toBe('node');
+    expect(edit.argsText).toBe('server.js\n--stdio');
+    expect(edit.enabled).toBe(true);
+    expect(edit.envRows).toEqual([
+      { id: 'env-configured-0-API_TOKEN', key: 'API_TOKEN', value: '', configured: true },
+      { id: 'env-configured-1-MODE', key: 'MODE', value: '', configured: true },
+    ]);
+    expect(edit.headerRows).toEqual([]);
+    expect(JSON.stringify(edit)).not.toContain('secret');
+    const httpEdit = mcpFormFromServer(httpServer);
+    expect(httpEdit.transport).toBe('http');
+    expect(httpEdit.url).toBe('https://mcp.example.test/mcp');
+    expect(httpEdit.enabled).toBe(false);
+    expect(httpEdit.headerRows).toEqual([
+      {
+        id: 'header-configured-0-Authorization',
+        key: 'Authorization',
+        value: '',
+        configured: true,
+      },
+    ]);
+  });
+
+  it('splits arguments one per line and ignores blank lines', () => {
+    expect(splitMcpArgs('-y\r\n@linear/mcp-server\n\n  --stdio  \n')).toEqual([
+      '-y',
+      '@linear/mcp-server',
+      '--stdio',
+    ]);
+    expect(splitMcpArgs('   \n\n')).toEqual([]);
+  });
+
+  it('adds, updates and removes rows while recording removed stored keys', () => {
+    let form = mcpFormFromServer(stdioServer);
+    form = mcpAddRow(form, 'env', 'env-new-1');
+    expect(form.envRows).toHaveLength(3);
+    expect(form.envRows[2]).toMatchObject({ key: '', value: '', configured: false });
+    form = mcpUpdateRow(form, 'env', 'env-new-1', { key: 'EXTRA', value: 'value-1' });
+    expect(form.envRows[2]).toMatchObject({ key: 'EXTRA', value: 'value-1' });
+    // Removing a new row does not mark a stored key for deletion.
+    form = mcpRemoveRow(form, 'env', 'env-new-1');
+    expect(form.removedEnvKeys).toEqual([]);
+    // Removing a configured row records the stored key and drops the row.
+    form = mcpRemoveRow(form, 'env', 'env-configured-0-API_TOKEN');
+    expect(form.envRows.map((row) => row.key)).toEqual(['MODE']);
+    expect(form.removedEnvKeys).toEqual(['API_TOKEN']);
+    expect(mcpRemoveRow(form, 'env', 'missing-id')).toBe(form);
+
+    let http = mcpFormFromServer(httpServer);
+    http = mcpRemoveRow(http, 'header', 'header-configured-0-Authorization');
+    expect(http.headerRows).toEqual([]);
+    expect(http.removedHeaderKeys).toEqual(['Authorization']);
+  });
+
+  it('maps stdio and HTTP form state to the exact upsert payload', () => {
+    let form = mcpFormFromServer(null);
+    form = {
+      ...form,
+      name: '  local  ',
+      command: '  node  ',
+      argsText: 'server.js\n--stdio\n',
+      envRows: [
+        { id: 'e1', key: 'API_TOKEN', value: 'secret-1', configured: false },
+        { id: 'e2', key: '  ', value: '   ', configured: false },
+        { id: 'e3', key: 'MODE', value: 'test', configured: false },
+      ],
+      headerRows: [{ id: 'h1', key: 'Ignored', value: 'ignored', configured: false }],
+    };
+    expect(mcpServerInputFromForm(form)).toEqual({
+      name: 'local',
+      originalName: null,
+      transport: 'stdio',
+      command: 'node',
+      args: ['server.js', '--stdio'],
+      url: '',
+      env: [
+        { key: 'API_TOKEN', value: 'secret-1' },
+        { key: 'MODE', value: 'test' },
+      ],
+      headers: [],
+      removeEnvKeys: [],
+      removeHeaderKeys: [],
+      enabled: true,
+    });
+
+    // Edit an HTTP server: blank stored Authorization stays, X-Trace is removed
+    // explicitly, a new header is added; stdio fields are never sent.
+    let http = mcpFormFromServer(httpServer);
+    http = mcpAddRow(http, 'header', 'header-new-1');
+    http = mcpUpdateRow(http, 'header', 'header-new-1', { key: 'X-Trace', value: 'on' });
+    http = mcpUpdateRow(http, 'header', 'header-configured-0-Authorization', {
+      value: '',
+    });
+    http = {
+      ...http,
+      command: 'ignored',
+      argsText: 'ignored',
+      envRows: [{ id: 'e', key: 'IGNORED', value: 'ignored', configured: false }],
+    };
+    expect(mcpServerInputFromForm(http)).toEqual({
+      name: 'remote',
+      originalName: 'remote',
+      transport: 'http',
+      command: '',
+      args: [],
+      url: 'https://mcp.example.test/mcp',
+      env: [],
+      headers: [
+        { key: 'Authorization', value: '' },
+        { key: 'X-Trace', value: 'on' },
+      ],
+      removeEnvKeys: [],
+      removeHeaderKeys: [],
+      enabled: false,
+    });
+    http = mcpRemoveRow(http, 'header', 'header-configured-0-Authorization');
+    expect(mcpServerInputFromForm(http).removeHeaderKeys).toEqual(['Authorization']);
+    expect(mcpServerInputFromForm(http).headers).toEqual([{ key: 'X-Trace', value: 'on' }]);
+
+    // Edit a stdio server: configured blank rows are sent as blank (keep), a
+    // provided value replaces, and explicit removals travel as key lists.
+    let stdio = mcpFormFromServer(stdioServer);
+    stdio = mcpUpdateRow(stdio, 'env', 'env-configured-1-MODE', { value: 'prod' });
+    stdio = mcpRemoveRow(stdio, 'env', 'env-configured-0-API_TOKEN');
+    expect(mcpServerInputFromForm(stdio)).toMatchObject({
+      name: 'local',
+      originalName: 'local',
+      transport: 'stdio',
+      command: 'node',
+      args: ['server.js', '--stdio'],
+      env: [{ key: 'MODE', value: 'prod' }],
+      removeEnvKeys: ['API_TOKEN'],
+      removeHeaderKeys: [],
+      enabled: true,
+    });
+  });
+
+  it('validates names, collisions, transports and required fields inline', () => {
+    const ok = validateMcpServerForm(
+      { ...mcpFormFromServer(null), name: 'local', command: 'node' },
+      [httpServer],
+    );
+    expect(mcpFormHasErrors(ok)).toBe(false);
+    const blank = validateMcpServerForm(mcpFormFromServer(null), []);
+    expect(blank.name).toContain('Enter a server name');
+    expect(blank.command).toContain('Enter the command');
+    expect(mcpFormHasErrors(blank)).toBe(true);
+    expect(
+      validateMcpServerForm({ ...mcpFormFromServer(null), name: 'Bad Name', command: 'node' }, [])
+        .name,
+    ).toContain('Use lowercase letters');
+    expect(
+      validateMcpServerForm({ ...mcpFormFromServer(null), name: '_bad', command: 'node' }, [])
+        .name,
+    ).toContain('Use lowercase letters');
+    expect(
+      validateMcpServerForm({ ...mcpFormFromServer(null), name: 'a'.repeat(65), command: 'node' }, [])
+        .name,
+    ).toContain('64 characters or fewer');
+    // Add collision vs edit of the same server vs edit rename collision.
+    expect(
+      validateMcpServerForm({ ...mcpFormFromServer(null), name: 'remote', transport: 'http', url: 'https://x.test/mcp' }, [httpServer]).name,
+    ).toContain('already exists');
+    expect(
+      validateMcpServerForm(mcpFormFromServer(httpServer), [httpServer, stdioServer]).name,
+    ).toBeNull();
+    expect(
+      validateMcpServerForm({ ...mcpFormFromServer(httpServer), name: 'local' }, [httpServer, stdioServer]).name,
+    ).toContain('already exists');
+
+    // stdio: command/args validation; env rows validated, stored blank rows are valid.
+    expect(
+      validateMcpServerForm({ ...mcpFormFromServer(null), name: 's', command: '   ' }, []).command,
+    ).toContain('Enter the command');
+    expect(
+      validateMcpServerForm(
+        { ...mcpFormFromServer(null), name: 's', command: 'node', argsText: 'a\n'.repeat(65) },
+        [],
+      ).args,
+    ).toContain('at most 64 arguments');
+    expect(
+      validateMcpServerForm(
+        { ...mcpFormFromServer(null), name: 's', command: 'node', argsText: 'x'.repeat(2049) },
+        [],
+      ).args,
+    ).toContain('2048 characters or fewer');
+    // A stored configured row with a blank value is valid (keep secret).
+    expect(validateMcpServerForm(mcpFormFromServer(stdioServer), [stdioServer]).env).toBeNull();
+    let withBlankNew = mcpAddRow(mcpFormFromServer(stdioServer), 'env', 'env-new-1');
+    withBlankNew = mcpUpdateRow(withBlankNew, 'env', 'env-new-1', { key: 'NEW_KEY' });
+    expect(validateMcpServerForm(withBlankNew, [stdioServer]).env).toContain(
+      'Enter a value for environment variable `NEW_KEY`',
+    );
+    let badKey = mcpAddRow(mcpFormFromServer(stdioServer), 'env', 'env-new-1');
+    badKey = mcpUpdateRow(badKey, 'env', 'env-new-1', { key: 'NOT-VALID', value: 'x' });
+    expect(validateMcpServerForm(badKey, [stdioServer]).env).toContain(
+      'Invalid environment variable name `NOT-VALID`',
+    );
+    let duplicate = mcpAddRow(mcpFormFromServer(stdioServer), 'env', 'env-new-1');
+    duplicate = mcpUpdateRow(duplicate, 'env', 'env-new-1', { key: 'MODE', value: 'x' });
+    expect(validateMcpServerForm(duplicate, [stdioServer]).env).toContain(
+      'Duplicate environment variable `MODE`',
+    );
+    let controlValue = mcpAddRow(mcpFormFromServer(stdioServer), 'env', 'env-new-1');
+    controlValue = mcpUpdateRow(controlValue, 'env', 'env-new-1', {
+      key: 'EXTRA',
+      value: 'line1\nline2',
+    });
+    expect(validateMcpServerForm(controlValue, [stdioServer]).env).toContain(
+      'cannot contain control characters',
+    );
+    let orphanValue = mcpAddRow(mcpFormFromServer(stdioServer), 'env', 'env-new-1');
+    orphanValue = mcpUpdateRow(orphanValue, 'env', 'env-new-1', { value: 'orphan' });
+    expect(validateMcpServerForm(orphanValue, [stdioServer]).env).toContain(
+      'Enter a name for each environment variable',
+    );
+
+    // HTTP: URL rules mirrored from the host.
+    const httpBase = { ...mcpFormFromServer(null), name: 'web', transport: 'http' as const };
+    expect(validateMcpServerForm(httpBase, []).url).toContain('Enter the server URL');
+    expect(validateMcpServerForm({ ...httpBase, url: 'ftp://x.test/mcp' }, []).url).toContain(
+      'must start with `http://` or `https://`',
+    );
+    expect(validateMcpServerForm({ ...httpBase, url: 'https:///mcp' }, []).url).toContain(
+      'full server URL with a host',
+    );
+    expect(validateMcpServerForm({ ...httpBase, url: 'https://mcp example.test' }, []).url).toContain(
+      'cannot contain spaces',
+    );
+    expect(
+      validateMcpServerForm({ ...httpBase, url: 'http://localhost:3000/mcp' }, []).url,
+    ).toBeNull();
+    expect(
+      validateMcpServerForm({ ...httpBase, url: 'https://mcp.example.test/mcp' }, []).url,
+    ).toBeNull();
+    // Headers: invalid names, blank new values; configured blank values are valid.
+    expect(validateMcpServerForm(mcpFormFromServer(httpServer), [httpServer]).headers).toBeNull();
+    let badHeader = mcpAddRow(mcpFormFromServer(httpServer), 'header', 'header-new-1');
+    badHeader = mcpUpdateRow(badHeader, 'header', 'header-new-1', {
+      key: 'Bad Header',
+      value: 'x',
+    });
+    expect(validateMcpServerForm(badHeader, [httpServer]).headers).toContain(
+      'Invalid header name `Bad Header`',
+    );
+    let blankHeader = mcpAddRow(mcpFormFromServer(httpServer), 'header', 'header-new-1');
+    blankHeader = mcpUpdateRow(blankHeader, 'header', 'header-new-1', { key: 'X-New' });
+    expect(validateMcpServerForm(blankHeader, [httpServer]).headers).toContain(
+      'Enter a value for header `X-New`',
+    );
   });
 });
 

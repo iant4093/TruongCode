@@ -4,7 +4,15 @@
 // provider / split providers into connected vs available for the Models and
 // Providers pages. Only real features are listed; no fake pages or shortcuts.
 
-import type { McpServerSetting, ModelDto, PermissionEffect, SetupProvider } from '../contract';
+import type {
+  McpKeyValueInput,
+  McpServerInput,
+  McpServerSetting,
+  McpTransport,
+  ModelDto,
+  PermissionEffect,
+  SetupProvider,
+} from '../contract';
 import { modelDisplayLabel, providerLabel } from './view';
 
 export type SettingsTabId =
@@ -254,6 +262,352 @@ export function mcpTransportLabel(transport: string): string {
 /** Secondary label for one MCP server row (transport + enabled state). */
 export function mcpServerMeta(server: Pick<McpServerSetting, 'transport' | 'enabled'>): string {
   return `${mcpTransportLabel(server.transport)} · ${server.enabled ? 'Enabled' : 'Disabled'}`;
+}
+
+// ---------------------------------------------------------------------------
+// MCP server management helpers (T13)
+// ---------------------------------------------------------------------------
+
+/** Limits mirrored from the Rust host validation (`settings.rs`). */
+export const MCP_NAME_MAX_CHARS = 64;
+export const MCP_ARGS_MAX = 64;
+export const MCP_ENTRIES_MAX = 64;
+export const MCP_KEY_MAX_CHARS = 128;
+export const MCP_VALUE_MAX_CHARS = 16_384;
+export const MCP_URL_MAX_CHARS = 2048;
+export const MCP_COMMAND_MAX_CHARS = 1024;
+export const MCP_ARG_MAX_CHARS = 2048;
+
+/** One env/header key-value row in the MCP add/edit form. */
+export interface McpFormRow {
+  /** Stable React key; not sent to the host. */
+  id: string;
+  key: string;
+  value: string;
+  /**
+   * True for a key already stored on the server: the key text is locked and a
+   * blank value means "keep the stored secret". Values are never prefilled.
+   */
+  configured: boolean;
+}
+
+/** Mutable state of the MCP add/edit modal (never contains a stored secret). */
+export interface McpServerFormState {
+  name: string;
+  transport: McpTransport;
+  command: string;
+  /** One argument per line. */
+  argsText: string;
+  url: string;
+  envRows: McpFormRow[];
+  headerRows: McpFormRow[];
+  enabled: boolean;
+  /** Stored keys the user removed; sent so the host deletes them. */
+  removedEnvKeys: string[];
+  removedHeaderKeys: string[];
+  /** Config key being edited, or null when adding. */
+  originalName: string | null;
+}
+
+/** Field-level inline validation messages (null = valid). */
+export interface McpFormErrors {
+  name: string | null;
+  command: string | null;
+  url: string | null;
+  args: string | null;
+  env: string | null;
+  headers: string | null;
+}
+
+const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+// RFC 9110 token characters accepted for header names.
+const HEADER_KEY_PATTERN = /^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$/;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+/** Split the one-argument-per-line textarea into trimmed, non-empty args. */
+export function splitMcpArgs(argsText: string): string[] {
+  return argsText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+function emptyRow(id: string): McpFormRow {
+  return { id, key: '', value: '', configured: false };
+}
+
+/**
+ * Build the add/edit form state from a listed server (or a clean add form).
+ * Existing env/header keys become locked rows with an empty value so the user
+ * can leave the secret untouched; stored values never reach this function.
+ */
+export function mcpFormFromServer(server?: McpServerSetting | null): McpServerFormState {
+  if (!server) {
+    return {
+      name: '',
+      transport: 'stdio',
+      command: '',
+      argsText: '',
+      url: '',
+      envRows: [],
+      headerRows: [],
+      enabled: true,
+      removedEnvKeys: [],
+      removedHeaderKeys: [],
+      originalName: null,
+    };
+  }
+  return {
+    name: server.name,
+    transport: server.transport,
+    command: server.command,
+    argsText: server.args.join('\n'),
+    url: server.url,
+    envRows: server.env_keys.map((key, index) => ({
+      id: `env-configured-${index}-${key}`,
+      key,
+      value: '',
+      configured: true,
+    })),
+    headerRows: server.header_keys.map((key, index) => ({
+      id: `header-configured-${index}-${key}`,
+      key,
+      value: '',
+      configured: true,
+    })),
+    enabled: server.enabled,
+    removedEnvKeys: [],
+    removedHeaderKeys: [],
+    originalName: server.name,
+  };
+}
+
+/** Append a blank editable row to the env or header list. */
+export function mcpAddRow(
+  form: McpServerFormState,
+  field: 'env' | 'header',
+  id: string,
+): McpServerFormState {
+  return field === 'env'
+    ? { ...form, envRows: [...form.envRows, emptyRow(id)] }
+    : { ...form, headerRows: [...form.headerRows, emptyRow(id)] };
+}
+
+/**
+ * Remove one row. Removing a stored (configured) key also records it in
+ * `removedEnvKeys` / `removedHeaderKeys` so the host deletes the secret.
+ */
+export function mcpRemoveRow(
+  form: McpServerFormState,
+  field: 'env' | 'header',
+  id: string,
+): McpServerFormState {
+  if (field === 'env') {
+    const row = form.envRows.find((candidate) => candidate.id === id);
+    if (!row) return form;
+    const envRows = form.envRows.filter((candidate) => candidate.id !== id);
+    return row.configured
+      ? { ...form, envRows, removedEnvKeys: [...new Set([...form.removedEnvKeys, row.key])] }
+      : { ...form, envRows };
+  }
+  const row = form.headerRows.find((candidate) => candidate.id === id);
+  if (!row) return form;
+  const headerRows = form.headerRows.filter((candidate) => candidate.id !== id);
+  return row.configured
+    ? {
+        ...form,
+        headerRows,
+        removedHeaderKeys: [...new Set([...form.removedHeaderKeys, row.key])],
+      }
+    : { ...form, headerRows };
+}
+
+/** Update one row's key or value in place (by id). */
+export function mcpUpdateRow(
+  form: McpServerFormState,
+  field: 'env' | 'header',
+  id: string,
+  patch: Partial<Pick<McpFormRow, 'key' | 'value'>>,
+): McpServerFormState {
+  const update = (rows: McpFormRow[]) =>
+    rows.map((row) => (row.id === id ? { ...row, ...patch } : row));
+  return field === 'env'
+    ? { ...form, envRows: update(form.envRows) }
+    : { ...form, headerRows: update(form.headerRows) };
+}
+
+function validateKeyValueRows(
+  rows: readonly McpFormRow[],
+  field: 'env' | 'header',
+): string | null {
+  const kind = field === 'env' ? 'environment variable' : 'header';
+  if (rows.length > MCP_ENTRIES_MAX) {
+    return `Add at most ${MCP_ENTRIES_MAX} ${kind}s per server.`;
+  }
+  const seen = new Set<string>();
+  for (const row of rows) {
+    const key = row.key.trim();
+    const blankValue = row.value.trim().length === 0;
+    if (key.length === 0) {
+      if (blankValue) continue;
+      return `Enter a name for each ${kind}, or remove the row.`;
+    }
+    if (key.length > MCP_KEY_MAX_CHARS) {
+      return `The ${kind} name must be ${MCP_KEY_MAX_CHARS} characters or fewer.`;
+    }
+    if (field === 'env' && !ENV_KEY_PATTERN.test(key)) {
+      return `Invalid environment variable name \`${key}\`: use letters, numbers and \`_\`, starting with a letter or \`_\`.`;
+    }
+    if (field === 'header' && !HEADER_KEY_PATTERN.test(key)) {
+      return `Invalid header name \`${key}\`: use letters, numbers and \`-\` (for example \`Authorization\`).`;
+    }
+    if (seen.has(key)) {
+      return `Duplicate ${kind} \`${key}\`; list each key once.`;
+    }
+    seen.add(key);
+    if (blankValue) {
+      if (row.configured) continue;
+      return `Enter a value for ${kind} \`${key}\`, or remove the row.`;
+    }
+    if (row.value.length > MCP_VALUE_MAX_CHARS) {
+      return `The value for ${kind} \`${key}\` must be ${MCP_VALUE_MAX_CHARS} characters or fewer.`;
+    }
+    if (CONTROL_CHARS.test(row.value)) {
+      return `The value for ${kind} \`${key}\` cannot contain control characters or line breaks.`;
+    }
+  }
+  return null;
+}
+
+function mcpUrlError(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return 'Enter the server URL, for example `http://localhost:3000/mcp` or `https://mcp.example.com/mcp`.';
+  }
+  if (trimmed.length > MCP_URL_MAX_CHARS) {
+    return `The server URL must be ${MCP_URL_MAX_CHARS} characters or fewer.`;
+  }
+  if (/[\s\u0000-\u001f\u007f]/.test(trimmed)) {
+    return 'The server URL cannot contain spaces or control characters.';
+  }
+  const rest = trimmed.startsWith('https://')
+    ? trimmed.slice('https://'.length)
+    : trimmed.startsWith('http://')
+      ? trimmed.slice('http://'.length)
+      : null;
+  if (rest === null) {
+    return 'The server URL must start with `http://` or `https://`.';
+  }
+  if (trimmed.split('://').length !== 2) {
+    return 'Enter a valid server URL such as `https://mcp.example.com/mcp`.';
+  }
+  const authority = rest.split(/[/?#]/)[0] ?? '';
+  const at = authority.lastIndexOf('@');
+  const host = at >= 0 ? authority.slice(at + 1) : authority;
+  const hostOnly = host.split(':')[0] ?? '';
+  if (
+    hostOnly.length === 0 ||
+    (!hostOnly.includes('.') && hostOnly !== 'localhost' && !hostOnly.startsWith('['))
+  ) {
+    return 'Enter a full server URL with a host, for example `http://localhost:3000/mcp` or `https://mcp.example.com/mcp`.';
+  }
+  return null;
+}
+
+function mcpNameError(form: McpServerFormState, existing: readonly McpServerSetting[]): string | null {
+  const name = form.name.trim();
+  if (name.length === 0) {
+    return 'Enter a server name, for example `linear` or `local-tools`.';
+  }
+  if (name.length > MCP_NAME_MAX_CHARS) {
+    return `Server names must be ${MCP_NAME_MAX_CHARS} characters or fewer.`;
+  }
+  if (!/^[a-z0-9][a-z0-9_-]*$/.test(name)) {
+    return 'Use lowercase letters, numbers, `-` or `_` for the server name (start with a letter or number).';
+  }
+  const exists = existing.some((server) => server.name === name);
+  if (form.originalName === null) {
+    if (exists) {
+      return `An MCP server named \`${name}\` already exists. Edit it instead, or choose a different name.`;
+    }
+  } else if (name !== form.originalName && exists) {
+    return `An MCP server named \`${name}\` already exists. Choose a different name.`;
+  }
+  return null;
+}
+
+/**
+ * Validate the add/edit form before sending it to the host. Messages mirror the
+ * Rust validation in `settings.rs` so inline errors match host refusals.
+ */
+export function validateMcpServerForm(
+  form: McpServerFormState,
+  existing: readonly McpServerSetting[],
+): McpFormErrors {
+  const errors: McpFormErrors = {
+    name: mcpNameError(form, existing),
+    command: null,
+    url: null,
+    args: null,
+    env: null,
+    headers: null,
+  };
+  if (form.transport === 'stdio') {
+    const command = form.command.trim();
+    if (command.length === 0) {
+      errors.command = 'Enter the command to run for this stdio server.';
+    } else if (command.length > MCP_COMMAND_MAX_CHARS) {
+      errors.command = `The command must be ${MCP_COMMAND_MAX_CHARS} characters or fewer.`;
+    } else if (CONTROL_CHARS.test(command)) {
+      errors.command = 'The command cannot contain control characters.';
+    }
+    const args = splitMcpArgs(form.argsText);
+    if (args.length > MCP_ARGS_MAX) {
+      errors.args = `Add at most ${MCP_ARGS_MAX} arguments per server.`;
+    } else if (args.some((arg) => arg.length > MCP_ARG_MAX_CHARS)) {
+      errors.args = `Each argument must be ${MCP_ARG_MAX_CHARS} characters or fewer.`;
+    } else if (args.some((arg) => CONTROL_CHARS.test(arg))) {
+      errors.args = 'Arguments cannot contain control characters.';
+    }
+    errors.env = validateKeyValueRows(form.envRows, 'env');
+  } else {
+    errors.url = mcpUrlError(form.url);
+    errors.headers = validateKeyValueRows(form.headerRows, 'header');
+  }
+  return errors;
+}
+
+/** True when any field carried an inline validation message. */
+export function mcpFormHasErrors(errors: McpFormErrors): boolean {
+  return Object.values(errors).some((message) => message !== null);
+}
+
+function rowsToInput(rows: readonly McpFormRow[]): McpKeyValueInput[] {
+  return rows
+    .filter((row) => row.key.trim().length > 0 || row.value.trim().length > 0)
+    .map((row) => ({ key: row.key.trim(), value: row.value }));
+}
+
+/**
+ * Map validated form state to the `upsert_mcp_server` payload. Only the active
+ * transport's fields are sent; stored keys left blank are sent with an empty
+ * value so the host keeps the secret; explicit removals are sent as key lists.
+ */
+export function mcpServerInputFromForm(form: McpServerFormState): McpServerInput {
+  const stdio = form.transport === 'stdio';
+  return {
+    name: form.name.trim(),
+    originalName: form.originalName,
+    transport: form.transport,
+    command: stdio ? form.command.trim() : '',
+    args: stdio ? splitMcpArgs(form.argsText) : [],
+    url: stdio ? '' : form.url.trim(),
+    env: stdio ? rowsToInput(form.envRows) : [],
+    headers: stdio ? [] : rowsToInput(form.headerRows),
+    removeEnvKeys: stdio ? [...form.removedEnvKeys] : [],
+    removeHeaderKeys: stdio ? [] : [...form.removedHeaderKeys],
+    enabled: form.enabled,
+  };
 }
 
 export interface ShortcutRow {

@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import type {
   HomeOverview,
+  McpServerInput,
   PermissionEffect,
   SettingsOverview,
   SetupInfo,
@@ -94,6 +95,9 @@ export function SettingsView({
   onBack,
   onRefreshOverview,
   onSetPermission,
+  onUpsertMcpServer,
+  onDeleteMcpServer,
+  onSetMcpServerEnabled,
 }: {
   appVersion: string | null;
   phase: ShellPhase;
@@ -131,6 +135,9 @@ export function SettingsView({
   onBack: () => void;
   onRefreshOverview: () => void;
   onSetPermission: (action: string, effect: PermissionEffect) => void;
+  onUpsertMcpServer: (input: McpServerInput) => Promise<string | null>;
+  onDeleteMcpServer: (name: string) => Promise<string | null>;
+  onSetMcpServerEnabled: (name: string, enabled: boolean) => Promise<string | null>;
 }) {
   const [activeTab, setActiveTab] = useState<SettingsTabId>('preferences');
   const rootRef = useRef<HTMLDivElement>(null);
@@ -332,10 +339,15 @@ export function SettingsView({
           {activeTab === 'mcp' && (
             <McpPanel
               phase={phase}
+              busy={board.busy}
+              locked={inFlight}
               overview={overview}
               loading={overviewLoading}
               error={overviewError}
               onRetry={onRefreshOverview}
+              onUpsertServer={onUpsertMcpServer}
+              onDeleteServer={onDeleteMcpServer}
+              onSetServerEnabled={onSetMcpServerEnabled}
             />
           )}
         </div>

@@ -46,7 +46,7 @@ const RELEASES_URL = 'https://github.com/iant4093/TruongCode/releases';
 const README_URL = 'https://github.com/iant4093/TruongCode/blob/main/README.md';
 const LICENSE_URL = 'https://github.com/iant4093/TruongCode/blob/main/LICENSE';
 
-function ToggleSwitch({
+export function ToggleSwitch({
   checked,
   onChange,
   label,

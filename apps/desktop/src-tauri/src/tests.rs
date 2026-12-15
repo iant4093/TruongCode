@@ -37,6 +37,7 @@ use crate::app::{AppRuntime, DesktopOptions};
 use crate::bridge::test_support::{wait_for_event, RecordingSink};
 use crate::bridge::{EventSink, TauriEventSink};
 use crate::dto::WorkspaceSnapshot;
+use crate::settings::{McpKeyValueInput, McpServerInput};
 use crate::setup::{read_global_config, KeySource};
 
 /// Provider env var name used by the test catalog; unique so the host
@@ -3365,6 +3366,11 @@ async fn settings_overview_reports_global_permissions_and_mcp_without_secrets_or
         overview.mcp_servers[0].summary,
         "demo-mcp --stdio --verbose"
     );
+    assert_eq!(overview.mcp_servers[0].command, "demo-mcp");
+    assert_eq!(overview.mcp_servers[0].args, vec!["--stdio", "--verbose"]);
+    assert!(overview.mcp_servers[0].url.is_empty());
+    assert_eq!(overview.mcp_servers[0].env_keys, vec!["DEMO_SECRET"]);
+    assert!(overview.mcp_servers[0].header_keys.is_empty());
     assert!(!overview.mcp_servers[0].enabled);
     assert_eq!(overview.mcp_servers[1].name, "remote");
     assert_eq!(overview.mcp_servers[1].transport, "http");
@@ -3372,6 +3378,10 @@ async fn settings_overview_reports_global_permissions_and_mcp_without_secrets_or
         overview.mcp_servers[1].summary,
         "https://mcp.example.test/sse"
     );
+    assert_eq!(overview.mcp_servers[1].url, "https://mcp.example.test/sse");
+    assert!(overview.mcp_servers[1].command.is_empty());
+    assert!(overview.mcp_servers[1].env_keys.is_empty());
+    assert_eq!(overview.mcp_servers[1].header_keys, vec!["Authorization"]);
     assert!(overview.mcp_servers[1].enabled);
     assert!(overview
         .mcp_servers
@@ -3381,12 +3391,14 @@ async fn settings_overview_reports_global_permissions_and_mcp_without_secrets_or
     for secret in [
         "super-secret-env-value",
         "super-secret-header-token",
-        "DEMO_SECRET",
-        "Authorization",
         "project-mcp",
     ] {
         assert!(!wire.contains(secret), "overview leaked `{secret}`: {wire}");
     }
+    // Key *names* (not values) are returned so the edit form can leave a stored
+    // secret blank to keep it; the values above are still absent.
+    assert!(wire.contains("DEMO_SECRET"));
+    assert!(wire.contains("Authorization"));
 
     // Create state that set_permission must preserve.
     let created = runtime.new_session().await.expect("session");
@@ -3776,6 +3788,820 @@ async fn set_permission_changes_live_permission_decisions_and_refuses_busy_or_in
 
     runtime.shutdown().await;
     provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// MCP server management (T13): mock Streamable HTTP MCP endpoint + live apply
+// ---------------------------------------------------------------------------
+
+struct MockMcpHttp {
+    addr: std::net::SocketAddr,
+    methods: Arc<Mutex<Vec<String>>>,
+    task: JoinHandle<()>,
+}
+
+impl MockMcpHttp {
+    /// Minimal in-process Streamable HTTP MCP endpoint: initialize (with a
+    /// session id), tools/list (`echo`), tools/call and DELETE. No external
+    /// process and nothing beyond loopback.
+    async fn start() -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind mock MCP listener");
+        let addr = listener.local_addr().expect("mock MCP address");
+        let methods: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let task = tokio::spawn({
+            let methods = Arc::clone(&methods);
+            async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    if let Err(error) =
+                        handle_mock_mcp_connection(stream, Arc::clone(&methods)).await
+                    {
+                        eprintln!("mock MCP connection error: {error}");
+                    }
+                }
+            }
+        });
+        Self {
+            addr,
+            methods,
+            task,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}/mcp", self.addr)
+    }
+
+    fn recorded(&self) -> Vec<String> {
+        self.methods
+            .lock()
+            .map(|methods| methods.clone())
+            .unwrap_or_default()
+    }
+
+    fn count(&self, method: &str) -> usize {
+        self.recorded()
+            .iter()
+            .filter(|entry| entry.as_str() == method)
+            .count()
+    }
+
+    async fn stop(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+struct MockHttpRequest {
+    method: String,
+    body: Value,
+}
+
+async fn read_mock_http_request(
+    stream: &mut TcpStream,
+) -> std::io::Result<Option<MockHttpRequest>> {
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end;
+    loop {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            header_end = position + 4;
+            break;
+        }
+    }
+    let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let mut request_line = lines.next().unwrap_or_default().split_whitespace();
+    let method = request_line.next().unwrap_or_default().to_owned();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse::<usize>().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = buffer[header_end..].to_vec();
+    while body.len() < content_length {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+    let body: Value = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body).unwrap_or(Value::Null)
+    };
+    Ok(Some(MockHttpRequest { method, body }))
+}
+
+async fn write_mock_http(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    session: Option<&str>,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
+    if !body.is_empty() {
+        head.push_str("Content-Type: application/json\r\n");
+    }
+    if let Some(session) = session {
+        head.push_str(&format!("Mcp-Session-Id: {session}\r\n"));
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await
+}
+
+async fn handle_mock_mcp_connection(
+    mut stream: TcpStream,
+    methods: Arc<Mutex<Vec<String>>>,
+) -> std::io::Result<()> {
+    let Some(request) = read_mock_http_request(&mut stream).await? else {
+        return Ok(());
+    };
+    let rpc_method = request
+        .body
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let recorded = if request.method == "DELETE" {
+        "DELETE".to_owned()
+    } else {
+        rpc_method.clone()
+    };
+    if let Ok(mut methods) = methods.lock() {
+        methods.push(recorded);
+    }
+    if request.method == "DELETE" {
+        return write_mock_http(&mut stream, 204, "No Content", None, &[]).await;
+    }
+    let Some(id) = request.body.get("id").cloned() else {
+        // Notifications (`notifications/initialized`) need no body.
+        return write_mock_http(&mut stream, 202, "Accepted", None, &[]).await;
+    };
+    let (result, session) = match rpc_method.as_str() {
+        "initialize" => (
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "mock-mcp", "version": "0.1.0" },
+            }),
+            Some("mock-session-1"),
+        ),
+        "tools/list" => (
+            json!({
+                "tools": [{
+                    "name": "echo",
+                    "description": "Echo a message.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "text": { "type": "string" } },
+                    },
+                }],
+            }),
+            None,
+        ),
+        "tools/call" => {
+            let text = request
+                .body
+                .get("params")
+                .and_then(|params| params.get("arguments"))
+                .and_then(|arguments| arguments.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            (
+                json!({
+                    "content": [{ "type": "text", "text": format!("echo: {text}") }],
+                    "isError": false,
+                }),
+                None,
+            )
+        }
+        other => {
+            let response = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("unknown method: {other}") },
+            });
+            let body = serde_json::to_vec(&response).unwrap_or_default();
+            return write_mock_http(&mut stream, 200, "OK", None, &body).await;
+        }
+    };
+    let response = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+    let body = serde_json::to_vec(&response).unwrap_or_default();
+    write_mock_http(&mut stream, 200, "OK", session, &body).await
+}
+
+fn mcp_http_input(
+    name: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    original_name: Option<&str>,
+    enabled: bool,
+) -> McpServerInput {
+    McpServerInput {
+        name: name.to_owned(),
+        original_name: original_name.map(str::to_owned),
+        transport: "http".to_owned(),
+        command: String::new(),
+        args: Vec::new(),
+        url: url.to_owned(),
+        env: Vec::new(),
+        headers: headers
+            .iter()
+            .map(|(key, value)| McpKeyValueInput {
+                key: (*key).to_owned(),
+                value: (*value).to_owned(),
+            })
+            .collect(),
+        remove_env_keys: Vec::new(),
+        remove_header_keys: Vec::new(),
+        enabled,
+    }
+}
+
+fn mcp_servers_table(raw: &toml::Table) -> Option<&toml::Table> {
+    raw.get("mcp")
+        .and_then(toml::Value::as_table)
+        .and_then(|mcp| mcp.get("servers"))
+        .and_then(toml::Value::as_table)
+}
+
+fn mcp_header(raw: &toml::Table, server: &str, header: &str) -> Option<String> {
+    mcp_servers_table(raw)
+        .and_then(|servers| servers.get(server))
+        .and_then(toml::Value::as_table)
+        .and_then(|entry| entry.get("headers"))
+        .and_then(toml::Value::as_table)
+        .and_then(|headers| headers.get(header))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_server_management_persists_secrets_preserves_state_and_applies_live() {
+    let provider = MockProvider::start(vec![ScriptedTurn::delayed(
+        text_turn("slow reply"),
+        Duration::from_millis(700),
+    )])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    std::fs::create_dir_all(
+        fixture
+            .paths
+            .global_config
+            .parent()
+            .expect("global config has a parent"),
+    )
+    .expect("create config dir");
+    std::fs::write(
+        &fixture.paths.global_config,
+        r#"default_model = "test-model"
+reasoning_effort = "high"
+compaction_threshold = 0.6
+future_key = "keep-me"
+
+[permissions]
+read = "allow"
+edit = "ask"
+
+[agents.build]
+model = "test-model"
+"#,
+    )
+    .expect("seed global config");
+    // Add a project MCP entry + narrowing permission. Neither may ever be
+    // loaded, listed or touched by MCP management.
+    let project_base =
+        std::fs::read_to_string(&fixture.paths.project_config).expect("project config");
+    std::fs::write(
+        &fixture.paths.project_config,
+        format!(
+            "{project_base}\n[permissions]\nedit = \"deny\"\n\n[mcp.servers.project_only]\ntransport = \"stdio\"\ncommand = \"project-mcp\"\n"
+        ),
+    )
+    .expect("append project config");
+    let project_before =
+        std::fs::read_to_string(&fixture.paths.project_config).expect("project config after seed");
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    // Project MCP is never listed or loaded (no warning for project_only).
+    let initial = runtime.bootstrap().await.expect("bootstrap initial");
+    assert!(
+        initial
+            .warnings
+            .iter()
+            .all(|warning| !warning.contains("project_only") && !warning.contains("project-mcp")),
+        "{:?}",
+        initial.warnings
+    );
+    let overview = runtime.settings_overview().await.expect("overview");
+    assert!(overview.mcp_servers.is_empty());
+
+    // State preserved across MCP changes: session, transcript, model, mode, effort.
+    let created = runtime.new_session().await.expect("session");
+    let session_id = created.session.id;
+    runtime.rename_session("MCP session").await.expect("rename");
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        fixture
+            .paths
+            .data_dir
+            .join(opencode_tui::runtime::DB_FILENAME),
+    )
+    .expect("repo");
+    repo.append_message(&Message {
+        id: Uuid::new_v4(),
+        session_id,
+        role: Role::User,
+        parts: vec![MessagePart::Text {
+            text: "Keep this transcript".to_owned(),
+        }],
+        created_at: 1_700_000_000_000,
+    })
+    .expect("append message");
+    drop(repo);
+
+    let mock_one = MockMcpHttp::start().await;
+    let mock_two = MockMcpHttp::start().await;
+
+    // Busy guard: every MCP mutation is refused cleanly while a turn runs; the
+    // config is byte-identical and no MCP connection is attempted.
+    runtime
+        .send_prompt("slow turn")
+        .await
+        .expect("start slow turn");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let config_before_busy =
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config before busy");
+    let busy_add = mcp_http_input(
+        "live",
+        &mock_one.url(),
+        &[("Authorization", "Bearer live-secret")],
+        None,
+        true,
+    );
+    let busy_error = runtime
+        .upsert_mcp_server(busy_add.clone())
+        .await
+        .expect_err("busy add");
+    assert!(
+        busy_error.contains("while a turn is running"),
+        "{busy_error}"
+    );
+    let busy_error = runtime
+        .delete_mcp_server("live")
+        .await
+        .expect_err("busy delete");
+    assert!(
+        busy_error.contains("while a turn is running"),
+        "{busy_error}"
+    );
+    let busy_error = runtime
+        .set_mcp_server_enabled("live", true)
+        .await
+        .expect_err("busy toggle");
+    assert!(
+        busy_error.contains("while a turn is running"),
+        "{busy_error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config after busy"),
+        config_before_busy,
+        "busy refusal never writes the config"
+    );
+    assert_eq!(mock_one.count("initialize"), 0, "no connection while busy");
+    runtime.cancel_turn().await.expect("cancel slow turn");
+    let before = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let transcript_messages = before.messages.len();
+    let config_before_add =
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config before add");
+
+    // --- add: persist + connect live -----------------------------------------
+    let overview = runtime
+        .upsert_mcp_server(busy_add.clone())
+        .await
+        .expect("add live");
+    assert_eq!(overview.mcp_servers.len(), 1);
+    let live = &overview.mcp_servers[0];
+    assert_eq!(live.name, "live");
+    assert_eq!(live.transport, "http");
+    assert_eq!(live.summary, mock_one.url());
+    assert_eq!(live.url, mock_one.url());
+    assert_eq!(live.header_keys, vec!["Authorization"]);
+    assert!(live.env_keys.is_empty());
+    assert!(live.enabled);
+    let wire = serde_json::to_string(&overview).expect("serialize overview");
+    assert!(
+        !wire.contains("live-secret"),
+        "header value must never be returned: {wire}"
+    );
+    assert!(
+        wire.contains("Authorization"),
+        "key name is exposed: {wire}"
+    );
+    assert_eq!(
+        mock_one.count("initialize"),
+        1,
+        "new server connected on add"
+    );
+    assert!(mock_one.count("tools/list") >= 1);
+    let tools = runtime.active_tool_names().await;
+    assert!(
+        tools.iter().any(|name| name == "live_echo"),
+        "new MCP server's tool is live without restart: {tools:?}"
+    );
+    let raw = read_global_config(&fixture.paths.global_config).expect("config after add");
+    assert_eq!(
+        raw.get("reasoning_effort").and_then(toml::Value::as_str),
+        Some("high"),
+        "reasoning_effort preserved"
+    );
+    assert_eq!(
+        raw.get("compaction_threshold")
+            .and_then(toml::Value::as_float),
+        Some(0.6)
+    );
+    assert_eq!(
+        raw.get("future_key").and_then(toml::Value::as_str),
+        Some("keep-me"),
+        "unrelated keys preserved"
+    );
+    assert_eq!(
+        mcp_header(&raw, "live", "Authorization").as_deref(),
+        Some("Bearer live-secret"),
+        "header value is stored in the global config"
+    );
+    let after_add = runtime.bootstrap().await.expect("bootstrap after add");
+    assert_eq!(
+        after_add.session.as_ref().map(|session| session.id),
+        Some(session_id)
+    );
+    assert_eq!(
+        after_add
+            .session
+            .as_ref()
+            .map(|session| session.title.as_str()),
+        Some("MCP session")
+    );
+    assert_eq!(after_add.messages.len(), transcript_messages);
+    assert_eq!(after_add.model_id, before.model_id);
+    assert_eq!(after_add.mode, before.mode);
+    assert_eq!(after_add.reasoning_effort, before.reasoning_effort);
+    assert!(!after_add.busy);
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).expect("project config"),
+        project_before,
+        "MCP management never touches project config"
+    );
+
+    // --- edit: blank header keeps the stored secret; URL switch reconnects ---
+    let edit = mcp_http_input(
+        "live",
+        &mock_two.url(),
+        &[("Authorization", ""), ("X-Trace", "trace-secret")],
+        Some("live"),
+        true,
+    );
+    let overview = runtime.upsert_mcp_server(edit).await.expect("edit live");
+    let live = &overview.mcp_servers[0];
+    assert_eq!(live.url, mock_two.url());
+    assert_eq!(live.header_keys, vec!["Authorization", "X-Trace"]);
+    let wire = serde_json::to_string(&overview).expect("serialize overview");
+    assert!(
+        !wire.contains("live-secret") && !wire.contains("trace-secret"),
+        "no secret value returned: {wire}"
+    );
+    let raw = read_global_config(&fixture.paths.global_config).expect("config after edit");
+    assert_eq!(
+        mcp_header(&raw, "live", "Authorization").as_deref(),
+        Some("Bearer live-secret"),
+        "blank header value keeps the stored secret"
+    );
+    assert_eq!(
+        mcp_header(&raw, "live", "X-Trace").as_deref(),
+        Some("trace-secret")
+    );
+    assert_eq!(
+        mock_one.count("DELETE"),
+        1,
+        "old runtime's MCP client shut down"
+    );
+    assert_eq!(mock_two.count("initialize"), 1, "edited URL connected live");
+    assert!(runtime
+        .active_tool_names()
+        .await
+        .iter()
+        .any(|name| name == "live_echo"));
+
+    // --- disable: tools disappear live, connection config stays intact ------
+    let overview = runtime
+        .set_mcp_server_enabled("live", false)
+        .await
+        .expect("disable live");
+    assert!(!overview.mcp_servers[0].enabled);
+    let raw = read_global_config(&fixture.paths.global_config).expect("config after disable");
+    let entry = mcp_servers_table(&raw)
+        .and_then(|servers| servers.get("live"))
+        .and_then(toml::Value::as_table)
+        .expect("live entry");
+    assert_eq!(
+        entry.get("enabled").and_then(toml::Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        entry.get("url").and_then(toml::Value::as_str),
+        Some(mock_two.url().as_str()),
+        "disable keeps the URL"
+    );
+    assert_eq!(
+        mcp_header(&raw, "live", "Authorization").as_deref(),
+        Some("Bearer live-secret"),
+        "disable keeps stored secrets"
+    );
+    assert_eq!(
+        mock_two.count("DELETE"),
+        1,
+        "disabled server connection shut down"
+    );
+    let tools = runtime.active_tool_names().await;
+    assert!(
+        !tools.iter().any(|name| name == "live_echo"),
+        "disabled server's tools disappear live: {tools:?}"
+    );
+    let after_disable = runtime.bootstrap().await.expect("bootstrap disabled");
+    assert!(
+        after_disable.warnings.is_empty(),
+        "a disabled server is simply not connected (no warning): {:?}",
+        after_disable.warnings
+    );
+    assert_eq!(
+        after_disable.session.as_ref().map(|session| session.id),
+        Some(session_id)
+    );
+    assert_eq!(after_disable.messages.len(), transcript_messages);
+
+    // --- enable: tools return live; already-enabled is a no-op (no reconnect) -
+    let connects_before = mock_two.count("initialize");
+    let overview = runtime
+        .set_mcp_server_enabled("live", true)
+        .await
+        .expect("enable live");
+    assert!(overview.mcp_servers[0].enabled);
+    assert_eq!(
+        mock_two.count("initialize"),
+        connects_before + 1,
+        "enable reconnects the server"
+    );
+    assert!(runtime
+        .active_tool_names()
+        .await
+        .iter()
+        .any(|name| name == "live_echo"));
+    runtime
+        .set_mcp_server_enabled("live", true)
+        .await
+        .expect("no-op enable");
+    assert_eq!(
+        mock_two.count("initialize"),
+        connects_before + 1,
+        "already-enabled toggle does not rebuild the runtime"
+    );
+
+    // --- remove only the target; other servers + keys stay --------------------
+    let mock_third = MockMcpHttp::start().await;
+    let overview = runtime
+        .upsert_mcp_server(mcp_http_input("second", &mock_third.url(), &[], None, true))
+        .await
+        .expect("add second");
+    assert_eq!(
+        overview
+            .mcp_servers
+            .iter()
+            .map(|server| server.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["live", "second"]
+    );
+    assert_eq!(mock_third.count("initialize"), 1);
+    let deletes_before = mock_two.count("DELETE");
+    let overview = runtime
+        .delete_mcp_server("live")
+        .await
+        .expect("delete live");
+    assert_eq!(
+        overview
+            .mcp_servers
+            .iter()
+            .map(|server| server.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["second"],
+        "only the removed server disappears"
+    );
+    assert_eq!(
+        mock_two.count("DELETE"),
+        deletes_before + 1,
+        "removed server's client shut down"
+    );
+    let raw = read_global_config(&fixture.paths.global_config).expect("config after remove");
+    assert!(
+        mcp_servers_table(&raw)
+            .and_then(|servers| servers.get("live"))
+            .is_none(),
+        "removed server entry deleted"
+    );
+    assert!(
+        mcp_servers_table(&raw)
+            .and_then(|servers| servers.get("second"))
+            .is_some(),
+        "other server preserved"
+    );
+    let config_text =
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config text after remove");
+    assert!(
+        !config_text.contains("live-secret") && !config_text.contains("trace-secret"),
+        "removing a server deletes its stored secrets: {config_text}"
+    );
+    let tools = runtime.active_tool_names().await;
+    assert!(!tools.iter().any(|name| name == "live_echo"));
+    assert!(tools.iter().any(|name| name == "second_echo"));
+    let missing = runtime
+        .delete_mcp_server("live")
+        .await
+        .expect_err("second delete");
+    assert!(missing.contains("was not found"), "{missing}");
+
+    // Removing the last server cleans up the empty [mcp] tables and leaves every
+    // other key byte-for-byte equivalent to the original parsed config.
+    let overview = runtime
+        .delete_mcp_server("second")
+        .await
+        .expect("delete second");
+    assert!(overview.mcp_servers.is_empty());
+    let raw = read_global_config(&fixture.paths.global_config).expect("config after cleanup");
+    assert!(raw.get("mcp").is_none(), "empty mcp tables cleaned up");
+    let expected: toml::Table = toml::from_str(&config_before_add).expect("parse original config");
+    assert_eq!(
+        raw, expected,
+        "every non-MCP key survives add/edit/toggle/remove unchanged"
+    );
+
+    // --- validation, collision and missing-server errors ----------------------
+    let clean_before =
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config before errors");
+    let bad_name = runtime
+        .upsert_mcp_server(mcp_http_input("Bad Name", &mock_two.url(), &[], None, true))
+        .await
+        .expect_err("bad name");
+    assert!(
+        bad_name.contains("server name") || bad_name.contains("Server name"),
+        "{bad_name}"
+    );
+    let bad_url = runtime
+        .upsert_mcp_server(mcp_http_input(
+            "ok",
+            "ftp://mcp.example.test/mcp",
+            &[],
+            None,
+            true,
+        ))
+        .await
+        .expect_err("bad url");
+    assert!(bad_url.contains("http://"), "{bad_url}");
+    let missing_toggle = runtime
+        .set_mcp_server_enabled("ghost", false)
+        .await
+        .expect_err("missing toggle");
+    assert!(missing_toggle.contains("was not found"), "{missing_toggle}");
+    let missing_delete = runtime
+        .delete_mcp_server("ghost")
+        .await
+        .expect_err("missing delete");
+    assert!(missing_delete.contains("was not found"), "{missing_delete}");
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config after errors"),
+        clean_before,
+        "failed validation never writes the config"
+    );
+
+    // Add collisions are refused without overwriting the existing server.
+    let mock_final = MockMcpHttp::start().await;
+    runtime
+        .upsert_mcp_server(mcp_http_input("live", &mock_final.url(), &[], None, true))
+        .await
+        .expect("re-add live");
+    let collision = runtime
+        .upsert_mcp_server(mcp_http_input("live", &mock_final.url(), &[], None, true))
+        .await
+        .expect_err("add collision");
+    assert!(collision.contains("already exists"), "{collision}");
+    assert_eq!(mock_final.count("initialize"), 1);
+    runtime
+        .delete_mcp_server("live")
+        .await
+        .expect("cleanup live");
+
+    // --- failed rebuild restores the previous config and keeps the old runtime -
+    let mut broken = read_global_config(&fixture.paths.global_config).expect("config");
+    broken.insert(
+        "reasoning_effort".to_owned(),
+        toml::Value::String("bogus".to_owned()),
+    );
+    let broken_text = crate::setup::serialize_global_config(&broken).expect("serialize broken");
+    std::fs::write(&fixture.paths.global_config, &broken_text).expect("write broken config");
+    let doomed = mcp_http_input("doomed", &mock_final.url(), &[], None, true);
+    let error = runtime
+        .upsert_mcp_server(doomed)
+        .await
+        .expect_err("failed rebuild");
+    assert!(
+        error.contains("failed to apply the MCP server change"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config after rollback"),
+        broken_text,
+        "failed rebuild restores the previous config text"
+    );
+    let overview = runtime
+        .settings_overview()
+        .await
+        .expect("overview after rollback");
+    assert!(
+        overview
+            .mcp_servers
+            .iter()
+            .all(|server| server.name != "doomed"),
+        "rolled-back server is not in the config"
+    );
+    let after_rollback = runtime.bootstrap().await.expect("old runtime still works");
+    assert_eq!(
+        after_rollback.session.as_ref().map(|session| session.id),
+        Some(session_id)
+    );
+    assert_eq!(after_rollback.messages.len(), transcript_messages);
+    assert_eq!(after_rollback.model_id, before.model_id);
+    assert!(!runtime
+        .active_tool_names()
+        .await
+        .iter()
+        .any(|name| name == "doomed_echo"));
+
+    // --- malformed config is a clean error and is never overwritten -----------
+    let malformed = "[mcp.servers.broken\n";
+    std::fs::write(&fixture.paths.global_config, malformed).expect("write malformed config");
+    let overview_error = runtime
+        .settings_overview()
+        .await
+        .expect_err("malformed overview");
+    assert!(
+        overview_error.contains("could not be read"),
+        "{overview_error}"
+    );
+    let add_error = runtime
+        .upsert_mcp_server(mcp_http_input("ok", &mock_final.url(), &[], None, true))
+        .await
+        .expect_err("malformed add");
+    assert!(add_error.contains("could not be read"), "{add_error}");
+    let delete_error = runtime
+        .delete_mcp_server("ok")
+        .await
+        .expect_err("malformed delete");
+    assert!(delete_error.contains("could not be read"), "{delete_error}");
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("malformed config"),
+        malformed,
+        "malformed config is never overwritten"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).expect("project config"),
+        project_before,
+        "MCP management never touches project config"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+    mock_one.stop().await;
+    mock_two.stop().await;
+    mock_third.stop().await;
+    mock_final.stop().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -6003,20 +6829,28 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let demo_keys = mcp[0].as_object().expect("mcp row object");
     assert_eq!(
         demo_keys.len(),
-        4,
-        "exact mcp row keys (no env/headers): {demo_keys:?}"
+        9,
+        "exact mcp row keys (no env/header values): {demo_keys:?}"
     );
-    for key in ["name", "transport", "summary", "enabled"] {
+    for key in [
+        "name",
+        "transport",
+        "summary",
+        "enabled",
+        "command",
+        "args",
+        "url",
+        "env_keys",
+        "header_keys",
+    ] {
         assert!(demo_keys.contains_key(key), "missing mcp key `{key}`");
     }
+    assert_eq!(demo_keys["command"], "demo-mcp");
+    assert_eq!(demo_keys["args"], json!(["--stdio", "--verbose"]));
+    assert_eq!(demo_keys["env_keys"], json!(["DEMO_SECRET"]));
+    assert_eq!(mcp[1]["header_keys"], json!(["Authorization"]));
     let raw_overview = overview.to_string();
-    for secret in [
-        "super-secret",
-        "DEMO_SECRET",
-        "Authorization",
-        "project_only",
-        "project-mcp",
-    ] {
+    for secret in ["super-secret", "project_only", "project-mcp"] {
         assert!(
             !raw_overview.contains(secret),
             "IPC overview leaked `{secret}`: {raw_overview}"
@@ -6098,6 +6932,273 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
         .find(|row| row["action"] == "edit")
         .expect("edit row");
     assert_eq!(edit_still["effect"], "deny");
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T13: MCP management IPC wire shape
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_management_ipc_commands_are_registered_with_the_documented_wire_shape() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    seed_settings_global_config(&fixture);
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // `upsert_mcp_server` takes `{ input: { ...camelCase form keys } }` and
+    // resolves with the refreshed overview. New stdio server + env secret.
+    let added = invoke_ipc(
+        &webview,
+        "upsert_mcp_server",
+        json!({
+            "input": {
+                "name": "ipc",
+                "transport": "stdio",
+                "command": "ipc-mcp",
+                "args": ["--stdio"],
+                "env": [{"key": "IPC_SECRET", "value": "ipc-secret-value"}],
+                "enabled": true
+            }
+        }),
+    )
+    .expect("upsert_mcp_server IPC ok");
+    let rows = added["mcp_servers"].as_array().expect("mcp array");
+    let names: Vec<&str> = rows.iter().filter_map(|row| row["name"].as_str()).collect();
+    assert_eq!(names, vec!["demo", "ipc", "remote"]);
+    let ipc = rows
+        .iter()
+        .find(|row| row["name"] == "ipc")
+        .expect("ipc row");
+    assert_eq!(ipc["transport"], "stdio");
+    assert_eq!(ipc["summary"], "ipc-mcp --stdio");
+    assert_eq!(ipc["command"], "ipc-mcp");
+    assert_eq!(ipc["args"], json!(["--stdio"]));
+    assert_eq!(ipc["env_keys"], json!(["IPC_SECRET"]));
+    assert_eq!(ipc["enabled"], true);
+    let wire = added.to_string();
+    assert!(
+        !wire.contains("ipc-secret-value") && !wire.contains("super-secret"),
+        "IPC overview never returns env/header values: {wire}"
+    );
+    assert!(
+        wire.contains("IPC_SECRET") && wire.contains("DEMO_SECRET"),
+        "key names are exposed for the edit form: {wire}"
+    );
+    let raw = read_global_config(&fixture.paths.global_config).expect("config after add");
+    let entry = mcp_servers_table(&raw)
+        .and_then(|servers| servers.get("ipc"))
+        .and_then(toml::Value::as_table)
+        .expect("ipc table");
+    assert_eq!(
+        entry.get("command").and_then(toml::Value::as_str),
+        Some("ipc-mcp")
+    );
+    assert_eq!(
+        entry
+            .get("env")
+            .and_then(toml::Value::as_table)
+            .and_then(|env| env.get("IPC_SECRET"))
+            .and_then(toml::Value::as_str),
+        Some("ipc-secret-value")
+    );
+    assert_eq!(
+        raw.get("reasoning_effort").and_then(toml::Value::as_str),
+        Some("high"),
+        "unrelated keys preserved over IPC"
+    );
+    assert!(
+        mcp_servers_table(&raw)
+            .and_then(|servers| servers.get("demo"))
+            .is_some()
+            && mcp_servers_table(&raw)
+                .and_then(|servers| servers.get("remote"))
+                .is_some(),
+        "other servers preserved"
+    );
+
+    // Edit over IPC: `originalName` targets the existing entry, blank value keeps
+    // the stored secret, args are replaced.
+    let edited = invoke_ipc(
+        &webview,
+        "upsert_mcp_server",
+        json!({
+            "input": {
+                "name": "ipc",
+                "originalName": "ipc",
+                "transport": "stdio",
+                "command": "ipc-mcp",
+                "args": ["--stdio", "--v2"],
+                "env": [{"key": "IPC_SECRET", "value": ""}],
+                "enabled": true
+            }
+        }),
+    )
+    .expect("edit MCP server IPC ok");
+    let ipc = edited["mcp_servers"]
+        .as_array()
+        .expect("mcp")
+        .iter()
+        .find(|row| row["name"] == "ipc")
+        .expect("ipc row");
+    assert_eq!(ipc["summary"], "ipc-mcp --stdio --v2");
+    assert_eq!(ipc["env_keys"], json!(["IPC_SECRET"]));
+    let raw = read_global_config(&fixture.paths.global_config).expect("config after edit");
+    assert_eq!(
+        mcp_servers_table(&raw)
+            .and_then(|servers| servers.get("ipc"))
+            .and_then(toml::Value::as_table)
+            .and_then(|entry| entry.get("env"))
+            .and_then(toml::Value::as_table)
+            .and_then(|env| env.get("IPC_SECRET"))
+            .and_then(toml::Value::as_str),
+        Some("ipc-secret-value"),
+        "blank env value keeps the stored secret"
+    );
+
+    // `set_mcp_server_enabled` takes `{ name, enabled }`.
+    let disabled = invoke_ipc(
+        &webview,
+        "set_mcp_server_enabled",
+        json!({"name": "ipc", "enabled": false}),
+    )
+    .expect("set_mcp_server_enabled IPC ok");
+    let ipc = disabled["mcp_servers"]
+        .as_array()
+        .expect("mcp")
+        .iter()
+        .find(|row| row["name"] == "ipc")
+        .expect("ipc row");
+    assert_eq!(ipc["enabled"], false);
+    assert_eq!(ipc["env_keys"], json!(["IPC_SECRET"]));
+    let raw = read_global_config(&fixture.paths.global_config).expect("config after disable");
+    let entry = mcp_servers_table(&raw)
+        .and_then(|servers| servers.get("ipc"))
+        .and_then(toml::Value::as_table)
+        .expect("ipc table");
+    assert_eq!(
+        entry.get("enabled").and_then(toml::Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        entry.get("command").and_then(toml::Value::as_str),
+        Some("ipc-mcp"),
+        "disable keeps connection config"
+    );
+    let enabled = invoke_ipc(
+        &webview,
+        "set_mcp_server_enabled",
+        json!({"name": "ipc", "enabled": true}),
+    )
+    .expect("re-enable MCP server IPC ok");
+    let ipc = enabled["mcp_servers"]
+        .as_array()
+        .expect("mcp")
+        .iter()
+        .find(|row| row["name"] == "ipc")
+        .expect("ipc row");
+    assert_eq!(ipc["enabled"], true);
+
+    // Invalid input and missing servers reject cleanly and leave the config as-is.
+    let before_invalid =
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config before invalid");
+    let bad_name = invoke_ipc(
+        &webview,
+        "upsert_mcp_server",
+        json!({"input": {"name": "Bad Name", "transport": "stdio", "command": "x"}}),
+    )
+    .expect_err("bad name over IPC");
+    let bad_name = bad_name.as_str().unwrap_or_default().to_owned();
+    assert!(
+        bad_name.contains("server name") || bad_name.contains("Server name"),
+        "{bad_name}"
+    );
+    let bad_url = invoke_ipc(
+        &webview,
+        "upsert_mcp_server",
+        json!({"input": {"name": "web", "transport": "http", "url": "ftp://mcp.example.test/mcp"}}),
+    )
+    .expect_err("bad url over IPC");
+    assert!(
+        bad_url.as_str().unwrap_or_default().contains("http://"),
+        "{bad_url}"
+    );
+    let collision = invoke_ipc(
+        &webview,
+        "upsert_mcp_server",
+        json!({"input": {"name": "ipc", "transport": "stdio", "command": "dup-mcp"}}),
+    )
+    .expect_err("collision over IPC");
+    assert!(
+        collision
+            .as_str()
+            .unwrap_or_default()
+            .contains("already exists"),
+        "{collision}"
+    );
+    let missing_toggle = invoke_ipc(
+        &webview,
+        "set_mcp_server_enabled",
+        json!({"name": "ghost", "enabled": true}),
+    )
+    .expect_err("missing toggle over IPC");
+    assert!(
+        missing_toggle
+            .as_str()
+            .unwrap_or_default()
+            .contains("was not found"),
+        "{missing_toggle}"
+    );
+    let missing_delete = invoke_ipc(&webview, "delete_mcp_server", json!({"name": "ghost"}))
+        .expect_err("missing delete over IPC");
+    assert!(
+        missing_delete
+            .as_str()
+            .unwrap_or_default()
+            .contains("was not found"),
+        "{missing_delete}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config after invalid"),
+        before_invalid,
+        "rejected IPC calls never write the config"
+    );
+
+    // `delete_mcp_server` takes `{ name }` and removes only that server.
+    let removed = invoke_ipc(&webview, "delete_mcp_server", json!({"name": "ipc"}))
+        .expect("delete_mcp_server IPC ok");
+    let names: Vec<&str> = removed["mcp_servers"]
+        .as_array()
+        .expect("mcp")
+        .iter()
+        .filter_map(|row| row["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["demo", "remote"]);
+    let raw = read_global_config(&fixture.paths.global_config).expect("config after delete");
+    assert!(mcp_servers_table(&raw)
+        .and_then(|servers| servers.get("ipc"))
+        .is_none());
+    let config_text =
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config text after delete");
+    assert!(
+        !config_text.contains("ipc-secret-value"),
+        "removed server's secret deleted: {config_text}"
+    );
+    assert_eq!(
+        raw.get("reasoning_effort").and_then(toml::Value::as_str),
+        Some("high")
+    );
 
     runtime.shutdown().await;
     provider.shutdown().await;

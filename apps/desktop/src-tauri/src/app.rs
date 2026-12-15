@@ -72,8 +72,9 @@ use crate::dto::{
     SettingsOverview, UndoResult, WorkspaceSnapshot,
 };
 use crate::settings::{
-    apply_permission, build_settings_overview, canonical_action, canonical_effect,
-    permission_setting,
+    apply_mcp_server, apply_permission, build_settings_overview, canonical_action,
+    canonical_effect, permission_setting, remove_mcp_server, set_mcp_server_enabled,
+    McpServerInput,
 };
 use crate::setup::{
     apply_onboarding_config, build_setup_info, persist_default_model, persist_reasoning_effort,
@@ -1097,6 +1098,141 @@ impl AppRuntime {
         ))
     }
 
+    /// Apply one MCP server config edit to the global config and the live runtime.
+    ///
+    /// `mutate` validates and edits the parsed global config table, returning
+    /// `true` when it changed (or `false` for a no-op). The same guards as
+    /// [`AppRuntime::set_permission`] apply: a running turn is refused cleanly,
+    /// only the global config file is touched, the runtime is rebuilt/adopted
+    /// for the same workspace/model/mode with the active session, transcript,
+    /// model and reasoning variant preserved, and a failed rebuild restores the
+    /// previous config text and keeps the old runtime.
+    ///
+    /// Returns the refreshed [`SettingsOverview`].
+    async fn mutate_mcp_config<F>(&self, mutate: F) -> Result<SettingsOverview, String>
+    where
+        F: Fn(&mut toml::Table) -> Result<bool, String>,
+    {
+        {
+            let state = self.inner.lock().await;
+            let runtime = match &state.runtime {
+                Some(runtime) => Arc::clone(runtime),
+                None => return Err(state.unavailable_error()),
+            };
+            if state.busy {
+                return Err(
+                    "Cannot change MCP servers while a turn is running; wait for it to finish or stop it first."
+                        .to_owned(),
+                );
+            }
+            let mut raw = read_global_config(&runtime.loaded.paths.global_config)?;
+            if !mutate(&mut raw)? {
+                let path = runtime.loaded.paths.global_config.clone();
+                drop(state);
+                return Ok(build_settings_overview(&path, &raw));
+            }
+        }
+        self.begin_transition().await?;
+        let result: Result<(), String> = async {
+            let runtime = self.require_runtime().await?;
+            let paths = runtime.loaded.paths.clone();
+            let previous_text = std::fs::read_to_string(&paths.global_config).ok();
+            let mut raw = read_global_config(&paths.global_config)?;
+            if !mutate(&mut raw)? {
+                return Ok(());
+            }
+            let serialized = serialize_global_config(&raw)?;
+            write_global_config(&paths.global_config, &serialized)?;
+            let mode = self.inner.lock().await.mode;
+            let model_id = runtime.model.id.clone();
+            let new_runtime =
+                match build_runtime(&self.options, &runtime.workspace_root, Some(model_id), mode)
+                    .await
+                {
+                    Ok(new_runtime) => new_runtime,
+                    Err(error) => {
+                        let _ =
+                            restore_global_config(&paths.global_config, previous_text.as_deref());
+                        return Err(format!("failed to apply the MCP server change: {error}"));
+                    }
+                };
+            let (new_runtime, new_bridge) = self.adopt_runtime(new_runtime);
+            let (old_runtime, old_bridge) = {
+                let mut state = self.inner.lock().await;
+                if state.retired {
+                    drop(state);
+                    retire_runtime(Some(new_bridge), Some(new_runtime)).await;
+                    let _ = restore_global_config(&paths.global_config, previous_text.as_deref());
+                    return Err("the TruongCode runtime has been shut down".to_owned());
+                }
+                let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
+                let old_bridge = state.bridge.replace(new_bridge);
+                if let Some(session) = state.session.clone() {
+                    let runner = new_runtime.runner_for(&session);
+                    if runner.mode() != state.mode {
+                        runner.set_mode(state.mode);
+                    }
+                    state.runner = Some(Arc::new(runner));
+                } else {
+                    state.runner = None;
+                }
+                state.busy = false;
+                (old_runtime, old_bridge)
+            };
+            retire_runtime(old_bridge, old_runtime).await;
+            Ok(())
+        }
+        .await;
+        self.end_transition().await;
+        result?;
+        self.settings_overview().await
+    }
+
+    /// Add or edit one global MCP server (T13).
+    ///
+    /// Validates the form input, writes only `[mcp.servers.<name>]` in the
+    /// global config (every other key preserved), rebuilds/adopts the runtime
+    /// so the new or changed server's tools are live immediately, and returns
+    /// the refreshed overview. Blank env/header values keep stored secrets;
+    /// `remove_env_keys` / `remove_header_keys` drop entries explicitly. A
+    /// running turn is refused cleanly; a failed rebuild restores the previous
+    /// config and keeps the old runtime. Project config is never touched.
+    pub async fn upsert_mcp_server(
+        &self,
+        input: McpServerInput,
+    ) -> Result<SettingsOverview, String> {
+        self.mutate_mcp_config(|table| {
+            apply_mcp_server(table, &input)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Remove only `[mcp.servers.<name>]` from the global config and rebuild the
+    /// runtime so the server's tools disappear without restarting the app.
+    pub async fn delete_mcp_server(&self, name: &str) -> Result<SettingsOverview, String> {
+        let name = name.trim().to_owned();
+        self.mutate_mcp_config(|table| {
+            remove_mcp_server(table, &name)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Enable or disable one global MCP server (persisting `enabled` and leaving
+    /// its connection config intact), then rebuild the runtime so its tools are
+    /// added/removed live. Selecting the already-persisted state is a no-op
+    /// overview with no rebuild. A running turn is refused cleanly.
+    pub async fn set_mcp_server_enabled(
+        &self,
+        name: &str,
+        enabled: bool,
+    ) -> Result<SettingsOverview, String> {
+        let name = name.trim().to_owned();
+        self.mutate_mcp_config(|table| set_mcp_server_enabled(table, &name, enabled))
+            .await
+    }
+
     /// Change the reasoning-effort variant for the active model (T6.1).
     ///
     /// `effort` accepts the variant ids (`"default"`, `"low"`, `"medium"`,
@@ -1915,6 +2051,26 @@ impl AppRuntime {
             Some(runtime) if !state.retired => Ok(Arc::clone(runtime)),
             _ => Err(state.unavailable_error()),
         }
+    }
+
+    /// Test-only: the names of every tool registered on the active runtime
+    /// (built-ins followed by the connected MCP tools). Used by T13 tests to
+    /// prove a saved/disabled/removed MCP server's tools appear and disappear
+    /// live without restarting the app.
+    #[cfg(test)]
+    pub(crate) async fn active_tool_names(&self) -> Vec<String> {
+        let state = self.inner.lock().await;
+        state
+            .runtime
+            .as_ref()
+            .map(|runtime| {
+                runtime
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 

@@ -1,0 +1,688 @@
+// MCP server add/edit dialog + destructive remove confirmation (T13).
+//
+// Accessible dialogs matching the template modal styling (DeleteSessionModal /
+// RenameSessionModal): Escape/backdrop cancel when not saving, focus is trapped
+// inside, and initial focus goes to the first editable field (or Cancel for the
+// destructive confirm). The form validates inline with the same rules as the
+// Rust host; stored env/header values are never present in the form — existing
+// keys show a masked "configured — leave blank to keep" placeholder, and
+// removing a stored key sends an explicit removal list so the host deletes the
+// secret. Save calls the App IPC handler and keeps the dialog open with an
+// inline error when the host refuses.
+import { useEffect, useRef, useState } from 'react';
+import type { FormEvent, RefObject } from 'react';
+import { AlertTriangle, KeyRound, Plus, Server, Trash2, X } from 'lucide-react';
+import type { McpServerInput, McpServerSetting } from '../contract';
+import {
+  mcpAddRow,
+  mcpFormFromServer,
+  mcpFormHasErrors,
+  mcpRemoveRow,
+  mcpServerInputFromForm,
+  mcpUpdateRow,
+  validateMcpServerForm,
+  type McpFormErrors,
+  type McpFormRow,
+  type McpServerFormState,
+} from '../lib/settings';
+import { ToggleSwitch } from './SettingsPages';
+import { Badge, Spinner } from './ui';
+
+function focusable(panel: HTMLElement | null): HTMLElement[] {
+  if (!panel) return [];
+  return Array.from(
+    panel.querySelectorAll<HTMLElement>(
+      'input:not([disabled]), textarea:not([disabled]), button:not([disabled]), select:not([disabled]), [href]',
+    ),
+  );
+}
+
+/** Shared modal keyboard behaviour: Escape cancels, Tab stays inside the panel. */
+function useDialogKeyboard(
+  panelRef: RefObject<HTMLDivElement | null>,
+  options: { blocked: () => boolean; onCancel: () => void },
+) {
+  const blockedRef = useRef(options.blocked);
+  blockedRef.current = options.blocked;
+  const cancelRef = useRef(options.onCancel);
+  cancelRef.current = options.onCancel;
+  useEffect(() => {
+    const handleWindowKeydown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        if (!blockedRef.current()) {
+          event.preventDefault();
+          event.stopPropagation();
+          cancelRef.current();
+        }
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const items = focusable(panelRef.current);
+      if (items.length === 0) {
+        event.preventDefault();
+        panelRef.current?.focus();
+        return;
+      }
+      const first = items[0] as HTMLElement;
+      const last = items[items.length - 1] as HTMLElement;
+      const active = document.activeElement;
+      const inside =
+        panelRef.current !== null && active instanceof Node && panelRef.current.contains(active);
+      if (event.shiftKey) {
+        if (!inside || active === first) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!inside || active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener('keydown', handleWindowKeydown, true);
+    return () => window.removeEventListener('keydown', handleWindowKeydown, true);
+  }, [panelRef]);
+}
+
+function FieldError({ id, message }: { id: string; message: string | null }) {
+  if (message === null) return null;
+  return (
+    <div id={id} className="mcp-field-error" role="alert">
+      {message}
+    </div>
+  );
+}
+
+/**
+ * Add (`server` null) or edit one global MCP server. `onSave` resolves with the
+ * clean host error string, or `null` on success (the parent closes the dialog).
+ */
+export function McpServerModal({
+  server,
+  existing,
+  disabled = false,
+  onCancel,
+  onSave,
+}: {
+  /** The server being edited, or null to add a new one. */
+  server: McpServerSetting | null;
+  /** Current overview rows, used for name-collision validation. */
+  existing: McpServerSetting[];
+  /** True while the host is busy / an update is installing. */
+  disabled?: boolean;
+  onCancel: () => void;
+  onSave: (input: McpServerInput) => Promise<string | null>;
+}) {
+  const editing = server !== null;
+  const [form, setForm] = useState<McpServerFormState>(() => mcpFormFromServer(server));
+  const [errors, setErrors] = useState<McpFormErrors | null>(null);
+  const [serverError, setServerError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const nameRef = useRef<HTMLInputElement>(null);
+  const commandRef = useRef<HTMLInputElement>(null);
+  const urlRef = useRef<HTMLInputElement>(null);
+  const argsRef = useRef<HTMLTextAreaElement>(null);
+  const rowSeqRef = useRef(0);
+  const savingRef = useRef(saving);
+  savingRef.current = saving;
+
+  useDialogKeyboard(panelRef, {
+    blocked: () => savingRef.current,
+    onCancel,
+  });
+
+  useEffect(() => {
+    queueMicrotask(() => {
+      if (!editing) nameRef.current?.focus();
+      else if (form.transport === 'http') urlRef.current?.focus();
+      else commandRef.current?.focus();
+    });
+    // Initial focus only; the dialog lives for one open.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function applyForm(next: McpServerFormState) {
+    setForm(next);
+    setServerError(null);
+    if (errors !== null) setErrors(validateMcpServerForm(next, existing));
+  }
+
+  function updateRow(field: 'env' | 'header', id: string, patch: Partial<Pick<McpFormRow, 'key' | 'value'>>) {
+    applyForm(mcpUpdateRow(form, field, id, patch));
+  }
+
+  function addRow(field: 'env' | 'header') {
+    rowSeqRef.current += 1;
+    applyForm(mcpAddRow(form, field, `${field}-new-${rowSeqRef.current}`));
+  }
+
+  function removeRow(field: 'env' | 'header', id: string) {
+    applyForm(mcpRemoveRow(form, field, id));
+  }
+
+  function patchForm(patch: Partial<McpServerFormState>) {
+    applyForm({ ...form, ...patch });
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (saving || disabled) return;
+    const nextErrors = validateMcpServerForm(form, existing);
+    setErrors(nextErrors);
+    if (mcpFormHasErrors(nextErrors)) {
+      const target = nextErrors.name
+        ? nameRef.current
+        : nextErrors.command
+          ? commandRef.current
+          : nextErrors.url
+            ? urlRef.current
+            : nextErrors.args
+              ? argsRef.current
+              : null;
+      (target ?? panelRef.current)?.focus();
+      return;
+    }
+    setServerError(null);
+    setSaving(true);
+    const error = await onSave(mcpServerInputFromForm(form));
+    if (error !== null) {
+      setServerError(error);
+      setSaving(false);
+    }
+  }
+
+  const isStdio = form.transport === 'stdio';
+  const envError = errors?.env ?? null;
+  const headerError = errors?.headers ?? null;
+
+  return (
+    <div
+      className="modal-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !saving) onCancel();
+      }}
+    >
+      <div
+        ref={panelRef}
+        className="panel confirm-dialog mcp-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="mcp-dialog-title"
+        aria-describedby="mcp-dialog-desc"
+        tabIndex={-1}
+      >
+        <div className="mcp-dialog-heading">
+          <span className="mcp-dialog-icon" aria-hidden="true">
+            {editing ? <KeyRound size={16} /> : <Server size={16} />}
+          </span>
+          <div>
+            <h3 id="mcp-dialog-title">{editing ? 'Edit MCP server' : 'Add MCP server'}</h3>
+            <p id="mcp-dialog-desc" className="muted">
+              {editing
+                ? 'Changes save to the global config and reconnect MCP servers live — your session, model and mode stay intact.'
+                : 'Connect a local stdio process or a Streamable HTTP endpoint. Its tools become available immediately after saving.'}
+            </p>
+          </div>
+        </div>
+
+        <form className="mcp-form" onSubmit={submit} noValidate>
+          <label className="settings-field mcp-field" htmlFor="mcp-name">
+            <span>
+              Name <span className="mcp-required" aria-hidden="true">*</span>
+            </span>
+            <input
+              ref={nameRef}
+              id="mcp-name"
+              className="text-input mono"
+              type="text"
+              value={form.name}
+              onChange={(event) => patchForm({ name: event.target.value })}
+              placeholder="e.g. linear or local-tools"
+              spellCheck={false}
+              autoComplete="off"
+              autoCapitalize="off"
+              disabled={saving || editing}
+              aria-invalid={errors?.name ? 'true' : undefined}
+              aria-describedby="mcp-name-hint mcp-name-error"
+            />
+            <span id="mcp-name-hint" className="muted mcp-hint">
+              {editing
+                ? 'Server names are config keys and cannot be renamed here.'
+                : 'Lowercase slug: letters, numbers, `-` or `_`. It becomes the tool namespace prefix.'}
+            </span>
+            <FieldError id="mcp-name-error" message={errors?.name ?? null} />
+          </label>
+
+          <div className="settings-field mcp-field">
+            <span id="mcp-transport-label">Transport</span>
+            <div
+              className="mcp-transport-group"
+              role="radiogroup"
+              aria-labelledby="mcp-transport-label"
+            >
+              {(
+                [
+                  {
+                    value: 'stdio',
+                    title: 'stdio',
+                    hint: 'Local command over stdin/stdout',
+                  },
+                  {
+                    value: 'http',
+                    title: 'HTTP',
+                    hint: 'Streamable HTTP endpoint',
+                  },
+                ] as const
+              ).map((option) => {
+                const selected = form.transport === option.value;
+                return (
+                  <label
+                    key={option.value}
+                    className={`mcp-transport-option${selected ? ' is-active' : ''}`}
+                  >
+                    <input
+                      type="radio"
+                      name="mcp-transport"
+                      value={option.value}
+                      checked={selected}
+                      onChange={() => patchForm({ transport: option.value })}
+                      disabled={saving}
+                    />
+                    <span className="mcp-transport-copy">
+                      <span className="mcp-transport-title">
+                        {option.title}
+                        {selected && <Badge tone="muted">selected</Badge>}
+                      </span>
+                      <span className="muted mcp-transport-hint">{option.hint}</span>
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
+          {isStdio ? (
+            <>
+              <label className="settings-field mcp-field" htmlFor="mcp-command">
+                <span>
+                  Command <span className="mcp-required" aria-hidden="true">*</span>
+                </span>
+                <input
+                  ref={commandRef}
+                  id="mcp-command"
+                  className="text-input mono"
+                  type="text"
+                  value={form.command}
+                  onChange={(event) => patchForm({ command: event.target.value })}
+                  placeholder="npx"
+                  spellCheck={false}
+                  autoComplete="off"
+                  autoCapitalize="off"
+                  disabled={saving}
+                  aria-invalid={errors?.command ? 'true' : undefined}
+                  aria-describedby="mcp-command-hint mcp-command-error"
+                />
+                <span id="mcp-command-hint" className="muted mcp-hint">
+                  Runs as a child process. Provider <code>*_API_KEY</code> variables are scrubbed
+                  from its environment and only your configured variables are added.
+                </span>
+                <FieldError id="mcp-command-error" message={errors?.command ?? null} />
+              </label>
+
+              <label className="settings-field mcp-field" htmlFor="mcp-args">
+                <span>Arguments</span>
+                <textarea
+                  ref={argsRef}
+                  id="mcp-args"
+                  className="text-input mono mcp-args"
+                  value={form.argsText}
+                  onChange={(event) => patchForm({ argsText: event.target.value })}
+                  placeholder={'-y\n@linear/mcp-server\n--stdio'}
+                  rows={3}
+                  spellCheck={false}
+                  autoComplete="off"
+                  autoCapitalize="off"
+                  disabled={saving}
+                  aria-invalid={errors?.args ? 'true' : undefined}
+                  aria-describedby="mcp-args-hint mcp-args-error"
+                />
+                <span id="mcp-args-hint" className="muted mcp-hint">
+                  One argument per line; blank lines are ignored.
+                </span>
+                <FieldError id="mcp-args-error" message={errors?.args ?? null} />
+              </label>
+            </>
+          ) : (
+            <label className="settings-field mcp-field" htmlFor="mcp-url">
+              <span>
+                URL <span className="mcp-required" aria-hidden="true">*</span>
+              </span>
+              <input
+                ref={urlRef}
+                id="mcp-url"
+                className="text-input mono"
+                type="url"
+                value={form.url}
+                onChange={(event) => patchForm({ url: event.target.value })}
+                placeholder="https://mcp.example.com/mcp"
+                spellCheck={false}
+                autoComplete="off"
+                autoCapitalize="off"
+                disabled={saving}
+                aria-invalid={errors?.url ? 'true' : undefined}
+                aria-describedby="mcp-url-hint mcp-url-error"
+              />
+              <span id="mcp-url-hint" className="muted mcp-hint">
+                Streamable HTTP endpoint. <code>http://</code> is only for local servers; use{' '}
+                <code>https://</code> for remote hosts.
+              </span>
+              <FieldError id="mcp-url-error" message={errors?.url ?? null} />
+            </label>
+          )}
+
+          {isStdio ? (
+            <KeyValueSection
+              id="mcp-env-section"
+              title="Environment variables"
+              description="Stored only in your global config. Values are never shown again — leave an existing key blank to keep it."
+              placeholder="Add variable"
+              addLabel="Add variable"
+              nameLabel="Environment variable"
+              field="env"
+              rows={form.envRows}
+              error={envError}
+              saving={saving}
+              onAdd={() => addRow('env')}
+              onUpdate={(id, patch) => updateRow('env', id, patch)}
+              onRemove={(id) => removeRow('env', id)}
+            />
+          ) : (
+            <KeyValueSection
+              id="mcp-headers-section"
+              title="Request headers"
+              description="Stored only in your global config. Values are never shown again — leave an existing key blank to keep it."
+              placeholder="Add header"
+              addLabel="Add header"
+              nameLabel="Header"
+              field="header"
+              rows={form.headerRows}
+              error={headerError}
+              saving={saving}
+              onAdd={() => addRow('header')}
+              onUpdate={(id, patch) => updateRow('header', id, patch)}
+              onRemove={(id) => removeRow('header', id)}
+            />
+          )}
+
+          <div className="mcp-enabled-row">
+            <div>
+              <div className="settings-card-title">Enabled</div>
+              <p className="muted mcp-hint">
+                Disabled servers stay in the config but are not connected or loaded.
+              </p>
+            </div>
+            <ToggleSwitch
+              checked={form.enabled}
+              onChange={(next) => patchForm({ enabled: next })}
+              label="Enabled"
+              disabled={saving}
+            />
+          </div>
+
+          {serverError !== null && (
+            <div className="error-banner mcp-form-error" role="alert">
+              {serverError}
+            </div>
+          )}
+          {saving && (
+            <p className="muted workspace-busy" role="status">
+              <Spinner size={13} />
+              Saving and reconnecting MCP servers…
+            </p>
+          )}
+
+          <div className="confirm-actions workspace-actions mcp-dialog-actions">
+            <button type="button" className="button" onClick={onCancel} disabled={saving}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="button button-primary"
+              disabled={saving || disabled}
+              title={editing ? 'Save changes (Enter)' : 'Add server (Enter)'}
+            >
+              {saving ? <Spinner size={14} /> : <Plus size={14} aria-hidden="true" />}
+              {saving ? 'Saving…' : editing ? 'Save changes' : 'Add server'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function KeyValueSection({
+  id,
+  title,
+  description,
+  placeholder,
+  addLabel,
+  nameLabel,
+  field,
+  rows,
+  error,
+  saving,
+  onAdd,
+  onUpdate,
+  onRemove,
+}: {
+  id: string;
+  title: string;
+  description: string;
+  placeholder: string;
+  addLabel: string;
+  nameLabel: string;
+  field: 'env' | 'header';
+  rows: McpFormRow[];
+  error: string | null;
+  saving: boolean;
+  onAdd: () => void;
+  onUpdate: (id: string, patch: Partial<Pick<McpFormRow, 'key' | 'value'>>) => void;
+  onRemove: (id: string) => void;
+}) {
+  const configuredCount = rows.filter((row) => row.configured).length;
+  return (
+    <section
+      className="mcp-kv-section"
+      id={id}
+      aria-labelledby={`${id}-title`}
+      aria-describedby={`${id}-desc`}
+      data-field={field}
+    >
+      <div className="mcp-kv-head">
+        <div>
+          <div id={`${id}-title`} className="settings-card-title">
+            {title}
+            {configuredCount > 0 && <Badge tone="muted">{configuredCount} configured</Badge>}
+          </div>
+          <p id={`${id}-desc`} className="muted mcp-hint">
+            {description}
+          </p>
+        </div>
+        <button
+          type="button"
+          className="button button-quiet mcp-add-row"
+          onClick={onAdd}
+          disabled={saving}
+        >
+          <Plus size={13} aria-hidden="true" />
+          {addLabel}
+        </button>
+      </div>
+      {rows.length === 0 ? (
+        <p className="muted mcp-kv-empty">
+          None configured. Choose “{placeholder}” to add one.
+        </p>
+      ) : (
+        <div className="mcp-kv-rows">
+          {rows.map((row, index) => (
+            <div
+              key={row.id}
+              className={`mcp-kv-row${row.configured ? ' is-configured' : ''}`}
+              data-key={row.key || undefined}
+            >
+              <input
+                className="text-input mono mcp-kv-key"
+                type="text"
+                value={row.key}
+                onChange={(event) => onUpdate(row.id, { key: event.target.value })}
+                readOnly={row.configured}
+                disabled={saving}
+                placeholder={field === 'env' ? 'VARIABLE_NAME' : 'X-Header-Name'}
+                aria-label={`${nameLabel} name ${index + 1}`}
+                aria-readonly={row.configured || undefined}
+                spellCheck={false}
+                autoComplete="off"
+                autoCapitalize="off"
+              />
+              <input
+                className="text-input mcp-kv-value"
+                type="password"
+                value={row.value}
+                onChange={(event) => onUpdate(row.id, { value: event.target.value })}
+                disabled={saving}
+                placeholder={
+                  row.configured ? '•••••••• configured — leave blank to keep' : 'Value'
+                }
+                aria-label={`${nameLabel} value ${index + 1}`}
+                autoComplete="new-password"
+                spellCheck={false}
+              />
+              <button
+                type="button"
+                className="icon-button mcp-kv-remove"
+                onClick={() => onRemove(row.id)}
+                disabled={saving}
+                aria-label={`Remove ${field === 'env' ? 'environment variable' : 'header'} ${
+                  row.key || index + 1
+                }`}
+                title={
+                  row.configured
+                    ? 'Remove this stored entry when saved'
+                    : 'Remove this row'
+                }
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      {error !== null && (
+        <div className="mcp-field-error" role="alert">
+          {error}
+        </div>
+      )}
+    </section>
+  );
+}
+
+/**
+ * Destructive confirmation for removing one global MCP server. Mirrors
+ * DeleteSessionModal: alertdialog, initial focus on Cancel, Escape/backdrop
+ * cancel when not busy, inline error keeps the dialog open on failure.
+ */
+export function McpDeleteModal({
+  server,
+  busy,
+  error,
+  onCancel,
+  onConfirm,
+}: {
+  server: McpServerSetting;
+  busy: boolean;
+  error: string | null;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const panelRef = useRef<HTMLDivElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+
+  useDialogKeyboard(panelRef, {
+    blocked: () => busyRef.current,
+    onCancel,
+  });
+
+  useEffect(() => {
+    queueMicrotask(() => cancelRef.current?.focus());
+  }, []);
+
+  return (
+    <div
+      className="modal-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !busy) onCancel();
+      }}
+    >
+      <div
+        ref={panelRef}
+        className="panel confirm-dialog delete-dialog mcp-delete-dialog"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="mcp-delete-title"
+        aria-describedby="mcp-delete-desc mcp-delete-footnote"
+        tabIndex={-1}
+      >
+        <div className="delete-dialog-heading">
+          <span className="delete-dialog-icon" aria-hidden="true">
+            <AlertTriangle size={16} />
+          </span>
+          <h3 id="mcp-delete-title">Remove MCP server “{server.name}”?</h3>
+        </div>
+        <p id="mcp-delete-desc">
+          This deletes the <code>[mcp.servers.{server.name}]</code> entry from your global config
+          and disconnects the {server.transport === 'http' ? 'HTTP endpoint' : 'stdio process'}{' '}
+          immediately, so its tools disappear from the workspace.
+        </p>
+        <p id="mcp-delete-footnote" className="delete-dialog-footnote">
+          Other MCP servers and every other config key are preserved. Any environment variables or
+          headers stored for this server are deleted with it — this cannot be undone.
+        </p>
+        {error !== null && (
+          <div className="error-banner workspace-inline-error delete-inline-error" role="alert">
+            {error}
+          </div>
+        )}
+        {busy && (
+          <p className="muted workspace-busy" role="status">
+            <Spinner size={13} />
+            Removing the server and reconnecting…
+          </p>
+        )}
+        <div className="confirm-actions workspace-actions">
+          <button
+            ref={cancelRef}
+            type="button"
+            className="button"
+            onClick={onCancel}
+            disabled={busy}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="button button-danger"
+            onClick={onConfirm}
+            disabled={busy}
+            title="Remove this MCP server from the global config"
+          >
+            {busy ? <Spinner size={14} /> : <Trash2 size={14} aria-hidden="true" />}
+            {busy ? 'Removing…' : 'Remove server'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
