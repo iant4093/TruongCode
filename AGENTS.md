@@ -108,6 +108,8 @@ commit it. Every change in this repo must stay consistent with these conventions
 8. Do not commit, push, merge, or rebase unless your Task Card or the Orchestrator asks you to.
    Leave the branch/worktree ready for Orchestrator review.
 9. Finish your turn with the exact **Completion Report** format below.
+10. Security invariants (from the T4.4/T4.7 audit): project-scoped `[mcp.servers.*]` in `opencode.toml` must never be loaded or auto-spawned (MCP comes from trusted global config only); project `[permissions]` can only narrow (project-scope `Allow` rules are dropped); all file/search tools must resolve through `crates/tools/src/path_guard.rs` and reject targets outside the workspace (including symlink escapes); snapshot restore must never write through a symlink; `webfetch` must not follow redirects; shell/MCP children must scrub provider `*_API_KEY` env vars; bash output is capped. Do not regress these when adding tools or commands.
+11. Model-aware system prompts live in `config/model_prompts/` and are compiled in by `crates/tui/src/model_prompt.rs` (Muse Ember: Meta-Ember after first line + Meta append; other Muse: Meta append; non-Muse unchanged; AGENTS instructions always come last). Keep them aligned with the OpenCode behavioral reference when changing model support.
 
 ## Frozen Phase 0 contracts (`crates/core`)
 

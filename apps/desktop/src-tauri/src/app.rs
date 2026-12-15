@@ -1241,13 +1241,9 @@ fn startup_error_message(workspace: &Path, error: &RuntimeError) -> String {
 fn workspace_sessions(runtime: &Runtime) -> Result<Vec<SessionDto>, String> {
     let sessions = runtime
         .repository
-        .list_sessions()
+        .list_sessions_for_workspace(&runtime.workspace_key, None)
         .map_err(|error| format!("failed to list sessions: {error}"))?;
-    Ok(sessions
-        .iter()
-        .filter(|session| session.workspace_path == runtime.workspace_key)
-        .map(SessionDto::from)
-        .collect())
+    Ok(sessions.iter().map(SessionDto::from).collect())
 }
 
 /// Group persisted sessions into recent-project entries for the active
