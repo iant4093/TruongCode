@@ -15,6 +15,7 @@ use opencode_core::event::{AgentEvent, TurnStopReason};
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::PermissionAction;
 use opencode_core::permission::PermissionDecision;
+use opencode_core::provider::ReasoningEffort;
 use opencode_integrations::config::{load_config, ConfigPaths};
 use serde_json::{json, Value};
 use tauri::ipc::{CallbackFn, InvokeBody};
@@ -2157,6 +2158,417 @@ async fn export_session_json_is_pretty_deterministic_and_round_trips_messages() 
 }
 
 // ---------------------------------------------------------------------------
+// Reasoning variants (T6.1)
+// ---------------------------------------------------------------------------
+
+/// Rewrite the fixture catalog with reasoning-capable Anthropic models plus
+/// OpenAI/Meta models so variant availability and model-switch resets can be
+/// exercised without touching the default fixture used by older tests.
+fn write_reasoning_models(path: &Path, base_url: &str) {
+    let catalog = format!(
+        "[[providers]]\n\
+         id = \"anthropic\"\n\
+         kind = \"anthropic\"\n\
+         base_url = \"{base_url}\"\n\
+         api_key_env = \"{TEST_API_KEY_ENV}\"\n\n\
+         [[providers]]\n\
+         id = \"openai\"\n\
+         kind = \"openai_compat\"\n\
+         base_url = \"{base_url}\"\n\
+         api_key_env = \"TRUONGCODE_DESKTOP_TEST_UNUSED_OPENAI_KEY\"\n\n\
+         [[providers]]\n\
+         id = \"meta\"\n\
+         kind = \"openai_compat\"\n\
+         base_url = \"{base_url}\"\n\
+         api_key_env = \"TRUONGCODE_DESKTOP_TEST_UNUSED_META_KEY\"\n\n\
+         [[models]]\n\
+         id = \"{TEST_MODEL}\"\n\
+         provider = \"anthropic\"\n\
+         context_window = 200000\n\
+         max_output = 16384\n\
+         supports_thinking = true\n\
+         supports_caching = false\n\
+         input_cost_per_mtok = 1.0\n\
+         output_cost_per_mtok = 2.0\n\n\
+         [[models]]\n\
+         id = \"{CHEAP_MODEL}\"\n\
+         provider = \"anthropic\"\n\
+         context_window = 100000\n\
+         max_output = 8192\n\
+         supports_thinking = true\n\
+         supports_caching = false\n\
+         input_cost_per_mtok = 0.5\n\
+         output_cost_per_mtok = 1.0\n\n\
+         [[models]]\n\
+         id = \"gpt-test\"\n\
+         provider = \"openai\"\n\
+         context_window = 1000000\n\
+         max_output = 32768\n\
+         supports_thinking = false\n\
+         supports_caching = false\n\
+         input_cost_per_mtok = 2.0\n\
+         output_cost_per_mtok = 8.0\n\n\
+         [[models]]\n\
+         id = \"muse-test\"\n\
+         provider = \"meta\"\n\
+         context_window = 1048576\n\
+         max_output = 32768\n\
+         supports_thinking = false\n\
+         supports_caching = false\n\
+         input_cost_per_mtok = 0.0\n\
+         output_cost_per_mtok = 0.0\n"
+    );
+    std::fs::write(path, catalog).expect("write reasoning models catalog");
+}
+
+fn enable_reasoning_catalog(fixture: &WorkspaceFixture, base_url: &str) {
+    let path = fixture
+        .paths
+        .model_catalog
+        .as_ref()
+        .expect("fixture has an external model catalog");
+    write_reasoning_models(path, base_url);
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("openai", "desktop-test-openai-key")
+        .expect("seed openai test key");
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("meta", "desktop-test-meta-key")
+        .expect("seed meta test key");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reasoning_variants_follow_the_catalog_and_model_switches_reset_to_default() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    enable_reasoning_catalog(&fixture, &provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    // Anthropic thinking model: Default + Low..Max, current = Default.
+    let snapshot = runtime.bootstrap().await.expect("bootstrap");
+    assert_eq!(snapshot.model_id, TEST_MODEL);
+    assert_eq!(snapshot.reasoning_effort, None);
+    let variant_ids: Vec<&str> = snapshot
+        .reasoning_variants
+        .iter()
+        .map(|variant| variant.id.as_str())
+        .collect();
+    assert_eq!(
+        variant_ids,
+        vec!["default", "low", "medium", "high", "xhigh", "max"]
+    );
+    let labels: Vec<&str> = snapshot
+        .reasoning_variants
+        .iter()
+        .map(|variant| variant.label.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        vec!["Default", "Low", "Medium", "High", "XHigh", "Max"]
+    );
+
+    // Catalog-driven availability: Muse (provider `meta`, supports_thinking
+    // false) still gets all variants; GPT-4.1-style non-reasoning only Default.
+    let models = &snapshot.models;
+    let variants_for = |id: &str| -> Vec<String> {
+        models
+            .iter()
+            .find(|model| model.id == id)
+            .expect("model in catalog")
+            .reasoning_variants
+            .iter()
+            .map(|variant| variant.id.clone())
+            .collect()
+    };
+    assert_eq!(variants_for("gpt-test"), vec!["default"]);
+    assert_eq!(
+        variants_for("muse-test"),
+        vec!["default", "low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(variants_for(TEST_MODEL).len(), 6);
+
+    // Selecting a variant: snapshot updates, session/messages/model preserved.
+    let created = runtime.new_session().await.expect("new session");
+    let session_id = created.session.id;
+    let chosen = runtime
+        .set_reasoning_effort(Some("max"))
+        .await
+        .expect("select Max");
+    assert_eq!(chosen.reasoning_effort, Some(ReasoningEffort::Max));
+    assert_eq!(chosen.model_id, TEST_MODEL);
+    assert_eq!(
+        chosen.session.as_ref().map(|session| session.id),
+        Some(session_id),
+        "active session preserved across the effort rebuild"
+    );
+    assert_eq!(chosen.reasoning_variants, snapshot.reasoning_variants);
+    // No-op for the already-selected variant and for Default on Default.
+    let again = runtime
+        .set_reasoning_effort(Some("max"))
+        .await
+        .expect("same variant no-op");
+    assert_eq!(again.reasoning_effort, Some(ReasoningEffort::Max));
+    let default_again = runtime
+        .set_reasoning_effort(None)
+        .await
+        .expect("return to default");
+    assert_eq!(default_again.reasoning_effort, None);
+    assert_eq!(
+        default_again.session.as_ref().map(|session| session.id),
+        Some(session_id)
+    );
+    assert_eq!(
+        runtime
+            .set_reasoning_effort(None)
+            .await
+            .expect("default no-op")
+            .reasoning_effort,
+        None
+    );
+
+    // Invalid/unsupported values are clean errors and change nothing.
+    let unknown = runtime
+        .set_reasoning_effort(Some("turbo"))
+        .await
+        .expect_err("unknown variant");
+    assert!(
+        unknown.contains("unknown reasoning effort `turbo`"),
+        "{unknown}"
+    );
+    let minimal = runtime
+        .set_reasoning_effort(Some("minimal"))
+        .await
+        .expect_err("minimal is not a desktop variant");
+    assert!(
+        minimal.contains("reasoning effort `minimal` is not supported by model"),
+        "{minimal}"
+    );
+    assert_eq!(
+        runtime
+            .bootstrap()
+            .await
+            .expect("unchanged")
+            .reasoning_effort,
+        None
+    );
+
+    // Switching models resets the variant to Default and exposes the new
+    // model's availability; unsupported variants error cleanly.
+    runtime
+        .set_reasoning_effort(Some("high"))
+        .await
+        .expect("select High");
+    let gpt = runtime
+        .set_model("gpt-test")
+        .await
+        .expect("switch to gpt-test");
+    assert_eq!(gpt.model_id, "gpt-test");
+    assert_eq!(gpt.reasoning_effort, None, "model switch resets to Default");
+    assert_eq!(
+        gpt.reasoning_variants
+            .iter()
+            .map(|variant| variant.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["default"],
+        "non-reasoning model exposes only Default"
+    );
+    let unsupported = runtime
+        .set_reasoning_effort(Some("high"))
+        .await
+        .expect_err("high unsupported on gpt-test");
+    assert!(
+        unsupported.contains("reasoning effort `high` is not supported by model `gpt-test`"),
+        "{unsupported}"
+    );
+    assert_eq!(
+        runtime.bootstrap().await.expect("still gpt-test").model_id,
+        "gpt-test"
+    );
+
+    // Muse (provider meta, supports_thinking=false) offers Max and accepts it.
+    let muse = runtime
+        .set_model("muse-test")
+        .await
+        .expect("switch to muse-test");
+    assert_eq!(muse.model_id, "muse-test");
+    assert_eq!(
+        muse.reasoning_effort, None,
+        "model switch resets to Default"
+    );
+    assert_eq!(
+        muse.reasoning_variants
+            .iter()
+            .map(|variant| variant.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["default", "low", "medium", "high", "xhigh", "max"]
+    );
+    let muse_max = runtime
+        .set_reasoning_effort(Some("max"))
+        .await
+        .expect("Muse accepts Max");
+    assert_eq!(muse_max.reasoning_effort, Some(ReasoningEffort::Max));
+    assert_eq!(
+        muse_max.session.as_ref().map(|session| session.id),
+        Some(session_id),
+        "session still active after model + effort rebuilds"
+    );
+    // Switching back resets again.
+    let back = runtime
+        .set_model(TEST_MODEL)
+        .await
+        .expect("back to test-model");
+    assert_eq!(back.reasoning_effort, None);
+    assert_eq!(back.model_id, TEST_MODEL);
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_reasoning_effort_persists_globally_and_reaches_runner_requests() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("First answer with Max")),
+        ScriptedTurn::new(text_turn("Second answer with Default")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    enable_reasoning_catalog(&fixture, &provider.base_url);
+    std::fs::create_dir_all(
+        fixture
+            .paths
+            .global_config
+            .parent()
+            .expect("global config has a parent"),
+    )
+    .expect("create config dir");
+    std::fs::write(
+        &fixture.paths.global_config,
+        "default_model = \"test-model\"\n\n[permissions]\nedit = \"ask\"\n",
+    )
+    .expect("seed global config");
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    runtime.new_session().await.expect("new session");
+
+    // Select Max: persisted globally, Anthropic request carries the mapped budget.
+    let snapshot = runtime
+        .set_reasoning_effort(Some("max"))
+        .await
+        .expect("select Max");
+    assert_eq!(snapshot.reasoning_effort, Some(ReasoningEffort::Max));
+    let config = read_global_config(&fixture.paths.global_config).expect("read global config");
+    assert_eq!(
+        config.get("reasoning_effort").and_then(toml::Value::as_str),
+        Some("max")
+    );
+    assert_eq!(
+        config.get("default_model").and_then(toml::Value::as_str),
+        Some(TEST_MODEL),
+        "existing config keys preserved"
+    );
+    let permissions = config
+        .get("permissions")
+        .and_then(toml::Value::as_table)
+        .expect("permissions preserved");
+    assert_eq!(
+        permissions.get("edit").and_then(toml::Value::as_str),
+        Some("ask")
+    );
+    runtime
+        .send_prompt("Explain the reasoning budget.")
+        .await
+        .expect("send prompt with Max");
+    wait_until_idle(&runtime, Duration::from_secs(10)).await;
+    let max_bodies: Vec<String> = provider
+        .requests()
+        .into_iter()
+        .filter(|body| !body.contains("You create short titles"))
+        .collect();
+    assert!(!max_bodies.is_empty(), "main model request recorded");
+    let max_body: serde_json::Value =
+        serde_json::from_str(&max_bodies[0]).expect("parse anthropic request body");
+    assert_eq!(max_body["thinking"]["type"], "enabled");
+    assert_eq!(max_body["thinking"]["budget_tokens"], 16_000);
+    assert_eq!(max_body["max_tokens"], 16_384);
+
+    // Default: request omits `thinking` entirely; config records "default".
+    let default_snapshot = runtime
+        .set_reasoning_effort(None)
+        .await
+        .expect("select Default");
+    assert_eq!(default_snapshot.reasoning_effort, None);
+    let config = read_global_config(&fixture.paths.global_config).expect("read global config");
+    assert_eq!(
+        config.get("reasoning_effort").and_then(toml::Value::as_str),
+        Some("default")
+    );
+    let request_count_before = provider.request_count();
+    runtime
+        .send_prompt("Now without extra reasoning.")
+        .await
+        .expect("send prompt with Default");
+    wait_until_idle(&runtime, Duration::from_secs(10)).await;
+    let all = provider.requests();
+    let new_bodies: Vec<String> = all
+        .into_iter()
+        .skip(request_count_before)
+        .filter(|body| !body.contains("You create short titles"))
+        .collect();
+    assert!(!new_bodies.is_empty(), "second main model request recorded");
+    let default_body: serde_json::Value =
+        serde_json::from_str(&new_bodies[0]).expect("parse second anthropic request body");
+    assert!(
+        default_body.get("thinking").is_none(),
+        "Default variant must omit the Anthropic thinking block: {default_body}"
+    );
+
+    // Persisted choice survives a restart: select High, shut down, restart.
+    runtime
+        .set_reasoning_effort(Some("high"))
+        .await
+        .expect("select High");
+    runtime.shutdown().await;
+    let (restarted, _sink2) = start_runtime(&fixture).await;
+    let boot = restarted
+        .bootstrap()
+        .await
+        .expect("bootstrap after restart");
+    assert_eq!(
+        boot.reasoning_effort,
+        Some(ReasoningEffort::High),
+        "persisted reasoning_effort applies on the next launch"
+    );
+    assert_eq!(boot.model_id, TEST_MODEL);
+    // A new session inherits the same runtime-level variant.
+    restarted
+        .new_session()
+        .await
+        .expect("new session after restart");
+    assert_eq!(
+        restarted
+            .bootstrap()
+            .await
+            .expect("snapshot")
+            .reasoning_effort,
+        Some(ReasoningEffort::High)
+    );
+    // Model switch resets to Default and persists that reset for the next launch.
+    restarted
+        .set_model("muse-test")
+        .await
+        .expect("switch model resets variant");
+    let config = read_global_config(&fixture.paths.global_config).expect("read global config");
+    assert_eq!(
+        config.get("reasoning_effort").and_then(toml::Value::as_str),
+        Some("default")
+    );
+    restarted.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
 // Undo + shutdown
 // ---------------------------------------------------------------------------
 
@@ -4022,6 +4434,120 @@ async fn rename_and_export_ipc_commands_are_registered_with_the_documented_wire_
     assert_eq!(parsed["session"]["title"], "Renamed over IPC");
     assert_eq!(parsed["workspace_path"], still["workspace_path"]);
     assert!(parsed["messages"].is_array());
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_reasoning_effort_ipc_command_is_registered_with_the_documented_wire_shape() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    enable_reasoning_catalog(&fixture, &provider.base_url);
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+    invoke_ipc(&webview, "new_session", json!({})).expect("new session");
+
+    // Default snapshot exposes the documented fields + variants.
+    let boot = invoke_ipc(&webview, "bootstrap", json!({})).expect("bootstrap");
+    assert!(boot["reasoning_effort"].is_null());
+    let boot_variants = boot["reasoning_variants"]
+        .as_array()
+        .expect("snapshot variants");
+    assert_eq!(boot_variants.len(), 6);
+    assert_eq!(
+        boot_variants
+            .iter()
+            .map(|v| v["id"].as_str().unwrap_or(""))
+            .collect::<Vec<_>>(),
+        vec!["default", "low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(
+        boot_variants
+            .iter()
+            .map(|v| v["label"].as_str().unwrap_or(""))
+            .collect::<Vec<_>>(),
+        vec!["Default", "Low", "Medium", "High", "XHigh", "Max"]
+    );
+    let model_obj = boot["models"][0].as_object().expect("model object");
+    assert!(
+        model_obj.contains_key("reasoning_variants"),
+        "ModelDto exposes per-model variants: {model_obj:?}"
+    );
+
+    // `set_reasoning_effort` takes `{ effort: "max" | null }` and returns a ready snapshot.
+    let selected = invoke_ipc(&webview, "set_reasoning_effort", json!({"effort": "max"}))
+        .expect("set max over IPC");
+    assert_eq!(selected["reasoning_effort"], "max");
+    assert_eq!(selected["model_id"], TEST_MODEL);
+    assert_eq!(
+        selected["reasoning_variants"].as_array().map(Vec::len),
+        Some(6)
+    );
+    for key in [
+        "workspace_path",
+        "model_id",
+        "mode",
+        "busy",
+        "session",
+        "sessions",
+        "messages",
+        "models",
+        "warnings",
+    ] {
+        assert!(selected.get(key).is_some(), "snapshot missing `{key}`");
+    }
+    let xhigh = invoke_ipc(&webview, "set_reasoning_effort", json!({"effort": "xhigh"}))
+        .expect("set xhigh over IPC");
+    assert_eq!(xhigh["reasoning_effort"], "xhigh");
+    let cleared = invoke_ipc(&webview, "set_reasoning_effort", json!({"effort": null}))
+        .expect("clear variant over IPC");
+    assert!(cleared["reasoning_effort"].is_null());
+    let cleared_default = invoke_ipc(
+        &webview,
+        "set_reasoning_effort",
+        json!({"effort": "default"}),
+    )
+    .expect("default sentinel over IPC");
+    assert!(cleared_default["reasoning_effort"].is_null());
+
+    // Unknown and unsupported variants reject cleanly without changing state.
+    let unknown = invoke_ipc(&webview, "set_reasoning_effort", json!({"effort": "turbo"}))
+        .expect_err("unknown effort over IPC");
+    assert!(
+        unknown
+            .as_str()
+            .unwrap_or_default()
+            .contains("unknown reasoning effort `turbo`"),
+        "{unknown}"
+    );
+    let unsupported = invoke_ipc(
+        &webview,
+        "set_reasoning_effort",
+        json!({"effort": "minimal"}),
+    )
+    .expect_err("minimal effort over IPC");
+    assert!(
+        unsupported
+            .as_str()
+            .unwrap_or_default()
+            .contains("not supported by model"),
+        "{unsupported}"
+    );
+    let unchanged = invoke_ipc(&webview, "bootstrap", json!({})).expect("bootstrap after errors");
+    assert!(unchanged["reasoning_effort"].is_null());
+    // Missing `effort` is treated as Default (clean no-op here).
+    let missing = invoke_ipc(&webview, "set_reasoning_effort", json!({}))
+        .expect("missing effort maps to default");
+    assert!(missing["reasoning_effort"].is_null());
 
     runtime.shutdown().await;
     provider.shutdown().await;

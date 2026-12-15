@@ -5,7 +5,9 @@ import type { ModelDto, SessionDto } from '../contract';
 import {
   PROMPT_SUGGESTIONS,
   VIEW_TITLES,
+  modelDisplayLabel,
   modelOptions,
+  providerLabel,
   sessionMeta,
   toolStatusLabel,
   toolStatusTone,
@@ -22,6 +24,14 @@ const models: ModelDto[] = [
     max_output: 16_384,
     supports_thinking: true,
     supports_caching: true,
+    reasoning_variants: [
+      { id: 'default', label: 'Default' },
+      { id: 'low', label: 'Low' },
+      { id: 'medium', label: 'Medium' },
+      { id: 'high', label: 'High' },
+      { id: 'xhigh', label: 'XHigh' },
+      { id: 'max', label: 'Max' },
+    ],
     input_cost_per_mtok: 3,
     output_cost_per_mtok: 15,
   },
@@ -32,6 +42,7 @@ const models: ModelDto[] = [
     max_output: 32_768,
     supports_thinking: false,
     supports_caching: false,
+    reasoning_variants: [{ id: 'default', label: 'Default' }],
     input_cost_per_mtok: 2,
     output_cost_per_mtok: 8,
   },
@@ -93,16 +104,16 @@ describe('view titles', () => {
 });
 
 describe('modelOptions', () => {
-  it('offers every catalog model with its friendly display name as the label', () => {
+  it('offers every catalog model with friendly name + provider group', () => {
     expect(modelOptions(models, 'anthropic/claude-sonnet-4-5')).toEqual([
-      ['anthropic/claude-sonnet-4-5', 'Claude Sonnet 4.5'],
-      ['openai/gpt-4.1', 'GPT-4.1'],
+      ['anthropic/claude-sonnet-4-5', 'Claude Sonnet 4.5', 'Anthropic'],
+      ['openai/gpt-4.1', 'GPT-4.1', 'OpenAI'],
     ]);
   });
 
   it('prepends an active model missing from the catalog with a friendly label', () => {
     const options = modelOptions(models, 'local/qwen3-coder');
-    expect(options[0]).toEqual(['local/qwen3-coder', 'Qwen3 Coder']);
+    expect(options[0]).toEqual(['local/qwen3-coder', 'Qwen3 Coder', 'Local']);
     expect(options).toHaveLength(3);
   });
 
@@ -205,5 +216,36 @@ describe('shortcutHints', () => {
       nextSession: 'Alt+↓',
       rename: 'Ctrl+R',
     });
+  });
+});
+
+describe('providerLabel / modelDisplayLabel (T6.1)', () => {
+  it('maps known provider ids to friendly labels and title-cases unknown ones', () => {
+    expect(providerLabel('anthropic')).toBe('Anthropic');
+    expect(providerLabel('openai')).toBe('OpenAI');
+    expect(providerLabel('meta')).toBe('Meta');
+    expect(providerLabel('  META ')).toBe('Meta');
+    expect(providerLabel('local')).toBe('Local');
+    expect(providerLabel('')).toBe('Other');
+  });
+
+  it('renders Provider / Friendly Model for the composer model button', () => {
+    expect(modelDisplayLabel(models, 'anthropic/claude-sonnet-4-5')).toBe(
+      'Anthropic / Claude Sonnet 4.5',
+    );
+    expect(modelDisplayLabel(models, 'openai/gpt-4.1')).toBe('OpenAI / GPT-4.1');
+    // Unknown catalog entries still get a friendly label, never a blank trigger.
+    expect(modelDisplayLabel(models, 'local/qwen3-coder')).toBe('Qwen3 Coder');
+  });
+
+  it('shows Meta / Muse Ember 1.1 for the Muse catalog model', () => {
+    const muse: ModelDto = {
+      ...models[0]!,
+      id: 'muse-ember-1.1',
+      provider: 'meta',
+      supports_thinking: false,
+      supports_caching: false,
+    };
+    expect(modelDisplayLabel([...models, muse], 'muse-ember-1.1')).toBe('Meta / Muse Ember 1.1');
   });
 });

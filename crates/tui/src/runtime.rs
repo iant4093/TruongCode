@@ -76,7 +76,7 @@ use opencode_core::permission::engine::{PermissionEngine, PermissionMode};
 use opencode_core::permission::{
     PermissionDecision, PermissionError, PermissionRequest, PermissionRequester, PermissionRule,
 };
-use opencode_core::provider::Provider;
+use opencode_core::provider::{Provider, ReasoningEffort};
 use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
 use opencode_core::tool::Tool;
 use opencode_integrations::config::{ConfigError, ConfigLoader, ConfigPaths, LoadedConfig};
@@ -177,6 +177,11 @@ pub struct RuntimeOptions {
     /// `XDG_STATE_HOME` / `HOME` through
     /// [`GitSnapshotManager::with_default_state_dir`].
     pub state_root: Option<PathBuf>,
+    /// Explicit reasoning effort override (T6.1). `None` falls back to the
+    /// persisted `reasoning_effort` from config (when the selected model
+    /// supports it), else `Default` (no explicit effort). TUI/CLI runs are
+    /// unaffected unless configured.
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl RuntimeOptions {
@@ -190,6 +195,7 @@ impl RuntimeOptions {
             permission_mode: PermissionMode::NonInteractive,
             paths: None,
             state_root: None,
+            reasoning_effort: None,
         }
     }
 
@@ -220,6 +226,14 @@ impl RuntimeOptions {
     /// Use an explicit snapshot state root instead of `XDG_STATE_HOME`.
     pub fn with_state_root(mut self, state_root: impl Into<PathBuf>) -> Self {
         self.state_root = Some(state_root.into());
+        self
+    }
+
+    /// Override the reasoning effort for this runtime. `None` (the default)
+    /// falls back to the persisted config value when the selected model
+    /// supports it; unsupported values fall back to `Default`.
+    pub fn with_reasoning_effort(mut self, reasoning_effort: Option<ReasoningEffort>) -> Self {
+        self.reasoning_effort = reasoning_effort;
         self
     }
 }
@@ -310,6 +324,9 @@ pub struct Runtime {
     pub model: ModelSpec,
     /// Agent mode used for new sessions.
     pub mode: AgentMode,
+    /// Effective reasoning effort for main and subagent runners. `None` is the
+    /// default variant (no explicit effort sent to the provider).
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Provider for the cheap explore/subagent/compaction/titling model.
     pub explore_provider: Arc<dyn Provider>,
     /// Cheap explore model catalog entry.
@@ -377,6 +394,14 @@ impl Runtime {
                 (resolved.provider.clone(), resolved.model.clone())
             }
         };
+        // Reasoning effort: an explicit options override wins; otherwise the
+        // persisted global/per-project `reasoning_effort` is used when the
+        // selected model supports it. Unsupported/invalid persisted values fall
+        // back to Default (None) safely instead of failing startup.
+        let reasoning_effort = options
+            .reasoning_effort
+            .or(loaded.config.reasoning_effort)
+            .filter(|effort| model.reasoning_efforts().contains(effort));
         let api_key = loaded.resolve_api_key_for_provider(&provider_spec.id)?;
         let provider = build_provider(&provider_spec, &api_key);
 
@@ -486,6 +511,7 @@ impl Runtime {
             provider,
             model,
             mode: options.mode,
+            reasoning_effort,
             explore_provider,
             explore_model,
             system_prompt,
@@ -555,6 +581,7 @@ impl Runtime {
         .with_tools(self.tools.clone())
         .with_workspace(self.workspace_root.clone(), self.workspace_root.clone())
         .with_mode(session.mode)
+        .with_reasoning_effort(self.reasoning_effort)
         .with_max_steps_per_turn(self.loaded.config.max_steps_per_turn)
         .with_events(self.events.clone())
         .with_file_tracker(file_tracker)

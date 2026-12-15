@@ -75,6 +75,16 @@ pub async fn list_projects(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<Proj
     state.inner().list_projects().await
 }
 
+/// Change the reasoning-effort variant for the active model; persists globally
+/// and resolves with the refreshed workspace snapshot.
+#[tauri::command]
+pub async fn set_reasoning_effort(
+    state: State<'_, Arc<AppRuntime>>,
+    effort: Option<String>,
+) -> Result<WorkspaceSnapshot, String> {
+    state.inner().set_reasoning_effort(effort.as_deref()).await
+}
+
 /// Rename the active session; resolves with the refreshed workspace snapshot.
 #[tauri::command]
 pub async fn rename_session(

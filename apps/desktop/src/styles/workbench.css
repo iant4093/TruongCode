@@ -4383,3 +4383,37 @@
     transition: none !important;
   }
 }
+
+/* ------------------------------------------------- model picker groups -- */
+.dropdown-group-label {
+  padding: 6px 8px 3px;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  line-height: 1.4;
+  text-transform: uppercase;
+  list-style: none;
+  pointer-events: none;
+}
+
+.dropdown-group-label:not(:first-child) {
+  margin-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 7px;
+}
+
+/* Separate reasoning-variant trigger next to the model button: quieter than
+   the model label, compact enough to fit the toolbar at 940×640. */
+.composer-variant-dropdown .dropdown-trigger {
+  color: var(--text-secondary);
+  font-weight: 450;
+}
+
+.composer-variant-dropdown .dropdown-trigger:hover:not(:disabled) {
+  color: var(--text-primary);
+}
+
+.composer-variant-dropdown .dropdown-menu {
+  min-width: 148px;
+}

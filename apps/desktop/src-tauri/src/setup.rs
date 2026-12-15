@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use opencode_core::mode::AgentMode;
 use opencode_core::model::{ModelCatalog, ModelSpec, ProviderSpec};
+use opencode_core::provider::ReasoningEffort;
 use opencode_integrations::config::{catalog_for, load_config, AuthStore, ConfigPaths};
 use opencode_tui::runtime::canonicalize_workspace;
 use serde::{Deserialize, Serialize};
@@ -443,6 +444,27 @@ pub fn persist_default_model(paths: &ConfigPaths, model: &str) -> Result<(), Str
     config.insert(
         "default_model".to_owned(),
         toml::Value::String(model.to_owned()),
+    );
+    let serialized = serialize_global_config(&config)?;
+    write_global_config(&paths.global_config, &serialized)
+}
+
+/// Remember the reasoning variant picked in the composer as the global
+/// preference for future launches/new sessions (T6.1).
+///
+/// Writes top-level `reasoning_effort = "<variant>"` (`"xhigh"`, `"max"`, …)
+/// or `"default"` when [`None`] is selected. `default_model`, permissions and
+/// every other key are preserved exactly as written; the config loader treats a
+/// missing key as `None` for backward compatibility and the runtime falls back
+/// to Default when the stored variant is unsupported by the active model.
+pub fn persist_reasoning_effort(
+    paths: &ConfigPaths,
+    effort: Option<ReasoningEffort>,
+) -> Result<(), String> {
+    let mut config = read_global_config(&paths.global_config)?;
+    config.insert(
+        "reasoning_effort".to_owned(),
+        toml::Value::String(effort.map_or("default", |value| value.as_str()).to_owned()),
     );
     let serialized = serialize_global_config(&config)?;
     write_global_config(&paths.global_config, &serialized)
@@ -952,6 +974,78 @@ shell = "deny"
         assert!(
             !permissions.contains_key("read"),
             "model switches must not add onboarding defaults"
+        );
+    }
+
+    #[test]
+    fn persist_reasoning_effort_updates_only_the_variant_and_preserves_other_keys() {
+        let (_root, _workspace, paths) = workspace_fixture();
+        fs::create_dir_all(
+            paths
+                .global_config
+                .parent()
+                .expect("global config has a parent"),
+        )
+        .expect("create config dir");
+        fs::write(
+            &paths.global_config,
+            "default_model = \"muse-ember-1.1\"\ncompaction_threshold = 0.70\n\n[permissions]\nedit = \"ask\"\n",
+        )
+        .expect("seed global config");
+
+        persist_reasoning_effort(&paths, Some(ReasoningEffort::XHigh)).expect("persist xhigh");
+        let text = fs::read_to_string(&paths.global_config).expect("read global config");
+        let parsed: toml::Table = toml::from_str(&text).expect("parse global config");
+        assert_eq!(
+            parsed.get("reasoning_effort").and_then(toml::Value::as_str),
+            Some("xhigh")
+        );
+        assert_eq!(
+            parsed.get("default_model").and_then(toml::Value::as_str),
+            Some("muse-ember-1.1")
+        );
+        assert_eq!(
+            parsed
+                .get("compaction_threshold")
+                .and_then(toml::Value::as_float),
+            Some(0.70)
+        );
+        let permissions = parsed
+            .get("permissions")
+            .and_then(toml::Value::as_table)
+            .expect("permissions table preserved");
+        assert_eq!(
+            permissions.get("edit").and_then(toml::Value::as_str),
+            Some("ask")
+        );
+
+        // Selecting Default writes the explicit "default" sentinel.
+        persist_reasoning_effort(&paths, Some(ReasoningEffort::Max)).expect("persist max");
+        let parsed_again: toml::Table =
+            toml::from_str(&fs::read_to_string(&paths.global_config).expect("read global config"))
+                .expect("parse global config");
+        assert_eq!(
+            parsed_again
+                .get("reasoning_effort")
+                .and_then(toml::Value::as_str),
+            Some("max")
+        );
+        persist_reasoning_effort(&paths, None).expect("persist default");
+        let default_parsed: toml::Table =
+            toml::from_str(&fs::read_to_string(&paths.global_config).expect("read global config"))
+                .expect("parse global config");
+        assert_eq!(
+            default_parsed
+                .get("reasoning_effort")
+                .and_then(toml::Value::as_str),
+            Some("default")
+        );
+        // Still preserves unrelated keys after repeated updates.
+        assert_eq!(
+            default_parsed
+                .get("default_model")
+                .and_then(toml::Value::as_str),
+            Some("muse-ember-1.1")
         );
     }
 }

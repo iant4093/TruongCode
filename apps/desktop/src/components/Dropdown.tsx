@@ -2,13 +2,15 @@
 // used for the model picker inside the composer toolbar. Its fixed portal and
 // shared placement helper flip the menu upward when the composer sits at the
 // bottom of the window, so the list stays fully in view at 940×640.
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown } from 'lucide-react';
 import { placePopover } from '../lib/popover';
 
-type Option<T> = readonly [value: T, label: string];
+// [value, label, optional group heading] — groups render as non-selectable
+// headings above the first option of each group (used by the model picker).
+type Option<T> = readonly [value: T, label: string, group?: string];
 
 export function Dropdown<T extends string>({
   label,
@@ -20,6 +22,7 @@ export function Dropdown<T extends string>({
   disabled = false,
   title,
   openSignal,
+  triggerLabel,
 }: {
   label: string;
   value: T;
@@ -29,6 +32,8 @@ export function Dropdown<T extends string>({
   className?: string;
   disabled?: boolean;
   title?: string;
+  /** Overrides the trigger text (e.g. `Provider / Friendly Model`); menu rows keep the short labels. */
+  triggerLabel?: string;
   /**
    * Monotonic signal that opens and focuses the menu when it changes (used by
    * the composer's `/model` command). `0`/unchanged values do nothing, and a
@@ -159,7 +164,7 @@ export function Dropdown<T extends string>({
         }}
         onKeyDown={onKeyDown}
       >
-        <span>{options[selected]?.[1] ?? placeholder}</span>
+        <span>{triggerLabel ?? options[selected]?.[1] ?? placeholder}</span>
         <ChevronDown size={14} aria-hidden="true" />
       </button>
       {open &&
@@ -172,20 +177,30 @@ export function Dropdown<T extends string>({
             className="dropdown-menu"
             style={position}
           >
-            {options.map(([key, text], index) => (
-              <li
-                key={String(key)}
-                role="option"
-                aria-selected={key === value}
-                className={index === active ? 'is-highlighted' : undefined}
-                onMouseDown={(e) => e.preventDefault()}
-                onMouseEnter={() => setActive(index)}
-                onClick={() => choose(index)}
-              >
-                <span>{text}</span>
-                {key === value && <Check size={14} aria-hidden="true" />}
-              </li>
-            ))}
+            {options.map(([key, text, group], index) => {
+              const previousGroup = index > 0 ? options[index - 1]?.[2] : undefined;
+              const showGroup = group !== undefined && group !== previousGroup;
+              return (
+                <Fragment key={String(key)}>
+                  {showGroup && (
+                    <li className="dropdown-group-label" role="presentation">
+                      {group}
+                    </li>
+                  )}
+                  <li
+                    role="option"
+                    aria-selected={key === value}
+                    className={index === active ? 'is-highlighted' : undefined}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onMouseEnter={() => setActive(index)}
+                    onClick={() => choose(index)}
+                  >
+                    <span>{text}</span>
+                    {key === value && <Check size={14} aria-hidden="true" />}
+                  </li>
+                </Fragment>
+              );
+            })}
           </ul>,
           document.body,
         )}

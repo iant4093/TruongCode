@@ -1022,3 +1022,41 @@ fn jitter_fraction() -> f64 {
     let mixed = nanos.wrapping_mul(2_654_435_761);
     0.5 + f64::from(mixed % 1000) / 2000.0
 }
+
+#[cfg(test)]
+mod reasoning_wire_tests {
+    use super::build_request_body;
+    use opencode_core::provider::{CompletionRequest, ReasoningEffort};
+    use serde_json::Value;
+
+    fn request(effort: ReasoningEffort) -> CompletionRequest {
+        CompletionRequest {
+            model_id: "muse-ember-1.1".to_owned(),
+            system_prompt: "You are helpful.".to_owned(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            max_tokens: 1_024,
+            temperature: None,
+            reasoning_effort: Some(effort),
+            prompt_cache_breakpoints: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn xhigh_and_max_serialize_as_openai_reasoning_effort_values() {
+        let xhigh = serde_json::to_value(build_request_body(&request(ReasoningEffort::XHigh)))
+            .expect("serialize xhigh body");
+        assert_eq!(xhigh["reasoning_effort"], Value::String("xhigh".to_owned()));
+        let max = serde_json::to_value(build_request_body(&request(ReasoningEffort::Max)))
+            .expect("serialize max body");
+        assert_eq!(max["reasoning_effort"], Value::String("max".to_owned()));
+        // Existing values keep their OpenAI spelling; None omits the field.
+        let high = serde_json::to_value(build_request_body(&request(ReasoningEffort::High)))
+            .expect("serialize high body");
+        assert_eq!(high["reasoning_effort"], Value::String("high".to_owned()));
+        let mut none = request(ReasoningEffort::Low);
+        none.reasoning_effort = None;
+        let omitted = serde_json::to_value(build_request_body(&none)).expect("serialize none");
+        assert!(omitted.get("reasoning_effort").is_none());
+    }
+}

@@ -6,7 +6,7 @@
 //! the project config (`<workspace_root>/opencode.toml`) second:
 //!
 //! * project scalars (`default_model`, `compaction_threshold`,
-//!   `max_steps_per_turn`) override global scalars when present;
+//!   `max_steps_per_turn`, `reasoning_effort`) override global scalars when present;
 //! * `[agents.*]` merge per field, so a project `[agents.build] model` keeps a
 //!   global `[agents.explore] model` (and a project agent without `model` keeps
 //!   the global one);
@@ -58,6 +58,7 @@ pub use opencode_core::agent::{DEFAULT_COMPACTION_THRESHOLD, DEFAULT_MAX_STEPS_P
 use opencode_core::permission::{
     PermissionAction, PermissionEffect, PermissionRule, PermissionScope,
 };
+use opencode_core::provider::ReasoningEffort;
 use opencode_core::{AgentMode, ModelCatalog};
 use serde::Deserialize;
 
@@ -98,8 +99,9 @@ impl AgentModels {
 /// Effective merged settings from the global and project layers.
 ///
 /// Defaults when no config files exist: `default_model: None`,
-/// `compaction_threshold: 0.80`, `max_steps_per_turn: 50`, no agent overrides,
-/// no permission rules and no MCP servers.
+/// `compaction_threshold: 0.80`, `max_steps_per_turn: 50`,
+/// `reasoning_effort: None` (Default variant), no agent overrides, no
+/// permission rules and no MCP servers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     /// Model id used when a mode has no explicit `[agents.<mode>] model`.
@@ -108,6 +110,12 @@ pub struct Config {
     pub compaction_threshold: f64,
     /// Maximum provider calls per turn. Default `50`.
     pub max_steps_per_turn: usize,
+    /// Persisted reasoning-effort preference (T6.1): top-level
+    /// `reasoning_effort = "low" | "medium" | "high" | "xhigh" | "max"` or
+    /// `"default"` / missing for [`None`] (the Default variant). The runtime
+    /// only applies it when the selected model supports that variant, otherwise
+    /// it falls back to Default safely.
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Per-agent model overrides for `build`, `plan` and `explore`.
     pub agents: AgentModels,
     /// Ordered permission rules: every global rule first, then every project
@@ -124,6 +132,7 @@ impl Default for Config {
             default_model: None,
             compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
             max_steps_per_turn: DEFAULT_MAX_STEPS_PER_TURN,
+            reasoning_effort: None,
             agents: AgentModels::default(),
             permissions: Vec::new(),
             mcp_servers: BTreeMap::new(),
@@ -200,6 +209,9 @@ struct RawConfig {
     default_model: Option<String>,
     compaction_threshold: Option<f64>,
     max_steps_per_turn: Option<usize>,
+    /// Raw string so `"default"` (and blank) can map to `None` cleanly while
+    /// unknown values fail with a helpful message.
+    reasoning_effort: Option<String>,
     agents: BTreeMap<String, RawAgent>,
     permissions: Option<toml::Table>,
     mcp: Option<toml::Value>,
@@ -234,6 +246,7 @@ struct ConfigLayer {
     default_model: Option<String>,
     compaction_threshold: Option<f64>,
     max_steps_per_turn: Option<usize>,
+    reasoning_effort: Option<ReasoningEffort>,
     agents: AgentModels,
     permissions: Vec<PermissionRule>,
     mcp_servers: BTreeMap<String, RawMcpServer>,
@@ -245,6 +258,7 @@ fn load_layer(path: &Path, scope: PermissionScope) -> Result<ConfigLayer, Config
             default_model: None,
             compaction_threshold: None,
             max_steps_per_turn: None,
+            reasoning_effort: None,
             agents: AgentModels::default(),
             permissions: Vec::new(),
             mcp_servers: BTreeMap::new(),
@@ -271,6 +285,12 @@ fn parse_layer(
         .compaction_threshold
         .map(|value| validate_threshold(value, path))
         .transpose()?;
+    let reasoning_effort = raw
+        .reasoning_effort
+        .as_deref()
+        .map(|value| parse_reasoning_effort(value, path))
+        .transpose()?
+        .flatten();
 
     let mut agents = AgentModels::default();
     for (name, agent) in raw.agents {
@@ -336,10 +356,35 @@ fn parse_layer(
         default_model,
         compaction_threshold,
         max_steps_per_turn: raw.max_steps_per_turn,
+        reasoning_effort,
         agents,
         permissions,
         mcp_servers,
     })
+}
+
+/// Parse the top-level `reasoning_effort` config value: `"default"` (or a
+/// blank string) means no explicit effort; the known variant names map to
+/// [`ReasoningEffort`]; anything else is a clean config error (the runtime
+/// additionally falls back to Default when a valid effort is unsupported by
+/// the selected model).
+fn parse_reasoning_effort(
+    value: &str,
+    path: &Path,
+) -> Result<Option<ReasoningEffort>, ConfigError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return Ok(None);
+    }
+    match ReasoningEffort::parse(trimmed) {
+        Some(effort) => Ok(Some(effort)),
+        None => Err(ConfigError::Invalid {
+            path: path.to_path_buf(),
+            message: format!(
+                "`reasoning_effort` must be one of `default`, `low`, `medium`, `high`, `xhigh`, `max` or `minimal` (got `{trimmed}`)"
+            ),
+        }),
+    }
 }
 
 fn validate_model_id(value: String, field: &str, path: &Path) -> Result<String, ConfigError> {
@@ -465,6 +510,7 @@ fn merge_layers(
         .max_steps_per_turn
         .or(global.max_steps_per_turn)
         .unwrap_or(DEFAULT_MAX_STEPS_PER_TURN);
+    let reasoning_effort = project.reasoning_effort.or(global.reasoning_effort);
     let agents = AgentModels {
         build: project.agents.build.or(global.agents.build),
         plan: project.agents.plan.or(global.agents.plan),
@@ -494,6 +540,7 @@ fn merge_layers(
         default_model,
         compaction_threshold,
         max_steps_per_turn,
+        reasoning_effort,
         agents,
         permissions,
         mcp_servers,

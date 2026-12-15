@@ -22,6 +22,8 @@ import type {
   LspDiagnostic,
   ModelDto,
   PermissionRequest,
+  ReasoningEffort,
+  ReasoningVariant,
   SessionDetail,
   SessionDto,
   TodoItem,
@@ -48,6 +50,10 @@ export interface WorkbenchState {
   workspacePath: string;
   modelId: string;
   mode: AgentMode;
+  /** Current reasoning-effort variant (T6.1); null = Default. */
+  reasoningEffort: ReasoningEffort | null;
+  /** Selectable variants for the active model, `Default` first. */
+  reasoningVariants: ReasoningVariant[];
   busy: boolean;
   cancelling: boolean;
   activeSessionId: string | null;
@@ -78,6 +84,8 @@ export function initialState(): WorkbenchState {
     workspacePath: '',
     modelId: '',
     mode: 'build',
+    reasoningEffort: null,
+    reasoningVariants: [],
     busy: false,
     cancelling: false,
     activeSessionId: null,
@@ -571,6 +579,8 @@ export function stateFromSnapshot(
     workspacePath: snapshot.workspace_path,
     modelId: snapshot.model_id,
     mode: snapshot.mode,
+    reasoningEffort: snapshot.reasoning_effort ?? null,
+    reasoningVariants: snapshot.reasoning_variants ?? [],
     busy: snapshot.busy,
     cancelling: false,
     activeSessionId: snapshot.session?.id ?? null,
@@ -610,6 +620,8 @@ export function stateFromSessionDetail(
     sessions: upsertSession(state.sessions, session),
     mode: detail.mode,
     modelId: detail.model_id,
+    reasoningEffort: detail.reasoning_effort ?? null,
+    reasoningVariants: detail.reasoning_variants ?? [],
     busy: false,
     cancelling: false,
     turns: buildTurnsFromMessages(detail.messages),

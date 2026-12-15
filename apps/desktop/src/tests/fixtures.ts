@@ -104,6 +104,17 @@ export function session(overrides: Partial<SessionDto> = {}): SessionDto {
   };
 }
 
+export function reasoningVariants(): ModelDto['reasoning_variants'] {
+  return [
+    { id: 'default', label: 'Default' },
+    { id: 'low', label: 'Low' },
+    { id: 'medium', label: 'Medium' },
+    { id: 'high', label: 'High' },
+    { id: 'xhigh', label: 'XHigh' },
+    { id: 'max', label: 'Max' },
+  ];
+}
+
 export function model(overrides: Partial<ModelDto> = {}): ModelDto {
   return {
     id: 'claude-sonnet-4-5',
@@ -112,6 +123,7 @@ export function model(overrides: Partial<ModelDto> = {}): ModelDto {
     max_output: 16_384,
     supports_thinking: true,
     supports_caching: true,
+    reasoning_variants: reasoningVariants(),
     input_cost_per_mtok: 3,
     output_cost_per_mtok: 15,
     ...overrides,
@@ -123,6 +135,8 @@ export function snapshot(overrides: Partial<WorkspaceSnapshot> = {}): WorkspaceS
     workspace_path: '/work/demo',
     model_id: 'claude-sonnet-4-5',
     mode: 'build',
+    reasoning_effort: null,
+    reasoning_variants: reasoningVariants(),
     busy: false,
     session: session(),
     sessions: [session()],

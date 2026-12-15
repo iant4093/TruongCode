@@ -15,6 +15,13 @@ use crate::tool::ToolDefinition;
 pub const RETRYABLE_STATUSES: [u16; 5] = [429, 500, 502, 503, 529];
 
 /// Normalized reasoning effort requested for a completion.
+///
+/// Ordered weakest → strongest: `Minimal` < `Low` < `Medium` < `High` < `XHigh` <
+/// `Max`. `Minimal` is kept for provider-level compatibility; the desktop
+/// exposes `Default` (no explicit effort, i.e. `None`) plus `Low`–`Max`.
+///
+/// Wire/config spelling follows OpenAI's `reasoning_effort` values: `xhigh`
+/// (not `x_high`) and `max`, alongside `minimal`/`low`/`medium`/`high`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
@@ -22,6 +29,52 @@ pub enum ReasoningEffort {
     Low,
     Medium,
     High,
+    /// Extra-high reasoning (OpenAI-compatible wire value `xhigh`).
+    #[serde(rename = "xhigh", alias = "x_high")]
+    XHigh,
+    /// Maximum reasoning (OpenAI-compatible wire value `max`).
+    Max,
+}
+
+impl ReasoningEffort {
+    /// Canonical lowercase wire/config value (`low`, `medium`, `high`, `xhigh`, `max`, `minimal`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    /// Human-readable label used by the desktop variant picker.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Minimal => "Minimal",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::XHigh => "XHigh",
+            Self::Max => "Max",
+        }
+    }
+
+    /// Parse a wire/config value (`low`, `medium`, `high`, `xhigh`, `max`,
+    /// `minimal`; `x_high` is accepted as an alias). Returns `None` for
+    /// unknown values — `default` is handled by callers that accept it.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "minimal" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" | "x_high" => Some(Self::XHigh),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
 }
 
 /// Where a provider should attach an ephemeral prompt-cache marker.
@@ -154,4 +207,42 @@ pub trait Provider: Send + Sync {
     /// the adapter. Once the stream yields an item, adapters must not retry
     /// silently; mid-stream failures surface as `Err` stream items.
     async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReasoningEffort;
+
+    #[test]
+    fn reasoning_effort_snake_case_wire_values_include_xhigh_and_max() {
+        let pairs = [
+            (ReasoningEffort::Minimal, "\"minimal\""),
+            (ReasoningEffort::Low, "\"low\""),
+            (ReasoningEffort::Medium, "\"medium\""),
+            (ReasoningEffort::High, "\"high\""),
+            (ReasoningEffort::XHigh, "\"xhigh\""),
+            (ReasoningEffort::Max, "\"max\""),
+        ];
+        for (effort, expected) in pairs {
+            assert_eq!(
+                serde_json::to_string(&effort).expect("serialize effort"),
+                expected
+            );
+            assert_eq!(
+                serde_json::from_str::<ReasoningEffort>(expected).expect("deserialize effort"),
+                effort
+            );
+            assert_eq!(effort.as_str(), expected.trim_matches('"'));
+            assert_eq!(ReasoningEffort::parse(effort.as_str()), Some(effort));
+        }
+        // `x_high` is accepted as a lenient alias; labels match the picker.
+        assert_eq!(
+            serde_json::from_str::<ReasoningEffort>("\"x_high\"").expect("alias"),
+            ReasoningEffort::XHigh
+        );
+        assert_eq!(ReasoningEffort::XHigh.label(), "XHigh");
+        assert_eq!(ReasoningEffort::Max.label(), "Max");
+        assert_eq!(ReasoningEffort::parse("default"), None);
+        assert_eq!(ReasoningEffort::parse("extreme"), None);
+    }
 }
