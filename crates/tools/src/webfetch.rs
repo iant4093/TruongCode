@@ -46,7 +46,8 @@ impl Tool for WebfetchTool {
         ToolDefinition::new(
             self.name(),
             "Fetch content from an HTTP or HTTPS URL. HTML is converted to compact Markdown with htmd; \
-             other text passes through. Responses are capped at 5 MB and returned output at 32 KiB.",
+             other text passes through. Responses are capped at 5 MB and returned output at 32 KiB. \
+             Redirects are not followed; fetch the final URL directly.",
             json!({
                 "type": "object",
                 "properties": {
@@ -105,9 +106,14 @@ impl Tool for WebfetchTool {
             .await?;
 
         let timeout = Duration::from_millis(args.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
+        // Redirects are never followed automatically: the permission check above
+        // covers only `args.url`, and a redirect could point at a different origin
+        // (including localhost / link-local metadata) that the user never
+        // approved. Callers must fetch the final URL directly so it is checked.
         let client = reqwest::Client::builder()
             .timeout(timeout)
             .user_agent(concat!("opencode-rs/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| ToolError::Other(format!("failed to build HTTP client: {error}")))?;
 
@@ -118,6 +124,20 @@ impl Tool for WebfetchTool {
             .map_err(|error| map_request_error(&args.url, timeout, &error))?;
 
         let status = response.status();
+        if status.is_redirection() {
+            let reason = status.canonical_reason().unwrap_or("Redirect");
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("(no Location header)");
+            return Err(ToolError::Other(format!(
+                "request to {} was redirected (HTTP {} {reason}) to {}; redirects are not followed automatically, fetch the final URL directly so it is permission-checked",
+                args.url,
+                status.as_u16(),
+                location
+            )));
+        }
         if !status.is_success() {
             let reason = status.canonical_reason().unwrap_or("Unknown Status");
             return Err(ToolError::Other(format!(

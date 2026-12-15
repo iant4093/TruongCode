@@ -13,6 +13,7 @@ use opencode_core::permission::PermissionAction;
 use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 
 use crate::file_tracker::blake3_hex;
+use crate::path_guard::guard_workspace_path;
 
 /// Default (and documented) maximum number of lines returned by [`ReadTool`].
 pub const DEFAULT_READ_LIMIT: usize = 2000;
@@ -113,12 +114,17 @@ impl Tool for ReadTool {
             ));
         }
 
-        let resolved = ctx.resolve_path(&args.path);
+        // Validate the real (symlink-resolved) target before any permission
+        // request: a workspace symlink that points outside is a containment
+        // failure, not something a permission prompt can authorize.
+        let guarded = guard_workspace_path(ctx, &args.path)?;
+        let resolved = guarded.logical;
+        let read_path = guarded.canonical;
         let target = normalize_path(&resolved);
         ctx.check_permission(PermissionAction::Read, target.clone())
             .await?;
 
-        let bytes = match tokio::fs::read(&resolved).await {
+        let bytes = match tokio::fs::read(&read_path).await {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 return Err(ToolError::NotFound(target));

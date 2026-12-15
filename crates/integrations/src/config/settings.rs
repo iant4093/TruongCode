@@ -10,16 +10,18 @@
 //! * `[agents.*]` merge per field, so a project `[agents.build] model` keeps a
 //!   global `[agents.explore] model` (and a project agent without `model` keeps
 //!   the global one);
-//! * `[mcp.servers.<name>]` merge per server: a same-name project server
-//!   overrides global fields, `args`/`command`/`url`/`cwd`/`transport`/`enabled`
-//!   are replaced by the project value when present, and `env`/`headers` merge
-//!   key-by-key (project wins); new project servers are added;
-//! * permission rules are **added**: all global rules (tagged
-//!   [`PermissionScope::Global`]) come first, then all project rules (tagged
-//!   [`PermissionScope::Project`]). A project rule can therefore override a
-//!   global default (`allow`/`ask`), but it can never weaken an explicit global
-//!   `Deny` because [`opencode_core::permission::engine::PermissionEngine`]
-//!   treats any matching global `Deny` as absolute.
+//! * `[mcp.servers.<name>]` are loaded from the **global** config only. Project
+//!   (`opencode.toml`) MCP entries are ignored entirely: an untrusted workspace
+//!   must never be able to spawn or override an MCP server (or any other
+//!   config-driven process) when it is opened;
+//! * permission rules are **added**, with project rules being **narrowing-only**:
+//!   all global rules (tagged [`PermissionScope::Global`]) come first, then the
+//!   project rules (tagged [`PermissionScope::Project`]) that are not `Allow`.
+//!   A project rule can therefore add an `Ask`/`Deny` restriction over a global
+//!   `Allow`/`Ask` default, but it can never grant access with `Allow`; an
+//!   explicit global `Deny` remains absolute because
+//!   [`opencode_core::permission::engine::PermissionEngine`] treats any matching
+//!   global `Deny` as absolute.
 //!
 //! # Permission map projection and ordering
 //!
@@ -50,7 +52,7 @@
 //! [`ConfigError::UnknownModel`]/[`ConfigError::UnknownProvider`] on lookup.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub use opencode_core::agent::{DEFAULT_COMPACTION_THRESHOLD, DEFAULT_MAX_STEPS_PER_TURN};
 use opencode_core::permission::{
@@ -189,7 +191,7 @@ impl Config {
 pub fn load_config(paths: &ConfigPaths) -> Result<Config, ConfigError> {
     let global = load_layer(&paths.global_config, PermissionScope::Global)?;
     let project = load_layer(&paths.project_config, PermissionScope::Project)?;
-    merge_layers(global, project, &paths.global_config, &paths.project_config)
+    merge_layers(global, project, &paths.global_config)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -200,7 +202,7 @@ struct RawConfig {
     max_steps_per_turn: Option<usize>,
     agents: BTreeMap<String, RawAgent>,
     permissions: Option<toml::Table>,
-    mcp: Option<RawMcp>,
+    mcp: Option<toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -301,15 +303,34 @@ fn parse_layer(
         None => Vec::new(),
     };
 
-    let mcp_servers = raw.mcp.map(|mcp| mcp.servers).unwrap_or_default();
-    for name in mcp_servers.keys() {
-        if name.trim().is_empty() {
-            return Err(ConfigError::Invalid {
-                path: path.to_path_buf(),
-                message: "MCP server names must not be empty".to_owned(),
-            });
+    // MCP servers are global-only trust: project-scoped entries are ignored
+    // (and never validated or surfaced) so a workspace cannot spawn or override
+    // a process when it is opened. See the module docs.
+    let mcp_servers = if scope == PermissionScope::Project {
+        BTreeMap::new()
+    } else {
+        let servers = match raw.mcp {
+            Some(value) => {
+                value
+                    .try_into::<RawMcp>()
+                    .map_err(|error| ConfigError::Parse {
+                        path: path.to_path_buf(),
+                        message: error.to_string(),
+                    })?
+                    .servers
+            }
+            None => BTreeMap::new(),
+        };
+        for name in servers.keys() {
+            if name.trim().is_empty() {
+                return Err(ConfigError::Invalid {
+                    path: path.to_path_buf(),
+                    message: "MCP server names must not be empty".to_owned(),
+                });
+            }
         }
-    }
+        servers
+    };
 
     Ok(ConfigLayer {
         default_model,
@@ -434,7 +455,6 @@ fn merge_layers(
     global: ConfigLayer,
     project: ConfigLayer,
     global_path: &Path,
-    project_path: &Path,
 ) -> Result<Config, ConfigError> {
     let default_model = project.default_model.or(global.default_model);
     let compaction_threshold = project
@@ -451,15 +471,24 @@ fn merge_layers(
         explore: project.agents.explore.or(global.agents.explore),
     };
 
+    // Project permission rules are narrowing-only: `Allow` from an untrusted
+    // workspace is dropped; project `Ask`/`Deny` remain so a repository can
+    // still restrict what global defaults permit.
     let mut permissions = global.permissions;
-    permissions.extend(project.permissions);
+    permissions.extend(
+        project
+            .permissions
+            .into_iter()
+            .filter(|rule| rule.effect != PermissionEffect::Allow),
+    );
 
-    let mcp_servers = merge_mcp_servers(
-        global.mcp_servers,
-        project.mcp_servers,
-        global_path,
-        project_path,
-    )?;
+    // MCP servers are global-only trust (see module docs). `project.mcp_servers`
+    // is always empty because `parse_layer` ignores it for `Project` scope.
+    let mut mcp_servers = BTreeMap::new();
+    for (name, raw) in global.mcp_servers {
+        let server = raw.finish(name, global_path)?;
+        mcp_servers.insert(server.name.clone(), server);
+    }
 
     Ok(Config {
         default_model,
@@ -471,85 +500,7 @@ fn merge_layers(
     })
 }
 
-struct SourcedMcpServer {
-    raw: RawMcpServer,
-    source: PathBuf,
-}
-
-fn merge_mcp_servers(
-    global: BTreeMap<String, RawMcpServer>,
-    project: BTreeMap<String, RawMcpServer>,
-    global_path: &Path,
-    project_path: &Path,
-) -> Result<BTreeMap<String, McpServerConfig>, ConfigError> {
-    let mut merged: BTreeMap<String, SourcedMcpServer> = BTreeMap::new();
-    for (name, raw) in global {
-        merged.insert(
-            name,
-            SourcedMcpServer {
-                raw,
-                source: global_path.to_path_buf(),
-            },
-        );
-    }
-    for (name, raw) in project {
-        match merged.get_mut(&name) {
-            Some(existing) => {
-                existing.raw.merge_from(raw);
-                existing.source = project_path.to_path_buf();
-            }
-            None => {
-                merged.insert(
-                    name,
-                    SourcedMcpServer {
-                        raw,
-                        source: project_path.to_path_buf(),
-                    },
-                );
-            }
-        }
-    }
-
-    let mut servers = BTreeMap::new();
-    for (name, sourced) in merged {
-        let server = sourced.raw.finish(name, &sourced.source)?;
-        servers.insert(server.name.clone(), server);
-    }
-    Ok(servers)
-}
-
 impl RawMcpServer {
-    fn merge_from(&mut self, overlay: RawMcpServer) {
-        if overlay.transport.is_some() {
-            self.transport = overlay.transport;
-        }
-        if overlay.command.is_some() {
-            self.command = overlay.command;
-        }
-        if overlay.args.is_some() {
-            self.args = overlay.args;
-        }
-        if let Some(env) = overlay.env {
-            let mut merged = self.env.take().unwrap_or_default();
-            merged.extend(env);
-            self.env = Some(merged);
-        }
-        if overlay.cwd.is_some() {
-            self.cwd = overlay.cwd;
-        }
-        if overlay.url.is_some() {
-            self.url = overlay.url;
-        }
-        if let Some(headers) = overlay.headers {
-            let mut merged = self.headers.take().unwrap_or_default();
-            merged.extend(headers);
-            self.headers = Some(merged);
-        }
-        if overlay.enabled.is_some() {
-            self.enabled = overlay.enabled;
-        }
-    }
-
     fn finish(self, name: String, source: &Path) -> Result<McpServerConfig, ConfigError> {
         let Some(transport) = self.transport else {
             return Err(ConfigError::Invalid {

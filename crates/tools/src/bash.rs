@@ -7,9 +7,17 @@
 //! the job is terminated instead.
 //!
 //! Output is drained concurrently with waiting for the child so a full PTY
-//! buffer can never deadlock the command. Before returning, CR/CRLF line
-//! endings are normalized to LF, ANSI escape sequences are stripped with
-//! `strip-ansi-escapes`, and exactly one `Exit code: <n>` line is appended.
+//! buffer can never deadlock the command. The collected output is capped at
+//! [`MAX_BASH_OUTPUT_BYTES`] with a truncation marker so a verbose command
+//! cannot exhaust memory; the agent layer then applies its own LLM-bound cap.
+//! Before returning, CR/CRLF line endings are normalized to LF, ANSI escape
+//! sequences are stripped with `strip-ansi-escapes`, and exactly one
+//! `Exit code: <n>` line is appended.
+//!
+//! The `workdir` is confined to the workspace, the permission target includes
+//! an explicit workdir, and provider API-key environment variables are
+//! scrubbed from the child environment so an approved command cannot read keys
+//! that were only exported for the agent process.
 
 use std::io::Read;
 #[cfg(windows)]
@@ -29,6 +37,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
+use crate::path_guard::guard_workspace_path;
+
 /// Default command timeout in milliseconds when `timeout_ms` is omitted.
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 
@@ -45,6 +55,16 @@ const READER_POLL_MS: libc::c_int = 50;
 const PTY_ROWS: u16 = 24;
 /// Column count reported to the child terminal.
 const PTY_COLS: u16 = 120;
+
+/// Maximum bytes of raw PTY output retained for one command (2 MiB).
+///
+/// The buffer is capped inside `append_output`; once the limit is reached a
+/// marker is appended and further output is discarded. This bounds memory even
+/// for a command that would otherwise produce unbounded output.
+pub const MAX_BASH_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Marker appended to raw output when [`MAX_BASH_OUTPUT_BYTES`] is reached.
+const BASH_TRUNCATION_MARKER: &str = "\n... [bash output truncated at 2 MiB] ...\n";
 
 /// Shell command tool backed by an in-process PTY.
 #[derive(Debug, Default, Clone, Copy)]
@@ -127,19 +147,28 @@ impl Tool for BashTool {
             ));
         }
 
-        ctx.check_permission(PermissionAction::Shell, args.command.as_str())
-            .await?;
-
-        let workdir = match args.workdir.as_deref() {
-            Some(path) => ctx.resolve_path(path),
-            None => ctx.working_dir.clone(),
-        };
+        // Resolve and confine the workdir before asking for permission: the
+        // canonical target is what the child will run in, and the permission
+        // target includes an explicitly requested workdir so the user can see
+        // where an approved command will run.
+        let guarded_workdir = guard_workspace_path(ctx, args.workdir.as_deref().unwrap_or("."))?;
+        let workdir = guarded_workdir.canonical;
         if !workdir.is_dir() {
             return Err(ToolError::InvalidInput(format!(
                 "workdir is not a directory: {}",
                 workdir.display()
             )));
         }
+        let permission_target = match args.workdir.as_deref() {
+            Some(_) => format!(
+                "{}\n[workdir: {}]",
+                args.command,
+                opencode_core::path_util::normalize_path(&guarded_workdir.logical)
+            ),
+            None => args.command.clone(),
+        };
+        ctx.check_permission(PermissionAction::Shell, permission_target)
+            .await?;
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
@@ -257,13 +286,15 @@ async fn run_command(
 
 /// Build the platform shell invocation for `command` in `workdir`.
 ///
-/// `CommandBuilder::new` inherits the current process environment.
+/// `CommandBuilder::new` inherits the current process environment, minus
+/// provider API-key variables (see [`scrub_provider_env`]).
 #[cfg(unix)]
 fn shell_command(command: &str, workdir: &Path) -> CommandBuilder {
     let mut builder = CommandBuilder::new("/bin/sh");
     builder.arg("-c");
     builder.arg(command);
     builder.cwd(workdir);
+    scrub_provider_env(&mut builder);
     builder
 }
 
@@ -277,7 +308,26 @@ fn shell_command(command: &str, workdir: &Path) -> CommandBuilder {
     builder.arg("/C");
     builder.arg(command);
     builder.cwd(workdir);
+    scrub_provider_env(&mut builder);
     builder
+}
+
+/// Remove provider API-key variables from the child shell's inherited
+/// environment so an approved command cannot read keys exported only for the
+/// agent process. Other environment variables (`PATH`, `HOME`, locale, ...)
+/// keep being inherited.
+fn scrub_provider_env(builder: &mut CommandBuilder) {
+    for (name, _value) in std::env::vars_os() {
+        let name_text = name.to_string_lossy();
+        let is_provider_key = name_text.ends_with("_API_KEY")
+            || matches!(
+                name_text.as_ref(),
+                "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" | "META_API_KEY"
+            );
+        if is_provider_key {
+            builder.env_remove(&name);
+        }
+    }
 }
 
 /// Format the tool output: decoded command output plus one exit-code line.
@@ -291,7 +341,7 @@ fn tool_output(raw: &[u8], exit_code: u32) -> ToolOutput {
         content,
         diff: None,
         metadata: json!({ "exit_code": exit_code }),
-        truncated: false,
+        truncated: output_was_truncated(raw),
     }
 }
 
@@ -440,7 +490,26 @@ fn append_output(output: &Mutex<Vec<u8>>, bytes: &[u8]) {
     let mut guard = output
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.extend_from_slice(bytes);
+    let marker = BASH_TRUNCATION_MARKER.as_bytes();
+    let content_limit = MAX_BASH_OUTPUT_BYTES.saturating_sub(marker.len());
+    if guard.len() >= content_limit {
+        if guard.len() < MAX_BASH_OUTPUT_BYTES {
+            guard.extend_from_slice(marker);
+        }
+        return;
+    }
+    let remaining = content_limit - guard.len();
+    if bytes.len() <= remaining {
+        guard.extend_from_slice(bytes);
+    } else {
+        guard.extend_from_slice(&bytes[..remaining]);
+        guard.extend_from_slice(marker);
+    }
+}
+
+/// Whether the raw collected PTY output hit [`MAX_BASH_OUTPUT_BYTES`].
+fn output_was_truncated(raw: &[u8]) -> bool {
+    raw.len() >= MAX_BASH_OUTPUT_BYTES && raw.ends_with(BASH_TRUNCATION_MARKER.as_bytes())
 }
 
 /// Blocking `Read` fallback used when the master descriptor is unavailable

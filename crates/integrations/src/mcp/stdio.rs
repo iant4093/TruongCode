@@ -122,6 +122,20 @@ impl StdioTransport {
         let mut child_command = Command::new(command);
         child_command.args(&config.args);
         // The child inherits the parent environment; `env` entries extend/override it.
+        // Provider key variables exported for the agent itself are scrubbed so an
+        // MCP server cannot read them just by existing. An entry explicitly set in
+        // the (trusted, global) server config may still pass one through.
+        for (name, _value) in std::env::vars_os() {
+            let name_text = name.to_string_lossy();
+            let is_provider_key = name_text.ends_with("_API_KEY")
+                || matches!(
+                    name_text.as_ref(),
+                    "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" | "META_API_KEY"
+                );
+            if is_provider_key && !config.env.contains_key(name_text.as_ref()) {
+                child_command.env_remove(&name);
+            }
+        }
         child_command.envs(config.env.iter());
         if let Some(cwd) = config.cwd.as_deref().filter(|value| !value.is_empty()) {
             child_command.current_dir(cwd);

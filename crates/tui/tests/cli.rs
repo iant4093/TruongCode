@@ -215,8 +215,12 @@ impl TestEnv {
             .expect("write custom models.toml with extra model");
     }
 
-    /// Write the project `opencode.toml`: test models, read/bash allow and the
-    /// requested effect for `edit` (`ask`, `deny`, ...).
+    /// Write the project `opencode.toml` (test models) and the global
+    /// `config.toml` carrying the test permissions.
+    ///
+    /// Project `[permissions]` rules are narrowing-only since the security
+    /// fix, so permission grants for the CLI tests belong to the trusted global
+    /// layer; `edit_effect` (`ask`, `deny`, ...) is written there as well.
     fn write_project_config(&self, edit_effect: &str) {
         let content = format!(
             "default_model = \"{TEST_MODEL}\"\n\n\
@@ -225,13 +229,20 @@ impl TestEnv {
              [agents.plan]\n\
              model = \"{TEST_MODEL}\"\n\n\
              [agents.explore]\n\
-             model = \"{CHEAP_MODEL}\"\n\n\
-             [permissions]\n\
-             read = \"allow\"\n\
-             edit = \"{edit_effect}\"\n\
-             bash = \"allow\"\n"
+             model = \"{CHEAP_MODEL}\"\n"
         );
         std::fs::write(&self.config_path, content).expect("write project opencode.toml");
+        let global_dir = self.config_home.join("opencode-rs");
+        std::fs::create_dir_all(&global_dir).expect("create global config dir");
+        let global = format!(
+            "[permissions]\nread = \"allow\"\nedit = \"{edit_effect}\"\nbash = \"allow\"\n"
+        );
+        std::fs::write(global_dir.join("config.toml"), global).expect("write global config.toml");
+    }
+
+    /// Trusted global config path used by [`Self::write_project_config`].
+    fn global_config_path(&self) -> std::path::PathBuf {
+        self.config_home.join("opencode-rs").join("config.toml")
     }
 
     fn write_workspace_file(&self, relative: &str, content: &str) {
@@ -2014,10 +2025,12 @@ async fn run_warns_about_failed_mcp_server_and_still_completes() {
     let env = TestEnv::new();
     env.write_project_config("ask");
     env.write_workspace_file("greeting.txt", ORIGINAL_GREETING);
+    // MCP servers are global-only trust: a broken server must come from the
+    // trusted global config to be loaded (project MCP entries are ignored).
     let mut config = std::fs::OpenOptions::new()
         .append(true)
-        .open(&env.config_path)
-        .expect("open opencode.toml for append");
+        .open(env.global_config_path())
+        .expect("open global config.toml for append");
     writeln!(
         config,
         "\n[mcp.servers.broken]\ntransport = \"stdio\"\ncommand = \"opencode-rs-definitely-missing-mcp-command\"\n"

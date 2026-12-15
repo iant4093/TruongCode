@@ -1,0 +1,239 @@
+//! Workspace containment guard shared by built-in tools.
+//!
+//! Every filesystem tool resolves its path relative to [`ToolContext::working_dir`]
+//! and then calls [`guard_workspace_path`]. The guard validates the *real*
+//! (symlink-resolved) target: existing symlinks are followed, missing trailing
+//! components are appended to the nearest existing canonical ancestor, and the
+//! final canonical path must stay inside the canonical workspace root.
+//!
+//! A path that lexically looks inside the workspace but resolves outside (for
+//! example `workspace/link -> /etc/passwd`) is rejected before any permission
+//! check or filesystem access, so the permission target shown to the user can
+//! never be redirected by a symlink. Dangling symlinks are rejected instead of
+//! being resolved through a missing target (which could create files outside
+//! the workspace).
+//!
+//! Tools use [`GuardedPath::canonical`] for filesystem I/O and snapshot paths
+//! and [`GuardedPath::logical`] for user-facing paths, permission targets,
+//! file-tracker keys and returned metadata. This keeps relative display paths
+//! and existing tracker semantics intact while preventing writes through
+//! symlinks that leave the workspace.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use opencode_core::tool::{ToolContext, ToolError};
+
+/// A tool path after lexical resolution and workspace containment validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardedPath {
+    /// Lexically resolved path relative to the working directory. Used for
+    /// display, permission targets, tracker keys and snapshot-relative output.
+    pub logical: PathBuf,
+    /// Symlink-resolved canonical path used for filesystem I/O and containment.
+    pub canonical: PathBuf,
+}
+
+impl GuardedPath {
+    /// Path to record in a snapshot. Normal paths stay lexical so restore keeps
+    /// the user's spelling; a final component that is a symlink is replaced by
+    /// its canonical target so undo restores the real file rather than turning
+    /// the link into a regular file.
+    pub fn snapshot_path(&self) -> PathBuf {
+        let is_symlink = fs::symlink_metadata(&self.logical)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_symlink {
+            self.canonical.clone()
+        } else {
+            self.logical.clone()
+        }
+    }
+}
+
+/// Resolve `input` against the context working directory and require the real
+/// target to stay inside the canonical workspace root.
+pub fn guard_workspace_path(ctx: &ToolContext, input: &str) -> Result<GuardedPath, ToolError> {
+    let logical = ctx.resolve_path(input);
+    let canonical_root = fs::canonicalize(&ctx.workspace_root).map_err(|error| {
+        ToolError::Io(format!(
+            "cannot resolve workspace root `{}`: {error}",
+            ctx.workspace_root.display()
+        ))
+    })?;
+    let canonical = canonicalize_with_missing_tail(&logical).map_err(|message| {
+        ToolError::InvalidInput(format!(
+            "cannot resolve `{input}` inside the workspace: {message}"
+        ))
+    })?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err(ToolError::InvalidInput(format!(
+            "path `{}` resolves outside the workspace `{}`; tools may only access files inside the workspace",
+            canonical.display(),
+            canonical_root.display()
+        )));
+    }
+    Ok(GuardedPath { logical, canonical })
+}
+
+/// Canonicalize `path`, allowing trailing components that do not exist yet.
+///
+/// The nearest existing ancestor is canonicalized (following symlinks) and the
+/// missing components are appended. An existing dangling symlink anywhere in
+/// the chain is rejected: following it could later create a file outside the
+/// workspace, and treating it as a plain missing name would hide the escape.
+fn canonicalize_with_missing_tail(path: &Path) -> Result<PathBuf, String> {
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cursor = path.to_path_buf();
+    loop {
+        match fs::canonicalize(&cursor) {
+            Ok(canonical) => {
+                let mut resolved = canonical;
+                for component in tail.iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(resolved);
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.kind() == io::ErrorKind::NotADirectory =>
+            {
+                if fs::symlink_metadata(&cursor)
+                    .map(|metadata| metadata.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(format!(
+                        "`{}` is a dangling symlink; refusing to follow it",
+                        cursor.display()
+                    ));
+                }
+                let Some(name) = cursor.file_name() else {
+                    return Err(format!(
+                        "`{}` has no existing ancestor directory",
+                        path.display()
+                    ));
+                };
+                tail.push(name.to_os_string());
+                if !cursor.pop() {
+                    return Err(format!(
+                        "`{}` has no existing ancestor directory",
+                        path.display()
+                    ));
+                }
+            }
+            Err(error) => {
+                return Err(format!("cannot resolve `{}`: {error}", cursor.display()));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use opencode_core::tool::ToolContext;
+    use opencode_core::{AgentMode, EventBus};
+    use tempfile::TempDir;
+    use tokio_util::sync::CancellationToken;
+    use uuid::Uuid;
+
+    use super::*;
+
+    fn context(root: &Path) -> ToolContext {
+        ToolContext {
+            session_id: Uuid::new_v4(),
+            message_id: Uuid::new_v4(),
+            call_id: "path-guard-test".to_owned(),
+            workspace_root: root.to_path_buf(),
+            working_dir: root.to_path_buf(),
+            agent_mode: AgentMode::Build,
+            cancel: CancellationToken::new(),
+            file_tracker: std::sync::Arc::new(crate::file_tracker::InMemoryFileTracker::new()),
+            snapshots: std::sync::Arc::new(crate::path_guard::tests::NoopSnapshots),
+            lsp_client: None,
+            permission_requester: std::sync::Arc::new(crate::path_guard::tests::DenyPermissions),
+            events: EventBus::default(),
+        }
+    }
+
+    use async_trait::async_trait;
+    use opencode_core::permission::{
+        PermissionDecision, PermissionError, PermissionRequest, PermissionRequester,
+    };
+    use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
+
+    pub(crate) struct DenyPermissions;
+
+    #[async_trait]
+    impl PermissionRequester for DenyPermissions {
+        async fn request(
+            &self,
+            _request: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            Ok(PermissionDecision::Deny)
+        }
+    }
+
+    pub(crate) struct NoopSnapshots;
+
+    #[async_trait]
+    impl SnapshotManager for NoopSnapshots {
+        async fn snapshot(
+            &self,
+            _session_id: Uuid,
+            _message_id: Uuid,
+            _paths: &[PathBuf],
+        ) -> Result<SnapshotRecord, SnapshotError> {
+            Err(SnapshotError::Other("not used".to_owned()))
+        }
+
+        async fn restore(&self, _snapshot_id: Uuid) -> Result<(), SnapshotError> {
+            Err(SnapshotError::Other("not used".to_owned()))
+        }
+
+        async fn latest(&self, _session_id: Uuid) -> Result<Option<SnapshotRecord>, SnapshotError> {
+            Err(SnapshotError::Other("not used".to_owned()))
+        }
+    }
+
+    #[test]
+    fn rejects_parent_and_absolute_escapes_and_accepts_inside_paths() {
+        let root = TempDir::new().expect("tempdir");
+        let workspace = root.path().join("workspace");
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("secret.txt"), "secret").expect("secret");
+        let ctx = context(&workspace);
+
+        assert!(guard_workspace_path(&ctx, "../outside/secret.txt").is_err());
+        assert!(
+            guard_workspace_path(&ctx, outside.join("secret.txt").to_str().expect("utf8")).is_err()
+        );
+        assert!(guard_workspace_path(&ctx, "new/nested/file.txt").is_ok());
+        assert!(guard_workspace_path(&ctx, "missing.txt").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_escape_and_dangling_symlink() {
+        let root = TempDir::new().expect("tempdir");
+        let workspace = root.path().join("workspace");
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("secret.txt"), "secret").expect("secret");
+        std::os::unix::fs::symlink("../outside/secret.txt", workspace.join("link.txt"))
+            .expect("symlink");
+        std::os::unix::fs::symlink("../outside/new.txt", workspace.join("dangling.txt"))
+            .expect("dangling symlink");
+        let ctx = context(&workspace);
+
+        assert!(guard_workspace_path(&ctx, "link.txt").is_err());
+        assert!(guard_workspace_path(&ctx, "dangling.txt").is_err());
+        assert!(guard_workspace_path(&ctx, "link.txt/child").is_err());
+    }
+}

@@ -738,4 +738,125 @@ mod unix_shell {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn explicit_workdir_is_in_the_permission_target_and_outside_workdir_is_rejected(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = TempDir::new()?;
+        let nested = temp.path().join("nested");
+        std::fs::create_dir_all(&nested)?;
+        let (ctx, requester) = allow_context(&temp);
+
+        let output = BashTool::new()
+            .execute(json!({ "command": "pwd", "workdir": "nested" }), &ctx)
+            .await?;
+        assert!(
+            output.content.contains("nested"),
+            "content: {:?}",
+            output.content
+        );
+        let requests = requester.recorded();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].target.contains("[workdir: "),
+            "explicit workdir must be visible in the permission target: {:?}",
+            requests[0].target
+        );
+        assert!(
+            requests[0].target.contains("nested"),
+            "target: {:?}",
+            requests[0].target
+        );
+
+        // A workdir outside the workspace is rejected before any permission
+        // request or spawn.
+        let outside = TempDir::new()?;
+        let (ctx, requester) = allow_context(&temp);
+        let outside_arg = outside.path().to_string_lossy().into_owned();
+        let error = BashTool::new()
+            .execute(json!({ "command": "pwd", "workdir": outside_arg }), &ctx)
+            .await
+            .expect_err("outside workdir must be rejected");
+        assert!(matches!(error, ToolError::InvalidInput(_)), "{error:?}");
+        assert!(
+            requester.recorded().is_empty(),
+            "outside workdir must be rejected before permission: {:?}",
+            requester.recorded()
+        );
+
+        let outside_name = outside
+            .path()
+            .file_name()
+            .expect("outside dir name")
+            .to_string_lossy()
+            .into_owned();
+        let traversal = format!("../{outside_name}");
+        let error = BashTool::new()
+            .execute(json!({ "command": "pwd", "workdir": traversal }), &ctx)
+            .await
+            .expect_err("traversal workdir must be rejected");
+        assert!(matches!(error, ToolError::InvalidInput(_)), "{error:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provider_api_key_env_vars_are_scrubbed_from_the_shell_environment(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // A unique `_API_KEY` variable stands in for provider keys: the shell
+        // child must not see it. No real credential is involved.
+        std::env::set_var("TRUONGCODE_BASH_TEST_ONLY_API_KEY", "dummy-not-a-secret");
+        let temp = TempDir::new()?;
+        let (ctx, _requester) = allow_context(&temp);
+        let result = BashTool::new()
+            .execute(
+                json!({
+                    "command": "printf 'leaked=%s\\n' \"${TRUONGCODE_BASH_TEST_ONLY_API_KEY:-unset}\"",
+                    "timeout_ms": 5000
+                }),
+                &ctx,
+            )
+            .await;
+        std::env::remove_var("TRUONGCODE_BASH_TEST_ONLY_API_KEY");
+        let output = result?;
+        assert!(
+            output.content.contains("leaked=unset"),
+            "child shell must not inherit provider-key-like variables: {:?}",
+            output.content
+        );
+        assert!(
+            !output.content.contains("dummy-not-a-secret"),
+            "dummy key leaked into child output: {:?}",
+            output.content
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn huge_output_is_capped_with_a_truncation_marker(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = TempDir::new()?;
+        let (ctx, _requester) = allow_context(&temp);
+        let output = BashTool::new()
+            .execute(
+                json!({ "command": "yes A | head -c 3000000", "timeout_ms": 30000 }),
+                &ctx,
+            )
+            .await?;
+        assert!(
+            output.truncated,
+            "oversized output should be marked truncated"
+        );
+        assert!(
+            output.content.contains("bash output truncated at 2 MiB"),
+            "truncation marker missing: len={}",
+            output.content.len()
+        );
+        assert!(
+            output.content.len() < 2_300_000,
+            "output must be bounded near 2 MiB, got {} bytes",
+            output.content.len()
+        );
+        assert!(output.content.contains("Exit code: 0"));
+        Ok(())
+    }
 }

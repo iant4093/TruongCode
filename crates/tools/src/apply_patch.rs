@@ -40,6 +40,7 @@ use opencode_core::permission::PermissionAction;
 use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 
 use crate::file_tracker::blake3_hex;
+use crate::path_guard::guard_workspace_path;
 use crate::read::publish_diagnostics;
 use crate::write::{display_path, render_unified_diff, resolve_without_context, DiffKind};
 
@@ -171,11 +172,19 @@ impl Tool for ApplyPatchTool {
 
         let files = parse_patch(&args.patch)?;
 
+        // Every touched path must resolve (following symlinks) inside the
+        // workspace before any permission request or read. `paths` keeps the
+        // lexical spelling for permissions/diffs/tracker keys; `io_paths` holds
+        // the symlink-resolved canonical targets used for I/O and snapshots.
         let mut paths: Vec<PathBuf> = Vec::new();
+        let mut io_paths: Vec<PathBuf> = Vec::new();
+        let mut snapshot_paths: Vec<PathBuf> = Vec::new();
         for file in &files {
-            let resolved = ctx.resolve_path(&file.path);
-            if !paths.contains(&resolved) {
-                paths.push(resolved);
+            let guarded = guard_workspace_path(ctx, &file.path)?;
+            if !paths.contains(&guarded.logical) {
+                snapshot_paths.push(guarded.snapshot_path());
+                paths.push(guarded.logical);
+                io_paths.push(guarded.canonical);
             }
         }
 
@@ -187,12 +196,14 @@ impl Tool for ApplyPatchTool {
         }
 
         // Original bytes for every touched path: used for diffs and rollback.
+        // Read through the canonical target so rollback writes never follow a
+        // symlink out of the workspace.
         let mut originals: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(paths.len());
-        for path in &paths {
+        for (index, path) in io_paths.iter().enumerate() {
             let original = read_optional(path).await.map_err(|error| {
                 ToolError::Io(format!(
                     "failed to read {}: {error}",
-                    display_path(ctx, path)
+                    display_path(ctx, &paths[index])
                 ))
             })?;
             originals.push((path.clone(), original));
@@ -201,13 +212,15 @@ impl Tool for ApplyPatchTool {
         // Validate every hunk and compute every final body in memory.
         let mut states: HashMap<PathBuf, Option<String>> = HashMap::new();
         for file in &files {
-            let resolved = ctx.resolve_path(&file.path);
+            let guarded = guard_workspace_path(ctx, &file.path)?;
+            let resolved = guarded.logical;
+            let io_path = guarded.canonical;
             let display = display_path(ctx, &resolved);
-            let current: Option<String> = match states.get(&resolved) {
+            let current: Option<String> = match states.get(&io_path) {
                 Some(existing) => existing.clone(),
                 None => match originals
                     .iter()
-                    .find(|(path, _)| path == &resolved)
+                    .find(|(path, _)| path == &io_path)
                     .and_then(|(_, bytes)| bytes.as_ref())
                 {
                     Some(bytes) => Some(String::from_utf8(bytes.clone()).map_err(|_| {
@@ -246,9 +259,9 @@ impl Tool for ApplyPatchTool {
                     Some(apply_hunks(&display, original, &file.hunks)?)
                 }
             };
-            states.insert(resolved, next);
+            states.insert(io_path, next);
         }
-        let final_states: Vec<(PathBuf, Option<String>)> = paths
+        let final_states: Vec<(PathBuf, Option<String>)> = io_paths
             .iter()
             .map(|path| (path.clone(), states.get(path).cloned().flatten()))
             .collect();
@@ -280,16 +293,17 @@ impl Tool for ApplyPatchTool {
                 }
                 diff.push_str(&file_diff);
             }
+            let logical = &paths[index];
             match kind {
-                DiffKind::Created => created.push(normalize_path(path)),
-                DiffKind::Deleted => deleted.push(normalize_path(path)),
-                DiffKind::Modified => modified.push(normalize_path(path)),
+                DiffKind::Created => created.push(normalize_path(logical)),
+                DiffKind::Deleted => deleted.push(normalize_path(logical)),
+                DiffKind::Modified => modified.push(normalize_path(logical)),
             }
         }
 
         // One snapshot covering every touched path, taken before any write or delete.
         ctx.snapshots
-            .snapshot(ctx.session_id, ctx.message_id, &paths)
+            .snapshot(ctx.session_id, ctx.message_id, &snapshot_paths)
             .await
             .map_err(|error| ToolError::Snapshot(error.to_string()))?;
 
@@ -319,12 +333,13 @@ impl Tool for ApplyPatchTool {
             }
         }
 
-        for (path, next) in &final_states {
+        for (index, (_path, next)) in final_states.iter().enumerate() {
+            let logical = &paths[index];
             match next {
                 Some(content) => ctx
                     .file_tracker
-                    .record(path, &blake3_hex(content.as_bytes())),
-                None => ctx.file_tracker.invalidate(path),
+                    .record(logical, &blake3_hex(content.as_bytes())),
+                None => ctx.file_tracker.invalidate(logical),
             }
         }
         for path in &paths {

@@ -17,6 +17,7 @@ use opencode_core::permission::PermissionAction;
 use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 
 use crate::file_tracker::blake3_hex;
+use crate::path_guard::guard_workspace_path;
 use crate::read::publish_diagnostics;
 
 #[derive(Debug, Deserialize)]
@@ -37,10 +38,22 @@ pub(crate) enum DiffKind {
 /// Model-facing path for `resolved`: workspace-relative when the file lives
 /// under `ctx.workspace_root`, otherwise the normalized absolute path.
 pub(crate) fn display_path(ctx: &ToolContext, resolved: &Path) -> String {
-    match resolved.strip_prefix(&ctx.workspace_root) {
-        Ok(relative) if !relative.as_os_str().is_empty() => normalize_path(relative),
-        _ => normalize_path(resolved),
+    if let Ok(relative) = resolved.strip_prefix(&ctx.workspace_root) {
+        if !relative.as_os_str().is_empty() {
+            return normalize_path(relative);
+        }
     }
+    // Canonical paths (for example after following an in-workspace symlink or
+    // when the workspace root itself contains a symlink such as /var ->
+    // /private/var on macOS) still display relative to the workspace.
+    if let Ok(canonical_root) = std::fs::canonicalize(&ctx.workspace_root) {
+        if let Ok(relative) = resolved.strip_prefix(&canonical_root) {
+            if !relative.as_os_str().is_empty() {
+                return normalize_path(relative);
+            }
+        }
+    }
+    normalize_path(resolved)
 }
 
 /// Best-effort path resolution for [`Tool::affected_paths`], which by frozen
@@ -162,7 +175,14 @@ impl Tool for WriteTool {
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         ctx.ensure_writable()?;
 
-        let resolved = ctx.resolve_path(&args.path);
+        // Validate the real target and use the symlink-resolved canonical path
+        // for every filesystem mutation/snapshot. The lexical path stays the
+        // user-facing/permission/tracker key (and is only accepted when its
+        // canonical target is inside the workspace).
+        let guarded = guard_workspace_path(ctx, &args.path)?;
+        let snapshot_path = guarded.snapshot_path();
+        let resolved = guarded.logical;
+        let io_path = guarded.canonical;
         let target = normalize_path(&resolved);
         let display = display_path(ctx, &resolved);
         ctx.check_permission(PermissionAction::Edit, target.clone())
@@ -172,12 +192,12 @@ impl Tool for WriteTool {
             .snapshot(
                 ctx.session_id,
                 ctx.message_id,
-                std::slice::from_ref(&resolved),
+                std::slice::from_ref(&snapshot_path),
             )
             .await
             .map_err(|error| ToolError::Snapshot(error.to_string()))?;
 
-        let existing = match tokio::fs::read(&resolved).await {
+        let existing = match tokio::fs::read(&io_path).await {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => {
@@ -195,7 +215,7 @@ impl Tool for WriteTool {
             }
         }
 
-        if let Some(parent) = resolved.parent() {
+        if let Some(parent) = io_path.parent() {
             if !parent.as_os_str().is_empty() {
                 tokio::fs::create_dir_all(parent).await.map_err(|error| {
                     ToolError::Io(format!(
@@ -204,7 +224,7 @@ impl Tool for WriteTool {
                 })?;
             }
         }
-        tokio::fs::write(&resolved, args.content.as_bytes())
+        tokio::fs::write(&io_path, args.content.as_bytes())
             .await
             .map_err(|error| ToolError::Io(format!("failed to write {display}: {error}")))?;
 

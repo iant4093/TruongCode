@@ -279,28 +279,76 @@ async fn glob_reports_no_matches_and_validates_arguments() {
 }
 
 #[tokio::test]
-async fn glob_outputs_absolute_paths_for_roots_outside_working_dir() {
+async fn search_tools_reject_roots_outside_workspace_without_permission_request() {
     let workspace = TempDir::new().unwrap();
     let outside = TempDir::new().unwrap();
-    let file = write_file(outside.path(), "outside.txt", "x");
+    write_file(outside.path(), "outside.txt", "x");
 
     let permissions = Permissions::allowing();
     let ctx = context(workspace.path(), permissions.clone());
-    let output = GlobTool::new()
-        .execute(
-            json!({
-                "pattern": "*.txt",
-                "path": outside.path().to_str().unwrap()
-            }),
-            &ctx,
-        )
-        .await
-        .unwrap();
+    let outside_arg = outside.path().to_str().unwrap();
+    let outside_name = outside
+        .path()
+        .file_name()
+        .expect("outside temp dir name")
+        .to_string_lossy()
+        .into_owned();
+    let traversal_arg = format!("../{outside_name}");
 
-    assert_eq!(output.content, target(&file));
-    assert_eq!(
-        permissions.requests(),
-        vec![(PermissionAction::Glob, target(outside.path()))]
+    for path in [outside_arg, traversal_arg.as_str()] {
+        let error = GlobTool::new()
+            .execute(json!({ "pattern": "*.txt", "path": path }), &ctx)
+            .await
+            .expect_err("glob outside workspace must be rejected");
+        assert!(
+            matches!(error, ToolError::InvalidInput(_)),
+            "glob path {path}: {error:?}"
+        );
+        let error = GrepTool::new()
+            .execute(json!({ "pattern": "x", "path": path }), &ctx)
+            .await
+            .expect_err("grep outside workspace must be rejected");
+        assert!(
+            matches!(error, ToolError::InvalidInput(_)),
+            "grep path {path}: {error:?}"
+        );
+        let error = ListTool::new()
+            .execute(json!({ "path": path }), &ctx)
+            .await
+            .expect_err("list outside workspace must be rejected");
+        assert!(
+            matches!(error, ToolError::InvalidInput(_)),
+            "list path {path}: {error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.path(), workspace.path().join("escape-dir"))
+            .expect("symlink outside directory");
+        for path in ["escape-dir", "escape-dir/outside.txt"] {
+            let error = GlobTool::new()
+                .execute(json!({ "pattern": "**/*", "path": path }), &ctx)
+                .await
+                .expect_err("glob through symlink outside workspace must be rejected");
+            assert!(matches!(error, ToolError::InvalidInput(_)), "{error:?}");
+            let error = GrepTool::new()
+                .execute(json!({ "pattern": "x", "path": path }), &ctx)
+                .await
+                .expect_err("grep through symlink outside workspace must be rejected");
+            assert!(matches!(error, ToolError::InvalidInput(_)), "{error:?}");
+            let error = ListTool::new()
+                .execute(json!({ "path": path }), &ctx)
+                .await
+                .expect_err("list through symlink outside workspace must be rejected");
+            assert!(matches!(error, ToolError::InvalidInput(_)), "{error:?}");
+        }
+    }
+
+    assert!(
+        permissions.requests().is_empty(),
+        "containment rejection must happen before any permission request: {:?}",
+        permissions.requests()
     );
 }
 
