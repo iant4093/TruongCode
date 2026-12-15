@@ -9202,7 +9202,6 @@ html[data-resolved-scheme='light'] .remote-guidance {
   }
 }
 
-AD
 /* ============================================ searchable model picker (T18) -- */
 /* Centered compact dialog (~680px) over the dimmed workbench, matching the
    command palette's surface language. Header search + close, a slim count
@@ -9507,6 +9506,186 @@ AD
 }
 
 .model-picker-footer {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.model-picker-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.model-picker-action {
+  min-height: 29px;
+  padding: 4px 9px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.model-picker-action:hover:not(:disabled) {
+  border-color: transparent;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+}
+
+.model-picker-hints {
+  display: inline-flex;
+  align-items: center;
+  gap: 11px;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.model-picker-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.model-picker-hint kbd {
+  padding: 0 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 9.5px;
+  line-height: 1.5;
+}
+
+/* The model trigger is a plain button now (it opens the dialog, not a menu):
+   same quiet toolbar look as the old dropdown trigger. */
+.composer-toolbar .composer-model-trigger {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(280px, 52%);
+  min-height: 29px;
+  padding: 4px 8px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 450;
+  gap: 5px;
+}
+
+.composer-toolbar .composer-model-trigger:hover:not(:disabled),
+.composer-toolbar .composer-model-trigger[aria-expanded='true'] {
+  background: rgba(255, 255, 255, 0.055);
+  color: var(--text-primary);
+}
+
+.composer-model-trigger .composer-model-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- searchable model picker · Light scheme ---- */
+html[data-resolved-scheme='light'] .model-picker-backdrop {
+  background: rgba(32, 29, 24, 0.32);
+}
+
+html[data-resolved-scheme='light'] .model-picker-panel {
+  border-color: #c9c4b9;
+  background: #ffffff;
+  box-shadow: 0 24px 70px rgba(40, 35, 25, 0.22);
+}
+
+html[data-resolved-scheme='light'] .model-picker-search,
+html[data-resolved-scheme='light'] .model-picker-footer,
+html[data-resolved-scheme='light'] .model-picker-group + .model-picker-group {
+  border-color: #e5e1d9;
+}
+
+html[data-resolved-scheme='light'] .model-picker-row.is-active {
+  background: rgba(0, 0, 0, 0.065);
+}
+
+html[data-resolved-scheme='light'] .model-picker-row:hover:not(.is-active) {
+  background: rgba(0, 0, 0, 0.04);
+}
+
+html[data-resolved-scheme='light'] .model-picker-row-name,
+html[data-resolved-scheme='light'] .model-picker-heading {
+  color: #1f1e1b;
+}
+
+html[data-resolved-scheme='light'] .model-picker-row-id,
+html[data-resolved-scheme='light'] .model-picker-count,
+html[data-resolved-scheme='light'] .model-picker-context,
+html[data-resolved-scheme='light'] .model-picker-hints {
+  color: #7a766d;
+}
+
+html[data-resolved-scheme='light'] .model-picker-group-title {
+  color: #7a766d;
+}
+
+html[data-resolved-scheme='light'] .model-picker-group-star {
+  color: #a57a1f;
+}
+
+html[data-resolved-scheme='light'] .badge.model-picker-free {
+  color: #245f38;
+  background: #e6f2e8;
+}
+
+html[data-resolved-scheme='light'] .model-picker-star {
+  color: #8a857b;
+}
+
+html[data-resolved-scheme='light'] .model-picker-star.is-on {
+  color: #a57a1f;
+}
+
+html[data-resolved-scheme='light'] .model-picker-star:hover,
+html[data-resolved-scheme='light'] .model-picker-clear:hover,
+html[data-resolved-scheme='light'] .model-picker-close:hover {
+  background: rgba(0, 0, 0, 0.06);
+  color: #1f1e1b;
+}
+
+html[data-resolved-scheme='light'] .model-picker-clear,
+html[data-resolved-scheme='light'] .model-picker-close {
+  color: #6e6a62;
+}
+
+html[data-resolved-scheme='light'] .model-picker-hint kbd {
+  border-color: #d8d4cb;
+  background: #faf9f6;
+  color: #5a574f;
+}
+
+html[data-resolved-scheme='light'] .model-picker-action:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.06);
+  color: #1f1e1b;
+}
+
+html[data-resolved-scheme='light'] .composer-toolbar .composer-model-trigger {
+  color: var(--text-secondary);
+}
+
+html[data-resolved-scheme='light'] .composer-toolbar .composer-model-trigger:hover:not(:disabled),
+html[data-resolved-scheme='light'] .composer-toolbar .composer-model-trigger[aria-expanded='true'] {
+  background: rgba(0, 0, 0, 0.06);
+  color: #1f1e1b;
+}
+
+@media (max-width: 760px) {
+  .model-picker-hints {
+    display: none;
+  }
+}
+
+/* ===== T17 additions ===== */
 
 /* ==========================================================================
    T17 — in-session find (⌘F), Quick Open (⌘P) & read-only file viewer
@@ -9663,81 +9842,6 @@ html[data-resolved-scheme='light'] .find-match.is-current {
   display: flex;
   align-items: center;
   justify-content: space-between;
-AD
-  gap: 10px;
-  padding: 8px 10px;
-  border-top: 1px solid var(--border-subtle);
-}
-
-.model-picker-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.model-picker-action {
-  min-height: 29px;
-  padding: 4px 9px;
-  color: var(--text-secondary);
-  font-size: 11.5px;
-}
-
-.model-picker-action:hover:not(:disabled) {
-  border-color: transparent;
-  background: rgba(255, 255, 255, 0.06);
-  color: var(--text-primary);
-}
-
-.model-picker-hints {
-  display: inline-flex;
-  align-items: center;
-  gap: 11px;
-  color: var(--text-muted);
-  font-size: 10.5px;
-  white-space: nowrap;
-}
-
-.model-picker-hint {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-}
-
-.model-picker-hint kbd {
-  padding: 0 4px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 4px;
-  color: var(--text-secondary);
-  font-family: var(--font-sans);
-  font-size: 9.5px;
-  line-height: 1.5;
-}
-
-/* The model trigger is a plain button now (it opens the dialog, not a menu):
-   same quiet toolbar look as the old dropdown trigger. */
-.composer-toolbar .composer-model-trigger {
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: min(280px, 52%);
-  min-height: 29px;
-  padding: 4px 8px;
-  border-color: transparent;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 450;
-  gap: 5px;
-}
-
-.composer-toolbar .composer-model-trigger:hover:not(:disabled),
-.composer-toolbar .composer-model-trigger[aria-expanded='true'] {
-  background: rgba(255, 255, 255, 0.055);
-  color: var(--text-primary);
-}
-
-.composer-model-trigger .composer-model-label {
-  min-width: 0;
-
   gap: 12px;
   padding: 8px 16px 7px;
   border-bottom: 1px solid var(--border-subtle);
@@ -9810,103 +9914,6 @@ AD
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
-AD
-/* ---- searchable model picker · Light scheme ---- */
-html[data-resolved-scheme='light'] .model-picker-backdrop {
-  background: rgba(32, 29, 24, 0.32);
-}
-
-html[data-resolved-scheme='light'] .model-picker-panel {
-  border-color: #c9c4b9;
-  background: #ffffff;
-  box-shadow: 0 24px 70px rgba(40, 35, 25, 0.22);
-}
-
-html[data-resolved-scheme='light'] .model-picker-search,
-html[data-resolved-scheme='light'] .model-picker-footer,
-html[data-resolved-scheme='light'] .model-picker-group + .model-picker-group {
-  border-color: #e5e1d9;
-}
-
-html[data-resolved-scheme='light'] .model-picker-row.is-active {
-  background: rgba(0, 0, 0, 0.065);
-}
-
-html[data-resolved-scheme='light'] .model-picker-row:hover:not(.is-active) {
-  background: rgba(0, 0, 0, 0.04);
-}
-
-html[data-resolved-scheme='light'] .model-picker-row-name,
-html[data-resolved-scheme='light'] .model-picker-heading {
-  color: #1f1e1b;
-}
-
-html[data-resolved-scheme='light'] .model-picker-row-id,
-html[data-resolved-scheme='light'] .model-picker-count,
-html[data-resolved-scheme='light'] .model-picker-context,
-html[data-resolved-scheme='light'] .model-picker-hints {
-  color: #7a766d;
-}
-
-html[data-resolved-scheme='light'] .model-picker-group-title {
-  color: #7a766d;
-}
-
-html[data-resolved-scheme='light'] .model-picker-group-star {
-  color: #a57a1f;
-}
-
-html[data-resolved-scheme='light'] .badge.model-picker-free {
-  color: #245f38;
-  background: #e6f2e8;
-}
-
-html[data-resolved-scheme='light'] .model-picker-star {
-  color: #8a857b;
-}
-
-html[data-resolved-scheme='light'] .model-picker-star.is-on {
-  color: #a57a1f;
-}
-
-html[data-resolved-scheme='light'] .model-picker-star:hover,
-html[data-resolved-scheme='light'] .model-picker-clear:hover,
-html[data-resolved-scheme='light'] .model-picker-close:hover {
-  background: rgba(0, 0, 0, 0.06);
-  color: #1f1e1b;
-}
-
-html[data-resolved-scheme='light'] .model-picker-clear,
-html[data-resolved-scheme='light'] .model-picker-close {
-  color: #6e6a62;
-}
-
-html[data-resolved-scheme='light'] .model-picker-hint kbd {
-  border-color: #d8d4cb;
-  background: #faf9f6;
-  color: #5a574f;
-}
-
-html[data-resolved-scheme='light'] .model-picker-action:hover:not(:disabled) {
-  background: rgba(0, 0, 0, 0.06);
-  color: #1f1e1b;
-}
-
-html[data-resolved-scheme='light'] .composer-toolbar .composer-model-trigger {
-  color: var(--text-secondary);
-}
-
-html[data-resolved-scheme='light'] .composer-toolbar .composer-model-trigger:hover:not(:disabled),
-html[data-resolved-scheme='light'] .composer-toolbar .composer-model-trigger[aria-expanded='true'] {
-  background: rgba(0, 0, 0, 0.06);
-  color: #1f1e1b;
-}
-
-@media (max-width: 760px) {
-  .model-picker-hints {
-    display: none;
-  }
 
 .palette-footer-brand {
   flex: none;

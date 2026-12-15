@@ -360,10 +360,9 @@ describe('paletteResults + keyboard navigation', () => {
       'delete-session',
     ]);
     expect(filtered.sessions.map((s) => s.id)).toEqual(['aurora-1']);
-    expect(filtered.entries).toHaveLength(11);
+    expect(filtered.entries).toHaveLength(12);
     // Commands come before recent sessions in keyboard order.
-    expect(filtered.entries[10]?.kind).toBe('session');
-AD
+    expect(filtered.entries[11]?.kind).toBe('session');
   });
 
   it('orders pinned recent sessions first in palette results', () => {

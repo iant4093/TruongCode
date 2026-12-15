@@ -2315,7 +2315,6 @@ export function App() {
     }
   }
 
-AD
   /**
    * Open the searchable model picker dialog from any view (`/model`, palette,
    * mod+k / mod+', or the composer model button). The dialog is rendered at
@@ -3374,7 +3373,6 @@ AD
       }
       return;
     }
-AD
     // The model picker is modal too: its search field/dialog owns arrows,
     // Enter, Tab and Esc; the fallback Esc below still closes it if focus
     // somehow left the dialog. No shell shortcut fires behind it.
@@ -3751,7 +3749,6 @@ AD
     permissionRequest !== null ||
     state.workspaceOpen ||
     state.paletteOpen ||
-AD
     state.modelPickerOpen ||
     state.quickOpenOpen ||
     state.renameOpen ||
