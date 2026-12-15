@@ -5,6 +5,9 @@
 //! * [`cli`] — the Clap surface of the `opencode-rs` binary (`tui`, `run`,
 //!   `sessions`, `undo`, `models`, `auth set`), headless NDJSON event output
 //!   and exit-code handling (T2.E1);
+//! * [`model_prompt`] — pure model-aware system prompt optimization mirroring
+//!   OpenCode's prompt plug-in (Muse Ember and Meta addenda composed from the
+//!   tracked `config/model_prompts/` assets);
 //! * [`runtime`] — the shared runtime builder wiring config, providers,
 //!   built-in/MCP tools, the permission engine, SQLite persistence, hidden-dir
 //!   snapshots, LSP and the `AgentRunner`; also pure exit-code mapping,
@@ -16,5 +19,6 @@
 //! [`cli::run`].
 
 pub mod cli;
+pub mod model_prompt;
 pub mod runtime;
 pub mod tui;

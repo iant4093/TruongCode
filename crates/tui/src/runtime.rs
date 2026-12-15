@@ -65,6 +65,7 @@ use uuid::Uuid;
 
 use opencode_core::agent::{
     AgentError, AgentRunner, AgentRunnerConfig, MessageStore, SubagentConfig, TurnOutcome,
+    DEFAULT_EXPLORE_SYSTEM_PROMPT,
 };
 use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
 use opencode_core::file_tracker::FileTracker;
@@ -98,6 +99,8 @@ use opencode_tools::read::ReadTool;
 use opencode_tools::todowrite::TodoWriteTool;
 use opencode_tools::webfetch::WebfetchTool;
 use opencode_tools::write::WriteTool;
+
+use crate::model_prompt::optimize_system_prompt;
 
 /// Environment variable naming an alternate model catalog TOML file.
 ///
@@ -311,8 +314,11 @@ pub struct Runtime {
     pub explore_provider: Arc<dyn Provider>,
     /// Cheap explore model catalog entry.
     pub explore_model: ModelSpec,
-    /// Effective system prompt: the loaded prompt plus layered `AGENTS.md`
-    /// instructions when present.
+    /// Effective system prompt for [`Runtime::model`]: the loaded prompt
+    /// (bundled or overridden) optimized for the selected model id via
+    /// [`optimize_system_prompt`],
+    /// followed by layered `AGENTS.md` instructions when present. Model
+    /// addenda therefore always precede project instructions.
     pub system_prompt: String,
     /// Tool registry registered on every runner: all built-in tools followed
     /// by the connected MCP tools. `AgentRunner::new` appends the built-in
@@ -391,9 +397,12 @@ impl Runtime {
             build_provider(&explore_provider_spec, &key)
         };
 
-        // --- system prompt = loaded prompt + AGENTS.md instructions ----------
-        let system_prompt =
-            compose_system_prompt(&loaded.system_prompt.content, &loaded.instructions.text);
+        // --- system prompt = model-optimized loaded prompt + AGENTS.md --------
+        // The model addendum is selected from the effective model chosen above
+        // and applied to whichever base prompt was loaded (bundled or user
+        // override), before the layered instructions are appended.
+        let optimized_prompt = optimize_system_prompt(&loaded.system_prompt.content, &model.id);
+        let system_prompt = compose_system_prompt(&optimized_prompt, &loaded.instructions.text);
 
         // --- persistence, snapshots, events -----------------------------------
         let db_path = database_path(&loaded.paths);
@@ -522,6 +531,12 @@ impl Runtime {
     /// from config, snapshots, tracker, LSP, the denial-recording permission
     /// requester and the shared [`Runtime::events`] bus.
     ///
+    /// The Explore child runs on [`Runtime::explore_model`] with the core
+    /// concise read-only prompt optimized for that model id (rather than the
+    /// main [`Runtime::system_prompt`]), so a separate explore model gets its
+    /// own model-specific addenda while non-Muse explore models keep the
+    /// default prompt unchanged.
+    ///
     /// The runner's mode is `session.mode`; use [`AgentRunner::set_mode`] to
     /// switch modes live. Each runner gets its own cancellation token (use
     /// [`AgentRunner::cancel`] or [`spawn_ctrl_c_canceller`]).
@@ -548,10 +563,16 @@ impl Runtime {
         .with_permission_requester(Arc::clone(&self.permission_requester))
         .with_tool_output_dir(Some(self.tool_output_dir.clone()))
         .with_compaction_threshold(self.loaded.config.compaction_threshold)
-        .with_subagent(SubagentConfig::new(
-            Arc::clone(&self.explore_provider),
-            self.explore_model.clone(),
-        ));
+        .with_subagent(
+            SubagentConfig::new(
+                Arc::clone(&self.explore_provider),
+                self.explore_model.clone(),
+            )
+            .with_system_prompt(optimize_system_prompt(
+                DEFAULT_EXPLORE_SYSTEM_PROMPT,
+                &self.explore_model.id,
+            )),
+        );
         AgentRunner::new(config)
     }
 
@@ -623,8 +644,12 @@ pub fn database_path(paths: &ConfigPaths) -> PathBuf {
     paths.data_dir.join(DB_FILENAME)
 }
 
-/// Compose the effective system prompt from the loaded prompt and layered
-/// `AGENTS.md` instruction text.
+/// Compose the effective system prompt from an (optionally model-optimized)
+/// prompt and layered `AGENTS.md` instruction text.
+///
+/// [`Runtime::build`] calls this with the output of
+/// [`optimize_system_prompt`] so
+/// model addenda precede project instructions.
 ///
 /// Returns the prompt unchanged when there are no instructions, the instruction
 /// text alone when the prompt is empty, and `"<prompt>\n\n<instructions>"` when
