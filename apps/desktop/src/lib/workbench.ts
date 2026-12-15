@@ -764,11 +764,15 @@ function applyTurnFinished(
       steps: Math.max(turn.steps, event.steps),
       finishedAt: now,
     }));
-    next = addNotice(next, turnId, notice.kind, notice.text);
-  } else {
+    if (notice !== null) {
+      next = addNotice(next, turnId, notice.kind, notice.text);
+    }
+  } else if (notice !== null) {
     next = pushLedgerNotice(next, notice.kind, notice.text);
   }
-  return { ...next, announcement: notice.text };
+  // Screen readers still get a completion announcement; only the visible
+  // transcript stays quiet for normal completed turns.
+  return { ...next, announcement: notice?.text ?? 'Turn complete.' };
 }
 
 /**

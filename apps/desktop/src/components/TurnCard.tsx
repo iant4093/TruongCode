@@ -1,7 +1,10 @@
 // One transcript turn: the user's request bubble followed by the assistant's
-// response, tool strips, reasoning disclosure, a collapsed Markdown compaction
-// disclosure, response-level Copy, stop notices and usage. Mirrors the
-// TruongPhoto/TruongPaper chat layout conventions.
+// response, collapsed tool summaries, reasoning disclosure, a collapsed
+// Markdown compaction disclosure, abnormal stop notices and a quiet Copy icon.
+//
+// Clean/OpenCode-like chrome: no avatar, assistant name, timestamp, streaming
+// label, per-turn usage footer or "Turn complete" banner. Assistant prose starts
+// flush with the content column; only the user bubble is visually framed.
 //
 // Performance: the component is memoized and only the in-progress streaming
 // text tail renders as plain text (no marked + DOMPurify per token). Every
@@ -12,7 +15,6 @@ import { Check, ChevronRight, Copy, Minimize2, X } from 'lucide-react';
 import { copyToClipboard } from '../lib/clipboard';
 import type { TurnView } from '../lib/ledger';
 import { turnCopyText, turnFeed } from '../lib/ledger';
-import { formatClock, formatCost, formatTokens, pluralize } from '../lib/format';
 import { MarkdownView } from './MarkdownView';
 import { NoticeBanner } from './Notice';
 import { ToolTimeline } from './ToolTimeline';
@@ -57,12 +59,6 @@ function TurnCardImpl({
   const streaming = turn.status === 'streaming';
   const waiting =
     streaming && turn.blocks.length === 0 && turn.tools.length === 0 && turn.notices.length === 0;
-  const requestTime = formatClock(turn.request?.createdAt);
-  const hasUsage =
-    turn.steps > 0 ||
-    turn.usage.inputTokens > 0 ||
-    turn.usage.outputTokens > 0 ||
-    turn.usage.costUsd > 0;
   // Only the trailing text block of a still-streaming turn is in progress;
   // earlier text blocks (before a tool/compaction/another message) are final
   // and keep their MarkdownView while the turn streams on.
@@ -105,8 +101,6 @@ function TurnCardImpl({
       : copyState === 'failed'
         ? 'Copy failed — try again'
         : 'Copy response';
-  const copyButtonText =
-    copyState === 'copied' ? 'Copied' : copyState === 'failed' ? 'Copy failed' : 'Copy';
   const copyTitle =
     copyState === 'copied' ? 'Copied' : copyState === 'failed' ? 'Copy failed' : 'Copy response';
 
@@ -118,157 +112,106 @@ function TurnCardImpl({
         </div>
       )}
 
-      <div className="turn-assistant-row">
-        <div className="assistant-avatar" aria-hidden="true">
-          <img src="/app-icon.png" width={18} height={18} alt="" />
-        </div>
-        <div className="turn-response">
-          <div className="turn-response-head">
-            <span className="assistant-name">TruongCode</span>
-            {requestTime && (
-              <time
-                className="turn-time"
-                dateTime={new Date(turn.request?.createdAt ?? 0).toISOString()}
-              >
-                {requestTime}
-              </time>
-            )}
-            {streaming && !waiting && (
-              <span className="streaming-state">
-                <span className="pulse-dot" aria-hidden="true" />
-                Streaming
-              </span>
-            )}
+      <div className="turn-response">
+        {waiting ? (
+          <div className="thinking-row" role="status">
+            <span className="thinking-dots" aria-hidden="true">
+              <span />
+              <span />
+              <span />
+            </span>
+            <span className="muted">Waiting for the first token…</span>
           </div>
-
-          {waiting ? (
-            <div className="thinking-row" role="status">
-              <span className="thinking-dots" aria-hidden="true">
-                <span />
-                <span />
-                <span />
-              </span>
-              <span className="muted">Waiting for the first token…</span>
-            </div>
-          ) : (
-            <>
-              {turn.blocks.length === 0 && turn.tools.length === 0 && (
-                <p className="muted turn-empty">No response content was recorded for this turn.</p>
-              )}
-              <div className="turn-feed">
-                {feed.map((item, itemIndex) =>
-                  item.kind === 'block' ? (
-                    item.block.kind === 'reasoning' ? (
-                      <ReasoningBlock key={item.block.id} text={item.block.text} />
-                    ) : item.block.kind === 'compaction' ? (
-                      <details className="compaction-block" key={item.block.id}>
-                        <summary className="compaction-summary-row">
-                          <Minimize2 size={13} className="compaction-icon" aria-hidden="true" />
-                          <span className="compaction-label">Context compacted</span>
-                          <span className="compaction-hint compaction-hint-closed">
-                            View summary
-                          </span>
-                          <span className="compaction-hint compaction-hint-open">
-                            Hide summary
-                          </span>
-                          <ChevronRight
-                            size={13}
-                            className="compaction-chevron"
-                            aria-hidden="true"
-                          />
-                        </summary>
-                        <div className="compaction-body">
-                          <MarkdownView text={item.block.summary} />
-                        </div>
-                      </details>
-                    ) : item.block.id === streamingTailId ? (
-                      <StreamingText key={item.block.id} text={item.block.text} />
-                    ) : (
-                      <MarkdownView key={item.block.id} text={item.block.text} />
-                    )
+        ) : (
+          <>
+            {turn.blocks.length === 0 && turn.tools.length === 0 && (
+              <p className="muted turn-empty">No response content was recorded for this turn.</p>
+            )}
+            <div className="turn-feed">
+              {feed.map((item, itemIndex) =>
+                item.kind === 'block' ? (
+                  item.block.kind === 'reasoning' ? (
+                    <ReasoningBlock key={item.block.id} text={item.block.text} />
+                  ) : item.block.kind === 'compaction' ? (
+                    <details className="compaction-block" key={item.block.id}>
+                      <summary className="compaction-summary-row">
+                        <Minimize2 size={13} className="compaction-icon" aria-hidden="true" />
+                        <span className="compaction-label">Context compacted</span>
+                        <span className="compaction-hint compaction-hint-closed">
+                          View summary
+                        </span>
+                        <span className="compaction-hint compaction-hint-open">
+                          Hide summary
+                        </span>
+                        <ChevronRight
+                          size={13}
+                          className="compaction-chevron"
+                          aria-hidden="true"
+                        />
+                      </summary>
+                      <div className="compaction-body">
+                        <MarkdownView text={item.block.summary} />
+                      </div>
+                    </details>
+                  ) : item.block.id === streamingTailId ? (
+                    <StreamingText key={item.block.id} text={item.block.text} />
                   ) : (
-                    <ToolTimeline
-                      key={`tools-${item.tools[0]?.callId ?? itemIndex}`}
-                      tools={item.tools}
-                      selectedCallId={selectedCallId}
-                      onSelectTool={onSelectTool}
-                    />
-                  ),
-                )}
-              </div>
-            </>
-          )}
-
-          {turn.notices.length > 0 && (
-            <div className="turn-notices" aria-label="Turn notices">
-              {turn.notices.map((notice) => (
-                <NoticeBanner
-                  key={notice.id}
-                  kind={notice.kind}
-                  text={notice.text}
-                  className="turn-notice"
-                />
-              ))}
-            </div>
-          )}
-
-          {hasUsage && (
-            <footer className="turn-foot">
-              <span>{pluralize(turn.steps, 'step')}</span>
-              <span className="foot-sep" aria-hidden="true">
-                ·
-              </span>
-              <span title="Input and output tokens">
-                ↑ {formatTokens(turn.usage.inputTokens)} ↓ {formatTokens(turn.usage.outputTokens)}{' '}
-                tokens
-              </span>
-              <span className="foot-sep" aria-hidden="true">
-                ·
-              </span>
-              <span title="Reported USD cost">{formatCost(turn.usage.costUsd)}</span>
-              {turn.usage.cacheReadTokens > 0 && (
-                <>
-                  <span className="foot-sep" aria-hidden="true">
-                    ·
-                  </span>
-                  <span title="Cache-read input tokens">
-                    cache {formatTokens(turn.usage.cacheReadTokens)}
-                  </span>
-                </>
-              )}
-            </footer>
-          )}
-
-          {canCopy && (
-            <div className="turn-copy-row">
-              <button
-                type="button"
-                className={`turn-copy-button${copyState === 'copied' ? ' is-copied' : ''}${
-                  copyState === 'failed' ? ' is-failed' : ''
-                }`}
-                onClick={() => void handleCopy()}
-                aria-label={copyLabel}
-                title={copyTitle}
-              >
-                {copyState === 'copied' ? (
-                  <Check size={13} aria-hidden="true" />
-                ) : copyState === 'failed' ? (
-                  <X size={13} aria-hidden="true" />
+                    <MarkdownView key={item.block.id} text={item.block.text} />
+                  )
                 ) : (
-                  <Copy size={13} aria-hidden="true" />
-                )}
-                <span>{copyButtonText}</span>
-              </button>
-              <span className="sr-only" role="status" aria-live="polite">
-                {copyState === 'copied'
-                  ? 'Response copied to clipboard'
-                  : copyState === 'failed'
-                    ? 'Copy failed'
-                    : ''}
-              </span>
+                  <ToolTimeline
+                    key={`tools-${item.tools[0]?.callId ?? itemIndex}`}
+                    tools={item.tools}
+                    selectedCallId={selectedCallId}
+                    onSelectTool={onSelectTool}
+                  />
+                ),
+              )}
             </div>
-          )}
-        </div>
+          </>
+        )}
+
+        {turn.notices.length > 0 && (
+          <div className="turn-notices" aria-label="Turn notices">
+            {turn.notices.map((notice) => (
+              <NoticeBanner
+                key={notice.id}
+                kind={notice.kind}
+                text={notice.text}
+                className="turn-notice"
+              />
+            ))}
+          </div>
+        )}
+
+        {canCopy && (
+          <div className="turn-actions">
+            <button
+              type="button"
+              className={`icon-button turn-copy-button${copyState === 'copied' ? ' is-copied' : ''}${
+                copyState === 'failed' ? ' is-failed' : ''
+              }`}
+              onClick={() => void handleCopy()}
+              aria-label={copyLabel}
+              title={copyTitle}
+            >
+              {copyState === 'copied' ? (
+                <Check size={14} aria-hidden="true" />
+              ) : copyState === 'failed' ? (
+                <X size={14} aria-hidden="true" />
+              ) : (
+                <Copy size={14} aria-hidden="true" />
+              )}
+            </button>
+            <span className="sr-only" role="status" aria-live="polite">
+              {copyState === 'copied'
+                ? 'Response copied to clipboard'
+                : copyState === 'failed'
+                  ? 'Copy failed'
+                  : ''}
+            </span>
+          </div>
+        )}
       </div>
     </article>
   );

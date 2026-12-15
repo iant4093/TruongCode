@@ -451,25 +451,34 @@ describe('usage telemetry and turn_finished states', () => {
   });
 
   it.each([
-    ['completed', 'success', 'Turn complete · 2 steps'],
+    ['completed', null, 'Turn complete.'],
     ['max_steps', 'warning', 'Stopped at the step limit after 2 steps.'],
     ['cancelled', 'warning', 'Stopped — partial transcript kept.'],
     ['error', 'error', 'Turn ended with an error — see the transcript above.'],
-  ] as const)('applies distinct %s stop state and notice', (reason, kind, text) => {
-    let state = beginOptimisticTurn(baseState(), 'Do it', NOW);
-    state = apply(state, textDelta('partial'), NOW + 1);
-    state = apply(state, finished(reason, 2), NOW + 5);
-    const turn = state.turns[0];
-    expect(turn.status).toBe(reason);
-    expect(turn.finishedAt).toBe(NOW + 5);
-    expect(turn.steps).toBe(2);
-    expect(turn.notices).toHaveLength(1);
-    expect(turn.notices[0]).toMatchObject({ kind, text });
-    expect(state.busy).toBe(false);
-    expect(state.cancelling).toBe(false);
-    expect(state.streamingTurnId).toBeNull();
-    expect(state.announcement).toBe(text);
-  });
+  ] as const)(
+    'applies distinct %s stop state and only abnormal notices',
+    (reason, kind, text) => {
+      let state = beginOptimisticTurn(baseState(), 'Do it', NOW);
+      state = apply(state, textDelta('partial'), NOW + 1);
+      state = apply(state, finished(reason, 2), NOW + 5);
+      const turn = state.turns[0];
+      expect(turn.status).toBe(reason);
+      expect(turn.finishedAt).toBe(NOW + 5);
+      expect(turn.steps).toBe(2);
+      if (kind === null) {
+        // Normal completion: no green banner cluttering the transcript, but
+        // the screen-reader announcement still reports completion.
+        expect(turn.notices).toEqual([]);
+      } else {
+        expect(turn.notices).toHaveLength(1);
+        expect(turn.notices[0]).toMatchObject({ kind, text });
+      }
+      expect(state.busy).toBe(false);
+      expect(state.cancelling).toBe(false);
+      expect(state.streamingTurnId).toBeNull();
+      expect(state.announcement).toBe(text);
+    },
+  );
 
   it('clears pending permissions on turn_finished and records a ledger notice when no turn exists', () => {
     let state = baseState();
@@ -720,7 +729,8 @@ describe('snapshot resync', () => {
     });
     expect(turn.steps).toBe(1);
     expect(turn.status).toBe('completed');
-    expect(turn.notices.map((notice) => notice.text)).toEqual(['Turn complete · 1 step']);
+    // Normal completed turns carry no transcript notice/banner across resync.
+    expect(turn.notices).toEqual([]);
     expect(resynced.busy).toBe(false);
     expect(resynced.streamingTurnId).toBeNull();
   });
