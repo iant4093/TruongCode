@@ -40,7 +40,10 @@ pub const MAX_WORKSPACE_CANDIDATES: usize = 4096;
 /// Wall-clock safety net for one workspace walk. A 50k-file workspace is
 /// capped by this budget instead of walking every file; it also stops very
 /// slow (network) filesystems from stalling the caller.
-pub const WORKSPACE_WALK_TIME_BUDGET: Duration = Duration::from_millis(20);
+// Kept comfortably above the time a few thousand small files take on slow CI
+// and Windows runners so menu indexes for normal repositories are complete and
+// deterministic; it is still a hard cap for million-file monorepos.
+pub const WORKSPACE_WALK_TIME_BUDGET: Duration = Duration::from_millis(120);
 
 /// Per-directory-bucket candidate quota used by [`list_workspace_files`].
 ///
