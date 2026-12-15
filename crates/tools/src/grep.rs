@@ -17,6 +17,8 @@ use opencode_core::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::path_guard::guard_workspace_path;
+
 /// Maximum number of matching lines returned by one `grep` call.
 const MAX_GREP_MATCHES: usize = 100;
 
@@ -103,7 +105,8 @@ impl Tool for GrepTool {
             None => None,
         };
 
-        let root = ctx.resolve_path(args.path.as_deref().unwrap_or("."));
+        let guarded = guard_workspace_path(ctx, args.path.as_deref().unwrap_or("."))?;
+        let root = guarded.logical;
         ctx.check_permission(PermissionAction::Grep, normalize_path(&root))
             .await?;
 

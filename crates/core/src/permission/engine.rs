@@ -27,6 +27,17 @@
 //! normalized path, URL, ...). Invalid patterns are rejected when the engine is
 //! constructed or a rule is added; evaluation never panics.
 //!
+//! **Shell allow rules are conservative for compound commands.** A glob
+//! `Allow` rule for `shell` only authorizes the simple command its pattern
+//! literally covers. If the target contains shell control operators (`;`,
+//! `&`, `|`, backticks, `$(`, `<`, `>`, newlines) and the matching allow rule
+//! is not an explicit catch-all (`*`/`**`) or an exact whole-command allow,
+//! evaluation yields `Ask` instead of `Allow`. This prevents a rule such as
+//! `shell = { "git *" = "allow" }` from approving `git status; cat ~/.ssh/id_rsa`
+//! while keeping `shell = "allow"` (the catch-all) and explicit whole-command
+//! approvals working. It is deliberately conservative: a quoted operator in a
+//! simple command also yields `Ask` under a prefix glob.
+//!
 //! # Request flow
 //!
 //! [`PermissionRequester::request`] evaluates the request's action and target:
@@ -587,6 +598,7 @@ fn evaluate_rules(
     normalized_target: &str,
 ) -> PermissionEffect {
     let mut last_match: Option<PermissionEffect> = None;
+    let mut last_allow_pattern: Option<&str> = None;
     for compiled in rules {
         if compiled.rule.action != action || !compiled.matcher.is_match(normalized_target) {
             continue;
@@ -597,8 +609,37 @@ fn evaluate_rules(
             return PermissionEffect::Deny;
         }
         last_match = Some(compiled.rule.effect);
+        if compiled.rule.effect == PermissionEffect::Allow {
+            last_allow_pattern = Some(&compiled.rule.pattern);
+        }
+    }
+    if action == PermissionAction::Shell && last_match == Some(PermissionEffect::Allow) {
+        if let Some(pattern) = last_allow_pattern {
+            if shell_allow_needs_confirmation(pattern, normalized_target) {
+                return PermissionEffect::Ask;
+            }
+        }
     }
     last_match.unwrap_or(PermissionEffect::Ask)
+}
+
+/// Whether a matching shell `Allow` pattern should be downgraded to `Ask`
+/// because the command contains shell control operators the pattern was not
+/// written for.
+///
+/// Explicit catch-alls (`*`, `**`) and exact whole-command allows (including
+/// the escaped literal installed by `AllowAlways`) keep authorizing compound
+/// commands. Every other allow pattern (for example `git *`) only covers a
+/// simple command: control operators could chain an unapproved command.
+fn shell_allow_needs_confirmation(pattern: &str, target: &str) -> bool {
+    if matches!(pattern, "*" | "**") || pattern == target || escape_glob_literal(target) == pattern
+    {
+        return false;
+    }
+    target
+        .chars()
+        .any(|character| matches!(character, ';' | '&' | '|' | '`' | '<' | '>' | '\n' | '\r'))
+        || target.contains("$(")
 }
 
 /// Escape glob metacharacters so `target` is matched literally.

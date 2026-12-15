@@ -44,20 +44,20 @@
 //! * `[agents.*]` merge per field: a project `[agents.build] model` keeps a
 //!   global `[agents.explore] model`; an empty project `[agents.build]` keeps
 //!   the global `build` model.
-//! * `[mcp.servers.<name>]` merge per server: a same-name project server
-//!   overrides global fields, `args`/`command`/`url`/`cwd`/`transport`/
-//!   `enabled` are replaced by the project value when present, and `env`/
-//!   `headers` merge key-by-key (project wins); new project servers are added.
-//!   `name` is filled from the map key. `transport` is required after merging
+//! * `[mcp.servers.<name>]` are **global-only trust**: only the global config
+//!   may define MCP servers. Project (`opencode.toml`) MCP entries are ignored
+//!   entirely so opening an untrusted workspace can never spawn or override an
+//!   MCP server. `name` is filled from the map key; `transport` is required
 //!   (values use the shared [`McpTransport`]/[`McpServerConfig`] contract from
 //!   [`crate::mcp`]).
 //! * Permission rules are **added** with their [`opencode_core::PermissionScope`]:
 //!   every global rule ([`opencode_core::PermissionScope::Global`]) comes first,
-//!   then every project rule ([`opencode_core::PermissionScope::Project`]).
-//!   Project rules can override global `allow`/`ask` defaults, but can never
-//!   weaken an explicit global `Deny` because
-//!   [`opencode_core::permission::engine::PermissionEngine`] treats any matching
-//!   global `Deny` as absolute.
+//!   then the project rules ([`opencode_core::PermissionScope::Project`]) that
+//!   are not `Allow`. Project rules are **narrowing-only**: a project `Ask` or
+//!   `Deny` can restrict a global `Allow`/`Ask` default, but a project `Allow`
+//!   is dropped and can never grant access. An explicit global `Deny` remains
+//!   absolute because [`opencode_core::permission::engine::PermissionEngine`]
+//!   treats any matching global `Deny` as absolute.
 //!
 //! Per-mode model lookup: [`Config::model_id_for_mode`] returns the
 //! `[agents.<mode>] model` entry when set and otherwise falls back to

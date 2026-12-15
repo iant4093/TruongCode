@@ -1916,3 +1916,165 @@ async fn apply_patch_inserts_lines_with_zero_count_hunks() {
         hash_of(b"a\nmiddle\nb\ntail\n")
     );
 }
+
+// ---------------------------------------------------------------------------
+// Workspace containment and symlink safety (security regression tests)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn out_of_workspace_paths_and_symlinks_are_rejected_before_permission() {
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture("inside.txt", "inside\n");
+    let outside = TempDir::new().expect("outside tempdir");
+    let victim = outside.path().join("victim.txt");
+    std::fs::write(&victim, "original\n").expect("write outside victim");
+    let victim_arg = victim.to_string_lossy().into_owned();
+
+    // Absolute outside path.
+    let error = ReadTool::new()
+        .execute(json!({"path": &victim_arg}), &h.ctx)
+        .await
+        .expect_err("absolute outside read must be rejected");
+    assert!(matches!(error, ToolError::InvalidInput(_)), "{error:?}");
+    let error = WriteTool::new()
+        .execute(json!({"path": &victim_arg, "content": "pwned\n"}), &h.ctx)
+        .await
+        .expect_err("absolute outside write must be rejected");
+    assert!(matches!(error, ToolError::InvalidInput(_)), "{error:?}");
+
+    // Relative traversal to a sibling temp directory.
+    let outside_name = outside
+        .path()
+        .file_name()
+        .expect("outside dir name")
+        .to_string_lossy()
+        .into_owned();
+    let traversal = format!("../{outside_name}/victim.txt");
+    let error = ReadTool::new()
+        .execute(json!({"path": &traversal}), &h.ctx)
+        .await
+        .expect_err("traversal read must be rejected");
+    assert!(matches!(error, ToolError::InvalidInput(_)), "{error:?}");
+    let error = WriteTool::new()
+        .execute(json!({"path": &traversal, "content": "pwned\n"}), &h.ctx)
+        .await
+        .expect_err("traversal write must be rejected");
+    assert!(matches!(error, ToolError::InvalidInput(_)), "{error:?}");
+
+    // Workspace symlink that resolves outside: read/edit/write/apply_patch all
+    // reject before permission, and the outside file is never touched.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&victim, h.root().join("link.txt"))
+            .expect("create escaping symlink");
+
+        let error = ReadTool::new()
+            .execute(json!({"path": "link.txt"}), &h.ctx)
+            .await
+            .expect_err("read through escaping symlink must be rejected");
+        assert!(matches!(error, ToolError::InvalidInput(_)), "{error:?}");
+
+        let error = WriteTool::new()
+            .execute(json!({"path": "link.txt", "content": "pwned\n"}), &h.ctx)
+            .await
+            .expect_err("write through escaping symlink must be rejected");
+        assert!(matches!(error, ToolError::InvalidInput(_)), "{error:?}");
+
+        let error = EditTool::new()
+            .execute(
+                json!({"path": "link.txt", "old_string": "original", "new_string": "pwned"}),
+                &h.ctx,
+            )
+            .await
+            .expect_err("edit through escaping symlink must be rejected");
+        assert!(matches!(error, ToolError::InvalidInput(_)), "{error:?}");
+
+        let patch = "--- a/link.txt\n+++ b/link.txt\n@@ -1 +1 @@\n-original\n+pwned\n";
+        let error = ApplyPatchTool::new()
+            .execute(json!({"patch": patch}), &h.ctx)
+            .await
+            .expect_err("apply_patch through escaping symlink must be rejected");
+        assert!(matches!(error, ToolError::InvalidInput(_)), "{error:?}");
+
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("read outside victim"),
+            "original\n",
+            "outside file must be unchanged"
+        );
+        assert!(
+            std::fs::symlink_metadata(h.root().join("link.txt"))
+                .expect("link metadata")
+                .file_type()
+                .is_symlink(),
+            "escaping symlink must be left in place"
+        );
+    }
+
+    assert!(
+        h.permissions.requests().is_empty(),
+        "containment rejection must happen before a permission prompt: {:?}",
+        h.permissions.requests()
+    );
+    assert!(
+        h.snapshots.calls().is_empty(),
+        "no snapshot for rejected calls"
+    );
+    assert_eq!(h.read_fixture("inside.txt"), "inside\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn in_workspace_symlink_reads_and_edits_the_real_target_safely() {
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture("real.txt", "old\n");
+    h.write_fixture("real2.txt", "old2\n");
+    std::os::unix::fs::symlink("real.txt", h.root().join("link.txt"))
+        .expect("create in-workspace symlink");
+    std::os::unix::fs::symlink("real2.txt", h.root().join("link2.txt"))
+        .expect("create second in-workspace symlink");
+
+    // Reading through an in-workspace symlink still works and tracks the
+    // lexical path so a follow-up edit through the same spelling is allowed.
+    let output = ReadTool::new()
+        .execute(json!({"path": "link.txt"}), &h.ctx)
+        .await
+        .expect("read in-workspace symlink");
+    assert!(output.content.contains("old"));
+    assert!(h.tracker.get(&h.resolve("link.txt")).is_some());
+
+    let output = EditTool::new()
+        .execute(
+            json!({"path": "link.txt", "old_string": "old", "new_string": "new"}),
+            &h.ctx,
+        )
+        .await
+        .expect("edit through in-workspace symlink");
+    assert!(output.content.contains("Edited"));
+    assert_eq!(h.read_fixture("real.txt"), "new\n");
+    assert_eq!(
+        std::fs::read_to_string(h.root().join("link.txt")).expect("link target read"),
+        "new\n"
+    );
+    assert!(
+        std::fs::symlink_metadata(h.root().join("link.txt"))
+            .expect("link metadata")
+            .file_type()
+            .is_symlink(),
+        "in-workspace symlink stays a symlink"
+    );
+    let snapshot_calls = h.snapshots.calls();
+    assert_eq!(snapshot_calls.len(), 1);
+    assert_eq!(
+        std::fs::canonicalize(&snapshot_calls[0].paths[0]).expect("canonical snapshot path"),
+        std::fs::canonicalize(h.resolve("real.txt")).expect("canonical real path"),
+        "snapshot must record the real target, not the symlink spelling"
+    );
+
+    let output = WriteTool::new()
+        .execute(json!({"path": "link2.txt", "content": "new2\n"}), &h.ctx)
+        .await
+        .expect("write through in-workspace symlink");
+    assert!(output.content.contains("Wrote"));
+    assert_eq!(h.read_fixture("real2.txt"), "new2\n");
+    assert!(h.tracker.get(&h.resolve("link2.txt")).is_some());
+}

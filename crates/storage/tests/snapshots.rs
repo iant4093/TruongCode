@@ -763,3 +763,156 @@ fn workspace_hash_is_deterministic_and_hex_encoded() {
     assert_eq!(first.len(), 64);
     assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restore_never_writes_through_a_workspace_symlink_to_outside() {
+    let fixture = fixture().await;
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    let outside_file = outside.path().join("outside.txt");
+    std::fs::write(&outside_file, "outside-original\n").expect("write outside file");
+    let link = fixture.workspace.join("link.txt");
+    std::os::unix::fs::symlink(&outside_file, &link).expect("create escaping symlink");
+
+    // Snapshot the symlink path (git records the symlink target string as a blob).
+    let record = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            std::slice::from_ref(&link),
+        )
+        .await
+        .expect("snapshot symlink path");
+    assert_eq!(record.files, vec!["link.txt".to_owned()]);
+
+    // Simulate the old tool bug: the real outside target was modified.
+    std::fs::write(&outside_file, "outside-edited\n").expect("modify outside target");
+
+    fixture.manager.restore(record.id).await.expect("restore");
+
+    assert_eq!(
+        std::fs::read_to_string(&outside_file).expect("read outside file"),
+        "outside-edited\n",
+        "restore must never write through the workspace symlink to the outside target"
+    );
+    let metadata = std::fs::symlink_metadata(&link).expect("link metadata");
+    assert!(
+        !metadata.file_type().is_symlink(),
+        "the symlink must be unlinked and replaced by a regular workspace file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&link).expect("read restored path"),
+        outside_file.to_string_lossy().into_owned(),
+        "the recorded blob (the link target string) becomes a regular file inside the workspace"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restore_refuses_a_symlinked_parent_that_escapes_the_workspace() {
+    let fixture = fixture().await;
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    std::fs::create_dir_all(outside.path().join("newdir")).expect("outside newdir");
+    let outside_file = outside.path().join("escape.txt");
+    std::fs::write(&outside_file, "outside-sentinel\n").expect("write outside sentinel");
+    std::os::unix::fs::symlink(outside.path(), fixture.workspace.join("dirlink"))
+        .expect("create escaping directory symlink");
+
+    // A good snapshot tree so the crafted rows below have a valid git tree oid.
+    let inside = fixture.write("inside.txt", "inside\n");
+    let good = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            std::slice::from_ref(&inside),
+        )
+        .await
+        .expect("good snapshot");
+
+    // Recorded path absent from the tree: old code would `remove_file` through
+    // the symlinked parent and delete the outside file.
+    let delete_id = Uuid::new_v4();
+    insert_raw_row(
+        &fixture.db_path,
+        delete_id,
+        fixture.session_id,
+        &good.git_tree_oid,
+        "[\"dirlink/escape.txt\"]",
+        1,
+    );
+    let error = fixture
+        .manager
+        .restore(delete_id)
+        .await
+        .expect_err("restore through escaping parent must be rejected");
+    assert!(
+        matches!(error, SnapshotError::Other(_)),
+        "expected typed Other error, got {error:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outside_file).expect("read outside sentinel"),
+        "outside-sentinel\n",
+        "outside file must not be deleted through the symlinked parent"
+    );
+
+    // A missing child directory under the escaping parent must not be created
+    // outside the workspace by `create_dir_all`.
+    let create_id = Uuid::new_v4();
+    insert_raw_row(
+        &fixture.db_path,
+        create_id,
+        fixture.session_id,
+        &good.git_tree_oid,
+        "[\"dirlink/brand-new/deep/file.txt\"]",
+        1,
+    );
+    let error = fixture
+        .manager
+        .restore(create_id)
+        .await
+        .expect_err("restore must reject creating directories through escaping parent");
+    assert!(
+        matches!(error, SnapshotError::Other(_)),
+        "expected typed Other error, got {error:?}"
+    );
+    assert!(
+        !outside.path().join("brand-new").exists(),
+        "no directory may be created outside the workspace"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restore_preserves_existing_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = fixture().await;
+    let script = fixture.write("run.sh", "#!/bin/sh\necho one\n");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o640))
+        .expect("set original mode");
+    let record = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            std::slice::from_ref(&script),
+        )
+        .await
+        .expect("snapshot");
+    fixture.write("run.sh", "#!/bin/sh\necho two\n");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).expect("change mode");
+
+    fixture.manager.restore(record.id).await.expect("restore");
+    assert_eq!(fixture.read("run.sh"), "#!/bin/sh\necho one\n");
+    let mode = std::fs::metadata(&script)
+        .expect("metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o644,
+        "restore replaces the file in place and keeps its current permissions (no mode regression)"
+    );
+}

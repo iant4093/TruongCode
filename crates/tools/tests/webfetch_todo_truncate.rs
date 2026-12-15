@@ -933,3 +933,62 @@ fn truncate_tool_output_large_output_writes_full_file_under_system_temp_dir() {
     assert!(result.content.lines().count() <= MAX_TOOL_OUTPUT_LINES);
     let _ = fs::remove_file(&saved);
 }
+
+#[tokio::test]
+async fn webfetch_does_not_follow_redirects_to_an_unapproved_origin() {
+    // Target server that must never be contacted.
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_address = target_listener.local_addr().unwrap();
+
+    // Redirecting server: allowed URL answers with a 302 to the target.
+    let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_address = redirect_listener.local_addr().unwrap();
+    let redirect_body = format!(
+        "HTTP/1.1 302 Found\r\nLocation: http://{target_address}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    tokio::spawn(async move {
+        let Ok((mut stream, _)) = redirect_listener.accept().await else {
+            return;
+        };
+        let mut request = [0u8; 2048];
+        let _ = stream.read(&mut request).await;
+        let _ = stream.write_all(redirect_body.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    });
+
+    let redirect_url = format!("http://{redirect_address}/start");
+    let permissions = Permissions::allowing();
+    let (_temp, ctx) = temp_context(permissions.clone());
+
+    let error = WebfetchTool::new()
+        .execute(json!({ "url": &redirect_url }), &ctx)
+        .await
+        .expect_err("a redirect must be blocked, not followed");
+
+    match error {
+        ToolError::Other(message) => {
+            assert!(
+                message.contains("redirected"),
+                "error should mention the redirect: {message}"
+            );
+            assert!(
+                message.contains("fetch the final URL directly"),
+                "error should tell the caller how to proceed: {message}"
+            );
+        }
+        other => panic!("expected ToolError::Other, got {other:?}"),
+    }
+
+    // The redirect target was never fetched, and the only permission request
+    // was for the original URL.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), target_listener.accept())
+            .await
+            .is_err(),
+        "redirect target must never be contacted"
+    );
+    assert_eq!(
+        permissions.requests(),
+        vec![(PermissionAction::Webfetch, redirect_url)]
+    );
+}

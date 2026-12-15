@@ -10,6 +10,8 @@ use opencode_core::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::path_guard::guard_workspace_path;
+
 /// Maximum number of entries returned by one `list` call.
 const MAX_LIST_ENTRIES: usize = 200;
 
@@ -83,7 +85,8 @@ impl Tool for ListTool {
         let depth = usize::try_from(depth_arg)
             .map_err(|_| ToolError::InvalidInput("depth is too large".to_owned()))?;
 
-        let root = ctx.resolve_path(args.path.as_deref().unwrap_or("."));
+        let guarded = guard_workspace_path(ctx, args.path.as_deref().unwrap_or("."))?;
+        let root = guarded.logical;
         ctx.check_permission(PermissionAction::Read, normalize_path(&root))
             .await?;
 

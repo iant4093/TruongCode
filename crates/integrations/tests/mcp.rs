@@ -38,6 +38,9 @@ const MOCK_ENTRY_TEST: &str = "stdio_mock_server_entrypoint";
 const MOCK_MODE_ENV: &str = "OPENCODE_MCP_TEST_MODE";
 const MOCK_LABEL_ENV: &str = "OPENCODE_MCP_TEST_LABEL";
 const MOCK_ECHO_ENV: &str = "OPENCODE_MCP_TEST_ECHO";
+/// Like a provider key (`*_API_KEY`): must be scrubbed from stdio children unless the
+/// trusted server config explicitly sets it.
+const MOCK_SCRUB_ENV: &str = "TRUONGCODE_MCP_TEST_ONLY_API_KEY";
 const MOCK_LIFELINE_ENV: &str = "OPENCODE_MCP_TEST_LIFELINE";
 
 const EXPECTED_MIXED: &str = concat!(
@@ -280,7 +283,11 @@ fn mock_tools_call_response(id: &Value, params: &Value, label: &str) -> Value {
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|_| "<unknown>".to_owned());
             let echo = std::env::var(MOCK_ECHO_ENV).unwrap_or_else(|_| "unset".to_owned());
-            rpc_result(id, text_result(format!("cwd={cwd}\nenv={echo}")))
+            let api_key = std::env::var(MOCK_SCRUB_ENV).unwrap_or_else(|_| "unset".to_owned());
+            rpc_result(
+                id,
+                text_result(format!("cwd={cwd}\nenv={echo}\napi_key={api_key}")),
+            )
         }
         "rpc_error" => rpc_error(id, -32000, &format!("kaboom from {label}")),
         "slow" => {
@@ -2041,4 +2048,51 @@ async fn http_paginated_tools_list_is_followed() {
     );
     manager.shutdown().await;
     mock.stop().await;
+}
+
+#[tokio::test]
+async fn stdio_scrubs_provider_api_key_env_vars_from_the_child_environment() {
+    // A dummy `*_API_KEY` variable in the parent process stands in for a real
+    // provider key. It must not be inherited by the MCP child unless the
+    // trusted server config explicitly sets it.
+    std::env::set_var(MOCK_SCRUB_ENV, "dummy-not-a-secret");
+    let temp = TempDir::new().expect("temp dir");
+
+    let config = stdio_config("Scrub", "normal", Some(temp.path()));
+    let (manager, _info) = connected_manager(config, SMALL_TIMEOUT).await;
+    let (ctx, _requester) = allowing_context(&temp);
+    let tools = manager.tools();
+    let whereami = find_tool(&tools, "scrub_whereami");
+    let output = whereami
+        .execute(json!({}), &ctx)
+        .await
+        .expect("whereami should succeed");
+    assert!(
+        output.content.contains("api_key=unset"),
+        "provider-key-like variable leaked into the MCP child: {output:?}"
+    );
+    assert!(
+        !output.content.contains("dummy-not-a-secret"),
+        "dummy key leaked into MCP output: {output:?}"
+    );
+    manager.shutdown().await;
+
+    // An explicit entry in the trusted server config may still pass the value.
+    let mut explicit = stdio_config("ScrubExplicit", "normal", Some(temp.path()));
+    explicit
+        .env
+        .insert(MOCK_SCRUB_ENV.to_owned(), "explicit-value".to_owned());
+    let (manager, _info) = connected_manager(explicit, SMALL_TIMEOUT).await;
+    let tools = manager.tools();
+    let whereami = find_tool(&tools, "scrubexplicit_whereami");
+    let output = whereami
+        .execute(json!({}), &ctx)
+        .await
+        .expect("whereami should succeed");
+    std::env::remove_var(MOCK_SCRUB_ENV);
+    assert!(
+        output.content.contains("api_key=explicit-value"),
+        "explicit config.env should pass through: {output:?}"
+    );
+    manager.shutdown().await;
 }

@@ -12,6 +12,8 @@ use opencode_core::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::path_guard::guard_workspace_path;
+
 /// Maximum number of matching files returned by one `glob` call.
 const MAX_GLOB_RESULTS: usize = 200;
 
@@ -84,7 +86,8 @@ impl Tool for GlobTool {
             })?
             .compile_matcher();
 
-        let root = ctx.resolve_path(args.path.as_deref().unwrap_or("."));
+        let guarded = guard_workspace_path(ctx, args.path.as_deref().unwrap_or("."))?;
+        let root = guarded.logical;
         ctx.check_permission(PermissionAction::Glob, normalize_path(&root))
             .await?;
 

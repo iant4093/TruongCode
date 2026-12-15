@@ -37,6 +37,7 @@ use opencode_core::permission::PermissionAction;
 use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 
 use crate::file_tracker::blake3_hex;
+use crate::path_guard::guard_workspace_path;
 use crate::read::publish_diagnostics;
 use crate::write::{display_path, render_unified_diff, resolve_without_context, DiffKind};
 
@@ -164,13 +165,16 @@ impl Tool for EditTool {
         }
         let replace_all = args.replace_all.unwrap_or(false);
 
-        let resolved = ctx.resolve_path(&args.path);
+        let guarded = guard_workspace_path(ctx, &args.path)?;
+        let snapshot_path = guarded.snapshot_path();
+        let resolved = guarded.logical;
+        let io_path = guarded.canonical;
         let target = normalize_path(&resolved);
         let display = display_path(ctx, &resolved);
         ctx.check_permission(PermissionAction::Edit, target.clone())
             .await?;
 
-        let raw = match tokio::fs::read(&resolved).await {
+        let raw = match tokio::fs::read(&io_path).await {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 return Err(ToolError::NotFound(display));
@@ -211,12 +215,12 @@ impl Tool for EditTool {
             .snapshot(
                 ctx.session_id,
                 ctx.message_id,
-                std::slice::from_ref(&resolved),
+                std::slice::from_ref(&snapshot_path),
             )
             .await
             .map_err(|error| ToolError::Snapshot(error.to_string()))?;
 
-        tokio::fs::write(&resolved, new_content.as_bytes())
+        tokio::fs::write(&io_path, new_content.as_bytes())
             .await
             .map_err(|error| ToolError::Io(format!("failed to write {display}: {error}")))?;
 
