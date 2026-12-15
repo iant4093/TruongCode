@@ -130,6 +130,7 @@ import {
 } from './lib/notifications';
 import { playUiSound, soundEnabled, type UiSoundKind } from './lib/sounds';
 import {
+  ZOOM_OPTIONS,
   applyPreferencesToDocument,
   loadPreferences,
   savePreferences,
@@ -158,6 +159,7 @@ import {
   dismissLedgerNotice,
   dismissPermission,
   initialState,
+  nextReasoningVariant,
   pushAlert,
   rollbackOptimisticTurn,
   selectTool,
@@ -220,7 +222,7 @@ interface AppState {
   settingsProjectError: string | null;
   /** OS notification permission as last observed/requested (T10). */
   notificationsPermission: 'unknown' | 'granted' | 'denied' | 'unsupported';
-  /** App-wide command palette (mod+k / mod+shift+p). */
+  /** App-wide command palette (mod+shift+p). */
   paletteOpen: boolean;
   /** Rename session dialog (Ctrl+R, palette, `/rename`). */
   renameOpen: boolean;
@@ -596,6 +598,36 @@ export function App() {
     // switched on (never on app start); denial is reflected inline on the
     // Notifications page instead of repeated prompts.
     if (enablingDesktopNotification) void requestNotificationPermission();
+  }
+
+  /** mod+shift+a: flip the auto-accept preference (allow-once for new prompts). */
+  function toggleAutoAcceptPermissions() {
+    const next = !ref.current.preferences.autoAcceptPermissions;
+    updatePreferences({ autoAcceptPermissions: next });
+    pushToast(
+      next ? 'success' : 'info',
+      next
+        ? 'Auto-accept permissions on — new prompts are allowed once automatically.'
+        : 'Auto-accept permissions off — prompts will ask first.',
+    );
+  }
+
+  /** mod+= / mod+- / mod+0: step or reset the persisted Appearance zoom. */
+  function stepZoom(direction: 1 | -1 | 0) {
+    const current = ref.current.preferences.zoom;
+    let next: UiPreferences['zoom'];
+    if (direction === 0) {
+      next = 100;
+    } else {
+      const index = ZOOM_OPTIONS.findIndex(([value]) => value === current);
+      const target = Math.min(ZOOM_OPTIONS.length - 1, Math.max(0, index + direction));
+      const option = ZOOM_OPTIONS[target];
+      if (option === undefined) return;
+      next = option[0];
+    }
+    if (next === current) return;
+    updatePreferences({ zoom: next });
+    pushToast('info', `Interface zoom: ${next}%.`);
   }
 
   // --- Notifications + sound gating (T10) ----------------------------------
@@ -1273,6 +1305,29 @@ export function App() {
     }
   }
 
+  /**
+   * Cycle the active model's reasoning variant in catalog order (Default first,
+   * wrapping back to Default). Shared by mod+shift+d and the palette command;
+   * non-reasoning models expose only Default and no-op.
+   */
+  function cycleReasoningVariant() {
+    const cur = ref.current;
+    const next = nextReasoningVariant(cur.board.reasoningVariants, cur.board.reasoningEffort);
+    if (next === null) return;
+    void handleSelectReasoningEffort(next.id === 'default' ? null : next.id);
+  }
+
+  /**
+   * Toggle the writable agent modes (Build ↔ Plan). Explore subagent sessions
+   * stay read-only and running turns keep the palette's busy guard.
+   */
+  function toggleBuildPlanMode() {
+    const cur = ref.current;
+    if (cur.board.mode === 'explore' || cur.board.busy || cur.modePending) return;
+    update((s) => (s.view === 'workbench' ? s : { ...s, view: 'workbench' }));
+    void handleMode(cur.board.mode === 'plan' ? 'build' : 'plan');
+  }
+
   async function handleNewSession() {
     flushPendingDeltas();
     const cur = ref.current;
@@ -1762,7 +1817,8 @@ export function App() {
     }
   }
 
-  function openModelMenuFromPalette() {
+  /** Open/focus the composer model picker from any view (`/model`, palette, mod+k). */
+  function openModelPicker() {
     const cur = ref.current;
     if (cur.switchingModel || cur.resyncing) {
       pushToast('info', 'The model is busy switching; try again in a moment.');
@@ -1847,10 +1903,7 @@ export function App() {
         update((s) => ({ ...s, view: 'workbench', inspectorOpen: !s.inspectorOpen }));
         return;
       case 'toggle-mode': {
-        const next = cur.board.mode === 'plan' ? 'build' : 'plan';
-        if (cur.board.busy || cur.modePending || cur.board.mode === 'explore') return;
-        update((s) => ({ ...s, view: 'workbench' }));
-        void handleMode(next);
+        toggleBuildPlanMode();
         return;
       }
       case 'compact':
@@ -1858,7 +1911,10 @@ export function App() {
         void handleCompact();
         return;
       case 'open-model':
-        openModelMenuFromPalette();
+        openModelPicker();
+        return;
+      case 'cycle-variant':
+        cycleReasoningVariant();
         return;
       case 'focus-composer':
         update((s) => ({
@@ -2381,11 +2437,15 @@ export function App() {
   }
 
   // --- Global shortcuts (OpenCode keymap) ----------------------------------
-  // mod+k / mod+shift+p palette · mod+shift+f Search sessions · mod+b Home
-  // toggle · mod+t / mod+n new session · mod+, Settings · mod+o / mod+shift+o
-  // project switcher · Ctrl+R rename (Ctrl on every platform; Cmd+R does not
-  // reload) · alt+up/down previous/next session · Esc stops a running turn
-  // (after closing the palette; composer/menu/dialog Esc handlers win first).
+  // OpenCode keymap: mod+k (and source-compat mod+') model picker · mod+shift+p
+  // command palette · mod+shift+f Search sessions · mod+b Home toggle · mod+t /
+  // mod+n new session · mod+, Settings · mod+o / mod+shift+o project switcher
+  // · mod+shift+d cycle reasoning variant · mod+. / mod+shift+. toggle
+  // Build/Plan · mod+shift+a toggle auto-accept permissions · mod+= / mod+- /
+  // mod+0 interface zoom · Ctrl+R rename (Ctrl on every platform; Cmd+R does
+  // not reload) · alt+up/down previous/next session · Esc or Ctrl+G stops a
+  // running turn (Esc after closing the palette; composer/menu/dialog Esc
+  // handlers win first).
   function handleKeydown(event: KeyboardEvent) {
     const cur = ref.current;
     if (event.defaultPrevented || cur.phase !== 'ready') return;
@@ -2412,6 +2472,36 @@ export function App() {
       if (currentPermission(cur.board.permissions) !== null || cur.workspaceOpen) return;
       if (cur.board.busy && !cur.board.cancelling) {
         event.preventDefault();
+        void handleCancel();
+      }
+      return;
+    }
+
+    // Ctrl+G: OpenCode's Emacs-style prompt.stop on macOS, extended here to
+    // every platform. Stops a running turn only when no modal/popup owns the
+    // screen (the palette, composer popups, dropdowns and menus handle their
+    // own keys); it never opens or closes anything else.
+    if (
+      key === 'g' &&
+      event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !event.shiftKey
+    ) {
+      if (
+        currentPermission(cur.board.permissions) !== null ||
+        cur.workspaceOpen ||
+        cur.projectMenuAnchor !== null ||
+        cur.sessionMenu !== null ||
+        cur.setupReconfigure ||
+        // Composer popovers/dropdowns own their keys locally; never stop the
+        // running turn out from under an open overlay.
+        document.querySelector('.composer-popup, .plus-menu, .composer-agent-menu, .dropdown-menu')
+      ) {
+        return;
+      }
+      event.preventDefault();
+      if (cur.board.busy && !cur.board.cancelling) {
         void handleCancel();
       }
       return;
@@ -2470,7 +2560,9 @@ export function App() {
       return;
     }
 
-    // mod+shift+p palette · mod+shift+f Search sessions · mod+shift+o project switcher.
+    // mod+shift+p palette · mod+shift+f Search sessions · mod+shift+o project
+    // switcher · mod+shift+a auto-accept · mod+shift+d cycle variant ·
+    // mod+shift+. reverse agent cycle · mod+shift+= / mod+shift+- zoom.
     if (event.shiftKey) {
       if (key === 'p') {
         if (busyGuard) return;
@@ -2488,15 +2580,79 @@ export function App() {
         if (busyGuard) return;
         event.preventDefault();
         openProjectSwitcherFromShortcut();
+        return;
+      }
+      if (key === 'a') {
+        if (busyGuard) return;
+        event.preventDefault();
+        toggleAutoAcceptPermissions();
+        return;
+      }
+      if (key === 'd') {
+        if (busyGuard || cur.workspaceBusy) return;
+        if (cur.board.reasoningVariants.length <= 1) return;
+        event.preventDefault();
+        cycleReasoningVariant();
+        return;
+      }
+      // Shift turns '=' into '+' and '-' into '_' on US layouts; accept both
+      // spellings so zoom works on every layout and with the keypad.
+      if (key === '+' || key === '=') {
+        event.preventDefault();
+        stepZoom(1);
+        return;
+      }
+      if (key === '_' || key === '-') {
+        event.preventDefault();
+        stepZoom(-1);
+        return;
+      }
+      // Shift turns '.' into '>' on US layouts (OpenCode's mod+shift+.).
+      if (key === '>' || key === '.') {
+        if (busyGuard) return;
+        if (cur.board.mode === 'explore' || cur.board.busy || cur.modePending) return;
+        event.preventDefault();
+        toggleBuildPlanMode();
       }
       return;
     }
 
     switch (key) {
-      case 'k': {
+      case 'k':
+      case "'": {
         if (busyGuard) return;
         event.preventDefault();
-        openPalette();
+        // Leave no shell popover behind the composer picker.
+        update((s) =>
+          s.projectMenuAnchor === null && s.sessionMenu === null
+            ? s
+            : { ...s, projectMenuAnchor: null, sessionMenu: null },
+        );
+        openModelPicker();
+        return;
+      }
+      case '.': {
+        if (busyGuard) return;
+        if (cur.board.mode === 'explore' || cur.board.busy || cur.modePending) return;
+        event.preventDefault();
+        toggleBuildPlanMode();
+        return;
+      }
+      case '=':
+      case '+': {
+        event.preventDefault();
+        stepZoom(1);
+        return;
+      }
+      case '-':
+      case '_': {
+        event.preventDefault();
+        stepZoom(-1);
+        return;
+      }
+      case '0': {
+        event.preventDefault();
+        stepZoom(0);
         return;
       }
       case 'b': {
@@ -2617,6 +2773,7 @@ export function App() {
     mode: board.mode,
     canPrevious: adjacentSessionId(board.sessions, board.activeSessionId, 'previous') !== null,
     canNext: adjacentSessionId(board.sessions, board.activeSessionId, 'next') !== null,
+    canCycleVariant: board.reasoningVariants.length > 1,
   });
   const projectSwitchLocked =
     state.phase !== 'ready' ||
