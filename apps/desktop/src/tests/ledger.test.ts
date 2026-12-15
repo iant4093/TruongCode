@@ -7,7 +7,6 @@ import {
   currentPermission,
   emptyTotals,
   addUsage,
-  isHiddenOnlyToolStrip,
   isTimelineHiddenTool,
   todoProgress,
   toolKey,
@@ -352,15 +351,9 @@ describe('telemetry and notice helpers', () => {
     }, Number.NaN).costUsd).toBe(0.25);
   });
 
-  it('has a distinct notice for every turn stop reason', () => {
-    expect(turnStopNotice('completed', 1)).toEqual({
-      kind: 'success',
-      text: 'Turn complete · 1 step',
-    });
-    expect(turnStopNotice('completed', 3)).toEqual({
-      kind: 'success',
-      text: 'Turn complete · 3 steps',
-    });
+  it('only produces a notice for abnormal stop reasons (completed stays quiet)', () => {
+    expect(turnStopNotice('completed', 1)).toBeNull();
+    expect(turnStopNotice('completed', 3)).toBeNull();
     expect(turnStopNotice('max_steps', 8)).toEqual({
       kind: 'warning',
       text: 'Stopped at the step limit after 8 steps.',
@@ -464,18 +457,16 @@ describe('visibleToolRows (todowrite noise)', () => {
     expect(turn.tools.some((tool) => tool.callId === 'call_todo_1')).toBe(true);
     expect(turnHasTool([turn], 'call_todo_1')).toBe(true);
     expect(turnHasTool([turn], 'call_read')).toBe(true);
-    expect(isHiddenOnlyToolStrip(turn.tools)).toBe(false);
     // The grouped feed still carries every tool; only the component filters.
     const toolsItem = turnFeed(turn).find((item) => item.kind === 'tools');
     expect(toolsItem?.kind === 'tools' ? toolsItem.tools : []).toHaveLength(3);
   });
 
-  it('detects a strip that only updated the working plan', () => {
+  it('leaves a strip that only updated the working plan with an empty visible timeline', () => {
     const todosOnly = turn.tools.filter((tool) => isTimelineHiddenTool(tool.name));
     expect(visibleToolRows(todosOnly)).toEqual([]);
-    expect(isHiddenOnlyToolStrip(todosOnly)).toBe(true);
-    expect(isHiddenOnlyToolStrip([])).toBe(false);
-    expect(isHiddenOnlyToolStrip(turn.tools.filter((tool) => tool.name === 'read'))).toBe(false);
+    expect(visibleToolRows([])).toEqual([]);
+    expect(visibleToolRows(turn.tools.filter((tool) => tool.name === 'read'))).toHaveLength(1);
   });
 });
 

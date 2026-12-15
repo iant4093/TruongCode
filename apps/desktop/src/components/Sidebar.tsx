@@ -1,10 +1,10 @@
 // Template Codex Dark sidebar, OpenCode-style: brand, a compact current-project
 // switcher (opens the shared recent-project menu), New session, scrollable
-// session list (nested subagent children) with title search (Cmd/Ctrl+K), and a
-// quiet Settings + version footer. The old bottom-left workspace/runtime/model
-// resource card is gone: project lives here + in the composer, model/mode in
-// the composer, and status/tokens in the top bar. macOS gets a drag spacer for
-// the overlay titlebar.
+// single-line session list (nested subagent children) with title search
+// (Cmd/Ctrl+K), and a quiet Settings + version footer. Row metadata (mode/time)
+// lives in the tooltip rather than a second line, and there is no extra
+// "Sessions" section label: the search field + list read for themselves.
+// macOS gets a drag spacer for the overlay titlebar.
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronsUpDown,
@@ -72,16 +72,10 @@ function SidebarImpl({
   onOpenProjectMenu: (anchor: HTMLElement) => void;
   onOpenSettings: () => void;
 }) {
-  const [now, setNow] = useState(() => Date.now());
   const [query, setQuery] = useState('');
   const searchRef = useRef<HTMLInputElement>(null);
   const appliedSearchSignal = useRef(0);
   const lastWorkspacePath = useRef(workspacePath);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 30_000);
-    return () => window.clearInterval(timer);
-  }, []);
 
   const rows = useMemo(() => layoutSessions(sessions), [sessions]);
   const visibleRows = useMemo(() => filterSessionRows(rows, query), [rows, query]);
@@ -180,8 +174,6 @@ function SidebarImpl({
           <span className="nav-item-aside">{shortcutHint}</span>
         </button>
 
-        <div className="sidebar-section-label">Sessions</div>
-
         {showSearch && (
           <div className="session-search">
             <Search size={13} className="session-search-icon" aria-hidden="true" />
@@ -257,7 +249,7 @@ function SidebarImpl({
                     row.isChild ? ' is-child' : ''
                   }${loading ? ' is-loading' : ''}`}
                   aria-current={active ? 'true' : undefined}
-                  title={title}
+                  title={`${title} — ${loading ? 'Opening…' : sessionMeta(row.session)}`}
                   disabled={!ready || pending || locked}
                   onClick={() => onSelectSession(row.session.id)}
                 >
@@ -270,12 +262,7 @@ function SidebarImpl({
                       <MessageSquare size={14} />
                     )}
                   </span>
-                  <span className="session-row-text">
-                    <span className="session-row-title">{title}</span>
-                    <span className="session-row-meta">
-                      {loading ? 'Opening…' : sessionMeta(row.session, now)}
-                    </span>
-                  </span>
+                  <span className="session-row-title">{title}</span>
                 </button>
               );
             })

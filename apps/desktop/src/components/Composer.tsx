@@ -1,10 +1,12 @@
 // Composer docked at the bottom of the workbench column: auto-growing textarea,
 // Send / Stop button, keyboard conventions (Enter sends, Shift+Enter newline,
 // Cmd/Ctrl+Enter sends), opencode-style `/` command and `@` workspace-file
-// popups, focus handling driven by `focusSignal`, and (T4.1) the composer-
-// centric toolbar: Build/Plan mode segmented control and the model dropdown
-// live inside the card, while the footer shows the current project switcher
-// plus workspace path like OpenCode's `project ⌄ /path/to/project`.
+// popups, focus handling driven by `focusSignal`, and the composer-centric
+// toolbar: Build/Plan mode segmented control and the model dropdown live inside
+// the card, while the footer shows only the current project switcher plus
+// workspace path like OpenCode's `project ⌄ /path/to/project`. Keyboard hints
+// live in the textarea tooltip/aria instead of persistent footer chatter; the
+// footer's right side appears only while a turn is busy or the view is syncing.
 import {
   memo,
   useCallback,
@@ -364,6 +366,8 @@ function ComposerImpl({
           aria-activedescendant={
             popupOpen ? `${listId}-option-${active}` : undefined
           }
+          aria-keyshortcuts="Enter Meta+Enter Control+Enter"
+          title="Enter sends · Shift+Enter newline · ⌘/Ctrl+Enter sends"
           spellCheck
           value={value}
           onChange={(event) => {
@@ -413,6 +417,7 @@ function ComposerImpl({
                 className="button button-danger-quiet composer-stop"
                 onClick={onCancel}
                 disabled={cancelling}
+                title="Stop the active turn"
               >
                 {cancelling ? (
                   <Spinner size={13} />
@@ -426,6 +431,7 @@ function ComposerImpl({
                 type="submit"
                 className="button button-primary composer-send"
                 disabled={!canSend || locked}
+                title="Send · Enter"
               >
                 <Send size={13} aria-hidden="true" />
                 Send
@@ -458,25 +464,18 @@ function ComposerImpl({
             {workspacePath || 'No workspace'}
           </span>
         </div>
-        <div className="composer-meta-aside">
+        {(busy || locked) && (
           <span className="composer-status" role="status" aria-live="polite">
             {busy ? (
               <>
                 <span className="pulse-dot" aria-hidden="true" />
                 {statusText || 'Working…'}
               </>
-            ) : locked ? (
-              'Refreshing workspace state…'
             ) : (
-              'Enter sends · Shift+Enter newline'
+              'Refreshing workspace state…'
             )}
           </span>
-          <span className="composer-shortcut">
-            {busy
-              ? 'Stop cancels the active turn'
-              : '⌘/Ctrl+Enter sends'}
-          </span>
-        </div>
+        )}
       </div>
     </div>
   );

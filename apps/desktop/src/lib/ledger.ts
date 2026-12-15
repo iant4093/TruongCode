@@ -231,15 +231,6 @@ export function visibleToolRows(tools: readonly ToolStepView[]): ToolStepView[] 
   return tools.filter((tool) => !isTimelineHiddenTool(tool.name));
 }
 
-/**
- * True when a consecutive tool strip contains only hidden rows (for example a
- * turn that only updated the working plan); the transcript renders one subtle
- * note for it instead of an empty strip.
- */
-export function isHiddenOnlyToolStrip(tools: readonly ToolStepView[]): boolean {
-  return tools.length > 0 && tools.every((tool) => isTimelineHiddenTool(tool.name));
-}
-
 /** Whether any turn currently holds the given tool call. */
 export function turnHasTool(turns: readonly TurnView[], callId: string | null): boolean {
   if (!callId) {
@@ -296,15 +287,22 @@ export function collectToolExtras(turns: readonly TurnView[]): Map<string, ToolS
   return map;
 }
 
-/** Distinct stop notice for `turn_finished.reason` (completed/max_steps/cancelled/error). */
+/**
+ * Banner notice for abnormal turn stops only.
+ *
+ * A normally completed turn needs no green "Turn complete" banner in the
+ * transcript — the absence of a stop notice is the success signal. Cancelled,
+ * max-steps and error turns keep their distinct safety/status notices.
+ * Returns `null` for `completed`.
+ */
 export function turnStopNotice(
   reason: TurnStopReason,
   steps: number,
-): { kind: NoticeKind; text: string } {
+): { kind: NoticeKind; text: string } | null {
   const stepLabel = `${steps} ${steps === 1 ? 'step' : 'steps'}`;
   switch (reason) {
     case 'completed':
-      return { kind: 'success', text: `Turn complete · ${stepLabel}` };
+      return null;
     case 'max_steps':
       return { kind: 'warning', text: `Stopped at the step limit after ${stepLabel}.` };
     case 'cancelled':

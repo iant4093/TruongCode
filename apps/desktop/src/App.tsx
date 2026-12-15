@@ -71,7 +71,7 @@ import {
   isWindowsPlatform,
 } from './components/WindowControls';
 import { WorkspaceModal } from './components/WorkspaceModal';
-import { Badge, ViewHeader } from './components/ui';
+import { Badge } from './components/ui';
 import type { NoticeKind } from './lib/ledger';
 import {
   countDiagnostics,
@@ -222,7 +222,7 @@ function initialAppState(): AppState {
     projectMenuAnchor: null,
     modelMenuSignal: 0,
     compacting: false,
-    inspectorOpen: !narrow,
+    inspectorOpen: false,
     narrow,
     workspaceOpen: false,
     workspaceBusy: false,
@@ -472,7 +472,6 @@ export function App() {
     }
 
     let nextBoard = applyAgentEvent(ref.current.board, event);
-    let nextInspector = ref.current.inspectorOpen;
 
     if (
       event.type === 'tool_call_completed' &&
@@ -482,17 +481,13 @@ export function App() {
       // transcript: only follow a diff that actually belongs to this board.
       turnHasTool(nextBoard.turns, event.call_id)
     ) {
-      // Follow the newest completed diff so the inspector never sticks on a
-      // previous turn's edit. A manual tool selection is preserved until the
-      // next diff lands; on narrow windows select it but leave the inspector
-      // drawer closed until the user opens it.
+      // Follow the newest completed diff in state so opening the inspector
+      // (icon or View diff) always lands on it. The drawer itself is never
+      // auto-opened — an inspector the user opened keeps following new diffs.
       nextBoard = selectTool(nextBoard, event.call_id);
-      if (!ref.current.narrow) {
-        nextInspector = true;
-      }
     }
 
-    update((s) => ({ ...s, board: nextBoard, inspectorOpen: nextInspector }));
+    update((s) => ({ ...s, board: nextBoard }));
 
     // Title generation (and only title generation) emits `session_updated`;
     // refresh the project menu so its relative-time/session-count metadata
@@ -545,7 +540,7 @@ export function App() {
       phase: 'ready',
       setupReconfigure: false,
       view: 'workbench',
-      inspectorOpen: !s.narrow,
+      inspectorOpen: false,
       followLatest: true,
       showJump: false,
       composerMenu: null,
@@ -705,7 +700,7 @@ export function App() {
         board: stateFromSessionDetail(s.board, detail),
         pendingSessionId: null,
         view: 'workbench',
-        inspectorOpen: !s.narrow,
+        inspectorOpen: false,
         followLatest: true,
         showJump: false,
         focusSignal: s.focusSignal + 1,
@@ -735,7 +730,7 @@ export function App() {
       update((s) => ({
         ...s,
         view: 'workbench',
-        inspectorOpen: s.narrow ? false : s.inspectorOpen,
+        inspectorOpen: s.inspectorOpen,
       }));
       return;
     }
@@ -747,7 +742,7 @@ export function App() {
         board: stateFromSessionDetail(s.board, detail),
         pendingSessionId: null,
         view: 'workbench',
-        inspectorOpen: !s.narrow,
+        inspectorOpen: false,
         followLatest: true,
         showJump: false,
         focusSignal: s.focusSignal + 1,
@@ -854,7 +849,7 @@ export function App() {
         startupError: '',
         phase: 'ready',
         view: 'workbench',
-        inspectorOpen: !s.narrow,
+        inspectorOpen: false,
         followLatest: true,
         showJump: false,
         composerMenu: null,
@@ -1026,33 +1021,24 @@ export function App() {
   // --- Selection / inspector ----------------------------------------------
   // Stable identity: `TurnCard` is memoized and receives this callback, so a
   // new closure per App render would defeat the memo check on every card.
+  // Clicking a tool row or `View diff` selects that call and opens the
+  // inspector. The selection is kept when the drawer closes, so reopening the
+  // inspector always shows the newest diff the user was looking at.
   const handleSelectTool = useCallback((callId: string) => {
-    const next = ref.current.board.selectedToolCallId === callId ? null : callId;
     update((s) => ({
       ...s,
-      board: selectTool(s.board, next),
-      inspectorOpen: next !== null ? true : s.inspectorOpen,
+      board: selectTool(s.board, callId),
+      inspectorOpen: true,
     }));
   }, [update]);
 
   const closeInspector = useCallback(() => {
-    update((s) => ({
-      ...s,
-      inspectorOpen: false,
-      board: selectTool(s.board, null),
-    }));
+    update((s) => (s.inspectorOpen ? { ...s, inspectorOpen: false } : s));
   }, [update]);
 
-  function toggleInspector() {
-    update((s) => {
-      const nextOpen = !s.inspectorOpen;
-      return {
-        ...s,
-        inspectorOpen: nextOpen,
-        board: nextOpen ? s.board : selectTool(s.board, null),
-      };
-    });
-  }
+  const toggleInspector = useCallback(() => {
+    update((s) => ({ ...s, inspectorOpen: !s.inspectorOpen }));
+  }, [update]);
 
   function handleHint(prompt: string) {
     update((s) => ({ ...s, draft: prompt, focusSignal: s.focusSignal + 1 }));
@@ -1346,20 +1332,31 @@ export function App() {
   // turns on every render); the effect re-runs on the same transcript changes.
   const contentRevision = turns;
 
-  const runBadge: { label: string; tone: 'muted' | 'warn' | 'info' | 'ok'; spinning: boolean } =
+  // Only meaningful status is rendered in the top bar: an idle session has no
+  // status badge at all (the OpenCode-style quiet default).
+  const runBadge: { label: string; tone: 'muted' | 'warn' | 'info'; spinning: boolean } | null =
     state.phase === 'loading'
       ? { label: 'Starting', tone: 'muted', spinning: true }
       : state.setupReconfigure
         ? { label: 'Setup', tone: 'warn', spinning: false }
-      : state.phase === 'setup'
-        ? { label: 'Get started', tone: 'info', spinning: false }
-        : board.cancelling
-          ? { label: 'Stopping', tone: 'warn', spinning: true }
-          : board.busy
-            ? { label: 'Running', tone: 'info', spinning: true }
-            : state.resyncing
-              ? { label: 'Syncing', tone: 'info', spinning: true }
-              : { label: 'Idle', tone: 'ok', spinning: false };
+        : state.phase === 'setup'
+          ? { label: 'Get started', tone: 'info', spinning: false }
+          : board.cancelling
+            ? { label: 'Stopping', tone: 'warn', spinning: true }
+            : board.busy
+              ? { label: 'Running', tone: 'info', spinning: true }
+              : state.resyncing
+                ? { label: 'Syncing', tone: 'info', spinning: true }
+                : null;
+  const usageVisible = totalTokens > 0 || telemetry.costUsd > 0;
+  const usageTitle = `Session usage — input ${formatTokens(
+    telemetry.inputTokens,
+  )}, output ${formatTokens(telemetry.outputTokens)}, cache read ${formatTokens(
+    telemetry.cacheReadTokens,
+  )}, cost ${formatCost(telemetry.costUsd)}`;
+  const hasSelectedTool = toolSelected !== null;
+  const workbenchActionsVisible =
+    state.phase === 'ready' && state.view === 'workbench' && !state.setupReconfigure;
 
   // --- Effects -------------------------------------------------------------
   // Load the composer menu (built-in + custom slash commands and workspace
@@ -1465,10 +1462,7 @@ export function App() {
     const mediaQuery = window.matchMedia('(max-width: 1259px)');
     const applyNarrow = () => {
       const next = mediaQuery.matches;
-      update((s) => {
-        if (s.narrow === next) return s;
-        return { ...s, narrow: next, inspectorOpen: !next };
-      });
+      update((s) => (s.narrow === next ? s : { ...s, narrow: next }));
     };
     applyNarrow();
     mediaQuery.addEventListener('change', applyNarrow);
@@ -1582,22 +1576,31 @@ export function App() {
         )}
       </nav>
       <div className="workspace-controls">
-        <Badge tone={runBadge.tone} title={statusText || undefined}>
-          {runBadge.spinning && <Loader2 size={11} className="spin" aria-hidden="true" />}
-          {runBadge.label}
-        </Badge>
+        {runBadge !== null && (
+          <span
+            className={`topbar-status topbar-status-${runBadge.tone}`}
+            title={statusText || undefined}
+          >
+            {runBadge.spinning && <Loader2 size={11} className="spin" aria-hidden="true" />}
+            {runBadge.label}
+          </span>
+        )}
         {state.phase === 'ready' && (
           <>
-            <Badge
-              title={`Session tokens — input ${formatTokens(telemetry.inputTokens)}, output ${formatTokens(
-                telemetry.outputTokens,
-              )}, cache read ${formatTokens(telemetry.cacheReadTokens)}`}
-            >
-              {formatTokens(totalTokens)} tokens
-            </Badge>
-            <Badge title="Cost reported by the runtime for each completed step">
-              {formatCost(telemetry.costUsd)}
-            </Badge>
+            {state.view === 'workbench' && board.mode === 'explore' && (
+              <Badge tone="info" title="Subagent sessions run read-only in Explore mode">
+                Explore
+              </Badge>
+            )}
+            {usageVisible && (
+              <span className="topbar-usage tabular" title={usageTitle}>
+                {formatTokens(totalTokens)}
+                <span className="topbar-usage-sep" aria-hidden="true">
+                  ·
+                </span>
+                {formatCost(telemetry.costUsd)}
+              </span>
+            )}
             {diagnosticsCount.total > 0 && (
               <Badge
                 tone={diagnosticsCount.errors > 0 ? 'warn' : 'muted'}
@@ -1613,39 +1616,50 @@ export function App() {
             )}
           </>
         )}
+        {workbenchActionsVisible && (
+          <div className="workspace-actions" role="group" aria-label="Session actions">
+            <button
+              type="button"
+              className="icon-button topbar-action"
+              aria-label={state.undoing ? 'Undoing…' : 'Undo'}
+              title={
+                state.undoing
+                  ? 'Restoring the latest snapshot…'
+                  : 'Undo — restore the latest file snapshot for this session'
+              }
+              disabled={!board.activeSessionId || board.busy || state.undoing || state.resyncing}
+              onClick={() => void handleUndo()}
+            >
+              {state.undoing ? (
+                <Loader2 size={15} className="spin" aria-hidden="true" />
+              ) : (
+                <Undo2 size={15} aria-hidden="true" />
+              )}
+            </button>
+            <button
+              type="button"
+              className={`icon-button topbar-action${state.inspectorOpen ? ' is-active' : ''}`}
+              aria-label={state.inspectorOpen ? 'Hide inspector' : 'Open inspector'}
+              aria-pressed={state.inspectorOpen}
+              title={
+                state.inspectorOpen
+                  ? 'Hide inspector'
+                  : hasSelectedTool
+                    ? 'Open the inspector — latest diff ready'
+                    : 'Open the inspector'
+              }
+              onClick={toggleInspector}
+            >
+              <PanelRight size={15} aria-hidden="true" />
+              {!state.inspectorOpen && hasSelectedTool && (
+                <span className="topbar-action-dot" aria-hidden="true" />
+              )}
+            </button>
+          </div>
+        )}
       </div>
       {isTauri() && windowsCaption && <WindowsCaptionButtons />}
     </header>
-  );
-
-  const workbenchHeaderActions = (
-    <>
-      {board.mode === 'explore' && (
-        <Badge tone="info" title="Subagent sessions run read-only in Explore mode">
-          Explore
-        </Badge>
-      )}
-      <button
-        type="button"
-        className="button"
-        onClick={() => void handleUndo()}
-        disabled={!board.activeSessionId || board.busy || state.undoing || state.resyncing}
-        title="Restore the latest file snapshot for this session"
-      >
-        <Undo2 size={14} aria-hidden="true" />
-        {state.undoing ? 'Undoing…' : 'Undo'}
-      </button>
-      <button
-        type="button"
-        className="button"
-        aria-pressed={state.inspectorOpen}
-        onClick={toggleInspector}
-        title={state.inspectorOpen ? 'Hide inspector' : 'Show inspector'}
-      >
-        <PanelRight size={14} aria-hidden="true" />
-        Inspector
-      </button>
-    </>
   );
 
   const loadingView = (
@@ -1693,25 +1707,32 @@ export function App() {
     </div>
   );
 
+  const ledgerNotices =
+    board.ledgerNotices.length > 0 ? (
+      <div className="ledger-notices" role="region" aria-label="Workbench notices">
+        {board.ledgerNotices.map((notice) => (
+          <NoticeBanner
+            key={notice.id}
+            kind={notice.kind}
+            text={notice.text}
+            dismissLabel="Dismiss notice"
+            onDismiss={() =>
+              update((s) => ({
+                ...s,
+                board: dismissLedgerNotice(s.board, notice.id),
+              }))
+            }
+          />
+        ))}
+      </div>
+    ) : null;
+
+  const emptyThread = turns.length === 0;
+
   const workbenchView = (
     <div className={`workspace-body${state.inspectorOpen ? ' with-inspector' : ''}`}>
       <div className="content-viewport workbench-viewport">
-        <div className="workbench-shell">
-          <div className="workbench-head">
-            <div className="view-content">
-              <ViewHeader
-                title={activeTitle}
-                subtitle={board.workspacePath || 'No workspace'}
-                titleAttr={activeTitle}
-                subtitleAttr={board.workspacePath}
-                badge={
-                  board.activeSession?.parent_id ? <Badge tone="info">Subagent</Badge> : undefined
-                }
-                actions={workbenchHeaderActions}
-              />
-            </div>
-          </div>
-
+        <div className={`workbench-shell${emptyThread ? ' is-empty' : ''}`}>
           {board.alerts.length > 0 && (
             <div className="workbench-alerts" role="region" aria-label="Runtime alerts">
               <div className="view-content stack">
@@ -1730,53 +1751,41 @@ export function App() {
             </div>
           )}
 
-          <div className="workbench-scroll-wrap">
-            <div
-              ref={scrollerRef}
-              className="workbench-scroll"
-              onScroll={handleScroll}
-              tabIndex={0}
-              role="region"
-              aria-label="Conversation transcript"
-            >
-              <div className="view-content transcript-content" ref={scrollContentRef}>
-                {turns.length === 0 ? (
-                  <section className="empty-state workbench-empty" aria-labelledby="empty-title">
-                    <div className="empty-state-title" id="empty-title">
-                      Start a thread
-                    </div>
-                    <p className="empty-description">
-                      Ask about the codebase, fix a failing test, or describe the next change.
-                      Tools run locally and every step stays inspectable.
-                    </p>
-                    <div
-                      className="grid-2 prompt-grid"
-                      role="group"
-                      aria-label="Suggested prompts"
+          {emptyThread ? (
+            <section className="workbench-empty" aria-labelledby="empty-title">
+              <img className="empty-mark" src="/app-icon.png" width={34} height={34} alt="" />
+              <h1 className="empty-heading" id="empty-title">
+                What are we building?
+              </h1>
+              <div className="prompt-chips" role="group" aria-label="Suggested prompts">
+                {PROMPT_SUGGESTIONS.map((suggestion) => {
+                  const Icon = PROMPT_ICONS[suggestion.id] ?? BookOpen;
+                  return (
+                    <button
+                      key={suggestion.id}
+                      type="button"
+                      className="prompt-chip"
+                      title={suggestion.description}
+                      onClick={() => handleHint(suggestion.prompt)}
                     >
-                      {PROMPT_SUGGESTIONS.map((suggestion) => {
-                        const Icon = PROMPT_ICONS[suggestion.id] ?? BookOpen;
-                        return (
-                          <button
-                            key={suggestion.id}
-                            type="button"
-                            className="selectable-card prompt-card"
-                            onClick={() => handleHint(suggestion.prompt)}
-                          >
-                            <span className="prompt-card-head">
-                              <Icon size={15} aria-hidden="true" />
-                              <span className="prompt-card-label">{suggestion.label}</span>
-                            </span>
-                            <span className="prompt-card-desc">{suggestion.description}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                    <p className="empty-note muted">
-                      Pick a suggestion to fill the composer — nothing runs until you send it.
-                    </p>
-                  </section>
-                ) : (
+                      <Icon size={13} aria-hidden="true" />
+                      <span>{suggestion.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          ) : (
+            <div className="workbench-scroll-wrap">
+              <div
+                ref={scrollerRef}
+                className="workbench-scroll"
+                onScroll={handleScroll}
+                tabIndex={0}
+                role="region"
+                aria-label="Conversation transcript"
+              >
+                <div className="view-content transcript-content" ref={scrollContentRef}>
                   <div className="turns">
                     {turns.map((turn) => (
                       <TurnCard
@@ -1787,41 +1796,27 @@ export function App() {
                       />
                     ))}
                   </div>
-                )}
-
-                {board.ledgerNotices.length > 0 && (
-                  <div className="ledger-notices" role="region" aria-label="Workbench notices">
-                    {board.ledgerNotices.map((notice) => (
-                      <NoticeBanner
-                        key={notice.id}
-                        kind={notice.kind}
-                        text={notice.text}
-                        dismissLabel="Dismiss notice"
-                        onDismiss={() =>
-                          update((s) => ({
-                            ...s,
-                            board: dismissLedgerNotice(s.board, notice.id),
-                          }))
-                        }
-                      />
-                    ))}
-                  </div>
-                )}
+                  {ledgerNotices}
+                </div>
               </div>
-            </div>
 
-            {state.showJump && (
-              <button
-                type="button"
-                className="button jump-latest"
-                onClick={jumpToLatest}
-                aria-label="Jump to the latest message"
-              >
-                <ArrowDown size={14} aria-hidden="true" />
-                Jump to latest
-              </button>
-            )}
-          </div>
+              {state.showJump && (
+                <button
+                  type="button"
+                  className="button jump-latest"
+                  onClick={jumpToLatest}
+                  aria-label="Jump to the latest message"
+                >
+                  <ArrowDown size={14} aria-hidden="true" />
+                  Jump to latest
+                </button>
+              )}
+            </div>
+          )}
+
+          {emptyThread && ledgerNotices !== null && (
+            <div className="view-content empty-notices">{ledgerNotices}</div>
+          )}
 
           <div className="composer-dock">
             <div className="view-content">

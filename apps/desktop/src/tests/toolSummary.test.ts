@@ -1,0 +1,138 @@
+// Pure collapsed tool-summary helper: friendly names, counts, running state,
+// errors, hidden todowrite rows and the newest diff target.
+import { describe, expect, it } from 'vitest';
+import type { ToolStepView } from '../lib/ledger';
+import { friendlyToolName, newestDiffCallId, summarizeTools } from '../lib/toolSummary';
+
+let seq = 0;
+function tool(overrides: Partial<ToolStepView> = {}): ToolStepView {
+  seq += 1;
+  return {
+    callId: `call_${seq}`,
+    messageId: 'm1',
+    name: 'read',
+    arguments: { path: 'README.md' },
+    argumentsText: '{}',
+    status: 'completed',
+    progress: '',
+    output: 'ok',
+    isError: false,
+    truncated: false,
+    diff: null,
+    durationMs: 12,
+    startedAt: 0,
+    finishedAt: 12,
+    seq,
+    ...overrides,
+  };
+}
+
+describe('friendlyToolName', () => {
+  it('maps known tool ids to quiet display names', () => {
+    expect(friendlyToolName('read')).toBe('Read');
+    expect(friendlyToolName('edit')).toBe('Edit');
+    expect(friendlyToolName('bash')).toBe('Bash');
+    expect(friendlyToolName('shell')).toBe('Bash');
+    expect(friendlyToolName('apply_patch')).toBe('Patch');
+    expect(friendlyToolName('webfetch')).toBe('Webfetch');
+    expect(friendlyToolName('subagent')).toBe('Subagent');
+  });
+
+  it('normalizes case and whitespace and falls back to a capitalized token', () => {
+    expect(friendlyToolName('  ReAd ')).toBe('Read');
+    expect(friendlyToolName('mystery_tool')).toBe('Mystery_tool');
+    expect(friendlyToolName('')).toBe('Tool');
+  });
+});
+
+describe('summarizeTools', () => {
+  it('collapses a run into Used N tools with first-use order and counts', () => {
+    const summary = summarizeTools([
+      tool({ name: 'read' }),
+      tool({ name: 'edit' }),
+      tool({ name: 'bash' }),
+      tool({ name: 'read' }),
+    ]);
+    expect(summary.total).toBe(4);
+    expect(summary.parts).toEqual([
+      { label: 'Read', count: 2 },
+      { label: 'Edit', count: 1 },
+      { label: 'Bash', count: 1 },
+    ]);
+    expect(summary.label).toBe('Used 4 tools · Read ×2, Edit, Bash');
+    expect(summary.running).toBe(false);
+    expect(summary.errorCount).toBe(0);
+  });
+
+  it('uses the singular for a single tool', () => {
+    expect(summarizeTools([tool({ name: 'read' })]).label).toBe('Used 1 tool · Read');
+  });
+
+  it('shows Using <latest running tool>… while a call is in flight', () => {
+    const summary = summarizeTools([
+      tool({ name: 'read', status: 'completed' }),
+      tool({ name: 'bash', status: 'running' }),
+      tool({ name: 'edit', status: 'running' }),
+    ]);
+    expect(summary.running).toBe(true);
+    expect(summary.runningTool).toBe('Edit');
+    expect(summary.label).toBe('Using Edit…');
+  });
+
+  it('falls back to normal wording when only completed tools remain', () => {
+    const summary = summarizeTools([tool({ name: 'bash', status: 'completed' })]);
+    expect(summary.running).toBe(false);
+    expect(summary.runningTool).toBeNull();
+  });
+
+  it('counts errors separately without hiding them in the summary', () => {
+    const summary = summarizeTools([
+      tool({ name: 'edit', status: 'error', isError: true }),
+      tool({ name: 'read', status: 'completed' }),
+    ]);
+    expect(summary.errorCount).toBe(1);
+    expect(summary.label).toBe('Used 2 tools · Edit, Read');
+  });
+
+  it('excludes todowrite rows from the count, breakdown and diffs', () => {
+    const summary = summarizeTools([
+      tool({ name: 'todowrite', diff: 'ignored' }),
+      tool({ name: 'read' }),
+      tool({ name: 'todowrite' }),
+    ]);
+    expect(summary.total).toBe(1);
+    expect(summary.label).toBe('Used 1 tool · Read');
+    expect(summary.diffCallId).toBeNull();
+  });
+
+  it('returns an empty summary when only hidden rows exist', () => {
+    const summary = summarizeTools([tool({ name: 'todowrite' }), tool({ name: 'todowrite' })]);
+    expect(summary.total).toBe(0);
+    expect(summary.parts).toEqual([]);
+    expect(summary.label).toBe('');
+    expect(summary.diffCallId).toBeNull();
+  });
+
+  it('points View diff at the newest call with a non-empty diff', () => {
+    const older = tool({ name: 'edit', diff: '@@ -1 +1 @@\n-a\n+b' });
+    const newest = tool({ name: 'edit', diff: '@@ -2 +2 @@\n-c\n+d' });
+    const summary = summarizeTools([
+      older,
+      tool({ name: 'bash' }),
+      newest,
+      tool({ name: 'read', diff: '   ' }),
+    ]);
+    expect(summary.diffCallId).toBe(newest.callId);
+    expect(summary.diffCallId).not.toBe(older.callId);
+    expect(newestDiffCallId([])).toBeNull();
+  });
+
+  it('tracks a diff from a completed call even while another tool is running', () => {
+    const summary = summarizeTools([
+      tool({ name: 'edit', diff: '@@ -1 +1 @@\n-a\n+b' }),
+      tool({ name: 'bash', status: 'running' }),
+    ]);
+    expect(summary.label).toBe('Using Bash…');
+    expect(summary.diffCallId).not.toBeNull();
+  });
+});
