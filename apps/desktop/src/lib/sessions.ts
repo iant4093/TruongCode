@@ -6,6 +6,7 @@
 // its parent with a branch marker.
 
 import type { SessionDto } from '../contract';
+import { orderPinnedFirst } from './sessionState';
 
 export interface SessionRow {
   session: SessionDto;
@@ -29,15 +30,20 @@ export function sortSessionsNewestFirst(sessions: readonly SessionDto[]): Sessio
 
 /**
  * Build the rail rows: top-level threads newest first, each followed by its
- * subagent child sessions (also newest first). Orphans whose parent is not in
- * the list stay top-level so no session can disappear.
+ * subagent child sessions (also newest first). Pinned top-level threads (T20)
+ * come first in the same newest-first order; pinned children are ignored.
+ * Orphans whose parent is not in the list stay top-level so no session can
+ * disappear.
  */
-export function layoutSessions(sessions: readonly SessionDto[]): SessionRow[] {
+export function layoutSessions(
+  sessions: readonly SessionDto[],
+  pinned: readonly string[] = [],
+): SessionRow[] {
   const sorted = sortSessionsNewestFirst(sessions);
   const byId = new Map(sorted.map((session) => [session.id, session]));
   const children = new Map<string, SessionDto[]>();
   const topLevel: SessionDto[] = [];
-  for (const session of sorted) {
+  for (const session of orderPinnedFirst(sorted, pinned)) {
     if (session.parent_id && byId.has(session.parent_id)) {
       const list = children.get(session.parent_id) ?? [];
       list.push(session);
@@ -69,9 +75,11 @@ export function adjacentSessionId(
   sessions: readonly SessionDto[],
   activeId: string | null,
   direction: 'previous' | 'next',
+  pinned: readonly string[] = [],
 ): string | null {
-  const topLevel = sortSessionsNewestFirst(sessions).filter(
-    (session) => session.parent_id === null,
+  const topLevel = orderPinnedFirst(
+    sortSessionsNewestFirst(sessions).filter((session) => session.parent_id === null),
+    pinned,
   );
   if (topLevel.length === 0) {
     return null;

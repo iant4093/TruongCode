@@ -74,6 +74,28 @@ describe('session ordering', () => {
     expect(rows).toHaveLength(4);
     expect(new Set(rows.map((row) => row.session.id)).size).toBe(4);
   });
+
+  it('pins top-level threads first while keeping children nested under their parent (T20)', () => {
+    const parentA = make('parent-a', { updated: 500 });
+    const childA = make('child-a', { parent: 'parent-a', updated: 100 });
+    const parentB = make('parent-b', { updated: 400 });
+    const parentC = make('parent-c', { updated: 300 });
+    const rows = layoutSessions([parentA, parentB, parentC, childA], ['parent-c', 'child-a']);
+    expect(rows.map((row) => row.session.id)).toEqual([
+      'parent-c',
+      'parent-a',
+      'child-a',
+      'parent-b',
+    ]);
+    expect(rows.map((row) => row.depth)).toEqual([0, 0, 1, 0]);
+    // Without pinned ids the original newest-first layout is unchanged.
+    expect(layoutSessions([parentA, parentB, parentC, childA]).map((row) => row.session.id)).toEqual([
+      'parent-a',
+      'child-a',
+      'parent-b',
+      'parent-c',
+    ]);
+  });
 });
 
 describe('session helpers', () => {
@@ -229,6 +251,18 @@ describe('adjacentSessionId (Alt+Up / Alt+Down)', () => {
   it('returns null for an empty workspace or one with only children', () => {
     expect(adjacentSessionId([], 'x', 'next')).toBeNull();
     expect(adjacentSessionId([make('child', 5, 'missing-parent')], null, 'next')).toBeNull();
+  });
+
+  it('follows the pinned-first rail order when pinned ids are supplied (T20)', () => {
+    // Pinned "oldest" moves to the top: oldest, newest, middle.
+    expect(adjacentSessionId(sessions, 'oldest', 'next', ['oldest'])).toBe('newest');
+    expect(adjacentSessionId(sessions, 'oldest', 'previous', ['oldest'])).toBeNull();
+    expect(adjacentSessionId(sessions, 'newest', 'previous', ['oldest'])).toBe('oldest');
+    expect(adjacentSessionId(sessions, 'newest', 'next', ['oldest'])).toBe('middle');
+    expect(adjacentSessionId(sessions, 'middle', 'next', ['oldest'])).toBeNull();
+    // Pinned children are ignored; without pins the newest-first order stays.
+    expect(adjacentSessionId(sessions, null, 'next', ['child'])).toBe('newest');
+    expect(adjacentSessionId(sessions, 'oldest', 'previous')).toBe('middle');
   });
 });
 

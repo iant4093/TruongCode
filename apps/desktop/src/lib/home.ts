@@ -4,6 +4,7 @@
 
 import type { HomeSession } from '../contract';
 import { formatRelativeTime } from './format';
+import { orderPinnedFirst } from './sessionState';
 import { workspaceBasename } from './view';
 
 export interface HomeSessionGroup {
@@ -48,15 +49,20 @@ export function sortHomeSessions(sessions: readonly HomeSession[]): HomeSession[
  * buckets, each capped at `perGroupLimit` (default 8). Only top-level rows
  * (`parent_id === null`) are included; groups are always returned in order,
  * possibly empty, so the view can decide whether to render a heading.
+ * Pinned threads (T20) sort first within each group, otherwise newest first.
  */
 export function groupSessionRecents(
   sessions: readonly HomeSession[],
   nowMs: number = Date.now(),
   perGroupLimit: number = 8,
+  pinned: readonly string[] = [],
 ): HomeSessionGroup[] {
   const limit = Math.max(0, Math.trunc(perGroupLimit));
   const dayStart = startOfLocalDay(nowMs);
-  const topLevel = sortHomeSessions(sessions.filter((session) => session.parent_id === null));
+  const topLevel = orderPinnedFirst(
+    sortHomeSessions(sessions.filter((session) => session.parent_id === null)),
+    pinned,
+  );
   const today: HomeSession[] = [];
   const older: HomeSession[] = [];
   for (const session of topLevel) {
@@ -75,18 +81,23 @@ export function groupSessionRecents(
 /**
  * Global title search across every project: trimmed, case-insensitive title
  * substring match, newest first. An empty query returns every session in
- * newest-first order (the Search view shows that as its recent list).
+ * newest-first order (the Search view shows that as its recent list). Pinned
+ * threads sort first; callers filter out archived sessions before searching.
  */
 export function searchHomeSessions(
   sessions: readonly HomeSession[],
   query: string,
+  pinned: readonly string[] = [],
 ): HomeSession[] {
   const needle = query.trim().toLowerCase();
   const sorted = sortHomeSessions(sessions);
   if (needle.length === 0) {
-    return sorted;
+    return orderPinnedFirst(sorted, pinned);
   }
-  return sorted.filter((session) => homeSessionTitle(session).toLowerCase().includes(needle));
+  return orderPinnedFirst(
+    sorted.filter((session) => homeSessionTitle(session).toLowerCase().includes(needle)),
+    pinned,
+  );
 }
 
 /** `project · 5m ago` row meta for Home/Search session rows. */

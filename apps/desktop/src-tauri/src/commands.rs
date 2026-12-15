@@ -178,10 +178,30 @@ pub async fn rename_session(
     state.inner().rename_session(&title).await
 }
 
-/// Export the active session as pretty-printed JSON (metadata + messages/parts).
+/// Export a session as pretty-printed JSON (metadata + messages/parts).
+/// `session_id` selects any session in the current workspace; omit/null for
+/// the active session.
 #[tauri::command]
-pub async fn export_session_json(state: State<'_, Arc<AppRuntime>>) -> Result<String, String> {
-    state.inner().export_session_json().await
+pub async fn export_session_json(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: Option<String>,
+) -> Result<String, String> {
+    state
+        .inner()
+        .export_session_json(session_id.as_deref())
+        .await
+}
+
+/// Atomically write a session export JSON payload to a user-selected absolute
+/// `.json` path (native save dialog → `dialog:allow-save`); resolves with the
+/// final path (with `.json` appended when the picker omitted it).
+#[tauri::command]
+pub async fn write_session_export(
+    state: State<'_, Arc<AppRuntime>>,
+    path: String,
+    json: String,
+) -> Result<String, String> {
+    state.inner().write_session_export(&path, &json).await
 }
 
 /// Home overview: used projects plus recent top-level sessions across workspaces.

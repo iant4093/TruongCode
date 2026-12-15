@@ -62,6 +62,7 @@ describe('paletteCommands', () => {
       'settings',
       'rename-session',
       'export-session',
+      'save-session-export',
       'fork-session',
       'delete-session',
       'undo',
@@ -72,7 +73,7 @@ describe('paletteCommands', () => {
       'cycle-variant',
       'focus-composer',
     ]);
-    expect(commands).toHaveLength(18);
+    expect(commands).toHaveLength(19);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -86,6 +87,8 @@ describe('paletteCommands', () => {
     expect(byId['open-model']?.shortcut).toBe('⌘K');
     expect(byId['cycle-variant']?.shortcut).toBe('⇧⌘D');
     expect(byId['export-session']?.shortcut).toBeUndefined();
+    expect(byId['save-session-export']?.label).toBe('Save session JSON…');
+    expect(byId['save-session-export']?.shortcut).toBeUndefined();
     expect(byId['fork-session']?.label).toBe('Fork session');
     expect(byId['fork-session']?.shortcut).toBeUndefined();
     expect(byId['delete-session']?.label).toBe('Delete session…');
@@ -109,6 +112,7 @@ describe('paletteCommands', () => {
     for (const id of [
       'rename-session',
       'export-session',
+      'save-session-export',
       'fork-session',
       'delete-session',
       'undo',
@@ -156,6 +160,7 @@ describe('paletteCommands', () => {
     for (const id of [
       'rename-session',
       'export-session',
+      'save-session-export',
       'fork-session',
       'delete-session',
       'toggle-inspector',
@@ -205,6 +210,12 @@ describe('filterPaletteCommands', () => {
     ]);
     expect(filterPaletteCommands(commands, 'SETTINGS').map((c) => c.id)).toEqual(['settings']);
     expect(filterPaletteCommands(commands, 'clipboard').map((c) => c.id)).toEqual(['export-session']);
+    expect(filterPaletteCommands(commands, 'save').map((c) => c.id)).toEqual([
+      'save-session-export',
+    ]);
+    expect(filterPaletteCommands(commands, 'JSON file').map((c) => c.id)).toEqual([
+      'save-session-export',
+    ]);
     expect(filterPaletteCommands(commands, 'read-only').map((c) => c.id)).toEqual(['toggle-mode']);
     expect(filterPaletteCommands(commands, 'mode').map((c) => c.id)).toEqual([
       'settings',
@@ -275,6 +286,30 @@ describe('filterPaletteSessions', () => {
     expect(filterPaletteSessions(sessions, 'child')).toEqual([]);
     expect(filterPaletteSessions(sessions, 'zzz')).toEqual([]);
   });
+
+  it('sorts pinned threads first before applying the limit (T20)', () => {
+    const older = sessions.find((s) => s.title === 'Older thread');
+    expect(older).toBeDefined();
+    const pinnedId = older?.id ?? '';
+    const recent = filterPaletteSessions(sessions, '', 8, [pinnedId]);
+    expect(recent[0]?.title).toBe('Older thread');
+    expect(recent.slice(1).map((s) => s.title)).toEqual([
+      'Review the CI workflow',
+      'Add stats module',
+      'Refactor the session store',
+      'Refactor the session store',
+    ]);
+    // Pinned-first happens before the limit, so a pinned older thread is kept.
+    expect(filterPaletteSessions(sessions, '', 2, [pinnedId]).map((s) => s.title)).toEqual([
+      'Older thread',
+      'Review the CI workflow',
+    ]);
+    // Without pins the original newest-first order is unchanged.
+    expect(filterPaletteSessions(sessions, '', 2).map((s) => s.title)).toEqual([
+      'Review the CI workflow',
+      'Add stats module',
+    ]);
+  });
 });
 
 describe('paletteResults + keyboard navigation', () => {
@@ -286,13 +321,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(18);
+    expect(all.commands).toHaveLength(19);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(20);
+    expect(all.entries).toHaveLength(21);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[18]?.kind).toBe('session');
+    expect(all.entries[19]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[18] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[19] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([
@@ -303,13 +338,20 @@ describe('paletteResults + keyboard navigation', () => {
       'next-session',
       'rename-session',
       'export-session',
+      'save-session-export',
       'fork-session',
       'delete-session',
     ]);
     expect(filtered.sessions.map((s) => s.id)).toEqual(['aurora-1']);
-    expect(filtered.entries).toHaveLength(10);
+    expect(filtered.entries).toHaveLength(11);
     // Commands come before recent sessions in keyboard order.
-    expect(filtered.entries[9]?.kind).toBe('session');
+    expect(filtered.entries[10]?.kind).toBe('session');
+  });
+
+  it('orders pinned recent sessions first in palette results', () => {
+    const pinned = paletteResults(commands, sessions, '', ['tc-1']);
+    expect(pinned.sessions.map((s) => s.id)).toEqual(['tc-1', 'aurora-1']);
+    expect(pinned.entries[pinned.entries.length - 2]?.kind).toBe('session');
   });
 
   it('returns an empty result set for an unmatched query (empty state)', () => {

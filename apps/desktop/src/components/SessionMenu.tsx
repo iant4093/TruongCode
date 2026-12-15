@@ -1,16 +1,33 @@
-// Quiet per-row session actions menu (T6.2): a compact fixed-position portal
-// anchored to the row's ⋯ button with Rename / Fork session / Delete session…,
-// an explicit "Current" marker for the active thread, keyboard navigation
-// (ArrowUp/Down/Home/End, Enter/Space, Esc, Tab), click-away/focus-out dismissal
-// and aria menu semantics. Rename/Fork/Delete are handled by App, which
-// restores focus to the anchor on dismiss and hands focus to the chosen action.
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+// Quiet per-row session actions menu (T6.2, extended T20): a compact
+// fixed-position portal anchored to the row's ⋯ button with grouped real
+// actions — Rename / Fork / Pin / Archive, Copy session ID / title / project
+// path, Save session JSON… (native save dialog → Rust atomic write) and Delete
+// session… with confirmation. The active thread is marked "Current"; keyboard
+// navigation (ArrowUp/Down/Home/End, Enter/Space, Esc, Tab), click-away and
+// focus-out dismissal and aria menu semantics all match the original menu.
+// App owns the handlers and restores focus to the anchor on dismiss.
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { GitFork, Pencil, Trash2 } from 'lucide-react';
+import {
+  Archive,
+  ArchiveRestore,
+  FileDown,
+  Folder,
+  GitFork,
+  Hash,
+  Pencil,
+  Pin,
+  PinOff,
+  Trash2,
+  Type,
+} from 'lucide-react';
 import type { SessionDto } from '../contract';
 import { placePopover } from '../lib/popover';
-import { SESSION_ACTION_ITEMS, type SessionActionId } from '../lib/sessionActions';
+import {
+  sessionMenuSections,
+  type SessionActionId,
+} from '../lib/sessionActions';
 import { sessionTitle } from '../lib/sessions';
 import { sessionMeta } from '../lib/view';
 
@@ -19,13 +36,28 @@ export const SESSION_MENU_ID = 'session-actions-menu';
 const ACTION_ICONS: Record<SessionActionId, typeof Pencil> = {
   rename: Pencil,
   fork: GitFork,
+  pin: Pin,
+  archive: Archive,
+  'copy-id': Hash,
+  'copy-title': Type,
+  'copy-project': Folder,
+  'save-json': FileDown,
   delete: Trash2,
 };
+
+/** State-dependent icon for the two toggle actions. */
+function actionIcon(id: SessionActionId, pinned: boolean, archived: boolean) {
+  if (id === 'pin') return pinned ? PinOff : Pin;
+  if (id === 'archive') return archived ? ArchiveRestore : Archive;
+  return ACTION_ICONS[id];
+}
 
 export function SessionMenu({
   anchor,
   session,
   isActive,
+  pinned,
+  archived,
   onClose,
   onAction,
 }: {
@@ -33,6 +65,10 @@ export function SessionMenu({
   anchor: HTMLElement;
   session: SessionDto;
   isActive: boolean;
+  /** True when the session is currently pinned (label flips to Unpin from top). */
+  pinned: boolean;
+  /** True when the session is currently archived (label flips to Unarchive session). */
+  archived: boolean;
   /** `restoreFocus` true for Esc/Tab (restore the anchor), false for click-away. */
   onClose: (restoreFocus: boolean) => void;
   onAction: (action: SessionActionId) => void;
@@ -43,6 +79,13 @@ export function SessionMenu({
   callbacks.current.onClose = onClose;
   const [position, setPosition] = useState<CSSProperties>({});
   const title = sessionTitle(session);
+  const sections = sessionMenuSections({
+    pinned,
+    archived,
+    isChild: session.parent_id !== null,
+  });
+  const flatItems = sections.flatMap((section) => section.items);
+  const indexById = new Map(flatItems.map((item, index) => [item.id, index]));
 
   useLayoutEffect(() => {
     const place = () => {
@@ -53,7 +96,7 @@ export function SessionMenu({
       const placement = placePopover(
         anchor.getBoundingClientRect(),
         { width: window.innerWidth, height: window.innerHeight },
-        { minWidth: 258, preferredWidth: 276, maxHeight: 280, estimatedHeight: 200 },
+        { minWidth: 258, preferredWidth: 280, maxHeight: 480, estimatedHeight: 390 },
       );
       setPosition({
         left: placement.left,
@@ -145,35 +188,44 @@ export function SessionMenu({
         <span className="session-menu-title-row">
           <span className="session-menu-title">{title}</span>
           {isActive && <span className="project-menu-current">Current</span>}
+          {archived && <span className="session-menu-flag">Archived</span>}
         </span>
         <span className="session-menu-meta">{sessionMeta(session)}</span>
       </div>
-      <div className="project-menu-separator" role="separator" />
-      {SESSION_ACTION_ITEMS.map((item, index) => {
-        const Icon = ACTION_ICONS[item.id];
-        return (
-          <button
-            key={item.id}
-            ref={(node) => {
-              itemRefs.current[index] = node;
-            }}
-            type="button"
-            role="menuitem"
-            className={`project-menu-item session-menu-item${item.danger ? ' is-danger' : ''}`}
-            title={item.description}
-            tabIndex={-1}
-            onClick={() => onAction(item.id)}
-          >
-            <span className="project-menu-item-icon" aria-hidden="true">
-              <Icon size={15} strokeWidth={1.7} />
-            </span>
-            <span className="project-menu-item-copy">
-              <span className="project-menu-name">{item.label}</span>
-              <span className="project-menu-path">{item.description}</span>
-            </span>
-          </button>
-        );
-      })}
+      {sections.map((section, sectionIndex) => (
+        <Fragment key={section.id}>
+          {sectionIndex > 0 && <div className="project-menu-separator" role="separator" />}
+          {section.label && (
+            <div className="project-menu-label session-menu-label" role="presentation">
+              {section.label}
+            </div>
+          )}
+          {section.items.map((item) => {
+            const Icon = actionIcon(item.id, pinned, archived);
+            const index = indexById.get(item.id) ?? 0;
+            return (
+              <button
+                key={item.id}
+                ref={(node) => {
+                  itemRefs.current[index] = node;
+                }}
+                type="button"
+                role="menuitem"
+                className={`project-menu-item session-menu-item${item.danger ? ' is-danger' : ''}`}
+                title={item.description}
+                data-session-action={item.id}
+                tabIndex={-1}
+                onClick={() => onAction(item.id)}
+              >
+                <span className="project-menu-item-icon" aria-hidden="true">
+                  <Icon size={15} strokeWidth={1.7} />
+                </span>
+                <span className="project-menu-name">{item.label}</span>
+              </button>
+            );
+          })}
+        </Fragment>
+      ))}
     </div>,
     document.body,
   );

@@ -1,0 +1,63 @@
+// Pure helpers for exporting a session to a real `.json` file (T20): the
+// default filename derived from the session title, the default path inside the
+// workspace, and the saved-toast copy. No DOM/Tauri so they stay unit-testable;
+// the actual save dialog + atomic write live in `contract.ts`/Rust.
+
+/** Longest title stem kept in a default export filename (Unicode code points). */
+export const SESSION_EXPORT_NAME_MAX_CHARS = 80;
+
+/** Windows device names cannot be used as a file name (even with an extension). */
+const WINDOWS_RESERVED_STEM = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+/**
+ * Deterministic, filesystem-safe default filename for a session export:
+ * `<sanitized-title>.json`. Path separators, control characters and characters
+ * Windows/macOS reject (`\ / : * ? " < > |`) become spaces, `..` runs are
+ * neutralized, whitespace collapses, leading/trailing dots/spaces are trimmed,
+ * the stem is capped at 80 code points and reserved device names are prefixed.
+ * Empty/unsafe titles fall back to `session.json`.
+ */
+export function sessionExportFilename(title: string): string {
+  const cleaned = title
+    .normalize('NFC')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/[\\/:*?"<>|]/g, ' ')
+    .replace(/\.{2,}/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[.\s]+|[.\s]+$/g, '');
+  const capped = Array.from(cleaned)
+    .slice(0, SESSION_EXPORT_NAME_MAX_CHARS)
+    .join('')
+    .replace(/[.\s]+$/g, '');
+  const stem = capped.length > 0 ? capped : 'session';
+  const safeStem = WINDOWS_RESERVED_STEM.test(stem) ? `session-${stem}` : stem;
+  return `${safeStem}.json`;
+}
+
+/**
+ * Default save-dialog path: the export filename inside the current workspace
+ * (so the native dialog opens in the project the thread belongs to), or just
+ * the filename when no workspace is known. Trailing separators are collapsed.
+ */
+export function defaultSessionExportPath(workspacePath: string, title: string): string {
+  const filename = sessionExportFilename(title);
+  const workspace = workspacePath.trim();
+  if (workspace.length === 0) return filename;
+  const base = workspace.replace(/[\\/]+$/, '');
+  if (base.length > 0) return `${base}/${filename}`;
+  // Root workspace (`/` or `///`): keep the leading separator so the default
+  // path stays absolute; a Windows `C:\` root keeps its drive (`C:/name.json`).
+  return `${workspace[0] === '\\' ? '\\' : '/'}${filename}`;
+}
+
+/** Final path segment for `/`- or `\`-separated paths (display in the toast). */
+export function exportPathBasename(path: string): string {
+  const parts = path.split(/[\\/]/).filter((part) => part.length > 0);
+  return parts.length > 0 ? (parts[parts.length - 1] as string) : path;
+}
+
+/** Success toast after the backend confirms the final written path. */
+export function sessionExportSavedToast(savedPath: string): string {
+  return `Session JSON saved to ${exportPathBasename(savedPath)}.`;
+}

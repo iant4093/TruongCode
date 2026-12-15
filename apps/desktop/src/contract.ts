@@ -682,12 +682,43 @@ export function workspaceRelativePath(path: string): Promise<string> {
 }
 
 /**
- * Export the active session as pretty-printed, deterministic JSON: session
- * metadata, workspace path and every stored message with its parts. No
- * `exported_at` is added, so unchanged sessions export byte-identically.
+ * Export a session as pretty-printed, deterministic JSON: session metadata,
+ * workspace path and every stored message with its parts. No `exported_at` is
+ * added, so unchanged sessions export byte-identically. Pass a workspace
+ * session id to export a non-active row; omit/`null` exports the active session.
  */
-export function exportSessionJson(): Promise<string> {
-  return invoke<string>('export_session_json');
+export function exportSessionJson(sessionId?: string): Promise<string> {
+  return invoke<string>('export_session_json', { sessionId: sessionId ?? null });
+}
+
+/**
+ * Native save dialog for a session JSON export (T20), via
+ * `tauri-plugin-dialog`'s `save` and the `dialog:allow-save` capability.
+ * Resolves to the chosen absolute file path, or `null` when the user cancels
+ * or outside Tauri (plain browser preview). Dialog/plugin failures reject so
+ * the caller can toast them (unlike the best-effort open pickers).
+ */
+export async function pickSessionExportPath(defaultPath: string): Promise<string | null> {
+  if (!isTauri()) {
+    return null;
+  }
+  const { save } = await import('@tauri-apps/plugin-dialog');
+  const selected = await save({
+    title: 'Save session JSON',
+    defaultPath,
+    filters: [{ name: 'JSON', extensions: ['json'] }],
+  });
+  return typeof selected === 'string' && selected.trim().length > 0 ? selected : null;
+}
+
+/**
+ * Atomically write a session export JSON payload (from `exportSessionJson`)
+ * to the path chosen in the native save dialog. Rust validates the absolute
+ * `.json` path/payload and resolves with the final path (`.json` appended when
+ * the picker omitted it). No generic filesystem plugin is involved.
+ */
+export function writeSessionExport(path: string, json: string): Promise<string> {
+  return invoke<string>('write_session_export', { path, json });
 }
 
 /**
@@ -762,8 +793,9 @@ export function completeSetup(args: CompleteSetupArgs): Promise<WorkspaceSnapsho
 }
 
 /**
- * Native folder picker via `tauri-plugin-dialog` (capability grants only
- * `dialog:allow-open`). Resolves to the chosen directory, or `null` when the
+ * Native folder picker via `tauri-plugin-dialog` (capabilities grant only
+ * `dialog:allow-open` + `dialog:allow-save`; T20 adds the save picker below).
+ * Resolves to the chosen directory, or `null` when the
  * user cancels or when running outside Tauri (plain browser preview) — callers
  * keep the editable path field either way.
  */

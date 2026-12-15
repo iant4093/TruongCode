@@ -13,6 +13,7 @@ import {
   Compass,
   CornerDownLeft,
   Cpu,
+  FileDown,
   FileJson,
   FolderOpen,
   Gauge,
@@ -54,6 +55,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   settings: SettingsIcon,
   'rename-session': Pencil,
   'export-session': FileJson,
+  'save-session-export': FileDown,
   'fork-session': GitFork,
   'delete-session': Trash2,
   undo: Undo2,
@@ -71,12 +73,15 @@ const optionDomId = (key: string) => `palette-option-${key.replace(/[^a-zA-Z0-9_
 export function CommandPalette({
   commands,
   sessions,
+  pinnedIds = [],
   onDismiss,
   onCommand,
   onOpenSession,
 }: {
   commands: readonly PaletteCommand[];
   sessions: readonly HomeSession[];
+  /** Pinned session ids (T20): pinned recent sessions sort first. */
+  pinnedIds?: readonly string[];
   /** Escape / click-away / close button: App restores the previous focus. */
   onDismiss: () => void;
   onCommand: (id: PaletteCommandId) => void;
@@ -98,8 +103,8 @@ export function CommandPalette({
   }, []);
 
   const results = useMemo(
-    () => paletteResults(commands, sessions, query),
-    [commands, sessions, query],
+    () => paletteResults(commands, sessions, query, pinnedIds),
+    [commands, sessions, query, pinnedIds],
   );
   const entries = results.entries;
 

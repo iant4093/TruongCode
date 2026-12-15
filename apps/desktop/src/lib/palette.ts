@@ -6,6 +6,7 @@
 
 import type { AgentMode, HomeSession } from '../contract';
 import { homeSessionProject, homeSessionTitle, sortHomeSessions } from './home';
+import { orderPinnedFirst } from './sessionState';
 import type { ShortcutHints } from './view';
 
 /** Maximum number of recent-session rows shown in the palette (per query). */
@@ -21,6 +22,7 @@ export type PaletteCommandId =
   | 'settings'
   | 'rename-session'
   | 'export-session'
+  | 'save-session-export'
   | 'fork-session'
   | 'delete-session'
   | 'undo'
@@ -139,7 +141,15 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       id: 'export-session',
       label: 'Export session JSON',
       description: 'Copy the current session metadata and transcript as JSON',
-      keywords: ['copy', 'clipboard', 'download', 'json', 'backup'],
+      keywords: ['copy', 'clipboard', 'json', 'backup'],
+      disabled: !hasSession,
+      disabledReason: noSession,
+    },
+    {
+      id: 'save-session-export',
+      label: 'Save session JSON…',
+      description: 'Save the current session as a JSON file',
+      keywords: ['file', 'disk', 'save', 'dialog', 'json', 'export', 'backup'],
       disabled: !hasSession,
       disabledReason: noSession,
     },
@@ -240,11 +250,14 @@ export function filterPaletteCommands(
  * Filter recent sessions by title or project name (trimmed, case-insensitive,
  * newest first). Empty queries return the newest `limit` sessions; matching
  * queries return up to `limit` hits. Subagent child rows are never listed.
+ * Pinned threads (T20) sort first before the limit is applied; callers filter
+ * out archived sessions before calling.
  */
 export function filterPaletteSessions(
   sessions: readonly HomeSession[],
   query: string,
   limit: number = PALETTE_SESSION_LIMIT,
+  pinned: readonly string[] = [],
 ): HomeSession[] {
   const needle = query.trim().toLowerCase();
   const sorted = sortHomeSessions(sessions.filter((session) => session.parent_id === null));
@@ -256,7 +269,7 @@ export function filterPaletteSessions(
           const project = homeSessionProject(session).toLowerCase();
           return title.includes(needle) || project.includes(needle);
         });
-  return matched.slice(0, Math.max(0, Math.trunc(limit)));
+  return orderPinnedFirst(matched, pinned).slice(0, Math.max(0, Math.trunc(limit)));
 }
 
 export type PaletteEntry =
@@ -285,9 +298,10 @@ export function paletteResults(
   commands: readonly PaletteCommand[],
   sessions: readonly HomeSession[],
   query: string,
+  pinned: readonly string[] = [],
 ): PaletteResults {
   const matchedCommands = filterPaletteCommands(commands, query);
-  const matchedSessions = filterPaletteSessions(sessions, query);
+  const matchedSessions = filterPaletteSessions(sessions, query, PALETTE_SESSION_LIMIT, pinned);
   return {
     commands: matchedCommands,
     sessions: matchedSessions,
