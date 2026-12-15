@@ -1,14 +1,21 @@
 // One transcript turn: the user's request bubble followed by the assistant's
-// response, tool strips, reasoning disclosure, compaction note, stop notices
-// and usage. Mirrors the TruongPhoto/TruongPaper chat layout conventions.
-import { useMemo } from 'react';
-import { ChevronRight, Minimize2 } from 'lucide-react';
+// response, tool strips, reasoning disclosure, a collapsed Markdown compaction
+// disclosure, response-level Copy, stop notices and usage. Mirrors the
+// TruongPhoto/TruongPaper chat layout conventions.
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, ChevronRight, Copy, Minimize2, X } from 'lucide-react';
+import { copyToClipboard } from '../lib/clipboard';
 import type { TurnView } from '../lib/ledger';
-import { turnFeed } from '../lib/ledger';
+import { turnCopyText, turnFeed } from '../lib/ledger';
 import { formatClock, formatCost, formatTokens, pluralize } from '../lib/format';
 import { MarkdownView } from './MarkdownView';
 import { NoticeBanner } from './Notice';
 import { ToolTimeline } from './ToolTimeline';
+
+/** How long the Copy action keeps its Copied / Copy failed feedback. */
+const COPY_FEEDBACK_MS = 1600;
+
+type CopyState = 'idle' | 'copied' | 'failed';
 
 function ReasoningBlock({ text }: { text: string }) {
   return (
@@ -42,6 +49,44 @@ export function TurnCard({
     turn.usage.inputTokens > 0 ||
     turn.usage.outputTokens > 0 ||
     turn.usage.costUsd > 0;
+  // Response-level copy: assistant prose only (reasoning, compaction summaries
+  // and tool output stay out). No text → the action is not rendered.
+  const copyText = turnCopyText(turn);
+  const canCopy = copyText.length > 0;
+  const [copyState, setCopyState] = useState<CopyState>('idle');
+  const copyTimer = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (copyTimer.current !== null) {
+        window.clearTimeout(copyTimer.current);
+      }
+    },
+    [],
+  );
+
+  async function handleCopy() {
+    const ok = await copyToClipboard(copyText);
+    setCopyState(ok ? 'copied' : 'failed');
+    if (copyTimer.current !== null) {
+      window.clearTimeout(copyTimer.current);
+    }
+    copyTimer.current = window.setTimeout(() => {
+      copyTimer.current = null;
+      setCopyState('idle');
+    }, COPY_FEEDBACK_MS);
+  }
+
+  const copyLabel =
+    copyState === 'copied'
+      ? 'Response copied to clipboard'
+      : copyState === 'failed'
+        ? 'Copy failed — try again'
+        : 'Copy response';
+  const copyButtonText =
+    copyState === 'copied' ? 'Copied' : copyState === 'failed' ? 'Copy failed' : 'Copy';
+  const copyTitle =
+    copyState === 'copied' ? 'Copied' : copyState === 'failed' ? 'Copy failed' : 'Copy response';
 
   return (
     <article className={`turn${streaming ? ' is-streaming' : ''}`} data-turn-id={turn.id}>
@@ -94,13 +139,26 @@ export function TurnCard({
                     item.block.kind === 'reasoning' ? (
                       <ReasoningBlock key={item.block.id} text={item.block.text} />
                     ) : item.block.kind === 'compaction' ? (
-                      <div className="compaction-block" role="note" key={item.block.id}>
-                        <div className="compaction-head">
-                          <Minimize2 size={13} aria-hidden="true" />
-                          <span>Context compacted</span>
+                      <details className="compaction-block" key={item.block.id}>
+                        <summary className="compaction-summary-row">
+                          <Minimize2 size={13} className="compaction-icon" aria-hidden="true" />
+                          <span className="compaction-label">Context compacted</span>
+                          <span className="compaction-hint compaction-hint-closed">
+                            View summary
+                          </span>
+                          <span className="compaction-hint compaction-hint-open">
+                            Hide summary
+                          </span>
+                          <ChevronRight
+                            size={13}
+                            className="compaction-chevron"
+                            aria-hidden="true"
+                          />
+                        </summary>
+                        <div className="compaction-body">
+                          <MarkdownView text={item.block.summary} />
                         </div>
-                        <p className="compaction-summary">{item.block.summary}</p>
-                      </div>
+                      </details>
                     ) : (
                       <MarkdownView key={item.block.id} text={item.block.text} />
                     )
@@ -155,6 +213,36 @@ export function TurnCard({
                 </>
               )}
             </footer>
+          )}
+
+          {canCopy && (
+            <div className="turn-copy-row">
+              <button
+                type="button"
+                className={`turn-copy-button${copyState === 'copied' ? ' is-copied' : ''}${
+                  copyState === 'failed' ? ' is-failed' : ''
+                }`}
+                onClick={() => void handleCopy()}
+                aria-label={copyLabel}
+                title={copyTitle}
+              >
+                {copyState === 'copied' ? (
+                  <Check size={13} aria-hidden="true" />
+                ) : copyState === 'failed' ? (
+                  <X size={13} aria-hidden="true" />
+                ) : (
+                  <Copy size={13} aria-hidden="true" />
+                )}
+                <span>{copyButtonText}</span>
+              </button>
+              <span className="sr-only" role="status" aria-live="polite">
+                {copyState === 'copied'
+                  ? 'Response copied to clipboard'
+                  : copyState === 'failed'
+                    ? 'Copy failed'
+                    : ''}
+              </span>
+            </div>
           )}
         </div>
       </div>

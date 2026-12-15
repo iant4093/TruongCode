@@ -198,6 +198,19 @@ export function turnFeed(turn: TurnView): TurnFeedItem[] {
 }
 
 /**
+ * Plain text copied by the response-level Copy action: the assistant's `text`
+ * blocks in order, joined with a blank line. Reasoning, compaction summaries
+ * and tool output are deliberately excluded. Turns without assistant prose
+ * produce the empty string (the Copy action is hidden).
+ */
+export function turnCopyText(turn: Pick<TurnView, 'blocks'>): string {
+  return turn.blocks
+    .filter((block): block is TextBlock => block.kind === 'text')
+    .map((block) => block.text)
+    .join('\n\n');
+}
+
+/**
  * Tool names hidden from transcript tool strips. `todowrite` updates the
  * working plan, which the inspector already renders; showing one row per todo
  * rewrite makes the transcript read like four noisy tool calls.

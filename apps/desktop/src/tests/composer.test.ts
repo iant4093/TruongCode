@@ -153,7 +153,7 @@ describe('filterCommands', () => {
     command('model', 'Switch the active model'),
   ];
 
-  it('keeps palette order for an empty query and caps at eight items', () => {
+  it('keeps palette order for an empty query and shows all nine desktop commands', () => {
     expect(filterCommands(commands, '').map((entry) => entry.name)).toEqual([
       'plan',
       'build',
@@ -163,8 +163,9 @@ describe('filterCommands', () => {
       'review',
       'init',
       'settings',
+      'model',
     ]);
-    expect(filterCommands(commands, '').length).toBe(MAX_COMPOSER_ITEMS);
+    expect(filterCommands(commands, '')).toHaveLength(9);
     const many = Array.from({ length: 14 }, (_, index) => command(`cmd${index}`, 'x'));
     expect(filterCommands(many, '')).toHaveLength(MAX_COMPOSER_ITEMS);
     expect(filterCommands(commands, '', 0)).toEqual([]);
@@ -198,7 +199,7 @@ describe('filterCommands', () => {
 describe('filterWorkspaceFiles', () => {
   it('keeps host order for an empty query and caps results', () => {
     expect(filterWorkspaceFiles(FILES, '')).toEqual(FILES.slice(0, MAX_COMPOSER_ITEMS));
-    expect(filterWorkspaceFiles(FILES, '')).toHaveLength(8);
+    expect(filterWorkspaceFiles(FILES, '')).toHaveLength(10);
     expect(filterWorkspaceFiles(FILES, '', 0)).toEqual([]);
     expect(filterWorkspaceFiles(FILES, '', 3)).toEqual(['README.md', 'crates/tui/src/tui.rs', 'crates/tui/src/main.rs']);
     expect(filterWorkspaceFiles(FILES, 'zzz')).toEqual([]);
@@ -230,7 +231,7 @@ describe('filterWorkspaceFiles', () => {
     expect(filterWorkspaceFiles(files, 'abc')).toEqual(['src/abc.rs', 'a_b_c/d.rs']);
   });
 
-  it('matches paths containing spaces and caps at eight', () => {
+  it('matches paths containing spaces and caps results at the shared limit', () => {
     const files = ['docs/my file.txt', 'src/main.rs'];
     expect(filterWorkspaceFiles(files, 'my')).toEqual(['docs/my file.txt']);
     expect(filterWorkspaceFiles(files, 'myf')).toEqual(['docs/my file.txt']);
@@ -350,6 +351,25 @@ describe('desktop command list', () => {
     expect(buildDesktopCommands({ commands: [], files: [] }).map((entry) => entry.name)).toEqual(
       commands.map((entry) => entry.name),
     );
+  });
+
+  it('keeps /model visible for the bare `/` query (all nine commands under the popup cap)', () => {
+    const commands = buildDesktopCommands(null);
+    const visible = filterCommands(commands, '');
+    expect(visible.map((entry) => entry.name)).toEqual([
+      'plan',
+      'build',
+      'compact',
+      'undo',
+      'new',
+      'review',
+      'init',
+      'settings',
+      'model',
+    ]);
+    expect(visible).toHaveLength(9);
+    expect(MAX_COMPOSER_ITEMS).toBeGreaterThanOrEqual(visible.length);
+    expect(visible[visible.length - 1]?.name).toBe('model');
   });
 
   it('prefills review and init prompts and exposes the opencode placeholder', () => {

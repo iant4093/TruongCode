@@ -62,6 +62,29 @@ export function sessionTitle(session: Pick<SessionDto, 'title'> | null | undefin
   return title && title.length > 0 ? title : 'Untitled';
 }
 
+/**
+ * Filter laid-out session rows by a title query (trimmed, case-insensitive).
+ *
+ * A top-level thread matches on its own title. A subagent child matches when
+ * either its own title or its parent's title matches, so a matching parent
+ * keeps its nested children visible ("preserve nesting"). Rows are returned in
+ * their original order with their original depth; an empty query keeps every
+ * row and a query with no title hits returns an empty list.
+ */
+export function filterSessionRows(rows: readonly SessionRow[], query: string): SessionRow[] {
+  const needle = query.trim().toLowerCase();
+  if (needle.length === 0) return [...rows];
+  const byId = new Map(rows.map((row) => [row.session.id, row]));
+  return rows.filter((row) => {
+    if (sessionTitle(row.session).toLowerCase().includes(needle)) return true;
+    if (!row.isChild || !row.session.parent_id) return false;
+    const parent = byId.get(row.session.parent_id);
+    return (
+      parent !== undefined && sessionTitle(parent.session).toLowerCase().includes(needle)
+    );
+  });
+}
+
 /** Insert or replace a session in the list, keeping newest-first order. */
 export function upsertSession(
   sessions: readonly SessionDto[],

@@ -136,6 +136,8 @@ interface AppState {
   setupReconfigure: boolean;
   draft: string;
   focusSignal: number;
+  /** Monotonic signal from Cmd/Ctrl+K: focus the sidebar session search. */
+  searchFocusSignal: number;
   /** Host slash commands + workspace files for the composer popups. */
   composerMenu: ComposerMenu | null;
   /** Monotonic signal that opens/focuses the model dropdown (`/model`). */
@@ -196,6 +198,7 @@ function initialAppState(): AppState {
     setupReconfigure: false,
     draft: '',
     focusSignal: 0,
+    searchFocusSignal: 0,
     composerMenu: null,
     modelMenuSignal: 0,
     compacting: false,
@@ -1056,9 +1059,28 @@ export function App() {
     const cur = ref.current;
     if (event.defaultPrevented || cur.phase !== 'ready') return;
     const mod = event.metaKey || event.ctrlKey;
-    if (!mod || event.shiftKey || event.altKey || event.key.toLowerCase() !== 'n') {
+    if (!mod || event.shiftKey || event.altKey) return;
+    const key = event.key.toLowerCase();
+
+    // Cmd/Ctrl+K focuses the sidebar session search (opencode-style). Guarded
+    // by the same modal/loading/update states as the other shell shortcuts.
+    if (key === 'k') {
+      if (
+        currentPermission(cur.board.permissions) !== null ||
+        cur.workspaceOpen ||
+        cur.setupReconfigure ||
+        cur.pendingSessionId !== null ||
+        cur.resyncing ||
+        isUpdateInFlight(cur.update.phase)
+      ) {
+        return;
+      }
+      event.preventDefault();
+      update((s) => ({ ...s, searchFocusSignal: s.searchFocusSignal + 1 }));
       return;
     }
+
+    if (key !== 'n') return;
     if (
       currentPermission(cur.board.permissions) !== null ||
       cur.workspaceOpen ||
@@ -1629,6 +1651,7 @@ export function App() {
           resyncing={state.resyncing}
           locked={updateBusy || state.setupReconfigure}
           appVersion={state.appVersion}
+          searchFocusSignal={state.searchFocusSignal}
           onNewSession={() => void handleNewSession()}
           onSelectSession={(sessionId) => void handleSelectSession(sessionId)}
           onOpenWorkspace={openWorkspaceDialog}

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionDto } from '../contract';
 import {
+  filterSessionRows,
   layoutSessions,
   sessionTitle,
   sortSessionsNewestFirst,
@@ -92,5 +93,95 @@ describe('session helpers', () => {
       'c',
     ]);
     expect(upsertSession([first], first)).toHaveLength(1);
+  });
+});
+
+describe('filterSessionRows (session search)', () => {
+  const parent = make('parent', { updated: 900, title: 'Refactor the auth store' });
+  const childA = make('child-a', {
+    parent: 'parent',
+    updated: 800,
+    title: 'Subagent: inspect the auth tests',
+  });
+  const childB = make('child-b', { parent: 'parent', updated: 700, title: 'Run the test suite' });
+  const other = make('other', { updated: 600, title: 'Draft release notes' });
+  const rows = layoutSessions([parent, childA, childB, other]);
+
+  it('keeps every row in layout order for an empty or whitespace-only query', () => {
+    expect(rows.map((row) => row.session.id)).toEqual([
+      'parent',
+      'child-a',
+      'child-b',
+      'other',
+    ]);
+    expect(filterSessionRows(rows, '').map((row) => row.session.id)).toEqual([
+      'parent',
+      'child-a',
+      'child-b',
+      'other',
+    ]);
+    expect(filterSessionRows(rows, '   ').map((row) => row.session.id)).toEqual([
+      'parent',
+      'child-a',
+      'child-b',
+      'other',
+    ]);
+    // Pure: a fresh array with the same row objects, never the source array.
+    expect(filterSessionRows(rows, '')).not.toBe(rows);
+    expect(filterSessionRows(rows, '')[0]).toBe(rows[0]);
+  });
+
+  it('matches titles case-insensitively after trimming the query', () => {
+    expect(filterSessionRows(rows, 'AUTH').map((row) => row.session.id)).toEqual([
+      'parent',
+      'child-a',
+      'child-b',
+    ]);
+    expect(filterSessionRows(rows, '  release NOTES  ').map((row) => row.session.id)).toEqual([
+      'other',
+    ]);
+  });
+
+  it("keeps a matching parent's nested children visible", () => {
+    expect(
+      filterSessionRows(rows, 'auth').map((row) => [row.session.id, row.isChild, row.depth]),
+    ).toEqual([
+      ['parent', false, 0],
+      ['child-a', true, 1],
+      ['child-b', true, 1],
+    ]);
+  });
+
+  it('includes a child whose own title matches even when its parent does not', () => {
+    const result = filterSessionRows(rows, 'subagent');
+    expect(result.map((row) => row.session.id)).toEqual(['child-a']);
+    expect(result[0]).toMatchObject({ isChild: true, depth: 1 });
+  });
+
+  it('keeps matching children in their nested order when the parent does not match', () => {
+    const result = filterSessionRows(rows, 'test');
+    expect(result.map((row) => row.session.id)).toEqual(['child-a', 'child-b']);
+    expect(result.every((row) => row.isChild && row.depth === 1)).toBe(true);
+  });
+
+  it('returns an empty list when no title matches', () => {
+    expect(filterSessionRows(rows, 'zzz-no-such-thread')).toEqual([]);
+    expect(filterSessionRows(rows, 'other parent title')).toEqual([]);
+  });
+
+  it('matches untitled sessions by their "Untitled" display title', () => {
+    const untitled = make('untitled', { title: '' });
+    expect(
+      filterSessionRows(layoutSessions([untitled, other]), 'untitled').map(
+        (row) => row.session.id,
+      ),
+    ).toEqual(['untitled']);
+  });
+
+  it('does not reorder or mutate the source rows', () => {
+    const before = rows.map((row) => row.session.id);
+    const result = filterSessionRows(rows, 'refactor');
+    expect(result.map((row) => row.session.id)).toEqual(['parent', 'child-a', 'child-b']);
+    expect(rows.map((row) => row.session.id)).toEqual(before);
   });
 });

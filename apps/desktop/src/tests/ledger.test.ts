@@ -13,6 +13,7 @@ import {
   toolKey,
   totalSteps,
   totalUsage,
+  turnCopyText,
   turnFeed,
   turnHasTool,
   turnStopNotice,
@@ -474,5 +475,62 @@ describe('visibleToolRows (todowrite noise)', () => {
     expect(isHiddenOnlyToolStrip(todosOnly)).toBe(true);
     expect(isHiddenOnlyToolStrip([])).toBe(false);
     expect(isHiddenOnlyToolStrip(turn.tools.filter((tool) => tool.name === 'read'))).toBe(false);
+  });
+});
+
+describe('turnCopyText (response-level Copy)', () => {
+  it('joins text blocks with a blank line and excludes reasoning, compaction and tools', () => {
+    const [turn] = buildTurnsFromMessages([
+      userMessage('u1', 'Fix the failing test'),
+      assistantMessage(MESSAGE_ID, [
+        reasoningPart('Private chain of thought.'),
+        textPart('First paragraph.'),
+        toolCallPart('call_read', 'read', { path: 'README.md' }),
+        stepMetaPart(),
+      ]),
+      toolMessage('t1', [toolResultPart('call_read', 'read', 'TOOL OUTPUT')]),
+      {
+        id: 'compact-u',
+        session_id: SESSION_ID,
+        role: 'user' as const,
+        parts: [compactionPart('EARLIER WORK SUMMARIZED')],
+        created_at: NOW + 5,
+      },
+      assistantMessage(MESSAGE_ID_2, [textPart('Second paragraph.'), stepMetaPart()]),
+    ]);
+    expect(turn.blocks.map((block) => block.kind)).toEqual([
+      'reasoning',
+      'text',
+      'compaction',
+      'text',
+    ]);
+    expect(turnCopyText(turn)).toBe('First paragraph.\n\nSecond paragraph.');
+    const copied = turnCopyText(turn);
+    expect(copied).not.toContain('Private chain of thought');
+    expect(copied).not.toContain('EARLIER WORK SUMMARIZED');
+    expect(copied).not.toContain('TOOL OUTPUT');
+  });
+
+  it('returns a single text block verbatim', () => {
+    const [turn] = buildTurnsFromMessages([
+      userMessage('u1', 'Hello'),
+      assistantMessage(MESSAGE_ID, [textPart('Line one\nLine two')]),
+    ]);
+    expect(turnCopyText(turn)).toBe('Line one\nLine two');
+  });
+
+  it('returns an empty string when the turn has no text blocks', () => {
+    const [turn] = buildTurnsFromMessages([
+      userMessage('u1', 'Read the README'),
+      assistantMessage(MESSAGE_ID, [
+        reasoningPart('Thinking.'),
+        toolCallPart('call_read', 'read', { path: 'README.md' }),
+        stepMetaPart(),
+      ]),
+      toolMessage('t1', [toolResultPart('call_read', 'read', 'README')]),
+    ]);
+    expect(turn.blocks.some((block) => block.kind === 'text')).toBe(false);
+    expect(turnCopyText(turn)).toBe('');
+    expect(turnCopyText({ blocks: [] })).toBe('');
   });
 });

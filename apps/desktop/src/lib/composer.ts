@@ -6,8 +6,12 @@
 
 import type { ComposerCommand, ComposerMenu } from '../contract';
 
-/** Maximum number of rows rendered in one composer popup. */
-export const MAX_COMPOSER_ITEMS = 8;
+/**
+ * Maximum number of rows rendered in one composer popup. The nine built-in
+ * desktop slash commands (ending with `/model`) plus one custom command fit
+ * without scrolling; larger sets scroll inside the popup.
+ */
+export const MAX_COMPOSER_ITEMS = 10;
 
 /** Placeholder for the workbench composer, matching opencode's prompt. */
 export const COMPOSER_PLACEHOLDER = 'Ask anything, / for commands, @ for context…';
