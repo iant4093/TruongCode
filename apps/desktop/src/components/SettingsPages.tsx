@@ -62,6 +62,22 @@ import {
 } from '../lib/sounds';
 import { THEME_PRESETS } from '../lib/themes';
 import {
+  TERMINAL_FONT_SIZE_DEFAULT,
+  TERMINAL_FONT_SIZE_MAX,
+  TERMINAL_FONT_SIZE_MIN,
+  TERMINAL_FONT_SIZE_NOTE,
+  TERMINAL_FONT_SIZE_OPTIONS,
+  TERMINAL_SHELL_NOTE,
+  clampTerminalFontSize,
+  defaultShellSummary,
+  normalizeTerminalShell,
+  stepTerminalFontSize,
+  terminalFontSizeLabel,
+  terminalShellFallbackNote,
+  terminalShellOptionLabel,
+} from '../lib/terminalSettings';
+import { useTerminalShells } from '../lib/useTerminalShells';
+import {
   filterSetupProviders,
   groupModelsByProvider,
   providerKeySourceLabel,
@@ -148,6 +164,190 @@ function EndpointRetry({
 // ---------------------------------------------------------------------------
 // Preferences
 // ---------------------------------------------------------------------------
+
+/**
+ * T96 — Preferences → Terminal: curated shell choice (loaded from the host,
+ * unavailable options disabled, stale preferences fall back to Default for new
+ * tabs) and a live 11–20 px terminal font-size control with preview + reset.
+ * Both controls save immediately through the shared preferences handler.
+ */
+function TerminalPreferencesCard({
+  preferences,
+  onChangePreferences,
+}: {
+  preferences: UiPreferences;
+  onChangePreferences: (patch: Partial<UiPreferences>) => void;
+}) {
+  const { shells, loading, error, retry } = useTerminalShells();
+  const shell = normalizeTerminalShell(preferences.terminalShell);
+  const fontSize = clampTerminalFontSize(preferences.terminalFontSize);
+  const loaded = shells !== null;
+  const known = loaded && shells.some((row) => row.id === shell);
+  const options = loaded
+    ? known
+      ? shells
+      : [
+          ...shells,
+          {
+            id: shell,
+            label: shell,
+            available: false,
+            path: null,
+          },
+        ]
+    : [];
+  const fallbackNote = terminalShellFallbackNote(shell, shells);
+  const summary = loaded && error === null ? defaultShellSummary(shells) : null;
+  const selectDisabled = loading || error !== null || !loaded;
+  const setShell = (value: string) =>
+    onChangePreferences({ terminalShell: normalizeTerminalShell(value) });
+  const setFont = (value: number) =>
+    onChangePreferences({ terminalFontSize: clampTerminalFontSize(value) });
+
+  return (
+    <div
+      className="card settings-pref-card"
+      role="group"
+      aria-label="Terminal preferences"
+      data-testid="settings-terminal-card"
+    >
+      <Row title="Terminal shell" description={TERMINAL_SHELL_NOTE}>
+        <div className="terminal-shell-control">
+          {loading && (
+            <span
+              className="terminal-shell-loading"
+              role="status"
+              data-testid="terminal-shells-loading"
+            >
+              <Spinner size={12} />
+              Loading shells…
+            </span>
+          )}
+          <select
+            className="settings-select terminal-shell-select"
+            aria-label="Terminal shell"
+            data-testid="terminal-shell-select"
+            value={shell}
+            disabled={selectDisabled}
+            aria-busy={loading || undefined}
+            onChange={(event) => setShell(event.target.value)}
+          >
+            {!loaded && (
+              <option value={shell}>
+                {loading ? 'Loading shells…' : 'Shell list unavailable'}
+              </option>
+            )}
+            {options.map((row) => (
+              <option key={row.id} value={row.id} disabled={!row.available}>
+                {terminalShellOptionLabel(row)}
+              </option>
+            ))}
+          </select>
+        </div>
+      </Row>
+      <div className="settings-terminal-detail" data-testid="terminal-shell-detail">
+        {error !== null && (
+          <div
+            className="error-banner settings-error-row"
+            role="alert"
+            data-testid="terminal-shells-error"
+          >
+            <span>{error}</span>
+            <button
+              type="button"
+              className="button button-quiet settings-retry"
+              data-testid="terminal-shells-retry"
+              onClick={retry}
+            >
+              <RefreshCw size={13} aria-hidden="true" />
+              Retry
+            </button>
+          </div>
+        )}
+        {error === null && summary !== null && (
+          <p
+            className="muted settings-terminal-detail-copy"
+            data-testid="terminal-shell-default"
+          >
+            {summary}
+          </p>
+        )}
+        {error === null && fallbackNote !== null && (
+          <p
+            className="muted settings-terminal-detail-copy terminal-shell-fallback"
+            data-testid="terminal-shell-fallback-note"
+          >
+            {fallbackNote}
+          </p>
+        )}
+      </div>
+      <Row title="Terminal font size" description={TERMINAL_FONT_SIZE_NOTE}>
+        <div
+          className="terminal-font-control"
+          role="group"
+          aria-label="Terminal font size"
+        >
+          <button
+            type="button"
+            className="button terminal-font-step"
+            aria-label="Decrease terminal font size"
+            data-testid="terminal-font-decrease"
+            disabled={fontSize <= TERMINAL_FONT_SIZE_MIN}
+            onClick={() => setFont(stepTerminalFontSize(fontSize, -1))}
+          >
+            A−
+          </button>
+          <select
+            className="settings-select terminal-font-select"
+            aria-label="Terminal font size"
+            data-testid="terminal-font-select"
+            value={String(fontSize)}
+            onChange={(event) => setFont(Number(event.target.value))}
+          >
+            {TERMINAL_FONT_SIZE_OPTIONS.map((option) => (
+              <option key={option} value={option}>
+                {option} px
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="button terminal-font-step"
+            aria-label="Increase terminal font size"
+            data-testid="terminal-font-increase"
+            disabled={fontSize >= TERMINAL_FONT_SIZE_MAX}
+            onClick={() => setFont(stepTerminalFontSize(fontSize, 1))}
+          >
+            A+
+          </button>
+        </div>
+      </Row>
+      <div className="settings-terminal-preview-row">
+        <span
+          className="terminal-font-preview"
+          data-testid="terminal-font-preview"
+          aria-hidden="true"
+          style={{ fontSize: `${fontSize}px` }}
+        >
+          Aa
+        </span>
+        <span className="muted settings-terminal-preview-copy">
+          Sample size · {terminalFontSizeLabel(fontSize)}
+        </span>
+        <button
+          type="button"
+          className="button button-quiet terminal-font-reset"
+          aria-label="Reset terminal font size"
+          data-testid="terminal-font-reset"
+          disabled={fontSize === TERMINAL_FONT_SIZE_DEFAULT}
+          onClick={() => setFont(TERMINAL_FONT_SIZE_DEFAULT)}
+        >
+          Reset
+        </button>
+      </div>
+    </div>
+  );
+}
 
 export function PreferencesPanel({
   phase,
@@ -309,6 +509,12 @@ export function PreferencesPanel({
           </div>
         )}
       </div>
+
+      <SectionTitle>Terminal</SectionTitle>
+      <TerminalPreferencesCard
+        preferences={preferences}
+        onChangePreferences={onChangePreferences}
+      />
 
       <SectionTitle>Workspace</SectionTitle>
       <div className="card">

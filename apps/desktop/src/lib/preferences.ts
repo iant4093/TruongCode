@@ -4,7 +4,8 @@
 // spellcheck, the default auto-accept fallback for chats, colour scheme
 // (Dark / Light / System), UI zoom (90–120%), reduce motion (System/On/Off),
 // UI & code font
-// stacks, desktop notification toggles (Agent/Permissions/Questions/Errors),
+// stacks, terminal shell + font size (T96), desktop notification toggles
+// (Agent/Permissions/Questions/Errors),
 // in-app sound toggles (Agent/Permissions/Questions/Errors/Interface), the
 // question submit key (Enter / Mod+Enter, T69), sound pack + master volume
 // (T40), theme preset (T40), hidden model ids and the model picker's
@@ -34,6 +35,15 @@ import {
   normalizeSoundPack,
   type SoundPackId,
 } from './sounds';
+import {
+  DEFAULT_TERMINAL_SHELL,
+  TERMINAL_FONT_SIZE_DEFAULT,
+  normalizeTerminalFontSize,
+  normalizeTerminalShell,
+  type TerminalShellId,
+} from './terminalSettings';
+
+export type { TerminalShellId } from './terminalSettings';
 
 export type ColorSchemePref = 'dark' | 'light' | 'system';
 export type ReduceMotionPref = 'system' | 'on' | 'off';
@@ -88,6 +98,10 @@ export interface UiPreferences {
   uiFont: UiFontId;
   /** Code font stack (System Mono/Menlo/SF Mono/Consolas/Courier New). */
   codeFont: CodeFontId;
+  /** T96: curated shell for new terminal tabs (`default` = `$SHELL`; open tabs keep theirs). */
+  terminalShell: TerminalShellId;
+  /** T96: xterm font size in px (11–20; applied live to open terminals). */
+  terminalFontSize: number;
   /** Desktop notification toggles — only fire while the app is unfocused/hidden. */
   notifyAgent: boolean;
   notifyPermissions: boolean;
@@ -136,6 +150,8 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   reduceMotion: 'system',
   uiFont: 'system',
   codeFont: 'system',
+  terminalShell: DEFAULT_TERMINAL_SHELL,
+  terminalFontSize: TERMINAL_FONT_SIZE_DEFAULT,
   notifyAgent: true,
   notifyPermissions: true,
   notifyQuestions: true,
@@ -327,6 +343,9 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
         : DEFAULT_PREFERENCES.reduceMotion,
     uiFont: uiFontOk ? (raw.uiFont as UiFontId) : DEFAULT_PREFERENCES.uiFont,
     codeFont: codeFontOk ? (raw.codeFont as CodeFontId) : DEFAULT_PREFERENCES.codeFont,
+    // T96: unknown shells fall back to Default ($SHELL); font sizes clamp to 11–20.
+    terminalShell: normalizeTerminalShell(raw.terminalShell),
+    terminalFontSize: normalizeTerminalFontSize(raw.terminalFontSize),
     notifyAgent: boolOr(raw.notifyAgent, DEFAULT_PREFERENCES.notifyAgent),
     notifyPermissions: boolOr(raw.notifyPermissions, DEFAULT_PREFERENCES.notifyPermissions),
     notifyQuestions: boolOr(raw.notifyQuestions, DEFAULT_PREFERENCES.notifyQuestions),

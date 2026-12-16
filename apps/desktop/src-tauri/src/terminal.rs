@@ -7,16 +7,25 @@
 //! frontend where xterm.js renders them. Input, window-size changes and
 //! process lifecycle all cross the PTY.
 //!
+//! T96 adds a curated shell choice: `terminal_open` accepts an optional
+//! `shell` id (`default`, `zsh`, `bash`, `sh`; `pwsh`/`powershell`/`cmd` on
+//! Windows) and `list_terminal_shells` reports which curated names resolve on
+//! `PATH`. Arbitrary command strings or paths are never accepted — anything
+//! outside the allowlist is rejected with `invalid shell` before a PTY or
+//! process exists, and named shells keep the same `-l` login/interactive
+//! semantics as the default shell.
+//!
 //! # Wire contract
 //!
 //! Commands (all async, so the webview never blocks on a slow PTY write):
 //!
-//! * `terminal_open(cwd?, cols, rows) -> TerminalInfo`
+//! * `terminal_open(cwd?, cols, rows, shell?) -> TerminalInfo`
 //! * `terminal_write(id, data)`
 //! * `terminal_resize(id, cols, rows)`
 //! * `terminal_list() -> TerminalInfo[]`
 //! * `terminal_close(id) -> bool`
 //! * `terminal_close_all() -> usize`
+//! * `list_terminal_shells() -> TerminalShellInfo[]`
 //!
 //! Events (emitted from owned OS threads, never the UI thread):
 //!
@@ -46,6 +55,7 @@
 
 #[cfg(unix)]
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -103,6 +113,75 @@ pub struct TerminalInfo {
     pub cwd: String,
     /// Shell display name (`zsh`, `bash`, `pwsh`, …).
     pub shell: String,
+}
+
+/// Shell id that resolves the default login shell (`$SHELL` on Unix,
+/// `pwsh → powershell → cmd` on Windows).
+pub const DEFAULT_SHELL_ID: &str = "default";
+/// Curated shell ids accepted by `terminal_open` in addition to `default`.
+#[cfg(unix)]
+pub const CURATED_SHELL_IDS: &[&str] = &["zsh", "bash", "sh"];
+/// Curated shell ids accepted by `terminal_open` in addition to `default`.
+#[cfg(windows)]
+pub const CURATED_SHELL_IDS: &[&str] = &["pwsh", "powershell", "cmd"];
+/// Every shell id accepted by `terminal_open` (`default` + curated names).
+#[cfg(unix)]
+pub const ALLOWED_SHELL_IDS: &[&str] = &["default", "zsh", "bash", "sh"];
+/// Every shell id accepted by `terminal_open` (`default` + curated names).
+#[cfg(windows)]
+pub const ALLOWED_SHELL_IDS: &[&str] = &["default", "pwsh", "powershell", "cmd"];
+
+/// Longest path/label fragment echoed in shell discovery payloads.
+const SHELL_DISPLAY_MAX_CHARS: usize = 200;
+
+/// One selectable terminal shell reported by `list_terminal_shells`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalShellInfo {
+    /// Stable id passed to `terminal_open` (`default`, `zsh`, `bash`, `sh`, …).
+    pub id: String,
+    /// Display-safe label (`Default ($SHELL: /bin/zsh)`, `zsh`, …).
+    pub label: String,
+    /// True when the shell resolves to an executable that can be spawned.
+    pub available: bool,
+    /// Resolved executable path (display-safe), when one was found.
+    pub path: Option<String>,
+}
+
+/// Process environment snapshot used to resolve terminal shells.
+///
+/// Captured once per call so discovery and spawning agree; injectable in tests
+/// without mutating the process environment (no `set_var` races).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShellEnvironment {
+    /// `$SHELL` — Unix login shell preference.
+    pub shell: Option<OsString>,
+    /// `$PATH` searched for the curated shell names.
+    pub path: Option<OsString>,
+    /// `$COMSPEC` — last-resort Windows command interpreter.
+    #[cfg(windows)]
+    pub comspec: Option<OsString>,
+}
+
+impl ShellEnvironment {
+    /// Snapshot the live process environment.
+    pub fn from_process() -> Self {
+        Self {
+            shell: std::env::var_os("SHELL"),
+            path: std::env::var_os("PATH"),
+            #[cfg(windows)]
+            comspec: std::env::var_os("COMSPEC"),
+        }
+    }
+
+    /// Explicit `$SHELL` / `$PATH` for tests and embedders.
+    pub fn new(shell: Option<&str>, path: Option<&str>) -> Self {
+        Self {
+            shell: shell.map(OsString::from),
+            path: path.map(OsString::from),
+            #[cfg(windows)]
+            comspec: None,
+        }
+    }
 }
 
 /// Payload of the `tc://terminal-output` event.
@@ -301,14 +380,54 @@ impl TerminalManager {
         }
     }
 
-    /// Open a new PTY-backed shell in `cwd`.
+    /// Open a new PTY-backed shell in `cwd` using the default shell.
     ///
     /// Returns the public [`TerminalInfo`] once the shell has been spawned and
     /// its reader thread started. Output/exit events flow through the sink.
     pub fn open(&self, cwd: &Path, cols: u16, rows: u16) -> Result<TerminalInfo, String> {
+        self.open_with_shell_in(cwd, cols, rows, None, &ShellEnvironment::from_process())
+    }
+
+    /// Open a new PTY-backed shell in `cwd`, optionally choosing a curated
+    /// shell id (`default`, `zsh`, `bash`, `sh`; Windows: `pwsh`, `powershell`,
+    /// `cmd`).
+    ///
+    /// `None` and `"default"` preserve the T28 `$SHELL` resolution. Unknown
+    /// ids are rejected with `invalid shell` before any PTY is opened; curated
+    /// shells that are not installed return a clean "not available" error.
+    pub fn open_with_shell(
+        &self,
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+        shell: Option<&str>,
+    ) -> Result<TerminalInfo, String> {
+        self.open_with_shell_in(cwd, cols, rows, shell, &ShellEnvironment::from_process())
+    }
+
+    /// [`Self::open_with_shell`] with an explicit environment snapshot (tests
+    /// and embedders; avoids process-global `set_var`).
+    pub fn open_with_shell_in(
+        &self,
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+        shell: Option<&str>,
+        env: &ShellEnvironment,
+    ) -> Result<TerminalInfo, String> {
+        let launch = resolve_shell_choice(shell, self.options.shell.as_ref(), env)?;
+        self.open_with_launch(cwd, cols, rows, launch)
+    }
+
+    fn open_with_launch(
+        &self,
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+        launch: ShellLaunch,
+    ) -> Result<TerminalInfo, String> {
         let cwd = canonicalize_terminal_cwd(cwd)?;
         let (cols, rows) = clamp_size(cols, rows, &self.options.limits);
-        let launch = resolve_shell(self.options.shell.as_ref());
         let size = PtySize {
             rows,
             cols,
@@ -621,42 +740,135 @@ pub fn encode_base64(bytes: &[u8]) -> String {
 // Shell resolution and environment hygiene
 // ---------------------------------------------------------------------------
 
-/// Resolve the shell program + arguments to spawn.
-fn resolve_shell(override_launch: Option<&ShellLaunch>) -> ShellLaunch {
-    if let Some(launch) = override_launch {
-        return launch.clone();
+/// All shell ids accepted by `terminal_open` (`default` + curated names).
+pub fn allowed_shell_ids() -> &'static [&'static str] {
+    ALLOWED_SHELL_IDS
+}
+
+/// Clean error for anything outside the curated allowlist.
+///
+/// The rejected value is never echoed (it is untrusted input and may contain
+/// control characters or look like a command line).
+fn invalid_shell_error() -> String {
+    format!(
+        "invalid shell: expected one of {}",
+        ALLOWED_SHELL_IDS.join(", ")
+    )
+}
+
+/// Clean error for a curated shell that is not installed / not on `PATH`.
+fn unavailable_shell_error(name: &str) -> String {
+    format!("terminal shell `{name}` is not available (not found on PATH)")
+}
+
+/// Strip control/bidi characters and collapse whitespace for display.
+fn sanitize_display_text(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let is_bidi = matches!(
+            ch,
+            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        );
+        if is_bidi {
+            continue;
+        }
+        if ch.is_control() {
+            if ch.is_whitespace() {
+                cleaned.push(' ');
+            }
+            continue;
+        }
+        cleaned.push(ch);
     }
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Sanitize + bound a display fragment (`label` / `path`) for shell payloads.
+pub fn sanitize_shell_text(raw: &str, max_chars: usize) -> String {
+    let cleaned = sanitize_display_text(raw);
+    if cleaned.chars().count() <= max_chars {
+        return cleaned;
+    }
+    let mut out: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn display_path(path: &Path) -> String {
+    sanitize_shell_text(&path.to_string_lossy(), SHELL_DISPLAY_MAX_CHARS)
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(metadata) => metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// Look up a curated shell name on `PATH`.
+///
+/// Only the fixed allowlist names are accepted (no separators, `..`, flags or
+/// spaces), and only absolute `PATH` directories are searched so a
+/// workspace-relative `PATH=.` entry can never inject a shell binary. Returns
+/// the first executable regular file.
+fn find_shell_on_path(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    if !CURATED_SHELL_IDS.contains(&name) {
+        return None;
+    }
+    let path_env = path_env?;
+    for directory in std::env::split_paths(path_env) {
+        if !directory.is_absolute() {
+            continue;
+        }
+        let candidates = vec![directory.join(name)];
+        #[cfg(windows)]
+        let candidates = {
+            let mut candidates = candidates;
+            candidates.push(directory.join(format!("{name}.exe")));
+            candidates
+        };
+        for candidate in candidates {
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the default login shell using an explicit environment snapshot.
+fn resolve_default_shell(env: &ShellEnvironment) -> ShellLaunch {
     #[cfg(unix)]
     {
-        resolve_unix_shell()
+        resolve_unix_shell_with(env)
     }
     #[cfg(windows)]
     {
-        resolve_windows_shell()
+        resolve_windows_shell_with(env)
     }
 }
 
 #[cfg(unix)]
-fn resolve_unix_shell() -> ShellLaunch {
-    use std::os::unix::fs::PermissionsExt;
-
-    fn is_executable(path: &Path) -> bool {
-        match std::fs::metadata(path) {
-            Ok(metadata) => metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
-            Err(_) => false,
-        }
-    }
-
-    let from_env = std::env::var_os("SHELL")
+fn resolve_unix_shell_with(env: &ShellEnvironment) -> ShellLaunch {
+    let from_env = env
+        .shell
+        .as_deref()
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .filter(|path| is_executable(path));
+        .filter(|path| is_executable_file(path));
     let program = from_env
         .or_else(|| {
             ["/bin/zsh", "/bin/bash", "/bin/sh"]
                 .into_iter()
                 .map(PathBuf::from)
-                .find(|path| is_executable(path))
+                .find(|path| is_executable_file(path))
         })
         .unwrap_or_else(|| PathBuf::from("sh"));
     let name = program
@@ -673,37 +885,24 @@ fn resolve_unix_shell() -> ShellLaunch {
 }
 
 #[cfg(windows)]
-fn resolve_windows_shell() -> ShellLaunch {
-    fn on_path(program: &str) -> Option<PathBuf> {
-        let path = std::env::var_os("PATH")?;
-        for directory in std::env::split_paths(&path) {
-            for candidate in [
-                directory.join(program),
-                directory.join(format!("{program}.exe")),
-            ] {
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-        None
-    }
-
-    if let Some(program) = on_path("pwsh") {
+fn resolve_windows_shell_with(env: &ShellEnvironment) -> ShellLaunch {
+    if let Some(program) = find_shell_on_path("pwsh", env.path.as_deref()) {
         return ShellLaunch {
             program,
             args: vec!["-NoLogo".to_owned()],
             name: "pwsh".to_owned(),
         };
     }
-    if let Some(program) = on_path("powershell") {
+    if let Some(program) = find_shell_on_path("powershell", env.path.as_deref()) {
         return ShellLaunch {
             program,
             args: vec!["-NoLogo".to_owned()],
             name: "powershell".to_owned(),
         };
     }
-    let program = std::env::var_os("COMSPEC")
+    let program = env
+        .comspec
+        .clone()
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("cmd.exe"));
@@ -712,6 +911,136 @@ fn resolve_windows_shell() -> ShellLaunch {
         args: Vec::new(),
         name: "cmd".to_owned(),
     }
+}
+
+/// Resolve a curated shell id (`zsh`, `bash`, `sh`, …) on `PATH`.
+#[cfg(unix)]
+fn curated_shell_launch(name: &str, env: &ShellEnvironment) -> Result<ShellLaunch, String> {
+    let program = find_shell_on_path(name, env.path.as_deref())
+        .ok_or_else(|| unavailable_shell_error(name))?;
+    Ok(ShellLaunch {
+        program,
+        // Same login/interactive semantics as the default Unix shell.
+        args: vec!["-l".to_owned()],
+        name: name.to_owned(),
+    })
+}
+
+/// Resolve a curated Windows shell id (`pwsh`, `powershell`, `cmd`) on `PATH`.
+#[cfg(windows)]
+fn curated_shell_launch(name: &str, env: &ShellEnvironment) -> Result<ShellLaunch, String> {
+    let program = find_shell_on_path(name, env.path.as_deref())
+        .ok_or_else(|| unavailable_shell_error(name))?;
+    let args = match name {
+        "pwsh" | "powershell" => vec!["-NoLogo".to_owned()],
+        "cmd" => Vec::new(),
+        _ => return Err(invalid_shell_error()),
+    };
+    Ok(ShellLaunch {
+        program,
+        args,
+        name: name.to_owned(),
+    })
+}
+
+fn default_shell_launch(
+    override_launch: Option<&ShellLaunch>,
+    env: &ShellEnvironment,
+) -> ShellLaunch {
+    override_launch
+        .cloned()
+        .unwrap_or_else(|| resolve_default_shell(env))
+}
+
+/// Resolve the shell to spawn for a `terminal_open` request.
+///
+/// * `None` / `"default"` → the T28 default resolution (or a pinned test
+///   override), unchanged.
+/// * a curated id → resolved by name on `PATH`; anything else is rejected with
+///   `invalid shell` before a PTY or process is created.
+fn resolve_shell_choice(
+    requested: Option<&str>,
+    override_launch: Option<&ShellLaunch>,
+    env: &ShellEnvironment,
+) -> Result<ShellLaunch, String> {
+    let Some(id) = requested else {
+        return Ok(default_shell_launch(override_launch, env));
+    };
+    if id == DEFAULT_SHELL_ID {
+        return Ok(default_shell_launch(override_launch, env));
+    }
+    if !ALLOWED_SHELL_IDS.contains(&id) {
+        return Err(invalid_shell_error());
+    }
+    curated_shell_launch(id, env)
+}
+
+/// Resolve the default shell's label, availability and resolved path.
+fn default_shell_info(
+    launch: &ShellLaunch,
+    env: &ShellEnvironment,
+) -> (String, bool, Option<String>) {
+    let resolved = if launch.program.is_absolute() {
+        is_executable_file(&launch.program).then(|| launch.program.clone())
+    } else {
+        launch
+            .program
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| find_shell_on_path(name, env.path.as_deref()))
+    };
+    let Some(resolved_path) = resolved else {
+        return ("Default (not found)".to_owned(), false, None);
+    };
+    let shown_path = display_path(&resolved_path);
+    #[cfg(unix)]
+    let from_env = env
+        .shell
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty() && is_executable_file(path))
+        .map(|path| path == launch.program)
+        .unwrap_or(false);
+    #[cfg(windows)]
+    let from_env = false;
+    let label = if from_env {
+        format!("Default ($SHELL: {shown_path})")
+    } else {
+        format!(
+            "Default ({}: {shown_path})",
+            sanitize_shell_text(&launch.name, 40)
+        )
+    };
+    (label, true, Some(shown_path))
+}
+
+/// Discover the selectable terminal shells for the current process.
+///
+/// Always returns exactly `default` followed by the curated names in fixed
+/// order; never arbitrary shells and never raw user input. `available` is
+/// determined by resolving an executable on `PATH` / `$SHELL`; labels and
+/// paths are control-character-stripped and length-bounded.
+pub fn discover_terminal_shells(env: &ShellEnvironment) -> Vec<TerminalShellInfo> {
+    let default_launch = resolve_default_shell(env);
+    let (default_label, default_available, default_path) = default_shell_info(&default_launch, env);
+    let mut shells = Vec::with_capacity(ALLOWED_SHELL_IDS.len());
+    shells.push(TerminalShellInfo {
+        id: DEFAULT_SHELL_ID.to_owned(),
+        label: default_label,
+        available: default_available,
+        path: default_path,
+    });
+    for id in CURATED_SHELL_IDS {
+        let resolved = find_shell_on_path(id, env.path.as_deref());
+        let available = resolved.is_some();
+        shells.push(TerminalShellInfo {
+            id: (*id).to_owned(),
+            label: (*id).to_owned(),
+            available,
+            path: resolved.as_deref().filter(|_| available).map(display_path),
+        });
+    }
+    shells
 }
 
 /// Build the shell invocation: cwd, terminal environment, scrubbed keys.
@@ -1162,6 +1491,12 @@ fn kill_group(_process_group: Option<ProcessGroup>) {}
 // ---------------------------------------------------------------------------
 
 /// Open a new terminal in the active workspace (`cwd` must stay inside it).
+///
+/// `shell` is optional and backward compatible: omitted/`null`/`"default"`
+/// keep the `$SHELL` login shell. Curated ids (`zsh`, `bash`, `sh`; Windows:
+/// `pwsh`, `powershell`, `cmd`) are validated server-side and resolved on
+/// `PATH`; anything else returns `invalid shell` before a PTY or process is
+/// created.
 #[tauri::command]
 pub async fn terminal_open(
     runtime: State<'_, Arc<AppRuntime>>,
@@ -1169,11 +1504,19 @@ pub async fn terminal_open(
     cwd: Option<String>,
     cols: u16,
     rows: u16,
+    shell: Option<String>,
 ) -> Result<TerminalInfo, String> {
     let workspace = runtime.workspace_root().await?;
     let target = resolve_terminal_cwd(&workspace, cwd.as_deref())?;
     let manager = Arc::clone(terminals.inner());
-    manager.open(&target, cols, rows)
+    manager.open_with_shell(&target, cols, rows, shell.as_deref())
+}
+
+/// List the selectable terminal shells (`default` + curated names) with
+/// resolved availability and sanitized labels/paths.
+#[tauri::command]
+pub async fn list_terminal_shells() -> Result<Vec<TerminalShellInfo>, String> {
+    Ok(discover_terminal_shells(&ShellEnvironment::from_process()))
 }
 
 /// Send input to a terminal.

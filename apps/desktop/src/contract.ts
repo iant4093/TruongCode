@@ -2959,16 +2959,46 @@ export interface TerminalExitEvent {
 }
 
 /**
+ * T96: one selectable terminal shell returned by `list_terminal_shells`.
+ *
+ * `id` is a curated allowlist value (`default`, `zsh`, `bash`, `sh`, and
+ * `pwsh`/`powershell`/`cmd` on Windows); the host never returns arbitrary
+ * shells. `available` is true when the id resolves to an executable; `path`
+ * is the sanitized resolved executable path (hidden for unavailable rows).
+ */
+export interface TerminalShellInfo {
+  id: string;
+  /** Display-safe label (`Default ($SHELL: /bin/zsh)`, `zsh`, …). */
+  label: string;
+  available: boolean;
+  path: string | null;
+}
+
+/**
+ * T96: list the curated terminal shells with resolved availability. The host
+ * resolves names on `PATH` and validates `$SHELL`; labels/paths are sanitized.
+ */
+export function listTerminalShells(): Promise<TerminalShellInfo[]> {
+  return invoke<TerminalShellInfo[]>('list_terminal_shells');
+}
+
+/**
  * Open a new PTY-backed shell in the active workspace (or in `cwd` when it
  * canonicalizes to a directory inside that workspace). Sizes are clamped by
  * the host (cols 2–500, rows 1–300); at most 8 sessions may be live.
+ *
+ * T96: `shell` is an optional curated shell id (`default`/`zsh`/`bash`/`sh`;
+ * Windows: `pwsh`/`powershell`/`cmd`). `null`/omitted keeps the host's
+ * `$SHELL` default. Unknown ids are rejected by the host with `invalid shell`
+ * before any PTY is created; open terminals are unaffected.
  */
 export function openTerminal(
   cols: number,
   rows: number,
   cwd: string | null = null,
+  shell: string | null = null,
 ): Promise<TerminalInfo> {
-  return invoke<TerminalInfo>('terminal_open', { cwd, cols, rows });
+  return invoke<TerminalInfo>('terminal_open', { cwd, cols, rows, shell });
 }
 
 /** Send raw input (keystrokes, paste data) to a terminal's PTY. */

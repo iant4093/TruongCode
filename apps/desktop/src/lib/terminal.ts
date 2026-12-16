@@ -17,8 +17,6 @@ export const TERMINAL_DEFAULT_HEIGHT = 260;
 export const TERMINAL_MAX_VIEWPORT_RATIO = 0.6;
 /** xterm scrollback (lines) — modest so long sessions stay light. */
 export const TERMINAL_SCROLLBACK = 5000;
-/** xterm font size in px. */
-export const TERMINAL_FONT_SIZE = 12.5;
 /** Maximum terminal tabs — mirrors the backend session limit (8). */
 export const TERMINAL_MAX_TABS = 8;
 

@@ -21,6 +21,12 @@
 // the composer's shared quote cards (App `handleAddQuote`), clears the xterm
 // selection, and hands focus to the composer; existing Copy/Paste/menu/keyboard
 // ownership is unchanged.
+// T96: the panel receives the terminal shell + font-size preferences. The
+// chosen shell is used for new tabs only (open tabs keep their running shell;
+// restarting an exited tab starts a fresh shell with the current preference).
+// Font-size changes apply live to every mounted xterm (`options.fontSize` →
+// `fit()` → xterm `onResize` → `terminal_resize`), preserving the scroll
+// position of scrolled-up views where possible.
 
 import {
   memo,
@@ -28,6 +34,7 @@ import {
   useEffect,
   useRef,
   useState,
+  type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
@@ -67,8 +74,15 @@ import { QUOTE_COPY, terminalQuoteDraft, type QuoteDraft } from '../lib/messageQ
 import { openExternalUrl } from '../lib/tauri';
 import { currentResolvedScheme, currentThemePreset, terminalThemeFor } from '../lib/themes';
 import {
+  TERMINAL_FONT_SIZE_DEFAULT,
+  clampTerminalFontSize,
+  effectiveTerminalShell,
+  normalizeTerminalShell,
+  type TerminalShellId,
+} from '../lib/terminalSettings';
+import { useTerminalShells } from '../lib/useTerminalShells';
+import {
   TERMINAL_DEFAULT_HEIGHT,
-  TERMINAL_FONT_SIZE,
   TERMINAL_MAX_TABS,
   TERMINAL_SCROLLBACK,
   applyTerminalExit,
@@ -107,6 +121,10 @@ export interface TerminalPanelProps {
   toggleChords?: readonly string[];
   /** Hide the panel without closing its shells (X / Hide button). */
   onClosePanel: () => void;
+  /** T96: curated shell for new tabs (`default` = `$SHELL`). */
+  terminalShell?: TerminalShellId;
+  /** T96: xterm font size in px (11–20, default 13). */
+  terminalFontSize?: number;
   /**
    * T49: add the selected terminal output to the composer's quote cards (App's
    * shared `handleAddQuote`). The menu's Quote item is enabled only with a
@@ -158,13 +176,13 @@ function currentMonoFont(): string {
   return 'ui-monospace, SFMono-Regular, Consolas, monospace';
 }
 
-function terminalOptions() {
+function terminalOptions(fontSize: number = TERMINAL_FONT_SIZE_DEFAULT) {
   return {
     allowProposedApi: false,
     cursorBlink: true,
     cursorStyle: 'bar' as const,
     fontFamily: currentMonoFont(),
-    fontSize: TERMINAL_FONT_SIZE,
+    fontSize,
     lineHeight: 1.2,
     macOptionIsMeta: true,
     minimumContrastRatio: 1,
@@ -184,6 +202,8 @@ function TerminalPanelImpl({
   toggleChords = DEFAULT_TOGGLE_CHORDS,
   onClosePanel,
   onQuote,
+  terminalShell = 'default',
+  terminalFontSize = TERMINAL_FONT_SIZE_DEFAULT,
 }: TerminalPanelProps) {
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
   const [activeKey, setActiveKeyState] = useState<number | null>(null);
@@ -194,6 +214,20 @@ function TerminalPanelImpl({
   const [menu, setMenuState] = useState<TerminalMenuState | null>(null);
   const [notice, setNoticeState] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
+
+  // T96: resolve availability-aware effective shell for new tabs + live font.
+  const {
+    shells: terminalShells,
+    loading: shellListLoading,
+    retry: retryShellList,
+  } = useTerminalShells();
+  const fontSize = clampTerminalFontSize(terminalFontSize);
+  const preferredShell = normalizeTerminalShell(terminalShell);
+  const effectiveShell = effectiveTerminalShell(preferredShell, terminalShells);
+  const effectiveShellRef = useRef<TerminalShellId>(effectiveShell);
+  effectiveShellRef.current = effectiveShell;
+  const fontSizeRef = useRef(fontSize);
+  fontSizeRef.current = fontSize;
 
   // Mutable mirrors so event handlers / async callbacks always see live state
   // without re-subscribing listeners on every React render.
@@ -320,7 +354,7 @@ function TerminalPanelImpl({
   const mountRuntime = useCallback(
     (key: number, container: HTMLDivElement) => {
       if (runtimesRef.current.has(key)) return;
-      const term = new Terminal(terminalOptions());
+      const term = new Terminal(terminalOptions(fontSizeRef.current));
       const fit = new FitAddon();
       term.loadAddon(fit);
       term.loadAddon(
@@ -401,7 +435,7 @@ function TerminalPanelImpl({
         );
         let info: TerminalInfo;
         try {
-          info = await openTerminal(cols, rows);
+          info = await openTerminal(cols, rows, null, effectiveShellRef.current);
         } catch (reason) {
           if (mountedRef.current && runtimesRef.current.has(key)) {
             updateTabs((current) =>
@@ -712,8 +746,24 @@ function TerminalPanelImpl({
     if (!visible || workspacePath.trim().length === 0) return;
     if (suppressCreateRef.current) return;
     if (tabsRef.current.length > 0) return;
+    // T96: a non-default shell waits for the availability list so a stale or
+    // unavailable preference falls back to Default before spawning. The
+    // default shell (`$SHELL`) never waits — existing T28 behaviour is intact.
+    if (preferredShell !== 'default' && shellListLoading) return;
     createTab();
-  }, [open, visible, workspacePath, tabs.length, createTab]);
+  }, [open, visible, workspacePath, tabs.length, createTab, preferredShell, shellListLoading]);
+
+  // T96: refresh shell availability whenever the panel becomes visible again.
+  // Settings → Terminal has its own shell-list load; a Retry there (or a
+  // transient failure at boot) must not leave this panel stuck on the fallback
+  // Default for new tabs. The initial fetch from `useTerminalShells` covers
+  // the first mount; only false → true visibility transitions retry here.
+  const panelShown = open && visible;
+  const wasPanelShownRef = useRef(panelShown);
+  useEffect(() => {
+    if (panelShown && !wasPanelShownRef.current) retryShellList();
+    wasPanelShownRef.current = panelShown;
+  }, [panelShown, retryShellList]);
 
   // Workspace switch: every shell belonged to the old workspace. Close all of
   // them (including in-flight starts), clear tabs, and let the create effect
@@ -793,6 +843,51 @@ function TerminalPanelImpl({
     observer.observe(root, { attributes: true, attributeFilter: ['data-resolved-scheme', 'data-theme-preset', 'style'] });
     return () => observer.disconnect();
   }, [fitActive]);
+
+  // T96: apply the terminal font size live to every mounted xterm. Setting
+  // `options.fontSize` reflows rows; `fit()` recalculates cols/rows and
+  // xterm's `onResize` handler sends the new size to the PTY. Scrolled-up
+  // views keep their anchor line where the buffer still allows it.
+  const appliedFontSizeRef = useRef(fontSize);
+  useEffect(() => {
+    if (appliedFontSizeRef.current === fontSize) return;
+    appliedFontSizeRef.current = fontSize;
+    const saved = Array.from(runtimesRef.current.entries()).map(([key, runtime]) => {
+      const buffer = runtime.term.buffer?.active;
+      const viewportY = buffer?.viewportY ?? 0;
+      const atBottom = buffer === undefined || viewportY >= buffer.baseY;
+      try {
+        runtime.term.options.fontSize = fontSize;
+      } catch {
+        // A disposed runtime is already gone from the map; skip it below.
+      }
+      return { key, runtime, viewportY, atBottom };
+    });
+    const frame = requestAnimationFrame(() => {
+      for (const entry of saved) {
+        if (runtimesRef.current.get(entry.key) !== entry.runtime) continue;
+        const element = entry.runtime.container;
+        if (element.isConnected && element.clientWidth >= 2 && element.clientHeight >= 2) {
+          try {
+            entry.runtime.fit.fit();
+          } catch {
+            // Hidden/zero-size panes fit again when they become visible.
+          }
+        }
+        if (!entry.atBottom) {
+          try {
+            const buffer = entry.runtime.term.buffer?.active;
+            const target = Math.min(entry.viewportY, buffer?.baseY ?? entry.viewportY);
+            entry.runtime.term.scrollToLine(Math.max(0, target));
+          } catch {
+            // Scroll preservation is best-effort; a failed call must not break the terminal.
+          }
+        }
+      }
+      requestAnimationFrame(() => fitActive());
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [fontSize, fitActive]);
 
   // Context menu: focus first item, close on outside pointer/window blur.
   useEffect(() => {
@@ -951,7 +1046,12 @@ function TerminalPanelImpl({
         if (element !== null) element.dataset.terminalOpen = open ? 'true' : 'false';
       }}
       className={`terminal-panel${shown ? '' : ' is-hidden'}${dragging ? ' is-resizing' : ''}`}
-      style={shown ? { height: `${effectiveHeight}px` } : undefined}
+      style={
+        {
+          ...(shown ? { height: `${effectiveHeight}px` } : {}),
+          '--terminal-font-size': `${fontSize}px`,
+        } as CSSProperties
+      }
       aria-label="Terminal"
       aria-hidden={!shown}
       data-testid="terminal-panel"

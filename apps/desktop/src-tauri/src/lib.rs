@@ -124,10 +124,10 @@ pub use settings::{McpKeyValueInput, McpOAuthInput, McpServerInput};
 pub use setup::CustomProviderInput;
 pub use setup::{KeySource, SetupInfo, SetupModel, SetupProvider};
 pub use terminal::{
-    terminal_close, terminal_close_all, terminal_list, terminal_open, terminal_resize,
-    terminal_write, TauriTerminalSink, TerminalEventSink, TerminalExitEvent, TerminalInfo,
-    TerminalManager, TerminalOptions, TerminalOutputEvent, TERMINAL_EXIT_EVENT,
-    TERMINAL_OUTPUT_EVENT,
+    list_terminal_shells, terminal_close, terminal_close_all, terminal_list, terminal_open,
+    terminal_resize, terminal_write, TauriTerminalSink, TerminalEventSink, TerminalExitEvent,
+    TerminalInfo, TerminalManager, TerminalOptions, TerminalOutputEvent, TerminalShellInfo,
+    TERMINAL_EXIT_EVENT, TERMINAL_OUTPUT_EVENT,
 };
 pub use updater::{
     check_update_feed, install_native_update, UpdateFeedStatus, UPDATE_PROGRESS_EVENT,
@@ -372,6 +372,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             terminal_list,
             terminal_close,
             terminal_close_all,
+            list_terminal_shells,
             browser::browser_state,
             browser::browser_set_bounds,
             browser::browser_navigate,
