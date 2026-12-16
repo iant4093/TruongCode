@@ -39,6 +39,7 @@ import {
   bootstrap,
   cancelTurn,
   checkUpdateFeed,
+  closeAllBrowserTabs,
   compactNow,
   createWorktree,
   deleteMcpServer,
@@ -6631,6 +6632,28 @@ export function App() {
     state.phase === 'ready' &&
     !state.setupReconfigure &&
     !browserObscured;
+
+  // T45: browser tabs are workbench-scoped. Closing the drawer (browserOpen
+  // false) keeps every tab/page alive; leaving the workbench (Home / Search /
+  // Settings) or switching workspace destroys all tabs/webviews so no page
+  // lingers unseen. Returning to the workbench re-opens a blank tab (or the
+  // agent's next browser_navigate/tabs_open does).
+  const browserViewRef = useRef(state.view);
+  useEffect(() => {
+    const previous = browserViewRef.current;
+    browserViewRef.current = state.view;
+    if (previous === 'workbench' && state.view !== 'workbench' && isTauri()) {
+      void closeAllBrowserTabs().catch(() => undefined);
+    }
+  }, [state.view]);
+
+  const browserWorkspaceRef = useRef(board.workspacePath);
+  useEffect(() => {
+    if (browserWorkspaceRef.current === board.workspacePath) return;
+    browserWorkspaceRef.current = board.workspacePath;
+    if (isTauri()) void closeAllBrowserTabs().catch(() => undefined);
+  }, [board.workspacePath]);
+
   const updateBusy = isUpdateInFlight(state.update.phase);
   const breadcrumb = shellBreadcrumb({
     view: state.view,

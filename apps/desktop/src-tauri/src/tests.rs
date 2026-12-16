@@ -2666,11 +2666,12 @@ fn capabilities_grant_open_and_save_dialogs_only() {
     assert_eq!(parsed["webviews"], json!(["main"]));
 }
 
-/// T38: prove the capability scoping through Tauri's real ACL resolver, not
-/// just by reading the JSON. The main app webview keeps its app/plugin
-/// commands; a child webview labelled `browser` inside the same `main` window
-/// resolves to *nothing* — so page JavaScript in the in-app browser cannot
-/// invoke `bootstrap`, open dialogs/shell URLs or drag the window.
+/// T38/T45: prove the capability scoping through Tauri's real ACL resolver,
+/// not just by reading the JSON. The main app webview keeps its app/plugin
+/// commands; the in-app browser child webviews (labels `browser-<n>`, one per
+/// tab) inside the same `main` window resolve to *nothing* — so page JavaScript
+/// in any browser tab cannot invoke `bootstrap`, open dialogs/shell URLs or
+/// drag the window.
 #[test]
 fn capability_webview_scope_keeps_main_and_excludes_child_browser_webviews() {
     use std::collections::BTreeMap;
@@ -2711,6 +2712,13 @@ fn capability_webview_scope_keeps_main_and_excludes_child_browser_webviews() {
         "plugin:window|start_dragging",
         "plugin:notification|is_permission_granted",
     ];
+    // Every tab gets its own monotonic child label (`browser-1`, `browser-2`, …).
+    let child_labels = [
+        crate::browser::tab_webview_label(1),
+        crate::browser::tab_webview_label(2),
+        crate::browser::tab_webview_label(8),
+        crate::browser::tab_webview_label(99),
+    ];
     for command in scoped_commands {
         assert!(
             authority
@@ -2718,17 +2726,14 @@ fn capability_webview_scope_keeps_main_and_excludes_child_browser_webviews() {
                 .is_some(),
             "main webview must keep `{command}`"
         );
-        assert!(
-            authority
-                .resolve_access(
-                    command,
-                    "main",
-                    crate::browser::BROWSER_WEBVIEW_LABEL,
-                    &local,
-                )
-                .is_none(),
-            "child browser webview must not inherit `{command}`"
-        );
+        for label in &child_labels {
+            assert!(
+                authority
+                    .resolve_access(command, "main", label, &local)
+                    .is_none(),
+                "child browser webview `{label}` must not inherit `{command}`"
+            );
+        }
     }
     // Capabilities not granted to `main` stay denied (no accidental widening):
     // the updater/process plugin commands are never reachable from any webview.
@@ -2771,6 +2776,10 @@ async fn browser_tools_are_registered_on_the_desktop_runtime() {
         "browser_fill",
         "browser_press",
         "browser_scroll",
+        "browser_tabs_list",
+        "browser_tabs_open",
+        "browser_tabs_focus",
+        "browser_tabs_close",
     ];
     for tool in expected {
         assert!(
@@ -2822,7 +2831,9 @@ async fn browser_ipc_validates_policy_bounds_and_clean_errors_before_a_page_exis
             "loading": false,
             "can_go_back": false,
             "can_go_forward": false,
-            "error": null
+            "error": null,
+            "tabs": [],
+            "active_tab_id": null
         })
     );
 
@@ -2846,10 +2857,15 @@ async fn browser_ipc_validates_policy_bounds_and_clean_errors_before_a_page_exis
             "{blocked}: {error}"
         );
     }
+    let after_blocked = invoke_ipc(&webview, "browser_state", json!({})).expect("state");
     assert_eq!(
-        invoke_ipc(&webview, "browser_state", json!({})).expect("state")["page_open"],
-        false,
+        after_blocked["page_open"], false,
         "rejected URLs never create a page"
+    );
+    assert_eq!(
+        after_blocked["tabs"],
+        json!([]),
+        "rejected URLs never create a tab"
     );
 
     // Valid URL: the detached/mock host has no real window, so the command
@@ -2861,9 +2877,12 @@ async fn browser_ipc_validates_policy_bounds_and_clean_errors_before_a_page_exis
     )
     .expect_err("no window in test host");
     assert_eq!(error, json!(crate::browser::NO_WINDOW_ERROR));
+    let after_failed_nav = invoke_ipc(&webview, "browser_state", json!({})).expect("state");
+    assert_eq!(after_failed_nav["page_open"], false);
     assert_eq!(
-        invoke_ipc(&webview, "browser_state", json!({})).expect("state")["page_open"],
-        false
+        after_failed_nav["tabs"],
+        json!([]),
+        "a failed first navigation rolls its temporary tab back"
     );
 
     for command in [
@@ -2903,6 +2922,139 @@ async fn browser_ipc_validates_policy_bounds_and_clean_errors_before_a_page_exis
         let text = error.as_str().unwrap_or_default();
         assert!(text.contains("Only https://"), "{blocked}: {error}");
     }
+}
+
+/// T45: browser tab IPC — open (blank/url), focus, close (right neighbour /
+/// last-tab replacement), the 8-tab limit and close-all, with the documented
+/// camelCase wire args and clean errors. Real per-tab webview creation is
+/// verified by the live native QA; this is the JS ↔ Rust contract.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_tab_ipc_opens_focuses_closes_tabs_and_enforces_the_limit() {
+    let app = crate::with_commands(mock_builder())
+        .manage(Arc::new(crate::browser::BrowserManager::detached()))
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // Blank tab via `browser_tabs_open {}`.
+    let state = invoke_ipc(&webview, "browser_tabs_open", json!({})).expect("open blank tab");
+    let first = state["active_tab_id"]
+        .as_str()
+        .expect("active tab id")
+        .to_owned();
+    assert!(first.starts_with("tab_"), "{first}");
+    assert_eq!(state["tabs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(state["tabs"][0]["id"], json!(first));
+    assert_eq!(state["tabs"][0]["active"], true);
+    assert_eq!(state["page_open"], false);
+    assert_eq!(state["url"], "");
+
+    // Invalid URL: rejected before creating a tab or changing the active one.
+    let error = invoke_ipc(
+        &webview,
+        "browser_tabs_open",
+        json!({"url": "javascript:alert(1)"}),
+    )
+    .expect_err("blocked tab url");
+    assert!(
+        error.as_str().unwrap_or_default().contains("Only https://"),
+        "{error}"
+    );
+    let state = invoke_ipc(&webview, "browser_state", json!({})).expect("state");
+    assert_eq!(state["tabs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(state["active_tab_id"], json!(first));
+
+    // Valid URL in the detached test host: clean NO_WINDOW error; the fresh tab
+    // is rolled back and the existing tab stays active.
+    let error = invoke_ipc(
+        &webview,
+        "browser_tabs_open",
+        json!({"url": "https://example.com"}),
+    )
+    .expect_err("no window");
+    assert_eq!(error, json!(crate::browser::NO_WINDOW_ERROR));
+    let state = invoke_ipc(&webview, "browser_state", json!({})).expect("state");
+    assert_eq!(state["tabs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(state["active_tab_id"], json!(first));
+
+    // Second blank tab becomes active; focus switches back to the first.
+    let state = invoke_ipc(&webview, "browser_tabs_open", json!({})).expect("second tab");
+    let second = state["active_tab_id"]
+        .as_str()
+        .expect("second active")
+        .to_owned();
+    assert_ne!(first, second);
+    assert_eq!(state["tabs"].as_array().map(Vec::len), Some(2));
+
+    let state =
+        invoke_ipc(&webview, "browser_tabs_focus", json!({"tabId": first})).expect("focus first");
+    assert_eq!(state["active_tab_id"], json!(first));
+    assert_eq!(state["tabs"][0]["active"], true);
+    assert_eq!(state["tabs"][1]["active"], false);
+
+    // Unknown ids are clean errors (no state change).
+    let error = invoke_ipc(&webview, "browser_tabs_focus", json!({"tabId": "tab_nope"}))
+        .expect_err("focus unknown");
+    assert!(
+        error
+            .as_str()
+            .unwrap_or_default()
+            .contains("Unknown browser tab"),
+        "{error}"
+    );
+    let error = invoke_ipc(&webview, "browser_tabs_close", json!({"tabId": "tab_nope"}))
+        .expect_err("close unknown");
+    assert!(
+        error
+            .as_str()
+            .unwrap_or_default()
+            .contains("Unknown browser tab"),
+        "{error}"
+    );
+
+    // Closing the active tab selects its right neighbour.
+    let state =
+        invoke_ipc(&webview, "browser_tabs_close", json!({"tabId": first})).expect("close first");
+    assert_eq!(state["tabs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(state["active_tab_id"], json!(second));
+    assert_eq!(state["tabs"][0]["active"], true);
+
+    // Closing the last tab leaves one fresh blank tab (new id, no page).
+    let state =
+        invoke_ipc(&webview, "browser_tabs_close", json!({"tabId": second})).expect("close last");
+    let fresh = state["active_tab_id"]
+        .as_str()
+        .expect("fresh tab")
+        .to_owned();
+    assert_ne!(fresh, second);
+    assert_eq!(state["tabs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(state["page_open"], false);
+
+    // Fill up to the 8-tab limit, then the 9th open is a clean error.
+    for _ in 1..crate::browser::MAX_BROWSER_TABS {
+        invoke_ipc(&webview, "browser_tabs_open", json!({})).expect("fill tabs");
+    }
+    let full = invoke_ipc(&webview, "browser_state", json!({})).expect("state");
+    assert_eq!(full["tabs"].as_array().map(Vec::len), Some(8));
+    let error = invoke_ipc(&webview, "browser_tabs_open", json!({})).expect_err("ninth tab");
+    assert!(
+        error
+            .as_str()
+            .unwrap_or_default()
+            .contains("Too many tabs."),
+        "{error}"
+    );
+
+    // Close-all (leaving the workbench / workspace switch) resets the manager.
+    let state = invoke_ipc(&webview, "browser_close_all", json!({})).expect("close all");
+    assert_eq!(state["tabs"], json!([]));
+    assert_eq!(state["active_tab_id"], json!(null));
+    assert_eq!(state["page_open"], false);
+    // Idempotent.
+    let state = invoke_ipc(&webview, "browser_close_all", json!({})).expect("close all again");
+    assert_eq!(state["tabs"], json!([]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

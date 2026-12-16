@@ -34,6 +34,7 @@ import {
   Globe2,
   Loader2,
   Lock,
+  Plus,
   RotateCw,
   Square,
   X,
@@ -44,11 +45,14 @@ import {
   browserForward,
   browserReload,
   browserStop,
+  closeBrowserTab,
   focusBrowser,
+  focusBrowserTab,
   getBrowserState,
   listenBrowserState,
   navigateBrowser,
   openBrowserExternal,
+  openBrowserTab,
   setBrowserBounds,
   type BrowserState,
 } from '../contract';
@@ -56,6 +60,7 @@ import {
   browserPageTitle,
   browserSecurity,
   browserStatusLabel,
+  browserTabLabel,
   computeBrowserFrame,
   describeBrowserError,
   domOverlayOpen,
@@ -84,8 +89,10 @@ export function BrowserPanel({ open, active, shortcut, onClose }: BrowserPanelPr
   const [error, setError] = useState('');
   const [dismissedError, setDismissedError] = useState<string | null>(null);
   const [domBlocked, setDomBlocked] = useState(false);
+  const [tabsLoaded, setTabsLoaded] = useState(false);
 
   const browserRef = useRef<BrowserState>(EMPTY_BROWSER_STATE);
+  const autoOpenRef = useRef(false);
   const editingRef = useRef(false);
   const activeRef = useRef(active);
   const domBlockedRef = useRef(false);
@@ -112,7 +119,10 @@ export function BrowserPanel({ open, active, shortcut, onClose }: BrowserPanelPr
     let unlisten: (() => void) | null = null;
     getBrowserState()
       .then((next) => {
-        if (!disposed) commit(next);
+        if (!disposed) {
+          commit(next);
+          setTabsLoaded(true);
+        }
       })
       .catch((reason: unknown) => {
         if (!disposed) setError(describeBrowserError(reason));
@@ -130,6 +140,28 @@ export function BrowserPanel({ open, active, shortcut, onClose }: BrowserPanelPr
       unlisten?.();
     };
   }, [commit]);
+
+  // T45: every open panel has at least one tab. Opening the panel with no tabs
+  // (first open, or after leaving the workbench destroyed them) creates a
+  // blank tab and focuses the URL bar. Closing the last tab already leaves a
+  // fresh blank tab backend-side, so this only runs when zero tabs exist.
+  useEffect(() => {
+    if (!isTauri() || !open || !tabsLoaded) return;
+    if (browserRef.current.tabs.length > 0 || autoOpenRef.current) return;
+    autoOpenRef.current = true;
+    openBrowserTab()
+      .then((next) => {
+        autoOpenRef.current = false;
+        if (next.tabs.length > 0) {
+          commit(next);
+          if (!next.page_open) inputRef.current?.focus();
+        }
+      })
+      .catch((reason: unknown) => {
+        autoOpenRef.current = false;
+        setError(describeBrowserError(reason));
+      });
+  }, [open, tabsLoaded, browser.tabs.length, commit]);
 
   // Native-webview frame sync. Runs one rAF loop while the panel is open:
   //   * hides the native view whenever App state (`active`) or a transient DOM
@@ -258,6 +290,57 @@ export function BrowserPanel({ open, active, shortcut, onClose }: BrowserPanelPr
     }
   }, [externalUrl]);
 
+  // T45 tab strip actions. Switching preserves every tab's page (backend hides
+  // the old webview and shows the active one); closing the active tab makes
+  // its neighbour active; closing the last tab leaves a fresh blank tab.
+  const selectTab = useCallback(
+    async (tabId: string) => {
+      if (tabId === browserRef.current.active_tab_id) return;
+      setError('');
+      setDismissedError(null);
+      try {
+        const next = await focusBrowserTab(tabId);
+        commit(next);
+        if (next.page_open) void focusBrowser().catch(() => undefined);
+        else inputRef.current?.focus();
+      } catch (reason: unknown) {
+        setError(describeBrowserError(reason));
+      }
+    },
+    [commit],
+  );
+
+  const closeTab = useCallback(
+    async (tabId: string) => {
+      setError('');
+      setDismissedError(null);
+      try {
+        const next = await closeBrowserTab(tabId);
+        commit(next);
+        // The close control disappears with the tab: move keyboard focus to the
+        // new active page, or to the URL bar when that tab is blank.
+        if (next.page_open) void focusBrowser().catch(() => undefined);
+        else inputRef.current?.focus();
+      } catch (reason: unknown) {
+        setError(describeBrowserError(reason));
+      }
+    },
+    [commit],
+  );
+
+  const addTab = useCallback(async () => {
+    setError('');
+    setDismissedError(null);
+    try {
+      const next = await openBrowserTab();
+      commit(next, false);
+      setDraft('');
+      inputRef.current?.focus();
+    } catch (reason: unknown) {
+      setError(describeBrowserError(reason));
+    }
+  }, [commit]);
+
   const onInputFocus = useCallback(() => {
     editingRef.current = true;
     setEditing(true);
@@ -352,6 +435,57 @@ export function BrowserPanel({ open, active, shortcut, onClose }: BrowserPanelPr
             </button>
           </div>
         </header>
+
+        <div className="browser-tabs" role="group" aria-label="Browser tabs" data-browser-tabs>
+          {browser.tabs.map((tab) => {
+            const isActive = tab.id === browser.active_tab_id;
+            const label = browserTabLabel(tab);
+            return (
+              <div
+                key={tab.id}
+                className={`browser-tab${isActive ? ' is-active' : ''}`}
+                data-browser-tab-item={tab.id}
+              >
+                <button
+                  type="button"
+                  className="browser-tab-select"
+                  aria-pressed={isActive}
+                  aria-label={`Switch to tab: ${label}`}
+                  title={tab.url.length > 0 ? `${label} — ${tab.url}` : label}
+                  onClick={() => void selectTab(tab.id)}
+                  data-browser-tab={tab.id}
+                >
+                  {tab.loading ? (
+                    <Loader2 size={11} className="spin" aria-hidden="true" />
+                  ) : (
+                    <Globe2 size={11} aria-hidden="true" />
+                  )}
+                  <span className="browser-tab-label">{label}</span>
+                </button>
+                <button
+                  type="button"
+                  className="browser-tab-close"
+                  aria-label={`Close tab: ${label}`}
+                  title={`Close tab: ${label}`}
+                  onClick={() => void closeTab(tab.id)}
+                  data-browser-tab-close={tab.id}
+                >
+                  <X size={11} aria-hidden="true" />
+                </button>
+              </div>
+            );
+          })}
+          <button
+            type="button"
+            className="icon-button browser-action browser-tab-add"
+            aria-label="New tab"
+            title="New tab"
+            onClick={() => void addTab()}
+            data-browser-new-tab
+          >
+            <Plus size={14} aria-hidden="true" />
+          </button>
+        </div>
 
         <form className="browser-nav" onSubmit={(event) => void submitUrl(event)}>
           <button
@@ -496,10 +630,11 @@ export function BrowserPanel({ open, active, shortcut, onClose }: BrowserPanelPr
               <div className="browser-empty-icon" aria-hidden="true">
                 <Globe2 size={26} />
               </div>
-              <div className="browser-empty-title">A browser inside the workbench</div>
+              <div className="browser-empty-title">New tab</div>
               <p className="browser-empty-copy">
-                Enter a URL above to open it in a native webview panel. HTTPS works anywhere;
-                plain HTTP is limited to localhost and private-LAN dev servers.
+                Enter a URL above to open a page in this tab. HTTPS works anywhere; plain
+                HTTP is limited to localhost and private-LAN dev servers. Use{' '}
+                <strong>+</strong> for another tab — up to 8 tabs stay open at once.
               </p>
               <ul className="browser-empty-list">
                 <li>Camera, microphone, location, notifications and clipboard requests are denied.</li>

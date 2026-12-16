@@ -1698,20 +1698,45 @@ export function listenTerminalExit(
 /** Tauri event name carrying every `BrowserState` change. */
 export const BROWSER_STATE_EVENT = 'browser-state';
 
-/** Snapshot of the in-app browser owned by the Rust `BrowserManager`. */
+/** One open browser tab (T45). Titles/URLs are page-derived, untrusted data. */
+export interface BrowserTabInfo {
+  /** Stable id `tab_<uuid>`; accepted by browser_tabs_focus/close + optional page-tool `tab_id`. */
+  id: string;
+  title: string;
+  url: string;
+  loading: boolean;
+  /** True once this tab has a native child webview (a page was opened). */
+  page_open: boolean;
+  active: boolean;
+}
+
+/** Maximum open browser tabs (mirrors `MAX_BROWSER_TABS` in browser.rs). */
+export const MAX_BROWSER_TABS = 8;
+
+/**
+ * Snapshot of the in-app browser owned by the Rust `BrowserManager`.
+ *
+ * The top-level `page_open/url/title/loading/can_go_back/can_go_forward/error`
+ * fields project the **active tab**; `tabs` + `active_tab_id` describe the full
+ * tab inventory.
+ */
 export interface BrowserState {
-  /** True once a native child webview exists (a page has been opened). */
+  /** True once the active tab has a native child webview (a page was opened). */
   page_open: boolean;
   url: string;
   title: string;
   loading: boolean;
   can_go_back: boolean;
   can_go_forward: boolean;
-  /** Last blocked navigation / pop-up / download / load error. */
+  /** Active tab's last blocked navigation / pop-up / download / load error. */
   error: string | null;
+  /** All open tabs in creation order (in-memory only; max 8). */
+  tabs: BrowserTabInfo[];
+  /** Active tab id; `null` only when no tab exists (fresh manager). */
+  active_tab_id: string | null;
 }
 
-/** State before the first navigation. */
+/** State before the first navigation / with no tabs. */
 export const EMPTY_BROWSER_STATE: BrowserState = {
   page_open: false,
   url: '',
@@ -1720,6 +1745,8 @@ export const EMPTY_BROWSER_STATE: BrowserState = {
   can_go_back: false,
   can_go_forward: false,
   error: null,
+  tabs: [],
+  active_tab_id: null,
 };
 
 /** Logical-pixel frame + visibility for the native child webview. */
@@ -1772,10 +1799,32 @@ export function browserStop(): Promise<BrowserState> {
   return invoke<BrowserState>('browser_stop');
 }
 
-/** Give the native page keyboard focus (user-driven toolbar/URL-bar navigation
- * only; agent tools never call this, so they cannot steal composer focus). */
+/** Give the active tab's native page keyboard focus (user-driven toolbar/URL-bar
+ * navigation or tab switch only; agent tools never call this, so they cannot
+ * steal composer focus). */
 export function focusBrowser(): Promise<void> {
   return invoke<void>('browser_focus');
+}
+
+/** Open a new browser tab (blank when `url` is omitted) and make it active. */
+export function openBrowserTab(url?: string | null): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_tabs_open', { url: url ?? null });
+}
+
+/** Switch to an existing browser tab (its hidden webview is shown; page state preserved). */
+export function focusBrowserTab(tabId: string): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_tabs_focus', { tabId });
+}
+
+/** Close a browser tab (destroys its webview). Closing the last tab leaves a
+ * fresh blank tab open so the panel stays open. */
+export function closeBrowserTab(tabId: string): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_tabs_close', { tabId });
+}
+
+/** Destroy every browser tab/webview (leaving the workbench / workspace switch). */
+export function closeAllBrowserTabs(): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_close_all');
 }
 
 /** Open the current page in the system default browser via the backend's

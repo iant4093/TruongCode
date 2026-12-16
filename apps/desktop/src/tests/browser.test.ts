@@ -7,7 +7,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   BROWSER_DOM_OVERLAY_SELECTOR,
+  activeBrowserTab,
   browserPageTitle,
+  browserTabLabel,
   browserSecurity,
   browserStatusLabel,
   computeBrowserFrame,
@@ -261,6 +263,28 @@ describe('chrome copy + shortcut', () => {
       'https://example.com/',
     );
     expect(browserPageTitle({ title: '', url: '', pageOpen: false })).toBe('New browser tab');
+  });
+
+  it('labels browser tabs: title → host name → URL → New tab', () => {
+    expect(browserTabLabel({ title: 'Second page — QA', url: 'http://127.0.0.1:8765/page2.html' })).toBe(
+      'Second page — QA',
+    );
+    expect(browserTabLabel({ title: '  ', url: 'https://www.example.com/docs?q=1' })).toBe('example.com');
+    expect(browserTabLabel({ title: '', url: 'http://localhost:3000/' })).toBe('localhost');
+    expect(browserTabLabel({ title: '', url: 'about:blank' })).toBe('about:blank');
+    expect(browserTabLabel({ title: '', url: 'not a url' })).toBe('not a url');
+    expect(browserTabLabel({ title: '   ', url: '' })).toBe('New tab');
+  });
+
+  it('finds the active tab in a tab list (or null)', () => {
+    const tabs = [
+      { id: 'tab_a', active: false },
+      { id: 'tab_b', active: true },
+      { id: 'tab_c', active: false },
+    ];
+    expect(activeBrowserTab(tabs)?.id).toBe('tab_b');
+    expect(activeBrowserTab([{ id: 'tab_a', active: false }])).toBeNull();
+    expect(activeBrowserTab([])).toBeNull();
   });
 
   it('labels loading / blocked / loaded / not started states', () => {
