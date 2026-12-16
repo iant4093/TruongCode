@@ -6458,11 +6458,21 @@ impl AppRuntime {
     ///   source, malformed/unknown session id, missing Git or non-repository
     ///   workspace are clean `String` errors. No command mutates the checkout
     ///   or index (see `opencode_storage::git_review`).
+    ///
+    /// T102: `ignore_whitespace` applies `git diff --ignore-all-space` to the
+    /// Git-backed sources (Uncommitted / Branch): whitespace-only tracked
+    /// files disappear, mixed files keep only real changes with new-file line
+    /// numbers, and counts/status reflect the filtered view. The Session
+    /// snapshot source has no whitespace filter, so asking for it there is a
+    /// clean error rather than a silent no-op; the UI disables the toggle for
+    /// Session. The response carries the applied flag in
+    /// [`SessionReview::ignore_whitespace`].
     pub async fn review_changes(
         &self,
         source: &str,
         base: Option<&str>,
         session_id: Option<&str>,
+        ignore_whitespace: bool,
     ) -> Result<SessionReview, String> {
         let parsed_source = match source.trim() {
             "session" => ReviewSource::Session,
@@ -6475,6 +6485,11 @@ impl AppRuntime {
             }
         };
         if parsed_source == ReviewSource::Session {
+            if ignore_whitespace {
+                return Err(
+                    "Ignore whitespace applies to Uncommitted and Branch reviews.".to_owned(),
+                );
+            }
             return self.review_session(session_id).await;
         }
         let requested = match session_id {
@@ -6512,11 +6527,12 @@ impl AppRuntime {
         let review_session_id = target.unwrap_or_else(Uuid::nil);
         let base = base.map(str::to_owned);
         let joined = tokio::task::spawn_blocking(move || {
-            opencode_storage::git_review::review_git_changes(
+            opencode_storage::git_review::review_git_changes_with_options(
                 &workspace_root,
                 review_session_id,
                 parsed_source,
                 base.as_deref(),
+                opencode_storage::git_review::GitReviewOptions { ignore_whitespace },
             )
         })
         .await
@@ -6546,12 +6562,18 @@ impl AppRuntime {
         base: Option<&str>,
         session_id: Option<&str>,
         file: Option<&str>,
+        ignore_whitespace: bool,
     ) -> Result<ReviewPatchExport, String> {
         // Validate the destination before re-reading the review so a bad path
         // is a quick clean error and no review work is wasted.
         resolve_patch_path(path)?;
         let review = self
-            .review_changes(source.unwrap_or("session"), base, session_id)
+            .review_changes(
+                source.unwrap_or("session"),
+                base,
+                session_id,
+                ignore_whitespace,
+            )
             .await?;
         let patch = assemble_review_patch(&review.files, file)?;
         let saved = write_review_patch_file(path, &patch.text)?;

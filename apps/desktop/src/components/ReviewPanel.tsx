@@ -60,6 +60,17 @@
 // and Copy patch / Copy file patch / Export patch (save dialog → host
 // `export_review_patch` re-reads the review and writes a real unified patch
 // atomically; `lib/reviewPatch.ts` mirrors the assembly for clipboard copies).
+//
+// T102: intra-line word-level highlighting on paired add/remove lines
+// (`lib/reviewWordDiff.ts`, rendered by `ReviewDiff`) with an in-memory
+// `Inline changes` toggle, plus an `Ignore whitespace` toggle for the Git
+// sources (real `git diff --ignore-all-space` on the host; counts/status/patch
+// reflect the filtered view and the exported patch re-reads with the same
+// flag). The Session snapshot source cannot filter whitespace, so its toggle
+// is disabled with an honest hint and the host rejects `ignoreWhitespace` for
+// Session. Toggling reloads, drops collapse/composer state, keeps comments
+// (anchors recompute → changed/detached per T77/T97) and preserves the
+// selected path when it is still present in the filtered review.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -84,6 +95,7 @@ import {
   RefreshCw,
   Reply as ReplyIcon,
   RotateCcw,
+  SpellCheck,
 } from 'lucide-react';
 import {
   exportReviewPatch,
@@ -99,13 +111,17 @@ import {
   flattenReviewFiles,
   groupReviewFiles,
   nextReviewPath,
+  REVIEW_IGNORE_WHITESPACE_LABEL,
   REVIEW_SOURCE_LABELS,
   REVIEW_SOURCE_TITLES,
   REVIEW_SOURCES,
+  REVIEW_WHITESPACE_SESSION_HINT,
   reviewBaseOptions,
   reviewEmptyMessage,
+  reviewIgnoreWhitespaceActive,
   reviewSourceAvailability,
   reviewStatusLabel,
+  reviewSupportsIgnoreWhitespace,
   reviewSummary,
   selectedReviewBase,
 } from '../lib/review';
@@ -239,6 +255,16 @@ export function ReviewPanel({
   // reopen and session change (default: Session / automatic base).
   const [source, setSource] = useState<ReviewSource>('session');
   const [base, setBase] = useState<string | null>(null);
+  // T102: per-open-drawer `Ignore whitespace` preference (default off, never
+  // persisted). It only takes effect on the Git-backed sources; the Session
+  // snapshot source disables the toggle with an honest hint and never sends
+  // the flag. Reset on close/reopen, session/workspace change.
+  const [ignoreWhitespace, setIgnoreWhitespace] = useState(false);
+  // T102: in-memory "Inline changes" (word highlights) toggle, default on.
+  // Reset on close/reopen, session/workspace change; never persisted.
+  const [inlineChanges, setInlineChanges] = useState(true);
+  const whitespaceSupported = reviewSupportsIgnoreWhitespace(source);
+  const whitespaceActive = reviewIgnoreWhitespaceActive(ignoreWhitespace, source);
   // T77: all local review comments (every workspace) + per-workspace view.
   const workspace = workspacePath ?? '';
   const [allComments, setAllComments] = useState<ReviewComment[]>(() =>
@@ -316,6 +342,9 @@ export function ReviewPanel({
     setExpandedResolved(new Set<string>());
     setCollapsedPaths(new Set<string>());
     setPatchBusy(false);
+    // T102: toggles are per open drawer/session, never persisted.
+    setIgnoreWhitespace(false);
+    setInlineChanges(true);
   }, [sessionId, workspace, changeExpanded]);
 
   // Reopening the tab starts fresh; closing (dock closed, tab switched or
@@ -332,6 +361,8 @@ export function ReviewPanel({
       setExpandedResolved(new Set<string>());
       setCollapsedPaths(new Set<string>());
       setPatchBusy(false);
+      setIgnoreWhitespace(false);
+      setInlineChanges(true);
     }
   }, [open, changeExpanded]);
 
@@ -345,6 +376,17 @@ export function ReviewPanel({
     setCollapsedPaths(new Set<string>());
     setPatchBusy(false);
   }, [source, base]);
+
+  // T102: turning the whitespace filter on/off changes which lines exist, so
+  // collapse, composer and expanded-thread state reset; the selected file is
+  // preserved by the fetch below when it is still in the filtered review, and
+  // comments stay saved (their anchors recompute → changed/detached).
+  useEffect(() => {
+    setComposer(null);
+    setConfirmDeleteId(null);
+    setExpandedResolved(new Set<string>());
+    setCollapsedPaths(new Set<string>());
+  }, [whitespaceActive]);
 
   // Switching files drops any half-written composer / delete confirmation so a
   // draft can never be saved against the wrong file.
@@ -372,7 +414,13 @@ export function ReviewPanel({
     let cancelled = false;
     setPhase('loading');
     setError('');
-    reviewChanges(source, source === 'branch' ? base : null, sessionId)
+    // T102: only send the 4th argument when the filter is active so pre-T102
+    // call shapes (and mocks asserting 3 args) stay unchanged by default.
+    const requestBase = source === 'branch' ? base : null;
+    const pending = whitespaceActive
+      ? reviewChanges(source, requestBase, sessionId, true)
+      : reviewChanges(source, requestBase, sessionId);
+    pending
       .then((next) => {
         if (cancelled || requestRef.current !== sequence) return;
         setReview(next);
@@ -392,7 +440,7 @@ export function ReviewPanel({
     return () => {
       cancelled = true;
     };
-  }, [open, sessionId, source, base, refreshKey, reloadKey, workspace]);
+  }, [open, sessionId, source, base, refreshKey, reloadKey, workspace, whitespaceActive]);
 
   // T72: surface the changed-file count for the dock's Review tab badge. The
   // last known count stays while a refetch is in flight; zero hides the badge.
@@ -1107,6 +1155,9 @@ export function ReviewPanel({
         base: source === 'branch' ? base : null,
         sessionId,
         file: filePath,
+        // T102: re-read the host review with the same `git diff -w` filter the
+        // panel is showing. Omitted when off (pre-T102 payload shape).
+        ...(whitespaceActive ? { ignoreWhitespace: true } : {}),
       });
       emitToast('success', reviewPatchSavedToast(saved.path, saved));
     } catch (reason: unknown) {
@@ -1189,7 +1240,7 @@ export function ReviewPanel({
   const availability = reviewSourceAvailability(review);
   const baseOptions = reviewBaseOptions(review, base);
   const baseValue = selectedReviewBase(review, base);
-  const emptyMessage = reviewEmptyMessage(source, review?.base ?? baseValue);
+  const emptyMessage = reviewEmptyMessage(source, review?.base ?? baseValue, whitespaceActive);
   const sourceDisabled = (option: ReviewSource): boolean => {
     if (option === 'uncommitted') return !availability.uncommitted;
     if (option === 'branch') return !availability.branch;
@@ -1670,6 +1721,9 @@ export function ReviewPanel({
       data-review-expanded={expanded ? 'true' : 'false'}
       data-review-comments-shown={showComments ? 'true' : 'false'}
       data-review-show-resolved={showResolved ? 'true' : 'false'}
+      data-review-whitespace-ignored={whitespaceActive ? 'true' : 'false'}
+      data-review-whitespace-supported={whitespaceSupported ? 'true' : 'false'}
+      data-review-inline-changes={inlineChanges ? 'true' : 'false'}
       onKeyDown={onPanelKeyDown}
     >
         <div
@@ -1736,7 +1790,54 @@ export function ReviewPanel({
               {availability.note}
             </span>
           )}
+          {/* T102: ignore-whitespace toggle. Real `git diff -w` only for the Git
+              sources; the Session snapshot source disables it with a hint. */}
+          <label
+            className={`review-whitespace-toggle${whitespaceActive ? ' is-active' : ''}${
+              whitespaceSupported ? '' : ' is-disabled'
+            }`}
+            title={
+              whitespaceSupported
+                ? 'Hide whitespace-only changes (git diff --ignore-all-space)'
+                : REVIEW_WHITESPACE_SESSION_HINT
+            }
+            data-review-whitespace-toggle
+            data-review-ignore-whitespace={whitespaceActive ? 'true' : 'false'}
+            data-review-whitespace-supported={whitespaceSupported ? 'true' : 'false'}
+          >
+            <input
+              type="checkbox"
+              className="review-whitespace-checkbox"
+              data-testid="review-ignore-whitespace"
+              aria-label={REVIEW_IGNORE_WHITESPACE_LABEL}
+              aria-describedby={whitespaceSupported ? undefined : 'review-whitespace-hint'}
+              checked={whitespaceActive}
+              disabled={!whitespaceSupported}
+              onChange={(event) => setIgnoreWhitespace(event.target.checked)}
+            />
+            <span>{REVIEW_IGNORE_WHITESPACE_LABEL}</span>
+          </label>
+          {!whitespaceSupported && (
+            <span
+              className="review-whitespace-hint muted"
+              id="review-whitespace-hint"
+              title={REVIEW_WHITESPACE_SESSION_HINT}
+              data-review-whitespace-hint
+            >
+              {REVIEW_WHITESPACE_SESSION_HINT}
+            </span>
+          )}
           <div className="review-toolbar-end">
+            {whitespaceActive && (
+              <span
+                className="review-whitespace-note"
+                title="Whitespace-only changes are hidden (git diff --ignore-all-space)"
+                data-testid="review-whitespace-note"
+                data-review-whitespace-note
+              >
+                Whitespace ignored
+              </span>
+            )}
             {summaryVisible && review !== null && (
               <span className="review-summary muted tabular" data-review-summary>
                 {reviewSummary(review.totals)}
@@ -1956,6 +2057,14 @@ export function ReviewPanel({
           <div className="review-empty" role="status" data-review-empty={source}>
             <FileDiff size={22} aria-hidden="true" />
             <div className="review-empty-title">{emptyMessage}</div>
+            {whitespaceActive && (
+              <div
+                className="review-empty-hint muted"
+                data-review-whitespace-empty-hint
+              >
+                Whitespace-only changes are hidden.
+              </div>
+            )}
             {workspaceCommentCount > 0 && (
               <div className="review-empty-comments muted" data-review-comments-kept>
                 <MessageSquare size={12} aria-hidden="true" />
@@ -2108,6 +2217,30 @@ export function ReviewPanel({
                         {selectedCollapsible && (
                           <button
                             type="button"
+                            className={`icon-button review-diff-action review-inline-changes${
+                              inlineChanges ? ' is-active' : ''
+                            }`}
+                            aria-label={
+                              inlineChanges
+                                ? 'Hide inline word changes'
+                                : 'Show inline word changes'
+                            }
+                            aria-pressed={inlineChanges}
+                            title={
+                              inlineChanges
+                                ? 'Hide intra-line word highlights'
+                                : 'Show intra-line word highlights'
+                            }
+                            data-testid="review-inline-changes"
+                            data-review-inline-changes={inlineChanges ? 'true' : 'false'}
+                            onClick={() => setInlineChanges((value) => !value)}
+                          >
+                            <SpellCheck size={13} strokeWidth={1.9} aria-hidden="true" />
+                          </button>
+                        )}
+                        {selectedCollapsible && (
+                          <button
+                            type="button"
                             className="icon-button review-diff-action review-collapse-file"
                             aria-label={selectedCollapsed ? 'Expand file' : 'Collapse file'}
                             aria-expanded={!selectedCollapsed}
@@ -2220,6 +2353,7 @@ export function ReviewPanel({
                           diff={selected.diff}
                           threads={visibleThreads}
                           showComments={showComments}
+                          showWordDiff={inlineChanges}
                           activeAnchorKey={composerAnchorKey}
                           onCommentClick={openComposerForLine}
                           renderCommentSlot={renderCommentSlot}

@@ -174,6 +174,13 @@ pub struct SessionReview {
     /// Git repository with a working tree.
     #[serde(default)]
     pub is_git: bool,
+    /// T102: true when this Git review was produced with
+    /// `git diff --ignore-all-space` (`-w`) — whitespace-only tracked changes
+    /// and whitespace-only lines inside mixed changes are filtered out. The
+    /// snapshot (`session`) source has no `-w` mode and always reports
+    /// `false`. Older payloads without the field decode as `false`.
+    #[serde(default)]
+    pub ignore_whitespace: bool,
 }
 
 impl SessionReview {
@@ -195,6 +202,7 @@ impl SessionReview {
             current_branch: None,
             bases: Vec::new(),
             is_git: false,
+            ignore_whitespace: false,
         }
     }
 }
@@ -1419,5 +1427,30 @@ mod tests {
             encoded_plain.get("old_path").is_none(),
             "old_path is omitted when absent: {encoded_plain}"
         );
+    }
+
+    #[test]
+    fn session_review_ignore_whitespace_is_additive_and_defaults_false() {
+        let session_id = Uuid::new_v4();
+        let review = SessionReview::empty(session_id, None);
+        assert!(!review.ignore_whitespace);
+        let encoded = serde_json::to_value(&review).expect("encode review");
+        assert_eq!(encoded["ignore_whitespace"], false);
+
+        // Pre-T102 payloads without the field decode as false (no fake filter).
+        let mut legacy = serde_json::to_value(&review).expect("encode review");
+        legacy
+            .as_object_mut()
+            .expect("review object")
+            .remove("ignore_whitespace");
+        let decoded: SessionReview = serde_json::from_value(legacy).expect("decode legacy review");
+        assert!(!decoded.ignore_whitespace);
+
+        // The field round-trips when a Git review was filtered with `-w`.
+        let mut filtered = serde_json::to_value(&review).expect("encode review");
+        filtered["ignore_whitespace"] = serde_json::Value::Bool(true);
+        let decoded: SessionReview =
+            serde_json::from_value(filtered).expect("decode filtered review");
+        assert!(decoded.ignore_whitespace);
     }
 }

@@ -28,6 +28,19 @@
 //     plain; every highlighted line is verified to reproduce the raw line
 //     exactly or it falls back to plain text.
 //
+// T102 adds intra-line word-level highlighting on paired removed/added lines:
+//   - `lib/reviewWordDiff.ts` tokenizes each paired line (words / whitespace /
+//     punctuation), LCS-matches tokens and returns changed ranges per side;
+//     pairing is skipped for low-similarity pairs, wildly different counts,
+//     over-cap lines and files (>500 changed lines);
+//   - changed ranges are overlaid on the T92 Shiki token spans (tokens split at
+//     range boundaries, same inline token colours) or on plain text when Shiki
+//     is not available, adding `.diff-word.diff-word-add` / `-remove`
+//     background spans; the raw `.diff-text` textContent stays exactly the
+//     code line (T49 quoting, T77/T97 anchors and copy still see raw text);
+//   - a malformed/overlapping overlay is rejected and falls back to plain or
+//     token text, never altering a character.
+//
 // Each rendered line maps 1:1 to a real parsed diff line: `+` and context rows
 // anchor to the new-file line number, `-` rows anchor to the old-file line
 // number (context is anchored to the new side — there is one marker per row).
@@ -52,6 +65,15 @@ import {
   reviewLanguageForPath,
   type ReviewHighlightSegment,
 } from '../lib/reviewHighlight';
+import {
+  buildReviewWordDiff,
+  overlayReviewWordRanges,
+  reviewWordRangesAt,
+  splitReviewWordRanges,
+  type ReviewWordOverlaySegment,
+  type ReviewWordRange,
+  type ReviewWordSegment,
+} from '../lib/reviewWordDiff';
 
 const SIGN = {
   context: ' ',
@@ -94,6 +116,77 @@ function HighlightedLine({ segments }: { segments: readonly ReviewHighlightSegme
   );
 }
 
+/** Word-side class/data helpers shared by the Shiki-overlay and plain paths. */
+function wordChangeClass(side: 'old' | 'new'): string {
+  return side === 'new' ? 'diff-word diff-word-add' : 'diff-word diff-word-remove';
+}
+
+function wordChangeKind(side: 'old' | 'new'): 'added' | 'removed' {
+  return side === 'new' ? 'added' : 'removed';
+}
+
+/**
+ * T92 token colors + T102 word marks: each changed slice keeps the token's
+ * inline style and adds `.diff-word`; unchanged slices stay plain `.diff-token`.
+ */
+function HighlightedWordLine({
+  segments,
+  side,
+}: {
+  segments: readonly ReviewWordOverlaySegment[];
+  side: 'old' | 'new';
+}) {
+  return (
+    <>
+      {segments.map((segment, index) => (
+        <span
+          key={index}
+          className={`diff-token${segment.changed ? ` ${wordChangeClass(side)}` : ''}`}
+          style={tokenStyle(segment)}
+          data-review-word-change={segment.changed ? wordChangeKind(side) : undefined}
+          title={segment.changed ? 'Changed word' : undefined}
+        >
+          {segment.text}
+        </span>
+      ))}
+    </>
+  );
+}
+
+/** Plain-text word marks (unknown language / Shiki not ready): no token colors. */
+function WordTextLine({
+  segments,
+  side,
+}: {
+  segments: readonly ReviewWordSegment[];
+  side: 'old' | 'new';
+}) {
+  return (
+    <>
+      {segments.map((segment, index) =>
+        segment.changed ? (
+          <span
+            key={index}
+            className={wordChangeClass(side)}
+            data-review-word-change={wordChangeKind(side)}
+            title="Changed word"
+          >
+            {segment.text}
+          </span>
+        ) : (
+          <Fragment key={index}>{segment.text}</Fragment>
+        ),
+      )}
+    </>
+  );
+}
+
+/** Exactness guard: an overlay/split is used only when it reproduces `raw`. */
+function joinedText(segments: readonly { text: string }[] | null | undefined): string | null {
+  if (segments === null || segments === undefined) return null;
+  return segments.map((segment) => segment.text).join('');
+}
+
 export interface ReviewDiffProps {
   /** Review file path (the anchor's `path`). */
   path: string;
@@ -112,6 +205,11 @@ export interface ReviewDiffProps {
   activeAnchorKey?: string | null;
   /** Open the inline composer for a line (ReviewPanel also reveals comments). */
   onCommentClick: (anchor: ReviewAnchorLine) => void;
+  /**
+   * T102: show intra-line word marks (default true). ReviewPanel's optional
+   * "Inline changes" toggle can turn them off without touching the diff text.
+   */
+  showWordDiff?: boolean;
   /** Render the thread and/or composer under a commented or active line. */
   renderCommentSlot?: (
     anchor: ReviewAnchorLine,
@@ -127,10 +225,18 @@ export function ReviewDiff({
   showComments,
   activeAnchorKey = null,
   onCommentClick,
+  showWordDiff = true,
   renderCommentSlot,
 }: ReviewDiffProps) {
   const files = useMemo(() => parseUnifiedDiff(diff), [diff]);
   const grouped = useMemo(() => groupThreadsByAnchor(threads), [threads]);
+  // T102: token-level changed ranges for paired add/remove lines. Memoized on
+  // the diff/parsed files/toggle, so comments, selection and collapse never
+  // recompute it.
+  const wordDiff = useMemo(
+    () => (showWordDiff ? buildReviewWordDiff(diff, { parsed: files }) : null),
+    [diff, files, showWordDiff],
+  );
 
   // T92: lazy highlighter readiness + appearance ticks. Highlighting only
   // starts once a render has a diff there is something to highlight; unknown
@@ -195,6 +301,7 @@ export function ReviewDiff({
       aria-label="Unified diff"
       data-review-highlight={highlightState}
       data-review-language={language ?? undefined}
+      data-review-word-diff={wordDiff !== null ? 'on' : 'off'}
     >
       {files.map((file, fileIndex) => (
         <section
@@ -240,11 +347,50 @@ export function ReviewDiff({
                     reviewHighlightKey(fileIndex, hunkIndex, lineIndex),
                   );
                   const highlighted = line.text.length > 0 && (segments?.length ?? 0) > 0;
+                  // T102: only paired removed/added lines carry word ranges;
+                  // context lines, pure additions/deletions and unpaired rows
+                  // stay untouched.
+                  const wordSide: 'old' | 'new' | null =
+                    line.kind === 'remove' ? 'old' : line.kind === 'add' ? 'new' : null;
+                  const wordRanges: readonly ReviewWordRange[] =
+                    wordSide === null
+                      ? []
+                      : reviewWordRangesAt(
+                          wordDiff,
+                          reviewHighlightKey(fileIndex, hunkIndex, lineIndex),
+                          wordSide,
+                        );
+                  const hasWordMarks = line.text.length > 0 && wordRanges.length > 0;
                   let content: ReactNode;
                   if (line.text.length === 0) {
                     // Match the pre-T92 DOM: an empty code line is one space so
                     // the row keeps its line height/selectable width.
                     content = ' ';
+                  } else if (
+                    hasWordMarks &&
+                    wordSide !== null &&
+                    highlighted &&
+                    segments !== undefined
+                  ) {
+                    // T92 + T102: split Shiki tokens at word-range boundaries
+                    // and keep each token's inline colour/style.
+                    const overlay = overlayReviewWordRanges(segments, wordRanges);
+                    content =
+                      overlay !== null && joinedText(overlay) === line.text ? (
+                        <HighlightedWordLine segments={overlay} side={wordSide} />
+                      ) : (
+                        <HighlightedLine segments={segments} />
+                      );
+                  } else if (hasWordMarks && wordSide !== null) {
+                    // Plain path (unknown language / Shiki loading/failed):
+                    // word marks still render, with no token colours.
+                    const plain = splitReviewWordRanges(line.text, wordRanges);
+                    content =
+                      plain !== null && joinedText(plain) === line.text ? (
+                        <WordTextLine segments={plain} side={wordSide} />
+                      ) : (
+                        line.text
+                      );
                   } else if (highlighted && segments !== undefined) {
                     content = <HighlightedLine segments={segments} />;
                   } else {
@@ -319,6 +465,7 @@ export function ReviewDiff({
                         <span
                           className="diff-text"
                           data-review-highlighted={highlighted ? 'true' : 'false'}
+                          data-review-word-diff={hasWordMarks ? 'true' : 'false'}
                         >
                           {content}
                         </span>
