@@ -52,7 +52,6 @@ pub use attachments::{AttachmentInput, ReadImageAttachment};
 pub use bridge::{EventSink, TauriEventSink, AGENT_EVENT_NAME};
 pub use commands::{
     add_permission_rule, apply_opencode_mcp_import, bootstrap, cancel_turn, compact_now,
-AD
     complete_setup, create_worktree, delete_mcp_server, delete_session, export_session_json,
     fork_session, get_composer_menu, get_home_overview, get_settings_overview, get_setup_info,
     list_models, list_projects, list_sessions, list_workspace_tree, list_worktrees, load_session,
