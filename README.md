@@ -3981,11 +3981,11 @@ The repository follows [TruongTemplate](https://github.com/iant4093/TruongTempla
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked                     # 1550 tests
+cargo test --workspace --locked                     # 1555 tests
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
 cd apps/desktop
-npm test                                            # 1959 Vitest tests
+npm test                                            # 1972 Vitest tests
 npm run check                                       # tsc --noEmit
 npm run build
 ```
