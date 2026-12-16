@@ -13,10 +13,15 @@
 //!   for URL-bar/tool input *and* in every webview's `on_navigation` handler, so
 //!   a link click, redirect or script navigation cannot escape it.
 //! * **Hostile surfaces disabled (per webview/tab)** — new windows/pop-ups are
-//!   denied, downloads are denied, every permission request (camera,
-//!   microphone, geolocation, notifications, clipboard, …) is denied, each
-//!   webview is incognito (no persistent cookies/storage) and devtools are
-//!   never opened by this module.
+//!   denied, every permission request (camera, microphone, geolocation,
+//!   notifications, clipboard, …) is denied, each webview is incognito (no
+//!   persistent cookies/storage) and devtools are never opened by this module.
+//!   **Downloads (T95)** are no longer denied: every child webview's
+//!   `on_download` hook hands requests to [`crate::browser_downloads`], which
+//!   writes only into the managed `~/Downloads/TruongCode/` directory with
+//!   sanitized/collision-safe names, tracks entries (manager-level, bounded
+//!   history), emits `browser-download` to the main webview and lets the user
+//!   explicitly Open / Reveal a verified file. The page never chooses a path.
 //! * **T45 multi-tab model** — [`MAX_BROWSER_TABS`] (8) in-memory tabs. Each tab
 //!   owns its own history, loading/title/url state and its own native child
 //!   webview (label `browser-<n>`, never `main`), created lazily on the first
@@ -71,6 +76,9 @@ use crate::browser_diag::{
     console_read_script, network_read_script, parse_console_diagnostics, parse_network_diagnostics,
     ConsoleDiagnostics, ConsoleQuery, NetworkDiagnostics, NetworkQuery, DIAGNOSTICS_INIT_SCRIPT,
     MAX_NETWORK_ENTRIES,
+};
+use crate::browser_downloads::{
+    BrowserDownload, BrowserDownloads, DownloadStore, BROWSER_DOWNLOAD_EVENT,
 };
 use crate::browser_har::{har_json, write_har_file};
 
@@ -748,6 +756,10 @@ fn resolve_page_index(inner: &BrowserInner, tab_id: Option<&str>) -> Result<usiz
 pub struct BrowserManager {
     app: Option<AppHandle>,
     inner: Arc<Mutex<BrowserInner>>,
+    /// T95: manager-level download history + managed destination. Separate from
+    /// the per-tab state so downloads survive tab switches, tab close and
+    /// `browser_close_all` (history is in memory only; files live on disk).
+    downloads: Arc<Mutex<DownloadStore>>,
     /// Serializes child-webview creation so two concurrent commands can never
     /// race `add_child` with the same label.
     creation: Mutex<()>,
@@ -767,6 +779,10 @@ impl fmt::Debug for BrowserManager {
             .field("active", &inner.active)
             .field("visible", &inner.visible)
             .field("bounds", &inner.bounds)
+            .field(
+                "downloads",
+                &lock_downloads(&self.downloads).entries().len(),
+            )
             .finish()
     }
 }
@@ -775,6 +791,30 @@ fn lock_inner(shared: &Arc<Mutex<BrowserInner>>) -> MutexGuard<'_, BrowserInner>
     shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_downloads(shared: &Arc<Mutex<DownloadStore>>) -> MutexGuard<'_, DownloadStore> {
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Emit one download entry to the app webview only (never to child pages).
+fn emit_download(app: &AppHandle, entry: &BrowserDownload) {
+    let _ = app.emit_to(
+        tauri::EventTarget::webview("main"),
+        BROWSER_DOWNLOAD_EVENT,
+        entry,
+    );
+}
+
+/// Human display label for a child webview label (`browser-3` → `Tab 3`),
+/// stored on download entries so history stays meaningful after tab close.
+fn browser_tab_display_label(label: &str) -> String {
+    match label.strip_prefix(BROWSER_WEBVIEW_LABEL_PREFIX) {
+        Some(number) if !number.is_empty() => format!("Tab {number}"),
+        _ => "Tab".to_owned(),
+    }
 }
 
 fn emit_state(app: &AppHandle, state: &BrowserState) {
@@ -984,6 +1024,7 @@ impl BrowserManager {
         Self {
             app: Some(app),
             inner: Arc::new(Mutex::new(BrowserInner::new())),
+            downloads: Arc::new(Mutex::new(DownloadStore::new())),
             creation: Mutex::new(()),
             capture: tokio::sync::Mutex::new(()),
         }
@@ -997,6 +1038,7 @@ impl BrowserManager {
         Self {
             app: None,
             inner: Arc::new(Mutex::new(BrowserInner::new())),
+            downloads: Arc::new(Mutex::new(DownloadStore::new())),
             creation: Mutex::new(()),
             capture: tokio::sync::Mutex::new(()),
         }
@@ -1027,6 +1069,33 @@ impl BrowserManager {
             }
         }
         state
+    }
+
+    /// T95: newest-first managed download history (manager-level: survives tab
+    /// switches, tab close and `browser_close_all`; in memory only).
+    pub fn downloads(&self) -> BrowserDownloads {
+        lock_downloads(&self.downloads).snapshot()
+    }
+
+    /// T95: clear finished download history (completed + failed entries). Files
+    /// are never deleted, in-flight downloads keep running and stay listed.
+    pub fn clear_downloads(&self) -> BrowserDownloads {
+        lock_downloads(&self.downloads).clear_finished()
+    }
+
+    /// T95: open a completed managed download with the OS default handler.
+    /// Only an entry id is accepted; the store resolves the path and applies
+    /// the managed-directory / regular-file / no-symlink guard before spawning.
+    pub fn open_download(&self, id: &str) -> Result<(), String> {
+        let path = lock_downloads(&self.downloads).openable_path(id)?;
+        crate::browser_downloads::open_download_path(&path)
+    }
+
+    /// T95: reveal a completed managed download in the system file manager
+    /// (same id-only containment guard as [`Self::open_download`]).
+    pub fn reveal_download(&self, id: &str) -> Result<(), String> {
+        let path = lock_downloads(&self.downloads).openable_path(id)?;
+        crate::browser_downloads::reveal_download_path(&path)
     }
 
     /// All open tabs in creation order (active flag included).
@@ -1638,6 +1707,8 @@ impl BrowserManager {
         let app_download = app.clone();
         let shared_download = Arc::clone(&self.inner);
         let tab_download = tab_id.to_owned();
+        let downloads_store = Arc::clone(&self.downloads);
+        let label_download = browser_tab_display_label(&label);
         let app_load = app.clone();
         let shared_load = Arc::clone(&self.inner);
         let tab_load = tab_id.to_owned();
@@ -1667,21 +1738,74 @@ impl BrowserManager {
             NewWindowResponse::Deny
         })
         .on_download(move |_webview, event| {
-            debug_log(&format!("on_download [{tab_download}]"));
-            if let DownloadEvent::Requested { url, .. } = event {
-                {
-                    let mut inner = lock_inner(&shared_download);
-                    if let Some(index) = inner.tab_index(&tab_download) {
-                        inner.tabs[index].set_error(format!(
-                            "Downloads are blocked: {}",
-                            short_url(url.as_str(), 160)
-                        ));
+            // T95: every download request goes through the manager-level
+            // DownloadStore — the page never chooses a destination. The
+            // platform suggestion (wry's `destination` file name, which covers
+            // Content-Disposition / the `download` attribute) is sanitized;
+            // the destination is always managed_dir + safe filename.
+            match event {
+                DownloadEvent::Requested { url, destination } => {
+                    let suggested = destination
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned);
+                    let outcome = {
+                        let mut store = lock_downloads(&downloads_store);
+                        store.request(
+                            Some(&tab_download),
+                            Some(&label_download),
+                            &url,
+                            suggested.as_deref(),
+                        )
+                    };
+                    match outcome {
+                        Ok((entry, path)) => {
+                            *destination = path;
+                            debug_log(&format!(
+                                "download requested [{tab_download}] {} -> {}",
+                                short_url(url.as_str(), 140),
+                                entry.filename
+                            ));
+                            emit_download(&app_download, &entry);
+                            true
+                        }
+                        Err(reason) => {
+                            debug_log(&format!("download denied [{tab_download}] {reason}"));
+                            {
+                                let mut inner = lock_inner(&shared_download);
+                                if let Some(index) = inner.tab_index(&tab_download) {
+                                    inner.tabs[index]
+                                        .set_error(format!("Download blocked: {reason}"));
+                                }
+                            }
+                            publish_shared(&app_download, &shared_download);
+                            false
+                        }
                     }
                 }
-                publish_shared(&app_download, &shared_download);
+                DownloadEvent::Finished { url, path, success } => {
+                    // macOS reports `path: None`; the store falls back to the
+                    // destination assigned at request time. Unmatched or
+                    // duplicate finishes return `None` and emit nothing.
+                    let updated = {
+                        let mut store = lock_downloads(&downloads_store);
+                        store.finish(&url, path.as_deref(), success)
+                    };
+                    if let Some(entry) = updated {
+                        debug_log(&format!(
+                            "download finished [{tab_download}] {} -> {} ({:?})",
+                            short_url(url.as_str(), 140),
+                            entry.filename,
+                            entry.status
+                        ));
+                        emit_download(&app_download, &entry);
+                    }
+                    true
+                }
+                // `DownloadEvent` is #[non_exhaustive]: future events do not
+                // cancel an in-progress download.
+                _ => true,
             }
-            // Never allow a download in the in-app browser.
-            false
         })
         .on_permission_request(|_webview, _kind| {
             // Camera, microphone, geolocation, notifications, clipboard,
@@ -2290,6 +2414,50 @@ pub async fn export_browser_har(
     let json = har_json(&diag, env!("CARGO_PKG_VERSION"))?;
     let saved = write_har_file(&path, &json)?;
     Ok(saved.to_string_lossy().into_owned())
+}
+
+/// T95: list managed browser downloads, newest first. Manager-level (not
+/// per-tab): the history survives tab switches, tab close and `browser_close_all`
+/// and is in memory only. Entries carry a sanitized/redacted URL and a managed
+/// destination path; history is capped at 100 entries (`max_entries`).
+#[tauri::command]
+pub async fn browser_downloads(
+    manager: State<'_, Arc<BrowserManager>>,
+) -> Result<BrowserDownloads, String> {
+    Ok(manager.downloads())
+}
+
+/// T95: clear finished download history (completed + failed entries) and return
+/// the updated snapshot. Files are never deleted; in-flight downloads keep
+/// running (there is no platform cancel hook) and stay listed.
+#[tauri::command]
+pub async fn clear_browser_downloads(
+    manager: State<'_, Arc<BrowserManager>>,
+) -> Result<BrowserDownloads, String> {
+    Ok(manager.clear_downloads())
+}
+
+/// T95: open a completed managed download with the OS default handler. Only an
+/// entry id is accepted (never a path); the host re-verifies that the file is a
+/// regular file directly inside `~/Downloads/TruongCode/` (no symlinks) before
+/// launching a shell-free argv. User-triggered only — nothing is auto-opened.
+#[tauri::command]
+pub async fn open_browser_download(
+    manager: State<'_, Arc<BrowserManager>>,
+    id: String,
+) -> Result<(), String> {
+    manager.open_download(&id)
+}
+
+/// T95: reveal a completed managed download in the system file manager (Finder
+/// `open -R` / Explorer `/select,` / `xdg-open` the containing folder). Same
+/// id-only containment guard as [`open_browser_download`].
+#[tauri::command]
+pub async fn reveal_browser_download(
+    manager: State<'_, Arc<BrowserManager>>,
+    id: String,
+) -> Result<(), String> {
+    manager.reveal_download(&id)
 }
 
 /// T76: command-facing diagnostics error text. No page is a calm "open a page
@@ -3876,5 +4044,120 @@ mod tests {
         } else {
             assert!(error.to_string().contains("only available on macOS"));
         }
+    }
+
+    // ---- T95 managed downloads (manager-level) -----------------------------
+
+    #[test]
+    fn browser_tab_display_labels_are_stable_and_safe() {
+        assert_eq!(browser_tab_display_label("browser-1"), "Tab 1");
+        assert_eq!(browser_tab_display_label("browser-42"), "Tab 42");
+        assert_eq!(browser_tab_display_label("main"), "Tab");
+        assert_eq!(browser_tab_display_label("browser-"), "Tab");
+        assert_eq!(browser_tab_display_label("other-7"), "Tab");
+    }
+
+    #[tokio::test]
+    async fn browser_downloads_are_manager_level_and_survive_tab_close_and_close_all() {
+        let manager = BrowserManager::detached();
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("Downloads").join("TruongCode");
+        *lock_downloads(&manager.downloads) = DownloadStore::with_dir(dir.clone());
+
+        // Empty detached manager: clean empty snapshot, no window/page needed.
+        let empty = manager.downloads();
+        assert!(empty.entries.is_empty());
+        assert_eq!(
+            empty.max_entries,
+            crate::browser_downloads::MAX_DOWNLOAD_HISTORY
+        );
+
+        // A download requested by a real tab is tracked at manager level.
+        let state = manager.open_tab(None).expect("open tab");
+        let tab_id = state.active_tab_id.expect("tab id");
+        let label = state.tabs[0].title.clone();
+        assert_eq!(label, "");
+        let url = Url::parse("http://127.0.0.1:4188/report.txt").expect("url");
+        let (entry, destination) = {
+            let mut store = lock_downloads(&manager.downloads);
+            store
+                .request(Some(&tab_id), Some("Tab 1"), &url, Some("report.txt"))
+                .expect("request")
+        };
+        assert_eq!(entry.tab_id.as_deref(), Some(tab_id.as_str()));
+        assert_eq!(manager.downloads().entries.len(), 1);
+        std::fs::write(&destination, b"report bytes").expect("write file");
+        {
+            let mut store = lock_downloads(&manager.downloads);
+            let completed = store.finish(&url, None, true).expect("finish");
+            assert_eq!(completed.id, entry.id);
+        }
+
+        // Closing the requesting tab and then every tab keeps the history/file.
+        manager.close_tab(&tab_id).expect("close tab");
+        manager.close_all();
+        let after_close = manager.downloads();
+        assert_eq!(after_close.entries.len(), 1);
+        assert_eq!(after_close.entries[0].id, entry.id);
+        assert_eq!(after_close.entries[0].tab_label.as_deref(), Some("Tab 1"));
+        assert!(destination.exists(), "closing tabs never deletes files");
+        assert_eq!(
+            manager.downloads().entries[0].status,
+            crate::browser_downloads::DownloadStatus::Completed
+        );
+
+        // Unknown / in-flight ids are clean errors (never panic, never launch).
+        assert_eq!(
+            manager.open_download("dl_nope").expect_err("unknown open"),
+            crate::browser_downloads::UNKNOWN_DOWNLOAD_ERROR
+        );
+        assert_eq!(
+            manager
+                .reveal_download("dl_nope")
+                .expect_err("unknown reveal"),
+            crate::browser_downloads::UNKNOWN_DOWNLOAD_ERROR
+        );
+
+        // Clear history removes finished entries but never files.
+        let cleared = manager.clear_downloads();
+        assert!(cleared.entries.is_empty());
+        assert!(destination.exists(), "clearing history never deletes files");
+        assert!(manager.downloads().entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn browser_downloads_clear_keeps_in_flight_entries_and_rejects_them_for_open() {
+        let manager = BrowserManager::detached();
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("Downloads").join("TruongCode");
+        *lock_downloads(&manager.downloads) = DownloadStore::with_dir(dir);
+        let url = Url::parse("http://127.0.0.1:4188/slow.bin").expect("url");
+        let entry = {
+            let mut store = lock_downloads(&manager.downloads);
+            store
+                .request(None, None, &url, Some("slow.bin"))
+                .expect("request")
+                .0
+        };
+        // Still downloading: not openable/revealable yet, and Clear keeps it.
+        assert_eq!(
+            manager
+                .open_download(&entry.id)
+                .expect_err("in flight open"),
+            crate::browser_downloads::DOWNLOAD_IN_PROGRESS_ERROR
+        );
+        assert_eq!(
+            manager
+                .reveal_download(&entry.id)
+                .expect_err("in flight reveal"),
+            crate::browser_downloads::DOWNLOAD_IN_PROGRESS_ERROR
+        );
+        let snapshot = manager.clear_downloads();
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries[0].id, entry.id);
+        assert_eq!(
+            snapshot.entries[0].status,
+            crate::browser_downloads::DownloadStatus::Downloading
+        );
     }
 }

@@ -37,6 +37,9 @@ opencode-tui = { path = "../../../crates/tui" }
 portable-pty.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# T95: resolve the user's Downloads folder for the managed browser download
+# directory (`~/Downloads/TruongCode`); pinned in the workspace dependencies.
+directories.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 toml.workspace = true
