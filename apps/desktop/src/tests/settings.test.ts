@@ -49,7 +49,7 @@ import {
 } from '../lib/settings';
 
 describe('settings tabs', () => {
-  it('lists OpenCode-order settings pages incl. Worktrees and Server, with our advanced pages last (T9/T14/T37)', () => {
+  it('lists OpenCode-order settings pages incl. Worktrees and Server, with our advanced pages last (T9/T14/T37/T107)', () => {
     expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual([
       'preferences',
       'appearance',
@@ -66,6 +66,7 @@ describe('settings tabs', () => {
       'server',
       'permissions',
       'mcp',
+      'secrets',
     ]);
     expect(SETTINGS_TABS.map((tab) => tab.label)).toEqual([
       'Preferences',
@@ -83,6 +84,7 @@ describe('settings tabs', () => {
       'Server',
       'Permissions',
       'MCP servers',
+      'Secrets',
     ]);
     // Notifications is real (T10); no fake pages for unimplemented categories.
     const ids = SETTINGS_TABS.map((tab) => tab.id) as string[];

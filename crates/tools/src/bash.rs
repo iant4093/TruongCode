@@ -18,7 +18,16 @@
 //! an explicit workdir, and provider API-key environment variables are
 //! scrubbed from the child environment so an approved command cannot read keys
 //! that were only exported for the agent process.
+//!
+//! T107: when the tool is built with [`BashTool::with_env_secrets`], the
+//! workspace's resolved env secrets are injected **after** provider scrubbing
+//! (so a user-defined `*_API_KEY` secret works), and configured values are
+//! redacted from the tool output — including timeout partial output — with
+//! `***`. Background shells additionally redact their tail, full log and
+//! completion notice; see [`crate::background`] and
+//! [`opencode_core::secret_redaction`].
 
+use std::collections::BTreeMap;
 use std::io::Read;
 #[cfg(windows)]
 use std::io::Write;
@@ -29,6 +38,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use opencode_core::permission::PermissionAction;
+use opencode_core::secret_redaction::Redactor;
 use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 use portable_pty::{
     native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtyPair, PtySize,
@@ -37,6 +47,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
+use crate::env_secrets::{redactor_for_values, EnvSecretProvider};
 use crate::path_guard::guard_workspace_path;
 
 /// Default command timeout in milliseconds when `timeout_ms` is omitted.
@@ -76,6 +87,7 @@ const BASH_TRUNCATION_MARKER: &str = "\n... [bash output truncated at 2 MiB] ...
 #[derive(Debug, Default, Clone)]
 pub struct BashTool {
     log_root: Option<PathBuf>,
+    secrets: Option<Arc<dyn EnvSecretProvider>>,
 }
 
 impl BashTool {
@@ -89,6 +101,46 @@ impl BashTool {
     pub fn with_log_root(log_root: impl Into<PathBuf>) -> Self {
         Self {
             log_root: Some(log_root.into()),
+            secrets: None,
+        }
+    }
+
+    /// T107: create the `bash` tool with an env-secret provider. At every spawn
+    /// the provider is asked for the effective `NAME → value` map of this
+    /// runtime's workspace; the values are injected into the shell **after**
+    /// provider `*_API_KEY` scrubbing, and they are redacted from the tool
+    /// output (including timeout partial output), background tails, full logs
+    /// and completion notices. A provider error is reported as a clean tool
+    /// error instead of silently spawning a shell without secrets.
+    pub fn with_env_secrets(mut self, provider: Arc<dyn EnvSecretProvider>) -> Self {
+        self.secrets = Some(provider);
+        self
+    }
+
+    /// Resolve the effective env secrets for the next spawn. Empty when no
+    /// provider was configured (direct tool callers/tests keep the old
+    /// behavior).
+    fn resolve_secrets(&self) -> Result<BTreeMap<String, String>, ToolError> {
+        match &self.secrets {
+            None => Ok(BTreeMap::new()),
+            Some(provider) => provider.resolve().map_err(|error| {
+                ToolError::Other(format!(
+                    "could not load env secrets for shell injection: {error}; fix or remove the secrets store and retry"
+                ))
+            }),
+        }
+    }
+
+    /// Resolve the values to redact (may include an overridden global value
+    /// that is not in the effective environment map).
+    fn resolve_redaction_values(&self) -> Result<Vec<String>, ToolError> {
+        match &self.secrets {
+            None => Ok(Vec::new()),
+            Some(provider) => provider.redaction_values().map_err(|error| {
+                ToolError::Other(format!(
+                    "could not load env secrets for output redaction: {error}; fix or remove the secrets store and retry"
+                ))
+            }),
         }
     }
 
@@ -206,6 +258,18 @@ impl Tool for BashTool {
             return Err(ToolError::Cancelled);
         }
 
+        // T107: resolve the env secrets for this workspace at spawn time so a
+        // secret added or rotated in Settings → Secrets applies to the next
+        // command without rebuilding the runtime.
+        let secrets = self.resolve_secrets()?;
+        // Redact the union of the values about to be injected and every value
+        // the store reports for this workspace. The union keeps a concurrent
+        // rotation/removal between the two reads from leaving the injected
+        // (possibly stale) value unredacted.
+        let mut redaction_values: Vec<String> = secrets.values().cloned().collect();
+        redaction_values.extend(self.resolve_redaction_values()?);
+        let redactor = redactor_for_values(&redaction_values);
+
         if args.background {
             // T81: a background shell has no timeout unless one was requested;
             // an explicit background timeout stops the shell (`timed_out`).
@@ -221,11 +285,23 @@ impl Tool for BashTool {
                 ctx.session_id,
                 background_timeout,
                 self.background_log_root(),
+                crate::background::ShellSecrets {
+                    env: &secrets,
+                    redactor: &redactor,
+                },
             )
             .await;
         }
 
-        run_command(&args.command, &workdir, timeout_ms, &ctx.cancel).await
+        run_command(
+            &args.command,
+            &workdir,
+            timeout_ms,
+            &ctx.cancel,
+            &secrets,
+            &redactor,
+        )
+        .await
     }
 }
 
@@ -236,6 +312,8 @@ async fn run_command(
     workdir: &Path,
     timeout_ms: u64,
     cancel: &CancellationToken,
+    env: &BTreeMap<String, String>,
+    redactor: &Redactor,
 ) -> Result<ToolOutput, ToolError> {
     let pty_system = native_pty_system();
     let pair = pty_system
@@ -249,7 +327,7 @@ async fn run_command(
 
     let PtyPair { slave, master } = pair;
     let mut child = slave
-        .spawn_command(shell_command(command, workdir))
+        .spawn_command(shell_command(command, workdir, env))
         .map_err(|error| ToolError::Io(format!("failed to spawn shell: {error}")))?;
     // Close this process's copy of the slave side so the reader observes EOF
     // once the shell and every process attached to the terminal have exited.
@@ -311,14 +389,14 @@ async fn run_command(
             }
             close_master(&mut master);
             let raw = collect_output(reader, stop, output).await;
-            Err(ToolError::Timeout(timeout_message(timeout_ms, &raw)))
+            Err(ToolError::Timeout(timeout_message(timeout_ms, &raw, redactor)))
         }
         joined = &mut waiter => match joined {
             Ok(Ok(status)) => {
                 guard.disarm();
                 close_master(&mut master);
                 let raw = collect_output(reader, stop, output).await;
-                Ok(tool_output(&raw, status.exit_code()))
+                Ok(tool_output(&raw, status.exit_code(), redactor))
             }
             Ok(Err(error)) => {
                 close_master(&mut master);
@@ -341,26 +419,37 @@ async fn run_command(
 /// `CommandBuilder::new` inherits the current process environment, minus
 /// provider API-key variables (see [`scrub_provider_env`]).
 #[cfg(unix)]
-fn shell_command(command: &str, workdir: &Path) -> CommandBuilder {
+fn shell_command(command: &str, workdir: &Path, env: &BTreeMap<String, String>) -> CommandBuilder {
     let (program, flag, argument) = shell_invocation(command);
     let mut builder = CommandBuilder::new(program);
     builder.arg(flag);
     builder.arg(argument);
     builder.cwd(workdir);
     scrub_provider_env(&mut builder);
+    inject_env(&mut builder, env);
     builder
 }
 
 /// Build the platform shell invocation for `command` in `workdir`.
 #[cfg(windows)]
-fn shell_command(command: &str, workdir: &Path) -> CommandBuilder {
+fn shell_command(command: &str, workdir: &Path, env: &BTreeMap<String, String>) -> CommandBuilder {
     let (program, flag, argument) = shell_invocation(command);
     let mut builder = CommandBuilder::new(program);
     builder.arg(flag);
     builder.arg(argument);
     builder.cwd(workdir);
     scrub_provider_env(&mut builder);
+    inject_env(&mut builder, env);
     builder
+}
+
+/// T107: set the resolved env-secret values on a foreground PTY shell after
+/// provider API-key scrubbing (so a user-defined `*_API_KEY` is injected only
+/// because the user explicitly stored it as a secret).
+fn inject_env(builder: &mut CommandBuilder, env: &BTreeMap<String, String>) {
+    for (name, value) in env {
+        builder.env(name, value);
+    }
 }
 
 /// The platform shell invocation shared by the foreground PTY and the
@@ -411,8 +500,8 @@ pub(crate) fn is_provider_api_key(name: &str) -> bool {
 }
 
 /// Format the tool output: decoded command output plus one exit-code line.
-fn tool_output(raw: &[u8], exit_code: u32) -> ToolOutput {
-    let mut content = decode_output(raw);
+fn tool_output(raw: &[u8], exit_code: u32, redactor: &Redactor) -> ToolOutput {
+    let mut content = redactor.redact(&decode_output(raw));
     if !content.is_empty() && !content.ends_with('\n') {
         content.push('\n');
     }
@@ -428,8 +517,8 @@ fn tool_output(raw: &[u8], exit_code: u32) -> ToolOutput {
 
 /// Build the timeout error message, including any partial output collected
 /// before the process tree was killed.
-fn timeout_message(timeout_ms: u64, raw: &[u8]) -> String {
-    let partial = decode_output(raw);
+fn timeout_message(timeout_ms: u64, raw: &[u8], redactor: &Redactor) -> String {
+    let partial = redactor.redact(&decode_output(raw));
     let trimmed = partial.trim_end();
     let mut message = format!("command timed out after {timeout_ms} ms");
     if !trimmed.is_empty() {

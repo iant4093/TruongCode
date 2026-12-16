@@ -55,6 +55,8 @@ pub mod workspace_files;
 pub mod worktrees;
 
 #[cfg(test)]
+mod env_secrets_tests;
+#[cfg(test)]
 mod mcp_auth_tests;
 #[cfg(test)]
 mod mcp_live_tests;
@@ -81,19 +83,20 @@ pub use commands::{
     export_review_patch, export_session_json, fork_session, fork_session_from_message,
     get_composer_menu, get_home_overview, get_settings_overview, get_setup_info,
     get_worktree_settings, import_session_file, invoke_mcp_prompt, list_empty_sessions,
-    list_models, list_projects, list_sessions, list_workspace_tree, list_worktrees, load_session,
-    mcp_auth_status, move_session, move_session_targets, new_session, open_in_editor,
-    open_in_editors, open_session_anywhere, open_workspace, pending_questions,
+    list_env_secrets, list_models, list_projects, list_sessions, list_workspace_tree,
+    list_worktrees, load_session, mcp_auth_status, move_session, move_session_targets, new_session,
+    open_in_editor, open_in_editors, open_session_anywhere, open_workspace, pending_questions,
     preview_opencode_mcp_import, prune_empty_sessions, read_clipboard_text, read_image_attachment,
-    read_workspace_file, read_workspace_media, redo_snapshot, remove_permission_rule,
-    remove_worktree, rename_session, reply_permission, retry_mcp_auth, reveal_in_file_manager,
-    review_changes, review_session, rewind_session_to_message, save_custom_agent,
-    save_custom_command, save_custom_skill, search_sessions, search_workspace_files, send_prompt,
-    send_prompt_to_session, set_agent, set_auto_resume, set_general_model, set_mcp_server_enabled,
-    set_model, set_permission, set_reasoning_effort, set_subagent_model, set_title_model,
-    set_worktree_startup, sign_out_mcp, skip_question, start_mcp_oauth, steer_prompt,
-    steer_session_prompt, stop_session_turn, switch_mode, undo_snapshot, upsert_mcp_server,
-    workspace_file_stat, workspace_relative_path, write_session_export,
+    read_workspace_file, read_workspace_media, redo_snapshot, remove_env_secret,
+    remove_permission_rule, remove_worktree, rename_session, reply_permission, retry_mcp_auth,
+    reveal_in_file_manager, review_changes, review_session, rewind_session_to_message,
+    save_custom_agent, save_custom_command, save_custom_skill, search_sessions,
+    search_workspace_files, send_prompt, send_prompt_to_session, set_agent, set_auto_resume,
+    set_env_secret, set_general_model, set_mcp_server_enabled, set_model, set_permission,
+    set_reasoning_effort, set_subagent_model, set_title_model, set_worktree_startup, sign_out_mcp,
+    skip_question, start_mcp_oauth, steer_prompt, steer_session_prompt, stop_session_turn,
+    switch_mode, undo_snapshot, upsert_mcp_server, workspace_file_stat, workspace_relative_path,
+    write_session_export,
 };
 pub use dto::{
     ComposerCommand, ComposerMcpPrompt, ComposerMcpPromptArgument, ComposerMenu,
@@ -312,6 +315,9 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             get_worktree_settings,
             set_worktree_startup,
             get_settings_overview,
+            list_env_secrets,
+            set_env_secret,
+            remove_env_secret,
             set_permission,
             set_title_model,
             set_auto_resume,

@@ -19,6 +19,7 @@ import {
   GitBranch,
   Info,
   Keyboard,
+  KeyRound,
   Palette,
   Plug,
   RadioTower,
@@ -57,6 +58,7 @@ import { AgentsPanel } from './AgentsPanel';
 import { SkillsPanel } from './SkillsPanel';
 import { McpPanel, PermissionsPanel, ShortcutsPanel } from './SettingsPanels';
 import { WorktreesPanel } from './WorktreesPanel';
+import { SecretsPanel } from './SecretsPanel';
 import {
   AboutPanel,
   AppearancePanel,
@@ -84,6 +86,7 @@ const SETTINGS_TAB_ICONS = {
   server: RadioTower,
   permissions: ShieldCheck,
   mcp: Server,
+  secrets: KeyRound,
 } as const;
 
 export function SettingsView({
@@ -679,6 +682,8 @@ export function SettingsView({
               onRetryMcpAuth={onRetryMcpAuth}
             />
           )}
+
+          {activeTab === 'secrets' && <SecretsPanel phase={phase} locked={inFlight} />}
         </div>
 
         {inFlight && activeTab !== 'about' && (

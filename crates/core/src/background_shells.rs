@@ -60,6 +60,7 @@ use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use crate::now_millis;
+use crate::secret_redaction::Redactor;
 
 /// Bytes of output retained per background shell (the most recent 64 KiB).
 pub const BACKGROUND_OUTPUT_CAPACITY: usize = 64 * 1024;
@@ -338,6 +339,11 @@ pub struct ShellEntry {
     log_path: OnceLock<PathBuf>,
     /// T90: completion-event sink installed by the registry at registration.
     completion_events: Mutex<Option<broadcast::Sender<BackgroundCompletionEvent>>>,
+    /// T107: redactor over the env-secret values injected into this shell at
+    /// spawn. It is a snapshot for the lifetime of the shell (a later rotation
+    /// or removal of a secret never un-redacts output this shell already
+    /// produced). `None`/empty when the shell was started without secrets.
+    redaction: Mutex<Option<Redactor>>,
 }
 
 impl ShellEntry {
@@ -369,6 +375,7 @@ impl ShellEntry {
             notification_id: Uuid::new_v4(),
             log_path: OnceLock::new(),
             completion_events: Mutex::new(None),
+            redaction: Mutex::new(None),
         }
     }
 
@@ -420,6 +427,58 @@ impl ShellEntry {
     /// entry is evicted or its session/workspace/registry is shut down.
     pub fn log_path(&self) -> Option<&Path> {
         self.log_path.get().map(PathBuf::as_path)
+    }
+
+    /// T107: install the redactor for the env-secret values injected into this
+    /// shell at spawn. Called once by the `bash` tool before supervision
+    /// starts; the latest call wins. With no values (or only values shorter
+    /// than the redaction threshold) the redactor is inactive and every
+    /// redaction helper is an identity.
+    pub fn set_redaction_values(&self, values: Vec<String>) {
+        self.set_redactor(Redactor::new(values));
+    }
+
+    /// T107: install a prebuilt redactor (the `bash` tool builds one over the
+    /// resolved env-secret values and reuses it for the full log and notice).
+    pub fn set_redactor(&self, redactor: Redactor) {
+        match self.redaction.lock() {
+            Ok(mut slot) => *slot = Some(redactor),
+            Err(poisoned) => *poisoned.into_inner() = Some(redactor),
+        }
+    }
+
+    /// Whether any injected secret value is eligible for redaction in this
+    /// shell's output (used by the tools to label the full log as redacted).
+    pub fn redaction_active(&self) -> bool {
+        match self.redaction.lock() {
+            Ok(slot) => slot.as_ref().is_some_and(Redactor::is_active),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .as_ref()
+                .is_some_and(Redactor::is_active),
+        }
+    }
+
+    /// T107: redact configured env-secret values from `text` (model-facing
+    /// shell output, tails and completion notices). A snapshot of the redactor
+    /// is cloned under the lock so matching never holds the mutex.
+    pub fn redact_text(&self, text: &str) -> String {
+        let redactor = match self.redaction.lock() {
+            Ok(slot) => slot.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        match redactor {
+            Some(redactor) => redactor.redact(text),
+            None => text.to_owned(),
+        }
+    }
+
+    /// Clone the shell's redactor snapshot, if one was installed.
+    pub fn redactor(&self) -> Option<Redactor> {
+        match self.redaction.lock() {
+            Ok(slot) => slot.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
     }
 
     /// Install the registry's completion-event sender (registration only; a
@@ -894,6 +953,9 @@ impl BackgroundShells {
             }
             let output = entry.output(NOTICE_OUTPUT_TAIL_BYTES);
             let output_tail = crate::background_shells::decode_for_notice(&output.bytes);
+            // T107: the notice is model-facing; never surface injected secret
+            // values in its bounded output tail.
+            let output_tail = entry.redact_text(&output_tail);
             notices.push(BackgroundNotice {
                 shell_id: entry.id().to_owned(),
                 notification_id: entry.notification_id(),

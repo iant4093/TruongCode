@@ -70,6 +70,9 @@ use opencode_integrations::config::{
     CustomAgentDefinition, CustomAgentInput, CustomAgentToolPolicy, CustomCommandInput,
     CustomSkillInput,
 };
+use opencode_integrations::env_secrets::{
+    EnvSecretScope, EnvSecretStore, MAX_ENV_SECRETS_PER_SCOPE,
+};
 use opencode_integrations::mcp::{
     revoke_stored_tokens, McpAuthState, McpAuthStatus, McpCatalogChangeKind, McpManager,
     McpOAuthFlow, McpPromptRole, McpServerConfig, McpServerOutcome, McpTransport,
@@ -95,12 +98,12 @@ use crate::bridge::{
 use crate::dto::{
     project_name, reasoning_variants, CommandOverridesDto, ComposerCommand, ComposerMcpPrompt,
     ComposerMcpPromptArgument, ComposerMenu, ComposerSkill, CustomAgentInputDto,
-    CustomAgentSettingDto, CustomCommandInputDto, CustomSkillInputDto, HomeOverview,
-    HomeSessionDto, McpAuthStatusDto, McpImportApplyResult, McpImportPreview, McpPromptMessageDto,
-    McpPromptResultDto, MessageDto, ModelDto, MoveTargetGroup, MoveTargetKind, MoveTargetLocation,
-    MoveTargets, ProjectDto, ReasoningVariantDto, ReviewPatchExport, SendPromptResult,
-    SessionDetail, SessionDto, SessionExport, SettingsOverview, SteerPromptResult, UndoResult,
-    WorkspaceSnapshot,
+    CustomAgentSettingDto, CustomCommandInputDto, CustomSkillInputDto, EnvSecretDto,
+    EnvSecretInputDto, EnvSecretsOverview, HomeOverview, HomeSessionDto, McpAuthStatusDto,
+    McpImportApplyResult, McpImportPreview, McpPromptMessageDto, McpPromptResultDto, MessageDto,
+    ModelDto, MoveTargetGroup, MoveTargetKind, MoveTargetLocation, MoveTargets, ProjectDto,
+    ReasoningVariantDto, ReviewPatchExport, SendPromptResult, SessionDetail, SessionDto,
+    SessionExport, SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
 };
 use crate::export_file::write_session_export_file;
 use crate::mcp_auth::{McpAuthChangedEvent, McpAuthEventSink};
@@ -639,6 +642,79 @@ fn agent_scope(scope: &str) -> Result<ConfigScope, String> {
             "unknown agent scope `{other}`; expected `project` or `global`"
         )),
     }
+}
+
+/// T107: map the wire env-secret scope string (`project` / `global`).
+fn env_secret_scope(scope: &str) -> Result<EnvSecretScope, String> {
+    let normalized = scope.trim().to_ascii_lowercase();
+    EnvSecretScope::parse(&normalized).ok_or_else(|| {
+        format!("unknown env secret scope `{scope}`; expected `project` or `global`")
+    })
+}
+
+/// T107: resolve which workspace an env-secret edit targets.
+///
+/// The host is authoritative: the target is always the **active** runtime's
+/// workspace. When the UI sends `workspace_path` it is only a guard — it must
+/// canonicalize to the same directory, otherwise the edit is refused (a
+/// project secret can never be written for an arbitrary path supplied over
+/// IPC). Global secrets use the same guard when a path is supplied.
+fn env_secret_active_workspace(
+    runtime: &Runtime,
+    requested: Option<&str>,
+) -> Result<PathBuf, String> {
+    let active = runtime.workspace_root.clone();
+    let Some(requested) = requested else {
+        return Ok(active);
+    };
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return Err("workspace path cannot be empty".to_owned());
+    }
+    let requested_canonical = std::fs::canonicalize(requested)
+        .map_err(|error| format!("cannot resolve workspace `{requested}`: {error}"))?;
+    let active_canonical = std::fs::canonicalize(&active).unwrap_or_else(|_| active.clone());
+    if requested_canonical != active_canonical {
+        return Err(format!(
+            "env secrets can only be edited for the active workspace (`{}`); switch to `{requested}` first",
+            normalize_path(&active_canonical)
+        ));
+    }
+    Ok(active)
+}
+
+/// T107: metadata-only Settings → Secrets overview for `workspace`.
+fn env_secrets_overview(
+    store: &EnvSecretStore,
+    workspace: &Path,
+) -> Result<EnvSecretsOverview, String> {
+    let rows = store.list(workspace).map_err(|error| error.to_string())?;
+    let mut global = Vec::new();
+    let mut project = Vec::new();
+    for row in rows {
+        let dto = EnvSecretDto {
+            name: row.name,
+            scope: row.scope.as_str().to_owned(),
+            updated_at: row.updated_at,
+        };
+        match row.scope {
+            EnvSecretScope::Global => global.push(dto),
+            EnvSecretScope::Project => project.push(dto),
+        }
+    }
+    let workspace_path = normalize_path(workspace);
+    let workspace_name = workspace
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| workspace_path.clone());
+    Ok(EnvSecretsOverview {
+        workspace_path,
+        workspace_name,
+        global,
+        project,
+        max_per_scope: MAX_ENV_SECRETS_PER_SCOPE,
+    })
 }
 
 /// T82: map the wire mode string (`primary` / `subagent` / `all`).
@@ -3906,6 +3982,94 @@ impl AppRuntime {
         let mut overview = overview_with_custom_agents(&runtime, &raw);
         self.apply_mcp_auth_overrides(&mut overview).await;
         Ok(overview)
+    }
+
+    /// T107: Settings → Secrets overview for the **active** workspace:
+    /// global and project metadata only (name, scope, `updated_at`). No value,
+    /// length or hash ever crosses IPC; the store is read fresh from disk so a
+    /// rotation made elsewhere (for example by the CLI) is reflected.
+    pub async fn list_env_secrets(&self) -> Result<EnvSecretsOverview, String> {
+        let runtime = self.require_runtime().await?;
+        let store = EnvSecretStore::from_paths(&runtime.loaded.paths);
+        env_secrets_overview(&store, &runtime.workspace_root)
+    }
+
+    /// T107: create or rotate one env secret for the active workspace.
+    ///
+    /// * `scope` is `project` (default in the UI; keyed by the canonical
+    ///   active workspace) or `global` (shared by every workspace).
+    /// * `workspace_path`, when provided, is only an active-workspace guard:
+    ///   it must canonicalize to the workspace the host is currently
+    ///   displaying, so the UI can never write project secrets for an
+    ///   arbitrary path. Omit/`null` uses the active workspace.
+    /// * The value is write-only: validated (`[A-Z][A-Z0-9_]{0,63}` name,
+    ///   reserved names refused, non-empty ≤16 KiB, no NUL) and written
+    ///   atomically to the `0600` store; it is never logged, returned or
+    ///   included in an error. Resolves with refreshed metadata.
+    /// * Allowed while turns run; the next shell spawn / tool call resolves
+    ///   the store fresh, so no runtime rebuild is needed. Refused only while
+    ///   a workspace transition is in flight.
+    pub async fn set_env_secret(
+        &self,
+        input: EnvSecretInputDto,
+    ) -> Result<EnvSecretsOverview, String> {
+        let runtime = self.require_runtime().await?;
+        self.ensure_env_secret_editable().await?;
+        let scope = env_secret_scope(&input.scope)?;
+        let workspace = env_secret_active_workspace(&runtime, input.workspace_path.as_deref())?;
+        let store = EnvSecretStore::from_paths(&runtime.loaded.paths);
+        let name = input.name;
+        let value = input.value;
+        let save_store = store.clone();
+        let save_workspace = workspace.clone();
+        tokio::task::spawn_blocking(move || save_store.set(&save_workspace, &name, &value, scope))
+            .await
+            .map_err(|error| format!("could not save the env secret: {error}"))?
+            .map_err(|error| error.to_string())?;
+        env_secrets_overview(&store, &runtime.workspace_root)
+    }
+
+    /// T107: remove one env secret from the active workspace's project scope
+    /// or from the global scope, resolving with refreshed metadata. `scope`
+    /// is `project` or `global`; `workspace_path` is the same optional
+    /// active-workspace guard as [`Self::set_env_secret`]. Removing a missing
+    /// name is an idempotent success (the refreshed list is the truth).
+    /// Allowed while turns run; refused only during a workspace transition.
+    pub async fn remove_env_secret(
+        &self,
+        name: &str,
+        scope: &str,
+        workspace_path: Option<&str>,
+    ) -> Result<EnvSecretsOverview, String> {
+        let runtime = self.require_runtime().await?;
+        self.ensure_env_secret_editable().await?;
+        let scope = env_secret_scope(scope)?;
+        let workspace = env_secret_active_workspace(&runtime, workspace_path)?;
+        let store = EnvSecretStore::from_paths(&runtime.loaded.paths);
+        let name = name.to_owned();
+        let remove_store = store.clone();
+        let remove_workspace = workspace.clone();
+        tokio::task::spawn_blocking(move || remove_store.remove(&remove_workspace, &name, scope))
+            .await
+            .map_err(|error| format!("could not remove the env secret: {error}"))?
+            .map_err(|error| error.to_string())?;
+        env_secrets_overview(&store, &runtime.workspace_root)
+    }
+
+    /// T107: env-secret edits are allowed while turns run, but not while a
+    /// workspace switch/display transition is in flight (mirrors the custom
+    /// skill/agent manager guard).
+    async fn ensure_env_secret_editable(&self) -> Result<(), String> {
+        let state = self.inner.lock().await;
+        if state.retired {
+            return Err(state.unavailable_error());
+        }
+        if state.transitioning || state.display_switching {
+            return Err(
+                "another workspace operation is in progress; try again in a moment".to_owned(),
+            );
+        }
+        Ok(())
     }
 
     /// Change one global permission action to `allow`, `ask` or `deny` (T6.3).
@@ -7252,6 +7416,33 @@ impl AppRuntime {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Test-only (T107): the live tool set of the displayed runtime (the same
+    /// `live_tools()` list runners receive: redaction-wrapped built-ins, MCP,
+    /// browser and question tools), for env-secret injection/redaction tests
+    /// against the real runtime wiring without a provider turn.
+    #[cfg(test)]
+    pub(crate) async fn active_tool(
+        &self,
+        name: &str,
+    ) -> Option<Arc<dyn opencode_core::tool::Tool>> {
+        let state = self.inner.lock().await;
+        let runtime = state.runtime.as_ref()?;
+        runtime
+            .live_tools()
+            .into_iter()
+            .find(|tool| tool.name() == name)
+    }
+
+    /// Test-only (T107): the displayed runtime's canonical workspace root.
+    #[cfg(test)]
+    pub(crate) async fn active_workspace_root(&self) -> Option<PathBuf> {
+        let state = self.inner.lock().await;
+        state
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.workspace_root.clone())
     }
 
     /// Test-only T70: the displayed runtime's workspace/model plus the first

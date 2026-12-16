@@ -104,6 +104,7 @@ pub mod history;
 pub mod inventory;
 pub mod mcp_auth;
 pub mod search;
+pub mod secrets;
 pub mod transfer;
 
 /// Binary name used by Clap help/version output.
@@ -155,6 +156,8 @@ pub enum Command {
     Models(ModelsArgs),
     /// Manage provider credentials (store, list or remove API keys).
     Auth(AuthArgs),
+    /// Manage write-only env secrets injected into shell commands (T107).
+    Secrets(SecretsArgs),
 }
 
 /// `opencode-rs run "<prompt>" [--continue|-c | --session <uuid>] [--agent <name>] [--model <id>] [--mode <build|plan>] [--yes] [--json]`.
@@ -416,6 +419,46 @@ pub enum AuthCommand {
     },
 }
 
+/// `opencode-rs secrets <command>` (T107): manage the write-only env-secret
+/// store shared with the desktop Settings → Secrets page and the TUI/CLI
+/// runtime. Values are read from stdin (prompted with echo disabled on a
+/// terminal), stored in the `0600` secrets file and never printed or listed.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct SecretsArgs {
+    /// Secrets action to perform.
+    #[command(subcommand)]
+    pub command: SecretsCommand,
+}
+
+/// `opencode-rs secrets <set|list|remove>`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum SecretsCommand {
+    /// Store or rotate one env secret (value read from stdin; one trailing newline stripped; never echoed when typed on a terminal).
+    Set {
+        /// Environment variable name (`[A-Z][A-Z0-9_]{0,63}`, e.g. `DEPLOY_TOKEN`).
+        name: String,
+        /// Store in the global scope (every workspace) instead of this project.
+        #[arg(long)]
+        global: bool,
+        /// Project workspace root for the project scope (default: the current directory).
+        #[arg(long, value_name = "PATH")]
+        workspace: Option<PathBuf>,
+    },
+    /// List secret metadata (name, scope, updated) — never values.
+    List(ListArgs),
+    /// Remove one secret from the project (default) or global scope.
+    Remove {
+        /// Environment variable name to remove.
+        name: String,
+        /// Remove from the global scope instead of this project.
+        #[arg(long)]
+        global: bool,
+        /// Project workspace root for the project scope (default: the current directory).
+        #[arg(long, value_name = "PATH")]
+        workspace: Option<PathBuf>,
+    },
+}
+
 /// CLI spelling of the runnable agent modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliMode {
@@ -515,6 +558,7 @@ async fn dispatch(command: Command) -> Result<i32, CliError> {
         Command::Doctor(args) => doctor_command(args).await,
         Command::Models(args) => models_command(args).await,
         Command::Auth(args) => auth_command(args).await,
+        Command::Secrets(args) => secrets::secrets_command(args).await,
     }
 }
 
@@ -2083,7 +2127,7 @@ async fn auth_set(provider: &str) -> Result<i32, CliError> {
 
 /// Read one line from an interactive terminal with echo disabled (raw mode),
 /// so the API key is never echoed to the screen. Restores cooked mode on drop.
-fn read_secret_line() -> io::Result<String> {
+pub(crate) fn read_secret_line() -> io::Result<String> {
     use crossterm::event::{read, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 
