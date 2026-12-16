@@ -1,11 +1,15 @@
 // T46: pure helpers behind quoting transcript text into the composer.
+// T49 extends the same quote pipeline to Terminal selections and Review diff
+// selections: a quote's source (`role`) is now User / Assistant / Terminal /
+// Review, with an optional detail (a Review file path; a terminal label) shown
+// after a `·` in the card label and the composed prompt marker.
 //
 // A quote is a small in-memory record of a passage the user selected (or a
 // whole message they picked from the message context menu): its role, the
 // normalized/capped text, the turn it came from and the persisted message id
 // when one exists. Quotes are *not* OpenCode's full annotations system: this
-// is transcript quoting only (no browser/terminal/review annotations, no file
-// line comments, no per-quote comment thread).
+// is selection quoting into the composer only (no browser-page annotations,
+// no file line comments, no per-quote comment thread).
 //
 // No React/DOM/Tauri here so the normalization, caps, dedupe/limit rules,
 // composer send rule, prompt formatting and floating-button placement are all
@@ -13,16 +17,30 @@
 
 import type { TurnView } from './ledger';
 
-export type QuoteRole = 'user' | 'assistant';
+/**
+ * Where a quote was captured from: the T46 transcript roles plus T49 Terminal
+ * and Review. The field keeps its T46 name (`role`) on `QuoteDraft` /
+ * `MessageQuote` for compatibility; `QuoteSource` is the clearer alias.
+ */
+export type QuoteRole = 'user' | 'assistant' | 'terminal' | 'review';
+export type QuoteSource = QuoteRole;
+/** Transcript roles only: a message has an owning turn/message anchor. */
+export type TranscriptQuoteRole = 'user' | 'assistant';
 
 /** What a capture surface hands to App before an id is assigned. */
 export interface QuoteDraft {
   role: QuoteRole;
   text: string;
-  /** Ledger turn id (`TurnView.id`) the passage belongs to. */
+  /** Ledger turn id (`TurnView.id`) the passage belongs to; '' for terminal/review. */
   turnId: string;
-  /** Persisted message id when known; null for optimistic/streaming turns. */
+  /** Persisted message id when known; null for optimistic/streaming turns and terminal/review. */
   messageId: string | null;
+  /**
+   * Optional source detail (a Review file path / terminal label) rendered after
+   * a `·`: `Review · src/foo.ts`. Normalized/capped when added; transcript
+   * sources ignore it so the T46 draft shapes stay unchanged.
+   */
+  detail?: string;
 }
 
 /** One quote card attached to the composer. */
@@ -34,6 +52,8 @@ export interface MessageQuote extends QuoteDraft {
 export const MAX_QUOTES = 3;
 /** Per-quote cap (after normalization), including the ellipsis when truncated. */
 export const MAX_QUOTE_CHARS = 1200;
+/** Per-quote source-detail cap (review path / terminal label), including `…`. */
+export const MAX_QUOTE_DETAIL_CHARS = 120;
 /** Appended when a quote is capped; never counted twice. */
 export const QUOTE_ELLIPSIS = '…';
 /** Header the model sees before the blockquote(s) in the composed prompt. */
@@ -88,6 +108,35 @@ export function normalizeQuoteText(raw: string): string {
 }
 
 /**
+ * Lighter normalization for Terminal output and Review diff selections: keep
+ * indentation and inner spacing (code layout and columns matter), while still
+ * normalizing CRLF/NBSP, dropping trailing whitespace, outer blank lines and
+ * collapsing 3+ newlines to one blank line. Capping is applied separately.
+ */
+export function normalizeQuotePassage(raw: string): string {
+  if (typeof raw !== 'string') return '';
+  const lines = raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/\u00a0/g, ' ')
+    .split('\n')
+    .map((line) => line.replace(/[ \t\f\v]+$/g, ''));
+  while (lines.length > 0 && lines[0].trim().length === 0) lines.shift();
+  while (lines.length > 0 && lines[lines.length - 1].trim().length === 0) lines.pop();
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n');
+}
+
+/**
+ * Source-aware normalization: transcript prose uses the T46 moderate collapse
+ * (runs of spaces/tabs collapse, each line trims), while Terminal/Review keep
+ * layout via `normalizeQuotePassage`. Unknown sources fall back to prose.
+ */
+export function normalizeQuoteTextForSource(source: QuoteSource, raw: string): string {
+  return source === 'terminal' || source === 'review'
+    ? normalizeQuotePassage(raw)
+    : normalizeQuoteText(raw);
+}
+
+/**
  * Cap a normalized passage to `max` characters (code points, so an emoji is
  * never split), appending `…` when truncated. The final text is at most `max`
  * code points including the ellipsis.
@@ -99,14 +148,51 @@ export function capQuoteText(text: string, max: number = MAX_QUOTE_CHARS): strin
   return `${chars.slice(0, limit - 1).join('').trimEnd()}${QUOTE_ELLIPSIS}`;
 }
 
-/** Display label for a quote's source (`User` / `Assistant`). */
-export function quoteRoleLabel(role: QuoteRole): 'User' | 'Assistant' {
-  return role === 'user' ? 'User' : 'Assistant';
+const QUOTE_SOURCE_NAMES: Record<string, string> = {
+  user: 'User',
+  assistant: 'Assistant',
+  terminal: 'Terminal',
+  review: 'Review',
+};
+
+/**
+ * Base display label for a quote's source (`User` / `Assistant` / `Terminal`
+ * / `Review`). Unknown sources fall back to `Selection` rather than
+ * mislabelling a passage as a transcript role.
+ */
+export function quoteRoleLabel(role: QuoteRole): string {
+  return QUOTE_SOURCE_NAMES[role] ?? 'Selection';
 }
 
-/** Card source copy (`Quoted from User` / `Quoted from Assistant`). */
-export function quoteSourceLabel(role: QuoteRole): string {
-  return `Quoted from ${quoteRoleLabel(role)}`;
+/**
+ * Normalize an optional source detail (review file path / terminal label) to
+ * one capped line. Blank/whitespace-only details become `undefined`.
+ */
+export function normalizeQuoteDetail(detail?: string | null): string | undefined {
+  if (typeof detail !== 'string') return undefined;
+  const oneLine = detail.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (oneLine.length === 0) return undefined;
+  return capQuoteText(oneLine, MAX_QUOTE_DETAIL_CHARS);
+}
+
+/**
+ * Source name with an optional detail: `Review · src/foo.ts`. Details are only
+ * appended for non-transcript sources (User/Assistant cards stay exactly as
+ * T46 rendered them); an empty detail leaves the base label.
+ */
+export function quoteSourceName(role: QuoteRole, detail?: string | null): string {
+  const label = quoteRoleLabel(role);
+  if (role === 'user' || role === 'assistant') return label;
+  const normalized = normalizeQuoteDetail(detail);
+  return normalized !== undefined ? `${label} · ${normalized}` : label;
+}
+
+/**
+ * Card source copy (`Quoted from User`, `Quoted from Terminal`,
+ * `Quoted from Review · src/foo.ts`).
+ */
+export function quoteSourceLabel(role: QuoteRole, detail?: string | null): string {
+  return `Quoted from ${quoteSourceName(role, detail)}`;
 }
 
 export type QuoteAddReason = 'added' | 'empty' | 'duplicate' | 'limit';
@@ -132,7 +218,9 @@ export interface AddQuoteOptions {
  *
  * Rules (all pure, deterministic):
  *  - blank/whitespace-only text is rejected (`empty`);
- *  - the same role + normalized text already present is rejected (`duplicate`);
+ *  - the same role + detail + normalized text already present is rejected
+ *    (`duplicate`) — Review quotes of the same passage in two different files
+ *    stay distinct; transcript quotes (no detail) keep T46 behaviour;
  *  - a full list (default 3) is rejected (`limit`) — the caller toasts
  *    `Up to 3 quotes.`;
  *  - otherwise the new list is returned with the caller-provided id.
@@ -146,9 +234,20 @@ export function addMessageQuote(
 ): QuoteAddResult {
   const maxQuotes = Math.max(1, options.maxQuotes ?? MAX_QUOTES);
   const maxChars = options.maxChars ?? MAX_QUOTE_CHARS;
-  const text = capQuoteText(normalizeQuoteText(draft.text), maxChars);
+  const text = capQuoteText(normalizeQuoteTextForSource(draft.role, draft.text), maxChars);
   if (text.length === 0) return { quotes, added: false, reason: 'empty' };
-  if (quotes.some((quote) => quote.role === draft.role && quote.text === text)) {
+  const detail =
+    draft.role === 'user' || draft.role === 'assistant'
+      ? undefined
+      : normalizeQuoteDetail(draft.detail);
+  if (
+    quotes.some(
+      (quote) =>
+        quote.role === draft.role &&
+        quote.text === text &&
+        (quote.detail ?? '') === (detail ?? ''),
+    )
+  ) {
     return { quotes, added: false, reason: 'duplicate' };
   }
   if (quotes.length >= maxQuotes) return { quotes, added: false, reason: 'limit' };
@@ -158,6 +257,7 @@ export function addMessageQuote(
     text,
     turnId: draft.turnId,
     messageId: draft.messageId,
+    ...(detail !== undefined ? { detail } : null),
   };
   return { quotes: [...quotes, quote], added: true, reason: 'added', quote };
 }
@@ -172,14 +272,19 @@ export function removeMessageQuote(
 }
 
 /**
- * Format one quote as a reply-style blockquote: role on the first line, every
+ * Format one quote as a reply-style blockquote: source on the first line,
+ * including an optional detail (`[Review · src/foo.ts]`), every
  * following line prefixed with `>`, blank lines kept inside the quote as a bare
  * `>` (so they cannot split it). Returns '' for blank text.
  */
-export function formatQuoteBlock(role: QuoteRole, text: string): string {
-  const normalized = normalizeQuoteText(text);
+export function formatQuoteBlock(
+  role: QuoteRole,
+  text: string,
+  detail?: string | null,
+): string {
+  const normalized = normalizeQuoteTextForSource(role, text);
   if (normalized.length === 0) return '';
-  const label = quoteRoleLabel(role);
+  const label = quoteSourceName(role, detail);
   return normalized
     .split('\n')
     .map((line, index) => {
@@ -197,7 +302,7 @@ export function formatQuoteBlock(role: QuoteRole, text: string): string {
  *   > [Assistant] first line
  *   > second line
  *
- *   > [User] another quote
+ *   > [Review · src/foo.ts] another quote
  *
  *   <user prompt>
  *
@@ -215,7 +320,11 @@ export function composePromptWithQuotes(
 ): string {
   const blocks: string[] = [];
   for (const quote of quotes.slice(0, MAX_QUOTES)) {
-    const block = formatQuoteBlock(quote.role, capQuoteText(normalizeQuoteText(quote.text)));
+    const block = formatQuoteBlock(
+      quote.role,
+      capQuoteText(normalizeQuoteTextForSource(quote.role, quote.text)),
+      quote.detail,
+    );
     if (block.length > 0) blocks.push(block);
   }
   if (blocks.length === 0) return prompt;
@@ -277,7 +386,7 @@ export function turnAssistantQuoteMessageId(
  */
 export function messageQuoteDraft(
   turn: Pick<TurnView, 'id' | 'request' | 'blocks' | 'tools'>,
-  role: QuoteRole,
+  role: TranscriptQuoteRole,
   text: string,
 ): QuoteDraft | null {
   const normalized = normalizeQuoteText(text);
@@ -287,6 +396,50 @@ export function messageQuoteDraft(
     text: normalized,
     turnId: turn.id,
     messageId: role === 'user' ? turnUserQuoteMessageId(turn) : turnAssistantQuoteMessageId(turn),
+  };
+}
+
+/**
+ * Build the capture draft for a Terminal output selection (`term.getSelection()`
+ * — plain text, one line per terminal row). Layout is preserved by
+ * `normalizeQuotePassage`; the shared `addMessageQuote` cap/dedupe/limit then
+ * apply. Returns null for blank selections. `detail` is optional (the terminal
+ * menu currently quotes without one, so the card reads `Quoted from Terminal`).
+ */
+export function terminalQuoteDraft(
+  rawSelection: string,
+  detail?: string | null,
+): QuoteDraft | null {
+  const text = normalizeQuotePassage(rawSelection);
+  if (text.length === 0) return null;
+  const normalizedDetail = normalizeQuoteDetail(detail);
+  return {
+    role: 'terminal',
+    text,
+    turnId: '',
+    messageId: null,
+    ...(normalizedDetail !== undefined ? { detail: normalizedDetail } : null),
+  };
+}
+
+/**
+ * Build the capture draft for a Review diff passage selected in the selected
+ * file's diff pane. `path` becomes the source detail (`Review · src/foo.ts`);
+ * a missing/blank path leaves plain `Review`. Returns null for blank text.
+ */
+export function reviewQuoteDraft(
+  rawSelection: string,
+  path?: string | null,
+): QuoteDraft | null {
+  const text = normalizeQuotePassage(rawSelection);
+  if (text.length === 0) return null;
+  const detail = normalizeQuoteDetail(path);
+  return {
+    role: 'review',
+    text,
+    turnId: '',
+    messageId: null,
+    ...(detail !== undefined ? { detail } : null),
   };
 }
 

@@ -5861,33 +5861,47 @@ export function App() {
 
   /**
    * T46: capture a selection or whole message into the composer's quote cards.
+   * T49: Terminal selections and Review diff selections use the same handler
+   * (same card list, cap/dedupe/limit, clear-on-send/failure/queue pipeline).
    * Stable because both memoized TurnCards and the floating selection popover
    * receive it. A first quote added to an empty prompt focuses the composer
    * (the placeholder now asks for a question); a fourth quote toasts
    * `Up to 3 quotes.`; a re-quoted passage toasts `Already quoted.`. The live
    * selection is always cleared after the attempt — the card is the capture,
    * and leaving the selection would keep the floating Quote button visible.
+   * Quotes captured from the Terminal menu or Review diff always focus the
+   * composer (even with an existing draft) so focus never strands on the
+   * menu/diff after the capture; transcript quotes keep the T46 rule (only
+   * focus when the prompt is empty). Returns whether a card was added.
    * Quotes are in-memory only and never written to localStorage.
    */
   const handleAddQuote = useCallback((draft: QuoteDraft) => {
     const cur = ref.current;
-    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    if (cur.phase !== 'ready' || cur.setupReconfigure) return false;
+    const fromSurface = draft.role === 'terminal' || draft.role === 'review';
     quoteSeqRef.current += 1;
     const result = addMessageQuote(cur.quotes, draft, { id: `quote-${quoteSeqRef.current}` });
     if (!result.added) {
       if (result.reason === 'limit') pushToast('info', QUOTE_LIMIT_TOAST);
       else if (result.reason === 'duplicate') pushToast('info', QUOTE_DUPLICATE_TOAST);
       clearTranscriptSelection();
-      return;
+      if (fromSurface) {
+        update((s) => ({ ...s, focusSignal: s.focusSignal + 1 }));
+      }
+      return false;
     }
     update((s) => ({
       ...s,
       quotes: result.quotes,
-      // Focus the composer only when there is no prompt text to keep typing
-      // in; with existing text the caret/focus stays where the user left it.
-      ...(s.draft.trim().length === 0 ? { focusSignal: s.focusSignal + 1 } : null),
+      // Transcript quotes focus the composer only when there is no prompt text
+      // to keep typing in; with existing text the caret/focus stays where the
+      // user left it. Terminal/Review captures always return focus here.
+      ...(s.draft.trim().length === 0 || fromSurface
+        ? { focusSignal: s.focusSignal + 1 }
+        : null),
     }));
     clearTranscriptSelection();
+    return true;
   }, [update]);
 
   /** T46: remove one quote card (X on the card). */
@@ -8148,6 +8162,7 @@ export function App() {
         sessionId={board.activeSessionId}
         refreshKey={state.reviewRefreshKey}
         shortcut={shortcuts.review}
+        onQuote={handleAddQuote}
         onClose={() => closeReview()}
       />
 
@@ -8317,6 +8332,7 @@ export function App() {
               workspacePath={board.workspacePath}
               shortcut={shortcuts.terminal}
               toggleChords={terminalToggleChords}
+              onQuote={handleAddQuote}
               onClosePanel={onCloseTerminalPanelStable}
             />
           )}

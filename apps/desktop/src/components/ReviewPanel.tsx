@@ -6,6 +6,11 @@
 // / Deleted, with the selected file's bounded unified diff below. Every
 // rendering rule (grouping, summary, selection, shortcut) lives in
 // `lib/review.ts`; fetching is one read-only `review_session` invoke.
+//
+// T49: a passage selected inside the diff pane can be quoted into the composer
+// — via the shared floating Quote button (`QuoteSelectionPopover`) or the
+// header `Quote selection` action (enabled while a diff selection exists) —
+// as `Review · <path>`. Review keyboard navigation/scroll/copy stay unchanged.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -13,6 +18,7 @@ import {
   FileMinus,
   FilePen,
   FilePlus,
+  Quote as QuoteIcon,
   RefreshCw,
   X,
 } from 'lucide-react';
@@ -29,6 +35,12 @@ import {
   nextReviewPath,
   reviewSummary,
 } from '../lib/review';
+import { QUOTE_COPY, type QuoteDraft } from '../lib/messageQuotes';
+import {
+  clearTranscriptSelection,
+  resolveReviewQuoteSelection,
+  type ReviewSelectionQuote,
+} from '../lib/messageQuotesDom';
 import { DiffView } from './DiffView';
 import { NoticeBanner } from './Notice';
 import { Spinner } from './ui';
@@ -43,6 +55,8 @@ export interface ReviewPanelProps {
   /** Platform shortcut label shown in the close tooltip. */
   shortcut: string;
   onClose: () => void;
+  /** T49: add the selected diff passage to the composer's quote cards. */
+  onQuote: (draft: QuoteDraft) => void;
 }
 
 type ReviewPhase = 'idle' | 'loading' | 'ready' | 'error';
@@ -65,11 +79,13 @@ export function ReviewPanel({
   refreshKey,
   shortcut,
   onClose,
+  onQuote,
 }: ReviewPanelProps) {
   const [phase, setPhase] = useState<ReviewPhase>('idle');
   const [review, setReview] = useState<SessionReview | null>(null);
   const [error, setError] = useState('');
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [selectionQuote, setSelectionQuote] = useState<ReviewSelectionQuote | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const requestRef = useRef(0);
   const panelRef = useRef<HTMLElement | null>(null);
@@ -123,6 +139,45 @@ export function ReviewPanel({
   useEffect(() => {
     if (!open) setSelectedPath(null);
   }, [open]);
+
+  // T49: track a live selection inside the diff body so the header Quote
+  // action enables only when there is something honest to quote. The shared
+  // floating button resolves the same selection independently; both paths go
+  // through `onQuote` → App's `handleAddQuote` (cap/dedupe/limit/compose).
+  useEffect(() => {
+    setSelectionQuote(null);
+    if (!open) return undefined;
+    const recompute = () => {
+      const next = resolveReviewQuoteSelection();
+      setSelectionQuote((previous) => {
+        if (previous === null) return next;
+        if (next === null) return null;
+        return previous.role === next.role &&
+          previous.text === next.text &&
+          previous.turnId === next.turnId &&
+          previous.messageId === next.messageId &&
+          (previous.detail ?? '') === (next.detail ?? '')
+          ? previous
+          : next;
+      });
+    };
+    document.addEventListener('selectionchange', recompute);
+    return () => document.removeEventListener('selectionchange', recompute);
+  }, [open, selectedPath]);
+
+  const quoteSelectedDiff = useCallback(() => {
+    const current = selectionQuote ?? resolveReviewQuoteSelection();
+    if (current === null) return;
+    onQuote({
+      role: current.role,
+      text: current.text,
+      turnId: current.turnId,
+      messageId: current.messageId,
+      ...(current.detail !== undefined ? { detail: current.detail } : null),
+    });
+    clearTranscriptSelection();
+    setSelectionQuote(null);
+  }, [onQuote, selectionQuote]);
 
   // Move keyboard focus into the drawer on open (focus returns to the trigger
   // via the shell's close handler).
@@ -234,6 +289,22 @@ export function ReviewPanel({
             )}
           </div>
           <div className="review-heading-actions">
+            <button
+              type="button"
+              className="icon-button review-action review-quote-action"
+              aria-label={QUOTE_COPY.quoteSelection}
+              title="Quote selection into chat"
+              data-testid="review-quote-action"
+              disabled={selectionQuote === null}
+              onMouseDown={(event) => {
+                // Keep the diff selection alive through the click; the draft is
+                // captured from state or the live selection in the handler.
+                event.preventDefault();
+              }}
+              onClick={quoteSelectedDiff}
+            >
+              <QuoteIcon size={14} strokeWidth={1.9} aria-hidden="true" />
+            </button>
             <button
               type="button"
               className="icon-button review-action"
@@ -350,6 +421,7 @@ export function ReviewPanel({
               ref={diffRef}
               className="review-diff-pane"
               data-review-diff
+              data-review-path={selected?.path ?? undefined}
               tabIndex={0}
               aria-label={selected ? `Diff for ${selected.path}` : 'Diff'}
             >

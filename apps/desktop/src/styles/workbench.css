@@ -12816,6 +12816,18 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
   min-height: 27px;
 }
 
+/* T49: Quote selection action in the Review header — enabled only while a
+   diff selection exists; visually matches Refresh/Close when active. */
+.review-quote-action:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.review-quote-action:disabled:hover {
+  background: transparent;
+  color: var(--text-secondary);
+}
+
 .review-body {
   flex: 1;
   min-height: 0;
