@@ -808,6 +808,481 @@ async fn read_publishes_lsp_diagnostics_after_success() {
 }
 
 // ---------------------------------------------------------------------------
+// 2b. read images (T100)
+// ---------------------------------------------------------------------------
+
+/// Real 2×2 red images generated with Pillow and embedded as base64 so the
+/// tests exercise actual PNG/JPEG/WebP/GIF bytes (all four allowed types).
+const PNG_2X2_RED_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGN8oKDAwMDAxAAGAA5qASS8MdRUAAAAAElFTkSuQmCC";
+const JPEG_2X2_RED_B64: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABALDA4MChAODQ4SERATGCgaGBYWGDEjJR0oOjM9PDkzODdASFxOQERXRTc4UG1RV19iZ2hnPk1xeXBkeFxlZ2P/2wBDARESEhgVGC8aGi9jQjhCY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2P/wAARCAACAAIDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDLooorgPrT/9k=";
+const WEBP_2X2_RED_B64: &str = "UklGRh4AAABXRUJQVlA4TBEAAAAvAUAAAAdQkIIXpP+BiOh/AAA=";
+const GIF_2X2_RED_B64: &str = "R0lGODdhAgACAIEAAOAgIAAAAAAAAAAAACwAAAAAAgACAAAIBgABCAQQEAA7";
+
+fn image_fixture(base64: &str) -> Vec<u8> {
+    opencode_core::decode_base64(base64).expect("decode image fixture")
+}
+
+fn image_fixtures() -> [(&'static str, &'static str, &'static str); 4] {
+    [
+        ("red.png", "image/png", PNG_2X2_RED_B64),
+        ("photo.jpg", "image/jpeg", JPEG_2X2_RED_B64),
+        ("square.webp", "image/webp", WEBP_2X2_RED_B64),
+        ("anim.gif", "image/gif", GIF_2X2_RED_B64),
+    ]
+}
+
+#[test]
+fn read_definition_documents_images_and_keeps_the_schema_contract() {
+    let read = ReadTool::new();
+    let definition = read.definition();
+    assert_eq!(definition.name, "read");
+    assert!(
+        definition
+            .description
+            .starts_with("Read a file: text and images."),
+        "description: {}",
+        definition.description
+    );
+    assert!(definition.description.contains("PNG, JPEG, WebP and GIF"));
+    assert!(definition.description.contains("4 MiB"));
+    assert!(definition.description.contains("PDFs"));
+    assert_eq!(definition.parameters["required"], json!(["path"]));
+    assert_eq!(definition.parameters["additionalProperties"], json!(false));
+    assert!(definition.parameters["properties"]["path"].is_object());
+    assert!(definition.parameters["properties"]["offset"].is_object());
+    assert!(definition.parameters["properties"]["limit"].is_object());
+    assert_eq!(read.permission_action(), Some(PermissionAction::Read));
+    assert!(read.is_read_only());
+}
+
+#[tokio::test]
+async fn read_returns_real_png_jpeg_webp_gif_images_as_tool_result_media() {
+    let mut h = Harness::new(AgentMode::Build);
+    let lsp = h.enable_lsp();
+    for (relative, mime, base64) in image_fixtures() {
+        let bytes = image_fixture(base64);
+        assert!(
+            bytes.contains(&0),
+            "{relative} must contain NUL bytes so the test proves images are sniffed before the binary check"
+        );
+        let path = h.write_fixture(&format!("assets/{relative}"), &bytes);
+        let target = normalize_path(&path);
+        let output = read_file(&h, &format!("assets/{relative}")).await;
+
+        // Text names the image; valid image bytes never produce the NUL error.
+        assert_eq!(
+            output.content,
+            format!(
+                "Read image successfully: {target} ({mime}, {} bytes)",
+                bytes.len()
+            )
+        );
+        assert!(!output.content.contains("binary file"));
+        assert!(!output.truncated);
+        assert!(output.diff.is_none());
+
+        // The validated T75 payload is attached with the logical basename.
+        assert_eq!(output.images.len(), 1);
+        let image = &output.images[0];
+        assert_eq!(image.media_type, mime);
+        assert_eq!(image.name.as_deref(), Some(relative));
+        assert_eq!(image.data, base64);
+        assert_eq!(image_fixture(&image.data), bytes);
+
+        assert_eq!(output.metadata["path"], json!(target));
+        assert_eq!(output.metadata["image"], json!(true));
+        assert_eq!(output.metadata["media_type"], json!(mime));
+        assert_eq!(output.metadata["bytes"], json!(bytes.len()));
+        assert_eq!(output.metadata["offset_ignored"], json!(false));
+
+        // Image reads never record the edit tracker or publish diagnostics.
+        assert!(h.tracker.get(&path).is_none());
+    }
+    assert!(lsp.calls().is_empty(), "images are not LSP files");
+    assert!(h.drain_events().is_empty());
+    let requests = h.permissions.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests
+        .iter()
+        .all(|(action, _)| *action == PermissionAction::Read));
+    assert!(h.snapshots.calls().is_empty());
+}
+
+#[tokio::test]
+async fn read_image_ignores_offset_and_limit_with_a_note() {
+    let h = Harness::new(AgentMode::Build);
+    let bytes = image_fixture(PNG_2X2_RED_B64);
+    let path = h.write_fixture("diagrams/flow.png", &bytes);
+    let target = normalize_path(&path);
+    let read = ReadTool::new();
+
+    let plain = read
+        .execute(json!({"path": "diagrams/flow.png"}), &h.ctx)
+        .await
+        .expect("plain image read");
+    let paged = read
+        .execute(
+            json!({"path": "diagrams/flow.png", "offset": 3, "limit": 1}),
+            &h.ctx,
+        )
+        .await
+        .expect("image read with offset/limit");
+
+    assert_eq!(plain.images.len(), 1);
+    assert_eq!(
+        plain.content,
+        format!(
+            "Read image successfully: {target} (image/png, {} bytes)",
+            bytes.len()
+        )
+    );
+    assert!(!plain.content.contains("ignored"));
+    assert_eq!(
+        paged.images, plain.images,
+        "whole image is attached either way"
+    );
+    assert_eq!(paged.metadata["offset_ignored"], json!(true));
+    assert_eq!(paged.metadata["bytes"], json!(bytes.len()));
+    assert!(!paged.truncated);
+    assert!(paged.content.starts_with(&plain.content));
+    assert!(
+        paged
+            .content
+            .contains("offset and limit are ignored for images; the whole image is attached as a tool-result image"),
+        "content: {}",
+        paged.content
+    );
+
+    // Either argument alone is noted, and zero values keep the existing
+    // validation errors before any filesystem access.
+    let only_offset = read
+        .execute(json!({"path": "diagrams/flow.png", "offset": 2}), &h.ctx)
+        .await
+        .expect("offset only");
+    assert_eq!(only_offset.metadata["offset_ignored"], json!(true));
+    assert_eq!(only_offset.images, plain.images);
+    let only_limit = read
+        .execute(json!({"path": "diagrams/flow.png", "limit": 10}), &h.ctx)
+        .await
+        .expect("limit only");
+    assert_eq!(only_limit.metadata["offset_ignored"], json!(true));
+    assert_eq!(only_limit.images, plain.images);
+    for args in [
+        json!({"path": "diagrams/flow.png", "offset": 0}),
+        json!({"path": "diagrams/flow.png", "limit": 0}),
+    ] {
+        let message = expect_invalid_input(
+            read.execute(args, &h.ctx)
+                .await
+                .expect_err("zero offset/limit stays invalid"),
+        );
+        assert!(message.contains("positive integer"), "message: {message}");
+    }
+}
+
+#[tokio::test]
+async fn read_sniffs_image_bytes_regardless_of_file_extension() {
+    let h = Harness::new(AgentMode::Build);
+
+    // PNG bytes in an unknown-extension file still sniff as PNG.
+    h.write_fixture("payload.dat", image_fixture(PNG_2X2_RED_B64));
+    let output = read_file(&h, "payload.dat").await;
+    assert_eq!(output.images.len(), 1);
+    assert_eq!(output.images[0].media_type, "image/png");
+    assert_eq!(output.images[0].name.as_deref(), Some("payload.dat"));
+    assert!(output.content.contains("(image/png,"));
+
+    // A JPEG named .png is served as JPEG: magic bytes, not the extension,
+    // decide the attached media type (no MIME/extension mismatch error).
+    h.write_fixture("actually-jpeg.png", image_fixture(JPEG_2X2_RED_B64));
+    let output = read_file(&h, "actually-jpeg.png").await;
+    assert_eq!(output.images.len(), 1);
+    assert_eq!(output.images[0].media_type, "image/jpeg");
+    assert!(output.content.contains("(image/jpeg,"));
+
+    // Text content with an image extension keeps the unchanged text path.
+    h.write_fixture("notes.png", "just text\nsecond line\n");
+    let output = read_file(&h, "notes.png").await;
+    assert!(output.images.is_empty());
+    assert_eq!(output.content, "1: just text\n2: second line\n");
+    assert_eq!(output.metadata["total_lines"], json!(2));
+}
+
+#[tokio::test]
+async fn read_image_enforces_the_4_mib_cap_including_the_exact_boundary() {
+    let h = Harness::new(AgentMode::Build);
+    let cap = opencode_core::image::MAX_TOOL_RESULT_IMAGE_BYTES;
+    assert_eq!(cap, 4 * 1024 * 1024);
+    let signature = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let mut exact = vec![0u8; cap];
+    exact[..signature.len()].copy_from_slice(&signature);
+    h.write_fixture("exact-cap.png", &exact);
+    let exact_path = h.root().join("exact-cap.png");
+    let output = read_file(&h, "exact-cap.png").await;
+    assert_eq!(output.images.len(), 1);
+    assert_eq!(output.images[0].media_type, "image/png");
+    assert_eq!(
+        opencode_core::decode_base64(&output.images[0].data)
+            .expect("decode exact cap payload")
+            .len(),
+        cap
+    );
+    assert_eq!(output.metadata["bytes"], json!(cap));
+    assert!(output.content.contains("4194304 bytes"));
+
+    // One byte over the cap is rejected before base64 encoding / attaching,
+    // with the clean T75-sized error and no tracker or image payload.
+    let mut too_big = exact.clone();
+    too_big.push(0);
+    let too_big_path = h.write_fixture("too-big.png", &too_big);
+    let message = expect_invalid_input(
+        ReadTool::new()
+            .execute(json!({"path": "too-big.png"}), &h.ctx)
+            .await
+            .expect_err("oversized image rejected"),
+    );
+    assert!(
+        message.starts_with("Image is too large to read (max 4 MiB): "),
+        "message: {message}"
+    );
+    assert!(message.contains("4194305 bytes"), "message: {message}");
+    assert!(
+        message.contains(&normalize_path(&too_big_path)),
+        "message: {message}"
+    );
+    assert!(h.tracker.get(&too_big_path).is_none());
+    assert!(h.tracker.get(&exact_path).is_none());
+}
+
+#[tokio::test]
+async fn read_rejects_corrupt_and_unsupported_binaries_cleanly() {
+    let h = Harness::new(AgentMode::Build);
+    let read = ReadTool::new();
+
+    // A truncated PNG signature is not an allowed image; the fallthrough keeps
+    // the existing clean UTF-8 rejection (no binary garbage, no image).
+    h.write_fixture("broken.png", [0x89, b'P', b'N', b'G']);
+    let message = expect_invalid_input(
+        read.execute(json!({"path": "broken.png"}), &h.ctx)
+            .await
+            .expect_err("truncated image signature"),
+    );
+    assert!(message.contains("not valid UTF-8 text"), "{message}");
+    assert!(
+        message.contains("PNG, JPEG, WebP or GIF images only"),
+        "{message}"
+    );
+
+    // Unsupported binary formats (a PDF and a BMP) keep the binary rejection,
+    // which now names the supported media honestly.
+    for relative in ["doc.pdf", "bitmap.bmp"] {
+        let body: &[u8] = if relative.ends_with(".pdf") {
+            b"%PDF-1.7\n1 0 obj\0\0endobj\n"
+        } else {
+            b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00"
+        };
+        h.write_fixture(relative, body);
+        let message = expect_invalid_input(
+            read.execute(json!({"path": relative}), &h.ctx)
+                .await
+                .expect_err("unsupported binary rejected"),
+        );
+        assert!(
+            message.contains("binary file (contains NUL bytes)"),
+            "{message}"
+        );
+        assert!(
+            message.contains("PNG, JPEG, WebP or GIF images only"),
+            "{message}"
+        );
+    }
+
+    // SVG is UTF-8 markup and not in the allowlist, so it stays a text read.
+    h.write_fixture(
+        "vector.svg",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect/></svg>\n",
+    );
+    let output = read_file(&h, "vector.svg").await;
+    assert!(output.images.is_empty());
+    assert!(output.content.starts_with("1: <svg"));
+
+    // An empty file (even with an image extension) does not sniff as an image
+    // and keeps the exact existing empty-text result and tracker hash.
+    let empty_path = h.write_fixture("empty.png", b"");
+    let output = read_file(&h, "empty.png").await;
+    assert_eq!(output.content, "");
+    assert!(output.images.is_empty());
+    assert_eq!(output.metadata["total_lines"], json!(0));
+    assert!(h.tracker.get(&empty_path).is_some());
+}
+
+#[tokio::test]
+async fn read_image_is_allowed_in_plan_and_explore_modes() {
+    for mode in [AgentMode::Plan, AgentMode::Explore] {
+        let h = Harness::new(mode);
+        let path = h.write_fixture("red.png", image_fixture(PNG_2X2_RED_B64));
+        let output = read_file(&h, "red.png").await;
+        assert_eq!(output.images.len(), 1, "mode {mode:?}");
+        assert_eq!(output.images[0].media_type, "image/png");
+        assert_eq!(output.images[0].name.as_deref(), Some("red.png"));
+        let target = normalize_path(&path);
+        assert!(output
+            .content
+            .starts_with(&format!("Read image successfully: {target} (image/png, ")));
+        // The permission target stays the normalised logical path, action Read.
+        assert_eq!(
+            h.permissions.requests(),
+            vec![(PermissionAction::Read, target)]
+        );
+        assert!(h.snapshots.calls().is_empty());
+        assert!(h.tracker.get(&path).is_none());
+    }
+}
+
+#[tokio::test]
+async fn read_image_enforces_workspace_guard_and_read_permission() {
+    let h = Harness::new(AgentMode::Build);
+    let read = ReadTool::new();
+
+    // Missing image → existing NotFound.
+    let error = read
+        .execute(json!({"path": "missing.png"}), &h.ctx)
+        .await
+        .expect_err("missing image");
+    assert!(
+        matches!(&error, ToolError::NotFound(target) if target.ends_with("missing.png")),
+        "{error:?}"
+    );
+
+    // Outside-workspace absolute target is refused before the permission prompt.
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    let outside_image = outside.path().join("outside.png");
+    std::fs::write(&outside_image, image_fixture(PNG_2X2_RED_B64)).expect("write outside image");
+    let before = h.permissions.requests().len();
+    let error = read
+        .execute(json!({"path": outside_image.to_string_lossy()}), &h.ctx)
+        .await
+        .expect_err("outside image refused");
+    assert!(
+        matches!(&error, ToolError::InvalidInput(message) if message.contains("resolves outside the workspace")),
+        "{error:?}"
+    );
+    assert_eq!(
+        h.permissions.requests().len(),
+        before,
+        "containment failures never reach the permission prompt"
+    );
+
+    // `..` traversal is refused the same way.
+    let error = read
+        .execute(json!({"path": "../outside.png"}), &h.ctx)
+        .await
+        .expect_err("traversal refused");
+    assert!(
+        matches!(error, ToolError::InvalidInput(_)),
+        "traversal must be InvalidInput"
+    );
+
+    // A denied read permission keeps the exact PermissionDenied target and
+    // returns no image media.
+    let path = h.write_fixture("secret.png", image_fixture(PNG_2X2_RED_B64));
+    h.permissions.deny_target_containing("secret.png");
+    let error = read
+        .execute(json!({"path": "secret.png"}), &h.ctx)
+        .await
+        .expect_err("denied image read");
+    assert_eq!(
+        error,
+        ToolError::PermissionDenied {
+            action: PermissionAction::Read,
+            target: normalize_path(&path),
+        }
+    );
+    assert!(h.tracker.get(&path).is_none());
+    assert!(h
+        .permissions
+        .requests()
+        .iter()
+        .all(|(action, _)| *action == PermissionAction::Read));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_image_rejects_symlink_escapes_and_allows_workspace_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let h = Harness::new(AgentMode::Build);
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    let outside_image = outside.path().join("outside.png");
+    std::fs::write(&outside_image, image_fixture(PNG_2X2_RED_B64)).expect("write outside image");
+    symlink(&outside_image, h.root().join("escape.png")).expect("create escaping symlink");
+
+    let error = ReadTool::new()
+        .execute(json!({"path": "escape.png"}), &h.ctx)
+        .await
+        .expect_err("symlink escape refused");
+    assert!(
+        matches!(&error, ToolError::InvalidInput(message) if message.contains("resolves outside the workspace")),
+        "{error:?}"
+    );
+    assert!(
+        h.permissions.requests().is_empty(),
+        "a symlink escape is a containment failure, not a permission prompt"
+    );
+
+    // An in-workspace symlink is allowed: bytes come from the real file while
+    // the display path/name and permission target keep the logical link name.
+    let bytes = image_fixture(PNG_2X2_RED_B64);
+    let real = h.write_fixture("assets/real.png", &bytes);
+    let alias = h.root().join("alias.png");
+    symlink(&real, &alias).expect("create workspace symlink");
+    let output = read_file(&h, "alias.png").await;
+    assert_eq!(output.images.len(), 1);
+    assert_eq!(output.images[0].name.as_deref(), Some("alias.png"));
+    assert_eq!(output.images[0].data, PNG_2X2_RED_B64);
+    let target = normalize_path(&alias);
+    assert_eq!(
+        output.content,
+        format!(
+            "Read image successfully: {target} (image/png, {} bytes)",
+            bytes.len()
+        )
+    );
+    assert_eq!(
+        h.permissions.requests(),
+        vec![(PermissionAction::Read, target)]
+    );
+    assert!(h.tracker.get(&alias).is_none());
+}
+
+#[tokio::test]
+async fn read_directory_still_returns_the_existing_io_error() {
+    // T100 does not add directory support: reading a path that is a directory
+    // keeps the historical `read` I/O failure (the `list` tool lists trees).
+    let h = Harness::new(AgentMode::Build);
+    std::fs::create_dir_all(h.root().join("folder")).expect("create folder");
+    let error = ReadTool::new()
+        .execute(json!({"path": "folder"}), &h.ctx)
+        .await
+        .expect_err("directory read still fails");
+    match error {
+        ToolError::Io(message) => {
+            assert!(message.starts_with("failed to read "), "{message}");
+            assert!(message.contains("folder"), "{message}");
+        }
+        other => panic!("expected ToolError::Io for a directory, got {other:?}"),
+    }
+    assert_eq!(
+        h.permissions.requests(),
+        vec![(
+            PermissionAction::Read,
+            normalize_path(&h.root().join("folder"))
+        )]
+    );
+    assert!(h.tracker.get(&h.root().join("folder")).is_none());
+}
+
+// ---------------------------------------------------------------------------
 // 3. write
 // ---------------------------------------------------------------------------
 

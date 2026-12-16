@@ -21,6 +21,9 @@
 //! * `--json` stays pure NDJSON for continued runs (the continued session is
 //!   re-announced as the first `session_created` event; every event carries
 //!   the continued id) and a provider failure exits `1` with a clean error.
+//! * T100: `run --json` on a workspace PNG asks the scripted model to call
+//!   `read`, then checks the live `tool_call_completed` image, the persisted
+//!   `ToolResult.images`, and the image block in the next Anthropic request.
 
 mod support;
 
@@ -35,7 +38,7 @@ use tokio::process::Command as TokioCommand;
 use uuid::Uuid;
 
 use opencode_core::event::{AgentEvent, TurnStopReason};
-use opencode_core::message::{Message, MessagePart, Role};
+use opencode_core::message::{Message, MessagePart, Role, ToolResultImage};
 use opencode_core::mode::AgentMode;
 use opencode_core::normalize_path;
 use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
@@ -125,6 +128,62 @@ fn text_turn(text: &str) -> String {
     ];
     serde_json::to_string(&json!({"status": 200, "headers": {}, "sse_frames": frames}))
         .expect("serialize cassette turn")
+}
+
+/// One Anthropic Messages SSE turn that calls a tool with `input`.
+fn tool_use_turn(call_id: &str, tool_name: &str, input: &Value) -> String {
+    let frames = vec![
+        format!(
+            "event: message_start\ndata: {}\n\n",
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_cli_read_image",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": TEST_MODEL,
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": {"input_tokens": 24, "output_tokens": 1}
+                }
+            })
+        ),
+        format!(
+            "event: content_block_start\ndata: {}\n\n",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "tool_use", "id": call_id, "name": tool_name, "input": {}}
+            })
+        ),
+        format!(
+            "event: content_block_delta\ndata: {}\n\n",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": input.to_string()}
+            })
+        ),
+        format!(
+            "event: content_block_stop\ndata: {}\n\n",
+            json!({"type": "content_block_stop", "index": 0})
+        ),
+        format!(
+            "event: message_delta\ndata: {}\n\n",
+            json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+                "usage": {"output_tokens": 12}
+            })
+        ),
+        format!(
+            "event: message_stop\ndata: {}\n\n",
+            json!({"type": "message_stop"})
+        ),
+    ];
+    serde_json::to_string(&json!({"status": 200, "headers": {}, "sse_frames": frames}))
+        .expect("serialize tool-use cassette turn")
 }
 
 fn write_cassette(env: &TestEnv, name: &str, lines: &[String]) -> PathBuf {
@@ -1853,4 +1912,204 @@ async fn run_continue_provider_failure_keeps_ndjson_pure_exits_1_and_touches_ses
         "no orphan session is created"
     );
     s2.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T100 — `read` returns an image as tool-result media through `run --json`
+// ---------------------------------------------------------------------------
+
+/// Real 2×2 red PNG (Pillow-generated, 75 bytes) used as a read-image fixture.
+const RED_PNG_B64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGN8oKDAwMDAxAAGAA5qASS8MdRUAAAAAElFTkSuQmCC";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_json_read_image_turn_attaches_media_persists_and_forwards_it() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let bytes = opencode_core::decode_base64(RED_PNG_B64).expect("decode red png fixture");
+    assert!(
+        bytes.contains(&0),
+        "PNG bytes contain NUL; read must sniff first"
+    );
+    std::fs::write(env.workspace.join("red.png"), &bytes).expect("write red.png fixture");
+    let target = normalize_path(&env.workspace.join("red.png"));
+    let expected_output = format!(
+        "Read image successfully: {target} (image/png, {} bytes)",
+        bytes.len()
+    );
+    let expected_image = ToolResultImage::new("image/png", RED_PNG_B64, Some("red.png".to_owned()));
+
+    // Turn 1: the scripted model calls `read {"path":"red.png"}`.
+    // Turn 2: it sees the attached image and answers the color question.
+    let lines = vec![
+        tool_use_turn("toolu_read_image", "read", &json!({"path": "red.png"})),
+        text_turn("The square is red."),
+        // A detached session-title request may race the two turn steps and
+        // consume a cassette line; it gets the same harmless text answer.
+        text_turn("The square is red."),
+    ];
+    let server = MockCassetteServer::start(write_cassette(&env, "read-image", &lines)).await;
+    env.write_models(server.base_url());
+    let output = env
+        .run_cli(
+            &[
+                "run",
+                "Read red.png and tell me what color the square is.",
+                "--yes",
+                "--json",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 0, "read image run");
+    let stdout = stdout_of(&output);
+    let stderr = stderr_of(&output);
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+    assert!(
+        !stdout.contains("is a binary file"),
+        "a valid image must never produce the NUL binary error: {stdout}"
+    );
+    assert!(
+        !stdout.contains("is not valid UTF-8 text"),
+        "a valid image must never produce the UTF-8 error: {stdout}"
+    );
+
+    // 1. Live NDJSON event: read's ToolCallCompleted carries the validated image.
+    let events = parse_events(&stdout);
+    let session_id = first_session_id(&events);
+    let completed = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolCallCompleted {
+                call_id,
+                name,
+                output,
+                is_error,
+                images,
+                ..
+            } if call_id == "toolu_read_image" => {
+                Some((name.clone(), output.clone(), *is_error, images.clone()))
+            }
+            _ => None,
+        })
+        .expect("tool_call_completed for the read call");
+    assert_eq!(completed.0, "read");
+    assert_eq!(completed.1, expected_output);
+    assert!(!completed.2, "image read is not an error");
+    assert_eq!(completed.3, vec![expected_image.clone()]);
+    assert!(
+        matches!(
+            events.last(),
+            Some(AgentEvent::TurnFinished {
+                reason: TurnStopReason::Completed,
+                steps: 2,
+                ..
+            })
+        ),
+        "turn finishes completed in 2 steps: {events:?}"
+    );
+
+    // 2. Persisted: the ToolResult part in SQLite carries the same image payload.
+    let repository = env.repository();
+    let messages = repository
+        .load_messages(session_id)
+        .expect("load persisted messages");
+    assert_eq!(messages.len(), 4, "user, tool call, tool result, answer");
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| message.role)
+            .collect::<Vec<_>>(),
+        vec![Role::User, Role::Assistant, Role::Tool, Role::Assistant]
+    );
+    let tool_message = &messages[2];
+    let persisted = tool_message
+        .parts
+        .iter()
+        .find_map(|part| match part {
+            MessagePart::ToolResult {
+                call_id,
+                name,
+                output,
+                is_error,
+                images,
+                ..
+            } if call_id == "toolu_read_image" => {
+                Some((name.clone(), output.clone(), *is_error, images.clone()))
+            }
+            _ => None,
+        })
+        .expect("persisted read tool result");
+    assert_eq!(persisted.0, "read");
+    assert_eq!(persisted.1, expected_output);
+    assert!(!persisted.2);
+    assert_eq!(persisted.3, vec![expected_image.clone()]);
+    assert_eq!(message_text(&messages[3]), "The square is red.");
+    drop(repository);
+
+    // 3. The next provider request (step 2) carries the image as an Anthropic
+    // `tool_result` content block after the text block.
+    let requests = server.recorded_requests();
+    assert!(requests.len() >= 2, "read step + answer step");
+    let bodies: Vec<Value> = requests.iter().map(|request| request.json()).collect();
+    // Detached titling is spawned after TurnFinished, so body 0 is the request
+    // that produced the read tool call.
+    let first_body = bodies.first().expect("first provider request");
+    assert!(first_body["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .any(|tool| tool["name"] == "read"));
+    let read_definition = first_body["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|tool| tool["name"] == "read")
+        .expect("read tool definition is sent to the model");
+    assert!(
+        read_definition["description"]
+            .as_str()
+            .expect("read description")
+            .starts_with("Read a file: text and images."),
+        "read description: {}",
+        read_definition["description"]
+    );
+
+    let second_body = bodies
+        .iter()
+        .find(|body| {
+            body["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["content"].as_array().is_some_and(|blocks| {
+                        blocks.iter().any(|block| {
+                            block["type"] == "tool_result"
+                                && block["tool_use_id"] == "toolu_read_image"
+                        })
+                    })
+                })
+            })
+        })
+        .expect("request that carries the read tool result");
+    let tool_result = second_body["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == "toolu_read_image")
+        .expect("tool_result block in the answer request");
+    assert_eq!(tool_result["is_error"], json!(false));
+    let content = tool_result["content"]
+        .as_array()
+        .expect("image tool results use an ordered content-block array");
+    assert_eq!(content[0], json!({"type": "text", "text": expected_output}));
+    assert_eq!(
+        content[1],
+        json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": RED_PNG_B64}
+        })
+    );
+    assert_eq!(content.len(), 2, "one text block + one image block");
+    server.shutdown().await;
 }

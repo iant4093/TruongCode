@@ -1625,6 +1625,63 @@ fn tool_result_images_render_as_image_markers_in_tool_cards() {
     );
 }
 
+#[test]
+fn read_tool_result_images_render_as_markers_with_the_read_output() {
+    // T100: a persisted `read` of a PNG is an image-only tool result. The TUI
+    // has no image renderer, so the card shows `[image: red.png]` beside the
+    // `Read image successfully: …` output (mirrors the T75 marker contract).
+    use opencode_core::message::{Message, MessagePart, Role, ToolResultImage};
+
+    let image = ToolResultImage::new(
+        "image/png",
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGN8oKDAwMDAxAAGAA5qASS8MdRUAAAAAElFTkSuQmCC",
+        Some("red.png".to_owned()),
+    );
+    let expected_output = "Read image successfully: red.png (image/png, 75 bytes)";
+    let mut state = dashboard_state();
+    let session = state.session_id.expect("session");
+    state.load_messages(&[
+        Message::new(
+            session,
+            Role::Assistant,
+            vec![MessagePart::tool_call(
+                "c-read-image",
+                "read",
+                serde_json::json!({"path": "red.png"}),
+            )],
+            1,
+        ),
+        Message::new(
+            session,
+            Role::Tool,
+            vec![MessagePart::tool_result_with_images(
+                "c-read-image",
+                "read",
+                expected_output,
+                false,
+                false,
+                vec![image.clone()],
+            )],
+            2,
+        ),
+    ]);
+    let card = state.tool_card(0).expect("read tool card");
+    assert_eq!(card.name, "read");
+    assert_eq!(card.images, vec![image]);
+    assert!(card.expanded, "image-only read cards expand by default");
+    let text = buffer_text(&render_at(&state, 120, 30));
+    assert_contains(
+        &text,
+        &["read", "[image: red.png]", expected_output],
+        "read image marker and text output",
+    );
+    // The TUI never tries to print raw image bytes or base64 data.
+    assert!(
+        !text.contains("iVBORw0KGgo"),
+        "no base64 payload in the TUI"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 8. Composer layout + cursor
 // ---------------------------------------------------------------------------
