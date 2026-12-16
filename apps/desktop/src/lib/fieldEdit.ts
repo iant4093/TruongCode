@@ -1,0 +1,353 @@
+// DOM helpers behind the T27 editable-field context menu (Cut / Copy / Paste /
+// Select all) and the generic link/selection fallbacks. Kept out of the React
+// component so the native-input plumbing can be unit-tested under jsdom.
+//
+// Controlled React inputs only update when the value changes through the
+// native prototype setter (or a native editing command) and an `input` event
+// fires; assigning `el.value` directly updates React's value tracker and the
+// change is swallowed. `setFieldValue` therefore uses the prototype setter and
+// dispatches a bubbling `input` event. When the browser supports native
+// editing commands (`insertText` / `delete`), those run first so the edit is
+// also undo-friendly and fires the same input event React listens to.
+import { copyToClipboard, readClipboardText } from './clipboard';
+import {
+  clampTextRange,
+  deleteTextRange,
+  replaceTextRange,
+  type TextRange,
+} from './contextMenu';
+
+export type EditableField = HTMLInputElement | HTMLTextAreaElement;
+
+/** Input types whose value supports caret/selection operations. */
+const SELECTABLE_INPUT_TYPES = new Set(['text', 'search', 'url', 'tel', 'email', 'password']);
+
+/** True for textarea + text-like `<input>` elements (not checkboxes, number…). */
+export function isTextField(el: Element | null | undefined): el is EditableField {
+  if (!el) return false;
+  if (el instanceof HTMLTextAreaElement) return true;
+  if (el instanceof HTMLInputElement) {
+    const type = (el.getAttribute('type') ?? 'text').toLowerCase();
+    return SELECTABLE_INPUT_TYPES.has(type);
+  }
+  return false;
+}
+
+export interface FieldSelection extends TextRange {
+  text: string;
+  value: string;
+}
+
+/** Read + clamp the field's current selection (supports reversed selections). */
+export function readFieldSelection(el: EditableField): FieldSelection {
+  const value = el.value;
+  let rawStart: number | null = null;
+  let rawEnd: number | null = null;
+  try {
+    rawStart = el.selectionStart;
+    rawEnd = el.selectionEnd;
+  } catch {
+    rawStart = null;
+    rawEnd = null;
+  }
+  const range = clampTextRange(value, rawStart ?? value.length, rawEnd ?? rawStart ?? value.length);
+  return { ...range, text: value.slice(range.start, range.end), value };
+}
+
+/** Human label for the edit menu's aria-label (aria-label → placeholder → name). */
+export function fieldLabel(el: EditableField): string {
+  const label = el.getAttribute('aria-label') ?? '';
+  const placeholder = el.getAttribute('placeholder') ?? '';
+  const name = el.getAttribute('name') ?? '';
+  const raw = [label, placeholder, name].find((value) => value.trim().length > 0) ?? '';
+  const clean = raw.replace(/\s+/g, ' ').trim();
+  if (clean.length === 0) return 'Text field';
+  return clean.length > 48 ? `${clean.slice(0, 47)}…` : clean;
+}
+
+/** Focus the field and restore a stored selection (no scroll jump). */
+export function focusFieldRange(el: EditableField, range: TextRange): void {
+  el.focus({ preventScroll: true });
+  try {
+    el.setSelectionRange(range.start, range.end);
+  } catch {
+    // Some input types do not expose selection; focus alone is still useful.
+  }
+}
+
+function nativeValueSetter(el: EditableField): ((value: string) => void) | null {
+  const proto =
+    el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+  return descriptor?.set ? descriptor.set.bind(el) : null;
+}
+
+/**
+ * Set a controlled input's value through the native prototype setter and fire
+ * a bubbling `input` event so React's onChange sees the change (undo stack
+ * aside, this is the fallback when native editing commands are unavailable).
+ */
+export function setFieldValue(el: EditableField, value: string, caret: number): void {
+  const setter = nativeValueSetter(el);
+  if (setter) {
+    setter(value);
+  } else {
+    el.value = value;
+  }
+  const position = Math.max(0, Math.min(caret, value.length));
+  try {
+    el.setSelectionRange(position, position);
+  } catch {
+    // ignore unsupported selection
+  }
+  let event: Event;
+  try {
+    event = new InputEvent('input', { bubbles: true, inputType: 'insertText', data: null });
+  } catch {
+    event = new Event('input', { bubbles: true });
+  }
+  el.dispatchEvent(event);
+}
+
+/**
+ * Insert `text` at `[start, end)` in the field. Tries the native
+ * `insertText` command first (undo-friendly, fires input), then falls back to
+ * the React-compatible setter + input event. Returns the resulting value.
+ */
+export function insertFieldText(
+  el: EditableField,
+  range: TextRange,
+  text: string,
+): { value: string; caret: number } {
+  const before = el.value;
+  const expected = replaceTextRange(before, range.start, range.end, text);
+  focusFieldRange(el, range);
+  if (typeof document.execCommand === 'function') {
+    try {
+      if (document.execCommand('insertText', false, text)) {
+        if (el.value === expected.value) {
+          try {
+            el.setSelectionRange(expected.caret, expected.caret);
+          } catch {
+            // ignore
+          }
+          return { value: el.value, caret: expected.caret };
+        }
+        // The command ran but produced an unexpected value: fall through and
+        // force the deterministic replacement from the current value.
+        const corrected = replaceTextRange(el.value, range.start, range.end, text);
+        setFieldValue(el, corrected.value, corrected.caret);
+        return { value: corrected.value, caret: corrected.caret };
+      }
+    } catch {
+      // execCommand blocked — fall through to the setter path.
+    }
+  }
+  setFieldValue(el, expected.value, expected.caret);
+  return { value: expected.value, caret: expected.caret };
+}
+
+/** Delete `[start, end)` from the field (native `delete` when available). */
+export function deleteFieldRange(
+  el: EditableField,
+  range: TextRange,
+): { value: string; caret: number } {
+  const before = el.value;
+  const expected = deleteTextRange(before, range.start, range.end);
+  focusFieldRange(el, range);
+  if (typeof document.execCommand === 'function') {
+    try {
+      if (document.execCommand('delete')) {
+        if (el.value === expected.value) {
+          try {
+            el.setSelectionRange(expected.caret, expected.caret);
+          } catch {
+            // ignore
+          }
+          return { value: el.value, caret: expected.caret };
+        }
+        const corrected = deleteTextRange(el.value, range.start, range.end);
+        setFieldValue(el, corrected.value, corrected.caret);
+        return { value: corrected.value, caret: corrected.caret };
+      }
+    } catch {
+      // fall through
+    }
+  }
+  setFieldValue(el, expected.value, expected.caret);
+  return { value: expected.value, caret: expected.caret };
+}
+
+/** Copy the field's selected text to the clipboard. Resolves true on success. */
+export async function copyFieldSelection(
+  el: EditableField,
+  range: TextRange,
+): Promise<boolean> {
+  const safe = clampTextRange(el.value, range.start, range.end);
+  const selected = el.value.slice(safe.start, safe.end);
+  if (selected.length === 0) return false;
+  return copyToClipboard(selected);
+}
+
+/**
+ * Cut: copy the selected text first (so a clipboard failure never deletes the
+ * selection), then delete it through the React-compatible input path.
+ */
+export async function cutFieldSelection(
+  el: EditableField,
+  range: TextRange,
+): Promise<boolean> {
+  const safe = clampTextRange(el.value, range.start, range.end);
+  if (safe.end === safe.start) return false;
+  const copied = await copyFieldSelection(el, safe);
+  if (!copied) return false;
+  deleteFieldRange(el, safe);
+  return true;
+}
+
+/** Select everything in a field and focus it. */
+export function selectAllField(el: EditableField): void {
+  el.focus({ preventScroll: true });
+  try {
+    el.select();
+    if (el.selectionStart === 0 && el.selectionEnd === el.value.length) return;
+  } catch {
+    // fall through
+  }
+  try {
+    el.setSelectionRange(0, el.value.length);
+  } catch {
+    // ignore
+  }
+}
+
+// Re-exported so existing menu imports/tests keep one clipboard read path.
+export { readClipboardText } from './clipboard';
+
+export type PasteOutcome = 'ok' | 'empty' | 'failed';
+
+/**
+ * Paste `cachedText` (when already read) or the live clipboard at `[start,end)`.
+ * When the async Clipboard API is unavailable, tries the native `paste`
+ * command after focusing the field; never fakes an insertion. `'empty'` means
+ * the clipboard was readable but empty, `'failed'` means it could not be read.
+ */
+export async function pasteIntoField(
+  el: EditableField,
+  range: TextRange,
+  cachedText: string | null = null,
+): Promise<PasteOutcome> {
+  let text = cachedText;
+  if (text === null) {
+    text = await readClipboardText();
+  }
+  if (text !== null) {
+    if (text.length === 0) return 'empty';
+    insertFieldText(el, range, text);
+    return 'ok';
+  }
+  // Fallback for WebViews that expose the native paste command to a user
+  // gesture: focus the field, restore the selection, run `paste`, and only
+  // report success when the field value actually changed.
+  const before = el.value;
+  focusFieldRange(el, range);
+  try {
+    if (typeof document.execCommand === 'function' && document.execCommand('paste')) {
+      if (el.value !== before) return 'ok';
+    }
+  } catch {
+    // blocked — report the failure honestly below
+  }
+  return 'failed';
+}
+
+// ---------------------------------------------------------------------------
+// Context-menu target discovery (shared by the global fallback handler)
+// ---------------------------------------------------------------------------
+
+/** True inside the T28 terminal panel — its own context menu is preserved. */
+export function isTerminalTarget(target: EventTarget | null): boolean {
+  return (
+    target instanceof Element && Boolean(target.closest('.terminal-panel, .xterm'))
+  );
+}
+
+/** Elements with their own bespoke context menu (menu rows, popups, dialogs). */
+export function isOwnMenuSurface(target: Element): boolean {
+  return Boolean(
+    target.closest(
+      '.project-menu, .context-menu, .top-tabs-menu, .composer-popup, .composer-agent-menu, .dropdown-menu, .palette-panel, .plus-menu',
+    ),
+  );
+}
+
+export interface ExternalLink {
+  href: string;
+  anchor: HTMLAnchorElement;
+}
+
+/** Nearest external `<a href>` (https/http/mailto only) for a right-click target. */
+export function findExternalLink(target: EventTarget | null): ExternalLink | null {
+  if (!(target instanceof Element)) return null;
+  const node = target.closest('a[href]');
+  if (!(node instanceof HTMLAnchorElement)) return null;
+  const raw = node.getAttribute('href') ?? '';
+  if (!/^(https?:|mailto:)/i.test(raw)) return null;
+  let href = raw;
+  try {
+    href = new URL(raw, window.location.href).href;
+  } catch {
+    // keep the raw attribute
+  }
+  return { href, anchor: node };
+}
+
+/** Text of the code block under the pointer (`.md-code` or any `<pre>`). */
+export function findCodeBlockText(target: EventTarget | null): string {
+  if (!(target instanceof Element)) return '';
+  const block = target.closest('.md-code, pre');
+  if (!block) return '';
+  const code = block.querySelector('code');
+  return (code?.textContent ?? block.textContent ?? '').replace(/\n+$/, '');
+}
+
+/** Select a DOM element's text contents (used by message Select all). */
+export function selectElementText(el: Element): boolean {
+  if (typeof window === 'undefined' || typeof window.getSelection !== 'function') return false;
+  const selection = window.getSelection();
+  if (!selection) return false;
+  try {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Select the transcript text (or the page) for the generic Select all. */
+export function selectPageText(): boolean {
+  if (typeof document === 'undefined') return false;
+  const scope = document.querySelector('.transcript-content') ?? document.body;
+  if (selectElementText(scope)) return true;
+  try {
+    return typeof document.execCommand === 'function' && document.execCommand('selectAll');
+  } catch {
+    return false;
+  }
+}
+
+/** Composer fallback for focus restoration when the trigger is not focusable. */
+export function composerFallback(): HTMLElement | null {
+  if (typeof document === 'undefined') return null;
+  const el = document.querySelector<HTMLElement>('.composer-input');
+  return el && el.isConnected ? el : null;
+}
+
+/** Keyboard-triggered context menu coordinates (Shift+F10 / ContextMenu key). */
+export function pointFromElement(el: Element): { x: number; y: number } {
+  const rect = el.getBoundingClientRect();
+  return { x: Math.round(rect.left + 16), y: Math.round(rect.bottom) };
+}

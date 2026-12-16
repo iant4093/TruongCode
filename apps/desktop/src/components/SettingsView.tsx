@@ -37,6 +37,7 @@ import type { RemoteStatus } from '../contract';
 import { SETTINGS_TABS, type SettingsTabId } from '../lib/settings';
 import { ServerPanel } from './ServerPanel';
 import type { UiPreferences } from '../lib/preferences';
+import type { ContextMenuPoint } from '../lib/contextMenu';
 import type { ShellPhase } from './Sidebar';
 import { McpPanel, PermissionsPanel, ShortcutsPanel } from './SettingsPanels';
 import {
@@ -95,6 +96,7 @@ export function SettingsView({
   homeProjectsError,
   onRefreshProjects,
   onOpenProject,
+  onProjectMenu,
   onAddProject,
   addingProject,
   projectError,
@@ -155,6 +157,12 @@ export function SettingsView({
   homeProjectsError: string | null;
   onRefreshProjects: () => void;
   onOpenProject: (path: string) => void;
+  /** T27: right-click a Settings → Projects row for Open project + Copy path. */
+  onProjectMenu?: (
+    project: { name: string; path: string },
+    anchor: HTMLElement,
+    point: ContextMenuPoint,
+  ) => void;
   onAddProject: () => void;
   addingProject: boolean;
   projectError: string | null;
@@ -368,6 +376,7 @@ export function SettingsView({
                 phase !== 'ready'
               }
               onOpenProject={onOpenProject}
+              onProjectMenu={onProjectMenu}
               onAddProject={onAddProject}
               onRetry={onRefreshProjects}
             />

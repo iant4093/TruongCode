@@ -417,3 +417,16 @@ pub async fn read_workspace_file(
 ) -> Result<WorkspaceFileContent, String> {
     state.inner().read_workspace_file(&path).await
 }
+
+/// T27: read the system clipboard as text for the right-click **Paste** action.
+///
+/// WKWebView cannot read the clipboard from frontend JS, so the host runs the
+/// platform helper (`pbpaste` / PowerShell / `xclip` / `wl-paste`) on a
+/// blocking worker thread. The text is returned to the caller only and never
+/// logged; an unavailable/oversized clipboard is a clean error string.
+#[tauri::command]
+pub async fn read_clipboard_text() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(crate::clipboard::read_system_clipboard)
+        .await
+        .map_err(|error| format!("Could not read the clipboard: {error}"))?
+}

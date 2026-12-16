@@ -1,6 +1,8 @@
-// Clipboard helper shared by the Markdown code-block copy buttons and the
-// response-level Copy action. Kept DOM-only (no React) so both components use
-// the same permissions fallback.
+// Clipboard helpers shared by the Markdown code-block copy buttons, the
+// response-level Copy action and the T27 right-click Cut/Copy/Paste menus.
+// Kept DOM-only (no React) so every caller uses the same fallbacks.
+import { invoke } from '@tauri-apps/api/core';
+import { isTauri } from './tauri';
 
 /**
  * Copy `value` to the system clipboard. Prefers the async Clipboard API and
@@ -33,4 +35,36 @@ export async function copyToClipboard(value: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/**
+ * Read the system clipboard as text for an explicit Paste action.
+ *
+ * Inside Tauri this goes through the host command `read_clipboard_text` first
+ * (`pbpaste` / PowerShell / `xclip` / `wl-paste`): WKWebView rejects
+ * `navigator.clipboard.readText()` for frontend JS. Plain browser preview —
+ * and any host where the command is unavailable — falls back to the async
+ * Clipboard API. Resolves `null` when neither can read (permission denied,
+ * unsupported platform); the clipboard text is never logged. Call this only
+ * from an explicit Paste click/shortcut, never speculatively on load or on
+ * menu open.
+ */
+export async function readClipboardText(): Promise<string | null> {
+  if (isTauri()) {
+    try {
+      const text = await invoke<string>('read_clipboard_text');
+      if (typeof text === 'string') return text;
+    } catch {
+      // Older host / restricted mock: fall through to the WebView API.
+    }
+  }
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+      const text = await navigator.clipboard.readText();
+      return typeof text === 'string' ? text : null;
+    }
+  } catch {
+    // Permission denied or unavailable.
+  }
+  return null;
 }

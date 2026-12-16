@@ -28,6 +28,7 @@ import {
   visibleSearchHits,
 } from '../lib/search';
 import { excludeArchived } from '../lib/sessionState';
+import type { ContextMenuPoint } from '../lib/contextMenu';
 import { SessionResultRow } from './SessionResultRow';
 import { Spinner } from './ui';
 
@@ -53,6 +54,7 @@ export function SearchView({
   onOpenSession,
   onUnarchive,
   onRetry,
+  onOpenSessionMenu,
 }: {
   sessions: readonly HomeSession[];
   loading: boolean;
@@ -70,6 +72,8 @@ export function SearchView({
   /** Restore an archived session from a "Show archived" result row. */
   onUnarchive: (sessionId: string) => void;
   onRetry: () => void;
+  /** T27: open the existing session actions menu at the right-click pointer. */
+  onOpenSessionMenu?: (session: HomeSession, anchor: HTMLElement, point: ContextMenuPoint) => void;
 }) {
   const [query, setQuery] = useState(initialQuery);
   const [showArchived, setShowArchived] = useState(false);
@@ -303,6 +307,7 @@ export function SearchView({
                         pinned={pinnedIds.includes(session.id)}
                         onOpen={onOpenSession}
                         onUnarchive={onUnarchive}
+                        onOpenMenu={onOpenSessionMenu}
                       />
                     </div>
                   ))}
@@ -385,6 +390,7 @@ export function SearchView({
                       search={hit}
                       onOpen={onOpenSession}
                       onUnarchive={onUnarchive}
+                      onOpenMenu={onOpenSessionMenu}
                     />
                   </div>
                 ))}

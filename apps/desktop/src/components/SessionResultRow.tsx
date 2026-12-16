@@ -9,6 +9,8 @@
 // text segments — never HTML).
 import { Archive, ArchiveRestore, Loader2, MessageSquare, Pin } from 'lucide-react';
 import type { HomeSession, SessionSearchHit } from '../contract';
+import type { ContextMenuPoint } from '../lib/contextMenu';
+import { pointFromElement } from '../lib/fieldEdit';
 import { formatRelativeTime } from '../lib/format';
 import { homeSessionMeta, homeSessionProject, homeSessionTitle } from '../lib/home';
 import {
@@ -50,6 +52,7 @@ export function SessionResultRow({
   search,
   onOpen,
   onUnarchive,
+  onOpenMenu,
 }: {
   session: HomeSession;
   now: number;
@@ -61,6 +64,8 @@ export function SessionResultRow({
   onOpen: (sessionId: string) => void;
   /** Present on Search rows when the session is archived (Unarchive button). */
   onUnarchive?: (sessionId: string) => void;
+  /** T27: open the existing session actions menu at the right-click pointer. */
+  onOpenMenu?: (session: HomeSession, anchor: HTMLElement, point: ContextMenuPoint) => void;
 }) {
   const title = homeSessionTitle(session);
   const project = homeSessionProject(session);
@@ -71,11 +76,33 @@ export function SessionResultRow({
   return (
     <div
       className={`session-result-wrap${archived ? ' is-archived' : ''}${hasSnippets ? ' has-snippets' : ''}`}
+      onContextMenu={
+        onOpenMenu
+          ? (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              const row =
+                event.currentTarget.querySelector<HTMLElement>('.session-result-row') ??
+                event.currentTarget;
+              onOpenMenu(session, row, { x: event.clientX, y: event.clientY });
+            }
+          : undefined
+      }
     >
       <button
         type="button"
         className={`session-result-row${archived ? ' is-archived' : ''}${hasSnippets ? ' has-search' : ''}`}
         onClick={() => onOpen(session.id)}
+        onKeyDown={(event) => {
+          if (
+            onOpenMenu &&
+            (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))
+          ) {
+            event.preventDefault();
+            event.stopPropagation();
+            onOpenMenu(session, event.currentTarget, pointFromElement(event.currentTarget));
+          }
+        }}
         disabled={loading}
         title={`${title} — ${session.workspace_path} · ${formatRelativeTime(session.updated_at, now)}${
           archived ? ' · Archived' : ''

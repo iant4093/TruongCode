@@ -1,0 +1,432 @@
+// Pure helpers behind T27 right-click context menus: pointer placement with
+// viewport clamp/flip, edit shortcut labels, text-range math for Cut/Paste,
+// and the item models / enablement of every menu surface.
+import { describe, expect, it } from 'vitest';
+import {
+  canOpenLink,
+  clampTextRange,
+  deleteTextRange,
+  editMenuSections,
+  editShortcuts,
+  estimateContextMenuHeight,
+  genericMenuSections,
+  isMacPlatform,
+  linkMenuSections,
+  messageMenuSections,
+  patchMenuSections,
+  placeContextMenu,
+  projectMenuSections,
+  projectSwitcherMenuSections,
+  replaceTextRange,
+  tabMenuSections,
+  type MenuSectionSpec,
+} from '../lib/contextMenu';
+
+const flat = (sections: readonly MenuSectionSpec[]) => sections.flatMap((section) => section.items);
+const item = (sections: readonly MenuSectionSpec[], id: string) =>
+  flat(sections).find((entry) => entry.id === id);
+const ids = (sections: readonly MenuSectionSpec[]) => flat(sections).map((entry) => entry.id);
+
+describe('placeContextMenu', () => {
+  it('opens below/right of the pointer when there is room', () => {
+    const placement = placeContextMenu(
+      { x: 120, y: 100 },
+      { width: 1440, height: 920 },
+      { width: 236, estimatedHeight: 180 },
+    );
+    expect(placement.side).toBe('below');
+    expect(placement.left).toBe(120);
+    expect(placement.top).toBe(102);
+    expect(placement.width).toBe(236);
+    expect(placement.maxHeight).toBe(420);
+  });
+
+  it('flips above the pointer near the bottom edge at 1440×920', () => {
+    const placement = placeContextMenu(
+      { x: 700, y: 900 },
+      { width: 1440, height: 920 },
+      { width: 236, estimatedHeight: 180 },
+    );
+    expect(placement.side).toBe('above');
+    expect(placement.left).toBe(700);
+    expect(placement.top).toBe(900 - 2 - 180);
+    expect(placement.top + 180).toBeLessThanOrEqual(920 - 8);
+  });
+
+  it('shifts left so the menu stays inside the right edge', () => {
+    const placement = placeContextMenu(
+      { x: 1436, y: 60 },
+      { width: 1440, height: 920 },
+      { width: 236, estimatedHeight: 180 },
+    );
+    expect(placement.left).toBe(1440 - 8 - 236);
+    expect(placement.left + placement.width).toBe(1440 - 8);
+    expect(placement.side).toBe('below');
+  });
+
+  it('flips above and shifts left at the bottom-right corner of 940×640', () => {
+    const placement = placeContextMenu(
+      { x: 938, y: 638 },
+      { width: 940, height: 640 },
+      { width: 280, minWidth: 258, maxHeight: 480, estimatedHeight: 390 },
+    );
+    expect(placement.side).toBe('above');
+    expect(placement.left).toBe(940 - 8 - 280);
+    // The pointer sits inside the 8px bottom inset, so the flipped menu is
+    // clamped to end 8px above the viewport edge rather than at the pointer.
+    expect(placement.top).toBe(640 - 8 - 390);
+    expect(placement.top).toBeGreaterThanOrEqual(8);
+    expect(placement.left + placement.width).toBeLessThanOrEqual(940 - 8);
+    expect(placement.top + 390).toBeLessThanOrEqual(640 - 8);
+  });
+
+  it('clamps a bottom-left pointer inside both edges', () => {
+    const placement = placeContextMenu(
+      { x: 2, y: 639 },
+      { width: 940, height: 640 },
+      { width: 280, estimatedHeight: 390 },
+    );
+    expect(placement.left).toBe(8);
+    expect(placement.side).toBe('above');
+    expect(placement.top).toBe(640 - 8 - 390);
+  });
+
+  it('clamps the height to the chosen side so a tall menu scrolls instead of clipping', () => {
+    const placement = placeContextMenu(
+      { x: 500, y: 300 },
+      { width: 940, height: 640 },
+      { width: 280, maxHeight: 480, estimatedHeight: 600 },
+    );
+    // Space below is 640-8-300-2 = 330; above is 300-2-8 = 290 → stays below.
+    expect(placement.side).toBe('below');
+    expect(placement.maxHeight).toBe(330);
+    expect(placement.top).toBe(302);
+  });
+
+  it('re-flips above once the measured height no longer fits below', () => {
+    // A short estimate fits below (280px of room); the real 500px menu flips above.
+    const placement = placeContextMenu(
+      { x: 500, y: 350 },
+      { width: 940, height: 640 },
+      { width: 280, maxHeight: 480, estimatedHeight: 500 },
+    );
+    expect(placement.side).toBe('above');
+    expect(placement.maxHeight).toBe(350 - 2 - 8);
+    expect(placement.top).toBe(8);
+    const shortEstimate = placeContextMenu(
+      { x: 500, y: 350 },
+      { width: 940, height: 640 },
+      { width: 280, maxHeight: 480, estimatedHeight: 200 },
+    );
+    expect(shortEstimate.side).toBe('below');
+    expect(shortEstimate.top).toBe(352);
+  });
+
+  it('caps maxHeight by the available above space when flipped', () => {
+    const placement = placeContextMenu(
+      { x: 500, y: 400 },
+      { width: 940, height: 640 },
+      { width: 280, maxHeight: 480, estimatedHeight: 500 },
+    );
+    // Below = 230, above = 390 → flips above and caps at 390.
+    expect(placement.side).toBe('above');
+    expect(placement.maxHeight).toBe(400 - 2 - 8);
+    expect(placement.top).toBe(8);
+  });
+
+  it('never exceeds the viewport width for narrow windows or tiny maxWidth', () => {
+    const narrow = placeContextMenu(
+      { x: 20, y: 20 },
+      { width: 180, height: 400 },
+      { width: 280, minWidth: 258, estimatedHeight: 200 },
+    );
+    expect(narrow.width).toBe(180 - 16);
+    expect(narrow.left).toBe(8);
+    const capped = placeContextMenu(
+      { x: 400, y: 40 },
+      { width: 940, height: 640 },
+      { width: 320, maxWidth: 240, estimatedHeight: 100 },
+    );
+    expect(capped.width).toBe(240);
+  });
+
+  it('clamps a pointer reported outside the viewport', () => {
+    const placement = placeContextMenu(
+      { x: -50, y: -20 },
+      { width: 940, height: 640 },
+      { width: 236, estimatedHeight: 120 },
+    );
+    expect(placement.left).toBe(8);
+    expect(placement.top).toBe(8);
+    expect(placement.side).toBe('below');
+  });
+});
+
+describe('edit shortcut labels', () => {
+  it('uses ⌘ hints on macOS and Ctrl elsewhere', () => {
+    expect(editShortcuts(true)).toEqual({ cut: '⌘X', copy: '⌘C', paste: '⌘V', selectAll: '⌘A' });
+    expect(editShortcuts(false)).toEqual({
+      cut: 'Ctrl+X',
+      copy: 'Ctrl+C',
+      paste: 'Ctrl+V',
+      selectAll: 'Ctrl+A',
+    });
+    expect(isMacPlatform('MacIntel')).toBe(true);
+    expect(isMacPlatform('Win32')).toBe(false);
+    expect(isMacPlatform('Linux x86_64')).toBe(false);
+  });
+});
+
+describe('text range math (Cut / Copy / Paste insertion)', () => {
+  it('clamps and orders selection ranges', () => {
+    expect(clampTextRange('hello', -4, 99)).toEqual({ start: 0, end: 5 });
+    expect(clampTextRange('hello', 4, 1)).toEqual({ start: 1, end: 4 });
+    expect(clampTextRange('hello', Number.NaN, 2)).toEqual({ start: 0, end: 2 });
+  });
+
+  it('inserts pasted text at the caret and advances the caret', () => {
+    const result = replaceTextRange('hello world', 5, 5, ', brave');
+    expect(result.value).toBe('hello, brave world');
+    expect(result.caret).toBe(12);
+    expect(result.start).toBe(5);
+    expect(result.end).toBe(12);
+  });
+
+  it('replaces the selected range instead of inserting beside it', () => {
+    const result = replaceTextRange('hello world', 0, 5, 'bye');
+    expect(result.value).toBe('bye world');
+    expect(result.caret).toBe(3);
+  });
+
+  it('handles paste into an empty field and emoji (UTF-16 lengths)', () => {
+    expect(replaceTextRange('', 0, 0, 'hi').value).toBe('hi');
+    const emoji = replaceTextRange('ab', 1, 1, '😀');
+    expect(emoji.value).toBe('a😀b');
+    expect(emoji.caret).toBe(3);
+  });
+
+  it('deletes the selected range and returns the removed text for Cut', () => {
+    const result = deleteTextRange('hello world', 0, 6);
+    expect(result.value).toBe('world');
+    expect(result.removed).toBe('hello ');
+    expect(result.caret).toBe(0);
+    expect(deleteTextRange('hello', 2, 4)).toEqual({ value: 'heo', caret: 2, removed: 'll' });
+  });
+});
+
+describe('editMenuSections', () => {
+  it('disables Cut/Copy without a selection and keeps Paste + Select all enabled', () => {
+    const sections = editMenuSections({ hasSelection: false, canEdit: true, canPaste: true, isMac: true });
+    expect(sections.map((section) => section.id)).toEqual(['clipboard', 'selection']);
+    expect(ids(sections)).toEqual(['cut', 'copy', 'paste', 'select-all']);
+    expect(item(sections, 'cut')?.enabled).toBe(false);
+    expect(item(sections, 'copy')?.enabled).toBe(false);
+    expect(item(sections, 'paste')?.enabled).toBe(true);
+    expect(item(sections, 'select-all')?.enabled).toBe(true);
+    expect(item(sections, 'cut')?.shortcut).toBe('⌘X');
+    expect(item(sections, 'paste')?.shortcut).toBe('⌘V');
+    expect(item(sections, 'select-all')?.shortcut).toBe('⌘A');
+  });
+
+  it('enables Cut/Copy when text is selected and swaps hints off macOS', () => {
+    const sections = editMenuSections({ hasSelection: true, canEdit: true, canPaste: false, isMac: false });
+    expect(item(sections, 'cut')?.enabled).toBe(true);
+    expect(item(sections, 'copy')?.enabled).toBe(true);
+    expect(item(sections, 'paste')?.enabled).toBe(false);
+    expect(item(sections, 'copy')?.shortcut).toBe('Ctrl+C');
+  });
+
+  it('keeps Copy/Select all for read-only fields but disables Cut and Paste', () => {
+    const sections = editMenuSections({ hasSelection: true, canEdit: false, canPaste: true, isMac: true });
+    expect(item(sections, 'cut')?.enabled).toBe(false);
+    expect(item(sections, 'copy')?.enabled).toBe(true);
+    expect(item(sections, 'paste')?.enabled).toBe(false);
+    expect(item(sections, 'select-all')?.enabled).toBe(true);
+  });
+
+  it('patchMenuSections updates only the matching item (async Paste state)', () => {
+    const before = editMenuSections({ hasSelection: false, canEdit: true, canPaste: true, isMac: true });
+    const after = patchMenuSections(before, 'paste', { enabled: false });
+    expect(item(after, 'paste')?.enabled).toBe(false);
+    expect(item(after, 'cut')?.enabled).toBe(false);
+    expect(item(after, 'select-all')?.enabled).toBe(true);
+    expect(item(after, 'paste')?.label).toBe('Paste');
+  });
+});
+
+describe('tabMenuSections', () => {
+  const base = { isActive: false, tabCount: 3, canReopen: true, canOpenSession: true };
+
+  it('lists the OpenCode-like tab actions in grouped order', () => {
+    const sections = tabMenuSections(base);
+    expect(sections.map((section) => section.id)).toEqual(['tab', 'close', 'session']);
+    expect(ids(sections)).toEqual([
+      'tab-open',
+      'tab-duplicate',
+      'tab-close',
+      'tab-close-others',
+      'tab-close-all',
+      'tab-reopen',
+      'tab-session-actions',
+    ]);
+    expect(flat(sections).every((entry) => entry.enabled)).toBe(true);
+  });
+
+  it('disables Open on the active tab and enablement follows tab/reopen/session state', () => {
+    const active = tabMenuSections({ ...base, isActive: true, tabCount: 1, canReopen: false, canOpenSession: false });
+    expect(item(active, 'tab-open')?.enabled).toBe(false);
+    expect(item(active, 'tab-close-others')?.enabled).toBe(false);
+    expect(item(active, 'tab-close-all')?.enabled).toBe(true);
+    expect(item(active, 'tab-reopen')?.enabled).toBe(false);
+    expect(item(active, 'tab-session-actions')?.enabled).toBe(false);
+    expect(item(active, 'tab-close')?.enabled).toBe(true);
+    expect(item(active, 'tab-duplicate')?.enabled).toBe(true);
+  });
+
+  it('disables every tab action while a lock is active', () => {
+    const locked = tabMenuSections({ ...base, canOpen: false });
+    expect(item(locked, 'tab-open')?.enabled).toBe(false);
+    expect(item(locked, 'tab-duplicate')?.enabled).toBe(false);
+    expect(item(locked, 'tab-close')?.enabled).toBe(false);
+    expect(item(locked, 'tab-close-others')?.enabled).toBe(false);
+    expect(item(locked, 'tab-close-all')?.enabled).toBe(false);
+    expect(item(locked, 'tab-session-actions')?.enabled).toBe(false);
+  });
+});
+
+describe('messageMenuSections', () => {
+  it('offers Copy message, Copy selection, Copy code and Select all when all apply', () => {
+    const sections = messageMenuSections({
+      messageText: 'Hello **world**',
+      selectionText: 'world',
+      codeText: 'const x = 1;',
+      hasContent: true,
+    });
+    expect(ids(sections)).toEqual([
+      'copy-message',
+      'copy-selection',
+      'copy-code',
+      'select-all',
+    ]);
+    expect(flat(sections).every((entry) => entry.enabled)).toBe(true);
+  });
+
+  it('omits Copy selection / Copy code when there is no selection or code', () => {
+    const sections = messageMenuSections({
+      messageText: 'Plain answer',
+      selectionText: '',
+      codeText: '',
+      hasContent: true,
+    });
+    expect(ids(sections)).toEqual(['copy-message', 'select-all']);
+    expect(item(sections, 'copy-selection')).toBeUndefined();
+    expect(item(sections, 'copy-code')).toBeUndefined();
+  });
+
+  it('offers only Copy selection when the message has no prose (tool-only output)', () => {
+    const sections = messageMenuSections({
+      messageText: '',
+      selectionText: 'selected tool output',
+      codeText: '',
+      hasContent: false,
+    });
+    expect(ids(sections)).toEqual(['copy-selection']);
+  });
+
+  it('disables Copy message for a tool-only turn but keeps Select all when text exists', () => {
+    const sections = messageMenuSections({
+      messageText: '',
+      selectionText: '',
+      codeText: '',
+      hasContent: true,
+    });
+    expect(item(sections, 'copy-message')?.enabled).toBe(false);
+    expect(item(sections, 'select-all')?.enabled).toBe(true);
+  });
+
+  it('returns no menu when there is nothing real to copy or select', () => {
+    expect(
+      messageMenuSections({ messageText: '', selectionText: '', codeText: '', hasContent: false }),
+    ).toEqual([]);
+  });
+});
+
+describe('link menu + open allowlist', () => {
+  it('only offers Open link for URLs the existing helper can open', () => {
+    const external = linkMenuSections({ url: 'https://example.com/docs', tauri: true });
+    expect(ids(external)).toEqual(['copy-link']);
+    expect(item(external, 'copy-link')?.enabled).toBe(true);
+
+    const allowed = linkMenuSections({ url: 'https://github.com/iant4093/TruongCode/blob/main/README.md', tauri: true });
+    expect(ids(allowed)).toEqual(['copy-link', 'open-link']);
+
+    const browserPreview = linkMenuSections({ url: 'https://example.com/docs', tauri: false });
+    expect(ids(browserPreview)).toEqual(['copy-link', 'open-link']);
+  });
+
+  it('matches the Tauri shell:allow-open scope (provider consoles + TruongCode GitHub)', () => {
+    expect(canOpenLink('https://console.anthropic.com/settings/keys', true)).toBe(true);
+    expect(canOpenLink('https://openrouter.ai/keys', true)).toBe(true);
+    expect(canOpenLink('https://platform.openai.com/api-keys', true)).toBe(true);
+    expect(canOpenLink('https://github.com/iant4093/TruongCode/releases/latest', true)).toBe(true);
+    expect(canOpenLink('https://github.com/iant4093/TruongCode/blob/main/README.md?plain=1', true)).toBe(true);
+    expect(canOpenLink('https://github.com/iant4093/TruongCode?tab=readme', true)).toBe(false);
+    expect(canOpenLink('https://github.com/evil/repo', true)).toBe(false);
+    expect(canOpenLink('https://console.anthropic.com/settings/keys?x=1', true)).toBe(false);
+    expect(canOpenLink('https://console.anthropic.com/other', true)).toBe(false);
+    expect(canOpenLink('javascript:alert(1)', true)).toBe(false);
+    expect(canOpenLink('mailto:hi@example.com', true)).toBe(false);
+    expect(canOpenLink('mailto:hi@example.com', false)).toBe(false);
+    expect(canOpenLink('http://example.com', false)).toBe(true);
+    expect(canOpenLink('not a url', false)).toBe(false);
+  });
+
+  it('never offers Open link for mailto (Copy link only) and returns [] for empty URLs', () => {
+    expect(ids(linkMenuSections({ url: 'mailto:hi@example.com', tauri: false }))).toEqual(['copy-link']);
+    expect(linkMenuSections({ url: '   ', tauri: false })).toEqual([]);
+  });
+});
+
+describe('project + generic menus', () => {
+  it('offers Open project and Copy path for project rows', () => {
+    const sections = projectMenuSections({ path: '/work/app', isCurrent: false, canOpen: true });
+    expect(ids(sections)).toEqual(['project-open', 'project-copy-path']);
+    expect(flat(sections).every((entry) => entry.enabled)).toBe(true);
+    expect(item(sections, 'project-open')?.label).toBe('Open project');
+    const current = projectMenuSections({ path: '/work/app', isCurrent: true, canOpen: false });
+    expect(item(current, 'project-open')?.enabled).toBe(false);
+    expect(item(current, 'project-copy-path')?.enabled).toBe(true);
+    const empty = projectMenuSections({ path: '  ', isCurrent: false, canOpen: true });
+    expect(item(empty, 'project-open')?.enabled).toBe(false);
+    expect(item(empty, 'project-copy-path')?.enabled).toBe(false);
+  });
+
+  it('offers Switch project… and Copy path for the sidebar switcher', () => {
+    const sections = projectSwitcherMenuSections({ path: '/work/app', canOpen: true });
+    expect(ids(sections)).toEqual(['project-switch', 'project-copy-path']);
+    expect(item(sections, 'project-switch')?.label).toBe('Switch project…');
+    const locked = projectSwitcherMenuSections({ path: '/work/app', canOpen: false });
+    expect(item(locked, 'project-switch')?.enabled).toBe(false);
+    expect(item(locked, 'project-copy-path')?.enabled).toBe(true);
+  });
+
+  it('keeps the generic fallback non-empty with Copy enabled only when text is selected', () => {
+    const none = genericMenuSections({ selectionText: '' });
+    expect(ids(none)).toEqual(['generic-copy', 'generic-select-all']);
+    expect(item(none, 'generic-copy')?.enabled).toBe(false);
+    expect(item(none, 'generic-select-all')?.enabled).toBe(true);
+    const selected = genericMenuSections({ selectionText: 'hello' });
+    expect(item(selected, 'generic-copy')?.enabled).toBe(true);
+  });
+});
+
+describe('estimateContextMenuHeight', () => {
+  it('scales with items, separators, labels and an optional header', () => {
+    const plain = editMenuSections({ hasSelection: true, canEdit: true, canPaste: true });
+    const base = estimateContextMenuHeight(plain);
+    expect(base).toBe(12 + 9 + 4 * 30);
+    expect(estimateContextMenuHeight(plain, { header: true })).toBe(base + 44);
+    const labeled = [{ id: 'x', label: 'Group', items: plain[0]!.items }];
+    expect(estimateContextMenuHeight(labeled)).toBe(12 + 3 * 30 + 22);
+  });
+});

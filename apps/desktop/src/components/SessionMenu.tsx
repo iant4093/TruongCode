@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import type { SessionDto } from '../contract';
 import { placePopover } from '../lib/popover';
+import { placeContextMenu, type ContextMenuPoint } from '../lib/contextMenu';
 import {
   sessionMenuSections,
   type SessionActionId,
@@ -54,6 +55,7 @@ function actionIcon(id: SessionActionId, pinned: boolean, archived: boolean) {
 
 export function SessionMenu({
   anchor,
+  point,
   session,
   isActive,
   pinned,
@@ -61,8 +63,11 @@ export function SessionMenu({
   onClose,
   onAction,
 }: {
-  /** The row's ⋯ button; focus returns here when the menu is dismissed. */
+  /** The row's ⋯ button (or the row/tab itself for right-click); focus returns here. */
   anchor: HTMLElement;
+  /** T27: right-click pointer position — place the menu at the pointer instead
+   *  of anchoring to the ⋯ button (same items and handlers as the ⋯ menu). */
+  point?: ContextMenuPoint;
   session: SessionDto;
   isActive: boolean;
   /** True when the session is currently pinned (label flips to Unpin from top). */
@@ -88,6 +93,43 @@ export function SessionMenu({
   const indexById = new Map(flatItems.map((item, index) => [item.id, index]));
 
   useLayoutEffect(() => {
+    if (point) {
+      // T27 pointer mode: place at the right-click point, clamp/flip inside
+      // the viewport (using the measured height once mounted) and dismiss on
+      // scroll/resize/blur so the menu never detaches from the pointer.
+      const place = () => {
+        const measured = menuRef.current?.getBoundingClientRect().height ?? 0;
+        const placement = placeContextMenu(
+          point,
+          { width: window.innerWidth, height: window.innerHeight },
+          {
+            width: 280,
+            minWidth: 258,
+            maxHeight: 480,
+            estimatedHeight: measured > 0 ? measured : 390,
+          },
+        );
+        setPosition({
+          left: placement.left,
+          top: placement.top,
+          width: placement.width,
+          maxHeight: placement.maxHeight,
+        });
+      };
+      place();
+      const close = () => callbacks.current.onClose(false);
+      const onScroll = (event: Event) => {
+        if (!(event.target instanceof Node) || !menuRef.current?.contains(event.target)) close();
+      };
+      window.addEventListener('resize', close);
+      window.addEventListener('scroll', onScroll, true);
+      window.addEventListener('blur', close);
+      return () => {
+        window.removeEventListener('resize', close);
+        window.removeEventListener('scroll', onScroll, true);
+        window.removeEventListener('blur', close);
+      };
+    }
     const place = () => {
       if (!anchor.isConnected) {
         callbacks.current.onClose(false);
@@ -112,7 +154,7 @@ export function SessionMenu({
       window.removeEventListener('resize', place);
       window.removeEventListener('scroll', place, true);
     };
-  }, [anchor]);
+  }, [anchor, point?.x, point?.y]);
 
   useEffect(() => {
     itemRefs.current[0]?.focus();
@@ -167,8 +209,9 @@ export function SessionMenu({
       target?.focus();
       return;
     }
-    if (event.key === 'Tab') {
+    if (event.key === 'Tab' || event.key === 'ArrowLeft') {
       event.preventDefault();
+      event.stopPropagation();
       callbacks.current.onClose(true);
     }
   }
@@ -182,7 +225,13 @@ export function SessionMenu({
       aria-label={`Session actions for ${title}`}
       tabIndex={-1}
       style={position}
+      data-context-menu={point ? 'session' : undefined}
+      data-pointer-mode={point ? 'true' : undefined}
       onKeyDown={handleMenuKeyDown}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
     >
       <div className="session-menu-head" role="presentation">
         <span className="session-menu-title-row">

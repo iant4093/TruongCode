@@ -1,7 +1,9 @@
-// Shared clipboard helper: async Clipboard API first, hidden-textarea
-// `execCommand('copy')` fallback when the API is missing or rejected.
+// Shared clipboard helpers: async Clipboard API first, hidden-textarea
+// `execCommand('copy')` fallback for Copy; host `read_clipboard_text` command
+// first (WKWebView cannot read the clipboard from JS) with the async Clipboard
+// API fallback for Paste reads.
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { copyToClipboard } from '../lib/clipboard';
+import { copyToClipboard, readClipboardText } from '../lib/clipboard';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -60,5 +62,52 @@ describe('copyToClipboard', () => {
   it('reports failure with neither a Clipboard API nor a DOM', async () => {
     vi.stubGlobal('navigator', {});
     await expect(copyToClipboard('nope')).resolves.toBe(false);
+  });
+});
+
+describe('readClipboardText', () => {
+  it('prefers the Tauri host command inside the app (WKWebView cannot read JS clipboard)', async () => {
+    const invoke = vi.fn().mockResolvedValue('from-pbpaste');
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: { invoke } });
+    const readText = vi.fn().mockResolvedValue('from-navigator');
+    vi.stubGlobal('navigator', { clipboard: { readText } });
+    await expect(readClipboardText()).resolves.toBe('from-pbpaste');
+    expect(invoke).toHaveBeenCalledWith('read_clipboard_text', {}, undefined);
+    expect(readText).not.toHaveBeenCalled();
+  });
+
+  it('falls back to navigator.clipboard when the host command rejects', async () => {
+    const invoke = vi.fn().mockRejectedValue('Reading the clipboard is not supported');
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: { invoke } });
+    const readText = vi.fn().mockResolvedValue('from-navigator');
+    vi.stubGlobal('navigator', { clipboard: { readText } });
+    await expect(readClipboardText()).resolves.toBe('from-navigator');
+    expect(invoke).toHaveBeenCalledWith('read_clipboard_text', {}, undefined);
+    expect(readText).toHaveBeenCalled();
+  });
+
+  it('uses the async Clipboard API in a plain browser preview', async () => {
+    vi.stubGlobal('navigator', {
+      clipboard: { readText: vi.fn().mockResolvedValue('browser text') },
+    });
+    await expect(readClipboardText()).resolves.toBe('browser text');
+  });
+
+  it('returns null when the browser read is rejected or unavailable', async () => {
+    vi.stubGlobal('navigator', {
+      clipboard: { readText: vi.fn().mockRejectedValue(new Error('denied')) },
+    });
+    await expect(readClipboardText()).resolves.toBeNull();
+    vi.stubGlobal('navigator', {});
+    await expect(readClipboardText()).resolves.toBeNull();
+  });
+
+  it('surfaces the host error path as null when the WebView fallback also fails', async () => {
+    const invoke = vi.fn().mockRejectedValue('The clipboard is larger than 1 MiB');
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: { invoke } });
+    vi.stubGlobal('navigator', {
+      clipboard: { readText: vi.fn().mockRejectedValue(new Error('denied')) },
+    });
+    await expect(readClipboardText()).resolves.toBeNull();
   });
 });

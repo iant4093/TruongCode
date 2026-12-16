@@ -7,13 +7,18 @@
 import { useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import { CircleHelp, ExternalLink, Folder, FolderOpen, Plus, Search, Settings as SettingsIcon } from 'lucide-react';
-import type { HomeOverview } from '../contract';
+import type { HomeOverview, HomeSession, ProjectDto } from '../contract';
 import { groupSessionRecents } from '../lib/home';
 import { sameProjectPath } from '../lib/projects';
 import { excludeArchived } from '../lib/sessionState';
 import { openExternalUrl } from '../lib/tauri';
+import type { ContextMenuPoint } from '../lib/contextMenu';
+import { pointFromElement } from '../lib/fieldEdit';
 import { SessionResultRow } from './SessionResultRow';
 import { Spinner } from './ui';
+
+/** Row identity passed to the project context menu (Home project list rows). */
+export type HomeProject = Pick<ProjectDto, 'name' | 'path'>;
 
 /** Repo README — allowed by the existing shell:allow-open GitHub scope. */
 const HELP_URL = 'https://github.com/iant4093/TruongCode/blob/main/README.md';
@@ -35,6 +40,8 @@ export function HomeView({
   onOpenSettings,
   pinnedIds = [],
   archivedIds = [],
+  onOpenSessionMenu,
+  onProjectMenu,
 }: {
   overview: HomeOverview | null;
   loading: boolean;
@@ -58,6 +65,10 @@ export function HomeView({
   pinnedIds?: readonly string[];
   /** Archived session ids (T20): hidden from Home recents. */
   archivedIds?: readonly string[];
+  /** T27: open the session actions menu at the right-click pointer. */
+  onOpenSessionMenu?: (session: HomeSession, anchor: HTMLElement, point: ContextMenuPoint) => void;
+  /** T27: open the project row context menu at the right-click pointer. */
+  onProjectMenu?: (project: HomeProject, anchor: HTMLElement, point: ContextMenuPoint) => void;
 }) {
   const [query, setQuery] = useState('');
   const [now] = useState(() => Date.now());
@@ -125,6 +136,34 @@ export function HomeView({
                           type="button"
                           className={`home-project-row${isCurrent ? ' is-current' : ''}`}
                           onClick={() => onOpenProject(project.path)}
+                          onContextMenu={
+                            onProjectMenu
+                              ? (event) => {
+                                  event.preventDefault();
+                                  event.stopPropagation();
+                                  onProjectMenu(
+                                    { name: project.name, path: project.path },
+                                    event.currentTarget,
+                                    { x: event.clientX, y: event.clientY },
+                                  );
+                                }
+                              : undefined
+                          }
+                          onKeyDown={(event) => {
+                            if (
+                              onProjectMenu &&
+                              (event.key === 'ContextMenu' ||
+                                (event.shiftKey && event.key === 'F10'))
+                            ) {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              onProjectMenu(
+                                { name: project.name, path: project.path },
+                                event.currentTarget,
+                                pointFromElement(event.currentTarget),
+                              );
+                            }
+                          }}
                           disabled={projectDisabled}
                           title={`${project.path} · ${project.session_count} session${
                             project.session_count === 1 ? '' : 's'
@@ -226,6 +265,7 @@ export function HomeView({
                           loading={pendingSessionId === session.id}
                           pinned={pinnedIds.includes(session.id)}
                           onOpen={onOpenSession}
+                          onOpenMenu={onOpenSessionMenu}
                         />
                       ))}
                     </div>

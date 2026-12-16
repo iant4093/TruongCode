@@ -12,15 +12,21 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { UIEvent } from 'react';
 import {
   AlertTriangle,
+  AppWindow,
   ArrowDown,
   CheckCircle2,
   ChevronsUpDown,
   CircleAlert,
+  Copy,
   Folder,
+  FolderOpen,
   Info,
+  ListX,
   Loader2,
   MoreHorizontal,
   PanelRight,
+  RotateCcw,
+  SquareX,
   Undo2,
   X,
 } from 'lucide-react';
@@ -75,6 +81,7 @@ import {
   type PermissionEffect,
   type ProjectDto,
   type ReasoningEffort,
+  type SessionDto,
   type SettingsOverview,
   type SetupInfo,
   type UpdateProgress,
@@ -94,6 +101,13 @@ import {
 } from './contract';
 import { BrandWordmark } from './components/BrandWordmark';
 import { CommandPalette } from './components/CommandPalette';
+import {
+  ContextMenuHost,
+  hideContextMenu,
+  showContextMenu,
+  toContextSections,
+  type ContextMenuIcon,
+} from './components/ContextMenu';
 import { Composer } from './components/Composer';
 import { DeleteSessionModal } from './components/DeleteSessionModal';
 import { FileViewer } from './components/FileViewer';
@@ -230,6 +244,14 @@ import {
   type SessionUiState,
 } from './lib/sessionState';
 import { copyToClipboard } from './lib/clipboard';
+import {
+  projectMenuSections,
+  projectSwitcherMenuSections,
+  tabMenuSections,
+  type ContextMenuPoint,
+} from './lib/contextMenu';
+import { composerFallback, pointFromElement } from './lib/fieldEdit';
+import { subscribeToasts } from './lib/toastBus';
 import { isTauri } from './lib/tauri';
 import { isTerminalFocusTarget, isTerminalToggleShortcut } from './lib/terminal';
 import { providerLabel, shortcutHints, workspaceBasename, type AppView } from './lib/view';
@@ -359,8 +381,16 @@ interface AppState {
   switchingModel: boolean;
   /** True while `set_reasoning_effort` is rebuilding the runtime (T6.1). */
   switchingEffort: boolean;
-  /** Session row action menu (Rename / Fork / Delete) + its anchor (T6.2). */
-  sessionMenu: { sessionId: string; anchor: HTMLElement } | null;
+  /** Session row action menu (Rename / Fork / Delete) + its anchor (T6.2).
+   *  T27: `point` places the same menu at a right-click pointer; `session` /
+   *  `workspacePath` carry a Home/Search row's cross-workspace identity. */
+  sessionMenu: {
+    sessionId: string;
+    anchor: HTMLElement;
+    point?: ContextMenuPoint;
+    session?: SessionDto;
+    workspacePath?: string;
+  } | null;
   /** Target of the destructive delete confirmation (T6.2). */
   deleteTarget: { id: string; title: string } | null;
   deleting: boolean;
@@ -400,6 +430,22 @@ const TOAST_ICONS: Record<ToastKind, typeof Info> = {
   success: CheckCircle2,
   warning: AlertTriangle,
   error: CircleAlert,
+};
+
+/** T27: icons for the tab and project right-click menus (existing lucide set). */
+const TAB_MENU_ICONS: Record<string, ContextMenuIcon> = {
+  'tab-open': AppWindow,
+  'tab-duplicate': Copy,
+  'tab-close': X,
+  'tab-close-others': ListX,
+  'tab-close-all': SquareX,
+  'tab-reopen': RotateCcw,
+  'tab-session-actions': MoreHorizontal,
+};
+const PROJECT_MENU_ICONS: Record<string, ContextMenuIcon> = {
+  'project-open': FolderOpen,
+  'project-switch': ChevronsUpDown,
+  'project-copy-path': Copy,
 };
 
 /** Stable empty `@` file list while the composer menu is loading. */
@@ -2406,7 +2452,12 @@ export function App() {
   }
 
   // --- Session row actions + delete confirmation (T6.2) -------------------
-  function openSessionMenu(sessionId: string, anchor: HTMLElement) {
+  function openSessionMenu(
+    sessionId: string,
+    anchor: HTMLElement,
+    point?: ContextMenuPoint,
+    override?: { session?: SessionDto; workspacePath?: string },
+  ) {
     const cur = ref.current;
     if (
       cur.phase !== 'ready' ||
@@ -2421,26 +2472,40 @@ export function App() {
     ) {
       return;
     }
-    if (cur.sessionMenu?.sessionId === sessionId && cur.sessionMenu.anchor === anchor) {
+    // T27: right-click opens the same menu at the pointer; the ⋯ trigger still
+    // toggles its anchored menu closed when pressed twice.
+    if (
+      point === undefined &&
+      cur.sessionMenu?.sessionId === sessionId &&
+      cur.sessionMenu.anchor === anchor
+    ) {
       closeSessionMenu(true);
       return;
     }
+    hideContextMenu();
     update((s) => ({
       ...s,
-      sessionMenu: { sessionId, anchor },
+      sessionMenu: {
+        sessionId,
+        anchor,
+        ...(point ? { point } : {}),
+        ...(override?.session ? { session: override.session } : {}),
+        ...(override?.workspacePath ? { workspacePath: override.workspacePath } : {}),
+      },
       projectMenuAnchor: null,
     }));
   }
 
-  /** Close the row action menu; `restoreFocus` returns focus to its ⋯ button. */
+  /** Close the row action menu; `restoreFocus` returns focus to its ⋯ button
+   *  (or the row/tab that opened it at the pointer). Restored synchronously:
+   *  a queued animation frame could fire after the next menu opened and pull
+   *  focus away from it, dismissing that menu through its focus-out handler. */
   function closeSessionMenu(restoreFocus = true) {
     const menu = ref.current.sessionMenu;
     if (menu === null) return;
     update((s) => (s.sessionMenu === null ? s : { ...s, sessionMenu: null }));
-    if (restoreFocus) {
-      requestAnimationFrame(() => {
-        if (menu.anchor.isConnected) menu.anchor.focus();
-      });
+    if (restoreFocus && menu.anchor.isConnected) {
+      menu.anchor.focus({ preventScroll: true });
     }
   }
 
@@ -2456,6 +2521,7 @@ export function App() {
     const sessionId = menu.sessionId;
     const board = ref.current.board;
     const session =
+      menu.session ??
       board.sessions.find((entry) => entry.id === sessionId) ??
       (board.activeSession?.id === sessionId ? board.activeSession : null);
     closeSessionMenu(false);
@@ -2487,7 +2553,7 @@ export function App() {
         );
         return;
       case 'copy-project': {
-        const projectPath = ref.current.board.workspacePath;
+        const projectPath = menu.workspacePath ?? ref.current.board.workspacePath;
         if (projectPath.trim().length === 0) {
           pushToast('error', 'There is no project path to copy.');
           return;
@@ -2503,7 +2569,7 @@ export function App() {
         void handleSaveSessionExport(sessionId);
         return;
       default:
-        handleOpenDelete(sessionId);
+        void handleOpenDelete(sessionId);
     }
   }
 
@@ -2544,7 +2610,23 @@ export function App() {
   // non-active row, open that thread first (so the modal edits the right one)
   // and only then show the modal.
   async function handleSessionMenuRename(sessionId: string) {
-    const cur = ref.current;
+    let cur = ref.current;
+    const inBoard =
+      cur.board.sessions.some((entry) => entry.id === sessionId) ||
+      cur.board.activeSessionId === sessionId;
+    if (!inBoard) {
+      // Cross-workspace Home/Search row: switch to the session's workspace
+      // (the same path as opening the row) so Rename edits the right thread.
+      if (cur.board.busy || cur.board.cancelling) {
+        pushToast('info', 'Wait for the current turn to finish before renaming another session.');
+        return;
+      }
+      await handleOpenSession(sessionId);
+      cur = ref.current;
+      if (cur.board.activeSessionId !== sessionId) return;
+      handleOpenRename();
+      return;
+    }
     if (cur.board.activeSessionId !== sessionId) {
       if (cur.board.busy) {
         pushToast('info', 'Wait for the current turn to finish before renaming another session.');
@@ -2558,11 +2640,36 @@ export function App() {
   }
 
   async function handleForkSession(sessionId?: string) {
-    const cur = ref.current;
+    let cur = ref.current;
     const target = sessionId ?? cur.board.activeSessionId;
     if (target === null || target === undefined) {
       pushToast('info', 'Start a conversation before forking.');
       return;
+    }
+    const inBoard =
+      cur.board.sessions.some((entry) => entry.id === target) ||
+      cur.board.activeSessionId === target;
+    if (
+      !inBoard &&
+      cur.phase === 'ready' &&
+      !cur.setupReconfigure &&
+      cur.pendingSessionId === null &&
+      !cur.resyncing &&
+      !cur.workspaceBusy &&
+      cur.renameOpen === false &&
+      cur.deleteTarget === null &&
+      cur.workspaceOpen === false &&
+      isUpdateInFlight(cur.update.phase) === false
+    ) {
+      // Cross-workspace Home/Search row: open its workspace first so
+      // fork_session targets the right runtime, then fork that thread.
+      if (cur.board.busy || cur.board.cancelling) {
+        pushToast('info', 'Turn is running.');
+        return;
+      }
+      await handleOpenSession(target);
+      cur = ref.current;
+      if (cur.board.activeSessionId !== target) return;
     }
     if (
       cur.phase !== 'ready' ||
@@ -2613,8 +2720,8 @@ export function App() {
     }
   }
 
-  function handleOpenDelete(sessionId: string | null) {
-    const cur = ref.current;
+  async function handleOpenDelete(sessionId: string | null) {
+    let cur = ref.current;
     if (
       cur.phase !== 'ready' ||
       cur.deleteTarget !== null ||
@@ -2627,6 +2734,26 @@ export function App() {
     if (sessionId === null) {
       pushToast('info', 'Start a conversation before deleting.');
       return;
+    }
+    const inBoard =
+      cur.board.sessions.some((entry) => entry.id === sessionId) ||
+      cur.board.activeSessionId === sessionId;
+    if (!inBoard) {
+      // Cross-workspace Home/Search row: switch to its workspace first so
+      // delete_session validates the target in the right runtime.
+      if (cur.board.busy || cur.board.cancelling) {
+        pushToast('info', 'Turn is running.');
+        return;
+      }
+      await handleOpenSession(sessionId);
+      cur = ref.current;
+      if (
+        cur.board.activeSessionId !== sessionId &&
+        !cur.board.sessions.some((entry) => entry.id === sessionId)
+      ) {
+        pushToast('error', 'That session is no longer available.');
+        return;
+      }
     }
     const session =
       cur.board.sessions.find((entry) => entry.id === sessionId) ??
@@ -2751,6 +2878,7 @@ export function App() {
       update((s) => ({ ...s, projectMenuAnchor: null }));
       return;
     }
+    hideContextMenu();
     update((s) => ({ ...s, projectMenuAnchor: anchor, sessionMenu: null }));
     void refreshProjects(true);
   }
@@ -3147,17 +3275,24 @@ export function App() {
     }
   }
 
-  /** Duplicate the active tab: same session, new tab id, no new session or
-   *  backend switch (the runtime stays on the same live session). */
-  function duplicateActiveTab() {
-    const cur = ref.current;
+  /** T27: duplicate a specific tab (right-click menu). The active tab path is
+   *  the existing behavior (new tab id, no backend switch); a background tab is
+   *  activated first so its duplicate points at the live session. */
+  async function duplicateTabById(tabId: string) {
+    let cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
-    const activeTabId = cur.preferences.activeTabId;
-    if (activeTabId === null) {
-      pushToast('info', 'No active tab.');
-      return;
+    const tab = cur.preferences.openTabs.find((entry) => entry.id === tabId);
+    if (!tab) return;
+    if (cur.preferences.activeTabId !== tabId) {
+      if (cur.board.busy || cur.board.cancelling) {
+        pushToast('info', 'Turn is running.');
+        return;
+      }
+      await activateTabRecord(tabId);
+      cur = ref.current;
+      if (cur.board.activeSessionId !== tab.sessionId) return;
     }
-    const result = duplicateTabModel(cur.preferences.openTabs, activeTabId, activeTabId);
+    const result = duplicateTabModel(cur.preferences.openTabs, cur.preferences.activeTabId, tabId);
     if (result.duplicated === null) return;
     updatePreferences({ openTabs: result.tabs, activeTabId: result.activeTabId });
     update((s) => ({
@@ -3168,15 +3303,43 @@ export function App() {
     }));
   }
 
-  function closeOtherTabsAction() {
-    const cur = ref.current;
+  /** Duplicate the active tab: same session, new tab id, no new session or
+   *  backend switch (the runtime stays on the same live session). */
+  function duplicateActiveTab() {
+    const activeTabId = ref.current.preferences.activeTabId;
+    if (activeTabId === null) {
+      pushToast('info', 'No active tab.');
+      return;
+    }
+    void duplicateTabById(activeTabId);
+  }
+
+  /** T27: close every tab except the right-clicked one (activates a background
+   *  target first, matching the tab menu's Close others action). */
+  async function closeOtherTabsFor(tabId: string) {
+    let cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
-    const activeTabId = cur.preferences.activeTabId;
-    if (activeTabId === null) return;
-    const result = closeOtherTabs(cur.preferences.openTabs, activeTabId, activeTabId);
+    const tab = cur.preferences.openTabs.find((entry) => entry.id === tabId);
+    if (!tab) return;
+    if (cur.preferences.activeTabId !== tabId) {
+      if (cur.board.busy || cur.board.cancelling) {
+        pushToast('info', 'Turn is running.');
+        return;
+      }
+      await activateTabRecord(tabId);
+      cur = ref.current;
+      if (cur.board.activeSessionId !== tab.sessionId) return;
+    }
+    const result = closeOtherTabs(cur.preferences.openTabs, cur.preferences.activeTabId, tabId);
     if (result.closed.length === 0) return;
     updatePreferences({ openTabs: result.state.tabs, activeTabId: result.state.activeTabId });
     rememberClosed(result.closed);
+  }
+
+  function closeOtherTabsAction() {
+    const activeTabId = ref.current.preferences.activeTabId;
+    if (activeTabId === null) return;
+    void closeOtherTabsFor(activeTabId);
   }
 
   function closeAllTabsAction() {
@@ -3205,6 +3368,199 @@ export function App() {
       searchInitialQuery: '',
     }));
     void refreshHomeOverview(true);
+  }
+
+  /** T27: right-click tab menu (Top tabs + sidebar Open tabs) using the
+   *  existing T22 helpers. Every row is a real handler; the last row opens the
+   *  existing session actions menu for the tab's session. */
+  function openTabContextMenu(tabId: string, anchor: HTMLElement, point?: ContextMenuPoint) {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure || isUpdateInFlight(cur.update.phase)) {
+      return;
+    }
+    const tab = cur.preferences.openTabs.find((entry) => entry.id === tabId);
+    if (!tab) return;
+    const at = point ?? pointFromElement(anchor);
+    const title = tabTitleFor(tab.sessionId);
+    const session =
+      cur.board.sessions.find((entry) => entry.id === tab.sessionId) ??
+      (cur.board.activeSession?.id === tab.sessionId ? cur.board.activeSession : null);
+    const specs = tabMenuSections({
+      isActive: cur.preferences.activeTabId === tab.id,
+      tabCount: cur.preferences.openTabs.length,
+      canReopen: cur.closedTabs.length > 0,
+      canOpenSession: session !== null,
+    });
+    const sections = toContextSections(specs, TAB_MENU_ICONS, {
+      'tab-open': {
+        onSelect: () => {
+          void activateTabRecord(tabId);
+        },
+      },
+      'tab-duplicate': {
+        onSelect: () => {
+          void duplicateTabById(tabId);
+        },
+      },
+      'tab-close': {
+        onSelect: () => {
+          void closeTabById(tabId);
+        },
+      },
+      'tab-close-others': {
+        onSelect: () => {
+          void closeOtherTabsFor(tabId);
+        },
+      },
+      'tab-close-all': {
+        onSelect: () => {
+          closeAllTabsAction();
+        },
+      },
+      'tab-reopen': {
+        onSelect: () => {
+          void reopenClosedTab();
+        },
+      },
+      'tab-session-actions': {
+        onSelect: () => {
+          openSessionMenu(tab.sessionId, anchor, at, session ? { session } : undefined);
+        },
+      },
+    });
+    hideContextMenu();
+    showContextMenu({
+      x: at.x,
+      y: at.y,
+      label: `Tab actions for ${title}`,
+      menuId: 'tab-context-menu',
+      testId: 'context-menu-tab',
+      width: 232,
+      estimatedHeight: 344,
+      anchor,
+      fallbackFocus: composerFallback(),
+      header: { title, meta: 'Tab' },
+      sections,
+    });
+  }
+
+  /** T27: Home/Search session row → existing session actions menu at the
+   *  pointer. `session`/`workspacePath` carry the cross-workspace identity; the
+   *  action handlers switch workspace when an action needs the backend. */
+  function openSessionRowContextMenu(
+    session: HomeSession,
+    anchor: HTMLElement,
+    point?: ContextMenuPoint,
+  ) {
+    const dto: SessionDto = {
+      id: session.id,
+      parent_id: session.parent_id,
+      title: session.title,
+      mode: session.mode,
+      model_id: session.model_id,
+      created_at: session.created_at,
+      updated_at: session.updated_at,
+    };
+    openSessionMenu(session.id, anchor, point ?? pointFromElement(anchor), {
+      session: dto,
+      workspacePath: session.workspace_path,
+    });
+  }
+
+  /** T27: project row menu (Home/Settings/Projects) — Open project + Copy path. */
+  function openProjectRowContextMenu(
+    project: { name: string; path: string },
+    anchor: HTMLElement,
+    point?: ContextMenuPoint,
+  ) {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    const at = point ?? pointFromElement(anchor);
+    const isCurrent = sameProjectPath(project.path, cur.board.workspacePath);
+    const canOpen =
+      cur.pendingSessionId === null &&
+      !cur.resyncing &&
+      !cur.workspaceBusy &&
+      !isUpdateInFlight(cur.update.phase);
+    const specs = projectMenuSections({ path: project.path, isCurrent, canOpen });
+    const sections = toContextSections(specs, PROJECT_MENU_ICONS, {
+      'project-open': {
+        onSelect: () => {
+          handleSelectProject(project.path);
+        },
+      },
+      'project-copy-path': {
+        restoreFocusOnSelect: true,
+        onSelect: async () => {
+          const ok = await copyToClipboard(project.path);
+          pushToast(
+            ok ? 'success' : 'error',
+            ok ? 'Project path copied.' : 'Could not copy the project path.',
+          );
+        },
+      },
+    });
+    hideContextMenu();
+    showContextMenu({
+      x: at.x,
+      y: at.y,
+      label: `Project actions for ${project.name}`,
+      menuId: 'project-context-menu',
+      testId: 'context-menu-project',
+      width: 220,
+      estimatedHeight: 112,
+      anchor,
+      fallbackFocus: composerFallback(),
+      header: { title: project.name, meta: project.path },
+      sections,
+    });
+  }
+
+  /** T27: sidebar project switcher → Switch project… (existing project menu) +
+   *  Copy path. */
+  function openProjectSwitcherContextMenu(anchor: HTMLElement, point?: ContextMenuPoint) {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    const at = point ?? pointFromElement(anchor);
+    const path = cur.board.workspacePath;
+    if (path.trim().length === 0) return;
+    const canOpen =
+      !cur.workspaceBusy &&
+      cur.pendingSessionId === null &&
+      !cur.resyncing &&
+      !isUpdateInFlight(cur.update.phase);
+    const specs = projectSwitcherMenuSections({ path, canOpen });
+    const sections = toContextSections(specs, PROJECT_MENU_ICONS, {
+      'project-switch': {
+        onSelect: () => {
+          openProjectMenu(anchor);
+        },
+      },
+      'project-copy-path': {
+        restoreFocusOnSelect: true,
+        onSelect: async () => {
+          const ok = await copyToClipboard(path);
+          pushToast(
+            ok ? 'success' : 'error',
+            ok ? 'Project path copied.' : 'Could not copy the project path.',
+          );
+        },
+      },
+    });
+    hideContextMenu();
+    showContextMenu({
+      x: at.x,
+      y: at.y,
+      label: 'Project actions',
+      menuId: 'project-switcher-context-menu',
+      testId: 'context-menu-project',
+      width: 212,
+      estimatedHeight: 112,
+      anchor,
+      fallbackFocus: composerFallback(),
+      header: { title: workspaceBasename(path), meta: 'Project' },
+      sections,
+    });
   }
 
   function selectTabByIndex(index: number) {
@@ -3522,7 +3878,7 @@ export function App() {
         return;
       }
       case 'delete-session': {
-        handleOpenDelete(cur.board.activeSessionId);
+        void handleOpenDelete(cur.board.activeSessionId);
         return;
       }
       case 'undo':
@@ -3643,11 +3999,25 @@ export function App() {
    * silent no-op; failures toast cleanly. Clipboard export is unchanged.
    */
   async function handleSaveSessionExport(sessionId?: string) {
-    const cur = ref.current;
+    let cur = ref.current;
     const targetId = sessionId ?? cur.board.activeSessionId;
     if (targetId === null) {
       pushToast('info', 'Start a conversation before exporting.');
       return;
+    }
+    const inBoard =
+      cur.board.sessions.some((entry) => entry.id === targetId) ||
+      cur.board.activeSessionId === targetId;
+    if (!inBoard) {
+      // Cross-workspace Home/Search row: switch first so the export and the
+      // default `<workspace>/<title>.json` path use the right runtime.
+      if (cur.board.busy || cur.board.cancelling) {
+        pushToast('info', 'Turn is running.');
+        return;
+      }
+      await handleOpenSession(targetId);
+      cur = ref.current;
+      if (cur.board.activeSessionId !== targetId) return;
     }
     const session =
       cur.board.sessions.find((entry) => entry.id === targetId) ??
@@ -4674,9 +5044,12 @@ export function App() {
   const onOpenProjectMenuStable = useCallback((anchor: HTMLElement) => {
     openProjectMenu(anchor);
   }, []);
-  const onOpenSessionMenuStable = useCallback((sessionId: string, anchor: HTMLElement) => {
-    openSessionMenu(sessionId, anchor);
-  }, []);
+  const onOpenSessionMenuStable = useCallback(
+    (sessionId: string, anchor: HTMLElement, point?: ContextMenuPoint) => {
+      openSessionMenu(sessionId, anchor, point);
+    },
+    [],
+  );
   const onAttachErrorStable = useCallback((message: string) => {
     pushToast('error', message);
   }, []);
@@ -4809,7 +5182,9 @@ export function App() {
   const sessionMenuSession =
     state.sessionMenu === null
       ? null
-      : (board.sessions.find((session) => session.id === state.sessionMenu?.sessionId) ?? null);
+      : (state.sessionMenu.session ??
+        board.sessions.find((session) => session.id === state.sessionMenu?.sessionId) ??
+        (board.activeSession?.id === state.sessionMenu.sessionId ? board.activeSession : null));
   const deleteRemainingCount = state.deleteTarget
     ? board.sessions.filter(
         (session) => session.parent_id === null && session.id !== state.deleteTarget?.id,
@@ -4855,6 +5230,10 @@ export function App() {
   // the previous per-render walk over every turn/block/tool (~0.2 ms at 1,000
   // turns on every render); the effect re-runs on the same transcript changes.
   const contentRevision = turns;
+
+  // T27: context-menu modules (edit/link/message menus) emit toasts through a
+  // tiny bridge; forward them to the existing toast stack (one subscription).
+  useEffect(() => subscribeToasts((kind, text) => pushToast(kind, text)), []);
 
   // T17: when find opens, focus (and select on mod+f) the compact input.
   useEffect(() => {
@@ -5699,6 +6078,8 @@ export function App() {
       onOpenSettings={onOpenSettingsStable}
       pinnedIds={state.sessionUi.pinned}
       archivedIds={state.sessionUi.archived}
+      onOpenSessionMenu={openSessionRowContextMenu}
+      onProjectMenu={openProjectRowContextMenu}
     />
   );
 
@@ -5716,6 +6097,7 @@ export function App() {
       onOpenSession={(sessionId) => void handleOpenSession(sessionId)}
       onUnarchive={handleUnarchiveSession}
       onRetry={() => void refreshHomeOverview(true)}
+      onOpenSessionMenu={openSessionRowContextMenu}
     />
   );
 
@@ -5754,6 +6136,7 @@ export function App() {
             onReopenTab={() => void reopenClosedTab()}
             onCloseOthers={closeOtherTabsAction}
             onCloseAll={closeAllTabsAction}
+            onOpenTabMenu={openTabContextMenu}
           />
         )}
         {showSidebar && (
@@ -5784,6 +6167,8 @@ export function App() {
             onCloseTab={(tabId) => void closeTabById(tabId)}
             onReopenTab={() => void reopenClosedTab()}
             onDuplicateTab={duplicateActiveTab}
+            onOpenTabMenu={openTabContextMenu}
+            onProjectContextMenu={openProjectSwitcherContextMenu}
           />
         )}
         {showRail && (
@@ -5863,6 +6248,7 @@ export function App() {
       {sessionMenuSession && state.sessionMenu && (
         <SessionMenu
           anchor={state.sessionMenu.anchor}
+          point={state.sessionMenu.point}
           session={sessionMenuSession}
           isActive={board.activeSessionId === sessionMenuSession.id}
           pinned={isSessionPinned(state.sessionUi, sessionMenuSession.id)}
@@ -5930,6 +6316,16 @@ export function App() {
           onSubmit={submitRename}
         />
       )}
+
+      <ContextMenuHost
+        onOpen={() => {
+          // Single global menu: a generic right-click closes the App-owned
+          // session/project menus (the SessionMenu pointer menu is App-owned
+          // and already exclusive with the host through hideContextMenu()).
+          if (ref.current.sessionMenu !== null) closeSessionMenu(false);
+          if (ref.current.projectMenuAnchor !== null) closeProjectMenu();
+        }}
+      />
 
       <div className="toast-stack" aria-live="polite">
         {state.toasts.map((toast) => {

@@ -4932,6 +4932,119 @@
   background: var(--danger-bg);
 }
 
+/* ------------------------------------------------------ context menu (T27) -- */
+/* Pointer-positioned menu shared by tabs, transcript messages, editable
+   fields, links, project rows and the generic fallback. It reuses the
+   `.project-menu` surface + item classes (so the template dark/light tokens
+   apply); these rules only add the compact chrome, header and shortcut hints. */
+.context-menu {
+  z-index: 1700;
+  gap: 1px;
+  min-width: 0;
+  padding: 5px;
+  user-select: none;
+}
+
+.context-menu-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 5px 8px 6px;
+}
+
+.context-menu-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.context-menu-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.context-menu-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.context-menu-badge {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.6;
+}
+
+.context-menu-item {
+  padding: 6px 8px;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.context-menu-item .project-menu-item-icon {
+  width: 22px;
+  height: 22px;
+}
+
+.context-menu-item .project-menu-name {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 450;
+}
+
+.context-menu-item-spacer {
+  flex: none;
+  width: 22px;
+  height: 22px;
+}
+
+.context-menu-shortcut {
+  flex: none;
+  margin-left: auto;
+  padding-left: 14px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.context-menu-item.is-danger .project-menu-name,
+.context-menu-item.is-danger .project-menu-item-icon {
+  color: var(--danger-text);
+}
+
+.context-menu-item.is-danger:hover:not(:disabled),
+.context-menu-item.is-danger:focus-visible {
+  background: var(--danger-bg);
+}
+
+.context-menu-label {
+  padding: 3px 8px 1px;
+  font-size: 10px;
+}
+
+.context-menu .project-menu-separator {
+  margin: 3px 6px;
+}
+
 /* ----------------------------------------------- delete confirmation -- */
 .delete-dialog {
   width: min(460px, calc(100vw - 32px));
@@ -8413,6 +8526,9 @@ html[data-resolved-scheme='light'] .project-menu-item.is-current,
 html[data-resolved-scheme='light'] .session-menu-item.is-current { background: rgba(0, 0, 0, 0.04); }
 html[data-resolved-scheme='light'] .project-menu-current { background: rgba(0, 0, 0, 0.07); }
 html[data-resolved-scheme='light'] .session-menu-flag { background: rgba(0, 0, 0, 0.07); }
+html[data-resolved-scheme='light'] .context-menu-badge { background: rgba(0, 0, 0, 0.07); }
+html[data-resolved-scheme='light'] .context-menu-item .project-menu-name { color: var(--text-primary); }
+html[data-resolved-scheme='light'] .context-menu-shortcut { color: var(--text-muted); }
 html[data-resolved-scheme='light'] .palette-panel { background: #ffffff; }
 html[data-resolved-scheme='light'] .palette-search,
 html[data-resolved-scheme='light'] .palette-footer { border-color: #e5e1d9; }

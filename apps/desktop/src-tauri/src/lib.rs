@@ -26,6 +26,7 @@
 
 pub mod app;
 pub mod bridge;
+pub mod clipboard;
 pub mod commands;
 pub mod dto;
 pub mod export_file;
@@ -50,10 +51,10 @@ pub use commands::{
     complete_setup, delete_mcp_server, delete_session, export_session_json, fork_session,
     get_composer_menu, get_home_overview, get_settings_overview, get_setup_info, list_models,
     list_projects, list_sessions, load_session, new_session, open_session_anywhere, open_workspace,
-    preview_opencode_mcp_import, read_workspace_file, remove_permission_rule, rename_session,
-    reply_permission, search_sessions, search_workspace_files, send_prompt, set_mcp_server_enabled,
-    set_model, set_permission, set_reasoning_effort, set_title_model, switch_mode, undo_snapshot,
-    upsert_mcp_server, workspace_relative_path, write_session_export,
+    preview_opencode_mcp_import, read_clipboard_text, read_workspace_file, remove_permission_rule,
+    rename_session, reply_permission, search_sessions, search_workspace_files, send_prompt,
+    set_mcp_server_enabled, set_model, set_permission, set_reasoning_effort, set_title_model,
+    switch_mode, undo_snapshot, upsert_mcp_server, workspace_relative_path, write_session_export,
 };
 pub use dto::{
     ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto, McpImportApplyResult,
@@ -226,6 +227,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             search_sessions,
             search_workspace_files,
             read_workspace_file,
+            read_clipboard_text,
             remote_status,
             remote_start,
             remote_stop,

@@ -35,6 +35,8 @@ import {
   type AppView,
 } from '../lib/view';
 import { isTauri } from '../lib/tauri';
+import type { ContextMenuPoint } from '../lib/contextMenu';
+import { pointFromElement } from '../lib/fieldEdit';
 import { PROJECT_MENU_ID } from './ProjectMenu';
 import { SESSION_MENU_ID } from './SessionMenu';
 
@@ -70,6 +72,8 @@ function SidebarImpl({
   onCloseTab,
   onReopenTab,
   onDuplicateTab,
+  onOpenTabMenu,
+  onProjectContextMenu,
 }: {
   view: AppView;
   phase: ShellPhase;
@@ -100,8 +104,13 @@ function SidebarImpl({
   onOpenProjectMenu: (anchor: HTMLElement) => void;
   /** Session whose row action menu is open (null when closed). */
   sessionMenuId: string | null;
-  /** Open the row action menu (Rename / Fork / Delete) anchored to its ⋯ button. */
-  onOpenSessionMenu: (sessionId: string, anchor: HTMLElement) => void;
+  /** Open the row action menu anchored to its ⋯ button, or at a right-click
+   *  pointer (same menu items + handlers as the ⋯ menu). */
+  onOpenSessionMenu: (sessionId: string, anchor: HTMLElement, point?: ContextMenuPoint) => void;
+  /** T27: open the tab context menu at the pointer for a sidebar open tab. */
+  onOpenTabMenu?: (tabId: string, anchor: HTMLElement, point: ContextMenuPoint) => void;
+  /** T27: open the project-switcher context menu at the pointer. */
+  onProjectContextMenu?: (anchor: HTMLElement, point: ContextMenuPoint) => void;
   /** T22 open session tabs shown in the sidebar's Open tabs section. */
   tabs: readonly TabView[];
   canReopenTab: boolean;
@@ -216,6 +225,17 @@ function SidebarImpl({
                   className={`sidebar-tab-row${tab.active ? ' is-active' : ''}${
                     tab.busy ? ' is-busy' : ''
                   }`}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const tabButton =
+                      event.currentTarget.querySelector<HTMLElement>('.sidebar-tab') ??
+                      event.currentTarget;
+                    onOpenTabMenu?.(tab.id, tabButton, {
+                      x: event.clientX,
+                      y: event.clientY,
+                    });
+                  }}
                 >
                   <button
                     type="button"
@@ -227,6 +247,16 @@ function SidebarImpl({
                     title={tab.title}
                     disabled={pending || locked}
                     onClick={() => onSelectTab(tab.id)}
+                    onKeyDown={(event) => {
+                      if (
+                        event.key === 'ContextMenu' ||
+                        (event.shiftKey && event.key === 'F10')
+                      ) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        onOpenTabMenu?.(tab.id, event.currentTarget, pointFromElement(event.currentTarget));
+                      }
+                    }}
                   >
                     {tab.busy ? (
                       <Loader2 size={13} className="spin sidebar-tab-busy" aria-label="Turn running" />
@@ -262,6 +292,14 @@ function SidebarImpl({
             title={workspacePath ? `${workspacePath} — switch project (${hints.projectSwitch})` : 'No workspace'}
             disabled={!canSwitchProject}
             onClick={(event) => onOpenProjectMenu(event.currentTarget)}
+            onContextMenu={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              onProjectContextMenu?.(event.currentTarget, {
+                x: event.clientX,
+                y: event.clientY,
+              });
+            }}
           >
             <Folder size={15} strokeWidth={1.7} aria-hidden="true" />
             <span className="project-switcher-name">{projectName}</span>
@@ -292,6 +330,17 @@ function SidebarImpl({
                 <div
                   key={row.session.id}
                   className={`session-row-wrap${menuOpen ? ' is-menu-open' : ''}`}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const rowButton =
+                      event.currentTarget.querySelector<HTMLElement>('.session-row') ??
+                      event.currentTarget;
+                    onOpenSessionMenu(row.session.id, rowButton, {
+                      x: event.clientX,
+                      y: event.clientY,
+                    });
+                  }}
                 >
                   <button
                     type="button"
@@ -304,6 +353,16 @@ function SidebarImpl({
                     }`}
                     disabled={!ready || pending || locked}
                     onClick={() => onSelectSession(row.session.id)}
+                    onKeyDown={(event) => {
+                      if (
+                        event.key === 'ContextMenu' ||
+                        (event.shiftKey && event.key === 'F10')
+                      ) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        onOpenSessionMenu(row.session.id, event.currentTarget, pointFromElement(event.currentTarget));
+                      }
+                    }}
                   >
                     <span className="session-row-icon" aria-hidden="true">
                       {loading ? (
