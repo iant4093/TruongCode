@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { AgentEvent, MessageDto, PermissionRequest } from '../contract';
 import {
   backgroundTurnNotice,
-  isBusySwitchRefusal,
+  isTransientSwitchError,
   isViewingOtherWhileRunning,
   isViewingRunningSession,
   mergeLiveTurns,
@@ -10,6 +10,7 @@ import {
   runningElsewhereNotice,
   runningSessionIdFor,
   runningSessionLabel,
+  sessionWorkspaceDiffersFrom,
 } from '../lib/backgroundSessions';
 import {
   adoptSentSession,
@@ -167,20 +168,22 @@ describe('running-session helpers (T56)', () => {
     );
   });
 
-  it('recognises the clean busy-switch refusals (and not real failures)', () => {
+  it('recognises only transient switch errors after T64 (and not real failures)', () => {
+    // T64 allows viewing another session/workspace/model while a turn runs, so
+    // the T56 "finish the running turn first" refusals no longer exist.
     expect(
-      isBusySwitchRefusal('Finish the running turn before switching workspaces.'),
-    ).toBe(true);
-    expect(
-      isBusySwitchRefusal(
-        'Finish the running turn before switching to a session on another model.',
+      isTransientSwitchError(
+        'another workspace operation is in progress; try again in a moment',
       ),
     ).toBe(true);
+    expect(isTransientSwitchError('the workspace is being updated; try again in a moment')).toBe(
+      true,
+    );
     expect(
-      isBusySwitchRefusal('A turn is running in another session. Open it to steer.'),
-    ).toBe(true);
-    expect(isBusySwitchRefusal('session `x` was not found')).toBe(false);
-    expect(isBusySwitchRefusal('the TruongCode runtime has been shut down')).toBe(false);
+      isTransientSwitchError('Finish the running turn before switching workspaces.'),
+    ).toBe(false);
+    expect(isTransientSwitchError('session `x` was not found')).toBe(false);
+    expect(isTransientSwitchError('the TruongCode runtime has been shut down')).toBe(false);
   });
 });
 
@@ -739,5 +742,80 @@ describe('mergeLiveTurns (T56 return-to-running reconciliation)', () => {
     expect(overlaid.ledgerNotices).toEqual(live.ledgerNotices);
     expect(overlaid.selectedToolCallId).toBe('call-2');
     expect(overlaid.turns).toEqual(board.turns);
+  });
+});
+
+describe('sessionWorkspaceDiffersFrom (T64 cross-workspace routing)', () => {
+  const current = (overrides: Partial<Parameters<typeof sessionWorkspaceDiffersFrom>[1]> = {}) => ({
+    workspacePath: '/work/a',
+    activeSessionId: 'a-active',
+    activeSession: { id: 'a-active' },
+    sessionIds: ['a-active', 'a-other'],
+    overviewSessions: [
+      { id: 'a-active', workspace_path: '/work/a' },
+      { id: 'a-other', workspace_path: '/work/a' },
+      { id: 'b-session', workspace_path: '/work/b' },
+    ],
+    hiddenSession: null,
+    ...overrides,
+  });
+
+  it('returns false for the displayed workspace sessions (active or listed)', () => {
+    expect(sessionWorkspaceDiffersFrom('a-active', current())).toBe(false);
+    expect(sessionWorkspaceDiffersFrom('a-other', current())).toBe(false);
+    // A session in the current workspace overview is still local.
+    expect(
+      sessionWorkspaceDiffersFrom(
+        'a-overview',
+        current({
+          sessionIds: ['a-active'],
+          overviewSessions: [{ id: 'a-overview', workspace_path: '/work/a' }],
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it('returns true when the overview places the target in another workspace', () => {
+    expect(sessionWorkspaceDiffersFrom('b-session', current())).toBe(true);
+    // Even when the displayed workspace has no sessions yet.
+    expect(
+      sessionWorkspaceDiffersFrom(
+        'b-session',
+        current({ activeSessionId: null, activeSession: null, sessionIds: [] }),
+      ),
+    ).toBe(true);
+  });
+
+  it('falls back to the hidden running cache when the overview has not loaded', () => {
+    expect(
+      sessionWorkspaceDiffersFrom(
+        'run-1',
+        current({
+          workspacePath: '/work/b',
+          sessionIds: ['b-active'],
+          activeSessionId: 'b-active',
+          activeSession: { id: 'b-active' },
+          overviewSessions: [],
+          hiddenSession: { sessionId: 'run-1', workspacePath: '/work/a' },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      sessionWorkspaceDiffersFrom(
+        'run-1',
+        current({
+          sessionIds: ['a-other'],
+          activeSessionId: 'a-other',
+          activeSession: { id: 'a-other' },
+          overviewSessions: [],
+          hiddenSession: { sessionId: 'run-1', workspacePath: '/work/a' },
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it('returns false for unknown ids so the normal open path reports the error', () => {
+    expect(sessionWorkspaceDiffersFrom('missing', current())).toBe(false);
+    expect(sessionWorkspaceDiffersFrom('missing', current({ overviewSessions: [] }))).toBe(false);
   });
 });

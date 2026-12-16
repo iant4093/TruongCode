@@ -219,9 +219,21 @@ struct Inner {
     /// session is displayed so cancel/steer and turn completion always target
     /// the running turn, never the viewed session's idle runner.
     running_runner: Option<Arc<AgentRunner>>,
+    /// T64: the runtime that owns the running turn. It is the displayed
+    /// runtime when the displayed workspace matches, and a separate background
+    /// runtime when another workspace (or another model) is being viewed.
+    /// `None` while idle.
+    running_runtime: Option<Arc<Runtime>>,
+    /// T64: the event bridge for `running_runtime` **only while the displayed
+    /// runtime is a different runtime** (cross-workspace viewing). When the
+    /// displayed runtime *is* the running runtime its bridge lives in `bridge`.
+    running_bridge: Option<BridgeHandle>,
     turn_task: Option<JoinHandle<()>>,
     busy: bool,
     transitioning: bool,
+    /// T64: a display-runtime build/install for view-while-running is in
+    /// progress (serializes display switches without cancelling the turn).
+    display_switching: bool,
     mode: AgentMode,
     bridge: Option<BridgeHandle>,
     startup_error: Option<String>,
@@ -236,9 +248,12 @@ impl Inner {
             runner: None,
             running_session_id: None,
             running_runner: None,
+            running_runtime: None,
+            running_bridge: None,
             turn_task: None,
             busy: false,
             transitioning: false,
+            display_switching: false,
             mode,
             bridge: None,
             startup_error: None,
@@ -255,6 +270,69 @@ impl Inner {
             "the TruongCode runtime is not available; call `bootstrap` to retry".to_owned()
         })
     }
+}
+
+/// Bridge/runtime pair retired after a display/lifecycle swap (T64).
+type RetiredRuntime = (Option<BridgeHandle>, Option<Arc<Runtime>>);
+
+/// T64: swap a freshly built display runtime into `state` while preserving the
+/// background running runtime (and its bridge) when the old displayed runtime
+/// was the running runtime. Returns the old displayed runtime/bridge pair the
+/// caller must retire after releasing the state lock (or `(None, None)` when
+/// the old displayed runtime became the background running runtime).
+fn adopt_display_runtime(
+    state: &mut Inner,
+    runtime: Arc<Runtime>,
+    bridge: BridgeHandle,
+    session: &SessionRecord,
+    mode: AgentMode,
+) -> RetiredRuntime {
+    let old_runtime = state.runtime.take();
+    let old_bridge = state.bridge.take();
+    let old_is_running = state.busy
+        && matches!(
+            (&old_runtime, &state.running_runtime),
+            (Some(old), Some(running)) if Arc::ptr_eq(old, running)
+        );
+    let retire = if old_is_running {
+        // Keep the running (previously displayed) runtime alive in the
+        // background together with its event bridge.
+        if let Some(bridge) = old_bridge {
+            state.running_bridge = Some(bridge);
+        }
+        (None, None)
+    } else {
+        (old_bridge, old_runtime)
+    };
+    let runner = runtime.runner_for(session);
+    state.runtime = Some(runtime);
+    state.bridge = Some(bridge);
+    state.session = Some(session.clone());
+    state.runner = Some(Arc::new(runner));
+    state.mode = mode;
+    retire
+}
+
+/// T64: make the running runtime the displayed runtime again ("Go to running"
+/// while another workspace/model runtime is displayed). Returns the previous
+/// displayed runtime/bridge pair to retire after releasing the state lock.
+fn switch_display_to_running(
+    state: &mut Inner,
+    running: Arc<Runtime>,
+) -> Result<Option<RetiredRuntime>, String> {
+    if state
+        .runtime
+        .as_ref()
+        .is_some_and(|displayed| Arc::ptr_eq(displayed, &running))
+    {
+        return Ok(None);
+    }
+    let Some(running_bridge) = state.running_bridge.take() else {
+        return Err("the running turn's runtime is unavailable; try again in a moment.".to_owned());
+    };
+    let old_runtime = state.runtime.replace(Arc::clone(&running));
+    let old_bridge = state.bridge.replace(running_bridge);
+    Ok(Some((old_bridge, old_runtime)))
 }
 
 /// In-process desktop runtime managed as `Arc<AppRuntime>` in Tauri state.
@@ -465,6 +543,9 @@ impl AppRuntime {
         if state.transitioning {
             return Err("the workspace is being updated; try again in a moment".to_owned());
         }
+        if state.display_switching {
+            return Err("the workspace is being updated; try again in a moment".to_owned());
+        }
         if state.busy {
             // T56: one turn at a time per workspace. When the running turn
             // belongs to another session than the one on screen, say so
@@ -535,6 +616,10 @@ impl AppRuntime {
         // (plus `running_runner`) are the authoritative running-turn identity.
         state.running_session_id = Some(session.id);
         state.running_runner = Some(Arc::clone(&runner));
+        // T64: the displayed runtime owns this turn when it starts. A later
+        // view-while-running switch to another workspace moves its bridge to
+        // `running_bridge` and keeps this runtime alive in the background.
+        state.running_runtime = Some(Arc::clone(&runtime));
         let inner = Arc::clone(&self.inner);
         let turn_runner = Arc::clone(&runner);
         let turn_session_id = session.id;
@@ -556,17 +641,42 @@ impl AppRuntime {
             if !is_current {
                 return;
             }
-            let viewing_running =
-                state.session.as_ref().map(|session| session.id) == Some(turn_session_id);
+            let running_runtime = state.running_runtime.take();
+            // T64: when the displayed runtime is the running runtime (same
+            // workspace/model or same workspace after a view-switch back) its
+            // bridge lives in `bridge`; otherwise the running runtime is a
+            // separate background runtime whose bridge lives in
+            // `running_bridge` and must be flushed + retired after this turn.
+            let same_runtime = running_runtime.as_ref().is_none_or(|running| {
+                state
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|displayed| Arc::ptr_eq(displayed, running))
+            });
+            let viewing_running = same_runtime
+                && state.session.as_ref().map(|session| session.id) == Some(turn_session_id);
             state.busy = false;
             state.running_session_id = None;
             state.running_runner = None;
             state.turn_task = None;
+            let mut retire: Option<RetiredRuntime> = None;
+            if same_runtime {
+                // Keep the displayed runtime + display bridge; a stray
+                // background bridge handle (invariant: none) is flushed/stopped
+                // without touching the runtime.
+                let stray = state.running_bridge.take();
+                if stray.is_some() {
+                    retire = Some((stray, None));
+                }
+            } else {
+                retire = Some((state.running_bridge.take(), running_runtime));
+            }
             if !viewing_running {
-                // T56: the turn finished while another session was displayed.
-                // Leave the viewed transcript/session/selection untouched and
-                // make sure that session has a usable runner for its next send
-                // (the running runner was consumed by the finished turn).
+                // T56/T64: the turn finished while another session was
+                // displayed (another session in the same runtime, another
+                // model, or another workspace). Leave the viewed
+                // transcript/session/selection untouched and make sure that
+                // session has a usable idle runner for its next send.
                 if let (Some(runtime), Some(displayed)) =
                     (state.runtime.clone(), state.session.clone())
                 {
@@ -581,6 +691,13 @@ impl AppRuntime {
                         state.runner = Some(Arc::new(fresh));
                     }
                 }
+            }
+            drop(state);
+            // T64: retire a separate background runtime only after flushing its
+            // bridge, so the TurnFinished / final events published just before
+            // the task exited still reach the frontend.
+            if let Some((bridge, runtime)) = retire {
+                retire_runtime(bridge, runtime).await;
             }
         });
         state.turn_task = Some(handle);
@@ -692,7 +809,30 @@ impl AppRuntime {
     ) -> Result<bool, String> {
         let id = Uuid::parse_str(request_id.trim())
             .map_err(|error| format!("invalid permission request id `{request_id}`: {error}"))?;
-        let runtime = self.require_runtime().await?;
+        // T64: while another workspace/model is displayed, a permission prompt
+        // from the background running turn belongs to the **running runtime's**
+        // permission engine, not the displayed one. Try the running runtime
+        // first, then the displayed runtime (idle prompts / remote callers).
+        let (running, displayed, unavailable) = {
+            let state = self.inner.lock().await;
+            if state.retired {
+                return Err("the TruongCode runtime has been shut down".to_owned());
+            }
+            (
+                state.running_runtime.clone(),
+                state.runtime.clone(),
+                state.unavailable_error(),
+            )
+        };
+        if let Some(running) = running {
+            if running.permission_engine.respond(id, decision).await {
+                return Ok(true);
+            }
+        }
+        let runtime = match displayed {
+            Some(runtime) => runtime,
+            None => return Err(unavailable),
+        };
         Ok(runtime.permission_engine.respond(id, decision).await)
     }
 
@@ -708,6 +848,9 @@ impl AppRuntime {
             return Err("the TruongCode runtime has been shut down".to_owned());
         }
         if state.transitioning {
+            return Err("the workspace is being updated; try again in a moment".to_owned());
+        }
+        if state.display_switching {
             return Err("the workspace is being updated; try again in a moment".to_owned());
         }
         let runtime = match &state.runtime {
@@ -802,12 +945,13 @@ impl AppRuntime {
     /// `load_session`. Returns the ready [`WorkspaceSnapshot`] so the caller can
     /// replace workspace, sessions, models and transcript in one step.
     ///
-    /// T56: while a turn is running, a session of the **current** workspace
-    /// that can be displayed on the current runtime model is opened without
+    /// T56/T64: while a turn is running, **any** session is opened without
     /// cancelling or joining the turn (the snapshot keeps `busy: true` and
-    /// names the running session in `running_session_id`). A target in another
-    /// workspace, or on another catalog model, is refused cleanly with
-    /// `Finish the running turn before switching …` and the turn keeps running.
+    /// names the running session in `running_session_id`): a same-workspace
+    /// same-model target reuses the current runtime; another model or another
+    /// workspace gets a separate display runtime (`view_while_running`); the
+    /// running runtime/bridge/turn stay alive in the background. Once idle the
+    /// normal workspace-switch path applies.
     pub async fn open_session_anywhere(
         &self,
         session_id: &str,
@@ -870,14 +1014,66 @@ impl AppRuntime {
 
     /// Create a new empty session and make it active.
     ///
-    /// Cancels and waits for any active turn first, then publishes
-    /// `SessionCreated`. The new session uses the effective mode and the
-    /// currently selected model.
+    /// T64: while a turn runs, the new session is created in the **displayed
+    /// workspace** on the displayed runtime (its effective model + mode) and
+    /// displayed immediately — the running turn, runner, task and (cross-
+    /// workspace) background runtime keep running, and the returned
+    /// `SessionDetail` reports `busy: true` plus `running_session_id`. After
+    /// the hidden turn finishes the new session is already usable for send.
     ///
-    /// T56 keeps this destructive transition: starting a new thread while a
-    /// turn runs cancels the turn (the UI refuses `new_session` while busy with
-    /// a toast instead of silently stopping the turn).
+    /// When idle this keeps the original cancel-and-wait transition: wait for
+    /// any finished turn task, then publish `SessionCreated` and install the
+    /// new session with a fresh runner.
     pub async fn new_session(&self) -> Result<SessionDetail, String> {
+        // T64: the busy path is synchronous under the state lock (create +
+        // display + runner install), mirroring `view_while_running`; a turn
+        // that finishes concurrently is observed consistently.
+        let created_while_busy: Option<SessionDetail> = {
+            let mut state = self.inner.lock().await;
+            if state.retired {
+                return Err("the TruongCode runtime has been shut down".to_owned());
+            }
+            if state.transitioning || state.display_switching {
+                return Err(
+                    "another workspace operation is in progress; try again in a moment".to_owned(),
+                );
+            }
+            if state.busy {
+                let runtime = match &state.runtime {
+                    Some(runtime) => Arc::clone(runtime),
+                    None => return Err(state.unavailable_error()),
+                };
+                let mode = state.mode;
+                let new_session =
+                    NewSession::new(runtime.workspace_key.clone(), runtime.model.id.clone())
+                        .with_mode(mode);
+                let session = runtime
+                    .repository
+                    .create_session(&new_session)
+                    .map_err(|error| format!("failed to create a new session: {error}"))?;
+                let runner = runtime.runner_for(&session);
+                state.session = Some(session.clone());
+                state.runner = Some(Arc::new(runner));
+                state.mode = mode;
+                runtime.announce_session(&session);
+                Some(SessionDetail {
+                    session: SessionDto::from(&session),
+                    messages: Vec::new(),
+                    model_id: runtime.model.id.clone(),
+                    mode,
+                    reasoning_effort: runtime.reasoning_effort,
+                    reasoning_variants: reasoning_variants(&runtime.model),
+                    busy: true,
+                    running_session_id: state.running_session_id,
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(detail) = created_while_busy {
+            return Ok(detail);
+        }
+
         self.begin_transition().await?;
         let result = async {
             let runtime = self.require_runtime().await?;
@@ -898,6 +1094,8 @@ impl AppRuntime {
                 state.busy = false;
                 state.running_session_id = None;
                 state.running_runner = None;
+                state.running_runtime = None;
+                state.running_bridge = None;
             }
             runtime.announce_session(&session);
             Ok(SessionDetail {
@@ -924,12 +1122,16 @@ impl AppRuntime {
     /// model is no longer in the catalog the current model is kept and the
     /// returned `model_id` reports the effective one.
     ///
-    /// T56: while a turn runs, a same-workspace session that needs no runtime
-    /// rebuild is simply displayed — the running turn, runner and task are
-    /// left untouched (see `view_while_running` below). A target on
-    /// another catalog model is refused cleanly with
-    /// `Finish the running turn before switching to a session on another model.`
-    /// and the running turn continues.
+    /// T56/T64: while a turn runs, the target is displayed via
+    /// `view_while_running` without cancelling/joining/replacing the running
+    /// turn: same-runtime targets are displayed in place, the running runtime
+    /// is reused for targets that fit it, and another catalog model or another
+    /// workspace gets a separate display runtime (the running runtime, bridge
+    /// and task stay alive in the background). The returned `SessionDetail`
+    /// reports the target's effective model, `busy: true` and
+    /// `running_session_id`. Idle cross-workspace targets keep their original
+    /// “belongs to a different workspace” error (the UI uses
+    /// `open_session_anywhere` for those).
     pub async fn load_session(&self, session_id: &str) -> Result<SessionDetail, String> {
         let id = parse_session_id(session_id)?;
         if let Some(detail) = self.view_while_running(id).await? {
@@ -941,89 +1143,215 @@ impl AppRuntime {
         result
     }
 
-    /// T56: display `id` while a turn is running **without** cancelling,
-    /// joining, rebuilding the runtime or replacing the running runner/task.
+    /// T56/T64: display `id` while a turn is running **without** cancelling,
+    /// joining or replacing the running turn/task/runner.
     ///
-    /// Returns:
-    /// * `Ok(Some(detail))` — a turn is running in this workspace and `id` can
-    ///   be displayed on the current runtime; the displayed session/runner are
-    ///   switched, the running identity stays, and `detail` reports `busy: true`
-    ///   plus `running_session_id`.
-    /// * `Ok(None)` — no turn is running; the caller takes the normal
-    ///   transition path.
-    /// * `Err(message)` — a turn is running and the target cannot be displayed
-    ///   without cancelling it (another workspace, another catalog model), a
-    ///   concurrent lifecycle transition is in progress, or the target is
-    ///   missing. Nothing is changed in every error case.
+    /// T64 removes the T56 "same workspace + same model only" restriction:
+    /// * a target that fits the currently displayed runtime (same workspace and
+    ///   recorded model, or an unknown/retired recorded model) is displayed in
+    ///   place with a fresh idle runner;
+    /// * the running runtime is reused when the target belongs to its workspace
+    ///   and effective model — switching the display (and its bridge) back to
+    ///   the running runtime when another runtime was displayed;
+    /// * otherwise a **display runtime** is built for the target workspace /
+    ///   recorded model while the running runtime, its bridge, the running
+    ///   runner and the turn task stay alive in the background. Events from
+    ///   both bridges keep flowing to the frontend (`running_session_id` names
+    ///   the background turn).
     ///
-    /// The target's recorded model must be the runtime's effective model
-    /// (the running session's model), or unknown to the catalog — matching the
-    /// idle `activate_session` rule that keeps the current model for sessions
-    /// recorded with a retired model. Either way no runtime rebuild happens.
+    /// Returns `Ok(None)` when no turn is running (the caller takes the normal
+    /// idle transition path). Nothing is cancelled or rebuilt on the running
+    /// turn in any path; errors leave the displayed session unchanged.
     async fn view_while_running(&self, id: Uuid) -> Result<Option<SessionDetail>, String> {
+        // Phase 1: reuse the displayed or running runtime when it already fits
+        // the target session (no async work needed).
+        let build_plan: Option<(PathBuf, String, AgentMode, Uuid)> = {
+            let mut state = self.inner.lock().await;
+            if state.retired {
+                return Err("the TruongCode runtime has been shut down".to_owned());
+            }
+            if state.transitioning || state.display_switching {
+                return Err(
+                    "another workspace operation is in progress; try again in a moment".to_owned(),
+                );
+            }
+            if !state.busy {
+                return Ok(None);
+            }
+            let display = match &state.runtime {
+                Some(runtime) => Arc::clone(runtime),
+                None => return Err(state.unavailable_error()),
+            };
+            let session = display
+                .repository
+                .get_session(id)
+                .map_err(|error| format!("failed to load session `{id}`: {error}"))?
+                .ok_or_else(|| format!("session `{id}` was not found"))?;
+            let messages = display
+                .repository
+                .load_messages(id)
+                .map_err(|error| format!("failed to load messages for session `{id}`: {error}"))?;
+            let display_fits = session.workspace_path == display.workspace_key
+                && (session.model_id == display.model.id
+                    || display.loaded.catalog.model(&session.model_id).is_none());
+            if display_fits {
+                let is_running = state.running_session_id == Some(id);
+                let runner = if is_running {
+                    state
+                        .running_runner
+                        .clone()
+                        .or_else(|| state.runner.clone())
+                } else {
+                    Some(Arc::new(display.runner_for(&session)))
+                };
+                let mode = session.mode;
+                state.session = Some(session.clone());
+                state.runner = runner;
+                state.mode = mode;
+                return Ok(Some(SessionDetail {
+                    session: SessionDto::from(&session),
+                    messages: messages.iter().map(MessageDto::from).collect(),
+                    model_id: display.model.id.clone(),
+                    mode,
+                    reasoning_effort: display.reasoning_effort,
+                    reasoning_variants: reasoning_variants(&display.model),
+                    busy: true,
+                    running_session_id: state.running_session_id,
+                }));
+            }
+            // Does the running runtime fit the target (same workspace; its
+            // recorded model equals the running model or is retired/unknown)?
+            let running = state
+                .running_runtime
+                .clone()
+                .or_else(|| Some(Arc::clone(&display)));
+            if let Some(running) = running {
+                let running_fits = session.workspace_path == running.workspace_key
+                    && (session.model_id == running.model.id
+                        || running.loaded.catalog.model(&session.model_id).is_none());
+                if running_fits {
+                    let retire = switch_display_to_running(&mut state, Arc::clone(&running))?;
+                    let is_running = state.running_session_id == Some(id);
+                    let runner = if is_running {
+                        state
+                            .running_runner
+                            .clone()
+                            .or_else(|| state.runner.clone())
+                    } else {
+                        Some(Arc::new(running.runner_for(&session)))
+                    };
+                    let mode = session.mode;
+                    state.session = Some(session.clone());
+                    state.runner = runner;
+                    state.mode = mode;
+                    let detail = SessionDetail {
+                        session: SessionDto::from(&session),
+                        messages: messages.iter().map(MessageDto::from).collect(),
+                        model_id: running.model.id.clone(),
+                        mode,
+                        reasoning_effort: running.reasoning_effort,
+                        reasoning_variants: reasoning_variants(&running.model),
+                        busy: true,
+                        running_session_id: state.running_session_id,
+                    };
+                    // The previous displayed runtime is retired only after the
+                    // state lock is released.
+                    drop(state);
+                    if let Some((bridge, runtime)) = retire {
+                        retire_runtime(bridge, runtime).await;
+                    }
+                    return Ok(Some(detail));
+                }
+            }
+            // Another model or another workspace: build a display runtime for
+            // the target while the running runtime keeps the turn alive.
+            if !Path::new(&session.workspace_path).is_dir() {
+                return Err(format!(
+                    "cannot open workspace `{}`: the directory no longer exists",
+                    session.workspace_path
+                ));
+            }
+            state.display_switching = true;
+            Some((
+                PathBuf::from(&session.workspace_path),
+                session.model_id.clone(),
+                session.mode,
+                id,
+            ))
+        };
+        let Some((workspace, preferred_model, mode, target_id)) = build_plan else {
+            return Ok(None);
+        };
+        // Phase 2: build the display runtime outside the state lock; the
+        // running turn keeps streaming on its own runtime meanwhile.
+        let built = self
+            .build_preferred(&workspace, Some(preferred_model), mode)
+            .await;
+        let built = match built {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                self.inner.lock().await.display_switching = false;
+                return Err(error);
+            }
+        };
+        let (new_runtime, new_bridge) = self.adopt_runtime(built);
+        // Phase 3: install the display runtime unless shutdown raced the build.
         let mut state = self.inner.lock().await;
+        state.display_switching = false;
         if state.retired {
+            drop(state);
+            retire_runtime(Some(new_bridge), Some(new_runtime)).await;
             return Err("the TruongCode runtime has been shut down".to_owned());
         }
-        if state.transitioning {
-            return Err(
-                "another workspace operation is in progress; try again in a moment".to_owned(),
-            );
-        }
-        if !state.busy {
-            return Ok(None);
-        }
-        let runtime = match &state.runtime {
-            Some(runtime) => Arc::clone(runtime),
-            None => return Err(state.unavailable_error()),
+        let session = match new_runtime.repository.get_session(target_id) {
+            Ok(Some(session)) => session,
+            Ok(None) => {
+                drop(state);
+                retire_runtime(Some(new_bridge), Some(new_runtime)).await;
+                return Err(format!("session `{target_id}` was not found"));
+            }
+            Err(error) => {
+                drop(state);
+                retire_runtime(Some(new_bridge), Some(new_runtime)).await;
+                return Err(format!("failed to load session `{target_id}`: {error}"));
+            }
         };
-        let session = runtime
-            .repository
-            .get_session(id)
-            .map_err(|error| format!("failed to load session `{id}`: {error}"))?
-            .ok_or_else(|| format!("session `{id}` was not found"))?;
-        if session.workspace_path != runtime.workspace_key {
-            return Err("Finish the running turn before switching workspaces.".to_owned());
-        }
-        if session.model_id != runtime.model.id
-            && runtime.loaded.catalog.model(&session.model_id).is_some()
-        {
-            return Err(
-                "Finish the running turn before switching to a session on another model."
-                    .to_owned(),
-            );
-        }
-        let messages = runtime
-            .repository
-            .load_messages(id)
-            .map_err(|error| format!("failed to load messages for session `{id}`: {error}"))?;
-        let is_running = state.running_session_id == Some(id);
-        let runner = if is_running {
-            // Switching back to the running session: keep the exact running
-            // runner so Stop/Steer and the live turn continue seamlessly.
-            state
-                .running_runner
-                .clone()
-                .or_else(|| state.runner.clone())
-        } else {
-            // Another session: an idle runner for it, built without touching
-            // the runtime, bridge or running runner.
-            Some(Arc::new(runtime.runner_for(&session)))
+        let messages = match new_runtime.repository.load_messages(target_id) {
+            Ok(messages) => messages,
+            Err(error) => {
+                drop(state);
+                retire_runtime(Some(new_bridge), Some(new_runtime)).await;
+                return Err(format!(
+                    "failed to load messages for session `{target_id}`: {error}"
+                ));
+            }
         };
-        let mode = session.mode;
-        state.session = Some(session.clone());
-        state.runner = runner;
-        state.mode = mode;
-        Ok(Some(SessionDetail {
+        // The turn may have finished while the display runtime was building:
+        // completion already cleared the running identity (and retired any
+        // background runtime), so the new display runtime simply becomes the
+        // displayed runtime and the session is idle.
+        let busy = state.busy;
+        let running_session_id = state.running_session_id;
+        let retire = adopt_display_runtime(
+            &mut state,
+            Arc::clone(&new_runtime),
+            new_bridge,
+            &session,
+            session.mode,
+        );
+        let detail = SessionDetail {
             session: SessionDto::from(&session),
             messages: messages.iter().map(MessageDto::from).collect(),
-            model_id: runtime.model.id.clone(),
-            mode,
-            reasoning_effort: runtime.reasoning_effort,
-            reasoning_variants: reasoning_variants(&runtime.model),
-            busy: true,
-            running_session_id: state.running_session_id,
-        }))
+            model_id: new_runtime.model.id.clone(),
+            mode: session.mode,
+            reasoning_effort: new_runtime.reasoning_effort,
+            reasoning_variants: reasoning_variants(&new_runtime.model),
+            busy,
+            running_session_id,
+        };
+        drop(state);
+        retire_runtime(retire.0, retire.1).await;
+        Ok(Some(detail))
     }
 
     /// Shared body of `load_session` / `open_session_anywhere`: activate one
@@ -1092,6 +1420,8 @@ impl AppRuntime {
             state.busy = false;
             state.running_session_id = None;
             state.running_runner = None;
+            state.running_runtime = None;
+            state.running_bridge = None;
         }
         Ok(SessionDetail {
             session: SessionDto::from(&session),
@@ -3317,7 +3647,7 @@ impl AppRuntime {
     /// are reaped. Idempotent; after shutdown every command returns a clean
     /// "shut down" error.
     pub async fn shutdown(&self) {
-        let (task, bridge, runtime) = {
+        let (task, display_bridge, running_bridge, display_runtime, running_runtime) = {
             let mut state = self.inner.lock().await;
             if state.retired {
                 return;
@@ -3325,8 +3655,9 @@ impl AppRuntime {
             state.retired = true;
             state.transitioning = true;
             let task = state.turn_task.take();
-            // T56: cancel the running turn's runner even when another session
-            // is currently displayed (the viewed idle runner is simply dropped).
+            // T56/T64: cancel the running turn's runner even when another
+            // session/workspace is currently displayed (the viewed idle runner
+            // is simply dropped).
             if state.busy {
                 if let Some(runner) = state.running_runner.take().or_else(|| state.runner.clone()) {
                     runner.cancel();
@@ -3337,21 +3668,42 @@ impl AppRuntime {
             state.runner = None;
             state.busy = false;
             state.session = None;
-            (task, state.bridge.take(), state.runtime.take())
+            (
+                task,
+                state.bridge.take(),
+                state.running_bridge.take(),
+                state.runtime.take(),
+                state.running_runtime.take(),
+            )
         };
+        // `running_bridge` is None whenever the running runtime is the
+        // displayed runtime, so the two slots never stop the same bridge twice.
+        let same_runtime = running_runtime.as_ref().is_some_and(|running| {
+            display_runtime
+                .as_ref()
+                .is_some_and(|displayed| Arc::ptr_eq(displayed, running))
+        });
         // T43: resolve/drop every pending question so no turn task or UI dock
         // can stay blocked on shutdown.
         self.questions.cancel_all();
         // Stop the bridge before joining the turn so cancellation events do not
         // try to reach a webview that is already tearing down.
-        if let Some(bridge) = bridge {
+        if let Some(bridge) = display_bridge {
+            bridge.stop().await;
+        }
+        if let Some(bridge) = running_bridge {
             bridge.stop().await;
         }
         if let Some(task) = task {
             join_turn_task(task).await;
         }
-        if let Some(runtime) = runtime {
+        if let Some(runtime) = display_runtime {
             runtime.shutdown().await;
+        }
+        if let Some(runtime) = running_runtime {
+            if !same_runtime {
+                runtime.shutdown().await;
+            }
         }
     }
 
@@ -3443,13 +3795,17 @@ impl AppRuntime {
     /// rebuild ran is shut down instead of being installed.
     async fn install_runtime(&self, runtime: Runtime) -> Result<(), String> {
         let (new_runtime, new_bridge) = self.adopt_runtime(runtime);
-        let (old_runtime, old_bridge) = {
+        let (old_runtime, old_bridge, stray_running_bridge, stray_running_runtime) = {
             let mut state = self.inner.lock().await;
             if state.retired {
                 drop(state);
                 retire_runtime(Some(new_bridge), Some(new_runtime)).await;
                 return Err("the TruongCode runtime has been shut down".to_owned());
             }
+            // T64: a transition/caller must have cleared the background running
+            // slot already; take any stray slot defensively so nothing leaks.
+            let stray_running_bridge = state.running_bridge.take();
+            let stray_running_runtime = state.running_runtime.take();
             let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
             let old_bridge = state.bridge.replace(new_bridge);
             state.session = None;
@@ -3459,9 +3815,30 @@ impl AppRuntime {
             state.turn_task = None;
             state.busy = false;
             state.startup_error = None;
-            (old_runtime, old_bridge)
+            (
+                old_runtime,
+                old_bridge,
+                stray_running_bridge,
+                stray_running_runtime,
+            )
         };
+        let stray_is_old = stray_running_runtime.as_ref().is_some_and(|stray| {
+            old_runtime
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, stray))
+        });
         retire_runtime(old_bridge, old_runtime).await;
+        if stray_running_bridge.is_some() || (stray_running_runtime.is_some() && !stray_is_old) {
+            retire_runtime(
+                stray_running_bridge,
+                if stray_is_old {
+                    None
+                } else {
+                    stray_running_runtime
+                },
+            )
+            .await;
+        }
         Ok(())
     }
 
@@ -3511,12 +3888,12 @@ impl AppRuntime {
     /// and joins the already-finished turn task, mirroring
     /// [`AppRuntime::begin_transition`].
     async fn begin_idle_transition(&self, busy_error: &str) -> Result<(), String> {
-        let task = {
+        let (task, stray_running_bridge, stray_running_runtime) = {
             let mut state = self.inner.lock().await;
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
             }
-            if state.transitioning {
+            if state.transitioning || state.display_switching {
                 return Err(
                     "another workspace operation is in progress; try again in a moment".to_owned(),
                 );
@@ -3525,7 +3902,11 @@ impl AppRuntime {
                 return Err(busy_error.to_owned());
             }
             state.transitioning = true;
-            state.turn_task.take()
+            (
+                state.turn_task.take(),
+                state.running_bridge.take(),
+                state.running_runtime.take(),
+            )
         };
         if let Some(task) = task {
             join_turn_task(task).await;
@@ -3534,27 +3915,41 @@ impl AppRuntime {
         state.busy = false;
         state.running_session_id = None;
         state.running_runner = None;
+        state.running_runtime = None;
+        state.running_bridge = None;
+        drop(state);
+        // T64: an idle transition should never own a background runtime, but
+        // defensively retire any stray slot after the join.
+        if stray_running_bridge.is_some() || stray_running_runtime.is_some() {
+            retire_runtime(stray_running_bridge, stray_running_runtime).await;
+        }
         Ok(())
     }
 
     /// Enter a lifecycle transition: cancel and join the active turn, and
     /// refuse concurrent lifecycle commands until [`AppRuntime::end_transition`].
+    ///
+    /// T64: when a separate display runtime is showing another workspace/model,
+    /// the background running runtime (and its bridge) is cancelled, joined and
+    /// retired here; the displayed runtime is left for the caller to rebuild or
+    /// replace as before. The running identity is cleared before the join so
+    /// the turn task's completion handler cannot touch the transition state.
     async fn begin_transition(&self) -> Result<(), String> {
-        let (runner, task) = {
+        let (runner, task, background) = {
             let mut state = self.inner.lock().await;
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
             }
-            if state.transitioning {
+            if state.transitioning || state.display_switching {
                 return Err(
                     "another workspace operation is in progress; try again in a moment".to_owned(),
                 );
             }
             state.transitioning = true;
             let task = state.turn_task.take();
-            // T56: cancel whichever runner owns the running turn (it may not
-            // be the displayed session's idle runner when viewing another
-            // session). Clear the running identity before joining so the turn
+            // T56/T64: cancel whichever runner owns the running turn (the
+            // displayed session may be an idle runner, or a runner on another
+            // runtime). Clear the running identity before joining so the turn
             // task's completion handler does not repair the displayed runner
             // while a transition owns the state.
             let runner = state
@@ -3566,9 +3961,28 @@ impl AppRuntime {
                     runner.cancel();
                 }
             }
+            let running_runtime = state.running_runtime.take();
+            let running_bridge = state.running_bridge.take();
+            let display_runtime = state.runtime.clone();
             state.running_session_id = None;
             state.running_runner = None;
-            (runner, task)
+            // A background running runtime (different from the displayed
+            // runtime) is retired after the turn task has been joined. A bridge
+            // paired with the displayed runtime stays in `state.bridge`.
+            let background = match running_runtime {
+                Some(running) => {
+                    let same_as_display = display_runtime
+                        .as_ref()
+                        .is_some_and(|displayed| Arc::ptr_eq(displayed, &running));
+                    if same_as_display {
+                        running_bridge.map(|bridge| (Some(bridge), None))
+                    } else {
+                        Some((running_bridge, Some(running)))
+                    }
+                }
+                None => running_bridge.map(|bridge| (Some(bridge), None)),
+            };
+            (runner, task, background)
         };
         // T43: lifecycle transitions cancel the active turn, so any pending
         // question must be resolved (cancelled) before the runtime is rebuilt.
@@ -3581,7 +3995,13 @@ impl AppRuntime {
         state.busy = false;
         state.running_session_id = None;
         state.running_runner = None;
+        state.running_runtime = None;
+        state.running_bridge = None;
         state.turn_task = None;
+        drop(state);
+        if let Some((bridge, runtime)) = background {
+            retire_runtime(bridge, runtime).await;
+        }
         Ok(())
     }
 
@@ -3628,6 +4048,42 @@ impl AppRuntime {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Test-only T64: the displayed/running runtime slots, their models and
+    /// whether a separate background bridge is alive. Used by the
+    /// cross-workspace / another-model view tests to prove the background
+    /// runtime is kept while hidden and retired after the turn finishes.
+    #[cfg(test)]
+    pub(crate) async fn runtime_slots_debug(
+        &self,
+    ) -> (
+        Option<String>,
+        Option<String>,
+        bool,
+        Option<String>,
+        Option<String>,
+    ) {
+        let state = self.inner.lock().await;
+        (
+            state
+                .runtime
+                .as_ref()
+                .map(|runtime| runtime.workspace_key.clone()),
+            state
+                .running_runtime
+                .as_ref()
+                .map(|runtime| runtime.workspace_key.clone()),
+            state.running_bridge.is_some(),
+            state
+                .runtime
+                .as_ref()
+                .map(|runtime| runtime.model.id.clone()),
+            state
+                .running_runtime
+                .as_ref()
+                .map(|runtime| runtime.model.id.clone()),
+        )
     }
 }
 

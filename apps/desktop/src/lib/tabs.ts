@@ -19,13 +19,16 @@ export interface OpenTab {
   sessionId: string;
 }
 
-/** Resolved tab for rendering (title from the session lists, busy for active only). */
+/** Resolved tab for rendering (title from the session lists, running/unread marks). */
 export interface TabView {
   id: string;
   sessionId: string;
   title: string;
   active: boolean;
+  /** T56/T64: this tab's session owns the running turn (active or hidden). */
   busy: boolean;
+  /** T64: the session has an unread/needs-attention mark (hidden finish, T20/T31). */
+  unread?: boolean;
 }
 
 export interface TabsState {

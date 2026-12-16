@@ -19450,115 +19450,28 @@ async fn stop_while_viewing_the_running_session_cancels_then_the_next_prompt_run
     provider.shutdown().await;
 }
 
-/// T56: a cross-workspace target is refused cleanly while a turn runs (no
-/// cancel, no workspace switch), and the same target opens normally once the
-/// turn has finished.
+/// T64: while a turn runs on one model, a session recorded on another catalog
+/// model is displayed through a **separate display runtime** — the running
+/// turn, runtime and task are untouched. The turn completes hidden, the viewed
+/// session stays displayed with its own effective model, a send there uses
+/// that model, and returning to the running session reconciles the model when
+/// idle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cross_workspace_switch_is_refused_while_busy_and_never_cancels_the_turn() {
+async fn another_model_session_is_viewable_while_busy_and_usable_after_hidden_finish() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_tool_turn("sleep 0.7")),
-        ScriptedTurn::new(text_turn("A finished in workspace one")),
-    ])
-    .await;
-    let fixture = WorkspaceFixture::new(&provider.base_url);
-    allow_shell_permissions(&fixture);
-    let (runtime, sink) = start_runtime(&fixture).await;
-
-    // Session C lives in another workspace.
-    let other_workspace = fixture.add_workspace("workspace-other");
-    let other_snapshot = runtime
-        .open_workspace(&other_workspace.to_string_lossy())
-        .await
-        .expect("open other workspace");
-    assert!(other_snapshot.workspace_path.ends_with("workspace-other"));
-    let session_c = runtime.new_session().await.expect("session C").session;
-    let original = runtime
-        .open_workspace(&fixture.workspace.to_string_lossy())
-        .await
-        .expect("back to original workspace");
-    assert!(!original.workspace_path.ends_with("workspace-other"));
-    let session_a = runtime.new_session().await.expect("session A").session;
-
-    runtime
-        .send_prompt("run in original workspace")
-        .await
-        .expect("prompt accepted");
-    wait_for_tool_started(&sink, session_a.id, "bash", EVENT_TIMEOUT).await;
-
-    let refused = runtime
-        .open_session_anywhere(&session_c.id.to_string())
-        .await
-        .expect_err("cross-workspace switch while busy must be refused");
-    assert_eq!(
-        refused,
-        "Finish the running turn before switching workspaces."
-    );
-
-    // Nothing moved: same workspace, same displayed session, turn still runs.
-    let snapshot = runtime.bootstrap().await.expect("bootstrap after refusal");
-    assert!(!snapshot.workspace_path.ends_with("workspace-other"));
-    assert_eq!(
-        snapshot.session.as_ref().map(|session| session.id),
-        Some(session_a.id)
-    );
-    assert!(snapshot.busy);
-    assert_eq!(snapshot.running_session_id, Some(session_a.id));
-
-    let finished = wait_for_turn_finished(&sink, session_a.id, EVENT_TIMEOUT).await;
-    assert!(matches!(
-        finished,
-        AgentEvent::TurnFinished {
-            reason: TurnStopReason::Completed,
-            ..
-        }
-    ));
-    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
-    assert_eq!(
-        idle.session.as_ref().map(|session| session.id),
-        Some(session_a.id)
-    );
-    assert_eq!(
-        assistant_prose(&idle.messages),
-        "A finished in workspace one"
-    );
-
-    // Once idle the cross-workspace open succeeds and displays C.
-    let opened = runtime
-        .open_session_anywhere(&session_c.id.to_string())
-        .await
-        .expect("cross-workspace open after the turn");
-    assert!(opened.workspace_path.ends_with("workspace-other"));
-    assert_eq!(
-        opened.session.as_ref().map(|session| session.id),
-        Some(session_c.id)
-    );
-    assert!(!opened.busy);
-    assert_eq!(opened.running_session_id, None);
-
-    runtime.shutdown().await;
-    provider.shutdown().await;
-}
-
-/// T56: displaying a session recorded with another catalog model would need a
-/// runtime rebuild, so while a turn runs it is refused cleanly for both
-/// `load_session` and `open_session_anywhere`; the turn still completes and
-/// the target opens after the turn. A session recorded with a retired/unknown
-/// model stays displayable (it needs no rebuild — the current model is kept).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn another_model_switch_is_refused_while_busy_and_never_cancels_the_turn() {
-    let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_tool_turn("sleep 0.7")),
+        ScriptedTurn::new(bash_tool_turn("sleep 1.2")),
         ScriptedTurn::new(text_turn("A model-one answer")),
         ScriptedTurn::new(text_turn("B cheap-model answer")),
+        ScriptedTurn::new(text_turn("A resumed on test model")),
     ])
     .await;
     let fixture = WorkspaceFixture::new(&provider.base_url);
     allow_shell_permissions(&fixture);
     let (runtime, sink) = start_runtime(&fixture).await;
 
-    // Build: A stays recorded on TEST_MODEL while B is recorded on CHEAP_MODEL.
-    // `set_model` updates the active session's model, so switch away from the
-    // session that must keep its recorded model before each change.
+    // A is recorded on TEST_MODEL while B is recorded on CHEAP_MODEL, and the
+    // runtime ends on TEST_MODEL (`set_model` updates the active session's
+    // model, so switch away from the session that must keep its recorded model).
     let session_a = runtime.new_session().await.expect("session A").session;
     runtime
         .set_model(CHEAP_MODEL)
@@ -19587,47 +19500,80 @@ async fn another_model_switch_is_refused_while_busy_and_never_cancels_the_turn()
             .map(|session| session.model_id.as_str()),
         Some(TEST_MODEL)
     );
-    let persisted_b = runtime
-        .list_sessions()
-        .await
-        .expect("sessions")
-        .into_iter()
-        .find(|session| session.id == session_b.id)
-        .expect("session B listed");
-    assert_eq!(persisted_b.model_id, CHEAP_MODEL);
 
     runtime
-        .send_prompt("run in A on test model")
+        .send_prompt("run in A on the test model")
         .await
         .expect("prompt accepted");
     wait_for_tool_started(&sink, session_a.id, "bash", EVENT_TIMEOUT).await;
 
-    let load_error = runtime
+    // View B (another catalog model) while A's turn is running: the host
+    // builds a display runtime for CHEAP_MODEL instead of refusing or
+    // cancelling. The running runtime keeps its turn alive in the background.
+    let viewed = runtime
         .load_session(&session_b.id.to_string())
         .await
-        .expect_err("another-model session must be refused while busy");
+        .expect("viewing B on another model while A runs must succeed");
+    assert_eq!(viewed.session.id, session_b.id);
     assert_eq!(
-        load_error,
-        "Finish the running turn before switching to a session on another model."
+        viewed.model_id, CHEAP_MODEL,
+        "effective model for the target"
     );
-    let open_error = runtime
-        .open_session_anywhere(&session_b.id.to_string())
+    assert!(viewed.busy);
+    assert_eq!(viewed.running_session_id, Some(session_a.id));
+    assert!(
+        viewed.messages.is_empty(),
+        "A's transcript never bleeds into B"
+    );
+    let snapshot_b = runtime
+        .bootstrap()
         .await
-        .expect_err("open_session_anywhere for another model must be refused while busy");
+        .expect("bootstrap while viewing B");
+    assert_eq!(snapshot_b.model_id, CHEAP_MODEL);
     assert_eq!(
-        open_error,
-        "Finish the running turn before switching to a session on another model."
+        snapshot_b.session.as_ref().map(|session| session.id),
+        Some(session_b.id)
+    );
+    assert!(snapshot_b.busy);
+    assert_eq!(snapshot_b.running_session_id, Some(session_a.id));
+    assert!(snapshot_b.messages.is_empty());
+    let (display_ws, running_ws, background_bridge, display_model, running_model) =
+        runtime.runtime_slots_debug().await;
+    assert_eq!(display_model.as_deref(), Some(CHEAP_MODEL));
+    assert_eq!(running_model.as_deref(), Some(TEST_MODEL));
+    assert_eq!(display_ws, running_ws, "same workspace, two runtime slots");
+    assert!(
+        background_bridge,
+        "the running runtime's bridge stays alive while its workspace is hidden"
+    );
+    assert!(
+        !sink.events().iter().any(|event| matches!(
+            event,
+            AgentEvent::TurnFinished { session_id, .. } if *session_id == session_a.id
+        )),
+        "switching to the other model must not cancel the turn"
     );
 
-    let still = runtime.bootstrap().await.expect("bootstrap after refusal");
-    assert_eq!(
-        still.session.as_ref().map(|session| session.id),
-        Some(session_a.id)
+    // Sends / steers from the viewed session are cleanly refused.
+    let send_error = runtime
+        .send_prompt("must not start in B")
+        .await
+        .expect_err("send from the viewed session is refused");
+    assert!(
+        send_error.contains("A turn is running in another session"),
+        "{send_error}"
     );
-    assert_eq!(still.model_id, TEST_MODEL);
-    assert!(still.busy);
-    assert_eq!(still.running_session_id, Some(session_a.id));
+    let steer_error = runtime
+        .steer_prompt("must not steer from B")
+        .await
+        .expect_err("steer from the viewed session is refused");
+    assert!(
+        steer_error.contains("A turn is running in another session"),
+        "{steer_error}"
+    );
 
+    // The hidden turn completes; the display runtime + B stay, the background
+    // runtime is flushed and retired after the join.
     let finished = wait_for_turn_finished(&sink, session_a.id, EVENT_TIMEOUT).await;
     assert!(matches!(
         finished,
@@ -19637,26 +19583,37 @@ async fn another_model_switch_is_refused_while_busy_and_never_cancels_the_turn()
         }
     ));
     let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
-    assert_eq!(assistant_prose(&idle.messages), "A model-one answer");
+    assert!(!idle.busy);
+    assert_eq!(idle.running_session_id, None);
+    assert_eq!(idle.workspace_path, snapshot_b.workspace_path);
+    assert_eq!(
+        idle.model_id, CHEAP_MODEL,
+        "display runtime keeps B's model"
+    );
     assert_eq!(
         idle.session.as_ref().map(|session| session.id),
-        Some(session_a.id)
+        Some(session_b.id)
+    );
+    assert!(
+        idle.messages.is_empty(),
+        "B stays empty after A's hidden finish"
+    );
+    let (_, running_ws_after, background_bridge_after, _, _) = runtime.runtime_slots_debug().await;
+    assert_eq!(
+        running_ws_after, None,
+        "background runtime retired after finish"
+    );
+    assert!(
+        !background_bridge_after,
+        "background bridge retired after finish"
     );
 
-    // After the turn, opening B rebuilds the runtime for CHEAP_MODEL and works.
-    let opened = runtime
-        .load_session(&session_b.id.to_string())
-        .await
-        .expect("B opens after the turn");
-    assert_eq!(opened.session.id, session_b.id);
-    assert_eq!(opened.model_id, CHEAP_MODEL);
-    assert!(!opened.busy);
-    assert_eq!(opened.running_session_id, None);
-    assert!(opened.messages.is_empty());
+    // Sending in B now runs on B's recorded model (CHEAP_MODEL) without a
+    // rebuild or another switch.
     runtime
         .send_prompt("answer in B")
         .await
-        .expect("send in B on its model");
+        .expect("send in the viewed session works after the hidden finish");
     let b_finished = wait_for_turn_finished(&sink, session_b.id, EVENT_TIMEOUT).await;
     assert!(matches!(
         b_finished,
@@ -19667,6 +19624,328 @@ async fn another_model_switch_is_refused_while_busy_and_never_cancels_the_turn()
     ));
     let b_idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
     assert_eq!(assistant_prose(&b_idle.messages), "B cheap-model answer");
+
+    // Returning to A while idle reconciles the runtime/model to A's TEST_MODEL
+    // and A's full persisted transcript is there.
+    let returned = runtime
+        .load_session(&session_a.id.to_string())
+        .await
+        .expect("return to A after the hidden finish");
+    assert_eq!(returned.session.id, session_a.id);
+    assert_eq!(returned.model_id, TEST_MODEL, "A's recorded model restored");
+    assert!(!returned.busy);
+    assert_eq!(returned.running_session_id, None);
+    assert_eq!(assistant_prose(&returned.messages), "A model-one answer");
+    let mark = sink.events().len();
+    runtime
+        .send_prompt("answer in A again")
+        .await
+        .expect("send in A after returning");
+    let a_finished = wait_for_turn_finished_from(&sink, session_a.id, mark, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        a_finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let a_idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(
+        assistant_prose(&a_idle.messages),
+        "A model-one answerA resumed on test model"
+    );
+    let models: Vec<String> = non_title_requests(&provider)
+        .iter()
+        .map(|body| request_model(body))
+        .collect();
+    assert_eq!(
+        models,
+        vec![
+            TEST_MODEL.to_owned(),
+            TEST_MODEL.to_owned(),
+            CHEAP_MODEL.to_owned(),
+            TEST_MODEL.to_owned()
+        ],
+        "A turn on TEST, B send on CHEAP, A send on TEST"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+/// T64: cross-workspace viewing while busy. The running turn keeps its own
+/// runtime + bridge; a display runtime is built for the target workspace,
+/// events from the hidden running turn still flow, the hidden turn finishes and
+/// persists without auto-jumping, returning mid-turn switches the display back
+/// to the running runtime (Steer works there), a new session can be created in
+/// the displayed workspace, the hidden finish retires the background runtime
+/// and leaves the displayed workspace usable, and returning after the finish
+/// restores the running workspace's full transcript.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_workspace_viewing_while_busy_keeps_the_turn_running_and_returns() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_tool_turn("sleep 1.8")),
+        ScriptedTurn::new(text_turn("A finished across workspaces")),
+        ScriptedTurn::new(text_turn("New workspace-two thread answer")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    // Session C lives in another workspace.
+    let other_workspace = fixture.add_workspace("workspace-other");
+    runtime
+        .open_workspace(&other_workspace.to_string_lossy())
+        .await
+        .expect("open other workspace");
+    let session_c = runtime.new_session().await.expect("session C").session;
+    let original = runtime
+        .open_workspace(&fixture.workspace.to_string_lossy())
+        .await
+        .expect("back to original workspace");
+    let original_workspace = original.workspace_path.clone();
+    let session_a = runtime.new_session().await.expect("session A").session;
+
+    runtime
+        .send_prompt("run in workspace one")
+        .await
+        .expect("prompt accepted");
+    wait_for_tool_started(&sink, session_a.id, "bash", EVENT_TIMEOUT).await;
+    let events_before_hidden = sink.events().len();
+
+    // Open a session in another workspace while A's turn runs: allowed, no
+    // cancel; a display runtime is built for the other workspace.
+    let opened = runtime
+        .open_session_anywhere(&session_c.id.to_string())
+        .await
+        .expect("opening another workspace's session while busy must succeed");
+    let workspace_two = opened.workspace_path.clone();
+    assert!(
+        workspace_two.ends_with("workspace-other"),
+        "{workspace_two}"
+    );
+    assert_eq!(
+        opened.session.as_ref().map(|session| session.id),
+        Some(session_c.id)
+    );
+    assert!(opened.busy);
+    assert_eq!(opened.running_session_id, Some(session_a.id));
+    assert!(opened.messages.is_empty());
+    assert!(
+        opened
+            .sessions
+            .iter()
+            .all(|session| session.id != session_a.id),
+        "snapshot sessions are the displayed workspace's sessions"
+    );
+    let (display_ws, running_ws, background_bridge, _, _) = runtime.runtime_slots_debug().await;
+    assert_eq!(display_ws.as_deref(), Some(workspace_two.as_str()));
+    assert_eq!(running_ws.as_deref(), Some(original_workspace.as_str()));
+    assert!(
+        background_bridge,
+        "running runtime keeps its bridge while hidden"
+    );
+    assert!(
+        !sink.events().iter().any(|event| matches!(
+            event,
+            AgentEvent::TurnFinished { session_id, .. } if *session_id == session_a.id
+        )),
+        "opening another workspace must not cancel the turn"
+    );
+    let boot = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap while viewing C");
+    assert_eq!(boot.workspace_path, workspace_two);
+    assert_eq!(
+        boot.session.as_ref().map(|session| session.id),
+        Some(session_c.id)
+    );
+    assert!(boot.busy);
+    assert_eq!(boot.running_session_id, Some(session_a.id));
+    assert!(boot.messages.is_empty());
+
+    // Sends / steers from the displayed other-workspace session are refused.
+    let send_error = runtime
+        .send_prompt("must not start in C")
+        .await
+        .expect_err("send while viewing another workspace is refused");
+    assert!(
+        send_error.contains("A turn is running in another session"),
+        "{send_error}"
+    );
+    let steer_error = runtime
+        .steer_prompt("must not steer from C")
+        .await
+        .expect_err("steer while viewing another workspace is refused");
+    assert!(
+        steer_error.contains("A turn is running in another session"),
+        "{steer_error}"
+    );
+
+    // Mid-turn return to the running session ("Go to running"): switch the
+    // display back to the running runtime and retire the other-workspace display
+    // runtime; the same running turn is still busy and steerable.
+    let back = runtime
+        .load_session(&session_a.id.to_string())
+        .await
+        .expect("return to the running session across workspaces");
+    assert_eq!(back.session.id, session_a.id);
+    assert!(back.busy, "returning mid-turn keeps busy");
+    assert_eq!(back.running_session_id, Some(session_a.id));
+    let (display_ws_back, running_ws_back, background_bridge_back, _, _) =
+        runtime.runtime_slots_debug().await;
+    assert_eq!(display_ws_back, running_ws_back);
+    assert_eq!(
+        display_ws_back.as_deref(),
+        Some(original_workspace.as_str())
+    );
+    assert!(
+        !background_bridge_back,
+        "display is the running runtime again"
+    );
+    let steer_receipt = runtime
+        .steer_prompt("steer after returning to workspace one")
+        .await
+        .expect("steer while viewing the running session");
+
+    // Hide the running turn again by re-opening the other workspace, then
+    // create a new session in the **displayed** workspace while A still runs.
+    let reopened = runtime
+        .open_session_anywhere(&session_c.id.to_string())
+        .await
+        .expect("re-open other workspace while A runs");
+    assert_eq!(reopened.workspace_path, workspace_two);
+    assert!(reopened.busy);
+    assert_eq!(reopened.running_session_id, Some(session_a.id));
+    let created = runtime
+        .new_session()
+        .await
+        .expect("new session in the displayed workspace while A runs");
+    assert!(created.busy);
+    assert_eq!(created.running_session_id, Some(session_a.id));
+    assert_ne!(created.session.id, session_c.id);
+    assert_ne!(created.session.id, session_a.id);
+    assert!(created.messages.is_empty());
+    let snapshot_new = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap new session in B");
+    assert_eq!(snapshot_new.workspace_path, workspace_two);
+    assert_eq!(
+        snapshot_new.session.as_ref().map(|session| session.id),
+        Some(created.session.id)
+    );
+    assert!(snapshot_new.busy);
+    assert_eq!(snapshot_new.running_session_id, Some(session_a.id));
+    assert!(snapshot_new.messages.is_empty());
+    assert!(snapshot_new
+        .sessions
+        .iter()
+        .any(|session| session.id == session_c.id));
+    assert!(!snapshot_new
+        .sessions
+        .iter()
+        .any(|session| session.id == session_a.id));
+
+    // The hidden A turn finishes while the new workspace-two session is shown:
+    // its events reached the frontend through the background bridge, the
+    // displayed session/workspace did not change, and the background runtime is
+    // retired.
+    let finished = wait_for_turn_finished(&sink, session_a.id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let hidden_events: Vec<AgentEvent> = sink
+        .events()
+        .into_iter()
+        .skip(events_before_hidden)
+        .collect();
+    assert!(
+        hidden_events.iter().any(|event| matches!(
+            event,
+            AgentEvent::ToolCallCompleted { session_id, name, .. }
+                if *session_id == session_a.id && name == "bash"
+        )),
+        "hidden tool events reached the bridge while another workspace was displayed"
+    );
+    assert!(
+        sink.events().iter().any(|event| matches!(
+            event,
+            AgentEvent::SteerInjected { session_id, message_id, .. }
+                if *session_id == session_a.id && *message_id == steer_receipt.message_id
+        )),
+        "the steer accepted while the running session was displayed was injected"
+    );
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(!idle.busy);
+    assert_eq!(idle.running_session_id, None);
+    assert_eq!(
+        idle.workspace_path, workspace_two,
+        "no auto-jump after hidden finish"
+    );
+    assert_eq!(
+        idle.session.as_ref().map(|session| session.id),
+        Some(created.session.id)
+    );
+    assert!(idle.messages.is_empty());
+    let (_, running_ws_after, background_bridge_after, _, _) = runtime.runtime_slots_debug().await;
+    assert_eq!(
+        running_ws_after, None,
+        "background runtime retired after finish"
+    );
+    assert!(
+        !background_bridge_after,
+        "background bridge retired after finish"
+    );
+
+    // The new session in the displayed workspace is usable right after the
+    // hidden finish (runner + display runtime already installed).
+    runtime
+        .send_prompt("follow up in the new workspace-two thread")
+        .await
+        .expect("send in the new workspace-two session after hidden finish");
+    let new_finished = wait_for_turn_finished(&sink, created.session.id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        new_finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let new_idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(
+        assistant_prose(&new_idle.messages),
+        "New workspace-two thread answer"
+    );
+
+    // Return to A's workspace after the finish: the persisted transcript has
+    // the final answer and the steered user message; a new turn runs there.
+    let returned = runtime
+        .open_session_anywhere(&session_a.id.to_string())
+        .await
+        .expect("return to workspace one after finish");
+    assert_eq!(returned.workspace_path, original_workspace);
+    assert_eq!(
+        returned.session.as_ref().map(|session| session.id),
+        Some(session_a.id)
+    );
+    assert!(!returned.busy);
+    assert_eq!(returned.running_session_id, None);
+    assert_eq!(
+        assistant_prose(&returned.messages),
+        "A finished across workspaces"
+    );
+    assert!(has_user_text(&returned.messages, "run in workspace one"));
+    assert!(has_user_text(
+        &returned.messages,
+        "steer after returning to workspace one"
+    ));
 
     runtime.shutdown().await;
     provider.shutdown().await;
@@ -20091,49 +20370,80 @@ async fn background_session_viewing_round_trips_through_mock_tauri_ipc() {
     provider.shutdown().await;
 }
 
-/// T56: `new_session` keeps its existing destructive transition semantics on
-/// the host (it cancels a running turn); the UI refuses it while busy with a
-/// toast instead of silently stopping the turn. This locks the documented
-/// backend behavior and that the new session ends up clean and idle.
+/// T64: `new_session` while a turn is running creates + displays a new empty
+/// session in the **current workspace** without cancelling the running turn.
+/// The running indicator/identity stays, the new session gets a usable runner,
+/// and a send there works after the hidden turn finishes; returning to the
+/// running session shows its full persisted transcript.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn new_session_while_viewing_another_session_keeps_the_cancel_transition() {
-    let provider = MockProvider::start(vec![ScriptedTurn::delayed(
-        text_turn("never delivered"),
-        Duration::from_secs(5),
-    )])
+async fn new_session_while_running_creates_and_displays_without_cancelling() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_tool_turn("sleep 0.9")),
+        ScriptedTurn::new(text_turn("A final answer")),
+        ScriptedTurn::new(text_turn("N follow-up answer")),
+    ])
     .await;
     let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
     let (runtime, sink) = start_runtime(&fixture).await;
 
     let session_a = runtime.new_session().await.expect("session A").session;
-    let session_b = runtime.new_session().await.expect("session B").session;
     runtime
-        .load_session(&session_a.id.to_string())
+        .send_prompt("run the slow command in A")
         .await
-        .expect("display A");
-    runtime
-        .send_prompt("will be cancelled by new_session")
-        .await
-        .expect("prompt accepted");
-    wait_for_requests(&provider, 1, EVENT_TIMEOUT).await;
-    runtime
-        .load_session(&session_b.id.to_string())
-        .await
-        .expect("view B while A runs");
+        .expect("prompt accepted in A");
+    wait_for_tool_started(&sink, session_a.id, "bash", EVENT_TIMEOUT).await;
 
+    // New session while viewing the running session: created + displayed
+    // without cancelling A, with the running identity reported.
     let created = runtime
         .new_session()
         .await
-        .expect("new_session cancels the running turn and creates a thread");
+        .expect("new_session while running must not cancel the turn");
     assert_ne!(created.session.id, session_a.id);
-    assert_ne!(created.session.id, session_b.id);
-    assert!(!created.busy);
-    assert_eq!(created.running_session_id, None);
+    assert!(created.busy, "the workspace still has A's running turn");
+    assert_eq!(created.running_session_id, Some(session_a.id));
+    assert_eq!(created.model_id, TEST_MODEL);
+    assert!(created.messages.is_empty());
+    let snapshot = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap new session while A runs");
+    assert_eq!(
+        snapshot.session.as_ref().map(|session| session.id),
+        Some(created.session.id)
+    );
+    assert!(snapshot.busy);
+    assert_eq!(snapshot.running_session_id, Some(session_a.id));
+    assert!(snapshot.messages.is_empty());
+    assert!(
+        snapshot
+            .sessions
+            .iter()
+            .any(|session| session.id == session_a.id),
+        "the running session stays in the workspace list"
+    );
+    let (display_ws, running_ws, background_bridge, _, _) = runtime.runtime_slots_debug().await;
+    assert_eq!(
+        display_ws, running_ws,
+        "same runtime displays the new session"
+    );
+    assert!(!background_bridge, "no separate display runtime needed");
+    assert!(
+        !sink.events().iter().any(|event| matches!(
+            event,
+            AgentEvent::TurnFinished { session_id, .. } if *session_id == session_a.id
+        )),
+        "new_session must not cancel the running turn"
+    );
+
+    // A's turn completes hidden: no auto-jump, running state cleared, and the
+    // new session is usable for a send.
     let finished = wait_for_turn_finished(&sink, session_a.id, EVENT_TIMEOUT).await;
     assert!(matches!(
         finished,
         AgentEvent::TurnFinished {
-            reason: TurnStopReason::Cancelled,
+            reason: TurnStopReason::Completed,
             ..
         }
     ));
@@ -20142,8 +20452,648 @@ async fn new_session_while_viewing_another_session_keeps_the_cancel_transition()
     assert_eq!(idle.running_session_id, None);
     assert_eq!(
         idle.session.as_ref().map(|session| session.id),
-        Some(created.session.id)
+        Some(created.session.id),
+        "no auto-jump after the hidden finish"
     );
+    assert!(idle.messages.is_empty());
+
+    runtime
+        .send_prompt("follow up in the new session")
+        .await
+        .expect("send in the new session works after the hidden finish");
+    let n_finished = wait_for_turn_finished(&sink, created.session.id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        n_finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let n_idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(assistant_prose(&n_idle.messages), "N follow-up answer");
+    assert!(has_user_text(
+        &n_idle.messages,
+        "follow up in the new session"
+    ));
+
+    let returned = runtime
+        .load_session(&session_a.id.to_string())
+        .await
+        .expect("return to A");
+    assert_eq!(assistant_prose(&returned.messages), "A final answer");
+    assert!(has_user_text(
+        &returned.messages,
+        "run the slow command in A"
+    ));
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+/// T64: permission and question prompts raised by the background turn in
+/// workspace one stay answerable while a workspace-two session is displayed:
+/// `reply_permission` targets the **running runtime's** permission engine,
+/// the question broker is global, the hidden turn resumes/finishes without
+/// touching the viewed workspace, and returning shows the full transcript.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_workspace_permission_and_question_stay_answerable_while_viewing_another_workspace() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_tool_turn("sleep 0.6")),
+        ScriptedTurn::new(write_tool_turn("cross-perm.txt", "cross ok\n")),
+        ScriptedTurn::new(question_tool_turn("toolu_q_cross", &two_question_args())),
+        ScriptedTurn::new(text_turn("Cross-workspace permission and question done")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    let question_sink = Arc::new(RecordingQuestionSink::default());
+    let broker = Arc::new(QuestionBroker::new(question_sink.clone()));
+    let (runtime, sink) = start_runtime_with_questions(&fixture, Arc::clone(&broker)).await;
+
+    let other_workspace = fixture.add_workspace("workspace-other");
+    runtime
+        .open_workspace(&other_workspace.to_string_lossy())
+        .await
+        .expect("open other workspace");
+    let session_c = runtime.new_session().await.expect("session C").session;
+    let original = runtime
+        .open_workspace(&fixture.workspace.to_string_lossy())
+        .await
+        .expect("back to original workspace");
+    let original_workspace = original.workspace_path.clone();
+    let session_a = runtime.new_session().await.expect("session A").session;
+
+    runtime
+        .send_prompt("run a tool, ask for permission, then ask me a question")
+        .await
+        .expect("prompt accepted");
+    wait_for_tool_started(&sink, session_a.id, "bash", EVENT_TIMEOUT).await;
+
+    // View another workspace while A's turn continues.
+    let viewed = runtime
+        .open_session_anywhere(&session_c.id.to_string())
+        .await
+        .expect("view workspace two while A runs");
+    let workspace_two = viewed.workspace_path.clone();
+    assert!(workspace_two.ends_with("workspace-other"));
+    assert_eq!(
+        viewed.session.as_ref().map(|session| session.id),
+        Some(session_c.id)
+    );
+    assert!(viewed.busy);
+    assert_eq!(viewed.running_session_id, Some(session_a.id));
+
+    // Permission prompt from the hidden running runtime.
+    let requested = wait_for_event(
+        &sink,
+        |event| matches!(event, AgentEvent::PermissionRequested { .. }),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("permission_requested event");
+    let request = match requested {
+        AgentEvent::PermissionRequested { request } => request,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    assert_eq!(request.session_id, session_a.id);
+    assert_eq!(request.action, PermissionAction::Edit);
+    assert!(!fixture.workspace.join("cross-perm.txt").exists());
+    assert_eq!(
+        runtime.pending_permissions().await.len(),
+        1,
+        "the host mirrors the hidden runtime's pending permission"
+    );
+    let snapshot = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap while permission pending");
+    assert_eq!(snapshot.workspace_path, workspace_two);
+    assert!(snapshot.busy);
+    assert_eq!(snapshot.running_session_id, Some(session_a.id));
+
+    // `reply_permission` must reach the background runtime's engine.
+    let delivered = runtime
+        .reply_permission(&request.id.to_string(), PermissionDecision::Allow)
+        .await
+        .expect("reply_permission for the background runtime");
+    assert!(
+        delivered,
+        "the hidden runtime's permission request was answered"
+    );
+
+    // Question prompt from the hidden running runtime while C is displayed.
+    let pending = wait_for_pending_questions(&runtime, 1, EVENT_TIMEOUT).await;
+    assert_eq!(pending[0].session_id, session_a.id);
+    let snapshot_q = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap while question pending");
+    assert_eq!(snapshot_q.workspace_path, workspace_two);
+    assert_eq!(
+        snapshot_q.session.as_ref().map(|session| session.id),
+        Some(session_c.id)
+    );
+    let resolved = runtime
+        .answer_question(&pending[0].id.to_string(), &two_question_answers())
+        .await
+        .expect("question answer accepted while viewing another workspace");
+    assert_eq!(resolved.status, QuestionResolution::Answered);
+
+    let finished = wait_for_turn_finished(&sink, session_a.id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(!idle.busy);
+    assert_eq!(idle.running_session_id, None);
+    assert_eq!(idle.workspace_path, workspace_two);
+    assert_eq!(
+        idle.session.as_ref().map(|session| session.id),
+        Some(session_c.id)
+    );
+    assert!(
+        idle.messages.is_empty(),
+        "nothing from workspace one lands in C"
+    );
+    assert!(runtime.pending_questions().is_empty());
+    assert!(runtime.pending_permissions().await.is_empty());
+    // The allowed write tool executed inside workspace one (the background
+    // runtime's workspace), not the displayed workspace two.
+    assert_eq!(fixture.read_workspace_file("cross-perm.txt"), "cross ok\n");
+    assert!(!other_workspace.join("cross-perm.txt").exists());
+    let events = sink.events();
+    assert!(
+        event_index(&events, |event| matches!(
+            event,
+            AgentEvent::ToolCallCompleted { name, output, .. }
+                if name == "question" && output.contains("Svelte")
+        ))
+        .is_some(),
+        "the answered question tool completed with the chosen labels"
+    );
+
+    let returned = runtime
+        .open_session_anywhere(&session_a.id.to_string())
+        .await
+        .expect("return to A's workspace");
+    assert_eq!(returned.workspace_path, original_workspace);
+    assert_eq!(
+        returned.session.as_ref().map(|session| session.id),
+        Some(session_a.id)
+    );
+    assert_eq!(
+        assistant_prose(&returned.messages),
+        "Cross-workspace permission and question done"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+/// T64: Stop/`cancel_turn` while viewing another workspace targets the
+/// background running runtime, leaves the displayed workspace untouched, and
+/// the displayed workspace's session still sends afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_turn_while_viewing_another_workspace_stops_the_background_turn() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_tool_turn("sleep 2")),
+        ScriptedTurn::new(text_turn("C after hidden cancel")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let other_workspace = fixture.add_workspace("workspace-other");
+    runtime
+        .open_workspace(&other_workspace.to_string_lossy())
+        .await
+        .expect("open other workspace");
+    let session_c = runtime.new_session().await.expect("session C").session;
+    runtime
+        .open_workspace(&fixture.workspace.to_string_lossy())
+        .await
+        .expect("back to original workspace");
+    let session_a = runtime.new_session().await.expect("session A").session;
+    runtime
+        .send_prompt("stop this across workspaces")
+        .await
+        .expect("prompt accepted");
+    wait_for_tool_started(&sink, session_a.id, "bash", EVENT_TIMEOUT).await;
+    let viewed = runtime
+        .open_session_anywhere(&session_c.id.to_string())
+        .await
+        .expect("view other workspace while A runs");
+    let workspace_two = viewed.workspace_path.clone();
+    assert!(viewed.busy);
+    assert_eq!(viewed.running_session_id, Some(session_a.id));
+
+    assert!(
+        runtime
+            .cancel_turn()
+            .await
+            .expect("cancel from displayed C"),
+        "cancel targets the background running runner"
+    );
+    let cancelled = wait_for_turn_finished(&sink, session_a.id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        cancelled,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Cancelled,
+            ..
+        }
+    ));
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(!idle.busy);
+    assert_eq!(idle.running_session_id, None);
+    assert_eq!(idle.workspace_path, workspace_two);
+    assert_eq!(
+        idle.session.as_ref().map(|session| session.id),
+        Some(session_c.id)
+    );
+    assert!(idle.messages.is_empty(), "cancelling A never touches C");
+    let (_, running_ws_after, background_bridge_after, _, _) = runtime.runtime_slots_debug().await;
+    assert_eq!(running_ws_after, None);
+    assert!(!background_bridge_after);
+
+    runtime
+        .send_prompt("send in C after hidden cancel")
+        .await
+        .expect("send in the displayed workspace after hidden cancel");
+    let c_finished = wait_for_turn_finished(&sink, session_c.id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        c_finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let c_idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(assistant_prose(&c_idle.messages), "C after hidden cancel");
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+/// T64: shutdown cancels and joins the background running turn while another
+/// workspace is displayed and shuts both runtimes down cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_while_viewing_another_workspace_cancels_the_background_turn() {
+    let provider = MockProvider::start(vec![ScriptedTurn::delayed(
+        text_turn("never delivered"),
+        Duration::from_secs(5),
+    )])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    let other_workspace = fixture.add_workspace("workspace-other");
+    runtime
+        .open_workspace(&other_workspace.to_string_lossy())
+        .await
+        .expect("open other workspace");
+    let session_c = runtime.new_session().await.expect("session C").session;
+    runtime
+        .open_workspace(&fixture.workspace.to_string_lossy())
+        .await
+        .expect("back to original workspace");
+    let session_a = runtime.new_session().await.expect("session A").session;
+    runtime
+        .send_prompt("shut down while hidden across workspaces")
+        .await
+        .expect("prompt accepted");
+    wait_for_requests(&provider, 1, EVENT_TIMEOUT).await;
+    let viewed = runtime
+        .open_session_anywhere(&session_c.id.to_string())
+        .await
+        .expect("view other workspace");
+    assert!(viewed.busy);
+    assert_eq!(viewed.running_session_id, Some(session_a.id));
+    let (_, running_ws, background_bridge, _, _) = runtime.runtime_slots_debug().await;
+    assert!(running_ws.is_some());
+    assert!(background_bridge);
+
+    tokio::time::timeout(Duration::from_secs(8), runtime.shutdown())
+        .await
+        .expect("shutdown cancels the hidden background turn without waiting for the 5s provider");
+    let error = runtime.bootstrap().await.expect_err("runtime shut down");
+    assert!(error.contains("shut down"), "{error}");
+    let prompt_error = runtime
+        .send_prompt("anything")
+        .await
+        .expect_err("runtime shut down");
+    assert!(prompt_error.contains("shut down"), "{prompt_error}");
+
+    provider.shutdown().await;
+}
+
+/// T64 IPC wire: view a session recorded on another model while a turn runs
+/// (`load_session` busy + `model_id` = the target's model), create a new
+/// session while busy in the displayed workspace, open another workspace's
+/// session while busy (`open_session_anywhere` no longer refuses), create a
+/// new session there, answer the background runtime's permission over IPC,
+/// let the hidden turn finish without auto-jump, send in the displayed new
+/// session, and return to the original workspace's full persisted transcript.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t64_any_session_ipc_wire_different_model_new_session_and_cross_workspace() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("t64-ipc.txt", "t64 ipc\n")),
+        ScriptedTurn::new(text_turn("T64 A done.")),
+        ScriptedTurn::new(text_turn("T64 N2 done.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let second_workspace = fixture.add_workspace("workspace-two");
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener_captured = Arc::clone(&captured);
+    app.listen(crate::AGENT_EVENT_NAME, move |event| {
+        if let Ok(value) = serde_json::from_str::<Value>(event.payload()) {
+            match listener_captured.lock() {
+                Ok(mut guard) => guard.push(value),
+                Err(poisoned) => poisoned.into_inner().push(value),
+            }
+        }
+    });
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // Pre-create a session in the second workspace through the real runtime.
+    runtime
+        .open_workspace(&second_workspace.to_string_lossy())
+        .await
+        .expect("open second workspace");
+    let session_c = runtime
+        .new_session()
+        .await
+        .expect("session C")
+        .session
+        .id
+        .to_string();
+    runtime
+        .open_workspace(&fixture.workspace.to_string_lossy())
+        .await
+        .expect("back to original workspace");
+
+    // IPC dance: A stays on TEST_MODEL, B is recorded on CHEAP_MODEL, and the
+    // runtime ends on TEST_MODEL.
+    let session_a = invoke_ipc(&webview, "new_session", json!({})).expect("new_session A IPC ok")
+        ["session"]["id"]
+        .as_str()
+        .expect("A id")
+        .to_owned();
+    invoke_ipc(&webview, "set_model", json!({"modelId": CHEAP_MODEL})).expect("set_model cheap");
+    let session_b = invoke_ipc(&webview, "new_session", json!({})).expect("new_session B IPC ok")
+        ["session"]["id"]
+        .as_str()
+        .expect("B id")
+        .to_owned();
+    let loaded_a = invoke_ipc(&webview, "load_session", json!({"sessionId": session_a}))
+        .expect("load_session A on cheap runtime");
+    assert_eq!(loaded_a["model_id"], CHEAP_MODEL);
+    invoke_ipc(&webview, "set_model", json!({"modelId": TEST_MODEL})).expect("set_model test");
+    let boot = invoke_ipc(&webview, "bootstrap", json!({})).expect("bootstrap IPC ok");
+    let original_workspace = boot["workspace_path"].clone();
+    assert_eq!(boot["model_id"], TEST_MODEL);
+    assert_eq!(boot["session"]["id"], session_a.as_str());
+    let listed = invoke_ipc(&webview, "list_sessions", json!({})).expect("list_sessions IPC ok");
+    let listed = listed.as_array().expect("sessions array");
+    assert_eq!(
+        listed
+            .iter()
+            .find(|session| session["id"] == session_a.as_str())
+            .map(|session| session["model_id"].clone()),
+        Some(json!(TEST_MODEL))
+    );
+    assert_eq!(
+        listed
+            .iter()
+            .find(|session| session["id"] == session_b.as_str())
+            .map(|session| session["model_id"].clone()),
+        Some(json!(CHEAP_MODEL))
+    );
+
+    // Start A's turn: the write tool blocks on the permission prompt.
+    let sent = invoke_ipc(
+        &webview,
+        "send_prompt",
+        json!({"prompt": "write t64-ipc.txt"}),
+    )
+    .expect("send_prompt IPC ok");
+    assert_eq!(sent["session_id"], session_a.as_str());
+    let requested = wait_for_captured_event(
+        &captured,
+        |event| {
+            event["type"] == "permission_requested"
+                && event["request"]["session_id"] == session_a.as_str()
+        },
+        EVENT_TIMEOUT,
+    )
+    .await;
+    let request_id = requested["request"]["id"]
+        .as_str()
+        .expect("permission request id")
+        .to_owned();
+    assert!(!fixture.workspace.join("t64-ipc.txt").exists());
+
+    // View B (another model) while A runs: allowed over IPC, busy + running id
+    // reported, B's effective model returned.
+    let viewed_b = invoke_ipc(&webview, "load_session", json!({"sessionId": session_b}))
+        .expect("load_session B (another model) while busy IPC ok");
+    assert_eq!(viewed_b["session"]["id"], session_b.as_str());
+    assert_eq!(viewed_b["model_id"], CHEAP_MODEL);
+    assert_eq!(viewed_b["busy"], true);
+    assert_eq!(viewed_b["running_session_id"], session_a.as_str());
+    assert_eq!(viewed_b["messages"], json!([]));
+    let boot_b = invoke_ipc(&webview, "bootstrap", json!({})).expect("bootstrap viewing B");
+    assert_eq!(boot_b["workspace_path"], original_workspace);
+    assert_eq!(boot_b["model_id"], CHEAP_MODEL);
+    assert_eq!(boot_b["session"]["id"], session_b.as_str());
+    assert_eq!(boot_b["busy"], true);
+    assert_eq!(boot_b["running_session_id"], session_a.as_str());
+
+    // New session while busy: created + displayed in the same workspace on the
+    // displayed runtime; the running turn stays A.
+    let created =
+        invoke_ipc(&webview, "new_session", json!({})).expect("new_session while busy IPC ok");
+    let session_n = created["session"]["id"]
+        .as_str()
+        .expect("new session id")
+        .to_owned();
+    assert_ne!(session_n, session_a);
+    assert_ne!(session_n, session_b);
+    assert_eq!(created["busy"], true);
+    assert_eq!(created["running_session_id"], session_a.as_str());
+    assert_eq!(created["model_id"], CHEAP_MODEL);
+    assert_eq!(created["messages"], json!([]));
+    let boot_n = invoke_ipc(&webview, "bootstrap", json!({})).expect("bootstrap new session");
+    assert_eq!(boot_n["session"]["id"], session_n.as_str());
+    assert_eq!(boot_n["busy"], true);
+    assert_eq!(boot_n["running_session_id"], session_a.as_str());
+    let boot_n_ids: Vec<&str> = boot_n["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .filter_map(|session| session["id"].as_str())
+        .collect();
+    assert!(boot_n_ids.contains(&session_a.as_str()));
+    assert!(boot_n_ids.contains(&session_b.as_str()));
+    assert!(boot_n_ids.contains(&session_n.as_str()));
+
+    // Cross-workspace open while busy: workspace two's C is displayed; A's
+    // turn is still running in the background runtime.
+    let opened_c = invoke_ipc(
+        &webview,
+        "open_session_anywhere",
+        json!({"sessionId": session_c}),
+    )
+    .expect("open_session_anywhere across workspaces while busy IPC ok");
+    assert!(opened_c["workspace_path"]
+        .as_str()
+        .unwrap_or_default()
+        .ends_with("workspace-two"));
+    assert_eq!(opened_c["session"]["id"], session_c.as_str());
+    assert_eq!(opened_c["busy"], true);
+    assert_eq!(opened_c["running_session_id"], session_a.as_str());
+    assert_eq!(opened_c["messages"], json!([]));
+
+    // New session in the displayed workspace two while A still runs.
+    let created_b = invoke_ipc(&webview, "new_session", json!({}))
+        .expect("new_session in other workspace while busy IPC ok");
+    let session_n2 = created_b["session"]["id"]
+        .as_str()
+        .expect("new workspace-two session id")
+        .to_owned();
+    assert_eq!(created_b["busy"], true);
+    assert_eq!(created_b["running_session_id"], session_a.as_str());
+    assert_eq!(created_b["messages"], json!([]));
+    let boot_n2 = invoke_ipc(&webview, "bootstrap", json!({})).expect("bootstrap N2");
+    assert!(boot_n2["workspace_path"]
+        .as_str()
+        .unwrap_or_default()
+        .ends_with("workspace-two"));
+    assert_eq!(boot_n2["session"]["id"], session_n2.as_str());
+    assert_eq!(boot_n2["busy"], true);
+    assert_eq!(boot_n2["running_session_id"], session_a.as_str());
+    let boot_n2_ids: Vec<&str> = boot_n2["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .filter_map(|session| session["id"].as_str())
+        .collect();
+    assert!(boot_n2_ids.contains(&session_c.as_str()));
+    assert!(boot_n2_ids.contains(&session_n2.as_str()));
+    assert!(!boot_n2_ids.contains(&session_a.as_str()));
+
+    // Sends / steers from the displayed workspace-two new session refuse.
+    let send_refused = invoke_ipc(&webview, "send_prompt", json!({"prompt": "wrong thread"}))
+        .expect_err("send from the displayed other-workspace session must reject");
+    assert_eq!(
+        send_refused.as_str(),
+        Some("A turn is running in another session. Open it to see or stop it.")
+    );
+    let steer_refused = invoke_ipc(&webview, "steer_prompt", json!({"prompt": "wrong thread"}))
+        .expect_err("steer from the displayed other-workspace session must reject");
+    assert_eq!(
+        steer_refused.as_str(),
+        Some("A turn is running in another session. Open it to steer.")
+    );
+
+    // The hidden background runtime's permission is answerable over IPC.
+    let replied = invoke_ipc(
+        &webview,
+        "reply_permission",
+        json!({"requestId": request_id, "decision": "allow"}),
+    )
+    .expect("reply_permission for the background runtime IPC ok");
+    assert_eq!(replied, json!(true));
+    let finished_a = wait_for_captured_event(
+        &captured,
+        |event| {
+            event["type"] == "turn_finished"
+                && event["session_id"] == session_a.as_str()
+                && event["reason"] == "completed"
+        },
+        EVENT_TIMEOUT,
+    )
+    .await;
+    assert_eq!(finished_a["steps"], 2);
+    assert_eq!(fixture.read_workspace_file("t64-ipc.txt"), "t64 ipc\n");
+
+    // Background finish: no auto-jump, displayed workspace-two new session
+    // stays empty, running identity cleared.
+    let idle = wait_for_ipc_idle(&webview).await;
+    assert!(idle["workspace_path"]
+        .as_str()
+        .unwrap_or_default()
+        .ends_with("workspace-two"));
+    assert_eq!(idle["session"]["id"], session_n2.as_str());
+    assert_eq!(idle["busy"], false);
+    assert!(idle["running_session_id"].is_null());
+    assert_eq!(idle["messages"], json!([]));
+
+    // The new workspace-two session is usable immediately after the hidden
+    // finish (display runtime + runner already installed).
+    let sent_n2 = invoke_ipc(
+        &webview,
+        "send_prompt",
+        json!({"prompt": "follow up in N2"}),
+    )
+    .expect("send in the new workspace-two session IPC ok");
+    assert_eq!(sent_n2["session_id"], session_n2.as_str());
+    wait_for_captured_event(
+        &captured,
+        |event| {
+            event["type"] == "turn_finished"
+                && event["session_id"] == session_n2.as_str()
+                && event["reason"] == "completed"
+        },
+        EVENT_TIMEOUT,
+    )
+    .await;
+    let n2_idle = wait_for_ipc_idle(&webview).await;
+    assert_eq!(n2_idle["session"]["id"], session_n2.as_str());
+    let n2_messages = n2_idle["messages"].as_array().expect("messages array");
+    assert!(n2_messages.iter().any(|message| {
+        message["role"] == "assistant"
+            && message["parts"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["text"] == "T64 N2 done."))
+    }));
+
+    // Return to A's workspace over IPC: A's recorded model is reconciled back
+    // to TEST_MODEL and the full persisted transcript is there.
+    let returned = invoke_ipc(
+        &webview,
+        "open_session_anywhere",
+        json!({"sessionId": session_a}),
+    )
+    .expect("open_session_anywhere A after finish IPC ok");
+    assert_eq!(returned["workspace_path"], original_workspace);
+    assert_eq!(returned["session"]["id"], session_a.as_str());
+    assert_eq!(returned["model_id"], TEST_MODEL);
+    assert_eq!(returned["busy"], false);
+    assert!(returned["running_session_id"].is_null());
+    let returned_messages = returned["messages"].as_array().expect("messages array");
+    assert!(returned_messages.iter().any(|message| {
+        message["role"] == "user" && message["parts"][0]["text"] == "write t64-ipc.txt"
+    }));
+    assert!(returned_messages.iter().any(|message| {
+        message["role"] == "assistant"
+            && message["parts"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["text"] == "T64 A done."))
+    }));
 
     runtime.shutdown().await;
     provider.shutdown().await;

@@ -76,17 +76,55 @@ export function runningElsewhereNotice(title: string | null | undefined): string
 }
 
 /**
- * Whether a backend error is one of T56's clean "finish the running turn
- * first" refusals (cross-workspace or another model) rather than a real
- * failure. The UI shows these as a quiet info toast without clearing the
- * running turn, marking a session unavailable or planting an error banner in
- * the transcript of the session that is still being viewed.
+ * T64: viewing another session/workspace/model while a turn runs is allowed, so
+ * the old "finish the running turn first" refusals are gone. The only transient
+ * refusal left is a concurrent lifecycle/display switch (`another workspace
+ * operation is in progress`, `workspace is being updated`). The UI shows those
+ * as a quiet info toast without clearing the running turn, marking a session
+ * unavailable or planting an error banner in the transcript being viewed.
  */
-export function isBusySwitchRefusal(message: string): boolean {
+export function isTransientSwitchError(message: string): boolean {
   return (
-    message.includes('Finish the running turn before switching') ||
-    message.includes('A turn is running in another session')
+    message.includes('another workspace operation is in progress') ||
+    message.includes('workspace is being updated')
   );
+}
+
+/**
+ * T64: whether `sessionId` is known to belong to a different workspace than the
+ * one displayed. Used to route tab clicks / Go-to-running / session links for a
+ * cross-project target through the cross-workspace opener (`open_session_anywhere`)
+ * instead of the current-workspace `load_session`.
+ *
+ * The current workspace's session list wins; otherwise the cross-project Home
+ * overview (and the hidden live cache for the running session) identify the
+ * workspace. Unknown ids return false and are handled by the normal open path.
+ */
+export function sessionWorkspaceDiffersFrom(
+  sessionId: string,
+  current: {
+    workspacePath: string;
+    activeSessionId: string | null;
+    activeSession?: { id: string } | null;
+    sessionIds: readonly string[];
+    overviewSessions: readonly { id: string; workspace_path: string }[];
+    hiddenSession?: { sessionId: string; workspacePath: string } | null;
+  },
+): boolean {
+  if (
+    sessionId === current.activeSessionId ||
+    current.activeSession?.id === sessionId ||
+    current.sessionIds.includes(sessionId)
+  ) {
+    return false;
+  }
+  const meta = current.overviewSessions.find((session) => session.id === sessionId);
+  if (meta !== undefined) return meta.workspace_path !== current.workspacePath;
+  const hidden = current.hiddenSession ?? null;
+  if (hidden !== null && hidden.sessionId === sessionId) {
+    return hidden.workspacePath !== current.workspacePath;
+  }
+  return false;
 }
 
 /**
