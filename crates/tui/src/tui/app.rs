@@ -40,18 +40,47 @@ use uuid::Uuid;
 use opencode_core::agent::{AgentError, AgentRunner, CompactionResult, TurnOutcome};
 use opencode_core::background_shells::{BackgroundShells, BACKGROUND_RESUME_DEBOUNCE};
 use opencode_core::event::{AgentEvent, TurnStopReason};
+use opencode_core::message::{Message, MessagePart, Role};
+use opencode_core::mode::AgentMode;
 use opencode_core::permission::PermissionDecision;
-use opencode_storage::repository::NewSession;
+use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
 
 use crate::runtime::{exit_code_for, Runtime, EXIT_ERROR};
-use crate::tui::completions::{collect_commands, list_workspace_files, MAX_WORKSPACE_FILES};
+use crate::tui::completions::{collect_tui_commands, list_workspace_files, MAX_WORKSPACE_FILES};
 use crate::tui::render;
-use crate::tui::state::{AppState, Effect, NoticeKind};
+use crate::tui::state::{
+    AgentChoice, AppState, CommandInvocation, Effect, NoticeKind, Overlay, TranscriptEntry,
+};
 use crate::tui::terminal::TuiTerminal;
 use crate::tui::{redo_last_snapshot, undo_last_snapshot, TuiError, TuiOptions, UndoError};
 
 /// Tick interval for the spinner animation while a turn is active.
 const TICK_INTERVAL: Duration = Duration::from_millis(120);
+
+/// T98: cap on the subtask result persisted/appended to the parent transcript
+/// (characters), mirroring the desktop T91 limit so a runaway child answer
+/// cannot bloat the parent conversation.
+const SUBTASK_RESULT_MAX_CHARS: usize = 100_000;
+
+/// T98: active foreground subtask child. The parent session stays displayed;
+/// child stream events are filtered out by session id, while permission
+/// prompts from this child are routed to the parent modal.
+struct ActiveSubtask {
+    /// Child session id created for the subtask.
+    child_session_id: Uuid,
+}
+
+/// T98: completion message for a real subtask child turn.
+struct SubtaskOutcome {
+    job_id: u64,
+    parent_id: Uuid,
+    child_id: Uuid,
+    call_id: String,
+    agent: String,
+    model_id: String,
+    prompt: String,
+    result: Result<TurnOutcome, AgentError>,
+}
 
 /// Results sent back from background turn / compaction tasks.
 enum Background {
@@ -68,6 +97,8 @@ enum Background {
     /// the displayed session, idleness and pending notices before starting an
     /// auto-resume turn.
     ShellCompleted { session_id: Uuid },
+    /// T98: a `subtask: true` custom command's child turn finished.
+    Subtask(Box<SubtaskOutcome>),
 }
 
 /// Event-loop host owning the runtime, the current runner/session and state.
@@ -82,6 +113,14 @@ pub(crate) struct Host {
     bg_rx: mpsc::UnboundedReceiver<Background>,
     job_seq: u64,
     active_job: Option<u64>,
+    /// T98: session's persisted primary agent (`None` = Build).
+    active_agent: Option<String>,
+    /// T98: runner executing the current turn/subtask. Differs from
+    /// [`Host::runner`] for per-invocation command overrides (agent/model/plan
+    /// or a subtask child) while the session's idle runner stays untouched.
+    turn_runner: Option<AgentRunner>,
+    /// T98: active foreground subtask child, if any.
+    subtask: Option<ActiveSubtask>,
     denied_at_turn_start: bool,
     quitting: bool,
     /// T90: background-shell completion listener task; aborted when the host
@@ -126,6 +165,110 @@ fn auto_resume_enabled(global_config: &Path) -> bool {
     true
 }
 
+/// T98: build the `/agent` picker + typed-command validation rows from the
+/// loaded runtime. Build is always first; loaded custom definitions (primary,
+/// subagent and all modes) follow in deterministic name order so command
+/// validation can distinguish "subagent-only" from "unknown".
+fn agent_choices(runtime: &Runtime) -> Vec<AgentChoice> {
+    let mut choices = vec![AgentChoice {
+        id: "build".to_owned(),
+        description: "Default coding agent".to_owned(),
+        model: runtime.model.id.clone(),
+        tools: "Full toolset".to_owned(),
+        primary: true,
+    }];
+    for custom in &runtime.custom_agents {
+        let description = custom.definition.description.trim();
+        choices.push(AgentChoice {
+            id: custom.definition.name.clone(),
+            description: if description.is_empty() {
+                "Custom agent".to_owned()
+            } else {
+                description.to_owned()
+            },
+            model: custom.model.id.clone(),
+            tools: custom.definition.tools.summary(),
+            primary: custom.is_primary_selectable(),
+        });
+    }
+    choices
+}
+
+/// T98: compact single-line subtask child-session title from the expanded
+/// prompt when the command has no description (mirrors the desktop rule).
+fn command_child_title(prompt: &str) -> String {
+    let collapsed = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return "Subtask command".to_owned();
+    }
+    let mut title: String = collapsed.chars().take(60).collect();
+    if collapsed.chars().count() > 60 {
+        title.push('…');
+    }
+    title
+}
+
+/// T98: cap a subtask result at [`SUBTASK_RESULT_MAX_CHARS`] characters.
+fn truncate_subtask_result(output: String) -> (String, bool) {
+    if output.chars().count() <= SUBTASK_RESULT_MAX_CHARS {
+        return (output, false);
+    }
+    let truncated: String = output.chars().take(SUBTASK_RESULT_MAX_CHARS).collect();
+    (format!("{truncated}\n… [truncated]"), true)
+}
+
+/// T98: one finished subtask outcome to append to the parent transcript.
+struct SubtaskRecord<'a> {
+    parent_id: Uuid,
+    call_id: &'a str,
+    child_id: Uuid,
+    agent: &'a str,
+    model_id: &'a str,
+    prompt: &'a str,
+    output: &'a str,
+    is_error: bool,
+    truncated: bool,
+}
+
+/// T98: append the subtask outcome to the parent transcript as a synthetic
+/// `subtask` tool call + tool result pair (never a main assistant model turn),
+/// mirroring the desktop T91 persistence. The next main turn sees the result
+/// as an ordinary tool result in context.
+fn persist_subtask_result(repository: &SqliteRepository, record: SubtaskRecord<'_>) {
+    let now = opencode_core::now_millis();
+    let arguments = serde_json::json!({
+        "agent": record.agent,
+        "model": record.model_id,
+        "session_id": record.child_id.to_string(),
+        "prompt": record.prompt,
+    });
+    let call = Message::new(
+        record.parent_id,
+        Role::Assistant,
+        vec![MessagePart::tool_call(record.call_id, "subtask", arguments)],
+        now,
+    );
+    let result = Message::new(
+        record.parent_id,
+        Role::Tool,
+        vec![MessagePart::tool_result(
+            record.call_id,
+            "subtask",
+            record.output,
+            record.is_error,
+            record.truncated,
+        )],
+        now.saturating_add(1),
+    );
+    if let Err(error) = repository.append_message(&call) {
+        tracing::warn!(%error, "failed to append subtask tool call to the parent transcript");
+        return;
+    }
+    if let Err(error) = repository.append_message(&result) {
+        tracing::warn!(%error, "failed to append subtask result to the parent transcript");
+    }
+}
+
 impl Host {
     /// Build the host and its first session. The event receiver is subscribed
     /// **before** `create_session` so the `SessionCreated` event is observed.
@@ -137,7 +280,8 @@ impl Host {
             .with_mode(session.mode)
             .with_model(runtime.model.id.clone())
             .with_catalog(runtime.loaded.catalog.models.clone())
-            .with_commands(collect_commands(&runtime.loaded.commands))
+            .with_commands(collect_tui_commands(&runtime.loaded.commands))
+            .with_agents(agent_choices(&runtime))
             .with_workspace_files(list_workspace_files(
                 &runtime.workspace_root,
                 MAX_WORKSPACE_FILES,
@@ -183,6 +327,9 @@ impl Host {
             bg_rx,
             job_seq: 0,
             active_job: None,
+            active_agent: None,
+            turn_runner: None,
+            subtask: None,
             denied_at_turn_start: false,
             quitting: false,
             shell_listener,
@@ -278,8 +425,16 @@ impl Host {
     async fn execute_effect(&mut self, effect: Effect) {
         match effect {
             Effect::SendPrompt(prompt) => self.start_turn(prompt),
+            Effect::SendCommand(invocation) => self.start_command_turn(invocation),
+            Effect::SetAgent(agent) => self.switch_agent(agent),
             Effect::CancelTurn => {
-                self.runner.cancel();
+                // T98: command/subtask turns run on their own runner; cancel
+                // whichever runner is actually active.
+                if let Some(runner) = &self.turn_runner {
+                    runner.cancel();
+                } else {
+                    self.runner.cancel();
+                }
             }
             Effect::Quit => {
                 self.quitting = true;
@@ -333,6 +488,7 @@ impl Host {
         self.active_job = Some(job_id);
         self.denied_at_turn_start = self.runtime.permission_tracker.is_denied();
         let runner = self.runner.clone();
+        self.turn_runner = Some(runner.clone());
         let sender = self.bg_tx.clone();
         tokio::spawn(async move {
             let result = runner.run_turn(&prompt).await;
@@ -351,6 +507,7 @@ impl Host {
         let job_id = self.job_seq;
         self.active_job = Some(job_id);
         let runner = self.runner.clone();
+        self.turn_runner = Some(runner.clone());
         let sender = self.bg_tx.clone();
         tokio::spawn(async move {
             let result = runner.compact_now().await;
@@ -384,6 +541,7 @@ impl Host {
         self.active_job = Some(job_id);
         self.denied_at_turn_start = self.runtime.permission_tracker.is_denied();
         let runner = self.runner.clone();
+        self.turn_runner = Some(runner.clone());
         let sender = self.bg_tx.clone();
         tokio::spawn(async move {
             let result = runner.run_background_resume_turn().await;
@@ -392,10 +550,9 @@ impl Host {
     }
 
     fn new_session(&mut self) {
-        if self.state.busy {
-            self.runner.cancel();
-        }
+        self.cancel_active_work();
         self.active_job = None;
+        self.active_agent = None;
         let mode = self.state.mode;
         let new_session = NewSession::new(
             self.runtime.workspace_key.clone(),
@@ -410,6 +567,7 @@ impl Host {
                 self.session_id = session.id;
                 self.state.begin_session(&session, &[]);
                 self.state.model_id = self.runtime.model.id.clone();
+                self.refresh_agent_choices();
             }
             Err(error) => self.state.push_notice(
                 NoticeKind::Error,
@@ -459,7 +617,7 @@ impl Host {
             }
         };
         if self.state.busy {
-            self.runner.cancel();
+            self.cancel_active_work();
         }
         self.active_job = None;
 
@@ -483,11 +641,46 @@ impl Host {
                 );
             }
         }
-        let runner = self.runtime.runner_for(&session);
+        // T98: restore the session's persisted primary agent sidecar
+        // (`session_agents`, same semantics as CLI `run --continue`). A deleted
+        // or renamed custom agent falls back to Build with a warning and clears
+        // the stale sidecar row.
+        let mut agent_warnings: Vec<String> = Vec::new();
+        let stored_agent = match self.runtime.repository.get_session_agent(session.id) {
+            Ok(agent) => agent,
+            Err(error) => {
+                agent_warnings.push(format!(
+                    "Could not read the session's agent selection ({error}); using the build agent"
+                ));
+                None
+            }
+        };
+        let active_agent = match stored_agent {
+            Some(name) if self.runtime.custom_primary_agent(&name).is_some() => Some(name),
+            Some(stale) => {
+                agent_warnings.push(format!(
+                    "Session was using agent `{stale}`, which is no longer loaded; using the build agent"
+                ));
+                if let Err(error) = self.runtime.repository.set_session_agent(session.id, None) {
+                    tracing::warn!(%error, "failed to clear the stale session agent");
+                }
+                None
+            }
+            None => None,
+        };
+        let runner = self
+            .runtime
+            .runner_for_agent(&session, active_agent.as_deref());
         self.runner = runner;
+        self.active_agent = active_agent.clone();
         self.session_id = session.id;
         self.state.begin_session(&session, &messages);
         self.state.model_id = self.runtime.model.id.clone();
+        self.state.set_active_agent(active_agent);
+        self.refresh_agent_choices();
+        for warning in agent_warnings {
+            self.state.push_notice(NoticeKind::Warning, warning);
+        }
     }
 
     async fn undo(&mut self) {
@@ -585,6 +778,7 @@ impl Host {
                 }
                 self.rebuild_runner();
                 self.state.set_model(&model_id);
+                self.refresh_agent_choices();
                 self.state
                     .push_notice(NoticeKind::Success, format!("Model switched to {model_id}"));
             }
@@ -618,7 +812,9 @@ impl Host {
     fn rebuild_runner(&mut self) {
         match self.runtime.repository.get_session(self.session_id) {
             Ok(Some(session)) => {
-                let runner = self.runtime.runner_for(&session);
+                let runner = self
+                    .runtime
+                    .runner_for_agent(&session, self.active_agent.as_deref());
                 if runner.mode() != self.state.mode {
                     runner.set_mode(self.state.mode);
                 }
@@ -635,16 +831,479 @@ impl Host {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // T98: primary-agent switching
+    // -----------------------------------------------------------------------
+
+    /// Cancel whichever turn/subtask is active and drop the per-turn runner
+    /// handles (used before creating or switching sessions).
+    fn cancel_active_work(&mut self) {
+        if self.state.busy {
+            if let Some(runner) = &self.turn_runner {
+                runner.cancel();
+            } else {
+                self.runner.cancel();
+            }
+        }
+        self.turn_runner = None;
+        self.subtask = None;
+    }
+
+    /// Rebuild the `/agent` rows from the runtime (Build's model follows a
+    /// `/model` switch; custom definitions are loaded at runtime build).
+    fn refresh_agent_choices(&mut self) {
+        self.state.set_agents(agent_choices(&self.runtime));
+    }
+
+    /// T98: apply a `/agent` selection: validate against loaded custom primary
+    /// agents, persist the `session_agents` sidecar, rebuild the idle session
+    /// runner and mirror the selection in state. Only allowed while idle; the
+    /// current turn is never interrupted. On any persistence failure the
+    /// previous selection is restored.
+    fn switch_agent(&mut self, requested: Option<String>) {
+        let previous = self.active_agent.clone();
+        if self.state.busy {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Cannot switch agents while a turn is running — press Esc to cancel first",
+            );
+            self.state.set_active_agent(previous);
+            return;
+        }
+        let normalized = match requested {
+            Some(name) => {
+                if self.runtime.custom_primary_agent(&name).is_some() {
+                    Some(name)
+                } else {
+                    self.state.push_notice(
+                        NoticeKind::Error,
+                        format!(
+                            "Agent `{name}` is not a loaded custom primary agent; keeping `{}`",
+                            previous.as_deref().unwrap_or("build")
+                        ),
+                    );
+                    self.state.set_active_agent(previous);
+                    return;
+                }
+            }
+            None => None,
+        };
+        if let Err(error) = self
+            .runtime
+            .repository
+            .set_session_agent(self.session_id, normalized.as_deref())
+        {
+            self.state.push_notice(
+                NoticeKind::Error,
+                format!("Could not save the agent selection: {error}"),
+            );
+            self.state.set_active_agent(previous);
+            return;
+        }
+        let session = match self.runtime.repository.get_session(self.session_id) {
+            Ok(Some(session)) => session,
+            Ok(None) => {
+                self.state.push_notice(
+                    NoticeKind::Error,
+                    "The current session no longer exists in the database",
+                );
+                self.state.set_active_agent(previous);
+                return;
+            }
+            Err(error) => {
+                self.state.push_notice(
+                    NoticeKind::Error,
+                    format!("Failed to reload the session: {error}"),
+                );
+                self.state.set_active_agent(previous);
+                return;
+            }
+        };
+        let runner = self
+            .runtime
+            .runner_for_agent(&session, normalized.as_deref());
+        if runner.mode() != self.state.mode {
+            runner.set_mode(self.state.mode);
+        }
+        self.runner = runner;
+        self.active_agent = normalized.clone();
+        self.state.set_active_agent(normalized.clone());
+        match normalized {
+            Some(agent) => {
+                let model = self.runtime.effective_model_for_agent(&agent).id;
+                self.state.push_notice(
+                    NoticeKind::Success,
+                    format!(
+                        "Agent switched to `{agent}` (model {model}) — applies to your next turn"
+                    ),
+                );
+            }
+            None => self.state.push_notice(
+                NoticeKind::Success,
+                "Switched to the default Build agent — applies to your next turn",
+            ),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // T98: typed custom commands — expansion, overrides and subtasks
+    // -----------------------------------------------------------------------
+
+    /// Reload the active session record (clean error notice on failure).
+    fn current_session_record(&mut self) -> Option<SessionRecord> {
+        match self.runtime.repository.get_session(self.session_id) {
+            Ok(Some(session)) => Some(session),
+            Ok(None) => {
+                self.state.push_notice(
+                    NoticeKind::Error,
+                    "The current session no longer exists in the database",
+                );
+                None
+            }
+            Err(error) => {
+                self.state.push_notice(
+                    NoticeKind::Error,
+                    format!("Failed to reload the session: {error}"),
+                );
+                None
+            }
+        }
+    }
+
+    /// T98: restore the composer (for editing) and report why a validated
+    /// custom command could not start its turn/subtask.
+    fn fail_command(&mut self, invocation: &CommandInvocation, message: &str) {
+        self.state.busy = false;
+        self.state.cancelling = false;
+        self.state.turn_finished_seen = true;
+        self.state.last_stop = Some(TurnStopReason::Error);
+        self.state.last_error = Some(message.to_owned());
+        self.state.push_notice(
+            NoticeKind::Error,
+            format!(
+                "Command `/{name}` was not run: {message}",
+                name = invocation.name
+            ),
+        );
+        self.state.composer.set_text(&invocation.draft);
+        self.state.refresh_completion_overlay();
+    }
+
+    /// T98: resolve a main-turn command `agent:` override against the runtime
+    /// (`None` = the session's active primary agent, `build`/`default` =
+    /// built-in Build, `plan` = read-only Plan for this turn, a custom primary
+    /// = its prompt/tools/permissions, subagent-only names rejected).
+    /// Returns `(agent_id, plan_mode)`.
+    fn resolve_command_main_agent(
+        &self,
+        invocation: &CommandInvocation,
+    ) -> Result<(Option<String>, bool), String> {
+        match invocation.agent.as_deref() {
+            None => Ok((self.active_agent.clone(), false)),
+            Some("build") | Some("default") => Ok((None, false)),
+            Some("plan") => Ok((None, true)),
+            Some("explore") | Some("general") => Err(format!(
+                "`{}` is a subagent-only agent and can only run with `subtask: true` — choose build, plan, or a custom primary agent for a main turn",
+                invocation.agent.as_deref().unwrap_or_default()
+            )),
+            Some(name) => {
+                if self.runtime.custom_primary_agent(name).is_some() {
+                    Ok((Some(name.to_owned()), false))
+                } else if self
+                    .runtime
+                    .custom_agents
+                    .iter()
+                    .any(|custom| custom.definition.name == name)
+                {
+                    Err(format!(
+                        "`{name}` is a subagent-only agent and can only run with `subtask: true` — choose build, plan, or a custom primary agent for a main turn"
+                    ))
+                } else {
+                    Err(format!(
+                        "agent `{name}` is not loaded — choose build, plan, a loaded custom agent, or explore/general with `subtask: true`"
+                    ))
+                }
+            }
+        }
+    }
+
+    /// T98: start the main turn for a validated typed custom command with
+    /// per-invocation agent/model/plan overrides. The session's persisted
+    /// agent, mode, model, sidecar and idle runner are never changed; the
+    /// overridden runner is used only for this turn's task.
+    fn start_command_turn(&mut self, invocation: CommandInvocation) {
+        // The key handler already set `state.busy` for this submission; only a
+        // genuinely active background job means an embedder sent an overlapping
+        // command effect.
+        if self.active_job.is_some() {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Cannot start a command while a turn is running — press Esc to cancel first",
+            );
+            self.state.composer.set_text(&invocation.draft);
+            return;
+        }
+        if invocation.subtask {
+            self.start_subtask(invocation);
+            return;
+        }
+        let Some(session) = self.current_session_record() else {
+            self.fail_command(&invocation, "the current session could not be loaded");
+            return;
+        };
+        let (agent_id, plan_mode) = match self.resolve_command_main_agent(&invocation) {
+            Ok(resolved) => resolved,
+            Err(message) => {
+                self.fail_command(&invocation, &message);
+                return;
+            }
+        };
+        let turn_mode = if plan_mode {
+            AgentMode::Plan
+        } else {
+            self.state.mode
+        };
+        let mut effective_session = session;
+        effective_session.mode = turn_mode;
+        let runner = match self.runtime.runner_for_command(
+            &effective_session,
+            agent_id.as_deref(),
+            invocation.model.as_deref(),
+        ) {
+            Ok(runner) => runner,
+            Err(error) => {
+                self.fail_command(&invocation, &error);
+                return;
+            }
+        };
+        self.runtime
+            .snapshot_history
+            .invalidate_redo(&self.runtime.snapshot_manager, self.session_id);
+        let mut parts: Vec<String> = Vec::new();
+        if plan_mode {
+            parts.push("agent: plan (read-only Plan mode)".to_owned());
+        } else if let Some(agent) = invocation.agent.as_deref() {
+            let label = if agent == "default" { "build" } else { agent };
+            parts.push(format!("agent: {label}"));
+        }
+        if let Some(model) = invocation.model.as_deref() {
+            parts.push(format!("model: {model}"));
+        }
+        self.state.busy = true;
+        self.state.cancelling = false;
+        self.state.last_error = None;
+        self.state.last_stop = None;
+        self.state.turn_finished_seen = false;
+        self.state.follow_latest = true;
+        self.state.scroll_back = 0;
+        self.state.selected_tool = None;
+        self.state.overlay = Overlay::None;
+        self.state.stream_assistant = None;
+        self.state.stream_reasoning = None;
+        self.state.transcript.push(TranscriptEntry::User {
+            text: invocation.prompt.clone(),
+        });
+        if !parts.is_empty() {
+            self.state.push_notice(
+                NoticeKind::Info,
+                format!(
+                    "Running `/{name}` with {summary} — this turn only; session defaults unchanged",
+                    name = invocation.name,
+                    summary = parts.join(" · ")
+                ),
+            );
+        }
+        self.job_seq = self.job_seq.wrapping_add(1);
+        let job_id = self.job_seq;
+        self.active_job = Some(job_id);
+        self.denied_at_turn_start = self.runtime.permission_tracker.is_denied();
+        self.turn_runner = Some(runner.clone());
+        let sender = self.bg_tx.clone();
+        let prompt = invocation.prompt.clone();
+        tokio::spawn(async move {
+            let result = runner.run_turn(&prompt).await;
+            let _ = sender.send(Background::Turn { job_id, result });
+        });
+    }
+
+    /// T98: resolve the child role for a `subtask: true` command (`None` = the
+    /// session's active agent, `build`/`default`/`explore`/`general` built-ins,
+    /// any loaded custom agent; `plan` is rejected).
+    fn resolve_command_subtask_agent(
+        &self,
+        invocation: &CommandInvocation,
+    ) -> Result<String, String> {
+        match invocation.agent.as_deref() {
+            None => Ok(self
+                .active_agent
+                .clone()
+                .unwrap_or_else(|| "build".to_owned())),
+            Some("build") | Some("default") => Ok("build".to_owned()),
+            Some("plan") => Err(
+                "`plan` cannot run as a subtask — use `explore` (read-only), `general`, `build`, or a custom agent, or turn off subtask".to_owned(),
+            ),
+            Some(name) if name == "explore" || name == "general" => Ok(name.to_owned()),
+            Some(name) => {
+                if self
+                    .runtime
+                    .custom_agents
+                    .iter()
+                    .any(|custom| custom.definition.name == name)
+                {
+                    Ok(name.to_owned())
+                } else {
+                    Err(format!(
+                        "agent `{name}` is not loaded — choose build, explore, general, or a loaded custom agent for a subtask"
+                    ))
+                }
+            }
+        }
+    }
+
+    /// T98: run a `subtask: true` command as a real child task. A fresh child
+    /// session (parent id, child title, resolved mode/model) runs the expanded
+    /// prompt with the chosen agent/model and its prompt/tools/permissions;
+    /// no parent main-model turn runs. When the child finishes its result is
+    /// persisted/appended to the parent as a `subtask` tool call/result pair.
+    fn start_subtask(&mut self, invocation: CommandInvocation) {
+        let Some(session) = self.current_session_record() else {
+            self.fail_command(&invocation, "the current session could not be loaded");
+            return;
+        };
+        let parent_id = session.id;
+        let role = match self.resolve_command_subtask_agent(&invocation) {
+            Ok(role) => role,
+            Err(message) => {
+                self.fail_command(&invocation, &message);
+                return;
+            }
+        };
+        let (child_model_id, child_mode) = match self
+            .runtime
+            .command_subtask_target_for_model(&role, invocation.model.as_deref())
+        {
+            Ok(target) => target,
+            Err(error) => {
+                self.fail_command(&invocation, &error);
+                return;
+            }
+        };
+        let title = if invocation.title.trim().is_empty() {
+            command_child_title(&invocation.prompt)
+        } else {
+            invocation.title.clone()
+        };
+        let child_new = NewSession::new(self.runtime.workspace_key.clone(), child_model_id.clone())
+            .with_parent_id(parent_id)
+            .with_mode(child_mode)
+            .with_title(title);
+        let child = match self.runtime.repository.create_session(&child_new) {
+            Ok(child) => child,
+            Err(error) => {
+                self.fail_command(
+                    &invocation,
+                    &format!("failed to create the subtask session: {error}"),
+                );
+                return;
+            }
+        };
+        // A custom primary child keeps its selection if the child is opened
+        // later; explore/general/build are implicit (desktop T91 semantics).
+        if self.runtime.custom_primary_agent(&role).is_some() {
+            if let Err(error) = self
+                .runtime
+                .repository
+                .set_session_agent(child.id, Some(&role))
+            {
+                tracing::warn!(%error, "failed to persist the subtask child agent");
+            }
+        }
+        let runner = match self.runtime.command_subtask_runner_for_model(
+            &child,
+            &role,
+            invocation.model.as_deref(),
+        ) {
+            Ok(runner) => runner,
+            Err(error) => {
+                let _ = self.runtime.repository.delete_session(child.id);
+                self.fail_command(&invocation, &error);
+                return;
+            }
+        };
+        let child_id = child.id;
+        let call_id = format!("subtask-{child_id}");
+        let prompt = invocation.prompt.clone();
+        let agent = role.clone();
+        let model_id = child_model_id.clone();
+        let arguments = serde_json::json!({
+            "agent": agent,
+            "model": model_id,
+            "session_id": child_id.to_string(),
+            "prompt": prompt,
+        });
+        self.runtime
+            .snapshot_history
+            .invalidate_redo(&self.runtime.snapshot_manager, parent_id);
+        self.job_seq = self.job_seq.wrapping_add(1);
+        let job_id = self.job_seq;
+        self.active_job = Some(job_id);
+        self.denied_at_turn_start = self.runtime.permission_tracker.is_denied();
+        self.turn_runner = Some(runner.clone());
+        self.subtask = Some(ActiveSubtask {
+            child_session_id: child_id,
+        });
+        self.state.transcript.push(TranscriptEntry::User {
+            text: prompt.clone(),
+        });
+        self.state.begin_subtask(&call_id, arguments);
+        self.state.push_notice(
+            NoticeKind::Info,
+            format!(
+                "Running `/{name}` as a subtask child (agent: {agent} · model: {model_id}) — the parent conversation is unchanged until it finishes",
+                name = invocation.name
+            ),
+        );
+        let sender = self.bg_tx.clone();
+        let prompt_for_child = prompt.clone();
+        let agent_for_child = agent.clone();
+        let model_for_child = model_id.clone();
+        let call_for_child = call_id.clone();
+        tokio::spawn(async move {
+            let result = runner.run_turn(&prompt_for_child).await;
+            let _ = sender.send(Background::Subtask(Box::new(SubtaskOutcome {
+                job_id,
+                parent_id,
+                child_id,
+                call_id: call_for_child,
+                agent: agent_for_child,
+                model_id: model_for_child,
+                prompt: prompt_for_child,
+                result,
+            })));
+        });
+    }
+
     fn handle_agent_event(&mut self, event: AgentEvent) {
         // A permission prompt from an abandoned session must never open a modal
-        // on the new session; deny it so the old turn can wind down.
+        // on the new session; deny it so the old turn can wind down. T98: a
+        // prompt from the active subtask child is presented on the parent's
+        // modal (the child session id differs from the displayed session).
         if let AgentEvent::PermissionRequested { request } = &event {
-            if self.state.session_id != Some(request.session_id) {
+            let is_parent = self.state.session_id == Some(request.session_id);
+            let is_subtask_child = self
+                .subtask
+                .as_ref()
+                .is_some_and(|subtask| subtask.child_session_id == request.session_id);
+            if !is_parent && !is_subtask_child {
                 let engine = self.runtime.permission_engine.clone();
                 let request_id = request.id;
                 tokio::spawn(async move {
                     let _ = engine.respond(request_id, PermissionDecision::Deny).await;
                 });
+                return;
+            }
+            if is_subtask_child {
+                self.state.present_permission(request.clone());
                 return;
             }
         }
@@ -688,6 +1347,8 @@ impl Host {
                     return;
                 }
                 self.active_job = None;
+                self.turn_runner = None;
+                self.subtask = None;
                 // `TurnFinished` is published before `run_turn` returns; pull
                 // any events still queued so the reducer sees them first.
                 self.drain_events();
@@ -720,6 +1381,7 @@ impl Host {
                     return;
                 }
                 self.active_job = None;
+                self.turn_runner = None;
                 let mark = self.state.transcript.len();
                 self.drain_events();
                 self.state.busy = false;
@@ -748,6 +1410,79 @@ impl Host {
                     self.rebuild_runner();
                 }
             }
+            Background::Subtask(outcome) => {
+                let SubtaskOutcome {
+                    job_id,
+                    parent_id,
+                    child_id,
+                    call_id,
+                    agent,
+                    model_id,
+                    prompt,
+                    result,
+                } = *outcome;
+                if self.active_job != Some(job_id) {
+                    return;
+                }
+                self.active_job = None;
+                self.turn_runner = None;
+                self.subtask = None;
+                // Pull any queued events first: this clears a child permission
+                // modal that was resolved as the turn wound down and lets the
+                // parent session events settle before the card completes.
+                self.drain_events();
+                let (output, is_error, stop) = match result {
+                    Ok(outcome) => match outcome.reason {
+                        TurnStopReason::Completed => match outcome.final_text {
+                            Some(text) if !text.trim().is_empty() => {
+                                (text, false, TurnStopReason::Completed)
+                            }
+                            _ => (
+                                "The subtask finished without a final answer.".to_owned(),
+                                true,
+                                TurnStopReason::Error,
+                            ),
+                        },
+                        TurnStopReason::Cancelled => (
+                            "The subtask was cancelled.".to_owned(),
+                            true,
+                            TurnStopReason::Cancelled,
+                        ),
+                        TurnStopReason::MaxSteps => (
+                            "The subtask did not finish within its step budget.".to_owned(),
+                            true,
+                            TurnStopReason::MaxSteps,
+                        ),
+                        TurnStopReason::Error => (
+                            "The subtask ended with an error.".to_owned(),
+                            true,
+                            TurnStopReason::Error,
+                        ),
+                    },
+                    Err(error) => (
+                        format!("The subtask failed: {error}"),
+                        true,
+                        TurnStopReason::Error,
+                    ),
+                };
+                let (output, truncated) = truncate_subtask_result(output);
+                persist_subtask_result(
+                    &self.runtime.repository,
+                    SubtaskRecord {
+                        parent_id,
+                        call_id: &call_id,
+                        child_id,
+                        agent: &agent,
+                        model_id: &model_id,
+                        prompt: &prompt,
+                        output: &output,
+                        is_error,
+                        truncated,
+                    },
+                );
+                self.state
+                    .finish_subtask(&call_id, &output, is_error, truncated, stop);
+            }
         }
     }
 }
@@ -771,6 +1506,7 @@ pub(crate) fn report_mcp_outcomes(runtime: &Runtime) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
@@ -782,7 +1518,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use crate::tui::state::TranscriptEntry;
+    use crate::tui::state::{ToolStatus, TranscriptEntry};
 
     fn sse(event: &str, data: Value) -> String {
         format!("event: {event}\ndata: {data}\n\n")
@@ -852,23 +1588,33 @@ mod tests {
     struct MockAnthropic {
         base_url: String,
         requests: Arc<Mutex<Vec<String>>>,
+        /// T98: scripted non-title responses consumed in order; empty falls
+        /// back to a plain "TUI auto response" text turn.
+        responses: Arc<Mutex<VecDeque<String>>>,
         task: tokio::task::JoinHandle<()>,
     }
 
     impl MockAnthropic {
         async fn start() -> Self {
+            Self::start_scripted(Vec::new()).await
+        }
+
+        async fn start_scripted(responses: Vec<String>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind mock provider");
             let address = listener.local_addr().expect("mock provider address");
             let requests = Arc::new(Mutex::new(Vec::new()));
+            let responses = Arc::new(Mutex::new(VecDeque::from(responses)));
             let recorded = Arc::clone(&requests);
+            let scripted = Arc::clone(&responses);
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((mut stream, _)) = listener.accept().await else {
                         break;
                     };
                     let recorded = Arc::clone(&recorded);
+                    let scripted = Arc::clone(&scripted);
                     tokio::spawn(async move {
                         let mut buffer: Vec<u8> = Vec::new();
                         let mut scratch = [0u8; 4096];
@@ -919,7 +1665,11 @@ mod tests {
                         let payload = if body.contains("You create short titles") {
                             text_sse("Mock TUI title")
                         } else {
-                            text_sse("TUI auto response")
+                            scripted
+                                .lock()
+                                .ok()
+                                .and_then(|mut queue| queue.pop_front())
+                                .unwrap_or_else(|| text_sse("TUI auto response"))
                         };
                         let head = format!(
                             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
@@ -935,8 +1685,17 @@ mod tests {
             Self {
                 base_url: format!("http://{address}"),
                 requests,
+                responses,
                 task,
             }
+        }
+
+        /// Queue one scripted non-title SSE response (T98).
+        fn queue(&self, response: String) {
+            self.responses
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push_back(response);
         }
 
         fn turn_requests(&self) -> Vec<String> {
@@ -987,7 +1746,14 @@ mod tests {
                      context_window = 200000\n\
                      max_output = 16384\n\
                      input_cost_per_mtok = 1.0\n\
-                     output_cost_per_mtok = 2.0\n"
+                     output_cost_per_mtok = 2.0\n\n\
+                     [[models]]\n\
+                     id = \"test-cheap\"\n\
+                     provider = \"anthropic\"\n\
+                     context_window = 100000\n\
+                     max_output = 8192\n\
+                     input_cost_per_mtok = 0.5\n\
+                     output_cost_per_mtok = 1.0\n"
                 ),
             )
             .expect("write models.toml");
@@ -1016,6 +1782,50 @@ mod tests {
             }
         }
 
+        /// Write one project custom agent (`<workspace>/.opencode/agents`).
+        fn write_project_agent(&self, name: &str, content: &str) {
+            let directory = self.workspace.join(".opencode").join("agents");
+            std::fs::create_dir_all(&directory).expect("create agents dir");
+            std::fs::write(directory.join(format!("{name}.md")), content)
+                .expect("write project agent");
+        }
+
+        /// Write one project custom command (`<workspace>/.opencode/commands`).
+        fn write_command(&self, name: &str, content: &str) {
+            let directory = self.workspace.join(".opencode").join("commands");
+            std::fs::create_dir_all(&directory).expect("create commands dir");
+            std::fs::write(directory.join(format!("{name}.md")), content)
+                .expect("write project command");
+        }
+
+        /// Write the global config (permissions, auto_resume, ...).
+        fn write_global_config(&self, content: &str) {
+            let path = &self.paths.global_config;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create global config dir");
+            }
+            std::fs::write(path, content).expect("write global config");
+        }
+
+        fn write_workspace_file(&self, relative: &str, content: &str) {
+            let path = self.workspace.join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create workspace file parent");
+            }
+            std::fs::write(path, content).expect("write workspace file");
+        }
+
+        fn read_workspace_file(&self, relative: &str) -> String {
+            std::fs::read_to_string(self.workspace.join(relative)).expect("read workspace file")
+        }
+
+        fn agent_path(&self, name: &str) -> PathBuf {
+            self.workspace
+                .join(".opencode")
+                .join("agents")
+                .join(format!("{name}.md"))
+        }
+
         fn options(&self) -> TuiOptions {
             TuiOptions::new(&self.workspace)
                 .with_mode(AgentMode::Build)
@@ -1029,6 +1839,237 @@ mod tests {
             .await
             .expect("build TUI runtime");
         Host::new(runtime, fixture.options()).expect("build TUI host")
+    }
+
+    // --- T98 test helpers --------------------------------------------------
+
+    /// One Anthropic SSE turn that calls a tool (input streamed as one JSON
+    /// delta, exactly like the recorded cassettes).
+    fn tool_use_sse(call_id: &str, name: &str, input: &Value) -> String {
+        [
+            sse(
+                "message_start",
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_tui_tool_test",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "test-model",
+                        "content": [],
+                        "stop_reason": null,
+                        "stop_sequence": null,
+                        "usage": {
+                            "input_tokens": 20,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 0,
+                            "output_tokens": 1
+                        }
+                    }
+                }),
+            ),
+            sse(
+                "content_block_start",
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": call_id,
+                        "name": name,
+                        "input": {}
+                    }
+                }),
+            ),
+            sse(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": input.to_string()
+                    }
+                }),
+            ),
+            sse(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": 0}),
+            ),
+            sse(
+                "message_delta",
+                json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+                    "usage": {"output_tokens": 9}
+                }),
+            ),
+            sse("message_stop", json!({"type": "message_stop"})),
+        ]
+        .concat()
+    }
+
+    fn request_json(body: &str) -> Value {
+        serde_json::from_str(body).expect("provider request body is JSON")
+    }
+
+    fn system_text(body: &Value) -> String {
+        match &body["system"] {
+            Value::String(text) => text.clone(),
+            Value::Array(blocks) => blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        }
+    }
+
+    fn tool_names(body: &Value) -> Vec<String> {
+        let mut names: Vec<String> = body["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .map(|tool| {
+                tool["name"]
+                    .as_str()
+                    .expect("tool definition name")
+                    .to_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn first_user_text(body: &Value) -> String {
+        let Some(messages) = body["messages"].as_array() else {
+            return String::new();
+        };
+        for message in messages {
+            if message["role"].as_str() != Some("user") {
+                continue;
+            }
+            match &message["content"] {
+                Value::String(text) => return text.clone(),
+                Value::Array(blocks) => {
+                    let texts: Vec<String> = blocks
+                        .iter()
+                        .filter_map(|block| block["text"].as_str().map(str::to_owned))
+                        .collect();
+                    if !texts.is_empty() {
+                        return texts.join("\n");
+                    }
+                }
+                _ => {}
+            }
+        }
+        String::new()
+    }
+
+    /// The most recent user prompt in an Anthropic request body (later turns
+    /// include the prior conversation history as earlier user messages).
+    fn last_user_text(body: &Value) -> String {
+        let Some(messages) = body["messages"].as_array() else {
+            return String::new();
+        };
+        for message in messages.iter().rev() {
+            if message["role"].as_str() != Some("user") {
+                continue;
+            }
+            match &message["content"] {
+                Value::String(text) => return text.clone(),
+                Value::Array(blocks) => {
+                    let texts: Vec<String> = blocks
+                        .iter()
+                        .filter_map(|block| block["text"].as_str().map(str::to_owned))
+                        .collect();
+                    if !texts.is_empty() {
+                        return texts.join("\n");
+                    }
+                }
+                _ => {}
+            }
+        }
+        String::new()
+    }
+
+    fn request_model(body: &Value) -> &str {
+        body["model"].as_str().unwrap_or("")
+    }
+
+    fn type_into(state: &mut AppState, text: &str) {
+        let now = Instant::now();
+        for ch in text.chars() {
+            state.handle_key(
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char(ch),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+                now,
+            );
+        }
+    }
+
+    fn press_key(state: &mut AppState, code: crossterm::event::KeyCode) -> Vec<Effect> {
+        state.handle_key(
+            crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE),
+            Instant::now(),
+        )
+    }
+
+    /// Type a composer draft and press Enter, executing returned effects.
+    async fn submit_draft(host: &mut Host, text: &str) {
+        type_into(&mut host.state, text);
+        let effects = press_key(&mut host.state, crossterm::event::KeyCode::Enter);
+        for effect in effects {
+            host.execute_effect(effect).await;
+        }
+    }
+
+    /// Wait for the active turn to finish and fold its result into the host.
+    async fn next_turn(host: &mut Host) -> TurnOutcome {
+        let message = tokio::time::timeout(Duration::from_secs(20), host.bg_rx.recv())
+            .await
+            .expect("turn completes")
+            .expect("background message");
+        match message {
+            Background::Turn { job_id, result } => {
+                let outcome = match result {
+                    Ok(outcome) => outcome,
+                    Err(error) => panic!("turn failed: {error}"),
+                };
+                host.handle_background(Background::Turn {
+                    job_id,
+                    result: Ok(outcome.clone()),
+                })
+                .await;
+                outcome
+            }
+            Background::Subtask(_) => panic!("expected a turn result, got a subtask"),
+            Background::Compact { .. } => panic!("expected a turn result, got compaction"),
+            Background::ShellCompleted { .. } => panic!("expected a turn result, got shell wakeup"),
+        }
+    }
+
+    /// Wait for the active subtask child to finish, persist its result and
+    /// return the child session id.
+    async fn next_subtask(host: &mut Host) -> Uuid {
+        let message = tokio::time::timeout(Duration::from_secs(20), host.bg_rx.recv())
+            .await
+            .expect("subtask completes")
+            .expect("background message");
+        match message {
+            Background::Subtask(outcome) => {
+                let child_id = outcome.child_id;
+                host.handle_background(Background::Subtask(outcome)).await;
+                child_id
+            }
+            Background::Turn { .. } => panic!("expected a subtask result, got a turn"),
+            Background::Compact { .. } => panic!("expected a subtask result, got compaction"),
+            Background::ShellCompleted { .. } => {
+                panic!("expected a subtask result, got shell wakeup")
+            }
+        }
     }
 
     fn finish_shell(host: &Host, output: &str, claim_first: bool) -> Arc<ShellEntry> {
@@ -1218,6 +2259,950 @@ mod tests {
         BackgroundShells::global()
             .shutdown_session(session_id, Duration::from_millis(200))
             .await;
+        drop(host);
+        provider.shutdown();
+    }
+
+    // -----------------------------------------------------------------------
+    // T98: primary agents + typed custom commands (host-level, loopback SSE)
+    // -----------------------------------------------------------------------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_agent_switch_applies_prompt_model_tools_temperature_permission_and_persists_sidecar(
+    ) {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config(
+            "[permissions]\nread = \"allow\"\nedit = \"allow\"\nbash = \"allow\"\n",
+        );
+        fixture.write_workspace_file("greeting.txt", "hello\n");
+        fixture.write_project_agent(
+            "coach",
+            "---\ndescription: Coach\nmode: primary\nmodel: test-cheap\ntools: read, edit\ntemperature: 0.3\npermission:\n  edit: deny\n---\nCOACH PROMPT BODY MARKER\n",
+        );
+        fixture.write_project_agent(
+            "reviewer",
+            "---\ndescription: Reviewer\nmode: subagent\n---\nREVIEWER BODY\n",
+        );
+        let mut host = test_host(&fixture).await;
+        let session_id = host.session_id;
+
+        // The picker/validation rows: Build first, custom agents in name order.
+        assert_eq!(host.state.active_agent, None);
+        assert_eq!(host.state.active_agent_label(), "build");
+        let coach = host
+            .state
+            .agents
+            .iter()
+            .find(|agent| agent.id == "coach")
+            .expect("coach row");
+        assert!(coach.primary);
+        assert_eq!(coach.description, "Coach");
+        assert_eq!(coach.model, "test-cheap");
+        assert_eq!(coach.tools, "Only: read, edit");
+        let reviewer = host
+            .state
+            .agents
+            .iter()
+            .find(|agent| agent.id == "reviewer")
+            .expect("reviewer row");
+        assert!(!reviewer.primary, "subagent-only agents are not pickable");
+        assert_eq!(host.state.primary_agent_indices().len(), 2, "build + coach");
+
+        // 1) `/agent coach` selects + persists the custom primary for next turns.
+        submit_draft(&mut host, "/agent coach").await;
+        assert_eq!(host.state.active_agent.as_deref(), Some("coach"));
+        assert_eq!(host.active_agent.as_deref(), Some("coach"));
+        assert_eq!(
+            host.runtime
+                .repository
+                .get_session_agent(session_id)
+                .expect("read sidecar"),
+            Some("coach".to_owned()),
+            "the selection is persisted in the session_agents sidecar"
+        );
+        assert!(host.state.composer.is_empty());
+        assert!(host.state.transcript.iter().any(|entry| matches!(
+            entry,
+            TranscriptEntry::Notice {
+                kind: NoticeKind::Success,
+                text
+            } if text.contains("Agent switched to `coach`")
+        )));
+
+        // 2) The next turn runs with the coach prompt/tools/temperature/model
+        //    and its T85 permission map (edit deny) — the scripted edit tool
+        //    call is denied without a permission prompt.
+        provider.queue(tool_use_sse(
+            "toolu_coach_edit",
+            "edit",
+            &json!({
+                "path": "greeting.txt",
+                "old_string": "hello",
+                "new_string": "changed"
+            }),
+        ));
+        provider.queue(text_sse("COACH_EDIT_BLOCKED"));
+        submit_draft(&mut host, "please edit the greeting").await;
+        assert!(host.state.busy, "the coach turn is running");
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(outcome.steps, 2, "edit step + final reply step");
+        assert!(!host.state.busy);
+
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 2);
+        let first = request_json(&requests[0]);
+        assert_eq!(
+            request_model(&first),
+            "test-cheap",
+            "the custom primary's resolved model override is used"
+        );
+        assert!(
+            system_text(&first).contains("COACH PROMPT BODY MARKER"),
+            "the custom primary prompt body is applied"
+        );
+        assert_eq!(
+            tool_names(&first),
+            vec!["edit".to_owned(), "read".to_owned()],
+            "the agent allowlist removes every other tool"
+        );
+        let temperature = first["temperature"].as_f64().expect("temperature sent");
+        assert!(
+            (temperature - 0.3).abs() < 1e-6,
+            "agent temperature applied: {temperature}"
+        );
+        assert_eq!(first_user_text(&first), "please edit the greeting");
+        // T85 permission map: the projected agent `edit: deny` won over the
+        // base global `edit = allow`, blocking the tool without a modal.
+        assert!(
+            host.state.pending_permission.is_none(),
+            "agent deny must not open a permission prompt"
+        );
+        let edit_card = host
+            .state
+            .transcript
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                TranscriptEntry::Tool(card) if card.name == "edit" => Some(card.clone()),
+                _ => None,
+            })
+            .expect("edit tool card");
+        assert_eq!(edit_card.status, ToolStatus::Error);
+        assert!(
+            edit_card.output.contains("permission denied"),
+            "agent permission map denies the edit: {}",
+            edit_card.output
+        );
+        assert_eq!(
+            fixture.read_workspace_file("greeting.txt"),
+            "hello\n",
+            "the denied edit must not change the workspace"
+        );
+        let second = request_json(&requests[1]);
+        assert_eq!(request_model(&second), "test-cheap");
+        assert!(
+            second.to_string().contains("permission denied"),
+            "the denied tool result is sent back to the model"
+        );
+
+        // 3) `/agent build` clears the sidecar and restores the Build runner.
+        submit_draft(&mut host, "/agent build").await;
+        assert_eq!(host.state.active_agent, None);
+        assert_eq!(host.active_agent, None);
+        assert_eq!(
+            host.runtime
+                .repository
+                .get_session_agent(session_id)
+                .expect("read sidecar"),
+            None
+        );
+        provider.queue(text_sse("BUILD_REPLY"));
+        submit_draft(&mut host, "hello build").await;
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(outcome.final_text.as_deref(), Some("BUILD_REPLY"));
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 3);
+        let build = request_json(&requests[2]);
+        assert_eq!(request_model(&build), "test-model");
+        assert!(
+            !system_text(&build).contains("COACH PROMPT BODY MARKER"),
+            "Build uses the default prompt, not the custom body"
+        );
+        let build_tools = tool_names(&build);
+        for expected in ["bash", "edit", "read", "subagent", "write"] {
+            assert!(
+                build_tools.contains(&expected.to_owned()),
+                "Build advertises `{expected}` again: {build_tools:?}"
+            );
+        }
+
+        // 4) Session switch: `/new` resets to Build; loading the old session
+        //    restores its persisted primary agent and runner.
+        submit_draft(&mut host, "/agent coach").await;
+        assert_eq!(host.active_agent.as_deref(), Some("coach"));
+        host.new_session();
+        assert_eq!(host.state.active_agent, None, "/new resets to Build");
+        assert_eq!(host.active_agent, None);
+        let new_session_id = host.session_id;
+        assert_ne!(new_session_id, session_id);
+        host.load_session(session_id).await;
+        assert_eq!(host.session_id, session_id);
+        assert_eq!(host.state.active_agent.as_deref(), Some("coach"));
+        assert_eq!(host.active_agent.as_deref(), Some("coach"));
+        assert_eq!(host.state.active_agent_label(), "coach");
+        provider.queue(text_sse("RESTORED_COACH_REPLY"));
+        submit_draft(&mut host, "restored turn").await;
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(outcome.final_text.as_deref(), Some("RESTORED_COACH_REPLY"));
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 4);
+        let restored = request_json(&requests[3]);
+        assert_eq!(request_model(&restored), "test-cheap");
+        assert!(system_text(&restored).contains("COACH PROMPT BODY MARKER"));
+
+        // 5) Restart after deleting the agent: loading the session warns,
+        //    falls back to Build and clears the stale sidecar row.
+        drop(host);
+        std::fs::remove_file(fixture.agent_path("coach")).expect("remove coach agent");
+        let mut restarted = test_host(&fixture).await;
+        restarted.load_session(session_id).await;
+        assert_eq!(restarted.active_agent, None);
+        assert_eq!(restarted.state.active_agent, None);
+        assert_eq!(
+            restarted
+                .runtime
+                .repository
+                .get_session_agent(session_id)
+                .expect("read sidecar"),
+            None,
+            "the stale sidecar row is cleared"
+        );
+        assert!(
+            restarted.state.transcript.iter().any(|entry| matches!(
+                entry,
+                TranscriptEntry::Notice {
+                    kind: NoticeKind::Warning,
+                    text
+                } if text.contains("no longer loaded") && text.contains("coach")
+            )),
+            "stale agent fallback warning: {:?}",
+            restarted.state.transcript
+        );
+        provider.queue(text_sse("STALE_BUILD_REPLY"));
+        submit_draft(&mut restarted, "after removal").await;
+        let outcome = next_turn(&mut restarted).await;
+        assert_eq!(outcome.final_text.as_deref(), Some("STALE_BUILD_REPLY"));
+        let requests = provider.turn_requests();
+        let fallback = request_json(requests.last().expect("fallback request"));
+        assert_eq!(request_model(&fallback), "test-model");
+        assert!(!system_text(&fallback).contains("COACH PROMPT BODY MARKER"));
+        drop(restarted);
+        provider.shutdown();
+    }
+
+    /// Run one typed custom command turn against the mock provider and return
+    /// the outcome plus the request body for this command's single model step.
+    async fn command_turn(
+        host: &mut Host,
+        provider: &MockAnthropic,
+        draft: &str,
+        reply: &str,
+    ) -> (TurnOutcome, Value) {
+        let before = provider.turn_requests().len();
+        provider.queue(text_sse(reply));
+        submit_draft(host, draft).await;
+        assert!(
+            host.state.busy,
+            "typed command `{draft}` should start a turn"
+        );
+        let outcome = next_turn(host).await;
+        let requests = provider.turn_requests();
+        assert_eq!(
+            requests.len(),
+            before + 1,
+            "typed command `{draft}` must make exactly one provider request"
+        );
+        (outcome, request_json(&requests[before]))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_typed_custom_commands_expand_and_apply_agent_model_plan_overrides() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config(
+            "[permissions]\nread = \"allow\"\nedit = \"allow\"\nbash = \"allow\"\n",
+        );
+        fixture.write_workspace_file("greeting.txt", "hello\n");
+        fixture.write_project_agent(
+            "coach",
+            "---\ndescription: Coach\nmode: primary\nmodel: test-cheap\ntools: read, edit\ntemperature: 0.3\npermission:\n  edit: deny\n---\nCOACH PROMPT BODY MARKER\n",
+        );
+        fixture.write_project_agent(
+            "reviewer",
+            "---\ndescription: Reviewer\nmode: subagent\n---\nREVIEWER BODY\n",
+        );
+        fixture.write_command(
+            "review2",
+            "---\ndescription: Review with checklist\nargument-hint: <focus>\nagent: coach\n---\nReview this carefully: $ARGUMENTS\n",
+        );
+        fixture.write_command(
+            "compare",
+            "---\ndescription: Compare two things\nagent: build\n---\nCompare $1 with $2\n",
+        );
+        fixture.write_command(
+            "standup",
+            "---\ndescription: Standup summary\n---\nSummarize today.\n",
+        );
+        fixture.write_command(
+            "cheap",
+            "---\ndescription: Cheap model run\nmodel: test-cheap\n---\nRun cheap: $ARGUMENTS\n",
+        );
+        fixture.write_command(
+            "cmodel",
+            "---\ndescription: Coach on session model\nagent: coach\nmodel: test-model\n---\nOverride: $ARGUMENTS\n",
+        );
+        fixture.write_command(
+            "plan-review",
+            "---\ndescription: Plan review\nagent: plan\n---\nPlan this: $ARGUMENTS\n",
+        );
+        fixture.write_command(
+            "bad-model",
+            "---\ndescription: Bad model\nmodel: ghost-model\n---\nNope\n",
+        );
+        fixture.write_command(
+            "bad-agent",
+            "---\ndescription: Bad agent\nagent: ghost\n---\nNope\n",
+        );
+        fixture.write_command(
+            "subagent-main",
+            "---\ndescription: Subagent as main\nagent: reviewer\n---\nNope\n",
+        );
+        fixture.write_command(
+            "plan-subtask",
+            "---\ndescription: Plan subtask\nagent: plan\nsubtask: true\n---\nNope\n",
+        );
+        fixture.write_command(
+            "child",
+            "---\ndescription: Child task\nagent: explore\nsubtask: true\n---\nExplore: $ARGUMENTS\n",
+        );
+        fixture.write_command(
+            "coach-child",
+            "---\ndescription: Coach child\nagent: coach\nsubtask: true\n---\nCoach child: $ARGUMENTS\n",
+        );
+        fixture.write_command(
+            "general-child",
+            "---\ndescription: General cheap child\nagent: general\nmodel: test-cheap\nsubtask: true\n---\nGeneral child: $ARGUMENTS\n",
+        );
+        let mut host = test_host(&fixture).await;
+        let parent_id = host.session_id;
+        let command_names: Vec<&str> = host
+            .state
+            .commands
+            .iter()
+            .map(|command| command.name.as_str())
+            .collect();
+        for expected in [
+            "review2",
+            "compare",
+            "standup",
+            "cheap",
+            "cmodel",
+            "plan-review",
+            "bad-model",
+            "bad-agent",
+            "subagent-main",
+            "plan-subtask",
+            "child",
+            "coach-child",
+            "general-child",
+        ] {
+            assert!(
+                command_names.contains(&expected),
+                "missing command {expected}"
+            );
+        }
+        assert_eq!(host.state.active_agent, None);
+
+        // 1) `agent: coach` on a command: per-invocation custom prompt / tools /
+        //    temperature / model, with $ARGUMENTS expanded from quoted args.
+        let (outcome, body) = command_turn(
+            &mut host,
+            &provider,
+            "/review2 focus on parser",
+            "CMD_REVIEW_REPLY",
+        )
+        .await;
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(outcome.final_text.as_deref(), Some("CMD_REVIEW_REPLY"));
+        assert_eq!(request_model(&body), "test-cheap");
+        assert!(system_text(&body).contains("COACH PROMPT BODY MARKER"));
+        assert_eq!(
+            tool_names(&body),
+            vec!["edit".to_owned(), "read".to_owned()]
+        );
+        let temperature = body["temperature"].as_f64().expect("temperature sent");
+        assert!((temperature - 0.3).abs() < 1e-6, "{temperature}");
+        assert_eq!(
+            first_user_text(&body),
+            "Review this carefully: focus on parser",
+            "the expanded prompt is sent instead of the literal `/name args`"
+        );
+        assert_eq!(
+            host.state.active_agent, None,
+            "the command agent is per-invocation, not a session selection"
+        );
+        assert_eq!(
+            host.runtime
+                .repository
+                .get_session_agent(parent_id)
+                .expect("read sidecar"),
+            None,
+            "command overrides never touch the session_agents sidecar"
+        );
+        let record = host
+            .runtime
+            .repository
+            .get_session(parent_id)
+            .expect("read session")
+            .expect("session exists");
+        assert_eq!(record.model_id, "test-model", "session model unchanged");
+        assert_eq!(record.mode, AgentMode::Build, "session mode unchanged");
+        assert!(
+            host.state.transcript.iter().any(|entry| matches!(
+                entry,
+                TranscriptEntry::User { text } if text == "Review this carefully: focus on parser"
+            )),
+            "the expanded prompt is shown as the user entry"
+        );
+        assert!(
+            !host.state.transcript.iter().any(|entry| matches!(
+                entry,
+                TranscriptEntry::User { text } if text.starts_with("/review2")
+            )),
+            "the raw `/name args` draft is not shown/sent"
+        );
+
+        // 2) `model:` on a command without an agent: the Build turn runs on
+        //    the catalog model override while the session model is unchanged.
+        let (_, body) = command_turn(&mut host, &provider, "/cheap run this", "CHEAP_REPLY").await;
+        assert_eq!(request_model(&body), "test-cheap");
+        assert!(!system_text(&body).contains("COACH PROMPT BODY MARKER"));
+        assert_eq!(last_user_text(&body), "Run cheap: run this");
+        let build_tools = tool_names(&body);
+        for expected in ["bash", "edit", "read", "subagent", "write"] {
+            assert!(
+                build_tools.contains(&expected.to_owned()),
+                "Build-shaped tools for /cheap: {build_tools:?}"
+            );
+        }
+        assert_eq!(
+            host.runtime
+                .repository
+                .get_session(parent_id)
+                .expect("read session")
+                .expect("session")
+                .model_id,
+            "test-model",
+            "the per-invocation model does not persist to the session"
+        );
+
+        // 3) Command model wins over the custom agent's own model.
+        let (_, body) = command_turn(&mut host, &provider, "/cmodel hi", "CMODEL_REPLY").await;
+        assert_eq!(
+            request_model(&body),
+            "test-model",
+            "command `model:` beats the custom agent's `model:`"
+        );
+        assert!(
+            system_text(&body).contains("COACH PROMPT BODY MARKER"),
+            "the agent prompt/tools still apply with the forced model"
+        );
+        assert_eq!(
+            tool_names(&body),
+            vec!["edit".to_owned(), "read".to_owned()]
+        );
+        assert_eq!(host.state.active_agent, None);
+
+        // 4) No command `agent:` = the session's active primary agent.
+        submit_draft(&mut host, "/agent coach").await;
+        assert_eq!(host.active_agent.as_deref(), Some("coach"));
+        // A trailing space closes the completion popup so the bare command is
+        // submitted (Enter on exact `/standup` prefills the template, T33).
+        let (_, body) = command_turn(&mut host, &provider, "/standup ", "STANDUP_REPLY").await;
+        assert_eq!(request_model(&body), "test-cheap");
+        assert!(
+            system_text(&body).contains("COACH PROMPT BODY MARKER"),
+            "an empty command agent uses the session's active agent"
+        );
+        assert_eq!(last_user_text(&body), "Summarize today.");
+        assert_eq!(
+            host.runtime
+                .repository
+                .get_session_agent(parent_id)
+                .expect("read sidecar")
+                .as_deref(),
+            Some("coach"),
+            "the command does not change the session agent selection"
+        );
+
+        // 5) Explicit `agent: build` overrides the session's active agent for
+        //    this invocation only, and positional args keep quoted strings
+        //    whole: `/compare alpha "two words"` → "Compare alpha with two words".
+        let (_, body) = command_turn(
+            &mut host,
+            &provider,
+            "/compare alpha \"two words\"",
+            "COMPARE_REPLY",
+        )
+        .await;
+        assert_eq!(request_model(&body), "test-model");
+        assert!(!system_text(&body).contains("COACH PROMPT BODY MARKER"));
+        assert_eq!(last_user_text(&body), "Compare alpha with two words");
+        assert!(tool_names(&body).contains(&"write".to_owned()));
+        assert_eq!(
+            host.state.active_agent.as_deref(),
+            Some("coach"),
+            "the command's agent override is per-invocation"
+        );
+        assert_eq!(
+            host.runtime
+                .repository
+                .get_session_agent(parent_id)
+                .expect("read sidecar")
+                .as_deref(),
+            Some("coach")
+        );
+
+        // 6) Append fallback when the template has no placeholder.
+        let (_, body) =
+            command_turn(&mut host, &provider, "/standup extra notes", "APPEND_REPLY").await;
+        assert_eq!(
+            last_user_text(&body),
+            "Summarize today.\n\nextra notes",
+            "args append after a blank line when the template has no placeholder"
+        );
+
+        // 7) `agent: plan`: read-only Plan mode for this turn only.
+        submit_draft(&mut host, "/agent build").await;
+        assert_eq!(host.active_agent, None);
+        let (_, body) =
+            command_turn(&mut host, &provider, "/plan-review do it", "PLAN_REPLY").await;
+        assert_eq!(request_model(&body), "test-model");
+        assert!(!system_text(&body).contains("COACH PROMPT BODY MARKER"));
+        assert_eq!(last_user_text(&body), "Plan this: do it");
+        let plan_tools = tool_names(&body);
+        assert!(
+            plan_tools.contains(&"read".to_owned()),
+            "plan tools: {plan_tools:?}"
+        );
+        for forbidden in [
+            "write",
+            "edit",
+            "apply_patch",
+            "bash",
+            "bash_output",
+            "bash_wait",
+            "bash_kill",
+        ] {
+            assert!(
+                !plan_tools.contains(&forbidden.to_owned()),
+                "`agent: plan` must not advertise mutating tool `{forbidden}`: {plan_tools:?}"
+            );
+        }
+        let record = host
+            .runtime
+            .repository
+            .get_session(parent_id)
+            .expect("read session")
+            .expect("session exists");
+        assert_eq!(
+            record.mode,
+            AgentMode::Build,
+            "agent: plan is per-invocation; the session mode stays Build"
+        );
+        assert_eq!(
+            host.state.mode,
+            AgentMode::Build,
+            "the TUI mode indicator is unchanged by agent: plan"
+        );
+        assert_eq!(record.model_id, "test-model");
+
+        // 8) Invalid agent/model overrides are rejected before any turn:
+        //    error notice, no provider request, no session, composer preserved.
+        let requests_before = provider.turn_requests().len();
+        let sessions_before = host
+            .runtime
+            .repository
+            .list_sessions()
+            .expect("list sessions")
+            .len();
+        let user_entries = |state: &AppState| {
+            state
+                .transcript
+                .iter()
+                .filter(|entry| matches!(entry, TranscriptEntry::User { .. }))
+                .count()
+        };
+        let user_before = user_entries(&host.state);
+        for (draft, needle) in [
+            (
+                "/bad-model go",
+                "model `ghost-model` is not in the current catalog",
+            ),
+            ("/bad-agent go", "agent `ghost` is not loaded"),
+            ("/subagent-main go", "subagent-only"),
+            ("/plan-subtask go", "cannot run as a subtask"),
+        ] {
+            submit_draft(&mut host, draft).await;
+            assert_eq!(
+                host.state.composer.text(),
+                draft,
+                "composer preserved for editing after `{draft}`"
+            );
+            assert!(!host.state.busy, "no turn started for `{draft}`");
+            assert_eq!(
+                provider.turn_requests().len(),
+                requests_before,
+                "no provider request for `{draft}`"
+            );
+            assert_eq!(
+                host.runtime
+                    .repository
+                    .list_sessions()
+                    .expect("list sessions")
+                    .len(),
+                sessions_before,
+                "no session created for `{draft}`"
+            );
+            assert_eq!(user_entries(&host.state), user_before, "no user entry");
+            assert!(
+                host.state.transcript.iter().any(|entry| matches!(
+                    entry,
+                    TranscriptEntry::Notice {
+                        kind: NoticeKind::Error,
+                        text
+                    } if text.contains("Cannot run") && text.contains(needle)
+                )),
+                "clean error notice for `{draft}`: {:?}",
+                host.state.transcript
+            );
+            host.state.composer.clear();
+            host.state.overlay = Overlay::None;
+        }
+
+        // 9) `subtask: true` + `agent: explore`: a real child session runs the
+        //    expanded prompt; the parent gets a persisted subtask tool
+        //    call/result pair and NO main-model turn.
+        let requests_before = provider.turn_requests().len();
+        let parent_messages_before = host
+            .runtime
+            .repository
+            .load_messages(parent_id)
+            .expect("load parent messages")
+            .len();
+        provider.queue(text_sse("EXPLORE_CHILD_REPLY"));
+        submit_draft(&mut host, "/child notes").await;
+        assert!(host.state.busy, "the subtask child is running");
+        assert!(
+            host.state.transcript.iter().any(|entry| matches!(
+                entry,
+                TranscriptEntry::Tool(card) if card.name == "subtask" && card.status == ToolStatus::Running
+            )),
+            "a running subtask card is shown while the child runs"
+        );
+        let child_id = next_subtask(&mut host).await;
+        assert!(
+            !host.state.busy,
+            "the TUI is idle after the child completes"
+        );
+        assert_eq!(host.state.last_stop, Some(TurnStopReason::Completed));
+        let card = host
+            .state
+            .transcript
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                TranscriptEntry::Tool(card) if card.name == "subtask" => Some(card.clone()),
+                _ => None,
+            })
+            .expect("subtask card");
+        assert_eq!(card.status, ToolStatus::Completed);
+        assert!(
+            card.output.contains("EXPLORE_CHILD_REPLY"),
+            "{:?}",
+            card.output
+        );
+        assert!(card.expanded, "the subtask result is visible by default");
+        assert!(
+            !host.state.transcript.iter().any(|entry| matches!(
+                entry,
+                TranscriptEntry::Assistant { text, .. } if text.contains("EXPLORE_CHILD_REPLY")
+            )),
+            "child stream events never enter the parent transcript"
+        );
+        let child = host
+            .runtime
+            .repository
+            .get_session(child_id)
+            .expect("read child")
+            .expect("child session exists");
+        assert_eq!(child.parent_id, Some(parent_id));
+        assert_eq!(child.title, "Child task", "child title from the command");
+        assert_eq!(child.mode, AgentMode::Explore);
+        assert_eq!(child.model_id, "test-model");
+        let child_messages = host
+            .runtime
+            .repository
+            .load_messages(child_id)
+            .expect("load child messages");
+        assert_eq!(
+            child_messages
+                .iter()
+                .filter_map(|message| match &message.parts[0] {
+                    MessagePart::Text { text } if message.role == Role::User => {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec!["Explore: notes".to_owned()],
+            "the child receives the expanded prompt"
+        );
+        assert!(child_messages.iter().any(|message| message.parts.iter().any(
+            |part| matches!(part, MessagePart::Text { text } if text.contains("EXPLORE_CHILD_REPLY"))
+        )));
+        let parent_messages = host
+            .runtime
+            .repository
+            .load_messages(parent_id)
+            .expect("load parent messages");
+        assert_eq!(
+            parent_messages.len(),
+            parent_messages_before + 2,
+            "exactly a subtask tool call + tool result appended to the parent transcript"
+        );
+        let parent_pair = &parent_messages[parent_messages.len() - 2..];
+        assert_eq!(parent_pair[0].role, Role::Assistant);
+        assert_eq!(parent_pair[1].role, Role::Tool);
+        let (call_name, call_args) = parent_pair[0]
+            .parts
+            .iter()
+            .find_map(|part| match part {
+                MessagePart::ToolCall {
+                    name, arguments, ..
+                } => Some((name.clone(), arguments.clone())),
+                _ => None,
+            })
+            .expect("subtask tool call part");
+        assert_eq!(call_name, "subtask");
+        assert_eq!(call_args["agent"], "explore");
+        assert_eq!(call_args["model"], "test-model");
+        assert_eq!(call_args["session_id"], child_id.to_string());
+        assert_eq!(call_args["prompt"], "Explore: notes");
+        let (result_output, result_error) = parent_pair[1]
+            .parts
+            .iter()
+            .find_map(|part| match part {
+                MessagePart::ToolResult {
+                    output, is_error, ..
+                } => Some((output.clone(), *is_error)),
+                _ => None,
+            })
+            .expect("subtask tool result part");
+        assert!(!result_error, "successful subtask result is not an error");
+        assert!(result_output.contains("EXPLORE_CHILD_REPLY"));
+        assert!(
+            parent_pair.iter().all(|message| !message
+                .parts
+                .iter()
+                .any(|part| matches!(part, MessagePart::Text { .. }))),
+            "no parent main-model assistant text turn was appended for the subtask"
+        );
+        let requests = provider.turn_requests();
+        assert_eq!(
+            requests.len(),
+            requests_before + 1,
+            "exactly one child provider request and no parent request"
+        );
+        let body = request_json(&requests[requests_before]);
+        assert_eq!(request_model(&body), "test-model");
+        assert!(system_text(&body).contains("You are a read-only Explore subagent"));
+        assert!(first_user_text(&body).contains("Explore: notes"));
+        let child_tools = tool_names(&body);
+        for forbidden in ["write", "edit", "bash", "subagent"] {
+            assert!(
+                !child_tools.contains(&forbidden.to_owned()),
+                "explore child must not advertise `{forbidden}`: {child_tools:?}"
+            );
+        }
+        assert_eq!(
+            host.runtime
+                .repository
+                .get_session_agent(parent_id)
+                .expect("read sidecar"),
+            None,
+            "the parent sidecar is unchanged by a subtask"
+        );
+
+        // 10) Custom primary child (`agent: coach`, subtask): own prompt,
+        //     model, tools, temperature and T85 permission map (edit deny);
+        //     the parent still only gets the subtask tool pair.
+        let before = provider.turn_requests().len();
+        let parent_messages_before = host
+            .runtime
+            .repository
+            .load_messages(parent_id)
+            .expect("load parent messages")
+            .len();
+        provider.queue(tool_use_sse(
+            "toolu_child_edit",
+            "edit",
+            &json!({
+                "path": "greeting.txt",
+                "old_string": "hello",
+                "new_string": "changed"
+            }),
+        ));
+        provider.queue(text_sse("COACH_CHILD_REPLY"));
+        submit_draft(&mut host, "/coach-child do the thing").await;
+        let child_id = next_subtask(&mut host).await;
+        let requests = provider.turn_requests();
+        assert_eq!(
+            requests.len(),
+            before + 2,
+            "two child steps (denied edit + final answer), zero parent requests"
+        );
+        for body in &requests[before..] {
+            let parsed = request_json(body);
+            assert_eq!(request_model(&parsed), "test-cheap");
+            assert!(system_text(&parsed).contains("COACH PROMPT BODY MARKER"));
+            assert_eq!(
+                tool_names(&parsed),
+                vec!["edit".to_owned(), "read".to_owned()],
+                "subtask child tools exclude subagent and unrelated tools"
+            );
+            let temperature = parsed["temperature"].as_f64().expect("temperature sent");
+            assert!((temperature - 0.3).abs() < 1e-6, "{temperature}");
+            assert!(parsed.to_string().contains("Coach child: do the thing"));
+        }
+        let child = host
+            .runtime
+            .repository
+            .get_session(child_id)
+            .expect("read child")
+            .expect("child session exists");
+        assert_eq!(child.model_id, "test-cheap");
+        assert_eq!(
+            child.mode,
+            AgentMode::Build,
+            "a read+edit custom child is write-capable"
+        );
+        assert_eq!(
+            host.runtime
+                .repository
+                .get_session_agent(child_id)
+                .expect("read child sidecar")
+                .as_deref(),
+            Some("coach"),
+            "the custom primary child keeps its selection if opened later"
+        );
+        assert!(
+            host.state.pending_permission.is_none(),
+            "the child's agent permission deny needs no permission modal"
+        );
+        assert_eq!(
+            fixture.read_workspace_file("greeting.txt"),
+            "hello\n",
+            "the child's denied edit must not change the workspace"
+        );
+        let child_messages = host
+            .runtime
+            .repository
+            .load_messages(child_id)
+            .expect("load child messages");
+        assert!(child_messages
+            .iter()
+            .any(|message| message.parts.iter().any(|part| matches!(
+                part,
+                MessagePart::ToolResult {
+                    is_error: true,
+                    output,
+                    ..
+                } if output.contains("permission denied")
+            ))));
+        let card = host
+            .state
+            .transcript
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                TranscriptEntry::Tool(card) if card.name == "subtask" => Some(card.clone()),
+                _ => None,
+            })
+            .expect("coach child card");
+        assert!(card.output.contains("COACH_CHILD_REPLY"));
+        let parent_messages = host
+            .runtime
+            .repository
+            .load_messages(parent_id)
+            .expect("load parent messages");
+        assert_eq!(
+            parent_messages.len(),
+            parent_messages_before + 2,
+            "a second subtask tool pair appended to the parent, still no parent main turn"
+        );
+        let parent_pair = &parent_messages[parent_messages.len() - 2..];
+        assert_eq!(parent_pair[0].role, Role::Assistant);
+        assert_eq!(parent_pair[1].role, Role::Tool);
+        assert!(parent_pair.iter().all(|message| !message
+            .parts
+            .iter()
+            .any(|part| matches!(part, MessagePart::Text { .. }))));
+
+        // 11) `agent: general` with a command `model:` override on a subtask:
+        //     the command model wins; the child gets the General prompt and a
+        //     write-capable toolset without `subagent`.
+        let before = provider.turn_requests().len();
+        provider.queue(text_sse("GENERAL_CHILD_REPLY"));
+        submit_draft(&mut host, "/general-child now").await;
+        let child_id = next_subtask(&mut host).await;
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), before + 1);
+        let body = request_json(&requests[before]);
+        assert_eq!(
+            request_model(&body),
+            "test-cheap",
+            "the command model override applies to the child task"
+        );
+        assert!(system_text(&body).contains("You are a General subagent"));
+        assert!(first_user_text(&body).contains("General child: now"));
+        let general_tools = tool_names(&body);
+        assert!(
+            general_tools.contains(&"write".to_owned()),
+            "general child tools: {general_tools:?}"
+        );
+        assert!(
+            !general_tools.contains(&"subagent".to_owned()),
+            "general child must not recurse: {general_tools:?}"
+        );
+        let child = host
+            .runtime
+            .repository
+            .get_session(child_id)
+            .expect("read child")
+            .expect("child session exists");
+        assert_eq!(child.model_id, "test-cheap");
+        assert_eq!(child.mode, AgentMode::Build);
+        assert_eq!(child.title, "General cheap child");
+        assert_eq!(
+            host.runtime
+                .repository
+                .get_session_agent(parent_id)
+                .expect("read sidecar"),
+            None
+        );
         drop(host);
         provider.shutdown();
     }

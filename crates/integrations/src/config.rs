@@ -211,9 +211,10 @@ pub use auth::{
     save_api_key, AuthFile, AuthProvider, AuthStore, KEYCHAIN_SERVICE,
 };
 pub use commands::{
-    delete_custom_command, load_commands, load_custom_commands, save_custom_command,
-    validate_argument_hint, validate_command_agent, validate_command_body, validate_command_model,
-    validate_command_name, validate_command_name_format, validate_description, CommandDefinition,
+    delete_custom_command, expand_command_template, load_commands, load_custom_commands,
+    parse_command_arguments, parse_command_draft, save_custom_command, validate_argument_hint,
+    validate_command_agent, validate_command_body, validate_command_model, validate_command_name,
+    validate_command_name_format, validate_description, CommandDefinition, CommandDraft,
     CommandFileEntry, CommandStoreError, CustomCommandInput, LoadedCustomCommands,
     BUILTIN_AGENT_NAMES, COMMAND_AGENT_MAX_CHARS, COMMAND_ARGUMENT_HINT_MAX_CHARS,
     COMMAND_BODY_MAX_BYTES, COMMAND_DESCRIPTION_MAX_CHARS, COMMAND_MODEL_MAX_CHARS,

@@ -1149,6 +1149,214 @@ pub fn delete_custom_command(
     }
 }
 
+// ---------------------------------------------------------------------------
+// T98: typed custom-command draft parsing + template expansion
+// ---------------------------------------------------------------------------
+//
+// Pure, frontend-agnostic ports of the desktop helpers in
+// `apps/desktop/src/lib/commands.ts` (`matchCustomCommandDraft`,
+// `parseMcpPromptArguments`, `expandCustomCommandTemplate`). The TUI expands
+// typed `/name args` drafts before sending; keeping the rules here (with the
+// same tests as the desktop suite) avoids drifting expansion semantics between
+// the two frontends.
+
+/// One typed custom-command draft split into its command name and raw argument
+/// text (T98). Mirrors the desktop `CUSTOM_COMMAND_DRAFT` shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandDraft<'a> {
+    /// Command name without the leading slash.
+    pub name: &'a str,
+    /// Whitespace-trimmed text typed after the command name (may be empty).
+    pub args_text: &'a str,
+}
+
+/// Split a typed `/name args…` draft into the command name and argument text.
+///
+/// Mirrors the desktop rule `^\/([a-z0-9][a-z0-9_-]{0,31})(?:\s+([\s\S]*))?$`:
+/// exactly one leading `/`, a lowercase slug-shaped name of at most
+/// [`COMMAND_NAME_MAX_CHARS`] characters, then end-of-input or whitespace.
+/// Anything else — ordinary prose, leading whitespace, uppercase names, a `/`
+/// inside the name, MCP `server:prompt` names, empty input — returns `None` so
+/// the caller leaves its existing send path untouched.
+pub fn parse_command_draft(draft: &str) -> Option<CommandDraft<'_>> {
+    let rest = draft.strip_prefix('/')?;
+    let bytes = rest.as_bytes();
+    let first = *bytes.first()?;
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return None;
+    }
+    let mut name_len = 0usize;
+    while name_len < bytes.len() && name_len < COMMAND_NAME_MAX_CHARS {
+        let byte = bytes[name_len];
+        if byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_' {
+            name_len += 1;
+        } else {
+            break;
+        }
+    }
+    let name = &rest[..name_len];
+    let after = &rest[name_len..];
+    if after.is_empty() {
+        return Some(CommandDraft {
+            name,
+            args_text: "",
+        });
+    }
+    let next = after.chars().next()?;
+    if !next.is_whitespace() {
+        return None;
+    }
+    Some(CommandDraft {
+        name,
+        args_text: after.trim(),
+    })
+}
+
+/// Length in chars of a leading `[Image <digits>]` attachment marker, if any.
+///
+/// Mirrors the desktop `\[Image\s+\d+\]` alternative: case-insensitive
+/// `Image`, at least one whitespace character, at least one ASCII digit, then
+/// `]`. The marker is only recognised at the start of a token (the parser
+/// checks it before ordinary whitespace splitting).
+fn image_marker_len(chars: &[char]) -> Option<usize> {
+    if chars.first() != Some(&'[') || chars.len() < 9 {
+        return None;
+    }
+    const WORD: [char; 5] = ['i', 'm', 'a', 'g', 'e'];
+    for (offset, expected) in WORD.iter().enumerate() {
+        if chars.get(1 + offset)?.to_ascii_lowercase() != *expected {
+            return None;
+        }
+    }
+    let mut index = 6;
+    let whitespace_start = index;
+    while index < chars.len() && chars[index].is_whitespace() {
+        index += 1;
+    }
+    if index == whitespace_start {
+        return None;
+    }
+    let digits_start = index;
+    while index < chars.len() && chars[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index == digits_start || chars.get(index) != Some(&']') {
+        return None;
+    }
+    Some(index + 1)
+}
+
+/// Split the argument text of a custom command into positional arguments.
+///
+/// Mirrors the desktop `parseMcpPromptArguments` regex
+/// `(?:\[Image\s+\d+\]|"[^"]*"|'[^']*'|[^\s"']+)`: `[Image N]` attachment
+/// markers stay whole, quoted strings (either quote style, no escapes) stay
+/// whole with their surrounding quotes stripped, and everything else splits on
+/// whitespace. An unmatched quote is skipped and the following characters are
+/// parsed as an ordinary token, matching the regex engine.
+pub fn parse_command_arguments(input: &str) -> Vec<String> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch.is_whitespace() {
+            index += 1;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            if let Some(offset) = chars[index + 1..].iter().position(|&next| next == ch) {
+                tokens.push(chars[index + 1..index + 1 + offset].iter().collect());
+                index += offset + 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if ch == '[' {
+            if let Some(length) = image_marker_len(&chars[index..]) {
+                tokens.push(chars[index..index + length].iter().collect());
+                index += length;
+                continue;
+            }
+        }
+        let start = index;
+        while index < chars.len()
+            && !chars[index].is_whitespace()
+            && chars[index] != '"'
+            && chars[index] != '\''
+        {
+            index += 1;
+        }
+        if index > start {
+            tokens.push(chars[start..index].iter().collect());
+        }
+    }
+    tokens
+}
+
+/// Expand a custom command template with the text typed after `/name` (T98).
+///
+/// Mirrors the desktop [`expandCustomCommandTemplate`]:
+///
+/// * `$ARGUMENTS` → the full argument text (trimmed);
+/// * `$1`, `$2`, … → positional arguments from [`parse_command_arguments`]
+///   (whitespace separated, quoted strings kept whole; missing → empty);
+/// * when the template has neither placeholder and arguments were typed, the
+///   arguments are appended after a blank line.
+///
+/// Substitution is single-pass: inserted argument text is never re-expanded,
+/// `$0`/`$99`/overflowing indices become empty, and no shell interpolation
+/// (`` !`cmd` ``) is performed. The result is trimmed.
+pub fn expand_command_template(template: &str, args_text: &str) -> String {
+    const PLACEHOLDER: [char; 10] = ['$', 'A', 'R', 'G', 'U', 'M', 'E', 'N', 'T', 'S'];
+    let args = args_text.trim();
+    let positional = if args.is_empty() {
+        Vec::new()
+    } else {
+        parse_command_arguments(args)
+    };
+    let chars: Vec<char> = template.chars().collect();
+    let mut output = String::with_capacity(template.len() + args.len());
+    let mut used = false;
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] == '$' {
+            if chars.len() - index >= PLACEHOLDER.len()
+                && chars[index..index + PLACEHOLDER.len()] == PLACEHOLDER
+            {
+                used = true;
+                output.push_str(args);
+                index += PLACEHOLDER.len();
+                continue;
+            }
+            let mut end = index + 1;
+            while end < chars.len() && chars[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > index + 1 {
+                used = true;
+                let digits: String = chars[index + 1..end].iter().collect();
+                if let Some(position) = digits.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
+                {
+                    if let Some(value) = positional.get(position) {
+                        output.push_str(value);
+                    }
+                }
+                index = end;
+                continue;
+            }
+        }
+        output.push(chars[index]);
+        index += 1;
+    }
+    if !used && !args.is_empty() {
+        output.push_str("\n\n");
+        output.push_str(args);
+    }
+    output.trim().to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2178,5 +2386,166 @@ mod tests {
         assert!(validate_command_model("muse\tember").is_err());
         assert!(validate_command_agent("Upper").is_err());
         assert!(validate_command_agent("a b").is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // T98: typed custom-command draft parsing + expansion (desktop parity)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn t98_expand_template_substitutes_arguments_and_positionals() {
+        assert_eq!(
+            expand_command_template("Review: $ARGUMENTS", "the diff"),
+            "Review: the diff"
+        );
+        assert_eq!(
+            expand_command_template("$ARGUMENTS then $ARGUMENTS", "x"),
+            "x then x"
+        );
+        assert_eq!(
+            expand_command_template("Review: $ARGUMENTS", "  hello world  "),
+            "Review: hello world"
+        );
+        // No args: the placeholder disappears literally (OpenCode rule).
+        assert_eq!(expand_command_template("Review: $ARGUMENTS", ""), "Review:");
+        assert_eq!(expand_command_template("  Trim me  ", ""), "Trim me");
+
+        // Positional args, quoted strings kept whole, missing ones empty.
+        assert_eq!(
+            expand_command_template("Compare $1 with $2", "alpha \"two words\" extra"),
+            "Compare alpha with two words"
+        );
+        assert_eq!(
+            expand_command_template("First: $1 / missing: $2 / again: $1", "only"),
+            "First: only / missing:  / again: only"
+        );
+        assert_eq!(expand_command_template("$10 of $1", "a b c"), "of a");
+        assert_eq!(
+            expand_command_template("Quotes: $1 | $2", "'single quoted' \"double quoted\""),
+            "Quotes: single quoted | double quoted"
+        );
+        assert_eq!(
+            expand_command_template("Zero: $0 / huge: $99999999999999999999999", "a"),
+            "Zero:  / huge:"
+        );
+    }
+
+    #[test]
+    fn t98_expand_template_appends_arguments_without_a_placeholder() {
+        assert_eq!(
+            expand_command_template("Summarize the standup.", "extra notes"),
+            "Summarize the standup.\n\nextra notes"
+        );
+        assert_eq!(
+            expand_command_template("Summarize the standup.", ""),
+            "Summarize the standup."
+        );
+        assert_eq!(
+            expand_command_template("Plain body", "  one  "),
+            "Plain body\n\none"
+        );
+    }
+
+    #[test]
+    fn t98_expand_template_is_single_pass_and_never_interpolates_shell_text() {
+        assert_eq!(
+            expand_command_template("Args: $ARGUMENTS", "literal $1 and $ARGUMENTS"),
+            "Args: literal $1 and $ARGUMENTS"
+        );
+        assert_eq!(expand_command_template("$1 / $2", "$2 $1"), "$2 / $1");
+        assert_eq!(
+            expand_command_template("Run !`rm -rf /` for $ARGUMENTS", "me"),
+            "Run !`rm -rf /` for me"
+        );
+        // A `$` that is neither `$ARGUMENTS` nor digits stays literal.
+        assert_eq!(
+            expand_command_template("Cost $ or $ARGUMENTSx", "ok"),
+            "Cost $ or okx"
+        );
+    }
+
+    #[test]
+    fn t98_parse_arguments_keeps_quotes_and_image_markers_whole() {
+        assert_eq!(
+            parse_command_arguments("alpha \"two words\" 'single quoted' extra"),
+            vec!["alpha", "two words", "single quoted", "extra"]
+        );
+        assert_eq!(parse_command_arguments("  "), Vec::<String>::new());
+        assert_eq!(
+            parse_command_arguments("[Image 1] describe [Image 12] this"),
+            vec!["[Image 1]", "describe", "[Image 12]", "this"]
+        );
+        assert_eq!(
+            parse_command_arguments("[image 3] and [Image 4]"),
+            vec!["[image 3]", "and", "[Image 4]"]
+        );
+        // A marker-looking value that does not match the full shape splits on
+        // whitespace like ordinary text.
+        assert_eq!(
+            parse_command_arguments("[Image nope] tail"),
+            vec!["[Image", "nope]", "tail"]
+        );
+        // Unmatched quotes are skipped; the following run becomes a token.
+        assert_eq!(
+            parse_command_arguments("\"unterminated word"),
+            vec!["unterminated", "word"]
+        );
+        assert_eq!(parse_command_arguments("\"\""), vec![""]);
+    }
+
+    #[test]
+    fn t98_parse_draft_matches_only_leading_custom_slash_commands() {
+        assert_eq!(
+            parse_command_draft("/review2"),
+            Some(CommandDraft {
+                name: "review2",
+                args_text: ""
+            })
+        );
+        assert_eq!(
+            parse_command_draft("/review2   hello world  "),
+            Some(CommandDraft {
+                name: "review2",
+                args_text: "hello world"
+            })
+        );
+        assert_eq!(
+            parse_command_draft("/review2 line one\nline two").map(|draft| draft.args_text),
+            Some("line one\nline two")
+        );
+        assert_eq!(
+            parse_command_draft("/standup").map(|draft| draft.name),
+            Some("standup")
+        );
+        // Shape-valid names: whether they are custom commands is the caller's
+        // lookup decision (built-ins / MCP prompts stay untouched).
+        for shape_valid in ["/review", "/mcp", "/review2x hello", "/unknown hello"] {
+            assert!(parse_command_draft(shape_valid).is_some(), "{shape_valid}");
+        }
+        for rejected in [
+            "/demo:review topic",
+            " /review2 hello",
+            "please /review2 hello",
+            "/Review2 hello",
+            "/review2/hello",
+            "",
+            "/",
+        ] {
+            assert!(
+                parse_command_draft(rejected).is_none(),
+                "{rejected:?} must not match a custom command draft"
+            );
+        }
+        let too_long = format!("/{}", "a".repeat(COMMAND_NAME_MAX_CHARS + 1));
+        assert!(
+            parse_command_draft(&too_long).is_none(),
+            "33-char command names are not valid drafts"
+        );
+        // A 32-char name is the inclusive maximum.
+        let longest = format!("/{}", "a".repeat(COMMAND_NAME_MAX_CHARS));
+        assert_eq!(
+            parse_command_draft(&longest).map(|draft| draft.name.len()),
+            Some(COMMAND_NAME_MAX_CHARS)
+        );
     }
 }

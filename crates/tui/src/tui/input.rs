@@ -35,7 +35,8 @@ use std::time::Instant;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 
 use crate::tui::state::{
-    AppState, Effect, NoticeKind, Overlay, INTERRUPT_WINDOW, MOUSE_SCROLL_LINES,
+    AppState, CustomCommandSubmit, Effect, NoticeKind, Overlay, INTERRUPT_WINDOW,
+    MOUSE_SCROLL_LINES,
 };
 
 /// Full keymap shown in the help overlay (key, action).
@@ -196,8 +197,42 @@ impl AppState {
                 }
                 return Vec::new();
             }
+            // T98: typed `/agent ...` (the bare `/agent` is consumed by the
+            // completion popup above; once arguments are typed the popup is
+            // closed and this path opens the picker or selects the agent).
+            if let Some(effects) = self.submit_agent_draft() {
+                return effects;
+            }
             if self.busy {
+                if self.has_typed_custom_command() {
+                    self.push_notice(
+                        NoticeKind::Warning,
+                        "Cannot run a command while a turn is running — press Esc to cancel first; your draft was kept",
+                    );
+                }
                 return Vec::new();
+            }
+            // T98: a typed `/name args…` for a loaded custom command expands
+            // its template and applies per-invocation overrides. Popup
+            // selection still only prefills the template (T33).
+            match self.submit_custom_command_draft() {
+                CustomCommandSubmit::NotCommand => {}
+                CustomCommandSubmit::Rejected => return Vec::new(),
+                CustomCommandSubmit::Run(invocation) => {
+                    self.composer.clear();
+                    self.overlay = Overlay::None;
+                    self.follow_latest = true;
+                    self.scroll_back = 0;
+                    self.selected_tool = None;
+                    self.busy = true;
+                    self.cancelling = false;
+                    self.last_error = None;
+                    self.last_stop = None;
+                    self.turn_finished_seen = false;
+                    self.stream_assistant = None;
+                    self.stream_reasoning = None;
+                    return vec![Effect::SendCommand(invocation)];
+                }
             }
             let Some(prompt) = self.composer.take_prompt() else {
                 return Vec::new();
@@ -366,7 +401,7 @@ impl AppState {
                 }
                 Vec::new()
             }
-            Overlay::Model { .. } | Overlay::Sessions { .. } => {
+            Overlay::Model { .. } | Overlay::Sessions { .. } | Overlay::Agent { .. } => {
                 if ctrl || alt {
                     return Vec::new();
                 }
@@ -395,7 +430,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::completions::builtin_commands;
+    use crate::tui::completions::tui_builtin_commands;
     use opencode_core::mode::AgentMode;
     use opencode_core::permission::PermissionRequest;
     use opencode_core::permission::{PermissionAction, PermissionDecision};
@@ -412,7 +447,7 @@ mod tests {
     fn state() -> AppState {
         AppState::new("/tmp/demo-workspace")
             .with_model("test-model")
-            .with_commands(builtin_commands())
+            .with_commands(tui_builtin_commands())
     }
 
     #[test]
@@ -703,7 +738,7 @@ mod tests {
                 },
             ])
             .with_commands({
-                let mut commands = builtin_commands();
+                let mut commands = tui_builtin_commands();
                 commands.push(crate::tui::completions::SlashCommand::custom(
                     "review",
                     "Review the diff",

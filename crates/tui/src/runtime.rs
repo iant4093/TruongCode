@@ -1036,6 +1036,80 @@ impl Runtime {
         agent: Option<&str>,
         force_runtime_model: bool,
     ) -> AgentRunner {
+        let runtime_override =
+            force_runtime_model.then(|| (Arc::clone(&self.provider), self.model.clone()));
+        self.runner_for_agent_inner(session, agent, runtime_override)
+    }
+
+    /// T98: build a per-invocation main-chat runner for a typed custom command.
+    ///
+    /// `agent` is the resolved primary agent for this turn (`None` = Build,
+    /// `Some(name)` = a loaded custom primary; callers resolve `plan` into the
+    /// effective [`AgentMode::Plan`] session copy and reject subagent-only
+    /// names first). `model` is the command's catalog `model:` override: when
+    /// present it is resolved against the loaded catalog (unknown ids are a
+    /// clean error before any turn starts) and **wins over the custom agent's
+    /// own model override** and the session's runtime model, while the agent
+    /// keeps its prompt, tools, temperature, step budget and T85 permission
+    /// map. The session row, sidecar, runtime model and event bus are never
+    /// mutated, so the override applies to this turn only.
+    pub fn runner_for_command(
+        &self,
+        session: &SessionRecord,
+        agent: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<AgentRunner, String> {
+        let runtime_override = match model.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(model_id) => Some(self.resolve_command_model_wiring(model_id)?),
+            None => None,
+        };
+        Ok(self.runner_for_agent_inner(session, agent, runtime_override))
+    }
+
+    /// T98: resolve a command `model:` override to its provider adapter and
+    /// catalog entry. Reuses the runtime's main provider when the model lives
+    /// on the same provider; otherwise resolves that provider's own API key and
+    /// builds a dedicated adapter. Unknown model ids and providers without a
+    /// key are clean errors (the command never silently runs on another model).
+    fn resolve_command_model_wiring(
+        &self,
+        model_id: &str,
+    ) -> Result<(Arc<dyn Provider>, ModelSpec), String> {
+        let model_id = model_id.trim();
+        let resolved = self.loaded.resolve_model(model_id).map_err(|_| {
+            format!(
+                "Model `{model_id}` is not in the current catalog — choose a catalog model or leave the command's model empty."
+            )
+        })?;
+        let provider = if resolved.provider.id == self.model.provider {
+            Arc::clone(&self.provider)
+        } else {
+            let key = self
+                .loaded
+                .resolve_api_key_for_provider(&resolved.provider.id)
+                .map_err(|error| {
+                    format!(
+                        "Model `{model_id}` uses provider `{}`, which is unavailable: {error}",
+                        resolved.provider.id
+                    )
+                })?;
+            build_provider(resolved.provider, &key)
+        };
+        Ok((provider, resolved.model.clone()))
+    }
+
+    /// The shared body of [`Self::runner_for_agent`],
+    /// [`Self::runner_for_agent_with_model`] and [`Self::runner_for_command`].
+    /// `runtime_override` forces the effective provider/model for this runner
+    /// (the command's catalog model or the runtime's selected model) while
+    /// keeping the selected primary agent's prompt, tools, temperature, steps
+    /// and permission map.
+    fn runner_for_agent_inner(
+        &self,
+        session: &SessionRecord,
+        agent: Option<&str>,
+        runtime_override: Option<(Arc<dyn Provider>, ModelSpec)>,
+    ) -> AgentRunner {
         let primary = agent.and_then(|name| self.custom_primary_agent(name));
         let permission_requester = match primary {
             Some(primary) => self.agent_permission_requester(&primary.definition),
@@ -1086,14 +1160,14 @@ impl Runtime {
         ) = match primary {
             Some(primary) => {
                 let tools = filter_primary_tools(&live_tools, &primary.definition.tools);
-                // T91: a command `model:` override forces the runtime's model
-                // (and its provider), while the custom primary keeps its
-                // prompt, tools, temperature, steps and permission map. The
-                // base prompt is optimized for the effective model.
-                let (provider, model) = if force_runtime_model {
-                    (Arc::clone(&self.provider), self.model.clone())
-                } else {
-                    (Arc::clone(&primary.provider), primary.model.clone())
+                // T91/T98: a command `model:` override (or the runtime's forced
+                // model) wins over the custom primary's own model, while the
+                // agent keeps its prompt, tools, temperature, steps and
+                // permission map. The base prompt is optimized for the
+                // effective model.
+                let (provider, model) = match runtime_override {
+                    Some(override_wiring) => override_wiring,
+                    None => (Arc::clone(&primary.provider), primary.model.clone()),
                 };
                 let system_prompt =
                     self.primary_system_prompt(primary, mcp_section.as_deref(), &model.id);
@@ -1110,15 +1184,30 @@ impl Runtime {
                     system_prompt,
                 )
             }
-            None => (
-                Arc::clone(&self.provider),
-                self.model.clone(),
-                None,
-                self.loaded.config.max_steps_per_turn,
-                live_tools,
-                true,
-                self.system_prompt.clone(),
-            ),
+            None => {
+                let (provider, model) = match runtime_override {
+                    Some(override_wiring) => override_wiring,
+                    None => (Arc::clone(&self.provider), self.model.clone()),
+                };
+                // T98: a command `model:` override on a Build turn keeps the
+                // Build prompt composition (skills, background shells, MCP and
+                // AGENTS.md) but optimizes the base prompt for the effective
+                // model; the session runtime model is unchanged.
+                let system_prompt = if model.id == self.model.id {
+                    self.system_prompt.clone()
+                } else {
+                    self.main_system_prompt_for_model(mcp_section.as_deref(), &model.id)
+                };
+                (
+                    provider,
+                    model,
+                    None,
+                    self.loaded.config.max_steps_per_turn,
+                    live_tools,
+                    true,
+                    system_prompt,
+                )
+            }
         };
         // A reasoning variant selected for the chat model must not leak to a
         // custom primary whose model override does not support it.
@@ -1196,18 +1285,38 @@ impl Runtime {
         mcp_section: Option<&str>,
         model_id: &str,
     ) -> String {
+        let with_mcp = self.main_prompt_before_instructions(mcp_section, model_id);
+        // The custom body goes after skills/background/MCP and **before** the
+        // layered AGENTS.md instructions (which always stay last).
+        let with_agent = compose_system_prompt(&with_mcp, &primary.definition.body);
+        compose_system_prompt(&with_agent, &self.loaded.instructions.text)
+    }
+
+    /// T98: compose the main-chat system prompt for an arbitrary effective
+    /// model id: model-optimized base prompt + model addenda → skills listing →
+    /// background-shell guidance → MCP instructions section → layered
+    /// `AGENTS.md` instructions (project instructions always last). Used for a
+    /// Build turn whose command `model:` override differs from the runtime's
+    /// selected model; the runtime-model path keeps [`Runtime::system_prompt`].
+    fn main_system_prompt_for_model(&self, mcp_section: Option<&str>, model_id: &str) -> String {
+        let with_mcp = self.main_prompt_before_instructions(mcp_section, model_id);
+        compose_system_prompt(&with_mcp, &self.loaded.instructions.text)
+    }
+
+    /// T98: model-optimized base prompt → skills listing → background-shell
+    /// guidance → MCP instructions section (everything before the custom agent
+    /// body and the always-last `AGENTS.md` instructions).
+    fn main_prompt_before_instructions(&self, mcp_section: Option<&str>, model_id: &str) -> String {
         let optimized = optimize_system_prompt(&self.loaded.system_prompt.content, model_id);
         let with_skills = compose_system_prompt_with_skills(&optimized, &self.loaded.skills, "");
         let with_background = compose_system_prompt(
             &with_skills,
             opencode_core::background_shells::BACKGROUND_SHELLS_PROMPT,
         );
-        let with_mcp = match mcp_section {
+        match mcp_section {
             Some(section) => compose_system_prompt(&with_background, section),
             None => with_background,
-        };
-        let with_agent = compose_system_prompt(&with_mcp, &primary.definition.body);
-        compose_system_prompt(&with_agent, &self.loaded.instructions.text)
+        }
     }
 
     /// Build the core custom-subagent wiring from the resolved definitions
@@ -1306,6 +1415,38 @@ impl Runtime {
         agent: &str,
         force_runtime_model: bool,
     ) -> Result<AgentRunner, String> {
+        let runtime_override =
+            force_runtime_model.then(|| (Arc::clone(&self.provider), self.model.clone()));
+        self.command_subtask_runner_inner(session, agent, runtime_override)
+    }
+
+    /// T98: per-invocation subtask child runner for a typed custom command.
+    ///
+    /// Like [`Self::command_subtask_runner`], but the command's catalog
+    /// `model:` override (`model`) wins over the role's own model (agent,
+    /// explore, general or Build); unknown ids are a clean error before the
+    /// child session is created. The parent session's model, mode, agent and
+    /// permissions are untouched.
+    pub fn command_subtask_runner_for_model(
+        &self,
+        session: &SessionRecord,
+        agent: &str,
+        model: Option<&str>,
+    ) -> Result<AgentRunner, String> {
+        let runtime_override = match model.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(model_id) => Some(self.resolve_command_model_wiring(model_id)?),
+            None => None,
+        };
+        self.command_subtask_runner_inner(session, agent, runtime_override)
+    }
+
+    /// Shared body of the T91/T98 subtask runner builders.
+    fn command_subtask_runner_inner(
+        &self,
+        session: &SessionRecord,
+        agent: &str,
+        runtime_override: Option<(Arc<dyn Provider>, ModelSpec)>,
+    ) -> Result<AgentRunner, String> {
         let live_tools = self.live_tools();
         let mcp_section = self.mcp_instructions_section();
         let with_mcp = |prompt: String| -> String {
@@ -1315,11 +1456,10 @@ impl Runtime {
             }
         };
         let store: Arc<dyn MessageStore> = Arc::new(self.repository.clone());
-        let runtime_model = || (Arc::clone(&self.provider), self.model.clone());
-        let runtime_effort = self
-            .reasoning_effort
-            .or(self.loaded.config.reasoning_effort)
-            .filter(|effort| self.model.reasoning_efforts().contains(effort));
+        let runtime_model = || match runtime_override.clone() {
+            Some(override_wiring) => override_wiring,
+            None => (Arc::clone(&self.provider), self.model.clone()),
+        };
         let (
             provider,
             model,
@@ -1331,13 +1471,12 @@ impl Runtime {
             permission_requester,
         ) = match agent {
             "explore" => {
-                let (provider, model) = if force_runtime_model {
-                    runtime_model()
-                } else {
-                    (
+                let (provider, model) = match runtime_override.clone() {
+                    Some(override_wiring) => override_wiring,
+                    None => (
                         Arc::clone(&self.explore_provider),
                         self.explore_model.clone(),
-                    )
+                    ),
                 };
                 let tools: Vec<Arc<dyn Tool>> = live_tools
                     .iter()
@@ -1359,13 +1498,12 @@ impl Runtime {
                 )
             }
             "general" => {
-                let (provider, model) = if force_runtime_model {
-                    runtime_model()
-                } else {
-                    (
+                let (provider, model) = match runtime_override.clone() {
+                    Some(override_wiring) => override_wiring,
+                    None => (
                         Arc::clone(&self.general_provider),
                         self.general_model.clone(),
-                    )
+                    ),
                 };
                 let tools: Vec<Arc<dyn Tool>> = live_tools
                     .iter()
@@ -1388,8 +1526,11 @@ impl Runtime {
             }
             "build" => {
                 // The full main Build prompt and live toolset (minus the
-                // `subagent` tool) on the runtime's selected model.
+                // `subagent` tool) on the runtime's selected model, or the
+                // command's catalog model override (T98).
                 let (provider, model) = runtime_model();
+                let system_prompt =
+                    self.main_system_prompt_for_model(mcp_section.as_deref(), &model.id);
                 let tools: Vec<Arc<dyn Tool>> = live_tools
                     .iter()
                     .filter(|tool| tool.name() != "subagent")
@@ -1398,7 +1539,7 @@ impl Runtime {
                 (
                     provider,
                     model,
-                    self.system_prompt.clone(),
+                    system_prompt,
                     tools,
                     AgentMode::Build,
                     self.loaded.config.max_steps_per_turn,
@@ -1416,10 +1557,9 @@ impl Runtime {
                             "unknown agent `{other}`; expected `explore`, `general`, or a loaded custom agent"
                         ));
                 };
-                let (provider, model) = if force_runtime_model {
-                    runtime_model()
-                } else {
-                    (Arc::clone(&custom.provider), custom.model.clone())
+                let (provider, model) = match runtime_override.clone() {
+                    Some(override_wiring) => override_wiring,
+                    None => (Arc::clone(&custom.provider), custom.model.clone()),
                 };
                 let mut tools = filter_primary_tools(&live_tools, &custom.definition.tools);
                 tools.retain(|tool| tool.name() != "subagent");
@@ -1468,15 +1608,12 @@ impl Runtime {
             }
         };
         // A reasoning variant selected for the chat model must not leak to a
-        // child whose effective model does not support it. For a forced model
-        // the runtime model's effort is reused.
-        let reasoning_effort = if force_runtime_model {
-            runtime_effort
-        } else {
-            self.reasoning_effort
-                .or(self.loaded.config.reasoning_effort)
-                .filter(|effort| model.reasoning_efforts().contains(effort))
-        };
+        // child whose effective model does not support it (including a command
+        // `model:` override on another catalog model).
+        let reasoning_effort = self
+            .reasoning_effort
+            .or(self.loaded.config.reasoning_effort)
+            .filter(|effort| model.reasoning_efforts().contains(effort));
         let snapshots: Arc<dyn SnapshotManager> = Arc::new(self.snapshot_manager.clone());
         let config = AgentRunnerConfig::new(session.id, provider, model, system_prompt, store)
             .with_tools(tools)
@@ -1506,22 +1643,44 @@ impl Runtime {
         agent: &str,
         force_runtime_model: bool,
     ) -> Result<(String, AgentMode), String> {
+        let override_model = force_runtime_model.then(|| self.model.clone());
+        self.command_subtask_target_inner(agent, override_model.as_ref())
+    }
+
+    /// T98: effective model id and mode of a `subtask: true` command child when
+    /// the command carries a catalog `model:` override. Identical to
+    /// [`Self::command_subtask_target`] except the resolved command model wins
+    /// over the role's own model; unknown ids are a clean error before the
+    /// child session is created.
+    pub fn command_subtask_target_for_model(
+        &self,
+        agent: &str,
+        model: Option<&str>,
+    ) -> Result<(String, AgentMode), String> {
+        let override_model = match model.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(model_id) => Some(self.resolve_command_model_wiring(model_id)?.1),
+            None => None,
+        };
+        self.command_subtask_target_inner(agent, override_model.as_ref())
+    }
+
+    /// Shared body of the T91/T98 subtask target resolvers.
+    fn command_subtask_target_inner(
+        &self,
+        agent: &str,
+        override_model: Option<&ModelSpec>,
+    ) -> Result<(String, AgentMode), String> {
         match agent {
-            "build" => Ok((self.model.id.clone(), AgentMode::Build)),
+            "build" => Ok((
+                override_model.unwrap_or(&self.model).id.clone(),
+                AgentMode::Build,
+            )),
             "explore" => {
-                let model = if force_runtime_model {
-                    &self.model
-                } else {
-                    &self.explore_model
-                };
+                let model = override_model.unwrap_or(&self.explore_model);
                 Ok((model.id.clone(), AgentMode::Explore))
             }
             "general" => {
-                let model = if force_runtime_model {
-                    &self.model
-                } else {
-                    &self.general_model
-                };
+                let model = override_model.unwrap_or(&self.general_model);
                 Ok((model.id.clone(), AgentMode::Build))
             }
             other => {
@@ -1534,11 +1693,7 @@ impl Runtime {
                         "unknown agent `{other}`; expected `build`, `explore`, `general`, or a loaded custom agent"
                     ));
                 };
-                let model = if force_runtime_model {
-                    &self.model
-                } else {
-                    &custom.model
-                };
+                let model = override_model.unwrap_or(&custom.model);
                 let mut tools = filter_primary_tools(&self.live_tools(), &custom.definition.tools);
                 tools.retain(|tool| tool.name() != "subagent");
                 let mode = if tools.iter().all(|tool| tool.is_read_only()) {
