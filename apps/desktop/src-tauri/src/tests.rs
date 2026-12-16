@@ -229,6 +229,41 @@ fn bash_tool_turn(command: &str) -> Vec<String> {
     ]
 }
 
+/// One assistant tool-use turn calling the built-in `skill` loader tool (T33).
+fn skill_tool_turn(id: &str) -> Vec<String> {
+    let arguments = serde_json::to_string(&json!({"id": id})).expect("skill args");
+    vec![
+        message_start(),
+        sse(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_desktop_skill",
+                    "name": "skill",
+                    "input": {},
+                },
+            }),
+        ),
+        sse(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": arguments},
+            }),
+        ),
+        sse(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ),
+        message_delta("tool_use", 22),
+        message_stop(),
+    ]
+}
+
 /// One scripted provider response.
 pub(crate) struct ScriptedTurn {
     frames: Vec<String>,
@@ -6507,6 +6542,11 @@ async fn composer_menu_lists_builtins_custom_commands_and_workspace_files() {
 
     let (runtime, _sink) = start_runtime(&fixture).await;
     let menu = runtime.composer_menu().await.expect("composer menu");
+    assert!(
+        menu.skills.is_empty(),
+        "a workspace with no SKILL.md files lists no skills: {:?}",
+        menu.skills
+    );
 
     // Built-ins stay in palette order, then the custom command is appended.
     let names: Vec<&str> = menu
@@ -6566,6 +6606,198 @@ async fn composer_menu_lists_builtins_custom_commands_and_workspace_files() {
     assert!(
         menu.files.len() <= opencode_tui::tui::completions::MAX_WORKSPACE_FILES,
         "workspace file list is capped"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn composer_menu_lists_loaded_skills_with_scope_and_project_override() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let write_skill = |dir: &Path, markdown: &str| {
+        std::fs::create_dir_all(dir).expect("create skill dir");
+        std::fs::write(dir.join("SKILL.md"), markdown).expect("write SKILL.md");
+    };
+
+    // Global-only skill, a global skill the project overrides, and a
+    // project-only skill. `.opencode/skills/.../SKILL.md` stays hidden from the
+    // `@` workspace file listing.
+    write_skill(
+        &fixture.paths.global_skills_dir.join("commit-messages"),
+        "---\nname: Commit Messages\ndescription: Draft conventional commit messages.\n---\nGLOBAL COMMIT BODY\n",
+    );
+    write_skill(
+        &fixture.paths.global_skills_dir.join("shared"),
+        "---\nname: Shared Global\ndescription: Global version.\n---\nGLOBAL SHARED BODY\n",
+    );
+    write_skill(
+        &fixture.paths.project_skills_dir.join("release-notes"),
+        "---\nname: Release Notes\ndescription: Write user-facing release notes.\n---\nPROJECT RELEASE BODY\n",
+    );
+    write_skill(
+        &fixture.paths.project_skills_dir.join("shared"),
+        "---\nname: Shared Project\ndescription: Project version wins.\n---\nPROJECT SHARED BODY\n",
+    );
+
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let menu = runtime.composer_menu().await.expect("composer menu");
+
+    let ids: Vec<&str> = menu.skills.iter().map(|skill| skill.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["commit-messages", "release-notes", "shared"],
+        "skills are sorted by id and a same-id global skill is replaced, not duplicated"
+    );
+    let commit = &menu.skills[0];
+    assert_eq!(commit.name, "Commit Messages");
+    assert_eq!(
+        commit.description.as_deref(),
+        Some("Draft conventional commit messages.")
+    );
+    assert_eq!(commit.scope, "global");
+    assert_eq!(
+        commit.path,
+        opencode_core::normalize_path(
+            &fixture
+                .paths
+                .global_skills_dir
+                .join("commit-messages/SKILL.md")
+        ),
+        "skill path is the normalized source SKILL.md path"
+    );
+    let release = &menu.skills[1];
+    assert_eq!(release.name, "Release Notes");
+    assert_eq!(
+        release.description.as_deref(),
+        Some("Write user-facing release notes.")
+    );
+    assert_eq!(release.scope, "project");
+    assert_eq!(
+        release.path,
+        opencode_core::normalize_path(
+            &fixture
+                .paths
+                .project_skills_dir
+                .join("release-notes/SKILL.md")
+        )
+    );
+    let shared = &menu.skills[2];
+    assert_eq!(shared.name, "Shared Project");
+    assert_eq!(shared.description.as_deref(), Some("Project version wins."));
+    assert_eq!(shared.scope, "project");
+    assert!(
+        menu.skills.iter().all(|skill| !skill.path.contains("\\")),
+        "skill paths use `/` separators: {:?}",
+        menu.skills
+    );
+    assert!(
+        menu.files
+            .iter()
+            .all(|path| !path.contains(".opencode/") && !path.starts_with('.')),
+        "skill files stay out of the `@` file listing: {:?}",
+        menu.files
+    );
+
+    // The skill loader is the last built-in tool on the desktop runner.
+    let tools = runtime.active_tool_names().await;
+    assert_eq!(
+        tools.last().map(String::as_str),
+        Some("skill"),
+        "tools: {tools:?}"
+    );
+    assert_eq!(
+        tools.iter().filter(|name| name.as_str() == "skill").count(),
+        1,
+        "exactly one skill tool: {tools:?}"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_mentioning_a_skill_runs_the_skill_tool_after_read_permission() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(skill_tool_turn("release-notes")),
+        ScriptedTurn::new(text_turn("Release notes drafted.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let skill_dir = fixture.workspace.join(".opencode/skills/release-notes");
+    std::fs::create_dir_all(&skill_dir).expect("create project skill dir");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: Release Notes\ndescription: Write user-facing release notes.\n---\n# Workflow\n\nSKILL-BODY-MARKER: mention the release token.\n",
+    )
+    .expect("write project SKILL.md");
+
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let accepted = runtime
+        .send_prompt("@release-notes draft notes for this diff")
+        .await
+        .expect("prompt accepted");
+
+    // The skill tool is gated by the read permission on its `skill:<id>` target.
+    let requested = wait_for_event(
+        &sink,
+        |event| matches!(event, AgentEvent::PermissionRequested { .. }),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("skill permission requested");
+    let request = match requested {
+        AgentEvent::PermissionRequested { request } => request,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    assert_eq!(request.action, PermissionAction::Read);
+    assert_eq!(request.target, "skill:release-notes");
+    let delivered = runtime
+        .reply_permission(&request.id.to_string(), PermissionDecision::Allow)
+        .await
+        .expect("reply accepted");
+    assert!(delivered, "decision delivered to the waiting skill call");
+
+    let finished = wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+    match finished {
+        AgentEvent::TurnFinished { steps, reason, .. } => {
+            assert_eq!(steps, 2, "skill tool step + final answer step");
+            assert_eq!(reason, TurnStopReason::Completed);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    let requests = provider.requests();
+    assert!(requests.len() >= 2, "expected at least two provider calls");
+    let first = &requests[0];
+    assert!(
+        first.contains("## Available skills"),
+        "system prompt lists available skills on the first request"
+    );
+    assert!(first.contains("<id>release-notes</id>"));
+    assert!(first.contains("Write user-facing release notes."));
+    assert!(
+        first.contains("@release-notes draft notes for this diff"),
+        "the mention token reaches the model as plain user text"
+    );
+    assert!(
+        first.contains("`@<skill-id>`"),
+        "the prompt tells the model that @mentions load via the skill tool"
+    );
+    assert!(
+        !first.contains("SKILL-BODY-MARKER"),
+        "the skill body is not auto-dumped into the prompt before the tool call"
+    );
+    let second = &requests[1];
+    assert!(
+        second.contains("SKILL-BODY-MARKER"),
+        "the skill body reaches the model as the tool result"
+    );
+    assert!(
+        second.contains("skill_content"),
+        "the result uses the OpenCode-shaped skill_content block"
     );
 
     runtime.shutdown().await;
@@ -6755,6 +6987,13 @@ async fn composer_and_compact_ipc_commands_are_registered_with_the_documented_wi
         "---\ndescription: Explain a file\n---\nExplain $ARGUMENTS in detail.\n",
     )
     .expect("write custom command");
+    let skill_dir = fixture.paths.project_skills_dir.join("ipc-skill");
+    std::fs::create_dir_all(&skill_dir).expect("create skill dir");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: IPC Skill\ndescription: Listed over IPC.\n---\nIPC-SKILL-BODY\n",
+    )
+    .expect("write project skill");
 
     let app = crate::with_commands(mock_builder())
         .build(mock_context_with_updater_plugin())
@@ -6799,6 +7038,23 @@ async fn composer_and_compact_ipc_commands_are_registered_with_the_documented_wi
             .iter()
             .all(|file| !file.as_str().unwrap_or_default().starts_with(".opencode/")),
         "hidden files stay out of the IPC file list: {files:?}"
+    );
+    let skills = menu["skills"].as_array().expect("skills array");
+    assert_eq!(
+        skills.len(),
+        1,
+        "loaded project skills are listed over IPC: {skills:?}"
+    );
+    assert_eq!(skills[0]["id"], "ipc-skill");
+    assert_eq!(skills[0]["name"], "IPC Skill");
+    assert_eq!(skills[0]["description"], "Listed over IPC.");
+    assert_eq!(skills[0]["scope"], "project");
+    assert!(
+        skills[0]["path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("/ipc-skill/SKILL.md")),
+        "skill path over IPC: {}",
+        skills[0]["path"]
     );
 
     // `compact_now` is registered; without a session it rejects with the clean

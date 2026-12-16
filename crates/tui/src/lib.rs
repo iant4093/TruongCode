@@ -21,4 +21,5 @@
 pub mod cli;
 pub mod model_prompt;
 pub mod runtime;
+pub mod skills;
 pub mod tui;

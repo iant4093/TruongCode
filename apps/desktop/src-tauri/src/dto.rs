@@ -493,14 +493,37 @@ pub struct ComposerCommand {
     pub builtin: bool,
 }
 
+/// One loaded agent skill offered for `@` mention autocomplete (T33).
+///
+/// Built from the live runtime's loaded global + project skills (project
+/// overrides a same-id global skill), sorted by id. `id` is the directory-name
+/// skill id that the `skill` tool resolves and that `@<id>` mentions insert;
+/// `path` is the source `SKILL.md` location, display-only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposerSkill {
+    /// Stable skill id (skill directory name, e.g. `release-notes`).
+    pub id: String,
+    /// Display name from frontmatter `name` (falls back to the id).
+    pub name: String,
+    /// Optional one-line description from frontmatter.
+    pub description: Option<String>,
+    /// Configuration layer the skill came from: `"global"` or `"project"`.
+    pub scope: String,
+    /// Source `SKILL.md` path, normalized to `/` separators.
+    pub path: String,
+}
+
 /// Complete composer autocomplete payload returned by `get_composer_menu`:
-/// slash commands plus `@` workspace files (normalized relative paths).
+/// slash commands, `@` workspace files (normalized relative paths) and loaded
+/// agent skills.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComposerMenu {
     /// Built-in commands first, then custom `.opencode/commands` entries.
     pub commands: Vec<ComposerCommand>,
     /// Workspace files for `@` mentions, sorted and capped by the host.
     pub files: Vec<String>,
+    /// Loaded global + project skills for `@` mentions, sorted by id.
+    pub skills: Vec<ComposerSkill>,
 }
 
 // ---------------------------------------------------------------------------
@@ -876,6 +899,13 @@ mod tests {
                 },
             ],
             files: vec!["README.md".to_owned(), "src/main.rs".to_owned()],
+            skills: vec![ComposerSkill {
+                id: "release-notes".to_owned(),
+                name: "Release Notes".to_owned(),
+                description: Some("Write user-facing release notes.".to_owned()),
+                scope: "project".to_owned(),
+                path: "/work/demo/.opencode/skills/release-notes/SKILL.md".to_owned(),
+            }],
         };
         let value = serde_json::to_value(&menu).expect("serialize composer menu");
         assert_eq!(
@@ -898,6 +928,15 @@ mod tests {
                     },
                 ],
                 "files": ["README.md", "src/main.rs"],
+                "skills": [
+                    {
+                        "id": "release-notes",
+                        "name": "Release Notes",
+                        "description": "Write user-facing release notes.",
+                        "scope": "project",
+                        "path": "/work/demo/.opencode/skills/release-notes/SKILL.md",
+                    },
+                ],
             })
         );
         let round_trip: ComposerMenu =

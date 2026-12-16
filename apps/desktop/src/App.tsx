@@ -78,6 +78,7 @@ import {
   type AgentMode,
   type ComposerCommand,
   type ComposerMenu,
+  type ComposerSkill,
   type HomeOverview,
   type HomeSession,
   type McpServerInput,
@@ -475,6 +476,8 @@ const PROJECT_MENU_ICONS: Record<string, ContextMenuIcon> = {
 
 /** Stable empty `@` file list while the composer menu is loading. */
 const NO_FILES: readonly string[] = [];
+/** Stable empty skill list so the composer prop identity never churns. */
+const NO_SKILLS: readonly ComposerSkill[] = [];
 
 /** Stable empty session list while the Home overview is loading. */
 const NO_SESSIONS: readonly HomeSession[] = [];
@@ -5468,6 +5471,7 @@ export function App() {
     [state.composerMenu],
   );
   const composerFiles = state.composerMenu?.files ?? NO_FILES;
+  const composerSkills = state.composerMenu?.skills ?? NO_SKILLS;
 
   // Cheap transcript change signal for the auto-follow effect. Turns are
   // immutable: every delta, tool update, status change or resync replaces the
@@ -6184,6 +6188,7 @@ export function App() {
           onOpenProjectMenu={onOpenProjectMenuStable}
           commands={composerCommands}
           files={composerFiles}
+          skills={composerSkills}
           onCommand={onComposerCommandStable}
           onMenuOpen={handleComposerMenuOpen}
           onSend={onSendStable}

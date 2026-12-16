@@ -12,6 +12,7 @@ pub mod grep;
 pub mod list;
 pub mod path_guard;
 pub mod read;
+pub mod skill;
 pub mod todowrite;
 pub mod truncate;
 pub mod webfetch;

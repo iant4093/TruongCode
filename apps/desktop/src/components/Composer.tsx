@@ -35,6 +35,7 @@ import {
   Folder,
   ListPlus,
   Plus,
+  Sparkles,
   Square,
   Terminal,
 } from 'lucide-react';
@@ -43,6 +44,7 @@ import {
   workspaceRelativePath,
   type AgentMode,
   type ComposerCommand,
+  type ComposerSkill,
   type ModelDto,
   type ReasoningEffort,
   type ReasoningVariant,
@@ -51,11 +53,18 @@ import {
   COMPOSER_PLACEHOLDER,
   COMPOSER_QUEUE_PLACEHOLDER,
   MAX_COMPOSER_ITEMS,
+  MAX_SKILL_ITEMS,
   MAX_SLASH_ITEMS,
   applyMention,
+  buildMentionItems,
   detectComposerTrigger,
   filterCommands,
-  filterWorkspaceFiles,
+  groupMentionItems,
+  isMentionableSkillId,
+  mentionEmptyLabel,
+  stepMentionIndex,
+  type MentionGroup,
+  type MentionItem,
 } from '../lib/composer';
 import { caretOnFirstLine, caretOnLastLine, type HistoryDirection } from '../lib/drafts';
 import { describeError } from '../lib/format';
@@ -78,7 +87,7 @@ const AGENT_OPTIONS = [
 
 type PopupItem =
   | { kind: 'command'; command: ComposerCommand }
-  | { kind: 'file'; path: string };
+  | MentionItem;
 
 function ComposerImpl({
   value,
@@ -91,6 +100,7 @@ function ComposerImpl({
   focusSignal,
   commands,
   files,
+  skills,
   mode,
   modePending,
   onMode,
@@ -172,8 +182,10 @@ function ComposerImpl({
   commands: readonly ComposerCommand[];
   /** Workspace-relative files offered for `@` context mentions. */
   files: readonly string[];
+  /** Loaded agent skills offered for `@` mentions (T33); empty when none exist. */
+  skills: readonly ComposerSkill[];
   onCommand: (command: ComposerCommand) => void;
-  /** Called when a popup opens so the host can refresh workspace files. */
+  /** Called when a popup opens so the host can refresh workspace files and skills. */
   onMenuOpen?: () => void;
   /** Surface an attach failure (outside workspace, unreadable file) as a toast. */
   onAttachError: (message: string) => void;
@@ -214,6 +226,10 @@ function ComposerImpl({
   const [caret, setCaret] = useState(value.length);
   const [dismissed, setDismissed] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
+  // Signature of the result set the highlight belongs to; when the query or
+  // rows change the first row must be highlighted *during* that render, so a
+  // fast Enter right after typing can never pick a stale row index.
+  const [activeSignature, setActiveSignature] = useState<string | null>(null);
   // Height budget for the popup: at most 440px, but never taller than the space
   // above the composer in the current viewport (e.g. 940×640 empty state), so
   // a 13-row slash list scrolls inside the popup instead of clipping off-screen.
@@ -256,6 +272,14 @@ function ComposerImpl({
     return detectComposerTrigger(value, caret);
   }, [value, caret, dismissed, locked]);
 
+  // Only mention-safe skill ids (no whitespace, no leading `@`) can be inserted
+  // as one `@<id>` token; others stay available to the model via the prompt
+  // listing + `skill` tool but are not offered as mention rows.
+  const mentionSkills = useMemo(
+    () => skills.filter((skill) => isMentionableSkillId(skill.id)),
+    [skills],
+  );
+
   const items = useMemo<PopupItem[]>(() => {
     if (trigger === null) return [];
     if (trigger.kind === 'slash') {
@@ -264,32 +288,53 @@ function ComposerImpl({
         command,
       }));
     }
-    return filterWorkspaceFiles(files, trigger.query, MAX_COMPOSER_ITEMS).map((path) => ({
-      kind: 'file' as const,
-      path,
-    }));
-  }, [trigger, commands, files]);
+    // `@` mentions: matching Skills first, then workspace Files (T33).
+    return buildMentionItems(files, mentionSkills, trigger.query, {
+      skills: MAX_SKILL_ITEMS,
+      files: MAX_COMPOSER_ITEMS,
+    });
+  }, [trigger, commands, files, mentionSkills]);
+
+  // Sections are rendered whenever the workspace has mentionable skills, so
+  // the `@` popup reads "Skills" + "Files"; a skill-less workspace keeps the
+  // original flat file list (and its "Workspace files" label) unchanged.
+  const showMentionSections = trigger?.kind === 'mention' && mentionSkills.length > 0;
+  const mentionGroups = useMemo<MentionGroup[]>(() => {
+    if (trigger?.kind !== 'mention' || !showMentionSections) return [];
+    return groupMentionItems(items.filter((item): item is MentionItem => item.kind !== 'command'));
+  }, [trigger, showMentionSections, items]);
 
   const triggerKind = trigger?.kind ?? null;
   const itemSignature = `${triggerKind ?? ''}:${trigger?.query ?? ''}:${items.length}`;
-  const popupOpen = trigger !== null && items.length > 0;
+  if (activeSignature !== itemSignature) {
+    setActiveSignature(itemSignature);
+    setActiveIndex(0);
+  }
+  // A mention query that matches nothing shows a non-selectable empty state
+  // instead of silently vanishing; slash commands keep their old behavior.
+  const mentionEmpty = trigger?.kind === 'mention' && items.length === 0;
+  const popupOpen = trigger !== null && (items.length > 0 || mentionEmpty);
   const active = items.length === 0 ? 0 : Math.min(Math.max(activeIndex, 0), items.length - 1);
 
   useLayoutEffect(() => {
     if (!popupOpen) return;
     const place = () => {
-      const top = wrapRef.current?.getBoundingClientRect().top ?? window.innerHeight;
-      setPopupMaxHeight(Math.max(160, Math.min(440, Math.round(top - 16))));
+      const wrap = wrapRef.current;
+      const top = wrap?.getBoundingClientRect().top ?? window.innerHeight;
+      // The popup is anchored inside the composer wrap, but the workbench
+      // content viewport clips it (`overflow: hidden`). Keep the popup's top
+      // below that viewport's top edge, otherwise the Skills/Files section
+      // headers (or the first slash rows) get cut off on short windows such as
+      // 940×640 — the popup must scroll internally instead of losing its top.
+      const viewportTop =
+        wrap?.closest('.content-viewport')?.getBoundingClientRect().top ?? 0;
+      const available = Math.round(top - viewportTop - 14);
+      setPopupMaxHeight(Math.max(160, Math.min(440, available)));
     };
     place();
     window.addEventListener('resize', place);
     return () => window.removeEventListener('resize', place);
   }, [popupOpen, items.length]);
-
-  // Highlight the first match for every new query / result set.
-  useEffect(() => {
-    setActiveIndex(0);
-  }, [itemSignature]);
 
   // The workspace file list is live: refresh it when a popup opens.
   useEffect(() => {
@@ -396,7 +441,10 @@ function ComposerImpl({
       });
       return;
     }
-    const inserted = applyMention(value, trigger, item.path);
+    // Skill rows insert the OpenCode-style `@<skill-id>` mention token; file
+    // rows keep inserting `@<path>` exactly as before.
+    const token = item.kind === 'skill' ? item.skill.id : item.path;
+    const inserted = applyMention(value, trigger, token);
     pendingCaret.current = inserted.caret;
     setDismissed(false);
     setCaret(inserted.caret);
@@ -547,15 +595,23 @@ function ComposerImpl({
   }
 
   function handleKeydown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (popupOpen) {
+    if (popupOpen && (items.length > 0 || event.key === 'Escape')) {
+      if (items.length === 0) {
+        // Mention empty state: only Escape closes it; arrows/Enter fall
+        // through so the typed text can still be sent as a normal prompt.
+        event.preventDefault();
+        event.stopPropagation();
+        setDismissed(true);
+        return;
+      }
       if (event.key === 'ArrowDown') {
         event.preventDefault();
-        setActiveIndex((active + 1) % items.length);
+        setActiveIndex(stepMentionIndex(active, 1, items.length));
         return;
       }
       if (event.key === 'ArrowUp') {
         event.preventDefault();
-        setActiveIndex((active - 1 + items.length) % items.length);
+        setActiveIndex(stepMentionIndex(active, -1, items.length));
         return;
       }
       if (event.key === 'Escape') {
@@ -654,6 +710,70 @@ function ComposerImpl({
     }
   }
 
+  function renderRow(item: PopupItem, index: number) {
+    const selected = index === active;
+    const optionId = `${listId}-option-${index}`;
+    if (item.kind === 'command') {
+      return (
+        <div
+          key={`command:${item.command.name}:${index}`}
+          id={optionId}
+          role="option"
+          aria-selected={selected}
+          className={`composer-popup-row${selected ? ' is-active' : ''}`}
+          onMouseMove={() => setActiveIndex(index)}
+          onClick={() => selectItem(index)}
+        >
+          <Terminal size={13} className="composer-popup-icon" aria-hidden="true" />
+          <span className="composer-popup-name mono">/{item.command.name}</span>
+          <span className="composer-popup-description">{item.command.description}</span>
+          {item.command.hint && (
+            <span className="composer-popup-hint mono">{item.command.hint}</span>
+          )}
+        </div>
+      );
+    }
+    if (item.kind === 'skill') {
+      return (
+        <div
+          key={`skill:${item.skill.id}:${index}`}
+          id={optionId}
+          role="option"
+          aria-selected={selected}
+          data-mention-kind="skill"
+          data-skill-id={item.skill.id}
+          data-skill-scope={item.skill.scope}
+          className={`composer-popup-row composer-popup-skill${selected ? ' is-active' : ''}`}
+          onMouseMove={() => setActiveIndex(index)}
+          onClick={() => selectItem(index)}
+          title={`${item.skill.name} · ${item.skill.scope === 'project' ? 'project' : 'global'} skill — inserts @${item.skill.id}`}
+        >
+          <Sparkles size={13} className="composer-popup-icon" aria-hidden="true" />
+          <span className="composer-popup-name mono">@{item.skill.id}</span>
+          <span className="composer-popup-badge">Skill</span>
+          {item.skill.description && (
+            <span className="composer-popup-description">{item.skill.description}</span>
+          )}
+        </div>
+      );
+    }
+    return (
+      <div
+        key={`file:${item.path}:${index}`}
+        id={optionId}
+        role="option"
+        aria-selected={selected}
+        data-mention-kind="file"
+        className={`composer-popup-row composer-popup-file${selected ? ' is-active' : ''}`}
+        onMouseMove={() => setActiveIndex(index)}
+        onClick={() => selectItem(index)}
+      >
+        <FileText size={13} className="composer-popup-icon" aria-hidden="true" />
+        <span className="composer-popup-path mono">{item.path}</span>
+      </div>
+    );
+  }
+
   return (
     <div className="composer-wrap" ref={wrapRef}>
       {plusOpen && plusRef.current && (
@@ -671,44 +791,37 @@ function ComposerImpl({
           className="composer-popup"
           style={{ maxHeight: popupMaxHeight }}
           role="listbox"
-          aria-label={trigger?.kind === 'slash' ? 'Slash commands' : 'Workspace files'}
+          aria-label={
+            trigger?.kind === 'slash'
+              ? 'Slash commands'
+              : showMentionSections
+                ? 'Mention files and skills'
+                : 'Workspace files'
+          }
           onMouseDown={(event) => event.preventDefault()}
         >
-          {items.map((item, index) => {
-            const selected = index === active;
-            const optionId = `${listId}-option-${index}`;
-            return item.kind === 'command' ? (
+          {mentionEmpty ? (
+            <div className="composer-popup-empty" role="presentation">
+              {mentionEmptyLabel(mentionSkills)}
+            </div>
+          ) : showMentionSections ? (
+            mentionGroups.map((group) => (
               <div
-                key={`command:${item.command.name}:${index}`}
-                id={optionId}
-                role="option"
-                aria-selected={selected}
-                className={`composer-popup-row${selected ? ' is-active' : ''}`}
-                onMouseEnter={() => setActiveIndex(index)}
-                onClick={() => selectItem(index)}
+                key={group.kind}
+                className="composer-popup-group"
+                role="group"
+                aria-label={group.label}
               >
-                <Terminal size={13} className="composer-popup-icon" aria-hidden="true" />
-                <span className="composer-popup-name mono">/{item.command.name}</span>
-                <span className="composer-popup-description">{item.command.description}</span>
-                {item.command.hint && (
-                  <span className="composer-popup-hint mono">{item.command.hint}</span>
-                )}
+                <div className="composer-popup-section" role="presentation">
+                  <span className="composer-popup-section-label">{group.label}</span>
+                  <span className="composer-popup-section-count">{group.items.length}</span>
+                </div>
+                {group.items.map((item, offset) => renderRow(item, group.start + offset))}
               </div>
-            ) : (
-              <div
-                key={`file:${item.path}:${index}`}
-                id={optionId}
-                role="option"
-                aria-selected={selected}
-                className={`composer-popup-row composer-popup-file${selected ? ' is-active' : ''}`}
-                onMouseEnter={() => setActiveIndex(index)}
-                onClick={() => selectItem(index)}
-              >
-                <FileText size={13} className="composer-popup-icon" aria-hidden="true" />
-                <span className="composer-popup-path mono">{item.path}</span>
-              </div>
-            );
-          })}
+            ))
+          ) : (
+            items.map((item, index) => renderRow(item, index))
+          )}
         </div>
       )}
       <form className="composer-card" onSubmit={handleSubmit} noValidate>
@@ -722,7 +835,7 @@ function ComposerImpl({
           aria-expanded={popupOpen}
           aria-controls={popupOpen ? listId : undefined}
           aria-activedescendant={
-            popupOpen ? `${listId}-option-${active}` : undefined
+            popupOpen && items.length > 0 ? `${listId}-option-${active}` : undefined
           }
           aria-keyshortcuts="Enter Meta+Enter Control+Enter Alt+Enter"
           title={
