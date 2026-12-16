@@ -5,7 +5,7 @@
 // the composer picker, Projects reads the live Home overview, Providers reads
 // get_setup_info and opens the existing guided setup, About hosts the existing
 // Updates card and external links.
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { providerBlurb } from '../lib/onboarding';
 import { ExternalLink, Folder, KeyRound, Plus, RefreshCw, Search, X } from 'lucide-react';
 import type { HomeOverview, ModelDto, SetupInfo, SetupProvider } from '../contract';
@@ -396,6 +396,117 @@ export function AppearancePanel({
 // Models
 // ---------------------------------------------------------------------------
 
+/**
+ * One model-preference card in Settings → Models (T19 title generation, T41
+ * subagent/Explore model). Both selects offer **Automatic** plus every catalog
+ * model grouped by provider, ignore the hidden-models preference and the model
+ * search, show a pending spinner, inline error and busy/locked hints, and are
+ * disabled while the saved overview is unavailable. `kind` picks the DOM
+ * ids/classes (`settings-title-model-*` / `settings-subagent-model-*`).
+ */
+function ModelOverrideCard({
+  kind,
+  label,
+  description,
+  model,
+  models,
+  ready,
+  pending,
+  error,
+  disabled,
+  busy,
+  locked,
+  notReadyHint,
+  busyHint,
+  lockedHint,
+  idleHint,
+  onSelect,
+}: {
+  kind: 'title' | 'subagent';
+  label: string;
+  description: ReactNode;
+  /** Current global preference (null = Automatic). */
+  model: string | null;
+  models: readonly ModelDto[];
+  /** False until the settings overview has loaded the saved preference. */
+  ready: boolean;
+  /** True while this preference's IPC command is in flight. */
+  pending: boolean;
+  error: string | null;
+  /** True while the other model-preference change is in flight. */
+  disabled: boolean;
+  /** True while a chat turn is running (model preference changes are refused then). */
+  busy: boolean;
+  /** True while an app update is installing. */
+  locked: boolean;
+  notReadyHint: string;
+  busyHint: string;
+  lockedHint: string;
+  idleHint: ReactNode;
+  onSelect: (model: string | null) => void;
+}) {
+  const grouping = useMemo(() => groupModelsByProvider(models, ''), [models]);
+  const id = `settings-${kind}-model`;
+  const controlsDisabled = !ready || pending || disabled || busy || locked;
+  const missingFromCatalog = model !== null && !models.some((entry) => entry.id === model);
+  return (
+    <div className={`card settings-${kind}-model-card`}>
+      <div className={`settings-${kind}-model-row`}>
+        <div className={`settings-${kind}-model-copy`}>
+          <label htmlFor={id} className="settings-card-title">
+            {label}
+          </label>
+          <p className="muted settings-card-description">{description}</p>
+        </div>
+        <div className={`settings-${kind}-model-control`}>
+          <select
+            id={id}
+            className={`text-input settings-${kind}-model-select`}
+            aria-label={label}
+            value={model ?? ''}
+            onChange={(event) => onSelect(event.target.value === '' ? null : event.target.value)}
+            disabled={controlsDisabled}
+            aria-busy={pending || undefined}
+          >
+            <option value="">Automatic</option>
+            {grouping.groups.map((group) => (
+              <optgroup key={group.providerId} label={group.providerLabel}>
+                {group.models.map((entry) => (
+                  <option key={entry.id} value={entry.id}>
+                    {modelDisplayName(entry.id)}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+            {missingFromCatalog && model !== null && (
+              <option value={model}>{modelDisplayName(model)} (not in catalog)</option>
+            )}
+          </select>
+          {pending && <Spinner size={14} />}
+        </div>
+      </div>
+      {error !== null && (
+        <div className={`error-banner settings-${kind}-model-error`} role="alert">
+          {error}
+        </div>
+      )}
+      {!ready ? (
+        <p className={`muted settings-${kind}-model-hint`}>{notReadyHint}</p>
+      ) : busy ? (
+        <p className={`settings-${kind}-model-hint is-warn`} role="status">
+          {busyHint}
+        </p>
+      ) : locked ? (
+        <p className={`settings-${kind}-model-hint is-warn`} role="status">
+          {lockedHint}
+        </p>
+      ) : (
+        <p className={`muted settings-${kind}-model-hint`}>{idleHint}</p>
+      )}
+    </div>
+  );
+}
+
 export function ModelsPanel({
   models,
   preferences,
@@ -406,9 +517,14 @@ export function ModelsPanel({
   titleModelReady,
   titleModelPending,
   titleModelError,
-  titleBusy,
+  subagentModel,
+  subagentModelReady,
+  subagentModelPending,
+  subagentModelError,
+  modelBusy,
   locked,
   onSetTitleModel,
+  onSetSubagentModel,
 }: {
   models: readonly ModelDto[];
   preferences: UiPreferences;
@@ -422,21 +538,25 @@ export function ModelsPanel({
   /** True while `set_title_model` is in flight. */
   titleModelPending: boolean;
   titleModelError: string | null;
-  /** True while a chat turn is running (title changes are refused then). */
-  titleBusy: boolean;
+  /** Current global `[agents.explore] model` (null = Automatic). */
+  subagentModel: string | null;
+  /** False until the settings overview has loaded the saved subagent model. */
+  subagentModelReady: boolean;
+  /** True while `set_subagent_model` is in flight. */
+  subagentModelPending: boolean;
+  subagentModelError: string | null;
+  /** True while a chat turn is running (model preference changes are refused then). */
+  modelBusy: boolean;
   /** True while an app update is installing. */
   locked: boolean;
   onSetTitleModel: (model: string | null) => void;
+  onSetSubagentModel: (model: string | null) => void;
 }) {
   const [query, setQuery] = useState('');
   const hidden = preferences.hiddenModels;
   const counts = modelVisibilityCounts(models, hidden);
   const grouping = useMemo(() => groupModelsByProvider(models, query), [models, query]);
-  const allGrouping = useMemo(() => groupModelsByProvider(models, ''), [models]);
   const filtering = query.trim().length > 0;
-  const titleControlsDisabled = !titleModelReady || titleModelPending || titleBusy || locked;
-  const titleMissingFromCatalog =
-    titleModel !== null && !models.some((model) => model.id === titleModel);
   return (
     <section aria-labelledby="settings-models-title">
       <div className="settings-page-head">
@@ -454,72 +574,53 @@ export function ModelsPanel({
         </div>
       </div>
 
-      <div className="card settings-title-model-card">
-        <div className="settings-title-model-row">
-          <div className="settings-title-model-copy">
-            <label htmlFor="settings-title-model" className="settings-card-title">
-              Title generation model
-            </label>
-            <p className="muted settings-card-description">
-              Auto-titles after the first reply. <strong>Automatic</strong> follows the explore or
-              chat model.
-            </p>
-          </div>
-          <div className="settings-title-model-control">
-            <select
-              id="settings-title-model"
-              className="text-input settings-title-model-select"
-              aria-label="Title generation model"
-              value={titleModel ?? ''}
-              onChange={(event) =>
-                onSetTitleModel(event.target.value === '' ? null : event.target.value)
-              }
-              disabled={titleControlsDisabled}
-              aria-busy={titleModelPending || undefined}
-            >
-              <option value="">Automatic</option>
-              {allGrouping.groups.map((group) => (
-                <optgroup key={group.providerId} label={group.providerLabel}>
-                  {group.models.map((model) => (
-                    <option key={model.id} value={model.id}>
-                      {modelDisplayName(model.id)}
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
-              {titleMissingFromCatalog && titleModel !== null && (
-                <option value={titleModel}>{modelDisplayName(titleModel)} (not in catalog)</option>
-              )}
-            </select>
-            {titleModelPending && <Spinner size={14} />}
-          </div>
-        </div>
-        {titleModelError !== null && (
-          <div className="error-banner settings-title-model-error" role="alert">
-            {titleModelError}
-          </div>
-        )}
-        {!titleModelReady ? (
-          <p className="muted settings-title-model-hint">
-            The saved title-generation setting isn’t available yet — retry after the global config
-            loads.
-          </p>
-        ) : titleBusy ? (
-          <p className="settings-title-model-hint is-warn" role="status">
-            A turn is running — stop it or wait for it to finish before changing the
-            title-generation model.
-          </p>
-        ) : locked ? (
-          <p className="settings-title-model-hint is-warn" role="status">
-            An update is installing — title generation is locked until it finishes.
-          </p>
-        ) : (
-          <p className="muted settings-title-model-hint">
-            If the chosen model’s provider isn’t connected, titles fall back to Automatic. A title
-            failure always falls back to the first prompt, never to an error.
-          </p>
-        )}
-      </div>
+      <ModelOverrideCard
+        kind="title"
+        label="Title generation model"
+        description={
+          <>
+            Auto-titles after the first reply. <strong>Automatic</strong> follows the explore or
+            chat model.
+          </>
+        }
+        model={titleModel}
+        models={models}
+        ready={titleModelReady}
+        pending={titleModelPending}
+        error={titleModelError}
+        disabled={subagentModelPending}
+        busy={modelBusy}
+        locked={locked}
+        notReadyHint="The saved title-generation setting isn’t available yet — retry after the global config loads."
+        busyHint="A turn is running — stop it or wait for it to finish before changing the title-generation model."
+        lockedHint="An update is installing — title generation is locked until it finishes."
+        idleHint="If the chosen model’s provider isn’t connected, titles fall back to Automatic. A title failure always falls back to the first prompt, never to an error."
+        onSelect={onSetTitleModel}
+      />
+
+      <ModelOverrideCard
+        kind="subagent"
+        label="Subagent model"
+        description={
+          <>
+            Used by <strong>Explore</strong> subagents. <strong>Automatic</strong> follows the chat
+            model.
+          </>
+        }
+        model={subagentModel}
+        models={models}
+        ready={subagentModelReady}
+        pending={subagentModelPending}
+        error={subagentModelError}
+        disabled={titleModelPending}
+        busy={modelBusy}
+        locked={locked}
+        notReadyHint="The saved subagent setting isn’t available yet — retry after the global config loads."
+        busyHint="A turn is running — stop it or wait for it to finish before changing the subagent model."
+        lockedHint="An update is installing — the subagent model is locked until it finishes."
+        idleHint="If the chosen model’s provider isn’t connected, Explore falls back to the chat model."
+        onSelect={onSetSubagentModel}
+      />
 
       <div className="settings-models-toolbar">
         <div className="settings-search-field">

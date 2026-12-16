@@ -85,9 +85,10 @@ use crate::mcp_import::{
 };
 use crate::settings::{
     add_permission_rule, apply_imported_mcp_server, apply_mcp_server, apply_permission,
-    apply_title_model, build_settings_overview, canonical_action, canonical_effect,
-    mcp_server_settings, permission_setting, remove_mcp_server, remove_permission_rule,
-    set_mcp_server_enabled, title_model_setting, McpServerInput,
+    apply_subagent_model, apply_title_model, build_settings_overview, canonical_action,
+    canonical_effect, mcp_server_settings, permission_setting, remove_mcp_server,
+    remove_permission_rule, set_mcp_server_enabled, subagent_model_setting, title_model_setting,
+    validate_subagent_model, McpServerInput,
 };
 use crate::setup::{
     apply_onboarding_config, build_setup_info, persist_default_model, persist_reasoning_effort,
@@ -1524,7 +1525,7 @@ impl AppRuntime {
         self.mutate_live_config(
             "Cannot change permissions while a turn is running; wait for it to finish or stop it first.",
             "permission change",
-            mutate,
+            |_, table| mutate(table),
         )
         .await
     }
@@ -1632,6 +1633,54 @@ impl AppRuntime {
         self.settings_overview().await
     }
 
+    /// Set the model used by Explore subagents (T41).
+    ///
+    /// `model` is a catalog model id, or `None` (also blank) for **Automatic**
+    /// (follow the selected chat model). The id must resolve against the live
+    /// catalog (model and provider); unknown ids are clean errors and nothing
+    /// changes. A model whose provider has no key yet is still persisted — the
+    /// runtime then logs a warning and falls back to Automatic (the chat model)
+    /// until the provider is connected, exactly like `title_model`.
+    ///
+    /// The choice is written to the global config as `[agents.explore] model`
+    /// (preserving every other `[agents.*]` key, other `[agents.explore]` keys
+    /// and all unrelated config) before the runtime is rebuilt for the same
+    /// workspace/model/mode, so the active session's runner picks it up
+    /// immediately and the next launch uses it. A project `opencode.toml`
+    /// `[agents.explore] model` still overrides the global value at runtime,
+    /// while the overview reports the global preference. The active session,
+    /// transcript, main chat model/mode and reasoning variant are preserved; a
+    /// running turn is refused cleanly; a failed rebuild restores the previous
+    /// config text and keeps the old runtime.
+    pub async fn set_subagent_model(
+        &self,
+        model: Option<&str>,
+    ) -> Result<SettingsOverview, String> {
+        let requested = match model.map(str::trim) {
+            Some(value) if !value.is_empty() => Some(validate_subagent_model(value)?),
+            _ => None,
+        };
+        self.mutate_live_config(
+            "Cannot change the subagent model while a turn is running; wait for it to finish or stop it first.",
+            "subagent model",
+            move |runtime, table| {
+                if subagent_model_setting(table) == requested {
+                    return Ok(false);
+                }
+                if let Some(model_id) = requested.as_deref() {
+                    runtime.loaded.resolve_model(model_id).map_err(|error| {
+                        format!(
+                            "unknown subagent model `{model_id}`: {error}. Choose a model from the catalog or Automatic."
+                        )
+                    })?;
+                }
+                apply_subagent_model(table, requested.as_deref())?;
+                Ok(true)
+            },
+        )
+        .await
+    }
+
     /// Apply one MCP server config edit to the global config and the live runtime.
     ///
     /// `mutate` validates and edits the parsed global config table, returning
@@ -1650,20 +1699,23 @@ impl AppRuntime {
         self.mutate_live_config(
             "Cannot change MCP servers while a turn is running; wait for it to finish or stop it first.",
             "MCP server change",
-            mutate,
+            |_, table| mutate(table),
         )
         .await
     }
 
     /// Shared guarded global-config write + live runtime rebuild used by
-    /// permission pattern-rule edits and MCP server mutations.
+    /// permission pattern-rule edits, MCP server mutations, the title model and
+    /// the subagent model.
     ///
     /// `busy_message` is the clean refusal while a turn is running;
     /// `change_label` names the change in rebuild-failure messages
-    /// (`failed to apply the {change_label}: …`). `mutate` returns `false` for
-    /// a no-op (no write, no rebuild). Every other config key, the active
-    /// session/transcript/model/mode and project config are preserved; a failed
-    /// rebuild restores the previous config text and keeps the old runtime.
+    /// (`failed to apply the {change_label}: …`). `mutate` receives the live
+    /// runtime (so it can validate against the loaded catalog) and the parsed
+    /// global table; it returns `false` for a no-op (no write, no rebuild).
+    /// Every other config key, the active session/transcript/model/mode and
+    /// project config are preserved; a failed rebuild restores the previous
+    /// config text and keeps the old runtime.
     async fn mutate_live_config<F>(
         &self,
         busy_message: &str,
@@ -1671,7 +1723,7 @@ impl AppRuntime {
         mutate: F,
     ) -> Result<SettingsOverview, String>
     where
-        F: Fn(&mut toml::Table) -> Result<bool, String>,
+        F: Fn(&Runtime, &mut toml::Table) -> Result<bool, String>,
     {
         {
             let state = self.inner.lock().await;
@@ -1683,7 +1735,7 @@ impl AppRuntime {
                 return Err(busy_message.to_owned());
             }
             let mut raw = read_global_config(&runtime.loaded.paths.global_config)?;
-            if !mutate(&mut raw)? {
+            if !mutate(&runtime, &mut raw)? {
                 let path = runtime.loaded.paths.global_config.clone();
                 drop(state);
                 return Ok(build_settings_overview(&path, &raw));
@@ -1695,7 +1747,7 @@ impl AppRuntime {
             let paths = runtime.loaded.paths.clone();
             let previous_text = std::fs::read_to_string(&paths.global_config).ok();
             let mut raw = read_global_config(&paths.global_config)?;
-            if !mutate(&mut raw)? {
+            if !mutate(&runtime, &mut raw)? {
                 return Ok(());
             }
             let serialized = serialize_global_config(&raw)?;

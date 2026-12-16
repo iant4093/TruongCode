@@ -83,6 +83,8 @@ export function SettingsView({
   permissionError,
   titleModelPending,
   titleModelError,
+  subagentModelPending,
+  subagentModelError,
   preferences,
   onChangePreferences,
   notificationsPermission,
@@ -91,6 +93,7 @@ export function SettingsView({
   onShowAllModels,
   onSetProviderVisibility,
   onSetTitleModel,
+  onSetSubagentModel,
   setupInfo,
   setupLoading,
   setupError,
@@ -159,6 +162,8 @@ export function SettingsView({
   permissionError: string | null;
   titleModelPending: boolean;
   titleModelError: string | null;
+  subagentModelPending: boolean;
+  subagentModelError: string | null;
   preferences: UiPreferences;
   onChangePreferences: (patch: Partial<UiPreferences>) => void;
   notificationsPermission: 'unknown' | 'granted' | 'denied' | 'unsupported';
@@ -167,6 +172,7 @@ export function SettingsView({
   onShowAllModels: () => void;
   onSetProviderVisibility: (providerId: string, visible: boolean) => void;
   onSetTitleModel: (model: string | null) => void;
+  onSetSubagentModel: (model: string | null) => void;
   setupInfo: SetupInfo | null;
   setupLoading: boolean;
   setupError: string | null;
@@ -390,9 +396,19 @@ export function SettingsView({
                   ? `Could not load the saved title-generation setting: ${overviewError}`
                   : null)
               }
-              titleBusy={board.busy}
+              subagentModel={overview?.subagent_model ?? null}
+              subagentModelReady={overview !== null}
+              subagentModelPending={subagentModelPending}
+              subagentModelError={
+                subagentModelError ??
+                (overview === null && overviewError !== null
+                  ? `Could not load the saved subagent setting: ${overviewError}`
+                  : null)
+              }
+              modelBusy={board.busy}
               locked={inFlight}
               onSetTitleModel={onSetTitleModel}
+              onSetSubagentModel={onSetSubagentModel}
             />
           )}
 

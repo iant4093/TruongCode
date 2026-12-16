@@ -264,6 +264,41 @@ fn skill_tool_turn(id: &str) -> Vec<String> {
     ]
 }
 
+/// One assistant tool-use turn calling the built-in `subagent` tool (T41).
+fn subagent_tool_turn(prompt: &str) -> Vec<String> {
+    let arguments = serde_json::to_string(&json!({"prompt": prompt})).expect("subagent args");
+    vec![
+        message_start(),
+        sse(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_desktop_subagent",
+                    "name": "subagent",
+                    "input": {},
+                },
+            }),
+        ),
+        sse(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": arguments},
+            }),
+        ),
+        sse(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ),
+        message_delta("tool_use", 22),
+        message_stop(),
+    ]
+}
+
 /// One scripted provider response.
 pub(crate) struct ScriptedTurn {
     frames: Vec<String>,
@@ -627,6 +662,95 @@ fn write_title_provider_models(path: &Path, main_url: &str, title_url: &str) {
          output_cost_per_mtok = 0.8\n"
     );
     std::fs::write(path, catalog).expect("write two-provider models.toml");
+}
+
+/// Three-provider catalog for T41 subagent-model tests: appends an
+/// `agentprov` provider (model `agent-model`) on top of
+/// [`write_title_provider_models`]'s main + `titleprov` catalog.
+fn write_subagent_provider_models(path: &Path, main_url: &str, agent_url: &str, title_url: &str) {
+    write_title_provider_models(path, main_url, title_url);
+    let agent = agent_url.trim_end_matches('/');
+    let extra = format!(
+        "\n[[providers]]\n\
+         id = \"agentprov\"\n\
+         kind = \"anthropic\"\n\
+         base_url = \"{agent}\"\n\
+         api_key_env = \"TRUONGCODE_DESKTOP_TEST_AGENT_API_KEY\"\n\n\
+         [[models]]\n\
+         id = \"agent-model\"\n\
+         provider = \"agentprov\"\n\
+         context_window = 100000\n\
+         max_output = 8192\n\
+         supports_thinking = false\n\
+         supports_caching = false\n\
+         input_cost_per_mtok = 0.2\n\
+         output_cost_per_mtok = 0.8\n"
+    );
+    let mut catalog = std::fs::read_to_string(path).expect("read two-provider catalog");
+    catalog.push_str(&extra);
+    std::fs::write(path, catalog).expect("write three-provider models.toml");
+}
+
+/// Project config with no `[agents.explore]` entry so the global subagent
+/// model (or Automatic) governs the runtime.
+fn write_project_config_without_explore(workspace: &Path) {
+    let config = format!(
+        "default_model = \"{TEST_MODEL}\"\n\n\
+         [agents.build]\n\
+         model = \"{TEST_MODEL}\"\n\n\
+         [agents.plan]\n\
+         model = \"{TEST_MODEL}\"\n"
+    );
+    std::fs::write(workspace.join("opencode.toml"), config).expect("write opencode.toml");
+}
+
+/// Seed a global config with the subagent permission allowed plus an optional
+/// `[agents.explore] model`; unrelated keys are kept for preservation checks.
+fn seed_subagent_global_config(fixture: &WorkspaceFixture, explore: Option<&str>) {
+    std::fs::create_dir_all(
+        fixture
+            .paths
+            .global_config
+            .parent()
+            .expect("global config parent"),
+    )
+    .expect("create config dir");
+    let mut text = String::from(
+        "future_key = \"keep-me\"\n\
+         reasoning_effort = \"high\"\n\n\
+         [permissions]\n\
+         subagent = \"allow\"\n",
+    );
+    if let Some(model) = explore {
+        text.push_str(&format!("\n[agents.explore]\nmodel = \"{model}\"\n"));
+    }
+    std::fs::write(&fixture.paths.global_config, text).expect("write subagent global config");
+}
+
+/// Request bodies captured by a mock provider for detached title generation.
+fn title_requests(provider: &MockProvider) -> Vec<String> {
+    provider
+        .requests()
+        .into_iter()
+        .filter(|body| body.contains("You create short titles"))
+        .collect()
+}
+
+/// Request bodies captured by a mock provider excluding detached title calls.
+fn non_title_requests(provider: &MockProvider) -> Vec<String> {
+    provider
+        .requests()
+        .into_iter()
+        .filter(|body| !body.contains("You create short titles"))
+        .collect()
+}
+
+/// Whether a captured request body is an Explore child run. The child uses the
+/// concise read-only Explore system prompt; parent requests only mention the
+/// Explore subagent in their tool list, so the system-prompt prefix is the
+/// unambiguous marker.
+fn is_explore_child_request(body: &str) -> bool {
+    body.contains("You are a read-only Explore subagent.")
 }
 
 /// `model` field of a captured Anthropic request body.
@@ -7780,14 +7904,19 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 4, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 5, "exact overview keys: {object:?}");
     assert!(object.contains_key("config_path"));
     assert!(object.contains_key("title_model"));
+    assert!(object.contains_key("subagent_model"));
     assert!(object.contains_key("permissions"));
     assert!(object.contains_key("mcp_servers"));
     assert!(
         overview["title_model"].is_null(),
         "missing title_model is Automatic"
+    );
+    assert!(
+        overview["subagent_model"].is_null(),
+        "missing [agents.explore] model is Automatic"
     );
     let config_path = overview["config_path"].as_str().expect("config path");
     assert!(config_path.ends_with("config.toml"), "{config_path}");
@@ -8096,6 +8225,86 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     assert!(
         raw.get("title_model").is_none(),
         "Automatic removes the title_model key"
+    );
+
+    // T41: subagent (Explore) model over IPC: a catalog model persists into
+    // `[agents.explore] model` globally, unknown ids reject without changing
+    // anything, null restores Automatic and the project config is untouched.
+    let project_before = std::fs::read_to_string(&fixture.paths.project_config)
+        .expect("read project config before subagent IPC");
+    let subagent_set = invoke_ipc(
+        &webview,
+        "set_subagent_model",
+        json!({"model": "cheap-model"}),
+    )
+    .expect("set_subagent_model IPC ok");
+    assert_eq!(subagent_set["subagent_model"], "cheap-model");
+    assert!(
+        subagent_set["title_model"].is_null(),
+        "title model untouched"
+    );
+    let raw: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+    )
+    .expect("parse config");
+    assert_eq!(
+        raw.get("agents")
+            .and_then(toml::Value::as_table)
+            .and_then(|agents| agents.get("explore"))
+            .and_then(toml::Value::as_table)
+            .and_then(|explore| explore.get("model"))
+            .and_then(toml::Value::as_str),
+        Some("cheap-model"),
+        "writes [agents.explore] model in the global config"
+    );
+    assert_eq!(
+        raw.get("reasoning_effort").and_then(toml::Value::as_str),
+        Some("high"),
+        "subagent model write preserves other keys"
+    );
+    assert!(
+        raw.get("mcp").is_some(),
+        "subagent model write preserves MCP servers"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).expect("read project config"),
+        project_before,
+        "subagent model write never touches project config"
+    );
+    let ghost = invoke_ipc(
+        &webview,
+        "set_subagent_model",
+        json!({"model": "ghost-model"}),
+    )
+    .expect_err("unknown subagent model over IPC");
+    assert!(
+        ghost
+            .as_str()
+            .unwrap_or_default()
+            .contains("unknown subagent model `ghost-model`"),
+        "{ghost}"
+    );
+    let still_set =
+        invoke_ipc(&webview, "get_settings_overview", json!({})).expect("overview after bad set");
+    assert_eq!(
+        still_set["subagent_model"], "cheap-model",
+        "failed subagent-model set leaves the overview unchanged"
+    );
+    let blank = invoke_ipc(&webview, "set_subagent_model", json!({"model": "   "}))
+        .expect("blank subagent model is Automatic");
+    assert!(blank["subagent_model"].is_null());
+    let raw: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+    )
+    .expect("parse config");
+    assert!(
+        raw.get("agents").is_none(),
+        "Automatic removes [agents.explore] model and prunes empty tables"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).expect("read project config"),
+        project_before,
+        "clearing the global subagent model never touches project config"
     );
 
     runtime.shutdown().await;
@@ -8524,6 +8733,928 @@ async fn unavailable_configured_title_model_falls_back_to_automatic_titling() {
     );
     runtime.shutdown().await;
     provider.shutdown().await;
+    title_provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T41: subagent (Explore) model setting
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_model_project_override_wins_over_the_global_setting_at_runtime() {
+    let main_provider = MockProvider::start(vec![
+        ScriptedTurn::new(subagent_tool_turn("find the project override")),
+        ScriptedTurn::new(text_turn("Explore summary via the project override")),
+        ScriptedTurn::new(text_turn("Project override parent answer")),
+        ScriptedTurn::new(subagent_tool_turn("still the project override")),
+        ScriptedTurn::new(text_turn("Explore summary via the project override two")),
+        ScriptedTurn::new(text_turn("Still project override parent answer")),
+    ])
+    .await;
+    let agent_provider = MockProvider::start(Vec::new()).await;
+    let title_provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&main_provider.base_url);
+    write_subagent_provider_models(
+        fixture
+            .paths
+            .model_catalog
+            .as_deref()
+            .expect("fixture model catalog"),
+        &main_provider.base_url,
+        &agent_provider.base_url,
+        &title_provider.base_url,
+    );
+    fixture.seed_auth();
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("agentprov", "agent-test-key")
+        .expect("seed agent provider auth");
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("titleprov", "title-test-key")
+        .expect("seed title provider auth");
+    // Global `[agents.explore] model = "agent-model"`; the default fixture
+    // project config keeps `[agents.explore] model = "cheap-model"` and wins.
+    seed_subagent_global_config(&fixture, Some("agent-model"));
+    let project_before =
+        std::fs::read_to_string(&fixture.paths.project_config).expect("read project config");
+    assert!(
+        project_before.contains("[agents.explore]"),
+        "the fixture project config carries an explore override"
+    );
+
+    let (runtime, sink) = start_runtime(&fixture).await;
+    assert_eq!(
+        runtime
+            .settings_overview()
+            .await
+            .expect("overview")
+            .subagent_model
+            .as_deref(),
+        Some("agent-model"),
+        "the overview reports the global preference"
+    );
+
+    // --- runtime: the project `[agents.explore] model` wins over the global ---
+    let first = runtime
+        .send_prompt("Start with the project override")
+        .await
+        .expect("first prompt");
+    wait_for_turn_finished(&sink, first.session_id, EVENT_TIMEOUT).await;
+    let updated = wait_for_event(
+        &sink,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::SessionUpdated { session_id, title: Some(_), .. }
+                    if *session_id == first.session_id
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("first automatic session title");
+    assert!(
+        matches!(updated, AgentEvent::SessionUpdated { title: Some(ref title), .. } if title == "Mock session title")
+    );
+    let after_first = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(after_first.model_id, TEST_MODEL);
+    assert_eq!(
+        persisted_title(&runtime, first.session_id).await.as_deref(),
+        Some("Mock session title")
+    );
+    assert_eq!(
+        agent_provider.request_count(),
+        0,
+        "the global agent provider is not called while the project overrides it"
+    );
+    assert_eq!(title_provider.request_count(), 0);
+    let main_non_title = non_title_requests(&main_provider);
+    assert_eq!(
+        main_non_title.len(),
+        3,
+        "parent step 1, child explore step, parent step 2"
+    );
+    assert_eq!(request_model(&main_non_title[0]), TEST_MODEL);
+    assert_eq!(
+        request_model(&main_non_title[1]),
+        CHEAP_MODEL,
+        "the Explore child follows the project explore override"
+    );
+    assert_eq!(request_model(&main_non_title[2]), TEST_MODEL);
+    assert!(
+        is_explore_child_request(&main_non_title[1]),
+        "the child request carries the explore prompt"
+    );
+    assert!(!is_explore_child_request(&main_non_title[0]));
+    let main_title = title_requests(&main_provider);
+    assert_eq!(main_title.len(), 1);
+    assert_eq!(
+        request_model(&main_title[0]),
+        CHEAP_MODEL,
+        "Automatic titling follows the effective explore model (the project override)"
+    );
+
+    // --- a different global value still loses to the project override --------
+    let switched = runtime
+        .set_subagent_model(Some(" title-model "))
+        .await
+        .expect("set global subagent model");
+    assert_eq!(switched.subagent_model.as_deref(), Some("title-model"));
+    assert_eq!(switched.title_model, None);
+    let raw: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("read global config"),
+    )
+    .expect("parse global config");
+    assert_eq!(
+        raw.get("agents")
+            .and_then(toml::Value::as_table)
+            .and_then(|agents| agents.get("explore"))
+            .and_then(toml::Value::as_table)
+            .and_then(|explore| explore.get("model"))
+            .and_then(toml::Value::as_str),
+        Some("title-model")
+    );
+    assert_eq!(
+        raw.get("future_key").and_then(toml::Value::as_str),
+        Some("keep-me"),
+        "the subagent model write preserves unrelated keys"
+    );
+    assert_eq!(
+        raw.get("reasoning_effort").and_then(toml::Value::as_str),
+        Some("high")
+    );
+    assert_eq!(
+        raw.get("permissions")
+            .and_then(toml::Value::as_table)
+            .and_then(|permissions| permissions.get("subagent"))
+            .and_then(toml::Value::as_str),
+        Some("allow"),
+        "the subagent model write preserves permissions"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).expect("read project config"),
+        project_before,
+        "saving the global value never touches the project config"
+    );
+
+    runtime.new_session().await.expect("second session");
+    let second = runtime
+        .send_prompt("Still the project override")
+        .await
+        .expect("second prompt");
+    wait_for_turn_finished(&sink, second.session_id, EVENT_TIMEOUT).await;
+    wait_for_event(
+        &sink,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::SessionUpdated { session_id, title: Some(_), .. }
+                    if *session_id == second.session_id
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("second automatic session title");
+    let after_second = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(after_second.model_id, TEST_MODEL);
+    assert_eq!(
+        agent_provider.request_count(),
+        0,
+        "the saved global agent model still never runs while the project overrides it"
+    );
+    assert_eq!(title_provider.request_count(), 0);
+    let main_non_title = non_title_requests(&main_provider);
+    assert_eq!(main_non_title.len(), 6);
+    assert_eq!(request_model(&main_non_title[3]), TEST_MODEL);
+    assert_eq!(
+        request_model(&main_non_title[4]),
+        CHEAP_MODEL,
+        "the project override keeps routing the Explore child"
+    );
+    assert_eq!(request_model(&main_non_title[5]), TEST_MODEL);
+    assert!(is_explore_child_request(&main_non_title[4]));
+    let main_title = title_requests(&main_provider);
+    assert_eq!(main_title.len(), 2);
+    assert!(
+        main_title
+            .iter()
+            .all(|body| request_model(body) == CHEAP_MODEL),
+        "Automatic titling keeps following the project explore model"
+    );
+    assert_eq!(
+        runtime
+            .settings_overview()
+            .await
+            .expect("overview after switch")
+            .subagent_model
+            .as_deref(),
+        Some("title-model"),
+        "the overview still reports the global preference"
+    );
+
+    runtime.shutdown().await;
+    main_provider.shutdown().await;
+    agent_provider.shutdown().await;
+    title_provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_model_rebuild_routes_explore_and_explicit_title_override_stays_independent() {
+    let main_provider = MockProvider::start(vec![
+        ScriptedTurn::new(subagent_tool_turn("use the agent provider")),
+        ScriptedTurn::new(text_turn("Agent provider parent answer")),
+        ScriptedTurn::new(subagent_tool_turn("use automatic")),
+        ScriptedTurn::new(text_turn("Automatic fallback explore summary")),
+        ScriptedTurn::new(text_turn("Automatic fallback parent answer")),
+        ScriptedTurn::new(text_turn("Title override parent answer")),
+        ScriptedTurn::new(subagent_tool_turn("use both overrides")),
+        ScriptedTurn::new(text_turn("Both overrides parent answer")),
+    ])
+    .await;
+    let agent_provider = MockProvider::start(vec![ScriptedTurn::new(text_turn(
+        "Explore summary from the agent provider",
+    ))])
+    .await;
+    let title_provider = MockProvider::start(vec![ScriptedTurn::new(text_turn(
+        "Explore summary from the title provider",
+    ))])
+    .await;
+    let fixture = WorkspaceFixture::new(&main_provider.base_url);
+    write_project_config_without_explore(&fixture.workspace);
+    write_subagent_provider_models(
+        fixture
+            .paths
+            .model_catalog
+            .as_deref()
+            .expect("fixture model catalog"),
+        &main_provider.base_url,
+        &agent_provider.base_url,
+        &title_provider.base_url,
+    );
+    fixture.seed_auth();
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("agentprov", "agent-test-key")
+        .expect("seed agent provider auth");
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("titleprov", "title-test-key")
+        .expect("seed title provider auth");
+    seed_subagent_global_config(&fixture, Some("agent-model"));
+    let (runtime, sink) = start_runtime(&fixture).await;
+    assert_eq!(
+        runtime
+            .settings_overview()
+            .await
+            .expect("overview")
+            .subagent_model
+            .as_deref(),
+        Some("agent-model")
+    );
+
+    // --- configured explore model: its own provider/model/auth + Automatic title ---
+    let first = runtime
+        .send_prompt("Use the agent provider")
+        .await
+        .expect("first prompt");
+    wait_for_turn_finished(&sink, first.session_id, EVENT_TIMEOUT).await;
+    wait_for_event(
+        &sink,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::SessionUpdated { session_id, title: Some(_), .. }
+                    if *session_id == first.session_id
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("first session title");
+    let after_first = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(after_first.model_id, TEST_MODEL);
+    let main_non_title = non_title_requests(&main_provider);
+    assert_eq!(
+        main_non_title.len(),
+        2,
+        "only parent requests hit the main provider"
+    );
+    assert!(main_non_title
+        .iter()
+        .all(|body| request_model(body) == TEST_MODEL));
+    assert!(!main_non_title
+        .iter()
+        .any(|body| is_explore_child_request(body)));
+    let agent_non_title = non_title_requests(&agent_provider);
+    assert_eq!(
+        agent_non_title.len(),
+        1,
+        "the Explore child ran on the configured provider"
+    );
+    assert_eq!(request_model(&agent_non_title[0]), "agent-model");
+    assert!(is_explore_child_request(&agent_non_title[0]));
+    assert!(agent_non_title[0].contains("use the agent provider"));
+    let agent_heads = agent_provider.request_heads();
+    assert!(!agent_heads.is_empty());
+    assert!(
+        agent_heads.iter().all(|head| head
+            .to_ascii_lowercase()
+            .contains("x-api-key: agent-test-key")),
+        "the configured provider's own auth is used: {agent_heads:?}"
+    );
+    let agent_title = title_requests(&agent_provider);
+    assert_eq!(
+        agent_title.len(),
+        1,
+        "Automatic titling follows the configured explore model"
+    );
+    assert_eq!(request_model(&agent_title[0]), "agent-model");
+    assert!(agent_title[0].contains("You create short titles"));
+    assert_eq!(title_requests(&main_provider).len(), 0);
+    assert_eq!(title_provider.request_count(), 0);
+
+    // --- Automatic: clearing the setting restores the chat-model fallback -----
+    let before_auto = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap before automatic");
+    let cleared = runtime
+        .set_subagent_model(None)
+        .await
+        .expect("clear subagent model");
+    assert_eq!(cleared.subagent_model, None);
+    let raw: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("read global config"),
+    )
+    .expect("parse global config");
+    assert!(
+        raw.get("agents").is_none(),
+        "Automatic removes [agents.explore] model and prunes the empty tables"
+    );
+    assert_eq!(
+        raw.get("future_key").and_then(toml::Value::as_str),
+        Some("keep-me")
+    );
+    assert_eq!(
+        raw.get("reasoning_effort").and_then(toml::Value::as_str),
+        Some("high")
+    );
+    assert!(raw.get("permissions").is_some());
+    let after_auto = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap after automatic");
+    assert_eq!(
+        after_auto.session.as_ref().map(|session| session.id),
+        before_auto.session.as_ref().map(|session| session.id),
+        "the active session is preserved across the subagent-model rebuild"
+    );
+    assert_eq!(
+        after_auto.messages.len(),
+        before_auto.messages.len(),
+        "the transcript is preserved across the subagent-model rebuild"
+    );
+    assert_eq!(
+        after_auto.model_id, TEST_MODEL,
+        "the main chat model is unchanged"
+    );
+    assert_eq!(after_auto.mode, before_auto.mode);
+    assert_eq!(after_auto.reasoning_effort, before_auto.reasoning_effort);
+
+    runtime.new_session().await.expect("second session");
+    let second = runtime
+        .send_prompt("Use automatic")
+        .await
+        .expect("second prompt");
+    wait_for_turn_finished(&sink, second.session_id, EVENT_TIMEOUT).await;
+    wait_for_event(
+        &sink,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::SessionUpdated { session_id, title: Some(_), .. }
+                    if *session_id == second.session_id
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("second session title");
+    let after_second = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(after_second.model_id, TEST_MODEL);
+    let main_non_title = non_title_requests(&main_provider);
+    assert_eq!(main_non_title.len(), 5);
+    assert!(
+        main_non_title[2..]
+            .iter()
+            .all(|body| request_model(body) == TEST_MODEL),
+        "Automatic runs the Explore child on the selected chat model"
+    );
+    assert!(
+        is_explore_child_request(&main_non_title[3]),
+        "the Explore child request lands on the main provider"
+    );
+    assert!(!is_explore_child_request(&main_non_title[2]));
+    let main_title = title_requests(&main_provider);
+    assert_eq!(
+        main_title.len(),
+        1,
+        "Automatic titling follows the chat model again"
+    );
+    assert_eq!(request_model(&main_title[0]), TEST_MODEL);
+    assert_eq!(
+        non_title_requests(&agent_provider).len(),
+        1,
+        "no new Explore calls hit the previously configured provider"
+    );
+    assert_eq!(title_requests(&agent_provider).len(), 1);
+    assert_eq!(title_provider.request_count(), 0);
+
+    // --- explicit title override is unaffected by Automatic subagents ---------
+    let with_title = runtime
+        .set_title_model(Some("agent-model"))
+        .await
+        .expect("set explicit title model");
+    assert_eq!(with_title.title_model.as_deref(), Some("agent-model"));
+    assert_eq!(with_title.subagent_model, None);
+    runtime.new_session().await.expect("third session");
+    let third = runtime
+        .send_prompt("Title override only")
+        .await
+        .expect("third prompt");
+    wait_for_turn_finished(&sink, third.session_id, EVENT_TIMEOUT).await;
+    wait_for_event(
+        &sink,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::SessionUpdated { session_id, title: Some(_), .. }
+                    if *session_id == third.session_id
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("third session title");
+    let after_third = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(after_third.model_id, TEST_MODEL);
+    let main_non_title = non_title_requests(&main_provider);
+    assert_eq!(main_non_title.len(), 6, "a plain parent turn only");
+    assert_eq!(request_model(&main_non_title[5]), TEST_MODEL);
+    let agent_title = title_requests(&agent_provider);
+    assert_eq!(
+        agent_title.len(),
+        2,
+        "the explicit title model overrides Automatic titling"
+    );
+    assert_eq!(request_model(&agent_title[1]), "agent-model");
+    assert_eq!(
+        title_requests(&main_provider).len(),
+        1,
+        "the main provider no longer receives title requests"
+    );
+    assert_eq!(title_provider.request_count(), 0);
+
+    // --- both overrides: subagent → titleprov/title-model, title → agentprov/agent-model ---
+    let both = runtime
+        .set_subagent_model(Some("title-model"))
+        .await
+        .expect("set subagent model after explicit title override");
+    assert_eq!(both.subagent_model.as_deref(), Some("title-model"));
+    assert_eq!(
+        both.title_model.as_deref(),
+        Some("agent-model"),
+        "an explicit title override is unaffected by a subagent change"
+    );
+    runtime.new_session().await.expect("fourth session");
+    let fourth = runtime
+        .send_prompt("Use both overrides")
+        .await
+        .expect("fourth prompt");
+    wait_for_turn_finished(&sink, fourth.session_id, EVENT_TIMEOUT).await;
+    wait_for_event(
+        &sink,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::SessionUpdated { session_id, title: Some(_), .. }
+                    if *session_id == fourth.session_id
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("fourth session title");
+    let after_fourth = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(after_fourth.model_id, TEST_MODEL);
+    let main_non_title = non_title_requests(&main_provider);
+    assert_eq!(main_non_title.len(), 8);
+    assert!(main_non_title[6..]
+        .iter()
+        .all(|body| request_model(body) == TEST_MODEL));
+    assert!(
+        !main_non_title[6..]
+            .iter()
+            .any(|body| is_explore_child_request(body)),
+        "the Explore child does not run on the main provider"
+    );
+    let title_non_title = non_title_requests(&title_provider);
+    assert_eq!(
+        title_non_title.len(),
+        1,
+        "the Explore child uses the configured subagent model"
+    );
+    assert_eq!(request_model(&title_non_title[0]), "title-model");
+    assert!(is_explore_child_request(&title_non_title[0]));
+    assert!(title_non_title[0].contains("use both overrides"));
+    let title_heads = title_provider.request_heads();
+    assert!(
+        title_heads.iter().all(|head| head
+            .to_ascii_lowercase()
+            .contains("x-api-key: title-test-key")),
+        "the subagent provider uses its own auth: {title_heads:?}"
+    );
+    assert_eq!(
+        title_requests(&title_provider).len(),
+        0,
+        "Automatic titling is overridden by the explicit title model"
+    );
+    let agent_title = title_requests(&agent_provider);
+    assert_eq!(
+        agent_title.len(),
+        3,
+        "the explicit title override still routes titles to the agent provider"
+    );
+    assert_eq!(request_model(&agent_title[2]), "agent-model");
+    assert_eq!(
+        non_title_requests(&agent_provider).len(),
+        1,
+        "no new Explore child calls hit the agent provider"
+    );
+
+    runtime.shutdown().await;
+    main_provider.shutdown().await;
+    agent_provider.shutdown().await;
+    title_provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unavailable_subagent_model_falls_back_to_the_automatic_chat_model() {
+    let main_provider = MockProvider::start(vec![
+        ScriptedTurn::new(subagent_tool_turn("fallback exploration")),
+        ScriptedTurn::new(text_turn("Fallback explore summary")),
+        ScriptedTurn::new(text_turn("Fallback parent answer")),
+    ])
+    .await;
+    let agent_provider = MockProvider::start(Vec::new()).await;
+    let title_provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&main_provider.base_url);
+    write_project_config_without_explore(&fixture.workspace);
+    write_subagent_provider_models(
+        fixture
+            .paths
+            .model_catalog
+            .as_deref()
+            .expect("fixture model catalog"),
+        &main_provider.base_url,
+        &agent_provider.base_url,
+        &title_provider.base_url,
+    );
+    // Only the main provider is connected: neither agentprov nor titleprov has
+    // an API key. A stale unknown explore model must not block startup either.
+    fixture.seed_auth();
+    seed_subagent_global_config(&fixture, Some("ghost-model"));
+    let (runtime, sink) = start_runtime(&fixture).await;
+    assert_eq!(
+        runtime
+            .settings_overview()
+            .await
+            .expect("overview")
+            .subagent_model
+            .as_deref(),
+        Some("ghost-model"),
+        "the raw global preference is still reported"
+    );
+
+    // A catalog model whose provider has no key can still be saved; the
+    // runtime logs a warning and falls back to Automatic until the key exists.
+    let accepted = runtime
+        .set_subagent_model(Some("agent-model"))
+        .await
+        .expect("persist a catalog model whose provider is not connected");
+    assert_eq!(accepted.subagent_model.as_deref(), Some("agent-model"));
+
+    let first = runtime
+        .send_prompt("Fallback test")
+        .await
+        .expect("prompt with fallback subagent model");
+    wait_for_turn_finished(&sink, first.session_id, EVENT_TIMEOUT).await;
+    let updated = wait_for_event(
+        &sink,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::SessionUpdated { session_id, title: Some(_), .. }
+                    if *session_id == first.session_id
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("fallback automatic session title");
+    assert!(
+        matches!(updated, AgentEvent::SessionUpdated { title: Some(ref title), .. } if title == "Mock session title")
+    );
+    let after = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(after.model_id, TEST_MODEL);
+    assert_eq!(
+        persisted_title(&runtime, first.session_id).await.as_deref(),
+        Some("Mock session title")
+    );
+    assert_eq!(
+        agent_provider.request_count(),
+        0,
+        "a provider without a key is never called"
+    );
+    assert_eq!(title_provider.request_count(), 0);
+    let main_non_title = non_title_requests(&main_provider);
+    assert_eq!(main_non_title.len(), 3);
+    assert!(
+        main_non_title
+            .iter()
+            .all(|body| request_model(body) == TEST_MODEL),
+        "an unavailable subagent model falls back to the selected chat model"
+    );
+    assert!(
+        is_explore_child_request(&main_non_title[1]),
+        "the Explore child ran on the fallback chat model"
+    );
+    let main_title = title_requests(&main_provider);
+    assert_eq!(main_title.len(), 1);
+    assert_eq!(
+        request_model(&main_title[0]),
+        TEST_MODEL,
+        "Automatic titling follows the fallback explore model"
+    );
+
+    runtime.shutdown().await;
+    main_provider.shutdown().await;
+    agent_provider.shutdown().await;
+    title_provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_model_command_refuses_busy_unknown_and_rolls_back_a_failed_rebuild() {
+    let main_provider = MockProvider::start(vec![
+        ScriptedTurn::delayed(text_turn("slow reply"), Duration::from_millis(600)),
+        ScriptedTurn::new(text_turn("After cancel")),
+    ])
+    .await;
+    let agent_provider = MockProvider::start(Vec::new()).await;
+    let title_provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&main_provider.base_url);
+    write_subagent_provider_models(
+        fixture
+            .paths
+            .model_catalog
+            .as_deref()
+            .expect("fixture model catalog"),
+        &main_provider.base_url,
+        &agent_provider.base_url,
+        &title_provider.base_url,
+    );
+    fixture.seed_auth();
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("agentprov", "agent-test-key")
+        .expect("seed agent provider auth");
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("titleprov", "title-test-key")
+        .expect("seed title provider auth");
+    seed_subagent_global_config(&fixture, Some("agent-model"));
+    let project_before =
+        std::fs::read_to_string(&fixture.paths.project_config).expect("read project config");
+    let config_before =
+        std::fs::read_to_string(&fixture.paths.global_config).expect("read global config");
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let overview = runtime.settings_overview().await.expect("overview");
+    assert_eq!(overview.subagent_model.as_deref(), Some("agent-model"));
+    assert_eq!(overview.title_model, None);
+
+    // --- unknown model: clean error, nothing written --------------------------
+    let unknown = runtime
+        .set_subagent_model(Some("ghost-model"))
+        .await
+        .expect_err("unknown subagent model");
+    assert!(
+        unknown.contains("unknown subagent model `ghost-model`"),
+        "{unknown}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+        config_before,
+        "a rejected subagent model never writes the config"
+    );
+
+    // --- length / control-character validation, nothing written ----------------
+    let long = "a".repeat(201);
+    let too_long = runtime
+        .set_subagent_model(Some(&long))
+        .await
+        .expect_err("too-long subagent model");
+    assert!(too_long.contains("characters or fewer"), "{too_long}");
+    let control = runtime
+        .set_subagent_model(Some("bad\nmodel"))
+        .await
+        .expect_err("control-character subagent model");
+    assert!(control.contains("control characters"), "{control}");
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+        config_before,
+        "invalid subagent model input never writes the config"
+    );
+
+    // --- busy turn: refused cleanly, config and preference untouched ----------
+    runtime
+        .send_prompt("slow turn")
+        .await
+        .expect("start slow turn");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let busy_error = runtime
+        .set_subagent_model(None)
+        .await
+        .expect_err("busy subagent model change");
+    assert!(
+        busy_error.contains("Cannot change the subagent model while a turn is running"),
+        "{busy_error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+        config_before,
+        "a refused busy change leaves the config untouched"
+    );
+    assert_eq!(
+        runtime
+            .settings_overview()
+            .await
+            .expect("overview while busy")
+            .subagent_model
+            .as_deref(),
+        Some("agent-model"),
+        "a refused busy change leaves the saved preference untouched"
+    );
+    runtime.cancel_turn().await.expect("cancel slow turn");
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    // --- failed rebuild: previous config text restored, old runtime kept ------
+    let before_rollback = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap before rollback");
+    let mut broken: toml::Table = toml::from_str(&config_before).expect("parse original config");
+    broken.insert(
+        "reasoning_effort".to_owned(),
+        toml::Value::String("bogus".to_owned()),
+    );
+    let broken_text =
+        crate::setup::serialize_global_config(&broken).expect("serialize broken config");
+    std::fs::write(&fixture.paths.global_config, &broken_text).expect("write broken config");
+    let failed = runtime
+        .set_subagent_model(Some("cheap-model"))
+        .await
+        .expect_err("failed rebuild");
+    assert!(
+        failed.contains("failed to apply the subagent model"),
+        "{failed}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("read config after rollback"),
+        broken_text,
+        "failed rebuild restores the previous config text"
+    );
+    let after_rollback = runtime.bootstrap().await.expect("old runtime still works");
+    assert_eq!(
+        after_rollback.session.as_ref().map(|session| session.id),
+        before_rollback.session.as_ref().map(|session| session.id),
+        "the active session is preserved after rollback"
+    );
+    assert_eq!(
+        after_rollback.messages.len(),
+        before_rollback.messages.len(),
+        "the transcript is preserved after rollback"
+    );
+    assert_eq!(after_rollback.model_id, before_rollback.model_id);
+    assert_eq!(after_rollback.mode, before_rollback.mode);
+    assert_eq!(
+        runtime
+            .settings_overview()
+            .await
+            .expect("overview after rollback")
+            .subagent_model
+            .as_deref(),
+        Some("agent-model"),
+        "the rolled-back preference is still reported"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).expect("read project config"),
+        project_before,
+        "rollback never touches the project config"
+    );
+
+    // --- repair the config, then set / no-op / clear through the command -------
+    std::fs::write(&fixture.paths.global_config, &config_before).expect("restore valid config");
+    let switched = runtime
+        .set_subagent_model(Some(" cheap-model "))
+        .await
+        .expect("set subagent model after repair");
+    assert_eq!(switched.subagent_model.as_deref(), Some("cheap-model"));
+    assert_eq!(switched.title_model, None);
+    let raw: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+    )
+    .expect("parse config");
+    assert_eq!(
+        raw.get("agents")
+            .and_then(toml::Value::as_table)
+            .and_then(|agents| agents.get("explore"))
+            .and_then(toml::Value::as_table)
+            .and_then(|explore| explore.get("model"))
+            .and_then(toml::Value::as_str),
+        Some("cheap-model"),
+        "the trimmed id is written under [agents.explore] model"
+    );
+    assert_eq!(
+        raw.get("future_key").and_then(toml::Value::as_str),
+        Some("keep-me")
+    );
+    assert_eq!(
+        raw.get("reasoning_effort").and_then(toml::Value::as_str),
+        Some("high")
+    );
+    assert!(raw.get("permissions").is_some());
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).expect("read project config"),
+        project_before,
+        "setting the subagent model never touches the project config"
+    );
+
+    let switched_text =
+        std::fs::read_to_string(&fixture.paths.global_config).expect("read switched config");
+    let again = runtime
+        .set_subagent_model(Some("cheap-model"))
+        .await
+        .expect("no-op subagent set");
+    assert_eq!(again.subagent_model.as_deref(), Some("cheap-model"));
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+        switched_text,
+        "selecting the already-saved model is a no-op"
+    );
+
+    let cleared = runtime
+        .set_subagent_model(Some("   "))
+        .await
+        .expect("clear subagent model");
+    assert_eq!(cleared.subagent_model, None);
+    let raw: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+    )
+    .expect("parse config");
+    assert!(
+        raw.get("agents").is_none(),
+        "Automatic removes [agents.explore] model and prunes the empty table"
+    );
+    assert_eq!(
+        raw.get("future_key").and_then(toml::Value::as_str),
+        Some("keep-me"),
+        "clearing the subagent model preserves unrelated keys"
+    );
+    assert_eq!(
+        raw.get("reasoning_effort").and_then(toml::Value::as_str),
+        Some("high")
+    );
+    assert!(
+        raw.get("permissions").is_some(),
+        "clearing the subagent model preserves permissions"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).expect("read project config"),
+        project_before,
+        "clearing the subagent model never touches the project config"
+    );
+
+    runtime.shutdown().await;
+    main_provider.shutdown().await;
+    agent_provider.shutdown().await;
     title_provider.shutdown().await;
 }
 

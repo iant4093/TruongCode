@@ -10,7 +10,13 @@
 //!   scalars when present;
 //! * `[agents.*]` merge per field, so a project `[agents.build] model` keeps a
 //!   global `[agents.explore] model` (and a project agent without `model` keeps
-//!   the global one);
+//!   the global one). `[agents.explore] model` is the Explore subagent /
+//!   compaction / Automatic-title model; the desktop Settings → Models
+//!   **Subagent model** selector (T41) writes the global `[agents.explore]
+//!   model` here while a project value still wins at runtime. At startup the
+//!   runtime resolves it against the catalog; an unknown/unavailable model
+//!   warns and falls back to the selected chat model instead of blocking
+//!   startup;
 //! * `[mcp.servers.<name>]` are loaded from the **global** config only. Project
 //!   (`opencode.toml`) MCP entries are ignored entirely: an untrusted workspace
 //!   must never be able to spawn or override an MCP server (or any other
@@ -81,7 +87,10 @@ pub struct AgentModels {
     /// Model id for `plan` mode (`[agents.plan] model = "..."`).
     pub plan: Option<String>,
     /// Model id for `explore` mode (`[agents.explore] model = "..."`), the cheap
-    /// subagent/compaction/titling model.
+    /// subagent/compaction/titling model (T41 Settings → Models → Subagent
+    /// model; missing = Automatic = the selected chat model). The runtime
+    /// resolves it against the catalog and falls back to the selected chat
+    /// model when it or its provider/key is unavailable.
     pub explore: Option<String>,
 }
 

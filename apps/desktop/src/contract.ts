@@ -44,7 +44,8 @@ export type PermissionAction =
   | 'shell'
   | 'webfetch'
   | 'subagent'
-  | 'mcp';
+  | 'mcp'
+  | 'browser';
 export type PermissionDecision = 'allow' | 'allow_always' | 'deny';
 export type TurnStopReason = 'completed' | 'max_steps' | 'cancelled' | 'error';
 export type DiagnosticSeverity = 'error' | 'warning' | 'information' | 'hint';
@@ -833,6 +834,13 @@ export interface SettingsOverview {
    * when the chosen model/provider is unavailable.
    */
   title_model: string | null;
+  /**
+   * Subagent (Explore) model id (T41), read from the global
+   * `[agents.explore] model`, or `null` for Automatic (the chat model). A
+   * project `opencode.toml` explore model can still override it at runtime;
+   * the runtime falls back to Automatic when the model/provider is unavailable.
+   */
+  subagent_model: string | null;
   permissions: PermissionSetting[];
   mcp_servers: McpServerSetting[];
 }
@@ -867,6 +875,17 @@ export function setPermission(
  */
 export function setTitleModel(model: string | null): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_title_model', { model });
+}
+
+/**
+ * Set the Explore subagent model (T41): a catalog model id, or `null` for
+ * Automatic (the chat model). Unknown model ids reject cleanly; the host
+ * persists the global `[agents.explore] model`, rebuilds the runtime (busy
+ * turns are refused) and resolves with the refreshed overview. The main chat
+ * model and an explicit title-generation override are untouched.
+ */
+export function setSubagentModel(model: string | null): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('set_subagent_model', { model });
 }
 
 /**

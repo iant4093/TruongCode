@@ -266,6 +266,14 @@ pub struct SettingsOverview {
     /// model, else the chat model). The runtime falls back to Automatic when a
     /// configured model is unavailable.
     pub title_model: Option<String>,
+    /// Global subagent (Explore) model setting (T41): the model used by
+    /// Explore subagents, compaction and Automatic title generation, read from
+    /// `[agents.explore] model` in the global config, or `None` for
+    /// **Automatic** (follow the chat model). A project `opencode.toml`
+    /// `[agents.explore] model` can still override this at runtime; the
+    /// overview always reports the global preference. The runtime warns and
+    /// falls back to Automatic when the configured model is unavailable.
+    pub subagent_model: Option<String>,
     /// The nine canonical permission actions in fixed order.
     pub permissions: Vec<PermissionSettingDto>,
     /// Global MCP servers sorted by name (read-only; env/headers never included).

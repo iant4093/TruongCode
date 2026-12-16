@@ -136,6 +136,17 @@ pub async fn set_title_model(
     state.inner().set_title_model(model.as_deref()).await
 }
 
+/// Set the Explore subagent model (`null`/blank = Automatic); persists
+/// `[agents.explore] model` in the global config, rebuilds the runtime so
+/// Explore subagents pick it up, and resolves with the refreshed overview.
+#[tauri::command]
+pub async fn set_subagent_model(
+    state: State<'_, Arc<AppRuntime>>,
+    model: Option<String>,
+) -> Result<SettingsOverview, String> {
+    state.inner().set_subagent_model(model.as_deref()).await
+}
+
 /// Add (or update) one global permission pattern rule for an action; persists
 /// to the global config, applies to the live runtime and resolves with the
 /// refreshed overview.

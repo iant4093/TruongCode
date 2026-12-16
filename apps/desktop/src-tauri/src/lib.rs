@@ -60,8 +60,9 @@ pub use commands::{
     read_clipboard_text, read_image_attachment, read_workspace_file, remove_permission_rule,
     remove_worktree, rename_session, reply_permission, reveal_in_file_manager, review_session,
     rewind_session_to_message, search_sessions, search_workspace_files, send_prompt,
-    set_mcp_server_enabled, set_model, set_permission, set_reasoning_effort, set_title_model,
-    switch_mode, undo_snapshot, upsert_mcp_server, workspace_relative_path, write_session_export,
+    set_mcp_server_enabled, set_model, set_permission, set_reasoning_effort, set_subagent_model,
+    set_title_model, switch_mode, undo_snapshot, upsert_mcp_server, workspace_relative_path,
+    write_session_export,
 };
 pub use dto::{
     ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto, McpImportApplyResult,
@@ -220,6 +221,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             get_settings_overview,
             set_permission,
             set_title_model,
+            set_subagent_model,
             add_permission_rule,
             remove_permission_rule,
             upsert_mcp_server,

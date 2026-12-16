@@ -683,6 +683,73 @@ model = "claude-sonnet-4-5"
 }
 
 #[test]
+fn subagent_explore_model_merges_per_field_and_project_overrides_global() {
+    let fixture = Fixture::new();
+    fixture.write_global(
+        r#"
+default_model = "claude-sonnet-4-5"
+
+[agents.explore]
+model = "claude-haiku-4-5"
+temperature = 0.2
+"#,
+    );
+    // No project explore entry: the global `[agents.explore] model` is used.
+    let global_only = fixture.load();
+    assert_eq!(
+        global_only.config.agents.explore.as_deref(),
+        Some("claude-haiku-4-5")
+    );
+    let resolved = global_only
+        .resolve_mode_model(AgentMode::Explore)
+        .expect("resolve global explore model");
+    assert_eq!(resolved.model.id, "claude-haiku-4-5");
+    assert_eq!(resolved.provider.id, "anthropic");
+
+    // A project explore model overrides the global one (same precedence as
+    // `title_model`), while other project agent fields still merge per field.
+    fixture.write_project(
+        r#"
+[agents.build]
+model = "claude-sonnet-4-5"
+
+[agents.explore]
+model = "gpt-4.1"
+"#,
+    );
+    let overridden = fixture.load();
+    assert_eq!(overridden.config.agents.explore.as_deref(), Some("gpt-4.1"));
+    assert_eq!(
+        overridden.config.agents.build.as_deref(),
+        Some("claude-sonnet-4-5")
+    );
+    let resolved = overridden
+        .resolve_mode_model(AgentMode::Explore)
+        .expect("resolve project explore model");
+    assert_eq!(resolved.model.id, "gpt-4.1");
+    assert_eq!(resolved.provider.id, "openai");
+
+    // A project `[agents.explore]` table without `model` keeps the global one.
+    fixture.write_project("[agents.explore]\ntemperature = 0.1\n");
+    let fallback = fixture.load();
+    assert_eq!(
+        fallback.config.agents.explore.as_deref(),
+        Some("claude-haiku-4-5")
+    );
+}
+
+#[test]
+fn blank_explore_model_is_an_invalid_config_value() {
+    let fixture = Fixture::new();
+    fixture.write_global("[agents.explore]\nmodel = \"   \"\n");
+    let error = fixture.load_result().expect_err("blank explore model");
+    assert!(matches!(error, ConfigError::Invalid { .. }));
+    let message = error.to_string();
+    assert!(message.contains("[agents.explore] model"), "{message}");
+    assert!(message.contains("must not be empty"), "{message}");
+}
+
+#[test]
 fn sample_permission_maps_evaluate_as_documented_against_permission_engine() {
     let fixture = Fixture::new();
     fixture.write_global(

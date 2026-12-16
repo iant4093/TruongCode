@@ -8,6 +8,7 @@ import {
   PERMISSION_ACTION_META,
   PERMISSION_EFFECT_META,
   PERMISSION_PATTERN_MAX_CHARS,
+  SUBAGENT_MODEL_MAX_CHARS,
   SETTINGS_TABS,
   filterSetupProviders,
   groupModelsByProvider,
@@ -38,7 +39,9 @@ import {
   shortcutGroups,
   splitMcpArgs,
   splitProvidersByConnection,
+  subagentModelLabel,
   titleModelLabel,
+  validateSubagentModel,
   validatePermissionPattern,
   validateMcpServerForm,
 } from '../lib/settings';
@@ -792,5 +795,31 @@ describe('permission pattern rules + title model helpers (T19)', () => {
     expect(titleModelLabel(models, 'claude-fable-5-2')).toBe('Anthropic / Claude Fable 5.2');
     // A removed/unknown configured id still renders something readable.
     expect(titleModelLabel(models, 'removed-model').length).toBeGreaterThan(0);
+  });
+
+  it('labels the subagent model as Automatic or Provider / friendly name (T41)', () => {
+    const models = [
+      model({ id: 'muse-ember-1.1', provider: 'meta' }),
+      model({ id: 'claude-fable-5-2', provider: 'anthropic' }),
+    ];
+    expect(subagentModelLabel(models, null)).toBe('Automatic');
+    expect(subagentModelLabel(models, 'muse-ember-1.1')).toBe('Meta / Muse Ember 1.1');
+    expect(subagentModelLabel(models, 'claude-fable-5-2')).toBe(
+      'Anthropic / Claude Fable 5.2',
+    );
+    expect(subagentModelLabel(models, 'removed-model').length).toBeGreaterThan(0);
+  });
+
+  it('validates subagent model input like the host: trimmed, bounded and control-free (T41)', () => {
+    expect(validateSubagentModel('claude-haiku-4-5')).toBeNull();
+    expect(validateSubagentModel('  claude-haiku-4-5  ')).toBeNull();
+    expect(validateSubagentModel('')).toContain('Choose a subagent model');
+    expect(validateSubagentModel('   ')).toContain('Choose a subagent model');
+    expect(validateSubagentModel('a'.repeat(SUBAGENT_MODEL_MAX_CHARS))).toBeNull();
+    expect(validateSubagentModel('a'.repeat(SUBAGENT_MODEL_MAX_CHARS + 1))).toContain(
+      'characters or fewer',
+    );
+    expect(validateSubagentModel('bad\nmodel')).toContain('control characters');
+    expect(validateSubagentModel('bad\u0007model')).toContain('control characters');
   });
 });
