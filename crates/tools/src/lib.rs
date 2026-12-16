@@ -4,6 +4,7 @@
 //! recorded in `TASKS.md` (Phase 1 Wave 1: T1.B1, T1.B2, T1.B3).
 
 pub mod apply_patch;
+pub mod background;
 pub mod bash;
 pub mod edit;
 pub mod file_tracker;

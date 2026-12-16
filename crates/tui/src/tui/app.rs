@@ -109,6 +109,9 @@ impl Host {
     /// and return the exit code derived from the last turn.
     pub(crate) async fn run(mut self, mut terminal: TuiTerminal) -> Result<i32, TuiError> {
         let result = self.event_loop(&mut terminal).await;
+        // T81: leaving the TUI is the end of the process: stop any background
+        // shells started in this workspace before reaping MCP/LSP children.
+        self.runtime.shutdown_background_shells().await;
         self.runtime.shutdown().await;
         result
     }

@@ -308,6 +308,9 @@ async fn run_command(args: RunArgs) -> Result<i32, CliError> {
     }
 
     let result = execute_run(&runtime, &args.prompt, args.json, args.yes).await;
+    // T81: a one-shot `run` exits after its turn; stop any background shell the
+    // turn left running so no process group outlives the CLI invocation.
+    runtime.shutdown_background_shells().await;
     runtime.shutdown().await;
     result
 }

@@ -21,6 +21,7 @@
 //! Contract-Change Protocol described in `AGENTS.md`.
 
 pub mod agent;
+pub mod background_shells;
 pub mod event;
 pub mod file_tracker;
 pub mod image;

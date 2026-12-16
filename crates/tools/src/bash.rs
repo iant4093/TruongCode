@@ -85,6 +85,8 @@ struct BashArgs {
     timeout_ms: Option<u64>,
     #[serde(default)]
     workdir: Option<String>,
+    #[serde(default)]
+    background: bool,
 }
 
 #[async_trait]
@@ -96,9 +98,15 @@ impl Tool for BashTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::new(
             "bash",
-            "Execute a shell command in an interactive PTY. Returns combined stdout/stderr with \
-             ANSI escapes stripped, followed by the exit code. The command runs in its own \
-             process group and is killed together with its children on timeout or cancellation.",
+            "Execute a shell command. Foreground (the default) runs in an interactive PTY, returns \
+             combined stdout/stderr with ANSI escapes stripped followed by the exit code, and is \
+             killed together with its process group on timeout or cancellation. Set `background: true` \
+             to start a long-running command (dev server, watcher, slow build) and return immediately \
+             with a shell id and PID: the background shell survives the tool call and turn, has no \
+             timeout unless `timeout_ms` is given, keeps only the last 64 KiB of output in memory, \
+             and is managed with `bash_output` (read the output tail), `bash_wait` (block until exit) \
+             and `bash_kill` (stop the process group). You are notified automatically when a \
+             background shell exits; do not poll for it.",
             json!({
                 "type": "object",
                 "properties": {
@@ -109,11 +117,15 @@ impl Tool for BashTool {
                     "timeout_ms": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Timeout in milliseconds before the command's process tree is killed (default 120000)."
+                        "description": "Timeout in milliseconds before the command's process tree is killed. Foreground default 120000. With background: true there is no timeout unless this is given; an explicit background timeout stops the shell and records status timed_out."
                     },
                     "workdir": {
                         "type": "string",
                         "description": "Working directory for the command. Relative paths resolve against the session working directory."
+                    },
+                    "background": {
+                        "type": "boolean",
+                        "description": "Run the command in the background and return immediately with a shell id, PID and status running (useful for dev servers and long-running builds). Default false (foreground: wait for exit). You will be notified when the background shell exits; use bash_output to read its output tail, bash_wait to block for the final result, or bash_kill to stop it. Do not poll or sleep while waiting."
                     }
                 },
                 "required": ["command"]
@@ -140,12 +152,12 @@ impl Tool for BashTool {
 
         ctx.ensure_writable()?;
 
-        let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
-        if timeout_ms == 0 {
+        if args.timeout_ms == Some(0) {
             return Err(ToolError::InvalidInput(
                 "timeout_ms must be greater than 0".to_owned(),
             ));
         }
+        let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
 
         // Resolve and confine the workdir before asking for permission: the
         // canonical target is what the child will run in, and the permission
@@ -171,6 +183,24 @@ impl Tool for BashTool {
             .await?;
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
+        }
+
+        if args.background {
+            // T81: a background shell has no timeout unless one was requested;
+            // an explicit background timeout stops the shell (`timed_out`).
+            // The foreground default (120 s) is never applied to background
+            // shells.
+            let background_timeout = args
+                .timeout_ms
+                .map(|ms| ms.min(crate::background::MAX_BACKGROUND_TIMEOUT_MS));
+            return crate::background::spawn_background(
+                &args.command,
+                &workdir,
+                &ctx.workspace_root,
+                ctx.session_id,
+                background_timeout,
+            )
+            .await;
         }
 
         run_command(&args.command, &workdir, timeout_ms, &ctx.cancel).await
@@ -290,9 +320,10 @@ async fn run_command(
 /// provider API-key variables (see [`scrub_provider_env`]).
 #[cfg(unix)]
 fn shell_command(command: &str, workdir: &Path) -> CommandBuilder {
-    let mut builder = CommandBuilder::new("/bin/sh");
-    builder.arg("-c");
-    builder.arg(command);
+    let (program, flag, argument) = shell_invocation(command);
+    let mut builder = CommandBuilder::new(program);
+    builder.arg(flag);
+    builder.arg(argument);
     builder.cwd(workdir);
     scrub_provider_env(&mut builder);
     builder
@@ -301,15 +332,35 @@ fn shell_command(command: &str, workdir: &Path) -> CommandBuilder {
 /// Build the platform shell invocation for `command` in `workdir`.
 #[cfg(windows)]
 fn shell_command(command: &str, workdir: &Path) -> CommandBuilder {
-    let shell = std::env::var_os("COMSPEC")
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| std::ffi::OsString::from("cmd.exe"));
-    let mut builder = CommandBuilder::new(shell);
-    builder.arg("/C");
-    builder.arg(command);
+    let (program, flag, argument) = shell_invocation(command);
+    let mut builder = CommandBuilder::new(program);
+    builder.arg(flag);
+    builder.arg(argument);
     builder.cwd(workdir);
     scrub_provider_env(&mut builder);
     builder
+}
+
+/// The platform shell invocation shared by the foreground PTY and the
+/// background pipe shells: `/bin/sh -c <command>` on Unix and
+/// `%COMSPEC% /C <command>` (falling back to `cmd.exe`) on Windows.
+#[cfg(unix)]
+pub(crate) fn shell_invocation(command: &str) -> (std::ffi::OsString, &'static str, String) {
+    (
+        std::ffi::OsString::from("/bin/sh"),
+        "-c",
+        command.to_owned(),
+    )
+}
+
+/// The platform shell invocation shared by the foreground PTY and the
+/// background pipe shells.
+#[cfg(windows)]
+pub(crate) fn shell_invocation(command: &str) -> (std::ffi::OsString, &'static str, String) {
+    let shell = std::env::var_os("COMSPEC")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from("cmd.exe"));
+    (shell, "/C", command.to_owned())
 }
 
 /// Remove provider API-key variables from the child shell's inherited
@@ -318,16 +369,23 @@ fn shell_command(command: &str, workdir: &Path) -> CommandBuilder {
 /// keep being inherited.
 fn scrub_provider_env(builder: &mut CommandBuilder) {
     for (name, _value) in std::env::vars_os() {
-        let name_text = name.to_string_lossy();
-        let is_provider_key = name_text.ends_with("_API_KEY")
-            || matches!(
-                name_text.as_ref(),
-                "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" | "META_API_KEY"
-            );
-        if is_provider_key {
+        if is_provider_api_key(&name.to_string_lossy()) {
             builder.env_remove(&name);
         }
     }
+}
+
+/// Whether an environment variable name looks like a provider API key and
+/// must be scrubbed from shell children (foreground and background alike).
+///
+/// Shared by the foreground PTY builder and the background pipe shell in
+/// `crate::background`; also used by tests.
+pub(crate) fn is_provider_api_key(name: &str) -> bool {
+    name.ends_with("_API_KEY")
+        || matches!(
+            name,
+            "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" | "META_API_KEY"
+        )
 }
 
 /// Format the tool output: decoded command output plus one exit-code line.
@@ -363,7 +421,7 @@ fn timeout_message(timeout_ms: u64, raw: &[u8]) -> String {
 ///
 /// The bytes are decoded lossily as UTF-8, CR/CRLF line endings are normalized
 /// to LF, and ANSI escape sequences are removed with `strip-ansi-escapes`.
-fn decode_output(bytes: &[u8]) -> String {
+pub(crate) fn decode_output(bytes: &[u8]) -> String {
     let decoded = String::from_utf8_lossy(bytes);
     let normalized = normalize_newlines(&decoded);
     strip_ansi(&normalized)

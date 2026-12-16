@@ -2135,4 +2135,103 @@ mod tests {
         let effects = state.select_slash_command(redo_index);
         assert_eq!(effects, vec![Effect::Redo]);
     }
+
+    #[test]
+    fn background_shell_tool_results_render_as_generic_tool_cards() {
+        let session = Uuid::new_v4();
+        let mut state = state_for(session);
+        let cards = [
+            (
+                "bg-spawn",
+                "bash",
+                r#"{"command":"sleep 30","background":true}"#,
+                "Background shell started; the command is running.\nShell ID: sh_1a2b3c4d\nPID: 77\nStatus: running",
+            ),
+            (
+                "bg-output",
+                "bash_output",
+                r#"{"shell_id":"sh_1a2b3c4d"}"#,
+                "Shell: sh_1a2b3c4d\nStatus: running\nOutput: (no output yet)",
+            ),
+            (
+                "bg-wait",
+                "bash_wait",
+                r#"{"shell_id":"sh_1a2b3c4d","timeout_ms":5000}"#,
+                "Wait result: the shell finished.\nShell: sh_1a2b3c4d\nStatus: exited\nExit code: 0\nOutput tail (7 bytes):\nBGDONE",
+            ),
+            (
+                "bg-kill",
+                "bash_kill",
+                r#"{"shell_id":"sh_1a2b3c4d"}"#,
+                "Kill result: terminated.\nShell: sh_1a2b3c4d\nStatus: killed",
+            ),
+        ];
+        for (call_id, name, arguments, output) in cards {
+            let arguments: serde_json::Value =
+                serde_json::from_str(arguments).expect("test arguments JSON");
+            state.apply_event(&AgentEvent::ToolCallStarted {
+                session_id: session,
+                message_id: Uuid::new_v4(),
+                call_id: call_id.to_owned(),
+                name: name.to_owned(),
+                arguments,
+            });
+            state.apply_event(&AgentEvent::ToolCallCompleted {
+                session_id: session,
+                message_id: Uuid::new_v4(),
+                call_id: call_id.to_owned(),
+                name: name.to_owned(),
+                output: output.to_owned(),
+                is_error: false,
+                truncated: false,
+                diff: None,
+                images: Vec::new(),
+            });
+        }
+        assert_eq!(state.tool_count(), 4);
+        for (index, name) in ["bash", "bash_output", "bash_wait", "bash_kill"]
+            .iter()
+            .enumerate()
+        {
+            let card = state.tool_card(index).expect("background tool card");
+            assert_eq!(card.name, *name);
+            assert_eq!(card.status, ToolStatus::Completed);
+            assert!(!card.is_error);
+            assert!(card.duration_ms.is_some());
+        }
+        assert!(state
+            .tool_card(1)
+            .expect("output card")
+            .output
+            .contains("Status: running"));
+        assert!(state
+            .tool_card(2)
+            .expect("wait card")
+            .output
+            .contains("Exit code: 0"));
+        assert!(state
+            .tool_card(3)
+            .expect("kill card")
+            .output
+            .contains("Status: killed"));
+    }
+
+    #[test]
+    fn background_completion_notice_event_appears_as_a_user_entry() {
+        let session = Uuid::new_v4();
+        let mut state = state_for(session);
+        let notice_id = Uuid::new_v4();
+        let notice = "<background-result shell_id=\"sh_1a2b3c4d\" status=\"exited\" exit_code=\"0\">\nBackground shell sh_1a2b3c4d finished with exit code 0 after 2.0 s.\nOutput tail (7 bytes):\nBGDONE\n</background-result>";
+        state.apply_event(&AgentEvent::SteerInjected {
+            session_id: session,
+            message_id: notice_id,
+            text: notice.to_owned(),
+        });
+        assert_eq!(state.transcript.len(), 1);
+        assert!(
+            matches!(&state.transcript[0], TranscriptEntry::User { text } if text == notice),
+            "the T81 notice reuses the synthetic-user-message event: {:?}",
+            state.transcript
+        );
+    }
 }

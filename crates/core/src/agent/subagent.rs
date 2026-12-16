@@ -105,9 +105,11 @@ Do not ask the user questions; the parent agent will act on your summary.";
 /// [`SubagentConfig::with_system_prompt`] overrides it.
 pub const DEFAULT_GENERAL_SYSTEM_PROMPT: &str = "You are a General subagent. Complete the parent agent's task end \
 to end using the tools you are given, including reading, searching, editing files and running shell commands when \
-needed. Work autonomously, keep changes minimal and inside the workspace, and never spawn further subagents. \
-Finish with a concise summary of what you changed and anything the parent agent should verify. Do not ask the \
-user questions; the parent agent will act on your summary.";
+needed. When you start a long-running command with `bash` `background: true`, use `bash_output` to read its tail, \
+`bash_wait` to block for it, and `bash_kill` to stop it instead of polling or sleeping. Work autonomously, keep \
+changes minimal and inside the workspace, and never spawn further subagents. Finish with a concise summary of what \
+you changed and anything the parent agent should verify. Do not ask the user questions; the parent agent will act \
+on your summary.";
 
 /// Configuration for one subagent role's provider/model wiring.
 ///
@@ -172,7 +174,9 @@ impl SubagentConfig {
 ///
 /// Every policy removes the `subagent` tool, and no policy can add a tool the
 /// parent does not have: the parent registry is the ceiling. Unknown names in
-/// an allowlist simply match nothing.
+/// an allowlist simply match nothing. The name `bash` also covers the
+/// background-shell family (`bash_output`, `bash_wait`, `bash_kill`), so an
+/// agent denied `bash` cannot reach a parent's background shells either.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CustomSubagentTools {
     /// Every parent tool except `subagent` (the write-capable default).

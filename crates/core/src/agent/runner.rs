@@ -151,6 +151,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::background_shells::{self, BackgroundNotice};
 use crate::event::{AgentEvent, EventBus, TurnStopReason};
 use crate::file_tracker::FileTracker;
 use crate::lsp::LspClient;
@@ -817,12 +818,20 @@ impl AgentRunner {
                             CustomSubagentTools::All => general_tools.clone(),
                             CustomSubagentTools::Allow(names) => general_tools
                                 .iter()
-                                .filter(|tool| names.iter().any(|name| name == tool.name()))
+                                .filter(|tool| {
+                                    names.iter().any(|name| {
+                                        background_shells::policy_name_matches(name, tool.name())
+                                    })
+                                })
                                 .cloned()
                                 .collect(),
                             CustomSubagentTools::Except(names) => general_tools
                                 .iter()
-                                .filter(|tool| !names.iter().any(|name| name == tool.name()))
+                                .filter(|tool| {
+                                    !names.iter().any(|name| {
+                                        background_shells::policy_name_matches(name, tool.name())
+                                    })
+                                })
                                 .cloned()
                                 .collect(),
                         };
@@ -1178,6 +1187,16 @@ impl AgentRunner {
                 ));
             }
 
+            // T81: step boundary. Persist claimed completion notices for
+            // background shells that finished since the previous boundary
+            // (including while the session was idle, or while the previous
+            // step's provider stream was in flight) as synthetic user messages
+            // so the model sees them before this step's request is built.
+            let notices = background_shells::global().take_pending_notices(session_id);
+            if let Err(error) = self.persist_background_notices(&mut history, session_id, notices) {
+                return Err(self.abort_turn(steps, error));
+            }
+
             // T55: step boundary. Inject steers that were accepted while the
             // previous step ran (after its tool results / compaction were
             // persisted, and before this step's provider request is built) so
@@ -1356,6 +1375,36 @@ impl AgentRunner {
                                         last_assistant.as_ref(),
                                     ));
                                 }
+                            }
+                        }
+                        // T81: final step boundary. A background shell that
+                        // finished while this final step streamed (or during
+                        // compaction) keeps the turn alive for one more provider
+                        // call, exactly like a steer, provided the step budget
+                        // still allows another call. When the budget is spent
+                        // the notice is left pending for the next turn instead
+                        // of being claimed and lost.
+                        if steps < max_steps && !config.cancel.is_cancelled() {
+                            let notices =
+                                background_shells::global().take_pending_notices(session_id);
+                            if !notices.is_empty() {
+                                if let Err(error) = self.persist_background_notices(
+                                    &mut history,
+                                    session_id,
+                                    notices,
+                                ) {
+                                    return Err(self.abort_turn(steps, error));
+                                }
+                                // Carry any steer accepted during the final
+                                // step along with the notice without closing
+                                // the steering channel.
+                                let pending = self.steer.with(|state| state.take_pending());
+                                if let Err(error) =
+                                    self.persist_steers(&mut history, session_id, pending)
+                                {
+                                    return Err(self.abort_turn(steps, error));
+                                }
+                                continue;
                             }
                         }
                         // T55: final step boundary. A steer accepted during this
@@ -1562,6 +1611,46 @@ impl AgentRunner {
     /// Publish an event on the configured bus.
     pub(crate) fn emit(&self, event: AgentEvent) {
         self.config.events.publish(event);
+    }
+
+    /// T81: persist claimed background-shell completion notices as synthetic
+    /// `Role::User` messages in FIFO order.
+    ///
+    /// Each notice keeps the stable `notification_id` generated for the shell
+    /// when it was spawned, so the same notice can never be persisted twice.
+    /// It is announced with the existing `SteerInjected` event — the generic
+    /// "a synthetic user message was admitted at a step boundary" event — so
+    /// TUI/desktop transcript renderers show it in the same place the model
+    /// sees it without adding a frozen event variant. Claimed notices are
+    /// persisted even if cancellation races the boundary: the claim is
+    /// at-most-once and dropping one would lose the result silently.
+    /// Returns the number of notices persisted.
+    fn persist_background_notices(
+        &self,
+        history: &mut Vec<Message>,
+        session_id: Uuid,
+        notices: Vec<BackgroundNotice>,
+    ) -> Result<usize, AgentError> {
+        let mut injected = 0;
+        for notice in notices {
+            let text = notice.render();
+            let message = Message {
+                id: notice.notification_id,
+                session_id,
+                role: Role::User,
+                parts: vec![MessagePart::text(text.clone())],
+                created_at: now_millis(),
+            };
+            self.config.store.save_message(&message)?;
+            history.push(message);
+            self.emit(AgentEvent::SteerInjected {
+                session_id,
+                message_id: notice.notification_id,
+                text,
+            });
+            injected += 1;
+        }
+        Ok(injected)
     }
 
     /// T55: persist steers drained from the steering channel as normal

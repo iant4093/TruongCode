@@ -106,6 +106,12 @@ pub enum AgentEvent {
     /// place the steer in the transcript in the exact order the model sees it.
     /// `message_id` is the id the persisted user message carries (the same id
     /// returned by `steer_prompt` / [`crate::agent::SteerReceipt`]).
+    ///
+    /// T81: the same event announces a synthetic `Role::User` message carrying
+    /// a background shell's `<background-result …>` completion notice. The
+    /// contract is unchanged: `message_id` is the id of the persisted synthetic
+    /// user message and `text` is its exact content; the notice's message id is
+    /// stable for the shell, so repeated delivery is impossible.
     SteerInjected {
         session_id: Uuid,
         message_id: Uuid,
