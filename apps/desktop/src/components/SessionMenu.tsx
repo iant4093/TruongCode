@@ -19,6 +19,7 @@ import {
   Eye,
   EyeOff,
   FileDown,
+  FileUp,
   Folder,
   GitFork,
   Hash,
@@ -54,6 +55,7 @@ const ACTION_ICONS: Record<SessionActionId, typeof Pencil> = {
   'copy-title': Type,
   'copy-project': Folder,
   'save-json': FileDown,
+  'import-json': FileUp,
   delete: Trash2,
 };
 

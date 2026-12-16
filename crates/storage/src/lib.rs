@@ -3,6 +3,7 @@
 //! * `migrations` — frozen Phase 0 schema definitions (T0.3)
 //! * `repository` — SQLite repository (T1.C1)
 //! * `snapshots` — hidden-directory Git snapshot manager (T1.C2)
+//! * `snapshot_history` — bounded per-session undo/redo over snapshots (T58)
 //! * `review` — bounded read-only session review (T30)
 //! * `history` — message-boundary fork prefix + rewind planning (T36)
 
@@ -10,4 +11,5 @@ pub mod history;
 pub mod migrations;
 pub mod repository;
 pub mod review;
+pub mod snapshot_history;
 pub mod snapshots;

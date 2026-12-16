@@ -113,7 +113,10 @@ fn quota_insert(buckets: &mut HashMap<String, Vec<String>>, path: String, quota:
 }
 
 /// Upper bound on items shown in one completion popup.
-pub const MAX_COMPLETION_ITEMS: usize = 8;
+///
+/// Raised from 8 to 9 in T58 so the full builtin palette (now including
+/// `/redo`) plus the first custom `/command` stays visible on an empty query.
+pub const MAX_COMPLETION_ITEMS: usize = 9;
 
 /// Built-in slash commands, in palette display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +129,8 @@ pub enum BuiltinCommand {
     Compact,
     /// Restore the latest snapshot for the current session.
     Undo,
+    /// Redo the most recently undone snapshot for the current session (T58).
+    Redo,
     /// Start a fresh session and clear the transcript.
     Clear,
     /// Open the model picker.
@@ -136,11 +141,12 @@ pub enum BuiltinCommand {
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 7] = [
+    pub const ALL: [BuiltinCommand; 8] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
         BuiltinCommand::Undo,
+        BuiltinCommand::Redo,
         BuiltinCommand::Clear,
         BuiltinCommand::Model,
         BuiltinCommand::Sessions,
@@ -153,6 +159,7 @@ impl BuiltinCommand {
             BuiltinCommand::Build => "build",
             BuiltinCommand::Compact => "compact",
             BuiltinCommand::Undo => "undo",
+            BuiltinCommand::Redo => "redo",
             BuiltinCommand::Clear => "clear",
             BuiltinCommand::Model => "model",
             BuiltinCommand::Sessions => "sessions",
@@ -166,6 +173,7 @@ impl BuiltinCommand {
             BuiltinCommand::Build => "Switch to BUILD mode",
             BuiltinCommand::Compact => "Compact the conversation context",
             BuiltinCommand::Undo => "Restore the latest snapshot",
+            BuiltinCommand::Redo => "Redo the most recently undone snapshot",
             BuiltinCommand::Clear => "Start a fresh session and clear the transcript",
             BuiltinCommand::Model => "Switch the active model",
             BuiltinCommand::Sessions => "Browse and load saved sessions",
@@ -246,7 +254,7 @@ impl SlashCommand {
     }
 }
 
-/// The seven built-in slash commands.
+/// The eight built-in slash commands.
 pub fn builtin_commands() -> Vec<SlashCommand> {
     BuiltinCommand::ALL
         .iter()
@@ -863,7 +871,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["plan", "build", "compact", "undo", "clear", "model", "sessions"]
+            vec!["plan", "build", "compact", "undo", "redo", "clear", "model", "sessions"]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
     }
@@ -875,10 +883,12 @@ mod tests {
         assert_eq!(plan.first().copied(), Some(0));
         assert!(filter_slash_commands(&palette, "zzz").is_empty());
         let session = filter_slash_commands(&palette, "session");
-        assert!(session.contains(&6));
+        assert!(session.contains(&7));
         let model = filter_slash_commands(&palette, "model");
-        assert!(model.contains(&5));
-        assert_eq!(filter_slash_commands(&palette, "").len(), 7);
+        assert!(model.contains(&6));
+        let redo = filter_slash_commands(&palette, "redo");
+        assert!(redo.contains(&4));
+        assert_eq!(filter_slash_commands(&palette, "").len(), 8);
     }
 
     #[test]
@@ -894,7 +904,7 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert(definition.name.clone(), definition);
         let palette = collect_commands(&map);
-        assert_eq!(palette.len(), 8);
+        assert_eq!(palette.len(), 9);
         let custom = palette.last().expect("custom command");
         assert_eq!(custom.name, "review");
         assert_eq!(custom.description, "Review the pending diff");

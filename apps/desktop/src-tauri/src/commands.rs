@@ -399,6 +399,19 @@ pub async fn write_session_export(
     state.inner().write_session_export(&path, &json).await
 }
 
+/// T58: import a session JSON export selected in the native open dialog.
+/// Validates/bounds the absolute `.json` path, reads the file, then creates a
+/// fresh session in the current workspace and opens it. Returns the ready
+/// `WorkspaceSnapshot` (same shape as `fork_session`). The source file is
+/// never written to.
+#[tauri::command]
+pub async fn import_session_file(
+    state: State<'_, Arc<AppRuntime>>,
+    path: String,
+) -> Result<WorkspaceSnapshot, String> {
+    state.inner().import_session_file(&path).await
+}
+
 /// Home overview: used projects plus recent top-level sessions across workspaces.
 #[tauri::command]
 pub async fn get_home_overview(state: State<'_, Arc<AppRuntime>>) -> Result<HomeOverview, String> {
@@ -455,6 +468,18 @@ pub async fn undo_snapshot(
     session_id: Option<String>,
 ) -> Result<UndoResult, String> {
     state.inner().undo_snapshot(session_id.as_deref()).await
+}
+
+/// T58: redo the most recently undone snapshot of the active (or given)
+/// session. Pops the newest redo point, restores it and pushes the paired
+/// persisted snapshot back onto the undo stack. Returns the same `UndoResult`
+/// shape plus the remaining undo/redo stack depths.
+#[tauri::command]
+pub async fn redo_snapshot(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: Option<String>,
+) -> Result<UndoResult, String> {
+    state.inner().redo_snapshot(session_id.as_deref()).await
 }
 
 /// T30: bounded, read-only review of the active (or given) session's changes

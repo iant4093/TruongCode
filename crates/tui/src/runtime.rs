@@ -95,6 +95,7 @@ use opencode_providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider
 use opencode_storage::repository::{
     ApprovalRecord, NewSession, SessionRecord, SqliteRepository, StorageError,
 };
+use opencode_storage::snapshot_history::SnapshotHistory;
 use opencode_storage::snapshots::GitSnapshotManager;
 use opencode_tools::apply_patch::ApplyPatchTool;
 use opencode_tools::bash::BashTool;
@@ -336,6 +337,12 @@ pub struct Runtime {
     pub repository: SqliteRepository,
     /// Hidden-directory Git snapshot manager sharing [`Runtime::db_path`].
     pub snapshot_manager: GitSnapshotManager,
+    /// T58: bounded per-session undo/redo history over the hidden-Git
+    /// snapshots. In-memory and per runtime: it survives session switches and
+    /// is dropped/cleared on workspace switch, shutdown or process restart.
+    /// Undo itself stays durable through the persisted `snapshots` rows; redo
+    /// points are ephemeral hidden-Git trees in memory.
+    pub snapshot_history: SnapshotHistory,
     /// Event bus shared by the runner, tools, permission engine and UI.
     pub events: EventBus,
     /// Permission engine used by the runner and tools. The T2.E2 permission
@@ -697,6 +704,7 @@ impl Runtime {
             db_path,
             repository,
             snapshot_manager,
+            snapshot_history: SnapshotHistory::new(),
             events,
             permission_engine,
             permission_tracker,

@@ -64,7 +64,7 @@ use opencode_tui::runtime::{
     canonicalize_workspace, config_paths, Runtime, RuntimeError, RuntimeOptions,
 };
 use opencode_tui::tui::completions::{collect_commands, list_workspace_files, MAX_WORKSPACE_FILES};
-use opencode_tui::tui::undo_last_snapshot;
+use opencode_tui::tui::{redo_last_snapshot, undo_last_snapshot, UndoError};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -479,6 +479,14 @@ impl AppRuntime {
                 session
             }
         };
+
+        // T58: accepting a new turn invalidates any pending redo for that
+        // session (OpenCode semantics: new work commits the undone state while
+        // undo history stays available). Agent edits also clear redo when their
+        // new snapshot rows are observed by the history coordinator.
+        runtime
+            .snapshot_history
+            .invalidate_redo(&runtime.snapshot_manager, session.id);
 
         // Reuse the runner unless its cancellation token is spent (for example
         // after `cancel_turn`); a fresh runner starts in the live mode.
@@ -998,6 +1006,82 @@ impl AppRuntime {
         Ok(saved.to_string_lossy().into_owned())
     }
 
+    /// T58: import an exported session JSON payload as a brand-new session in
+    /// the current workspace and open it.
+    ///
+    /// The payload is validated completely before any row is written (see
+    /// [`crate::session_import::parse_session_import`]); the new session gets a
+    /// fresh UUID, every message a fresh UUID, and the source `session.id` /
+    /// `parent_id` / `workspace_path` are ignored (import always targets the
+    /// current workspace and a top-level session — an export from another
+    /// project imports here, never overwriting an existing thread). The
+    /// exported title is sanitized/bounded; a valid exported mode and a
+    /// catalog-resolvable model with a usable provider key are used, otherwise
+    /// the current mode/model is kept (the returned [`WorkspaceSnapshot`]
+    /// reports the effective ones). Message timestamps are preserved; the new
+    /// session row uses `now`.
+    ///
+    /// Refused while a turn is running or cancelling with `Turn is running.
+    /// Stop it first, then import.` (the running turn is never cancelled
+    /// silently), and while another lifecycle transition is active. Invalid
+    /// payloads are clean errors; a failure while appending history or
+    /// activating the session deletes the partial session so no half-imported
+    /// thread is left behind. The source file (for
+    /// [`Self::import_session_file`]) is only read, never written.
+    pub async fn import_session_json(&self, json: &str) -> Result<WorkspaceSnapshot, String> {
+        let parsed = crate::session_import::parse_session_import(json)?;
+        self.begin_idle_transition("Turn is running. Stop it first, then import.")
+            .await?;
+        let result: Result<(), String> = async {
+            let runtime = self.require_runtime().await?;
+            let current_mode = self.inner.lock().await.mode;
+            let mode = parsed.mode.unwrap_or(current_mode);
+            let model_id = import_effective_model(&runtime, &parsed.model_id);
+            let new_session = NewSession::new(runtime.workspace_key.clone(), model_id)
+                .with_mode(mode)
+                .with_title(parsed.title.clone());
+            let session = runtime
+                .repository
+                .create_session(&new_session)
+                .map_err(|error| format!("failed to create the imported session: {error}"))?;
+            for imported in &parsed.messages {
+                let message = Message {
+                    id: imported.id,
+                    session_id: session.id,
+                    role: imported.role,
+                    parts: imported.parts.clone(),
+                    created_at: imported.created_at,
+                };
+                if let Err(error) = runtime.repository.append_message(&message) {
+                    let _ = runtime.repository.delete_session(session.id);
+                    return Err(format!("failed to import the session history: {error}"));
+                }
+            }
+            if let Err(error) = self.activate_session(session.id).await {
+                let _ = runtime.repository.delete_session(session.id);
+                return Err(error);
+            }
+            // Announce on the effective runtime (activate_session may have
+            // rebuilt it for the imported model).
+            let active = self.require_runtime().await?;
+            active.announce_session(&session);
+            Ok(())
+        }
+        .await;
+        self.end_transition().await;
+        result?;
+        self.snapshot().await
+    }
+
+    /// T58: read a user-selected session export file (absolute, existing
+    /// regular `.json`, at most [`crate::session_import::MAX_SESSION_IMPORT_BYTES`])
+    /// and import it into the current workspace. Read-only: the selected file
+    /// is never modified and no generic filesystem plugin is involved.
+    pub async fn import_session_file(&self, path: &str) -> Result<WorkspaceSnapshot, String> {
+        let json = crate::session_import::read_session_import_file(path)?;
+        self.import_session_json(&json).await
+    }
+
     /// Fork a session (T6.2): create a new top-level session in the same
     /// workspace with copied history.
     ///
@@ -1265,6 +1349,11 @@ impl AppRuntime {
             let outcome = runtime.repository.apply_rewind(&plan).map_err(|error| {
                 format!("the workspace was restored, but the transcript could not be rewound: {error}")
             })?;
+            // T58: snapshot rows of the removed span are gone and the workspace
+            // was restored outside the undo/redo flow — start a fresh branch.
+            runtime
+                .snapshot_history
+                .clear_session(&runtime.snapshot_manager, target_id);
             {
                 let mut state = self.inner.lock().await;
                 if state.retired {
@@ -1344,6 +1433,12 @@ impl AppRuntime {
             if !deleted {
                 return Err(format!("session `{id}` was not found"));
             }
+            // T58: drop any in-memory undo/redo branch for the deleted session
+            // (a cascade may also remove child sessions; their entries rebuild
+            // or clear lazily from the database on the next step).
+            runtime
+                .snapshot_history
+                .clear_session(&runtime.snapshot_manager, id);
             // The active session is gone when it was the target itself, or when
             // deleting a parent cascaded to the active subagent child.
             let active_survived = match &active_before {
@@ -2656,7 +2751,7 @@ impl AppRuntime {
 
     /// Slash commands and `@` workspace files for the desktop composer menu.
     ///
-    /// Reuses the terminal UI's command registry: the seven built-ins (in
+    /// Reuses the terminal UI's command registry: the eight built-ins (in
     /// palette order), then custom `.opencode/commands/*.md` templates from the
     /// live runtime's loaded config, then up to [`MAX_WORKSPACE_FILES`]
     /// normalized workspace-relative paths (`.gitignore`-aware), plus the
@@ -2839,14 +2934,43 @@ impl AppRuntime {
         }
     }
 
-    /// Restore the latest hidden-directory snapshot of the active session (or
-    /// of `session_id` when given) and clear the shared file-freshness tracker.
+    /// Restore the latest still-undoable hidden-directory snapshot of the
+    /// active session (or of `session_id` when given) and clear the shared
+    /// file-freshness tracker.
     ///
-    /// The workspace's own `.git` is never touched (the snapshot manager uses
-    /// its hidden bare directory under the state root). Refused while a turn is
-    /// running. Returns the restored snapshot id and workspace-relative files,
-    /// or a clean error when the session has no snapshot yet.
+    /// T58: undo walks a bounded per-session history. The pre-undo workspace
+    /// state is captured first as an in-memory redo point (a real hidden-Git
+    /// tree, never a `snapshots` row); repeating undo at the oldest snapshot
+    /// re-restores it idempotently, preserving the pre-T58 behavior. The
+    /// workspace's own `.git` is never touched (the snapshot manager uses its
+    /// hidden bare directory under the state root). Refused while a turn is
+    /// running or a transition is active. Returns the restored snapshot id,
+    /// workspace-relative files and the remaining stack depths, or a clean
+    /// error when the session has no snapshot yet.
     pub async fn undo_snapshot(&self, session_id: Option<&str>) -> Result<UndoResult, String> {
+        self.snapshot_history_step(session_id, SnapshotDirection::Undo)
+            .await
+    }
+
+    /// Redo the most recently undone snapshot of the active (or given) session
+    /// (T58) and clear the shared file-freshness tracker.
+    ///
+    /// Pops the newest in-memory redo point, restores it and pushes the paired
+    /// persisted snapshot back onto the undo stack, so undo → redo → undo
+    /// cycles keep working across multiple snapshots. Busy/cancelling,
+    /// transitioning and shut-down rules mirror [`Self::undo_snapshot`]. An
+    /// empty or invalidated redo stack is the clean `Nothing to redo.` error.
+    pub async fn redo_snapshot(&self, session_id: Option<&str>) -> Result<UndoResult, String> {
+        self.snapshot_history_step(session_id, SnapshotDirection::Redo)
+            .await
+    }
+
+    /// Shared lifecycle/validation wrapper for undo and redo.
+    async fn snapshot_history_step(
+        &self,
+        session_id: Option<&str>,
+        direction: SnapshotDirection,
+    ) -> Result<UndoResult, String> {
         let requested = match session_id {
             Some(raw) => Some(
                 Uuid::parse_str(raw.trim())
@@ -2865,7 +2989,15 @@ impl AppRuntime {
                 );
             }
             if state.busy {
-                return Err("cannot undo while a turn is running; cancel the turn first".to_owned());
+                return Err(match direction {
+                    SnapshotDirection::Undo => {
+                        "cannot undo while a turn is running; cancel the turn first"
+                    }
+                    SnapshotDirection::Redo => {
+                        "cannot redo while a turn is running; cancel the turn first"
+                    }
+                }
+                .to_owned());
             }
             let runtime = match &state.runtime {
                 Some(runtime) => Arc::clone(runtime),
@@ -2873,32 +3005,52 @@ impl AppRuntime {
             };
             let target = requested
                 .or_else(|| state.session.as_ref().map(|session| session.id))
-                .ok_or_else(|| "no active session to undo".to_owned())?;
+                .ok_or_else(|| match direction {
+                    SnapshotDirection::Undo => "no active session to undo".to_owned(),
+                    SnapshotDirection::Redo => "no active session to redo".to_owned(),
+                })?;
             state.transitioning = true;
             (runtime, target)
         };
-        let result = async {
-            let session = runtime
-                .repository
-                .get_session(target)
-                .map_err(|error| format!("failed to load session `{target}`: {error}"))?
-                .ok_or_else(|| format!("session `{target}` was not found"))?;
-            if session.workspace_path != runtime.workspace_key {
-                return Err(format!(
-                    "session `{target}` belongs to a different workspace (`{}`)",
-                    session.workspace_path
-                ));
-            }
-            match undo_last_snapshot(&runtime, target).await {
-                Ok(outcome) => Ok(UndoResult {
+        let result =
+            async {
+                let session = runtime
+                    .repository
+                    .get_session(target)
+                    .map_err(|error| format!("failed to load session `{target}`: {error}"))?
+                    .ok_or_else(|| format!("session `{target}` was not found"))?;
+                if session.workspace_path != runtime.workspace_key {
+                    return Err(format!(
+                        "session `{target}` belongs to a different workspace (`{}`)",
+                        session.workspace_path
+                    ));
+                }
+                let outcome =
+                    match direction {
+                        SnapshotDirection::Undo => undo_last_snapshot(&runtime, target)
+                            .await
+                            .map_err(|error| match error {
+                                UndoError::NoSnapshot => {
+                                    format!("failed to undo the latest snapshot: {error}")
+                                }
+                                other => format!("failed to undo the latest snapshot: {other}"),
+                            })?,
+                        SnapshotDirection::Redo => redo_last_snapshot(&runtime, target)
+                            .await
+                            .map_err(|error| match error {
+                                UndoError::NoRedo => "Nothing to redo.".to_owned(),
+                                other => format!("failed to redo the latest snapshot: {other}"),
+                            })?,
+                    };
+                Ok(UndoResult {
                     session_id: target,
                     snapshot_id: outcome.snapshot_id,
                     restored_files: outcome.files,
-                }),
-                Err(error) => Err(format!("failed to undo the latest snapshot: {error}")),
+                    undo_available: outcome.undo_available,
+                    redo_available: outcome.redo_available,
+                })
             }
-        }
-        .await;
+            .await;
         self.inner.lock().await.transitioning = false;
         result
     }
@@ -3367,6 +3519,40 @@ fn question_error_message(error: QuestionError) -> String {
 fn parse_message_id(message_id: &str) -> Result<Uuid, String> {
     Uuid::parse_str(message_id.trim())
         .map_err(|error| format!("invalid message id `{message_id}`: {error}"))
+}
+
+/// Direction of one snapshot-history command (T58).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotDirection {
+    /// Restore the newest still-undoable persisted snapshot.
+    Undo,
+    /// Restore the newest in-memory redo point.
+    Redo,
+}
+
+/// T58: choose the imported session's effective model.
+///
+/// The exported model id is used only when it resolves in the current catalog
+/// **and** its provider has a usable API key; otherwise (empty, unknown,
+/// control characters, over-long id, or an unconfigured provider) the current
+/// runtime model is kept. `activate_session` reports the effective model in
+/// the returned snapshot.
+fn import_effective_model(runtime: &Runtime, requested: &str) -> String {
+    let requested = requested.trim();
+    if requested.is_empty() || requested == runtime.model.id {
+        return runtime.model.id.clone();
+    }
+    match runtime.loaded.catalog.model(requested) {
+        Some(spec)
+            if runtime
+                .loaded
+                .resolve_api_key_for_provider(&spec.provider)
+                .is_ok() =>
+        {
+            requested.to_owned()
+        }
+        _ => runtime.model.id.clone(),
+    }
 }
 
 /// Fork title: `"{source} (fork)"`, truncating the source part so the whole

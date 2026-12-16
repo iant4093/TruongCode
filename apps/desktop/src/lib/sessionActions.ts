@@ -17,6 +17,7 @@ export type SessionActionId =
   | 'copy-title'
   | 'copy-project'
   | 'save-json'
+  | 'import-json'
   | 'delete';
 
 export interface SessionActionItem {
@@ -148,6 +149,11 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
           id: 'save-json',
           label: 'Save session JSON…',
           description: 'Save JSON to a file',
+        },
+        {
+          id: 'import-json',
+          label: 'Import session JSON…',
+          description: 'Import an export as a new thread',
         },
       ],
     },

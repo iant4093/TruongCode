@@ -330,12 +330,14 @@ describe('desktop command list', () => {
       'build',
       'compact',
       'undo',
+      'redo',
       'new',
       'init',
       'settings',
       'model',
       'rename',
       'export',
+      'import',
       'open',
       'fork',
       'explain',
@@ -369,6 +371,7 @@ describe('desktop command list', () => {
       'build',
       'compact',
       'undo',
+      'redo',
       'new',
       'review',
       'init',
@@ -376,6 +379,7 @@ describe('desktop command list', () => {
       'model',
       'rename',
       'export',
+      'import',
       'open',
       'fork',
     ]);
@@ -398,6 +402,7 @@ describe('desktop command list', () => {
       'build',
       'compact',
       'undo',
+      'redo',
       'new',
       'review',
       'init',
@@ -405,10 +410,11 @@ describe('desktop command list', () => {
       'model',
       'rename',
       'export',
+      'import',
       'open',
       'fork',
     ]);
-    expect(visible).toHaveLength(13);
+    expect(visible).toHaveLength(15);
     expect(MAX_SLASH_ITEMS).toBeGreaterThanOrEqual(visible.length);
     expect(visible[visible.length - 1]?.name).toBe('fork');
     // The workspace-file mention cap stays at ten rows.

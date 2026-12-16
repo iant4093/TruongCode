@@ -26,9 +26,11 @@ export type PaletteCommandId =
   | 'rename-session'
   | 'export-session'
   | 'save-session-export'
+  | 'import-session'
   | 'fork-session'
   | 'delete-session'
   | 'undo'
+  | 'redo'
   | 'toggle-inspector'
   | 'review'
   | 'browser'
@@ -181,6 +183,14 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       disabledReason: noSession,
     },
     {
+      id: 'import-session',
+      label: 'Import session JSON…',
+      description: 'Import a session export as a new thread',
+      keywords: ['import', 'upload', 'open', 'json', 'load', 'backup'],
+      disabled: busy,
+      disabledReason: busyReason,
+    },
+    {
       id: 'fork-session',
       label: 'Fork session',
       description: 'Duplicate thread',
@@ -201,6 +211,14 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       label: 'Undo latest snapshot',
       description: 'Restore latest snapshot',
       keywords: ['restore', 'revert', 'rollback', 'files'],
+      disabled: !hasSession || busy,
+      disabledReason: noSession ?? busyReason,
+    },
+    {
+      id: 'redo',
+      label: 'Redo',
+      description: 'Redo the last undone snapshot',
+      keywords: ['redo', 'restore', 'snapshot', 'reapply', 'files'],
       disabled: !hasSession || busy,
       disabledReason: noSession ?? busyReason,
     },

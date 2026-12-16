@@ -44,6 +44,7 @@ describe('sessionMenuSections', () => {
       'copy-title',
       'copy-project',
       'save-json',
+      'import-json',
       'delete',
     ]);
     expect(flat().map((item) => item.label)).toEqual([
@@ -58,6 +59,7 @@ describe('sessionMenuSections', () => {
       'Copy session title',
       'Copy project path',
       'Save session JSON…',
+      'Import session JSON…',
       'Delete session…',
     ]);
     for (const item of flat()) {
@@ -107,6 +109,7 @@ describe('sessionMenuSections', () => {
       'copy-title',
       'copy-project',
       'save-json',
+      'import-json',
       'delete',
     ]);
     expect(ids).not.toContain('pin');
@@ -131,6 +134,8 @@ describe('sessionMenuSections', () => {
     expect(byId['copy-project']?.description).not.toContain('project ID');
     expect(byId['save-json']?.description).toMatch(/file/i);
     expect(byId['save-json']?.label).toBe('Save session JSON…');
+    expect(byId['import-json']?.description).toContain('new thread');
+    expect(byId['import-json']?.label).toBe('Import session JSON…');
     expect(byId.archive?.description).toMatch(/nothing is deleted/i);
     expect(byId.archive?.description).toContain('Hide');
     expect(flat({ ...TOP_LEVEL, archived: true })[3]?.description).toContain('Show in sidebar');

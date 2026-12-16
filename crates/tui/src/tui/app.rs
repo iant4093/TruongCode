@@ -37,7 +37,7 @@ use crate::tui::completions::{collect_commands, list_workspace_files, MAX_WORKSP
 use crate::tui::render;
 use crate::tui::state::{AppState, Effect, NoticeKind};
 use crate::tui::terminal::TuiTerminal;
-use crate::tui::{undo_last_snapshot, TuiError, TuiOptions, UndoError};
+use crate::tui::{redo_last_snapshot, undo_last_snapshot, TuiError, TuiOptions, UndoError};
 
 /// Tick interval for the spinner animation while a turn is active.
 const TICK_INTERVAL: Duration = Duration::from_millis(120);
@@ -206,6 +206,7 @@ impl Host {
             Effect::OpenSessions => self.open_sessions(),
             Effect::LoadSession(id) => self.load_session(id).await,
             Effect::Undo => self.undo().await,
+            Effect::Redo => self.redo().await,
             Effect::Compact => self.start_compaction(),
             Effect::SwitchModel(model_id) => self.switch_model(model_id).await,
             Effect::AnswerPermission {
@@ -230,6 +231,11 @@ impl Host {
         if self.runner.is_cancelled() {
             self.rebuild_runner();
         }
+        // T58: accepting a new turn invalidates any pending redo (OpenCode
+        // semantics: new work commits the undone state); undo history stays.
+        self.runtime
+            .snapshot_history
+            .invalidate_redo(&self.runtime.snapshot_manager, self.session_id);
         self.state.busy = true;
         self.state.cancelling = false;
         self.state.last_error = None;
@@ -394,6 +400,38 @@ impl Host {
             Err(error) => self
                 .state
                 .push_notice(NoticeKind::Error, format!("Undo failed: {error}")),
+        }
+    }
+
+    async fn redo(&mut self) {
+        if self.state.busy {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Redo is unavailable while a turn is running — press Esc to cancel first",
+            );
+            return;
+        }
+        match redo_last_snapshot(&self.runtime, self.session_id).await {
+            Ok(outcome) => {
+                let list = if outcome.files.is_empty() {
+                    "(no files recorded)".to_owned()
+                } else {
+                    outcome.files.join(", ")
+                };
+                self.state.push_notice(
+                    NoticeKind::Success,
+                    format!(
+                        "Redid snapshot — restored {} file(s): {list}",
+                        outcome.files.len()
+                    ),
+                );
+            }
+            Err(UndoError::NoRedo) => self
+                .state
+                .push_notice(NoticeKind::Warning, "Nothing to redo."),
+            Err(error) => self
+                .state
+                .push_notice(NoticeKind::Error, format!("Redo failed: {error}")),
         }
     }
 

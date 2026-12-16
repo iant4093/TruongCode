@@ -61,3 +61,14 @@ export function exportPathBasename(path: string): string {
 export function sessionExportSavedToast(savedPath: string): string {
   return `Session JSON saved to ${exportPathBasename(savedPath)}.`;
 }
+
+/**
+ * T58: success toast after a session export file imports as a new thread.
+ * Untitled/blank titles fall back to `Untitled`; the message count is clamped
+ * to a non-negative integer and pluralized.
+ */
+export function sessionImportSuccessToast(title: string, messageCount: number): string {
+  const name = title.trim().length > 0 ? title.trim() : 'Untitled';
+  const count = Math.max(0, Math.trunc(messageCount));
+  return `Imported “${name}” (${count} ${count === 1 ? 'message' : 'messages'}).`;
+}

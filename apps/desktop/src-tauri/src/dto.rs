@@ -534,15 +534,21 @@ pub struct SteerPromptResult {
     pub message_id: Uuid,
 }
 
-/// Result of `undo_snapshot`.
+/// Result of `undo_snapshot` / `redo_snapshot` (T58 added the stack depths).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UndoResult {
     /// Session whose snapshot was restored.
     pub session_id: Uuid,
-    /// Snapshot row that was restored.
+    /// Snapshot that was restored: a persisted `snapshots` row for undo, or the
+    /// in-memory hidden-Git redo point for redo.
     pub snapshot_id: Uuid,
     /// Workspace-relative files recorded in the restored snapshot.
     pub restored_files: Vec<String>,
+    /// Persisted snapshots still available to undo after this step.
+    pub undo_available: usize,
+    /// Redo points still available to redo after this step (bounded to 10 and
+    /// cleared by a new edit/turn).
+    pub redo_available: usize,
 }
 
 /// One entry of the desktop composer's `/` command menu.
@@ -897,6 +903,8 @@ mod tests {
             session_id: Uuid::parse_str("11111111-1111-4111-8111-111111111111").expect("uuid"),
             snapshot_id: Uuid::parse_str("33333333-3333-4333-8333-333333333333").expect("uuid"),
             restored_files: vec!["src/main.rs".to_owned()],
+            undo_available: 0,
+            redo_available: 1,
         };
         assert_eq!(
             serde_json::to_value(undo).expect("serialize undo result"),
@@ -904,6 +912,8 @@ mod tests {
                 "session_id": "11111111-1111-4111-8111-111111111111",
                 "snapshot_id": "33333333-3333-4333-8333-333333333333",
                 "restored_files": ["src/main.rs"],
+                "undo_available": 0,
+                "redo_available": 1,
             })
         );
     }

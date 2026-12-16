@@ -28,6 +28,7 @@ import {
   Loader2,
   MoreHorizontal,
   PanelRight,
+  Redo2,
   RotateCcw,
   SquareX,
   Undo2,
@@ -54,6 +55,7 @@ import {
   getSettingsOverview,
   getSetupInfo,
   getWorktreeSettings,
+  importSessionFile,
   installNativeUpdate,
   invokeMcpPrompt,
   listOpenInEditors,
@@ -70,6 +72,7 @@ import {
   openWorkspace,
   pendingQuestions,
   pickSessionExportPath,
+  pickSessionImportPath,
   renameSession,
   pickWorkspaceDirectory,
   replyPermission,
@@ -77,6 +80,7 @@ import {
   removeWorktree,
   revealInFileManager,
   rewindSessionToMessage,
+  redoSnapshot,
   sendPrompt,
   setGeneralModel,
   setModel,
@@ -322,6 +326,7 @@ import {
 import {
   defaultSessionExportPath,
   sessionExportSavedToast,
+  sessionImportSuccessToast,
 } from './lib/sessionExport';
 import {
   excludeSessionOverlay,
@@ -600,6 +605,10 @@ interface AppState {
   pendingDelete: PendingDeleteEntry | null;
   modePending: boolean;
   undoing: boolean;
+  /** T58: redo snapshot in flight. */
+  redoing: boolean;
+  /** T58: import picker / host import in flight. */
+  importing: boolean;
   resyncing: boolean;
   /** T36: message fork in flight (the selected message id), null when idle. */
   forkingMessageId: string | null;
@@ -790,6 +799,8 @@ function initialAppState(): AppState {
     pendingDelete: null,
     modePending: false,
     undoing: false,
+    redoing: false,
+    importing: false,
     resyncing: false,
     forkingMessageId: null,
     rewindTarget: null,
@@ -3624,6 +3635,9 @@ export function App() {
       case 'save-json':
         void handleSaveSessionExport(sessionId);
         return;
+      case 'import-json':
+        void handleImportSession();
+        return;
       default:
         void handleOpenDelete(sessionId);
     }
@@ -5686,6 +5700,9 @@ export function App() {
       case 'save-session-export':
         void handleSaveSessionExport();
         return;
+      case 'import-session':
+        void handleImportSession();
+        return;
       case 'fork-session': {
         const target = cur.board.activeSessionId;
         if (target !== null) void handleForkSession(target);
@@ -5699,6 +5716,11 @@ export function App() {
         if (cur.board.busy || cur.undoing) return;
         update((s) => ({ ...s, view: 'workbench' }));
         void handleUndo();
+        return;
+      case 'redo':
+        if (cur.board.busy || cur.redoing) return;
+        update((s) => ({ ...s, view: 'workbench' }));
+        void handleRedo();
         return;
       case 'toggle-inspector':
         update((s) => ({
@@ -6061,6 +6083,109 @@ export function App() {
         undoing: false,
         reviewRefreshKey: s.reviewOpen ? s.reviewRefreshKey + 1 : s.reviewRefreshKey,
       }));
+    }
+  }
+
+  /**
+   * T58: redo the most recently undone snapshot. Mirrors `handleUndo`'s
+   * guards and refresh: the backend rejects while a turn is running or the
+   * redo stack is empty/invalidated (`Nothing to redo.`). The Review panel is
+   * refreshed because the workspace changed back to the pre-undo state.
+   */
+  async function handleRedo() {
+    flushPendingDeltas();
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.board.busy ||
+      cur.redoing ||
+      cur.resyncing ||
+      cur.board.activeSessionId === null
+    ) {
+      return;
+    }
+    update((s) => ({ ...s, redoing: true }));
+    try {
+      const result = await redoSnapshot(cur.board.activeSessionId);
+      const count = result.restored_files.length;
+      pushToast(
+        'success',
+        count > 0
+          ? `Redid ${pluralize(count, 'file')} from the undone snapshot.`
+          : 'Redid the last undo.',
+      );
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        board: commandFailed(s.board, `Could not redo: ${describeError(reason)}`),
+      }));
+    } finally {
+      update((s) => ({
+        ...s,
+        redoing: false,
+        reviewRefreshKey: s.reviewOpen ? s.reviewRefreshKey + 1 : s.reviewRefreshKey,
+      }));
+    }
+  }
+
+  /**
+   * T58: import an exported session JSON as a new thread. Opens the native
+   * `.json` picker, then hands the absolute path to `import_session_file`
+   * (Rust bounds/validates the file, creates fresh ids in the current
+   * workspace and opens the new session). Cancelling the picker is a silent
+   * no-op; invalid files and busy/import/transition refusals toast cleanly.
+   */
+  async function handleImportSession() {
+    flushPendingDeltas();
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.importing ||
+      cur.resyncing ||
+      cur.pendingSessionId !== null ||
+      cur.workspaceBusy ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    if (cur.board.busy || cur.board.cancelling) {
+      pushToast('info', 'Turn is running. Stop it first, then import.');
+      return;
+    }
+    update((s) => ({ ...s, importing: true }));
+    try {
+      const selected = await pickSessionImportPath();
+      if (selected === null) return;
+      const snapshot = await importSessionFile(selected);
+      lastResyncAtRef.current = Date.now();
+      lastTurnCountRef.current = 0;
+      lastSessionKeyRef.current = null;
+      const nextDraft = draftForSession(snapshot.session?.id ?? null);
+      const messageCount = snapshot.messages.length;
+      update((s) => ({
+        ...s,
+        board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+        draft: nextDraft,
+        historyCursor: null,
+        historyDraft: '',
+        pendingSessionId: null,
+        view: 'workbench',
+        inspectorOpen: false,
+        followLatest: true,
+        showJump: false,
+        focusSignal: s.focusSignal + 1,
+      }));
+      void refreshProjects(true);
+      void refreshHomeOverview(true);
+      void refreshComposerMenu(true);
+      pushToast(
+        'success',
+        sessionImportSuccessToast(sessionTitle(snapshot.session), messageCount),
+      );
+    } catch (reason) {
+      pushToast('error', `Could not import the session: ${describeError(reason)}`);
+    } finally {
+      update((s) => ({ ...s, importing: false }));
     }
   }
 
@@ -6468,6 +6593,31 @@ export function App() {
           return;
         }
         void handleUndo();
+        return;
+      case 'redo':
+        if (cur.board.busy) {
+          pushToast(
+            'warning',
+            'Cannot redo while a turn is running; wait for it to finish or cancel it.',
+          );
+          return;
+        }
+        if (cur.board.activeSessionId === null) {
+          pushToast('info', 'Nothing to redo yet — start a conversation first.');
+          return;
+        }
+        if (cur.redoing || cur.resyncing) {
+          pushToast('info', 'Another workspace update is in progress; try again in a moment.');
+          return;
+        }
+        void handleRedo();
+        return;
+      case 'import':
+        if (cur.importing || cur.resyncing) {
+          pushToast('info', 'Another workspace update is in progress; try again in a moment.');
+          return;
+        }
+        void handleImportSession();
         return;
       case 'new':
       case 'clear':
@@ -8241,6 +8391,24 @@ export function App() {
             </button>
             <button
               type="button"
+              className="icon-button topbar-action"
+              aria-label={state.redoing ? 'Redoing…' : 'Redo'}
+              title={
+                state.redoing
+                  ? 'Restoring the undone snapshot…'
+                  : 'Redo — restore the most recently undone file snapshot for this session'
+              }
+              disabled={!board.activeSessionId || board.busy || state.redoing || state.resyncing}
+              onClick={() => void handleRedo()}
+            >
+              {state.redoing ? (
+                <Loader2 size={15} className="spin" aria-hidden="true" />
+              ) : (
+                <Redo2 size={15} aria-hidden="true" />
+              )}
+            </button>
+            <button
+              type="button"
               className={`icon-button topbar-action${state.inspectorOpen ? ' is-active' : ''}`}
               aria-label={state.inspectorOpen ? 'Hide inspector' : 'Open inspector'}
               aria-pressed={state.inspectorOpen}
@@ -8707,6 +8875,7 @@ export function App() {
       ariaShortcuts={shortcutAriaMap}
       searchShortcut={shortcuts.search}
       onCreateSession={onNewSessionStable}
+      onImportSession={() => void handleImportSession()}
       onOpenProject={handleSelectProject}
       onOpenFolder={openWorkspaceDialog}
       onOpenSession={(sessionId) => void handleOpenSession(sessionId)}

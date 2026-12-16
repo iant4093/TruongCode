@@ -545,6 +545,13 @@ const DESKTOP_COMMANDS: Record<string, ComposerCommand> = {
     template: null,
     builtin: true,
   },
+  redo: {
+    name: 'redo',
+    description: 'Redo the most recently undone snapshot',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
   new: {
     name: 'new',
     description: 'Start a fresh session',
@@ -594,6 +601,13 @@ const DESKTOP_COMMANDS: Record<string, ComposerCommand> = {
     template: null,
     builtin: true,
   },
+  import: {
+    name: 'import',
+    description: 'Import a session JSON file as a new thread',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
   open: {
     name: 'open',
     description: 'Open the command palette',
@@ -616,6 +630,7 @@ const DESKTOP_ORDER = [
   'build',
   'compact',
   'undo',
+  'redo',
   'new',
   'review',
   'init',
@@ -623,6 +638,7 @@ const DESKTOP_ORDER = [
   'model',
   'rename',
   'export',
+  'import',
   'open',
   'fork',
 ] as const;

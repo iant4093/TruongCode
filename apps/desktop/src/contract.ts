@@ -408,11 +408,16 @@ export interface SteerPromptResult {
   message_id: string;
 }
 
-/** Returned by `undo_snapshot`. */
+/** Returned by `undo_snapshot` / `redo_snapshot` (T58 added stack depths). */
 export interface UndoResult {
   session_id: string;
+  /** Persisted snapshot restored (undo) or the ephemeral redo point (redo). */
   snapshot_id: string;
   restored_files: string[];
+  /** Persisted snapshots still available to undo after this step. */
+  undo_available: number;
+  /** Redo points still available after this step (bounded to 10, cleared by new edits/turns). */
+  redo_available: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -1424,6 +1429,38 @@ export function writeSessionExport(path: string, json: string): Promise<string> 
 }
 
 /**
+ * Native open dialog for a session JSON export (T58), via
+ * `tauri-plugin-dialog`'s `open` and the existing `dialog:allow-open`
+ * capability. Resolves to the chosen absolute `.json` path, or `null` when the
+ * user cancels or outside Tauri (plain browser preview). Dialog/plugin failures
+ * reject so the caller can toast them.
+ */
+export async function pickSessionImportPath(): Promise<string | null> {
+  if (!isTauri()) {
+    return null;
+  }
+  const { open } = await import('@tauri-apps/plugin-dialog');
+  const selected = await open({
+    title: 'Import session JSON',
+    multiple: false,
+    directory: false,
+    filters: [{ name: 'JSON', extensions: ['json'] }],
+  });
+  return typeof selected === 'string' && selected.trim().length > 0 ? selected : null;
+}
+
+/**
+ * Import a session export file as a brand-new session in the current workspace
+ * (T58). Rust validates the absolute `.json` path / bounded payload, creates
+ * fresh ids, imports every part, opens the new thread and resolves with the
+ * ready `WorkspaceSnapshot` (same shape as `fork_session`). The source file is
+ * only read; no generic filesystem plugin is involved.
+ */
+export function importSessionFile(path: string): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('import_session_file', { path });
+}
+
+/**
  * Open a session from any workspace. When the session belongs to another
  * project the host rebuilds the runtime for that project first; resolves with
  * the ready `WorkspaceSnapshot` (same shape as `open_workspace`).
@@ -1675,6 +1712,17 @@ export function compactNow(): Promise<boolean> {
 /** Restore the latest snapshot of the active (or given) session. Pass `null` for the active session. */
 export function undoSnapshot(sessionId: string | null = null): Promise<UndoResult> {
   return invoke<UndoResult>('undo_snapshot', { sessionId });
+}
+
+/**
+ * T58: redo the most recently undone snapshot of the active (or given)
+ * session. Pass `null` for the active session. Restores the pre-undo state,
+ * pushes the paired snapshot back onto the undo stack and resolves with the
+ * same `UndoResult` shape plus the remaining stack depths. Rejects with
+ * `Nothing to redo.` when the redo stack is empty/invalidated.
+ */
+export function redoSnapshot(sessionId: string | null = null): Promise<UndoResult> {
+  return invoke<UndoResult>('redo_snapshot', { sessionId });
 }
 
 /**
