@@ -19,7 +19,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use opencode_core::event::{AgentEvent, TurnStopReason};
-use opencode_core::message::{Message, MessagePart, Role, TokenUsage};
+use opencode_core::message::{Message, MessagePart, Role, TokenUsage, ToolResultImage};
 use opencode_core::mode::AgentMode;
 use opencode_core::model::ModelSpec;
 use opencode_core::permission::{PermissionDecision, PermissionRequest};
@@ -122,6 +122,9 @@ pub struct ToolCard {
     pub is_error: bool,
     /// Whether the tool output was truncated by the runtime.
     pub truncated: bool,
+    /// T75: tool-result image attachments. The TUI cannot render images, so
+    /// the card shows one `[image]` / `[image: name]` marker per image.
+    pub images: Vec<ToolResultImage>,
     /// Whether the card body is currently expanded.
     pub expanded: bool,
     /// Wall-clock duration measured from `ToolCallStarted` to completion.
@@ -143,6 +146,7 @@ impl ToolCard {
             diff: None,
             is_error: false,
             truncated: false,
+            images: Vec::new(),
             expanded: false,
             duration_ms: None,
             started_at: None,
@@ -740,7 +744,8 @@ impl AppState {
     /// Rebuild transcript entries, tool cards and token totals from persisted
     /// messages (session switch / initial history load).
     pub fn load_messages(&mut self, messages: &[Message]) {
-        let mut results: HashMap<String, (String, String, bool, bool)> = HashMap::new();
+        let mut results: HashMap<String, (String, String, bool, bool, Vec<ToolResultImage>)> =
+            HashMap::new();
         for message in messages {
             for part in &message.parts {
                 if let MessagePart::ToolResult {
@@ -749,11 +754,18 @@ impl AppState {
                     output,
                     is_error,
                     truncated,
+                    images,
                 } = part
                 {
                     results.insert(
                         call_id.clone(),
-                        (name.clone(), output.clone(), *is_error, *truncated),
+                        (
+                            name.clone(),
+                            output.clone(),
+                            *is_error,
+                            *truncated,
+                            images.clone(),
+                        ),
                     );
                 }
             }
@@ -811,7 +823,8 @@ impl AppState {
                                 seen_calls.insert(call_id.clone());
                                 let mut card =
                                     ToolCard::new(call_id.clone(), name.clone(), arguments.clone());
-                                if let Some((_, output, is_error, truncated)) = results.get(call_id)
+                                if let Some((_, output, is_error, truncated, images)) =
+                                    results.get(call_id)
                                 {
                                     card.status = if *is_error {
                                         ToolStatus::Error
@@ -821,7 +834,8 @@ impl AppState {
                                     card.output = output.clone();
                                     card.is_error = *is_error;
                                     card.truncated = *truncated;
-                                    card.expanded = *is_error;
+                                    card.images = images.clone();
+                                    card.expanded = *is_error || !images.is_empty();
                                 }
                                 self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
                             }
@@ -831,6 +845,7 @@ impl AppState {
                                 output,
                                 is_error,
                                 truncated,
+                                images,
                             } => {
                                 if !seen_calls.contains(call_id) {
                                     let mut card =
@@ -843,7 +858,8 @@ impl AppState {
                                     card.output = output.clone();
                                     card.is_error = *is_error;
                                     card.truncated = *truncated;
-                                    card.expanded = *is_error;
+                                    card.images = images.clone();
+                                    card.expanded = *is_error || !images.is_empty();
                                     self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
                                 }
                             }
@@ -954,6 +970,7 @@ impl AppState {
                 is_error,
                 truncated,
                 diff,
+                images,
                 ..
             } => {
                 if self.tool_card_mut(call_id).is_none() {
@@ -976,7 +993,8 @@ impl AppState {
                     card.diff = diff.clone();
                     card.is_error = *is_error;
                     card.truncated = *truncated;
-                    card.expanded = *is_error || diff.is_some();
+                    card.images = images.clone();
+                    card.expanded = *is_error || diff.is_some() || !images.is_empty();
                     card.progress.clear();
                     card.duration_ms = card.started_at.map(|started| {
                         u64::try_from(now.saturating_duration_since(started).as_millis())
@@ -1729,6 +1747,7 @@ mod tests {
             is_error: false,
             truncated: false,
             diff: Some("@@ -1 +1 @@\n-old\n+new".to_owned()),
+            images: Vec::new(),
         });
         let card = state.tool_card(0).expect("card");
         assert_eq!(card.status, ToolStatus::Completed);
@@ -1758,6 +1777,7 @@ mod tests {
             is_error: true,
             truncated: false,
             diff: None,
+            images: Vec::new(),
         });
         let card = state.tool_card(0).expect("card");
         assert_eq!(card.status, ToolStatus::Error);

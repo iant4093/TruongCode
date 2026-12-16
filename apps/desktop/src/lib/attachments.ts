@@ -504,6 +504,28 @@ export function droppedFiles(transfer: FileTransferLike | null | undefined): Fil
   return transferFiles(transfer);
 }
 
+/** Allowed media types for tool-result images (T75; mirrors the host caps). */
+export const TOOL_RESULT_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const;
+
+/**
+ * Safe `data:` URL for one tool-result image, or `null` when the MIME type is
+ * not allowlisted or the payload is empty. The Rust runner validates every
+ * tool image, but the UI never turns an unexpected `media_type` into a URL.
+ */
+export function toolResultImageUrl(mediaType: string, data: string): string | null {
+  if (typeof mediaType !== 'string' || typeof data !== 'string') return null;
+  const normalized = mediaType.trim().toLowerCase();
+  if (!(TOOL_RESULT_IMAGE_TYPES as readonly string[]).includes(normalized)) return null;
+  if (data.length === 0) return null;
+  return imageDataUrl(normalized, data);
+}
+
+/** Accessible alt text for a tool-result image (never empty, never a path). */
+export function toolResultImageAlt(name: string | null | undefined): string {
+  const display = displayImageName(name);
+  return display === 'image' ? 'Tool result image' : `Tool result image: ${display}`;
+}
+
 /** Alt text for a stored/optimistic image part. */
 export function imageAltText(name: string | null | undefined): string {
   const display = displayImageName(name);

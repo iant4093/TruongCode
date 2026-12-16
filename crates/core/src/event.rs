@@ -5,7 +5,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::lsp::LspDiagnostic;
-use crate::message::TokenUsage;
+use crate::message::{TokenUsage, ToolResultImage};
 use crate::mode::AgentMode;
 use crate::permission::{PermissionDecision, PermissionRequest};
 use crate::todo::TodoItem;
@@ -73,6 +73,10 @@ pub enum AgentEvent {
         truncated: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff: Option<String>,
+        /// T75: images returned by the tool (same validated payload persisted
+        /// on the `tool_result` part). Additive: omitted when empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ToolResultImage>,
     },
     PermissionRequested {
         request: PermissionRequest,

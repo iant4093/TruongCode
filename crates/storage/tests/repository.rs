@@ -1177,3 +1177,94 @@ fn corrupt_rows_surface_typed_storage_errors() {
         .expect("load valid session")
         .is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// T75 — tool-result images persist through the existing JSON payload column
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tool_result_image_parts_round_trip_without_a_migration_change() {
+    use opencode_core::message::ToolResultImage;
+
+    let (_dir, db_path, repository) = open_temp_repository();
+    let session = repository
+        .create_session(&NewSession::new("/tmp/work", "model-a"))
+        .expect("create session");
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let assistant = Message::new(
+        session.id,
+        Role::Assistant,
+        vec![MessagePart::tool_call(
+            "call-shot",
+            "browser_screenshot",
+            serde_json::json!({}),
+        )],
+        1_700_000_000_000,
+    );
+    let tool = Message::new(
+        session.id,
+        Role::Tool,
+        vec![MessagePart::tool_result_with_images(
+            "call-shot",
+            "browser_screenshot",
+            "Screenshot of Fixture — 800×600, attached as tool-result image.",
+            false,
+            false,
+            vec![ToolResultImage::new(
+                "image/png",
+                png,
+                Some("browser-screenshot.png".to_owned()),
+            )],
+        )],
+        1_700_000_000_001,
+    );
+    repository
+        .append_message(&assistant)
+        .expect("append assistant");
+    repository.append_message(&tool).expect("append tool");
+
+    let loaded = repository.load_messages(session.id).expect("load messages");
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded[0], assistant);
+    assert_eq!(loaded[1], tool);
+    match &loaded[1].parts[0] {
+        MessagePart::ToolResult { images, .. } => {
+            assert_eq!(images.len(), 1);
+            assert_eq!(images[0].media_type, "image/png");
+            assert_eq!(images[0].data, png);
+            assert_eq!(images[0].name.as_deref(), Some("browser-screenshot.png"));
+        }
+        other => panic!("expected tool result, got {other:?}"),
+    }
+
+    // Stored as JSON in the existing payload_json column: no schema/migration
+    // change; payload contains the image and survives reopening the database.
+    let raw = Connection::open(&db_path).expect("open raw connection");
+    let payload: String = raw
+        .query_row(
+            "SELECT payload_json FROM message_parts WHERE message_id = ?1 AND seq = 0",
+            rusqlite::params![tool.id.to_string()],
+            |row| row.get(0),
+        )
+        .expect("read payload_json");
+    let payload: serde_json::Value = serde_json::from_str(&payload).expect("payload json");
+    assert_eq!(payload["type"], "tool_result");
+    assert_eq!(payload["images"][0]["media_type"], "image/png");
+    assert_eq!(payload["images"][0]["data"], png);
+    drop(raw);
+    drop(repository);
+
+    let reopened = SqliteRepository::open(&db_path).expect("reopen");
+    assert_eq!(
+        reopened.load_messages(session.id).expect("reload"),
+        vec![assistant, tool]
+    );
+    assert_eq!(
+        LATEST_SCHEMA_VERSION,
+        MIGRATIONS
+            .last()
+            .map(|migration| migration.version)
+            .unwrap_or(0),
+        "no schema migration was added for tool-result images"
+    );
+}

@@ -39,6 +39,7 @@ function tool(messageId: string | null): TurnView['tools'][number] {
     output: '',
     isError: false,
     truncated: false,
+    images: [],
     diff: null,
     durationMs: null,
     startedAt: null,

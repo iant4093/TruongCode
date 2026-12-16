@@ -53,7 +53,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use opencode_core::message::{Message, MessagePart, Role, TokenUsage};
+use opencode_core::message::{Message, MessagePart, Role, TokenUsage, ToolResultImage};
 use opencode_core::provider::{
     CompletionRequest, PromptCacheBreakpoint, Provider, ProviderError, ProviderStream,
     ReasoningEffort, StreamChunk,
@@ -374,7 +374,10 @@ enum WireBlock {
     },
     ToolResult {
         tool_use_id: String,
-        content: String,
+        /// T75: a plain string for text-only results (the historical wire
+        /// shape) or an array of text/image blocks when the tool attached
+        /// images.
+        content: ToolResultContent,
         is_error: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
@@ -384,6 +387,45 @@ enum WireBlock {
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
+}
+
+/// `tool_result.content` is either a plain string (text-only results keep the
+/// exact previous wire shape) or an ordered array of text/image blocks (T75).
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+enum ToolResultContent {
+    Text(String),
+    Blocks(Vec<ToolResultBlock>),
+}
+
+/// One block inside a `tool_result.content` array. Anthropic accepts text and
+/// image blocks here; `cache_control` stays on the enclosing `tool_result`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ToolResultBlock {
+    Text { text: String },
+    Image { source: WireImageSource },
+}
+
+/// Build the `tool_result.content` value for one canonical tool result: a
+/// plain string when there are no images, otherwise text (when non-empty)
+/// followed by one base64 image block per attachment, in order.
+fn tool_result_content(output: &str, images: &[ToolResultImage]) -> ToolResultContent {
+    if images.is_empty() {
+        return ToolResultContent::Text(output.to_owned());
+    }
+    let mut blocks = Vec::with_capacity(images.len() + 1);
+    if !output.is_empty() {
+        blocks.push(ToolResultBlock::Text {
+            text: output.to_owned(),
+        });
+    }
+    for image in images {
+        blocks.push(ToolResultBlock::Image {
+            source: WireImageSource::base64(&image.media_type, &image.data),
+        });
+    }
+    ToolResultContent::Blocks(blocks)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -503,10 +545,11 @@ fn build_wire_messages(
                             call_id,
                             output,
                             is_error,
+                            images,
                             ..
                         } => tool_results.push(WireBlock::ToolResult {
                             tool_use_id: call_id.clone(),
-                            content: output.clone(),
+                            content: tool_result_content(output, images),
                             is_error: *is_error,
                             cache_control,
                         }),
@@ -559,10 +602,11 @@ fn build_wire_messages(
                             call_id,
                             output,
                             is_error,
+                            images,
                             ..
                         } => content.push(WireBlock::ToolResult {
                             tool_use_id: call_id.clone(),
-                            content: output.clone(),
+                            content: tool_result_content(output, images),
                             is_error: *is_error,
                             cache_control,
                         }),
@@ -1525,6 +1569,194 @@ mod tests {
             }])
         );
         assert!(!body.to_string().contains("\"image\""));
+    }
+
+    const TOOL_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    fn tool_image(media_type: &str, name: Option<&str>) -> ToolResultImage {
+        ToolResultImage {
+            media_type: media_type.to_owned(),
+            data: TOOL_PNG_B64.to_owned(),
+            name: name.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn tool_result_images_become_ordered_anthropic_content_blocks() {
+        let shot = message(
+            3,
+            Role::Tool,
+            vec![
+                MessagePart::tool_result_with_images(
+                    "toolu_1",
+                    "browser_screenshot",
+                    "Screenshot of Example (https://example.com) — 800×600, attached as tool-result image.",
+                    false,
+                    false,
+                    vec![
+                        tool_image("image/png", Some("browser-screenshot.png")),
+                        tool_image("image/jpeg", None),
+                    ],
+                ),
+                MessagePart::tool_result("toolu_2", "read", "file body", false, false),
+            ],
+        );
+        let shot_id = shot.id;
+        let mut request = request();
+        request.messages = vec![
+            message(1, Role::User, vec![MessagePart::text("take a screenshot")]),
+            message(
+                2,
+                Role::Assistant,
+                vec![
+                    MessagePart::tool_call("toolu_1", "browser_screenshot", json!({})),
+                    MessagePart::tool_call("toolu_2", "read", json!({"path": "a.txt"})),
+                ],
+            ),
+            shot,
+        ];
+        // Cache breakpoint on the tool_result part still lands on the
+        // enclosing tool_result block (not invented inside its content array).
+        request.prompt_cache_breakpoints = vec![PromptCacheBreakpoint::Message {
+            message_id: shot_id,
+            part_index: 0,
+        }];
+        let prepared = PreparedRequest::build(&config(), &request).expect("build request");
+        let body = serde_json::to_value(&prepared.body).expect("serialize body");
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["messages"][1]["role"], "assistant");
+        let tool_results = body["messages"][2]["content"]
+            .as_array()
+            .expect("tool_result blocks");
+        assert_eq!(body["messages"][2]["role"], "user");
+        assert_eq!(tool_results.len(), 2, "one block per ToolResult part");
+        assert_eq!(
+            tool_results[0],
+            json!({
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Screenshot of Example (https://example.com) — 800×600, attached as tool-result image."
+                    },
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": TOOL_PNG_B64
+                        }
+                    },
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": TOOL_PNG_B64
+                        }
+                    }
+                ],
+                "is_error": false,
+                "cache_control": {"type": "ephemeral"}
+            })
+        );
+        // Image blocks inside the tool_result array never carry their own
+        // cache marker; the enclosing tool_result block is the cache target.
+        assert!(tool_results[0]["content"][1].get("cache_control").is_none());
+        assert!(tool_results[0]["content"][2].get("cache_control").is_none());
+        // Text-only sibling keeps the historical plain-string wire shape and
+        // valid tool_use_id pairing.
+        assert_eq!(
+            tool_results[1],
+            json!({
+                "type": "tool_result",
+                "tool_use_id": "toolu_2",
+                "content": "file body",
+                "is_error": false
+            })
+        );
+        assert_eq!(body["messages"][1]["content"][0]["type"], "tool_use");
+        assert_eq!(body["messages"][1]["content"][0]["id"], "toolu_1");
+        assert_eq!(body["messages"][1]["content"][1]["id"], "toolu_2");
+    }
+
+    #[test]
+    fn image_only_tool_result_omits_the_empty_text_block() {
+        let mut request = request();
+        request.messages = vec![
+            message(1, Role::User, vec![MessagePart::text("screenshot")]),
+            message(
+                2,
+                Role::Assistant,
+                vec![MessagePart::tool_call(
+                    "toolu_1",
+                    "browser_screenshot",
+                    json!({}),
+                )],
+            ),
+            message(
+                3,
+                Role::Tool,
+                vec![MessagePart::tool_result_with_images(
+                    "toolu_1",
+                    "browser_screenshot",
+                    "",
+                    false,
+                    false,
+                    vec![tool_image("image/png", Some("shot.png"))],
+                )],
+            ),
+        ];
+        let prepared = PreparedRequest::build(&config(), &request).expect("build request");
+        let body = serde_json::to_value(&prepared.body).expect("serialize body");
+        let content = &body["messages"][2]["content"][0]["content"];
+        assert_eq!(
+            content,
+            &json!([{
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": TOOL_PNG_B64
+                }
+            }])
+        );
+    }
+
+    #[test]
+    fn error_tool_result_with_images_keeps_is_error_flag() {
+        let mut request = request();
+        request.messages = vec![
+            message(1, Role::User, vec![MessagePart::text("screenshot")]),
+            message(
+                2,
+                Role::Assistant,
+                vec![MessagePart::tool_call(
+                    "toolu_1",
+                    "browser_screenshot",
+                    json!({}),
+                )],
+            ),
+            message(
+                3,
+                Role::Tool,
+                vec![MessagePart::tool_result_with_images(
+                    "toolu_1",
+                    "browser_screenshot",
+                    "partial capture",
+                    true,
+                    false,
+                    vec![tool_image("image/png", None)],
+                )],
+            ),
+        ];
+        let prepared = PreparedRequest::build(&config(), &request).expect("build request");
+        let body = serde_json::to_value(&prepared.body).expect("serialize body");
+        let block = &body["messages"][2]["content"][0];
+        assert_eq!(block["is_error"], true);
+        assert_eq!(block["content"][0]["text"], "partial capture");
+        assert_eq!(block["content"][1]["type"], "image");
     }
 
     #[test]

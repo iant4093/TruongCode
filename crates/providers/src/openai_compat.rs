@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
-use opencode_core::message::{Message, MessagePart, Role, TokenUsage};
+use opencode_core::message::{Message, MessagePart, Role, TokenUsage, ToolResultImage};
 use opencode_core::provider::{
     CompletionRequest, Provider, ProviderError, ProviderStream, ReasoningEffort, StreamChunk,
 };
@@ -348,6 +348,79 @@ fn build_request_body(request: &CompletionRequest) -> ChatRequestBody<'_> {
     }
 }
 
+/// Prefix of the synthetic user message that carries tool-result images on
+/// OpenAI-compatible providers (T75).
+///
+/// The `tool` role content is text-only on the Chat Completions API and many
+/// compatible gateways (OpenRouter, vLLM, Ollama, …) reject or drop image parts
+/// inside a tool message. So we keep the tool message text (output + one
+/// `[image attached…]` note per image) and inject a **user** message with the
+/// image data URLs immediately after the run of tool-result messages. That
+/// keeps `assistant(tool_calls)` → `tool…` pairing intact for every provider
+/// that accepts user image content parts (OpenAI vision, OpenRouter, …).
+const TOOL_IMAGE_USER_TEXT: &str = "The tool call(s) above returned the attached image(s).";
+
+fn tool_result_wire_note(image: &ToolResultImage) -> String {
+    match image
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        Some(name) => format!("[image attached: {name}]"),
+        None => "[image attached]".to_owned(),
+    }
+}
+
+/// Append the text-only marker for every image a tool result carries to its
+/// tool-role content, and queue the matching `image_url` parts for the
+/// synthetic user message that follows the tool-result run.
+fn append_tool_result_images(
+    output: &str,
+    images: &[ToolResultImage],
+    pending_images: &mut Vec<WireContentPart>,
+) -> String {
+    if images.is_empty() {
+        return output.to_owned();
+    }
+    let mut content = output.to_owned();
+    for image in images {
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push_str(&tool_result_wire_note(image));
+        pending_images.push(WireContentPart::ImageUrl {
+            image_url: WireImageUrl {
+                url: format!("data:{};base64,{}", image.media_type, image.data),
+            },
+        });
+    }
+    content
+}
+
+/// Emit the deferred user message with every queued tool-result image.
+fn flush_tool_result_images(
+    wire: &mut Vec<WireMessage>,
+    pending_images: &mut Vec<WireContentPart>,
+) {
+    if pending_images.is_empty() {
+        return;
+    }
+    let images = std::mem::take(pending_images);
+    let mut parts = Vec::with_capacity(images.len() + 1);
+    parts.push(WireContentPart::Text {
+        text: TOOL_IMAGE_USER_TEXT.to_owned(),
+    });
+    parts.extend(images);
+    wire.push(WireMessage {
+        role: "user",
+        content: Some(WireContent::Parts(parts)),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+    });
+}
+
 fn convert_messages(request: &CompletionRequest) -> Vec<WireMessage> {
     let mut wire = Vec::new();
     // `system_prompt` is always the leading system message.
@@ -358,13 +431,30 @@ fn convert_messages(request: &CompletionRequest) -> Vec<WireMessage> {
         tool_calls: Vec::new(),
         tool_call_id: None,
     });
+    // T75: tool-result images are deferred until the contiguous run of
+    // tool-result messages ends, so every `tool` message stays adjacent to the
+    // assistant `tool_calls` message and no user message is interleaved
+    // between tool results.
+    let mut pending_images: Vec<WireContentPart> = Vec::new();
     for message in &request.messages {
-        convert_message(message, &mut wire);
+        let has_tool_results = message
+            .parts
+            .iter()
+            .any(|part| matches!(part, MessagePart::ToolResult { .. }));
+        if !has_tool_results {
+            flush_tool_result_images(&mut wire, &mut pending_images);
+        }
+        convert_message(message, &mut wire, &mut pending_images);
     }
+    flush_tool_result_images(&mut wire, &mut pending_images);
     wire
 }
 
-fn convert_message(message: &Message, out: &mut Vec<WireMessage>) {
+fn convert_message(
+    message: &Message,
+    out: &mut Vec<WireMessage>,
+    pending_images: &mut Vec<WireContentPart>,
+) {
     let role = match message.role {
         Role::System => "system",
         Role::User => "user",
@@ -409,14 +499,18 @@ fn convert_message(message: &Message, out: &mut Vec<WireMessage>) {
             }
             MessagePart::StepMeta { .. } => {}
             MessagePart::ToolResult {
-                call_id, output, ..
+                call_id,
+                output,
+                images,
+                ..
             } => {
                 if let Some(wire) = aggregate.take() {
                     out.push(wire);
                 }
+                let content = append_tool_result_images(output, images, pending_images);
                 out.push(WireMessage {
                     role: "tool",
-                    content: Some(WireContent::Text(output.clone())),
+                    content: Some(WireContent::Text(content)),
                     reasoning_content: None,
                     tool_calls: Vec::new(),
                     tool_call_id: Some(call_id.clone()),
@@ -1099,7 +1193,7 @@ fn jitter_fraction() -> f64 {
 #[cfg(test)]
 mod image_wire_tests {
     use super::build_request_body;
-    use opencode_core::message::{Message, MessagePart, Role};
+    use opencode_core::message::{Message, MessagePart, Role, ToolResultImage};
     use opencode_core::provider::CompletionRequest;
     use serde_json::{json, Value};
     use uuid::Uuid;
@@ -1224,6 +1318,274 @@ mod image_wire_tests {
         );
         assert!(!body.to_string().contains("image_url"));
         assert!(!body.to_string().contains("data:image/png"));
+    }
+
+    const TOOL_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    fn tool_image(media_type: &str, name: Option<&str>) -> ToolResultImage {
+        ToolResultImage {
+            media_type: media_type.to_owned(),
+            data: TOOL_PNG_B64.to_owned(),
+            name: name.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn tool_result_images_keep_tool_text_and_inject_a_user_image_message() {
+        let body = body(vec![
+            message(1, Role::User, vec![MessagePart::text("open the browser")]),
+            message(
+                2,
+                Role::Assistant,
+                vec![MessagePart::tool_call("call_1", "browser_screenshot", json!({}))],
+            ),
+            message(
+                3,
+                Role::Tool,
+                vec![MessagePart::tool_result_with_images(
+                    "call_1",
+                    "browser_screenshot",
+                    "Screenshot of Example (https://example.com) — 800×600, attached as tool-result image.",
+                    false,
+                    false,
+                    vec![tool_image("image/png", Some("browser-screenshot.png"))],
+                )],
+            ),
+        ]);
+        assert_eq!(body["messages"].as_array().expect("messages").len(), 5);
+        // assistant tool_calls pairing is untouched
+        assert_eq!(body["messages"][2]["role"], "assistant");
+        assert_eq!(body["messages"][2]["tool_calls"][0]["id"], "call_1");
+        // tool message stays a plain string with a note that an image is attached
+        assert_eq!(
+            body["messages"][3],
+            json!({
+                "role": "tool",
+                "content": "Screenshot of Example (https://example.com) — 800×600, attached as tool-result image.\n[image attached: browser-screenshot.png]",
+                "tool_call_id": "call_1"
+            })
+        );
+        // a user message with text + data-URL image_url follows the tool result
+        assert_eq!(
+            body["messages"][4],
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "The tool call(s) above returned the attached image(s)."},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": format!("data:image/png;base64,{TOOL_PNG_B64}")}
+                    }
+                ]
+            })
+        );
+        // The canonical user turn before it is unchanged.
+        assert_eq!(body["messages"][1]["content"], "open the browser");
+    }
+
+    #[test]
+    fn multiple_tool_results_and_images_are_grouped_after_all_tool_messages() {
+        let body = body(vec![
+            message(1, Role::User, vec![MessagePart::text("inspect the page")]),
+            message(
+                2,
+                Role::Assistant,
+                vec![
+                    MessagePart::tool_call("call_1", "browser_screenshot", json!({})),
+                    MessagePart::tool_call("call_2", "read", json!({"path": "a.txt"})),
+                ],
+            ),
+            message(
+                3,
+                Role::Tool,
+                vec![
+                    MessagePart::tool_result_with_images(
+                        "call_1",
+                        "browser_screenshot",
+                        "shot one",
+                        false,
+                        false,
+                        vec![
+                            tool_image("image/png", None),
+                            tool_image("image/jpeg", Some("second.jpg")),
+                        ],
+                    ),
+                    MessagePart::tool_result("call_2", "read", "file body", false, false),
+                ],
+            ),
+            message(
+                4,
+                Role::User,
+                vec![MessagePart::text("what color is the square?")],
+            ),
+        ]);
+        let messages = body["messages"].as_array().expect("messages");
+        // system, user, assistant, tool_1, tool_2, synthetic image user, real user
+        assert_eq!(messages.len(), 7);
+        assert_eq!(messages[2]["role"], "assistant");
+        assert_eq!(messages[3]["role"], "tool");
+        assert_eq!(messages[3]["tool_call_id"], "call_1");
+        assert_eq!(
+            messages[3]["content"],
+            "shot one\n[image attached]\n[image attached: second.jpg]"
+        );
+        assert_eq!(messages[4]["role"], "tool");
+        assert_eq!(messages[4]["tool_call_id"], "call_2");
+        assert_eq!(messages[4]["content"], "file body");
+        assert_eq!(messages[5]["role"], "user");
+        let parts = messages[5]["content"]
+            .as_array()
+            .expect("synthetic image user parts");
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(
+            parts[1]["image_url"]["url"]
+                .as_str()
+                .map(|url| url.starts_with("data:image/png;base64,")),
+            Some(true)
+        );
+        assert_eq!(
+            parts[2]["image_url"]["url"]
+                .as_str()
+                .map(|url| url.starts_with("data:image/jpeg;base64,")),
+            Some(true)
+        );
+        assert_eq!(messages[6]["role"], "user");
+        assert_eq!(messages[6]["content"], "what color is the square?");
+    }
+
+    #[test]
+    fn images_from_consecutive_tool_messages_flush_after_the_whole_tool_run() {
+        let body = body(vec![
+            message(1, Role::User, vec![MessagePart::text("go")]),
+            message(
+                2,
+                Role::Assistant,
+                vec![
+                    MessagePart::tool_call("call_1", "browser_screenshot", json!({})),
+                    MessagePart::tool_call("call_2", "browser_screenshot", json!({})),
+                ],
+            ),
+            message(
+                3,
+                Role::Tool,
+                vec![MessagePart::tool_result_with_images(
+                    "call_1",
+                    "browser_screenshot",
+                    "first",
+                    false,
+                    false,
+                    vec![tool_image("image/png", Some("one.png"))],
+                )],
+            ),
+            message(
+                4,
+                Role::Tool,
+                vec![MessagePart::tool_result_with_images(
+                    "call_2",
+                    "browser_screenshot",
+                    "second",
+                    false,
+                    false,
+                    vec![tool_image("image/png", Some("two.png"))],
+                )],
+            ),
+            message(5, Role::User, vec![MessagePart::text("compare them")]),
+        ]);
+        let messages = body["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 7);
+        // tool, tool, then one synthetic user image message, then the real user turn
+        assert_eq!(messages[3]["role"], "tool");
+        assert_eq!(messages[4]["role"], "tool");
+        assert_eq!(messages[5]["role"], "user");
+        assert!(messages[5]["content"].is_array());
+        assert_eq!(
+            messages[5]["content"].as_array().expect("parts").len(),
+            3,
+            "one text + two images"
+        );
+        assert_eq!(messages[6]["role"], "user");
+        assert_eq!(messages[6]["content"], "compare them");
+        assert_eq!(messages[4]["content"], "second\n[image attached: two.png]");
+    }
+
+    #[test]
+    fn text_only_tool_results_never_get_a_synthetic_user_message() {
+        let body = body(vec![
+            message(1, Role::User, vec![MessagePart::text("read")]),
+            message(
+                2,
+                Role::Assistant,
+                vec![MessagePart::tool_call(
+                    "call_1",
+                    "read",
+                    json!({"path": "a.txt"}),
+                )],
+            ),
+            message(
+                3,
+                Role::Tool,
+                vec![MessagePart::tool_result(
+                    "call_1",
+                    "read",
+                    "file body",
+                    false,
+                    false,
+                )],
+            ),
+            message(4, Role::User, vec![MessagePart::text("thanks")]),
+        ]);
+        let messages = body["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[3]["role"], "tool");
+        assert_eq!(messages[3]["content"], "file body");
+        assert_eq!(messages[4]["role"], "user");
+        assert_eq!(messages[4]["content"], "thanks");
+        assert!(!body.to_string().contains("image_url"));
+    }
+
+    #[test]
+    fn stray_image_parts_on_tool_rows_still_ignored_alongside_tool_result_images() {
+        let body = body(vec![
+            message(1, Role::User, vec![MessagePart::text("hi")]),
+            message(
+                2,
+                Role::Assistant,
+                vec![MessagePart::tool_call(
+                    "call_1",
+                    "browser_screenshot",
+                    json!({}),
+                )],
+            ),
+            message(
+                3,
+                Role::Tool,
+                vec![
+                    MessagePart::tool_result_with_images(
+                        "call_1",
+                        "browser_screenshot",
+                        "shot",
+                        false,
+                        false,
+                        vec![tool_image("image/png", Some("real.png"))],
+                    ),
+                    MessagePart::image("image/gif", "R0lGODlh", Some("stray.gif".to_owned())),
+                ],
+            ),
+        ]);
+        let messages = body["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 5);
+        let synthetic = messages[4]["content"].as_array().expect("parts");
+        assert_eq!(
+            synthetic.len(),
+            2,
+            "only the ToolResult image, not the stray Image part"
+        );
+        assert_eq!(
+            synthetic[1]["image_url"]["url"],
+            format!("data:image/png;base64,{TOOL_PNG_B64}")
+        );
+        assert!(!body.to_string().contains("R0lGODlh"));
     }
 
     #[test]

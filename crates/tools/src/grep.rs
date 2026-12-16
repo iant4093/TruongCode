@@ -216,6 +216,7 @@ impl Tool for GrepTool {
             diff: None,
             metadata: json!({ "count": count, "truncated": truncated }),
             truncated,
+            images: Vec::new(),
         })
     }
 }

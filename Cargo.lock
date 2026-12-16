@@ -6410,8 +6410,13 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "block2",
  "libc",
  "mdns-sd",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "objc2-web-kit",
  "opencode-core",
  "opencode-integrations",
  "opencode-storage",

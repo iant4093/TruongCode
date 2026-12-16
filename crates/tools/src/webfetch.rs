@@ -199,6 +199,7 @@ impl Tool for WebfetchTool {
                 "truncated": truncated,
             }),
             truncated,
+            images: Vec::new(),
         })
     }
 }

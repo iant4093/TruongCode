@@ -112,6 +112,7 @@ impl Tool for TodoWriteTool {
             diff: None,
             metadata: json!({ "todos": args.todos }),
             truncated: false,
+            images: Vec::new(),
         })
     }
 }

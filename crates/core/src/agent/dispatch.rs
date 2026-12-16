@@ -33,6 +33,8 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::event::AgentEvent;
+use crate::image::{append_image_notes, sanitize_tool_result_images};
+use crate::message::ToolResultImage;
 use crate::mode::AgentMode;
 use crate::path_util::{normalize_lexical, resolve_path};
 use crate::tool::{Tool, ToolContext, ToolError};
@@ -84,6 +86,9 @@ pub(crate) struct CallOutcome {
     pub(crate) is_error: bool,
     pub(crate) truncated: bool,
     pub(crate) diff: Option<String>,
+    /// T75: validated, capped images attached by the tool (empty for text
+    /// tools, synthetic cancellations and errors).
+    pub(crate) images: Vec<ToolResultImage>,
     /// `true` when this outcome is a synthetic `"Cancelled by user"` result.
     pub(crate) cancelled: bool,
 }
@@ -99,6 +104,7 @@ impl CallOutcome {
             is_error: true,
             truncated: false,
             diff: None,
+            images: Vec::new(),
             cancelled: true,
         }
     }
@@ -243,7 +249,13 @@ impl AgentRunner {
                 if call.name == "todowrite" {
                     self.capture_todos(&output.metadata);
                 }
-                match self.spill(&output.content, &call.call_id) {
+                // T75: tools are untrusted. Re-validate every image (MIME,
+                // strict base64, magic bytes, 4 MiB each / 8 MiB total / max 4)
+                // and drop invalid or over-cap ones with a visible note in the
+                // LLM-bound text instead of failing the whole tool call.
+                let sanitized_images = sanitize_tool_result_images(output.images);
+                let bounded_content = append_image_notes(&output.content, &sanitized_images.notes);
+                match self.spill(&bounded_content, &call.call_id) {
                     Ok(truncated) => CallOutcome {
                         call_id: call.call_id.clone(),
                         name: call.name.clone(),
@@ -251,6 +263,7 @@ impl AgentRunner {
                         is_error: false,
                         truncated: truncated.truncated || output.truncated,
                         diff: output.diff,
+                        images: sanitized_images.images,
                         cancelled: false,
                     },
                     Err(error) => self.error_outcome(
@@ -275,6 +288,7 @@ impl AgentRunner {
                 is_error: true,
                 truncated: truncated.truncated,
                 diff: None,
+                images: Vec::new(),
                 cancelled: false,
             },
             Err(error) => CallOutcome {
@@ -284,6 +298,7 @@ impl AgentRunner {
                 is_error: true,
                 truncated: false,
                 diff: None,
+                images: Vec::new(),
                 cancelled: false,
             },
         }

@@ -38,7 +38,7 @@ use opencode_core::agent::{
     TITLE_FALLBACK_CHARS,
 };
 use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
-use opencode_core::message::{Message, MessagePart, Role, TokenUsage};
+use opencode_core::message::{Message, MessagePart, Role, TokenUsage, ToolResultImage};
 use opencode_core::mode::AgentMode;
 use opencode_core::model::ModelSpec;
 use opencode_core::normalize_path;
@@ -870,6 +870,7 @@ impl Tool for TodoWriteToolRef {
             diff: None,
             metadata: json!({ "todos": parsed.todos }),
             truncated: false,
+            images: Vec::new(),
         })
     }
 }
@@ -1238,6 +1239,7 @@ fn collect_tool_results(messages: &[Message]) -> Vec<ToolResultView> {
                 output,
                 is_error,
                 truncated,
+                ..
             } = part
             {
                 results.push(ToolResultView {
@@ -4360,4 +4362,126 @@ async fn run_turn_returns_before_a_delayed_title_provider_completes() {
         Some("Delayed title")
     );
     assert_eq!(h.store.title_update_count(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// T75 — compaction never forwards tool-result image bytes to the summarizer
+// ---------------------------------------------------------------------------
+
+const TOOL_SHOT_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+struct ScreenshotResultTool;
+
+#[async_trait]
+impl Tool for ScreenshotResultTool {
+    fn name(&self) -> &str {
+        "browser_screenshot"
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            self.name(),
+            "screenshot tool returning an image payload",
+            json!({ "type": "object" }),
+        )
+    }
+
+    fn permission_action(&self) -> Option<PermissionAction> {
+        None
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        Ok(
+            ToolOutput::text("Screenshot of Fixture — 800×600, attached as tool-result image.")
+                .with_image(ToolResultImage::new(
+                    "image/png",
+                    TOOL_SHOT_PNG_B64,
+                    Some("browser-screenshot.png".to_owned()),
+                )),
+        )
+    }
+}
+
+#[tokio::test]
+async fn compaction_summarizer_strips_tool_result_images_to_text_markers() {
+    let cheap_model = cheap_model();
+    let cheap = Arc::new(ScriptedProvider::new(vec![Script::ok(vec![
+        text("SUMMARY OF SCREENSHOT TURN"),
+        done(),
+    ])]));
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("c1", "browser_screenshot"),
+                call_args("c1", "{}"),
+                usage(700, 100),
+                done(),
+            ]),
+            Script::ok(vec![text("final"), usage(10, 5), done()]),
+        ])
+        .with_model(model_with_context(1000))
+        .with_compaction_threshold(0.8)
+        .with_tools(vec![Arc::new(ScreenshotResultTool) as Arc<dyn Tool>])
+        .with_subagent(SubagentConfig::new(
+            Arc::clone(&cheap) as Arc<dyn Provider>,
+            cheap_model.clone(),
+        )),
+    );
+
+    let outcome = h.run("screenshot the page").await.expect("turn completes");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+
+    // The text-only summarizer never sees ToolResult image bytes; each image
+    // becomes a short text marker appended to the tool output.
+    let cheap_requests = cheap.requests();
+    assert_eq!(cheap_requests.len(), 1);
+    let summarizer = &cheap_requests[0];
+    let all_parts = || {
+        summarizer
+            .messages
+            .iter()
+            .flat_map(|message| message.parts.iter())
+    };
+    assert!(all_parts().all(|part| match part {
+        MessagePart::Image { .. } => false,
+        MessagePart::ToolResult { images, .. } => images.is_empty(),
+        _ => true,
+    }));
+    assert!(
+        summarizer
+            .messages
+            .iter()
+            .flat_map(|message| message.parts.iter())
+            .any(|part| matches!(
+                part,
+                MessagePart::ToolResult { output, images, .. }
+                    if images.is_empty()
+                        && output.contains("[image attachment: browser-screenshot.png]")
+            )),
+        "summarizer records the tool image as a text marker, with no image payload"
+    );
+    assert!(
+        !serde_json::to_string(&summarizer.messages)
+            .expect("serialize summarizer messages")
+            .contains(TOOL_SHOT_PNG_B64),
+        "no tool image bytes reach the summarizer"
+    );
+
+    // The canonical persisted history keeps the image payload untouched.
+    let persisted_images: Vec<ToolResultImage> = h
+        .messages(h.session_id)
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            MessagePart::ToolResult { images, .. } => Some(images.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(persisted_images.len(), 1);
+    assert_eq!(persisted_images[0].data, TOOL_SHOT_PNG_B64);
 }

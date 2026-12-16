@@ -471,6 +471,7 @@ mod tests {
                     output: "ok".to_owned(),
                     is_error: false,
                     truncated: false,
+                    images: Vec::new(),
                 },
                 MessagePart::Compaction {
                     summary: "summary two".to_owned(),

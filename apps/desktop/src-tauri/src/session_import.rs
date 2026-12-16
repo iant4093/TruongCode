@@ -327,9 +327,26 @@ fn validate_parts(
                 validate_identifier(position, "tool call id", call_id)?;
                 validate_identifier(position, "tool name", name)?;
             }
-            MessagePart::ToolResult { call_id, name, .. } => {
+            MessagePart::ToolResult {
+                call_id,
+                name,
+                images,
+                ..
+            } => {
                 validate_identifier(position, "tool call id", call_id)?;
                 validate_identifier(position, "tool name", name)?;
+                // T75: tool-result images are untrusted like user attachments:
+                // same allowed MIME types, strict base64, magic-byte match and
+                // 4 images / 4 MiB each / 8 MiB total caps.
+                if !images.is_empty() {
+                    opencode_core::image::validate_tool_result_images(images).map_err(|error| {
+                        format!("Message {position} has an invalid tool-result image: {error}")
+                    })?;
+                    for image in images.iter_mut() {
+                        image.media_type = image.media_type.trim().to_ascii_lowercase();
+                        image.name = sanitize_display_name(image.name.as_deref());
+                    }
+                }
             }
             MessagePart::StepMeta {
                 model_id, cost_usd, ..
@@ -525,7 +542,7 @@ mod tests {
         ));
         assert!(matches!(
             &assistant.parts[2],
-            MessagePart::ToolResult { call_id, name, output, is_error: false, truncated: false }
+            MessagePart::ToolResult { call_id, name, output, is_error: false, truncated: false, .. }
                 if call_id == "call-1" && name == "write" && output == "Wrote a.txt"
         ));
         assert!(matches!(
@@ -776,6 +793,87 @@ mod tests {
             json!([image, image.clone(), image.clone(), image.clone(), image]);
         let error = parse_session_import(&payload.to_string()).expect_err("too many images");
         assert!(error.contains("invalid image attachment"), "{error}");
+    }
+
+    #[test]
+    fn tool_result_images_round_trip_through_import_and_are_validated() {
+        // Valid tool-result image: preserved verbatim, name sanitized.
+        let mut payload = export_json();
+        payload["messages"][1]["parts"][2] = json!({
+            "type": "tool_result",
+            "call_id": "call-1",
+            "name": "browser_screenshot",
+            "output": "Screenshot of Fixture — 800×600, attached as tool-result image.",
+            "is_error": false,
+            "truncated": false,
+            "images": [{
+                "media_type": "image/PNG",
+                "data": tiny_png_base64(),
+                "name": "../../browser-screenshot.png"
+            }]
+        });
+        let parsed = parse_session_import(&payload.to_string()).expect("valid tool image");
+        match &parsed.messages[1].parts[2] {
+            MessagePart::ToolResult {
+                output,
+                images,
+                is_error,
+                ..
+            } => {
+                assert_eq!(
+                    output,
+                    "Screenshot of Fixture — 800×600, attached as tool-result image."
+                );
+                assert!(!is_error);
+                assert_eq!(images.len(), 1);
+                assert_eq!(images[0].media_type, "image/png");
+                assert_eq!(images[0].data, tiny_png_base64());
+                assert_eq!(images[0].name.as_deref(), Some("browser-screenshot.png"));
+            }
+            other => panic!("unexpected part {other:?}"),
+        }
+
+        // Legacy exports without `images` still import unchanged.
+        let plain = parse_session_import(&export_json().to_string()).expect("legacy tool result");
+        assert!(matches!(
+            &plain.messages[1].parts[2],
+            MessagePart::ToolResult { images, .. } if images.is_empty()
+        ));
+
+        // Invalid MIME / base64 / magic mismatch / count cap are clean errors.
+        let cases: Vec<(&str, Value)> = vec![
+            (
+                "bad mime",
+                json!([{ "media_type": "image/svg+xml", "data": tiny_png_base64() }]),
+            ),
+            (
+                "bad base64",
+                json!([{ "media_type": "image/png", "data": "not-base64!!!" }]),
+            ),
+            (
+                "magic mismatch",
+                json!([{ "media_type": "image/jpeg", "data": tiny_png_base64() }]),
+            ),
+            (
+                "too many",
+                json!([
+                    { "media_type": "image/png", "data": tiny_png_base64() },
+                    { "media_type": "image/png", "data": tiny_png_base64() },
+                    { "media_type": "image/png", "data": tiny_png_base64() },
+                    { "media_type": "image/png", "data": tiny_png_base64() },
+                    { "media_type": "image/png", "data": tiny_png_base64() }
+                ]),
+            ),
+        ];
+        for (label, images) in cases {
+            let mut payload = export_json();
+            payload["messages"][1]["parts"][2]["images"] = images;
+            let error = parse_session_import(&payload.to_string()).expect_err(label);
+            assert!(
+                error.contains("invalid tool-result image"),
+                "{label}: {error}"
+            );
+        }
     }
 
     #[test]

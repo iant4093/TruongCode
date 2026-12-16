@@ -166,6 +166,7 @@ impl Tool for GlobTool {
             diff: None,
             metadata: json!({ "count": count, "truncated": truncated }),
             truncated,
+            images: Vec::new(),
         })
     }
 }

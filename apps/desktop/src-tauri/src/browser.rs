@@ -2420,6 +2420,87 @@ impl BrowserManager {
     pub async fn wait_for_idle(&self, timeout: Duration) -> BrowserState {
         self.wait_for_idle_in(None, timeout).await
     }
+
+    /// T75 — capture `tab_id` (or the active tab) as a native PNG screenshot.
+    ///
+    /// macOS only: the tab's `WKWebView` is asked for a snapshot through
+    /// [`crate::browser_snapshot::start_snapshot`] from inside
+    /// `Webview::with_webview` (main thread). The image is encoded to PNG in
+    /// the completion handler and delivered over a oneshot channel; the whole
+    /// operation is bounded by `timeout` and by
+    /// [`crate::browser_snapshot::MAX_SCREENSHOT_BYTES`].
+    ///
+    /// Clean errors: unknown/blank tab (`InvalidInput`/`NoPage`), a page that
+    /// is still loading after a short settle wait, a native snapshot error or
+    /// timeout, and the honest macOS-only message on other platforms.
+    pub async fn screenshot_in(
+        &self,
+        tab_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<crate::browser_snapshot::BrowserScreenshot, BrowserToolError> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (tab_id, timeout);
+            Err(BrowserToolError::Unavailable(
+                crate::browser_snapshot::MACOS_ONLY_MESSAGE.to_owned(),
+            ))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use crate::browser_snapshot::{
+                start_snapshot, BrowserScreenshot, MAX_SNAPSHOT_WIDTH_POINTS,
+            };
+
+            // A tab that is still loading gets a short grace period; if it is
+            // still loading afterwards, refuse cleanly instead of capturing a
+            // half-rendered page.
+            let settle = timeout.min(Duration::from_millis(1_500));
+            let state = self.wait_for_idle_in(tab_id, settle).await;
+            if state.loading {
+                return Err(BrowserToolError::InvalidInput(
+                    "The page is still loading. Wait for it to finish, then take the screenshot again."
+                        .to_owned(),
+                ));
+            }
+            let (webview, target_width) = {
+                let inner = lock_inner(&self.inner);
+                let index = resolve_page_index(&inner, tab_id).map_err(|error| {
+                    if error == NO_PAGE_ERROR {
+                        BrowserToolError::NoPage
+                    } else {
+                        BrowserToolError::InvalidInput(error)
+                    }
+                })?;
+                let webview = inner.tabs[index]
+                    .webview
+                    .clone()
+                    .ok_or(BrowserToolError::NoPage)?;
+                let bounds_width = f64::from(inner.bounds.w);
+                let target =
+                    (bounds_width > MAX_SNAPSHOT_WIDTH_POINTS).then_some(MAX_SNAPSHOT_WIDTH_POINTS);
+                (webview, target)
+            };
+            let (sender, receiver) =
+                tokio::sync::oneshot::channel::<Result<BrowserScreenshot, String>>();
+            webview
+                .with_webview(move |platform| {
+                    start_snapshot(platform.inner(), target_width, sender);
+                })
+                .map_err(|error| {
+                    BrowserToolError::Unavailable(format!(
+                        "Could not access the browser view for a screenshot: {error}"
+                    ))
+                })?;
+            match tokio::time::timeout(timeout, receiver).await {
+                Ok(Ok(Ok(screenshot))) => Ok(screenshot),
+                Ok(Ok(Err(message))) => Err(BrowserToolError::Unavailable(message)),
+                Ok(Err(_)) => Err(BrowserToolError::Unavailable(
+                    "The browser snapshot was cancelled before it finished.".to_owned(),
+                )),
+                Err(_) => Err(BrowserToolError::Timeout),
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

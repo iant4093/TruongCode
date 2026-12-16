@@ -13,6 +13,7 @@ import type {
   PermissionRequest,
   TodoItem,
   TokenUsage,
+  ToolResultImage,
   TurnStopReason,
 } from '../contract';
 import { prettyJson } from './format';
@@ -92,6 +93,20 @@ export interface CompactionBlock {
 export type LedgerBlock = TextBlock | ReasoningBlock | CompactionBlock;
 
 /** One tool call, keyed by the provider `call_id` and message that issued it. */
+/**
+ * T75: defensively normalize tool-result images from persisted or streamed
+ * payloads. Older hosts omit `images` entirely, and a malformed entry (not an
+ * object with string `media_type` and `data`) is dropped rather than rendered.
+ */
+export function normalizeToolResultImages(raw: unknown): ToolResultImage[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((value): value is ToolResultImage => {
+    if (typeof value !== 'object' || value === null) return false;
+    const candidate = value as Partial<ToolResultImage>;
+    return typeof candidate.media_type === 'string' && typeof candidate.data === 'string';
+  });
+}
+
 export interface ToolStepView {
   callId: string;
   messageId: string | null;
@@ -104,6 +119,12 @@ export interface ToolStepView {
   output: string;
   isError: boolean;
   truncated: boolean;
+  /**
+   * T75: image attachments returned by the tool (`tool_call_completed.images`
+   * live, `tool_result.images` on reload/import). Always an array; empty for
+   * text-only tools so existing snapshots keep their shape.
+   */
+  images: ToolResultImage[];
   /** Unified diff from `tool_call_completed`, when the tool produced one. */
   diff: string | null;
   durationMs: number | null;
@@ -339,6 +360,7 @@ interface ToolResultInfo {
   output: string;
   isError: boolean;
   truncated: boolean;
+  images: ToolResultImage[];
 }
 
 function appendBlockDraft(
@@ -417,6 +439,7 @@ function upsertToolCallDraft(
     output: result ? result.output : (previous?.output ?? ''),
     isError: result ? result.isError : (previous?.isError ?? false),
     truncated: result ? result.truncated : (previous?.truncated ?? false),
+    images: result ? result.images : (previous?.images ?? []),
     diff: previous?.diff ?? null,
     durationMs: previous?.durationMs ?? null,
     startedAt: previous?.startedAt ?? null,
@@ -437,6 +460,7 @@ function upsertToolResultDraft(
     existing.output = part.output;
     existing.isError = part.is_error;
     existing.truncated = part.truncated;
+    existing.images = normalizeToolResultImages(part.images);
     existing.progress = '';
     return;
   }
@@ -454,6 +478,7 @@ function upsertToolResultDraft(
     output: part.output,
     isError: part.is_error,
     truncated: part.truncated,
+    images: part.images !== undefined ? normalizeToolResultImages(part.images) : (previous?.images ?? []),
     diff: previous?.diff ?? null,
     durationMs: previous?.durationMs ?? null,
     startedAt: previous?.startedAt ?? null,
@@ -484,6 +509,7 @@ export function buildTurnsFromMessages(
           output: part.output,
           isError: part.is_error,
           truncated: part.truncated,
+          images: normalizeToolResultImages(part.images),
         });
       }
     }

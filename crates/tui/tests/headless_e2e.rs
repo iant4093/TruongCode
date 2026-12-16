@@ -213,6 +213,7 @@ fn tool_result(message: &Message) -> (&str, &str, &str, bool, bool) {
             output,
             is_error,
             truncated,
+            ..
         } = part
         {
             assert!(

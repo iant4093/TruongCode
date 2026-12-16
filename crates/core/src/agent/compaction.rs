@@ -295,8 +295,10 @@ async fn summarize(
     cancel: &CancellationToken,
 ) -> SummarizerStop {
     // Summarizers may be text-only (the cheap explore model). Never send raw
-    // image bytes to them: replace every Image part with a short text note so
-    // the summary records that an image was shared without requiring vision.
+    // image bytes to them: replace every Image part with a short text note and
+    // strip images off ToolResult parts (recording a short marker in the
+    // output) so the summary records that images were shared without
+    // requiring vision.
     let mut messages: Vec<Message> = view
         .iter()
         .cloned()
@@ -309,6 +311,26 @@ async fn summarize(
                         }
                         _ => "[image attachment]".to_owned(),
                     }),
+                    MessagePart::ToolResult { output, images, .. } if !images.is_empty() => {
+                        let mut combined = output.clone();
+                        for image in images.iter() {
+                            if !combined.is_empty() && !combined.ends_with('\n') {
+                                combined.push('\n');
+                            }
+                            combined.push_str(&match image
+                                .name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|candidate| !candidate.is_empty())
+                            {
+                                Some(name) => format!("[image attachment: {name}]"),
+                                None => "[image attachment]".to_owned(),
+                            });
+                        }
+                        *output = combined;
+                        images.clear();
+                        None
+                    }
                     _ => None,
                 };
                 if let Some(label) = label {

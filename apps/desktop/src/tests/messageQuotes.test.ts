@@ -356,6 +356,7 @@ describe('T46 message ids + quote drafts from turns', () => {
       output: '',
       isError: false,
       truncated: false,
+      images: [],
       diff: null,
       durationMs: null,
       startedAt: null,
