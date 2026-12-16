@@ -379,6 +379,29 @@ enum WireBlock {
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
+    Image {
+        source: WireImageSource,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct WireImageSource {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    media_type: String,
+    data: String,
+}
+
+impl WireImageSource {
+    fn base64(media_type: &str, data: &str) -> Self {
+        Self {
+            kind: "base64",
+            media_type: media_type.to_owned(),
+            data: data.to_owned(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -491,6 +514,10 @@ fn build_wire_messages(
                             text: summary.clone(),
                             cache_control,
                         }),
+                        // Images are only valid in user messages; skip any stray
+                        // image persisted on an assistant turn rather than
+                        // sending an invalid assistant block.
+                        MessagePart::Image { .. } => {}
                         MessagePart::StepMeta { .. } => {}
                     }
                 }
@@ -514,6 +541,12 @@ fn build_wire_messages(
                             text: summary.clone(),
                             cache_control,
                         }),
+                        MessagePart::Image { media_type, data, .. } => {
+                            content.push(WireBlock::Image {
+                                source: WireImageSource::base64(media_type, data),
+                                cache_control,
+                            });
+                        }
                         MessagePart::ToolResult {
                             call_id,
                             output,

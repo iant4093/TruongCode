@@ -185,7 +185,7 @@ describe('providers page helpers (T9)', () => {
 });
 
 describe('permission metadata', () => {
-  it('covers the seven canonical actions with labels and one-line descriptions', () => {
+  it('covers the eight canonical actions with labels and one-line descriptions', () => {
     expect(PERMISSION_ACTION_META.map((entry) => entry.action)).toEqual([
       'read',
       'edit',
@@ -194,6 +194,7 @@ describe('permission metadata', () => {
       'shell',
       'webfetch',
       'subagent',
+      'mcp',
     ]);
     for (const entry of PERMISSION_ACTION_META) {
       expect(entry.label.trim().length).toBeGreaterThan(0);

@@ -380,6 +380,11 @@ fn part_search_text<'a>(
             append_token(&mut text, output, SEARCH_MAX_PART_SCAN_CHARS * 4);
             Some((SearchSource::Tool, Cow::Owned(text)))
         }
+        // Image bytes are opaque; only the optional display filename is
+        // searchable text (never the base64 payload).
+        MessagePart::Image { name, .. } => name
+            .as_deref()
+            .map(|name| (text_source, Cow::Borrowed(name))),
         MessagePart::Reasoning { .. } | MessagePart::StepMeta { .. } => None,
     }
 }

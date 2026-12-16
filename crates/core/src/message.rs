@@ -78,6 +78,15 @@ pub enum MessagePart {
         #[serde(default)]
         truncated: bool,
     },
+    /// User-supplied image attachment (base64-encoded bytes + MIME type).
+    /// Only valid on user messages; adapters map it to their native image
+    /// content block. `name` is a display filename hint, never a path.
+    Image {
+        media_type: String,
+        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     /// Summary replacing everything up to `compacted_up_to_message_id`.
     Compaction {
         summary: String,
@@ -108,6 +117,7 @@ impl MessagePart {
             MessagePart::Reasoning { .. } => "reasoning",
             MessagePart::ToolCall { .. } => "tool_call",
             MessagePart::ToolResult { .. } => "tool_result",
+            MessagePart::Image { .. } => "image",
             MessagePart::Compaction { .. } => "compaction",
             MessagePart::StepMeta { .. } => "step_meta",
         }
@@ -149,6 +159,14 @@ impl MessagePart {
             output: output.into(),
             is_error,
             truncated,
+        }
+    }
+
+    pub fn image(media_type: impl Into<String>, data: impl Into<String>, name: Option<String>) -> Self {
+        MessagePart::Image {
+            media_type: media_type.into(),
+            data: data.into(),
+            name,
         }
     }
 

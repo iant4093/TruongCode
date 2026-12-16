@@ -23,10 +23,13 @@ pub enum PermissionAction {
     Shell,
     Webfetch,
     Subagent,
+    /// Call a tool exposed by a configured MCP server. The target is the
+    /// namespaced MCP tool name, so pattern rules can allow/ask/deny per tool.
+    Mcp,
 }
 
 impl PermissionAction {
-    pub const ALL: [PermissionAction; 7] = [
+    pub const ALL: [PermissionAction; 8] = [
         PermissionAction::Read,
         PermissionAction::Edit,
         PermissionAction::Glob,
@@ -34,6 +37,7 @@ impl PermissionAction {
         PermissionAction::Shell,
         PermissionAction::Webfetch,
         PermissionAction::Subagent,
+        PermissionAction::Mcp,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -45,6 +49,7 @@ impl PermissionAction {
             PermissionAction::Shell => "shell",
             PermissionAction::Webfetch => "webfetch",
             PermissionAction::Subagent => "subagent",
+            PermissionAction::Mcp => "mcp",
         }
     }
 
@@ -58,6 +63,7 @@ impl PermissionAction {
             "shell" | "bash" => Some(PermissionAction::Shell),
             "webfetch" => Some(PermissionAction::Webfetch),
             "subagent" => Some(PermissionAction::Subagent),
+            "mcp" => Some(PermissionAction::Mcp),
             _ => None,
         }
     }

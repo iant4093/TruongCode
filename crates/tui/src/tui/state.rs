@@ -837,6 +837,9 @@ impl AppState {
                                 });
                             }
                             MessagePart::StepMeta { .. } => self.tokens.add_step_meta(part),
+                            // Images are user attachments; an unexpected assistant
+                            // image part renders nothing in the transcript.
+                            MessagePart::Image { .. } => {}
                         }
                     }
                 }

@@ -263,13 +263,34 @@ struct StreamOptions {
 #[derive(Serialize)]
 struct WireMessage {
     role: &'static str,
-    content: Option<String>,
+    content: Option<WireContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tool_calls: Vec<WireToolCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<String>,
+}
+
+/// String for ordinary text-only messages (preserves the existing wire
+/// shape); content-part array only when a user message carries images.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum WireContent {
+    Text(String),
+    Parts(Vec<WireContentPart>),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireContentPart {
+    Text { text: String },
+    ImageUrl { image_url: WireImageUrl },
+}
+
+#[derive(Debug, Serialize)]
+struct WireImageUrl {
+    url: String,
 }
 
 #[derive(Serialize)]
@@ -332,7 +353,7 @@ fn convert_messages(request: &CompletionRequest) -> Vec<WireMessage> {
     // `system_prompt` is always the leading system message.
     wire.push(WireMessage {
         role: "system",
-        content: Some(request.system_prompt.clone()),
+        content: Some(WireContent::Text(request.system_prompt.clone())),
         reasoning_content: None,
         tool_calls: Vec::new(),
         tool_call_id: None,
@@ -372,6 +393,15 @@ fn convert_message(message: &Message, out: &mut Vec<WireMessage>) {
                 },
             }),
             MessagePart::Compaction { summary, .. } => aggregate.text.push(summary.clone()),
+            MessagePart::Image { media_type, data, .. } => {
+                if !is_assistant {
+                    aggregate.images.push(WireContentPart::ImageUrl {
+                        image_url: WireImageUrl {
+                            url: format!("data:{media_type};base64,{data}"),
+                        },
+                    });
+                }
+            }
             MessagePart::StepMeta { .. } => {}
             MessagePart::ToolResult {
                 call_id, output, ..
@@ -381,7 +411,7 @@ fn convert_message(message: &Message, out: &mut Vec<WireMessage>) {
                 }
                 out.push(WireMessage {
                     role: "tool",
-                    content: Some(output.clone()),
+                    content: Some(WireContent::Text(output.clone())),
                     reasoning_content: None,
                     tool_calls: Vec::new(),
                     tool_call_id: Some(call_id.clone()),
@@ -401,6 +431,7 @@ struct PendingWireMessage {
     text: Vec<String>,
     reasoning: Vec<String>,
     tool_calls: Vec<WireToolCall>,
+    images: Vec<WireContentPart>,
 }
 
 impl PendingWireMessage {
@@ -411,6 +442,7 @@ impl PendingWireMessage {
             text: Vec::new(),
             reasoning: Vec::new(),
             tool_calls: Vec::new(),
+            images: Vec::new(),
         }
     }
 
@@ -418,10 +450,11 @@ impl PendingWireMessage {
         let has_text = self.text.iter().any(|part| !part.is_empty());
         let has_reasoning = self.is_assistant && self.reasoning.iter().any(|part| !part.is_empty());
         let has_tool_calls = !self.tool_calls.is_empty();
-        if !has_text && !has_reasoning && !has_tool_calls {
+        if !has_text && !has_reasoning && !has_tool_calls && self.images.is_empty() {
             self.text.clear();
             self.reasoning.clear();
             self.tool_calls.clear();
+            self.images.clear();
             return None;
         }
         let content = self.text.join("\n");
@@ -432,10 +465,18 @@ impl PendingWireMessage {
         };
         // A tool-call-only assistant message uses `content: null`; an assistant
         // with no text but with reasoning keeps an empty string content.
-        let wire_content = if self.is_assistant && !has_text && has_tool_calls {
+        let images = std::mem::take(&mut self.images);
+        let wire_content = if !images.is_empty() {
+            let mut parts = Vec::with_capacity(images.len() + usize::from(!content.is_empty()));
+            if !content.is_empty() {
+                parts.push(WireContentPart::Text { text: content });
+            }
+            parts.extend(images);
+            Some(WireContent::Parts(parts))
+        } else if self.is_assistant && !has_text && has_tool_calls {
             None
         } else {
-            Some(content)
+            Some(WireContent::Text(content))
         };
         self.text.clear();
         self.reasoning.clear();
