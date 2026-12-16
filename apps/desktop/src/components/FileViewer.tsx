@@ -37,6 +37,15 @@
 // stale badge re-read on demand; blur/visibility pause polling; closing the
 // viewer unregisters everything; a stale fetch guard means a file switch/close
 // always wins.
+//
+// T104 adds a `mermaid` preview kind for `.mmd`/`.mermaid` (UTF-8 text): the
+// loaded source renders as a live, lazy, strict-mode Mermaid diagram through
+// `MermaidDiagram` (SVG sanitized, friendly error + exact raw-source fallback,
+// Dark/Light re-render, live auto-refresh like the other text previews). A
+// truncated `.mmd` is never rendered — the loaded prefix is shown as raw
+// source with a notice. Markdown previews opt into ```mermaid fences for
+// `.md`/`.markdown` only (not `.mdx`, not truncated files); the raw Source
+// view is unchanged for both.
 import { useEffect, useRef, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent, SyntheticEvent } from 'react';
 import {
@@ -51,6 +60,7 @@ import {
   Loader2,
   Music2,
   RefreshCw,
+  Workflow,
   X,
 } from 'lucide-react';
 import type { OpenInEditor, WorkspaceFileContent, WorkspaceMedia } from '../contract';
@@ -66,9 +76,11 @@ import {
   htmlPreviewModel,
   imagePreviewMeta,
   isMediaPreviewKind,
+  markdownMermaidAllowed,
   markdownPreviewModel,
   mediaDataUrl,
   mediaPreviewMeta,
+  mermaidPreviewModel,
   previewKindForFile,
   previewKindLabel,
   previewToggleVisible,
@@ -108,6 +120,7 @@ import {
 } from '../lib/openIn';
 import { openExternalUrl } from '../lib/tauri';
 import { MarkdownView } from './MarkdownView';
+import { MermaidDiagram } from './MermaidDiagram';
 import {
   getContextMenuRequest,
   showContextMenu,
@@ -548,10 +561,21 @@ export function FileViewer({
   const lines = file && !file.binary ? splitFileLines(file.content) : [];
   const staleLabel = freshnessBadgeLabel(freshness);
   const liveStatusVisible = staleLabel !== null || refreshing || justUpdated;
-  const HeaderIcon = previewKind === 'audio' ? Music2 : previewKind === 'video' ? Film : FileText;
+  const HeaderIcon =
+    previewKind === 'audio'
+      ? Music2
+      : previewKind === 'video'
+        ? Film
+        : previewKind === 'mermaid'
+          ? Workflow
+          : FileText;
 
   function renderMarkdownPreview(loaded: WorkspaceFileContent) {
     const model = markdownPreviewModel(loaded.content, loaded.truncated);
+    // T104: only complete `.md`/`.markdown` previews render Mermaid fences;
+    // `.mdx` and truncated files keep ordinary code blocks (with the existing
+    // truncation notice above the preview).
+    const renderMermaid = !loaded.truncated && markdownMermaidAllowed(loaded);
     return (
       <div className="file-preview file-preview-markdown-wrap" data-preview-kind="markdown">
         {model.notices.map((notice) => (
@@ -566,10 +590,56 @@ export function FileViewer({
         ) : (
           <div className="file-preview-scroll" onClick={handlePreviewClick}>
             <div className="file-preview-markdown" data-markdown-preview>
-              <MarkdownView text={model.content} />
+              <MarkdownView text={model.content} mermaid={renderMermaid} />
             </div>
           </div>
         )}
+      </div>
+    );
+  }
+
+  function renderMermaidPreview(loaded: WorkspaceFileContent) {
+    const model = mermaidPreviewModel(loaded.content, loaded.truncated);
+    const notices = model.notices.map((notice) => (
+      <div className="file-viewer-notice" role="status" key={notice}>
+        {notice}
+      </div>
+    ));
+    if (model.empty) {
+      return (
+        <div className="file-preview file-preview-mermaid-wrap" data-preview-kind="mermaid">
+          {notices}
+          <div className="file-viewer-message" data-preview-empty="true">
+            <p>This file is empty.</p>
+          </div>
+        </div>
+      );
+    }
+    if (model.fallbackText !== null) {
+      // Truncated read: a partial Mermaid definition is never rendered.
+      return (
+        <div
+          className="file-preview file-preview-mermaid-wrap"
+          data-preview-kind="mermaid"
+          data-mermaid-truncated="true"
+        >
+          {notices}
+          <div className="file-preview-scroll">
+            <pre className="file-preview-fallback" data-mermaid-fallback tabIndex={0}>
+              <code>{model.fallbackText}</code>
+            </pre>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div className="file-preview file-preview-mermaid-wrap" data-preview-kind="mermaid">
+        {notices}
+        <div className="file-preview-scroll file-preview-mermaid-scroll">
+          <div className="file-preview-mermaid" data-mermaid-preview>
+            <MermaidDiagram code={model.content} label={`Mermaid diagram: ${loaded.name}`} />
+          </div>
+        </div>
       </div>
     );
   }
@@ -1162,6 +1232,8 @@ export function FileViewer({
           ) : file && previewKind !== 'none' && mode === 'preview' ? (
             previewKind === 'markdown' ? (
               renderMarkdownPreview(file)
+            ) : previewKind === 'mermaid' ? (
+              renderMermaidPreview(file)
             ) : previewKind === 'table' ? (
               renderTablePreview(file)
             ) : previewKind === 'html' ? (

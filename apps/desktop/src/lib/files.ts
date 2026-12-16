@@ -24,7 +24,13 @@ export function splitFileLines(content: string): string[] {
 /** Short label for the viewer header: language if known, else extension, else "Plain text". */
 export function viewerLanguageLabel(file: Pick<WorkspaceFileContent, 'language' | 'extension'> | null): string {
   if (file === null) return 'Plain text';
-  return file.language ?? (file.extension ? file.extension.toUpperCase() : 'Plain text');
+  if (file.language !== null) return file.language;
+  // T104: the Rust host has no language hint for Mermaid files yet; label
+  // `.mmd`/`.mermaid` as Mermaid in the viewer header (the preview kind is
+  // detected frontend-side, so no backend change is required).
+  const extension = (file.extension ?? '').toLowerCase();
+  if (extension === 'mmd' || extension === 'mermaid') return 'Mermaid';
+  return file.extension ? file.extension.toUpperCase() : 'Plain text';
 }
 
 /** Quick Open footer count label. */
