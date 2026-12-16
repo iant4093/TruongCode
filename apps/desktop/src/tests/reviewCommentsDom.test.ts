@@ -15,6 +15,7 @@ import type { ReviewFile, SessionReview } from '../contract';
 import {
   loadReviewComments,
   REVIEW_COMMENTS_STORAGE_KEY,
+  REVIEW_COMMENTS_VERSION,
   REVIEW_COMMENT_ERRORS,
 } from '../lib/reviewComments';
 import type { QuoteDraft } from '../lib/messageQuotes';
@@ -950,7 +951,7 @@ describe('ReviewPanel — comments toggle, persistence, scoping (T77)', () => {
     expect(stored()).toHaveLength(1);
     expect(stored()[0].body).toBe('fresh after corruption');
     const raw = JSON.parse(localStorage.getItem(REVIEW_COMMENTS_STORAGE_KEY) ?? 'null');
-    expect(raw.version).toBe(1);
+    expect(raw.version).toBe(REVIEW_COMMENTS_VERSION);
   });
 
   it('shows a local-storage warning when a write fails but keeps the comment for the tab', async () => {

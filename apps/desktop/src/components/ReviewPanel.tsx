@@ -38,6 +38,22 @@
 // diff no longer matches the anchored line text. The pure model lives in
 // `lib/reviewComments.ts`; the diff renderer is `ReviewDiff.tsx`.
 //
+// T97: comments are now real one-level threads with resolve/reopen. A root
+// comment can be replied to (replies render indented under the root and attach
+// to the root even when you reply to a reply); replies inherit the root anchor,
+// edit/delete like roots, and `Send to chat` quotes them as
+// `Review comment · path:line (reply)` with a capped `Reply to` excerpt. The
+// root can be resolved (check icon) → the thread collapses to a compact
+// `Resolved · You · snippet · N replies` bar with `Show thread` / `Reopen`.
+// A "Show resolved" toggle (`aria-pressed`, default on, in-memory only) hides
+// resolved bars and their gutter markers. Deleting a root with replies asks
+// `Delete this thread and its N replies?` and cascades; deleting a reply
+// removes only that reply. Counts: the gutter shows all visible comments in
+// the line's threads (muted check when all resolved), the toolbar badge shows
+// the workspace total comments, and the summary bar adds `Open (N)` /
+// `Resolved (N)` thread counts. Storage is schema v2 (`…v2` key) and migrates
+// T77's `…v1` record on load/next save.
+//
 // T92: the Review diff gets lazy Shiki syntax highlighting (ReviewDiff +
 // `lib/reviewHighlight.ts`), per-file collapse/expand (state lives here per
 // file path; reset on close/reopen/source/session switches, not persisted),
@@ -52,6 +68,8 @@ import {
   ChevronsDownUp,
   ChevronsUpDown,
   ClipboardCopy,
+  Check,
+  CheckCheck,
   Copy,
   Download,
   FileDiff,
@@ -64,6 +82,8 @@ import {
   Minimize2,
   Quote as QuoteIcon,
   RefreshCw,
+  Reply as ReplyIcon,
+  RotateCcw,
 } from 'lucide-react';
 import {
   exportReviewPatch,
@@ -106,17 +126,21 @@ import {
 import {
   addReviewComment,
   buildReviewAnchors,
+  buildReviewThreads,
   commentsForWorkspace,
   countCommentsForPath,
-  detachedReviewComments,
+  detachedReviewThreads,
   editReviewComment,
   formatReviewCommentTime,
   formatReviewCommentTimestamp,
+  isReviewReply,
   loadReviewComments,
   MAX_REVIEW_COMMENT_BODY,
   nextReviewCommentId,
   normalizeCommentPath,
   removeReviewComment,
+  replyToComment,
+  reviewCommentCounts,
   resolveReviewComments,
   REVIEW_COMMENT_ERRORS,
   reviewCommentBodyLength,
@@ -124,10 +148,16 @@ import {
   reviewCommentLineLabel,
   reviewCommentQuoteDraft,
   reviewCommentStatusLabel,
+  reviewReplyCountLabel,
+  reviewThreadCountLabel,
+  reviewThreadRootId,
+  reviewThreadSnippet,
   saveReviewComments,
+  setCommentResolved,
   type ResolvedReviewComment,
   type ReviewAnchorLine,
   type ReviewComment,
+  type ReviewThread,
 } from '../lib/reviewComments';
 import { ReviewDiff } from './ReviewDiff';
 import { NoticeBanner } from './Notice';
@@ -159,12 +189,16 @@ type ReviewPhase = 'idle' | 'loading' | 'ready' | 'error';
 
 /** Inline comment composer state (new comment or edit of an existing one). */
 interface ReviewComposerState {
-  mode: 'new' | 'edit';
+  mode: 'new' | 'edit' | 'reply';
   /** Row anchor for new comments and anchored edits; `null` for detached edits. */
   anchor: ReviewAnchorLine | null;
   /** Where the composer renders: the anchor key or `detached:<commentId>`. */
   targetKey: string;
   commentId: string | null;
+  /** T97 reply mode: comment being replied to (root or reply). */
+  replyToId: string | null;
+  /** T97 reply mode: root thread the reply attaches to (`reply:<rootId>` key). */
+  parentId: string | null;
   /** Human `path:line` (original anchor for edits) shown in the composer head. */
   detailLabel: string;
   body: string;
@@ -217,6 +251,14 @@ export function ReviewPanel({
   );
   const [storageWarning, setStorageWarning] = useState(false);
   const [showComments, setShowComments] = useState(true);
+  // T97: "Show resolved" filter (default on) and which resolved threads are
+  // expanded from their compact bar. Both are in-memory, per panel session:
+  // reset on close/reopen, session/workspace switch, source/base switch and
+  // file switch (never persisted).
+  const [showResolved, setShowResolved] = useState(true);
+  const [expandedResolved, setExpandedResolved] = useState<ReadonlySet<string>>(
+    () => new Set<string>(),
+  );
   const [composer, setComposer] = useState<ReviewComposerState | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   // T92: per-file collapse state (file paths whose diff body is collapsed).
@@ -233,6 +275,7 @@ export function ReviewPanel({
   const [focusRequest, setFocusRequest] = useState<
     | { kind: 'line'; key: string }
     | { kind: 'comment'; commentId: string; action: string }
+    | { kind: 'thread'; rootId: string; action: string }
     | null
   >(null);
   const panelRef = useRef<HTMLElement | null>(null);
@@ -269,6 +312,8 @@ export function ReviewPanel({
     setComposer(null);
     setConfirmDeleteId(null);
     setShowComments(true);
+    setShowResolved(true);
+    setExpandedResolved(new Set<string>());
     setCollapsedPaths(new Set<string>());
     setPatchBusy(false);
   }, [sessionId, workspace, changeExpanded]);
@@ -283,6 +328,8 @@ export function ReviewPanel({
       setBase(null);
       setComposer(null);
       setConfirmDeleteId(null);
+      setShowResolved(true);
+      setExpandedResolved(new Set<string>());
       setCollapsedPaths(new Set<string>());
       setPatchBusy(false);
     }
@@ -293,6 +340,8 @@ export function ReviewPanel({
     setSelectedPath(null);
     setComposer(null);
     setConfirmDeleteId(null);
+    setShowResolved(true);
+    setExpandedResolved(new Set<string>());
     setCollapsedPaths(new Set<string>());
     setPatchBusy(false);
   }, [source, base]);
@@ -302,6 +351,7 @@ export function ReviewPanel({
   useEffect(() => {
     setComposer(null);
     setConfirmDeleteId(null);
+    setExpandedResolved(new Set<string>());
   }, [selectedPath]);
 
   // Fetch whenever the drawer opens, the session changes, the source/base
@@ -418,9 +468,22 @@ export function ReviewPanel({
         : resolveReviewComments(workspaceComments, selected.path, selectedAnchors),
     [workspaceComments, selected, selectedAnchors],
   );
-  const detachedComments = useMemo(
-    () => detachedReviewComments(resolvedComments),
-    [resolvedComments],
+  // T97: one-level threads (root + replies) for the selected file, then the
+  // "Show resolved" filter. ReviewDiff + the detached section only ever see
+  // `visibleThreads`, so hiding resolved also removes their gutter markers,
+  // counts and detached bars. Resolved threads default to a collapsed summary.
+  const threads = useMemo(() => buildReviewThreads(resolvedComments), [resolvedComments]);
+  const visibleThreads = useMemo(
+    () => (showResolved ? threads : threads.filter((thread) => !thread.resolved)),
+    [threads, showResolved],
+  );
+  const detachedThreads = useMemo(
+    () => detachedReviewThreads(visibleThreads),
+    [visibleThreads],
+  );
+  const detachedCommentCount = useMemo(
+    () => detachedThreads.reduce((total, thread) => total + thread.commentCount, 0),
+    [detachedThreads],
   );
   const fileCommentCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -430,6 +493,48 @@ export function ReviewPanel({
     return counts;
   }, [files, workspaceComments]);
   const workspaceCommentCount = workspaceComments.length;
+  const workspaceCounts = useMemo(
+    () => reviewCommentCounts(workspaceComments),
+    [workspaceComments],
+  );
+  // Ids of workspace roots that are currently resolved (for closing a composer
+  // or delete confirmation hidden by the "Show resolved" filter).
+  const resolvedThreadIds = useMemo(
+    () =>
+      new Set(
+        workspaceComments
+          .filter((comment) => !isReviewReply(comment) && comment.resolved === true)
+          .map((comment) => comment.id),
+      ),
+    [workspaceComments],
+  );
+  // Prune expanded resolved-thread state when a thread disappears (cascade
+  // delete, workspace switch, storage reset).
+  const workspaceRootKey = useMemo(
+    () =>
+      workspaceComments
+        .filter((comment) => !isReviewReply(comment))
+        .map((comment) => comment.id)
+        .join('\n'),
+    [workspaceComments],
+  );
+  useEffect(() => {
+    setExpandedResolved((previous) => {
+      if (previous.size === 0) return previous;
+      const roots = new Set(workspaceRootKey.length > 0 ? workspaceRootKey.split('\n') : []);
+      const next = new Set(Array.from(previous).filter((id) => roots.has(id)));
+      return next.size === previous.size ? previous : next;
+    });
+  }, [workspaceRootKey]);
+  // The line highlighted as the comment target: a new root composer uses its
+  // anchor; a reply composer uses its thread root's current anchor.
+  const composerAnchorKey =
+    composer === null
+      ? null
+      : composer.mode === 'reply'
+        ? (threads.find((thread) => thread.root.comment.id === composer.parentId)?.root.anchor
+            ?.key ?? null)
+        : (composer.anchor?.key ?? null);
 
   // --- T92: collapse state + patch builds ----------------------------------
   const collapsibleFiles = useMemo(
@@ -502,14 +607,20 @@ export function ReviewPanel({
   // after save/cancel/delete, once the re-render has put the target back.
   useEffect(() => {
     if (focusRequest === null) return;
-    const node =
-      focusRequest.kind === 'line'
-        ? panelRef.current?.querySelector<HTMLButtonElement>(
-            `[data-review-comment-button="${focusRequest.key}"]`,
-          )
-        : panelRef.current?.querySelector<HTMLButtonElement>(
-            `[data-review-comment-id="${focusRequest.commentId}"] [data-review-comment-action="${focusRequest.action}"]`,
-          );
+    let node: HTMLButtonElement | null = null;
+    if (focusRequest.kind === 'line') {
+      node = panelRef.current?.querySelector<HTMLButtonElement>(
+        `[data-review-comment-button="${focusRequest.key}"]`,
+      ) ?? null;
+    } else if (focusRequest.kind === 'comment') {
+      node = panelRef.current?.querySelector<HTMLButtonElement>(
+        `[data-review-comment-id="${focusRequest.commentId}"] [data-review-comment-action="${focusRequest.action}"]`,
+      ) ?? null;
+    } else {
+      node = panelRef.current?.querySelector<HTMLButtonElement>(
+        `[data-review-thread-id="${focusRequest.rootId}"] [data-review-comment-action="${focusRequest.action}"]`,
+      ) ?? null;
+    }
     node?.focus({ preventScroll: true });
     setFocusRequest(null);
   }, [focusRequest]);
@@ -526,6 +637,8 @@ export function ReviewPanel({
       anchor,
       targetKey: anchor.key,
       commentId: null,
+      replyToId: null,
+      parentId: null,
       detailLabel: reviewCommentLineLabel({
         path: normalizeCommentPath(anchor.path),
         line: anchor.line,
@@ -539,26 +652,91 @@ export function ReviewPanel({
   const startEditComment = (comment: ReviewComment, anchor: ReviewAnchorLine | null) => {
     setShowComments(true);
     setConfirmDeleteId(null);
-    const targetKey = anchor !== null ? anchor.key : `detached:${comment.id}`;
+    const reply = isReviewReply(comment);
+    // T97: a reply's edit composer renders inside its own card (like detached
+    // edits) with its own target key; roots keep the T77 anchor/detached keys.
+    const targetKey = reply
+      ? `edit:${comment.id}`
+      : anchor !== null
+        ? anchor.key
+        : `detached:${comment.id}`;
     if (composer !== null && composer.mode === 'edit' && composer.commentId === comment.id) {
       textareaRef.current?.focus();
       return;
     }
     setComposer({
       mode: 'edit',
-      anchor,
+      anchor: reply ? null : anchor,
       targetKey,
       commentId: comment.id,
+      replyToId: null,
+      parentId: reply ? reviewThreadRootId(comment) : null,
       detailLabel: reviewCommentLineLabel(comment),
       body: comment.body,
       error: '',
     });
   };
 
+  const startReplyComment = (target: ReviewComment, root: ReviewComment) => {
+    setShowComments(true);
+    setConfirmDeleteId(null);
+    const rootId = root.id;
+    // Replying inside a resolved thread expands it so the composer is visible.
+    setExpandedResolved((previous) => {
+      if (previous.has(rootId)) return previous;
+      const next = new Set(previous);
+      next.add(rootId);
+      return next;
+    });
+    const targetKey = `reply:${rootId}`;
+    if (composer !== null && composer.mode === 'reply' && composer.parentId === rootId) {
+      if (composer.replyToId !== target.id) {
+        setComposer({ ...composer, replyToId: target.id, error: '' });
+      }
+      textareaRef.current?.focus();
+      return;
+    }
+    setComposer({
+      mode: 'reply',
+      anchor: null,
+      targetKey,
+      commentId: null,
+      replyToId: target.id,
+      parentId: rootId,
+      detailLabel: reviewCommentLineLabel(root),
+      body: '',
+      error: '',
+    });
+  };
+
+  /** Root id of the thread a composer belongs to (null for a new root comment). */
+  const composerThreadRoot = (active: ReviewComposerState | null): string | null => {
+    if (active === null) return null;
+    if (active.mode === 'reply') return active.parentId;
+    if (active.mode === 'edit' && active.commentId !== null) {
+      const target = allCommentsRef.current.find((comment) => comment.id === active.commentId);
+      return target === undefined ? null : reviewThreadRootId(target);
+    }
+    return null;
+  };
+
   const cancelComposer = () => {
     const active = composer;
     if (active === null) return;
     setComposer(null);
+    if (active.mode === 'reply') {
+      if (active.replyToId !== null) {
+        setFocusRequest({ kind: 'comment', commentId: active.replyToId, action: 'reply' });
+      }
+      return;
+    }
+    if (active.mode === 'edit' && active.commentId !== null) {
+      const target = allCommentsRef.current.find((comment) => comment.id === active.commentId);
+      if (target !== undefined && isReviewReply(target)) {
+        setFocusRequest({ kind: 'comment', commentId: active.commentId, action: 'edit' });
+        return;
+      }
+    }
     if (active.anchor !== null) {
       setFocusRequest({ kind: 'line', key: active.anchor.key });
     } else {
@@ -577,6 +755,38 @@ export function ReviewPanel({
   const saveComposer = () => {
     const active = composer;
     if (active === null) return;
+    if (active.mode === 'reply') {
+      if (active.parentId === null || active.replyToId === null) {
+        setComposer({ ...active, error: REVIEW_COMMENT_ERRORS.missing });
+        return;
+      }
+      const result = replyToComment(
+        allCommentsRef.current,
+        {
+          targetId: active.replyToId,
+          body: active.body,
+          scope: { workspacePath: workspace, sessionId, source },
+        },
+        { id: nextReviewCommentId(), now: Date.now() },
+      );
+      if (!result.ok) {
+        setComposer({ ...active, error: result.message });
+        textareaRef.current?.focus();
+        return;
+      }
+      commitComments(result.comments);
+      setShowComments(true);
+      const rootId = active.parentId;
+      setExpandedResolved((previous) => {
+        if (previous.has(rootId)) return previous;
+        const next = new Set(previous);
+        next.add(rootId);
+        return next;
+      });
+      setComposer(null);
+      setFocusRequest({ kind: 'comment', commentId: result.reply.id, action: 'reply' });
+      return;
+    }
     if (active.mode === 'edit') {
       const commentId = active.commentId;
       if (commentId === null) {
@@ -594,9 +804,15 @@ export function ReviewPanel({
         textareaRef.current?.focus();
         return;
       }
+      const target = allCommentsRef.current.find((comment) => comment.id === commentId);
+      const editingReply = target !== undefined && isReviewReply(target);
       if (result.changed) commitComments(result.comments);
       setComposer(null);
-      if (active.anchor !== null) setFocusRequest({ kind: 'line', key: active.anchor.key });
+      if (editingReply) {
+        setFocusRequest({ kind: 'comment', commentId, action: 'edit' });
+      } else if (active.anchor !== null) {
+        setFocusRequest({ kind: 'line', key: active.anchor.key });
+      }
       return;
     }
     if (active.anchor === null) {
@@ -633,19 +849,44 @@ export function ReviewPanel({
     const before = allCommentsRef.current;
     const target = before.find((comment) => comment.id === commentId) ?? null;
     const next = removeReviewComment(before, commentId);
+    const removedIds =
+      next === before ? new Set<string>() : new Set(before.filter((c) => !next.includes(c)).map((c) => c.id));
     if (next !== before) commitComments(next);
     setConfirmDeleteId(null);
-    if (composer !== null && composer.commentId === commentId) setComposer(null);
+    if (composer !== null) {
+      const editingRemoved =
+        composer.mode === 'edit' &&
+        composer.commentId !== null &&
+        removedIds.has(composer.commentId);
+      const replyRemoved =
+        composer.mode === 'reply' &&
+        ((composer.parentId !== null && removedIds.has(composer.parentId)) ||
+          (composer.replyToId !== null && removedIds.has(composer.replyToId)));
+      if (editingRemoved || replyRemoved) setComposer(null);
+    }
     if (target !== null) {
-      const resolved = resolvedComments.find((item) => item.comment.id === commentId);
-      if (resolved?.anchor != null) {
-        setFocusRequest({ kind: 'line', key: resolved.anchor.key });
+      const rootId = reviewThreadRootId(target);
+      if (isReviewReply(target) && !removedIds.has(rootId)) {
+        // Deleting a reply keeps its thread: land focus on the root's Reply
+        // action so the thread stays keyboard-reachable.
+        setFocusRequest({ kind: 'comment', commentId: rootId, action: 'reply' });
+      } else {
+        const resolved = resolvedComments.find((item) => item.comment.id === commentId);
+        if (resolved?.anchor != null) {
+          setFocusRequest({ kind: 'line', key: resolved.anchor.key });
+        } else {
+          diffRef.current?.focus({ preventScroll: true });
+        }
       }
     }
   };
 
-  const sendCommentToChat = (comment: ReviewComment) => {
-    const draft = reviewCommentQuoteDraft(comment);
+  const sendCommentToChat = (comment: ReviewComment, root: ReviewComment | null = null) => {
+    // T97: a reply's quote carries the root excerpt + `Reply:` body; a root's
+    // quote is the unchanged T77 `Comment:` draft.
+    const draft = isReviewReply(comment)
+      ? reviewCommentQuoteDraft(comment, root)
+      : reviewCommentQuoteDraft(comment);
     if (draft !== null) onQuote(draft);
   };
 
@@ -655,6 +896,67 @@ export function ReviewPanel({
     if (!next) {
       setComposer(null);
       setConfirmDeleteId(null);
+    }
+  };
+
+  // --- T97: resolve / reopen / show resolved / expand resolved threads -------
+  const resolveThread = (rootId: string, nextResolved: boolean) => {
+    const result = setCommentResolved(allCommentsRef.current, rootId, nextResolved, Date.now());
+    if (!result.ok) return;
+    if (result.changed) commitComments(result.comments);
+    setConfirmDeleteId(null);
+    if (composer !== null && composerThreadRoot(composer) === rootId) setComposer(null);
+    setExpandedResolved((previous) => {
+      if (!previous.has(rootId)) return previous;
+      const next = new Set(previous);
+      next.delete(rootId);
+      return next;
+    });
+    // Resolving collapses the thread → focus `Reopen` in the compact bar;
+    // reopening expands it → focus `Resolve` in the root card.
+    setFocusRequest({
+      kind: 'thread',
+      rootId,
+      action: nextResolved ? 'reopen' : 'resolve',
+    });
+  };
+
+  const expandResolvedThread = (rootId: string) => {
+    setShowComments(true);
+    setConfirmDeleteId(null);
+    setExpandedResolved((previous) => {
+      if (previous.has(rootId)) return previous;
+      const next = new Set(previous);
+      next.add(rootId);
+      return next;
+    });
+    setFocusRequest({ kind: 'thread', rootId, action: 'hide-thread' });
+  };
+
+  const collapseResolvedThread = (rootId: string) => {
+    setConfirmDeleteId(null);
+    if (composer !== null && composerThreadRoot(composer) === rootId) setComposer(null);
+    setExpandedResolved((previous) => {
+      if (!previous.has(rootId)) return previous;
+      const next = new Set(previous);
+      next.delete(rootId);
+      return next;
+    });
+    setFocusRequest({ kind: 'thread', rootId, action: 'show-thread' });
+  };
+
+  const toggleShowResolved = () => {
+    const next = !showResolved;
+    setShowResolved(next);
+    if (next) return;
+    // Hiding resolved threads also hides any composer/confirm attached to one;
+    // an unsaved new-root composer stays (its own line slot remains active).
+    setConfirmDeleteId(null);
+    // Re-showing starts from the compact bars again (no stale expansions).
+    setExpandedResolved(new Set<string>());
+    if (composer !== null && composer.mode !== 'new') {
+      const rootId = composerThreadRoot(composer);
+      if (rootId !== null && resolvedThreadIds.has(rootId)) setComposer(null);
     }
   };
 
@@ -900,7 +1202,7 @@ export function ReviewPanel({
     return REVIEW_SOURCE_TITLES[option];
   };
 
-  // --- T77 comment UI renderers --------------------------------------------
+  // --- T77/T97 comment UI renderers -----------------------------------------
   const renderComposer = () => {
     const active = composer;
     if (active === null) return null;
@@ -912,23 +1214,46 @@ export function ReviewPanel({
         ? REVIEW_COMMENT_ERRORS.tooLong
         : '';
     const errorId = `review-comment-error-${active.targetKey.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
-    const inputLabel =
-      active.mode === 'edit'
-        ? `Edit comment on ${active.detailLabel}`
+    const replyMode = active.mode === 'reply';
+    const editingReply = active.mode === 'edit' && active.parentId !== null;
+    const replyingToRoot =
+      replyMode && active.replyToId !== null && active.replyToId === active.parentId;
+    const inputLabel = replyMode
+      ? replyingToRoot
+        ? `Reply to comment on ${active.detailLabel}`
+        : `Reply to reply on ${active.detailLabel}`
+      : active.mode === 'edit'
+        ? editingReply
+          ? `Edit reply on ${active.detailLabel}`
+          : `Edit comment on ${active.detailLabel}`
         : `Comment on ${active.detailLabel}`;
+    const composerTitle = replyMode
+      ? 'Add reply'
+      : active.mode === 'edit'
+        ? editingReply
+          ? 'Edit reply'
+          : 'Edit comment'
+        : 'Add comment';
+    const placeholder = replyMode
+      ? 'Write a reply…'
+      : active.mode === 'edit'
+        ? editingReply
+          ? 'Edit your reply…'
+          : 'Edit your comment…'
+        : 'Write a comment about this line…';
     return (
       <div
         className={`review-comment-composer${overLimit ? ' is-over-limit' : ''}`}
         data-review-composer={active.targetKey}
         data-review-composer-mode={active.mode}
+        data-review-composer-parent={active.parentId ?? undefined}
+        data-review-composer-reply-to={active.replyToId ?? undefined}
         data-review-comment-ui
         role="group"
         aria-label={inputLabel}
       >
         <div className="review-comment-composer-head">
-          <span className="review-comment-composer-title">
-            {active.mode === 'edit' ? 'Edit comment' : 'Add comment'}
-          </span>
+          <span className="review-comment-composer-title">{composerTitle}</span>
           <span className="review-comment-composer-loc mono" title={active.detailLabel}>
             {active.detailLabel}
           </span>
@@ -941,11 +1266,7 @@ export function ReviewPanel({
           aria-label={inputLabel}
           aria-invalid={error.length > 0}
           aria-describedby={error.length > 0 ? errorId : undefined}
-          placeholder={
-            active.mode === 'edit'
-              ? 'Edit your comment…'
-              : 'Write a comment about this line…'
-          }
+          placeholder={placeholder}
           rows={3}
           spellCheck
           onChange={(event) => updateComposerBody(event.target.value)}
@@ -982,10 +1303,14 @@ export function ReviewPanel({
               type="button"
               className="button button-primary review-comment-save"
               data-review-comment-action="save-comment"
-              title="Save comment (⌘/Ctrl+Enter)"
+              title={
+                replyMode
+                  ? 'Save reply (⌘/Ctrl+Enter)'
+                  : 'Save comment (⌘/Ctrl+Enter)'
+              }
               onClick={saveComposer}
             >
-              Save
+              {replyMode ? 'Reply' : 'Save'}
             </button>
           </div>
         </div>
@@ -993,23 +1318,41 @@ export function ReviewPanel({
     );
   };
 
-  const renderCommentCard = (resolved: ResolvedReviewComment) => {
+  const renderCommentCard = (thread: ReviewThread, resolved: ResolvedReviewComment) => {
     const comment = resolved.comment;
+    const root = thread.root.comment;
     const loc = reviewCommentLineLabel(comment);
+    const reply = resolved.isReply;
     const editing =
       composer !== null && composer.mode === 'edit' && composer.commentId === comment.id;
-    const editingDetached = editing && composer !== null && composer.anchor === null;
     const confirming = confirmDeleteId === comment.id;
+    const replyCount = thread.replyCount;
+    const confirmText = reply
+      ? 'Delete this reply?'
+      : replyCount > 0
+        ? `Delete this thread and its ${replyCount} ${replyCount === 1 ? 'reply' : 'replies'}?`
+        : 'Delete this comment?';
+    const confirmLabel = reply
+      ? 'Delete reply'
+      : replyCount > 0
+        ? 'Delete thread'
+        : 'Delete comment';
     return (
       <article
         key={comment.id}
-        className={`review-comment${resolved.status !== 'current' ? ' is-outdated' : ''}${
-          editing ? ' is-editing' : ''
-        }`}
+        className={`review-comment ${reply ? 'review-comment-reply' : 'review-comment-root'}${
+          resolved.status !== 'current' ? ' is-outdated' : ''
+        }${editing ? ' is-editing' : ''}`}
         data-review-comment-id={comment.id}
         data-review-comment-status={resolved.status}
+        data-review-comment-kind={reply ? 'reply' : 'root'}
+        data-review-comment-parent={reply && comment.parentId != null ? comment.parentId : undefined}
         data-review-comment-ui
-        aria-label={`Comment by ${comment.author} on ${loc}`}
+        aria-label={
+          reply
+            ? `Reply by ${comment.author} on ${loc}`
+            : `Comment by ${comment.author} on ${loc}`
+        }
       >
         <div className="review-comment-head">
           <span className="review-comment-author">{comment.author}</span>
@@ -1027,6 +1370,16 @@ export function ReviewPanel({
               edited
             </span>
           )}
+          {!reply && thread.resolved && (
+            <span
+              className="review-comment-resolved-badge"
+              data-review-comment-resolved-badge
+              title="This thread is resolved."
+            >
+              <Check size={10} strokeWidth={2.2} aria-hidden="true" />
+              <span>Resolved</span>
+            </span>
+          )}
           {resolved.status !== 'current' && (
             <span
               className="review-comment-outdated"
@@ -1042,15 +1395,58 @@ export function ReviewPanel({
           </span>
         </div>
         {!editing && <div className="review-comment-body">{comment.body}</div>}
-        {!confirming && (
+        {!confirming && !editing && (
           <div className="review-comment-actions">
+            {!reply &&
+              (thread.resolved ? (
+                <button
+                  type="button"
+                  className="review-comment-action review-comment-action-resolve"
+                  data-review-comment-action="reopen"
+                  aria-label={`Reopen thread on ${loc}`}
+                  title="Reopen this thread"
+                  onClick={() => resolveThread(root.id, false)}
+                >
+                  <RotateCcw size={11} strokeWidth={1.9} aria-hidden="true" />
+                  Reopen
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="review-comment-action review-comment-action-resolve"
+                  data-review-comment-action="resolve"
+                  aria-label={`Resolve thread on ${loc}`}
+                  title="Resolve this thread"
+                  onClick={() => resolveThread(root.id, true)}
+                >
+                  <Check size={11} strokeWidth={2.1} aria-hidden="true" />
+                  Resolve
+                </button>
+              ))}
+            <button
+              type="button"
+              className="review-comment-action review-comment-action-reply"
+              data-review-comment-action="reply"
+              aria-label={
+                reply ? `Reply to reply on ${loc}` : `Reply to comment on ${loc}`
+              }
+              title={reply ? 'Reply in this thread' : 'Reply to this comment'}
+              onClick={() => startReplyComment(comment, root)}
+            >
+              <ReplyIcon size={11} strokeWidth={1.9} aria-hidden="true" />
+              Reply
+            </button>
             <button
               type="button"
               className="review-comment-action review-comment-action-quote"
               data-review-comment-action="quote"
-              aria-label={`Send comment on ${loc} to chat`}
+              aria-label={
+                reply
+                  ? `Send reply on ${loc} to chat`
+                  : `Send comment on ${loc} to chat`
+              }
               title="Add this comment to the chat composer as a quote"
-              onClick={() => sendCommentToChat(comment)}
+              onClick={() => sendCommentToChat(comment, reply ? root : null)}
             >
               <QuoteIcon size={11} strokeWidth={1.9} aria-hidden="true" />
               Send to chat
@@ -1059,7 +1455,7 @@ export function ReviewPanel({
               type="button"
               className="review-comment-action"
               data-review-comment-action="edit"
-              aria-label={`Edit comment on ${loc}`}
+              aria-label={reply ? `Edit reply on ${loc}` : `Edit comment on ${loc}`}
               onClick={() => startEditComment(comment, resolved.anchor)}
             >
               Edit
@@ -1068,7 +1464,7 @@ export function ReviewPanel({
               type="button"
               className="review-comment-action review-comment-action-danger"
               data-review-comment-action="delete"
-              aria-label={`Delete comment on ${loc}`}
+              aria-label={reply ? `Delete reply on ${loc}` : `Delete comment on ${loc}`}
               onClick={() => setConfirmDeleteId(comment.id)}
             >
               Delete
@@ -1081,18 +1477,30 @@ export function ReviewPanel({
             data-review-comment-confirm
             data-review-comment-ui
             role="group"
-            aria-label="Confirm delete comment"
+            aria-label={
+              reply
+                ? 'Confirm delete reply'
+                : replyCount > 0
+                  ? 'Confirm delete thread'
+                  : 'Confirm delete comment'
+            }
             onKeyDown={onConfirmKeyDown}
           >
-            <span className="review-comment-confirm-text">Delete this comment?</span>
+            <span className="review-comment-confirm-text">{confirmText}</span>
             <button
               type="button"
               className="button button-danger review-comment-confirm-delete"
               data-review-comment-action="confirm-delete"
-              aria-label={`Delete comment on ${loc} permanently`}
+              aria-label={
+                reply
+                  ? `Delete reply on ${loc} permanently`
+                  : replyCount > 0
+                    ? `Delete thread on ${loc} permanently`
+                    : `Delete comment on ${loc} permanently`
+              }
               onClick={() => confirmDeleteComment(comment.id)}
             >
-              Delete comment
+              {confirmLabel}
             </button>
             <button
               type="button"
@@ -1105,18 +1513,144 @@ export function ReviewPanel({
             </button>
           </div>
         )}
-        {editingDetached && renderComposer()}
+        {editing && renderComposer()}
       </article>
+    );
+  };
+
+  const renderThread = (thread: ReviewThread) => {
+    const rootId = thread.root.comment.id;
+    const rootComment = thread.root.comment;
+    const loc = reviewCommentLineLabel(rootComment);
+    const resolved = thread.resolved;
+    // Resolved threads collapse to a compact summary bar by default; the user
+    // can expand one (`Show thread`) to read the full thread + Reopen/Hide.
+    // Unresolved threads are always expanded.
+    const expanded = !resolved || expandedResolved.has(rootId);
+    const replyCount = thread.replyCount;
+    if (!expanded) {
+      const snippet = reviewThreadSnippet(rootComment.body);
+      return (
+        <div
+          key={rootId}
+          className="review-thread review-thread-resolved is-collapsed"
+          data-review-thread-id={rootId}
+          data-review-thread-resolved="true"
+          data-review-thread-collapsed="true"
+          data-review-thread-comment-count={thread.commentCount}
+          data-review-thread-reply-count={replyCount}
+          data-review-comment-ui
+        >
+          <div
+            className="review-thread-summary"
+            role="group"
+            aria-label={`Resolved thread on ${loc} by ${rootComment.author}`}
+          >
+            <span className="review-thread-resolved-badge">
+              <Check size={11} strokeWidth={2.2} aria-hidden="true" />
+              <span>Resolved</span>
+            </span>
+            <span className="review-thread-summary-author">{rootComment.author}</span>
+            <span className="review-thread-summary-sep" aria-hidden="true">
+              ·
+            </span>
+            <span className="review-thread-summary-snippet" title={snippet}>
+              {snippet}
+            </span>
+            {replyCount > 0 && (
+              <>
+                <span className="review-thread-summary-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span
+                  className="review-thread-summary-replies muted"
+                  data-review-thread-reply-total={replyCount}
+                >
+                  {reviewReplyCountLabel(replyCount)}
+                </span>
+              </>
+            )}
+            <span className="review-thread-summary-actions">
+              <button
+                type="button"
+                className="review-comment-action review-thread-show"
+                data-review-comment-action="show-thread"
+                aria-expanded="false"
+                aria-label={`Show resolved thread on ${loc}`}
+                title="Show the full resolved thread"
+                onClick={() => expandResolvedThread(rootId)}
+              >
+                Show thread
+              </button>
+              <button
+                type="button"
+                className="review-comment-action"
+                data-review-comment-action="reopen"
+                aria-label={`Reopen thread on ${loc}`}
+                title="Reopen this thread"
+                onClick={() => resolveThread(rootId, false)}
+              >
+                <RotateCcw size={11} strokeWidth={1.9} aria-hidden="true" />
+                Reopen
+              </button>
+            </span>
+          </div>
+        </div>
+      );
+    }
+    const threadComposer =
+      composer !== null && composer.mode === 'reply' && composer.parentId === rootId;
+    return (
+      <div
+        key={rootId}
+        className={`review-thread${resolved ? ' is-resolved' : ''}`}
+        data-review-thread-id={rootId}
+        data-review-thread-resolved={resolved ? 'true' : 'false'}
+        data-review-thread-collapsed="false"
+        data-review-thread-comment-count={thread.commentCount}
+        data-review-thread-reply-count={replyCount}
+        data-review-comment-ui
+      >
+        {resolved && (
+          <div className="review-thread-resolved-strip">
+            <span className="review-thread-resolved-badge">
+              <Check size={11} strokeWidth={2.2} aria-hidden="true" />
+              <span>Resolved</span>
+            </span>
+            <button
+              type="button"
+              className="review-comment-action"
+              data-review-comment-action="hide-thread"
+              aria-expanded="true"
+              aria-label={`Hide resolved thread on ${loc}`}
+              title="Collapse this resolved thread"
+              onClick={() => collapseResolvedThread(rootId)}
+            >
+              Hide thread
+            </button>
+          </div>
+        )}
+        {renderCommentCard(thread, thread.root)}
+        {thread.replies.length > 0 && (
+          <div className="review-thread-replies" data-review-thread-replies>
+            {thread.replies.map((reply) => renderCommentCard(thread, reply))}
+          </div>
+        )}
+        {threadComposer && renderComposer()}
+      </div>
     );
   };
 
   const renderCommentSlot = (
     anchor: ReviewAnchorLine,
-    lineComments: readonly ResolvedReviewComment[],
+    lineThreads: readonly ReviewThread[],
   ) => (
     <>
-      {lineComments.map((resolved) => renderCommentCard(resolved))}
-      {composer !== null && composer.anchor !== null && composer.anchor.key === anchor.key
+      {lineThreads.map((thread) => renderThread(thread))}
+      {composer !== null &&
+      composer.mode === 'new' &&
+      composer.anchor !== null &&
+      composer.anchor.key === anchor.key
         ? renderComposer()
         : null}
     </>
@@ -1135,6 +1669,7 @@ export function ReviewPanel({
       data-dock-panel="review"
       data-review-expanded={expanded ? 'true' : 'false'}
       data-review-comments-shown={showComments ? 'true' : 'false'}
+      data-review-show-resolved={showResolved ? 'true' : 'false'}
       onKeyDown={onPanelKeyDown}
     >
         <div
@@ -1217,9 +1752,19 @@ export function ReviewPanel({
                 aria-pressed={showComments}
                 title={`${showComments ? 'Hide' : 'Show'} inline comments · ${reviewCommentCountLabel(
                   workspaceCommentCount,
-                )} saved for this workspace`}
+                )}${
+                  workspaceCounts.threads > 0
+                    ? ` · ${workspaceCounts.openThreads} open / ${workspaceCounts.resolvedThreads} resolved threads`
+                    : ''
+                } saved for this workspace`}
                 data-testid="review-comments-toggle"
                 data-review-comment-total={workspaceCommentCount}
+                data-review-comment-open={workspaceCounts.openComments}
+                data-review-comment-resolved={workspaceCounts.resolvedComments}
+                data-review-thread-total={workspaceCounts.threads}
+                data-review-thread-open={workspaceCounts.openThreads}
+                data-review-thread-resolved={workspaceCounts.resolvedThreads}
+                data-review-reply-total={workspaceCounts.replies}
                 onClick={toggleComments}
               >
                 <MessageSquare size={14} strokeWidth={1.9} aria-hidden="true" />
@@ -1319,6 +1864,70 @@ export function ReviewPanel({
             </div>
           </div>
         </div>
+
+        {workspaceCommentCount > 0 && (
+          <div
+            className="review-comments-bar"
+            data-testid="review-comments-bar"
+            data-review-comments-bar
+            data-review-bar-total={workspaceCommentCount}
+            data-review-bar-open={workspaceCounts.openThreads}
+            data-review-bar-resolved={workspaceCounts.resolvedThreads}
+            role="group"
+            aria-label="Review comment threads"
+          >
+            <span className="review-comments-bar-counts" data-review-comments-bar-counts>
+              <MessageSquare size={11} aria-hidden="true" />
+              <span>
+                {reviewCommentCountLabel(workspaceCommentCount)}
+                {workspaceCounts.replies > 0
+                  ? ` · ${reviewReplyCountLabel(workspaceCounts.replies)}`
+                  : ''}
+                {' · '}
+                <span
+                  className="review-comments-bar-open"
+                  data-review-bar-open-label
+                  title={`${workspaceCounts.openThreads} open ${reviewThreadCountLabel(
+                    workspaceCounts.openThreads,
+                  )} · ${reviewCommentCountLabel(
+                    workspaceCounts.openComments,
+                  )} in open threads`}
+                >
+                  Open ({workspaceCounts.openThreads})
+                </span>
+                {' · '}
+                <span
+                  className="review-comments-bar-resolved"
+                  data-review-bar-resolved-label
+                  title={`${workspaceCounts.resolvedThreads} resolved ${reviewThreadCountLabel(
+                    workspaceCounts.resolvedThreads,
+                  )} · ${reviewCommentCountLabel(
+                    workspaceCounts.resolvedComments,
+                  )}`}
+                >
+                  Resolved ({workspaceCounts.resolvedThreads})
+                </span>
+              </span>
+            </span>
+            <button
+              type="button"
+              className={`review-resolved-toggle${showResolved ? ' is-active' : ''}`}
+              data-testid="review-show-resolved"
+              data-review-show-resolved={showResolved ? 'true' : 'false'}
+              aria-pressed={showResolved}
+              aria-label="Show resolved threads"
+              title={
+                showResolved
+                  ? 'Hide resolved threads (their bars and gutter markers)'
+                  : 'Show resolved threads in the diff'
+              }
+              onClick={toggleShowResolved}
+            >
+              <CheckCheck size={12} strokeWidth={1.9} aria-hidden="true" />
+              <span>Show resolved</span>
+            </button>
+          </div>
+        )}
 
         {storageWarning && (
           <div className="review-storage-warning" role="alert" data-review-storage-warning>
@@ -1609,16 +2218,16 @@ export function ReviewPanel({
                           path={selected.path}
                           oldPath={selected.old_path ?? null}
                           diff={selected.diff}
-                          comments={resolvedComments}
+                          threads={visibleThreads}
                           showComments={showComments}
-                          activeAnchorKey={composer?.anchor?.key ?? null}
+                          activeAnchorKey={composerAnchorKey}
                           onCommentClick={openComposerForLine}
                           renderCommentSlot={renderCommentSlot}
                         />
                       </div>
                     </>
                   )}
-                  {showComments && detachedComments.length > 0 && (
+                  {showComments && detachedThreads.length > 0 && (
                     <section
                       className="review-comments-detached"
                       data-review-comments-detached
@@ -1628,15 +2237,15 @@ export function ReviewPanel({
                       <div className="review-comments-detached-head">
                         <AlertTriangle size={12} aria-hidden="true" />
                         <span>
-                          {detachedComments.length === 1
+                          {detachedCommentCount === 1
                             ? '1 comment isn’t on a line in this diff'
-                            : `${detachedComments.length} comments aren’t on a line in this diff`}
+                            : `${detachedCommentCount} comments aren’t on a line in this diff`}
                         </span>
                         <span className="muted">
                           Kept locally — they reappear when the line does.
                         </span>
                       </div>
-                      {detachedComments.map((resolved) => renderCommentCard(resolved))}
+                      {detachedThreads.map((thread) => renderThread(thread))}
                     </section>
                   )}
                 </>

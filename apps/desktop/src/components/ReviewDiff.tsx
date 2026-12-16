@@ -8,6 +8,13 @@
 //   - a comment count marker on lines with comments;
 //   - a slot below each line for inline comment threads/composers.
 //
+// T97: the slot now renders whole threads (root + replies) instead of a flat
+// card list. The gutter marker counts every visible comment in the line's
+// threads (root + replies); when every visible thread on the line is resolved
+// it becomes a muted check instead of the warm comment icon (the count stays).
+// `ReviewPanel` passes only the threads that pass the "Show resolved" filter,
+// so hiding resolved threads also hides their markers and count contribution.
+//
 // T92 adds lazy, theme-aware Shiki syntax highlighting:
 //   - the parsed diff stays the source of truth for text, anchors and copy;
 //     tokens are data rendered as React text spans, never HTML;
@@ -26,16 +33,16 @@
 // number (context is anchored to the new side — there is one marker per row).
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
-import { MessageSquare, MessageSquarePlus } from 'lucide-react';
+import { Check, MessageSquare, MessageSquarePlus } from 'lucide-react';
 import { parseUnifiedDiff } from '../lib/diff';
 import { ensureHighlighter, isHighlighterReady } from '../lib/highlight';
 import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
 import {
   anchorForDiffLine,
-  groupCommentsByAnchor,
+  groupThreadsByAnchor,
   reviewCommentCountLabel,
-  type ResolvedReviewComment,
   type ReviewAnchorLine,
+  type ReviewThread,
 } from '../lib/reviewComments';
 import {
   buildReviewHighlight,
@@ -94,8 +101,11 @@ export interface ReviewDiffProps {
   oldPath?: string | null;
   /** Unified diff text for the selected file. */
   diff: string;
-  /** Comments resolved against this file's current anchors (detached excluded). */
-  comments: readonly ResolvedReviewComment[];
+  /**
+   * T97: resolved threads against this file's current anchors (detached
+   * excluded), already filtered by the "Show resolved" toggle.
+   */
+  threads: readonly ReviewThread[];
   /** Whether inline threads/composers render; gutter markers stay visible. */
   showComments: boolean;
   /** Anchor key whose composer is open (for active styling), or null. */
@@ -105,7 +115,7 @@ export interface ReviewDiffProps {
   /** Render the thread and/or composer under a commented or active line. */
   renderCommentSlot?: (
     anchor: ReviewAnchorLine,
-    comments: readonly ResolvedReviewComment[],
+    threads: readonly ReviewThread[],
   ) => ReactNode;
 }
 
@@ -113,14 +123,14 @@ export function ReviewDiff({
   path,
   oldPath = null,
   diff,
-  comments,
+  threads,
   showComments,
   activeAnchorKey = null,
   onCommentClick,
   renderCommentSlot,
 }: ReviewDiffProps) {
   const files = useMemo(() => parseUnifiedDiff(diff), [diff]);
-  const grouped = useMemo(() => groupCommentsByAnchor(comments), [comments]);
+  const grouped = useMemo(() => groupThreadsByAnchor(threads), [threads]);
 
   // T92: lazy highlighter readiness + appearance ticks. Highlighting only
   // starts once a render has a diff there is something to highlight; unknown
@@ -204,12 +214,19 @@ export function ReviewDiff({
                     oldPath,
                     hunkKey: hunk.header,
                   });
-                  const lineComments = grouped.get(anchor.key) ?? [];
-                  const count = lineComments.length;
+                  const lineThreads = grouped.get(anchor.key) ?? [];
+                  const count = lineThreads.reduce(
+                    (total, thread) => total + thread.commentCount,
+                    0,
+                  );
                   const hasComments = count > 0;
+                  const allResolved =
+                    hasComments && lineThreads.every((thread) => thread.resolved);
+                  const openThreads = lineThreads.filter((thread) => !thread.resolved).length;
                   const active = activeAnchorKey === anchor.key;
                   const sideSuffix = anchor.side === 'old' ? ' (old)' : '';
                   const label = `Comment on line ${anchor.line}${sideSuffix}`;
+                  const countLabel = reviewCommentCountLabel(count);
                   const showSlot = active || (showComments && hasComments);
                   // T92: accessible code-row label (kind + line number); the
                   // code text itself stays the visible/selectable `.diff-text`.
@@ -238,7 +255,9 @@ export function ReviewDiff({
                       <div
                         className={`diff-line diff-line-${line.kind}${
                           hasComments ? ' has-review-comments' : ''
-                        }${active ? ' is-comment-target' : ''}`}
+                        }${allResolved ? ' has-resolved-comments' : ''}${
+                          active ? ' is-comment-target' : ''
+                        }`}
                         role="group"
                         aria-label={rowLabel}
                         data-review-anchor={anchor.key}
@@ -249,21 +268,30 @@ export function ReviewDiff({
                           type="button"
                           className={`review-line-comment-button${
                             hasComments ? ' has-comments' : ''
-                          }${active ? ' is-active' : ''}`}
+                          }${allResolved ? ' is-resolved' : ''}${
+                            active ? ' is-active' : ''
+                          }`}
                           data-review-comment-button={anchor.key}
+                          data-review-comment-resolved={allResolved ? 'true' : 'false'}
                           aria-label={
                             hasComments
-                              ? `${label} — ${reviewCommentCountLabel(count)}`
+                              ? allResolved
+                                ? `${label} — ${countLabel}, resolved`
+                                : `${label} — ${countLabel}`
                               : label
                           }
                           title={
                             hasComments
-                              ? `${reviewCommentCountLabel(count)} on this line — add another`
+                              ? allResolved
+                                ? `${countLabel} on this line · all resolved — add another`
+                                : `${countLabel} on this line · ${openThreads} open — add another`
                               : `Add a comment on line ${anchor.line}`
                           }
                           onClick={() => onCommentClick(anchor)}
                         >
-                          {hasComments ? (
+                          {allResolved ? (
+                            <Check size={11} strokeWidth={2.2} aria-hidden="true" />
+                          ) : hasComments ? (
                             <MessageSquare size={10} strokeWidth={2} aria-hidden="true" />
                           ) : (
                             <MessageSquarePlus size={11} strokeWidth={1.9} aria-hidden="true" />
@@ -272,6 +300,7 @@ export function ReviewDiff({
                             <span
                               className="review-line-comment-count tabular"
                               data-review-comment-count={count}
+                              data-review-comment-open={openThreads}
                               aria-hidden="true"
                             >
                               {count}
@@ -303,7 +332,7 @@ export function ReviewDiff({
                           data-review-comment-thread={anchor.key}
                           data-review-comment-ui
                         >
-                          {renderCommentSlot?.(anchor, lineComments)}
+                          {renderCommentSlot?.(anchor, lineThreads)}
                         </div>
                       )}
                     </Fragment>
