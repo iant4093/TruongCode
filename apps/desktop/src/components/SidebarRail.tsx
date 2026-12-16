@@ -3,12 +3,14 @@
 import { Home, Menu, Plus, Search, Settings as SettingsIcon } from 'lucide-react';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
 import { isTauri } from '../lib/tauri';
-import type { AppView } from '../lib/view';
+import type { AppView, ShortcutAria, ShortcutHints } from '../lib/view';
 import type { ShellPhase } from './Sidebar';
 
 const nativeMacTitlebar = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
 
 export function SidebarRail({
+  hints,
+  ariaShortcuts,
   view,
   phase,
   locked,
@@ -18,6 +20,10 @@ export function SidebarRail({
   onOpenSettings,
   onShowSidebar,
 }: {
+  /** T50: effective shortcut hints (follows user rebinds). */
+  hints?: ShortcutHints;
+  /** T50: effective `aria-keyshortcuts` per editable action (unbound omitted). */
+  ariaShortcuts?: ShortcutAria;
   view: AppView;
   phase: ShellPhase;
   locked: boolean;
@@ -50,7 +56,8 @@ export function SidebarRail({
           className={`sidebar-rail-button${view === 'home' ? ' is-active' : ''}`}
           aria-label="Home"
           aria-current={view === 'home' ? 'page' : undefined}
-          title="Home (⌘B)"
+          aria-keyshortcuts={ariaShortcuts?.toggleHome}
+          title={hints && hints.home ? `Home (${hints.home})` : 'Home'}
           disabled={disabled}
           onClick={onOpenHome}
         >
@@ -61,7 +68,8 @@ export function SidebarRail({
           className={`sidebar-rail-button${view === 'search' ? ' is-active' : ''}`}
           aria-label="Search sessions"
           aria-current={view === 'search' ? 'page' : undefined}
-          title="Search sessions (⇧⌘F)"
+          aria-keyshortcuts={ariaShortcuts?.searchSessions}
+          title={hints && hints.search ? `Search sessions (${hints.search})` : 'Search sessions'}
           disabled={disabled}
           onClick={onOpenSearch}
         >
@@ -71,7 +79,8 @@ export function SidebarRail({
           type="button"
           className="sidebar-rail-button"
           aria-label="New session"
-          title="New tab (⌘T)"
+          aria-keyshortcuts={ariaShortcuts?.newSession}
+          title={hints && hints.newSession ? `New tab (${hints.newSession})` : 'New tab'}
           disabled={disabled}
           onClick={onNewSession}
         >
@@ -82,7 +91,8 @@ export function SidebarRail({
           className={`sidebar-rail-button${view === 'settings' ? ' is-active' : ''}`}
           aria-label="Settings"
           aria-current={view === 'settings' ? 'page' : undefined}
-          title="Settings (⌘,)"
+          aria-keyshortcuts={ariaShortcuts?.openSettings}
+          title={hints && hints.settings ? `Settings (${hints.settings})` : 'Settings'}
           disabled={disabled}
           onClick={onOpenSettings}
         >
@@ -94,7 +104,8 @@ export function SidebarRail({
         type="button"
         className="sidebar-rail-button"
         aria-label="Show sidebar"
-        title="Show sidebar (⇧⌘B)"
+        aria-keyshortcuts={ariaShortcuts?.toggleSidebar}
+        title={hints && hints.toggleSidebar ? `Show sidebar (${hints.toggleSidebar})` : 'Show sidebar'}
         disabled={disabled}
         onClick={onShowSidebar}
       >

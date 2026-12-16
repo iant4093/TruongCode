@@ -35,6 +35,7 @@ import {
   shortcutTitle,
   workspaceBasename,
   type AppView,
+  type ShortcutAria,
   type ShortcutHints,
 } from '../lib/view';
 import { isTauri } from '../lib/tauri';
@@ -52,6 +53,7 @@ const DEFAULT_HINTS = shortcutHints(isMacPlatform);
 
 function SidebarImpl({
   hints = DEFAULT_HINTS,
+  ariaShortcuts,
   view,
   phase,
   sessions,
@@ -84,6 +86,8 @@ function SidebarImpl({
 }: {
   /** Effective shortcut hints (follows user rebinds); defaults when omitted. */
   hints?: ShortcutHints;
+  /** T50: effective `aria-keyshortcuts` per editable action (unbound omitted). */
+  ariaShortcuts?: ShortcutAria;
   view: AppView;
   phase: ShellPhase;
   sessions: readonly SessionDto[];
@@ -169,7 +173,7 @@ function SidebarImpl({
             type="button"
             className={`nav-item sidebar-nav-item${view === 'home' ? ' is-active' : ''}`}
             aria-current={view === 'home' ? 'page' : undefined}
-            aria-keyshortcuts="Meta+B Control+B"
+            aria-keyshortcuts={ariaShortcuts?.toggleHome}
             disabled={!ready || locked}
             title={shortcutTitle('Home', hints.home)}
             onClick={onOpenHome}
@@ -182,9 +186,9 @@ function SidebarImpl({
             type="button"
             className={`nav-item sidebar-nav-item${view === 'search' ? ' is-active' : ''}`}
             aria-current={view === 'search' ? 'page' : undefined}
-            aria-keyshortcuts="Meta+Shift+F Control+Shift+F"
+            aria-keyshortcuts={ariaShortcuts?.searchSessions}
             disabled={!ready || locked}
-            title="Search sessions"
+            title={shortcutTitle('Search sessions', hints.search)}
             onClick={onOpenSearch}
           >
             <Search size={16} strokeWidth={1.7} aria-hidden="true" />
@@ -193,7 +197,7 @@ function SidebarImpl({
           <button
             type="button"
             className="nav-item sidebar-nav-item new-session-item"
-            aria-keyshortcuts="Meta+T Meta+N Control+T Control+N"
+            aria-keyshortcuts={ariaShortcuts?.newSession}
             onClick={onNewSession}
             disabled={!ready || pending || locked}
             title={shortcutTitle(
@@ -230,7 +234,7 @@ function SidebarImpl({
                   type="button"
                   className="sidebar-tabs-action"
                   aria-label="Reopen closed tab"
-                  title="Reopen closed tab (⇧⌘T)"
+                  title={shortcutTitle('Reopen closed tab', hints.reopenClosedTab)}
                   disabled={!canReopenTab || pending || locked}
                   onClick={onReopenTab}
                 >
@@ -289,7 +293,7 @@ function SidebarImpl({
                     type="button"
                     className="sidebar-tab-close"
                     aria-label={`Close ${tab.title}`}
-                    title="Close tab (⌘W)"
+                    title={shortcutTitle('Close tab', hints.closeTab)}
                     disabled={locked}
                     onClick={() => onCloseTab(tab.id)}
                   >
@@ -457,14 +461,15 @@ function SidebarImpl({
           }`}
           aria-label="Settings"
           aria-current={view === 'settings' ? 'page' : undefined}
-          title={`Settings (${hints.settings})`}
+          aria-keyshortcuts={ariaShortcuts?.openSettings}
+          title={shortcutTitle('Settings', hints.settings)}
           disabled={phase === 'loading' || locked || !onOpenSettings}
           onClick={onOpenSettings}
           data-settings-footer
         >
           <SettingsIcon size={15} strokeWidth={1.7} aria-hidden="true" />
           <span>Settings</span>
-          <span className="nav-item-aside">{hints.settings}</span>
+          {hints.settings.length > 0 && <span className="nav-item-aside">{hints.settings}</span>}
         </button>
       </div>
     </aside>

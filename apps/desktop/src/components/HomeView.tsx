@@ -13,6 +13,7 @@ import { sameProjectPath } from '../lib/projects';
 import { excludeArchived, excludeHidden } from '../lib/sessionState';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
+import type { ShortcutAria } from '../lib/view';
 import { SessionResultRow } from './SessionResultRow';
 import { Spinner } from './ui';
 
@@ -27,6 +28,7 @@ export function HomeView({
   pendingSessionId,
   projectDisabled,
   newSessionShortcut,
+  ariaShortcuts,
   onCreateSession,
   onOpenProject,
   onOpenFolder,
@@ -49,6 +51,8 @@ export function HomeView({
   pendingSessionId: string | null;
   projectDisabled: boolean;
   newSessionShortcut: string;
+  /** T50: effective `aria-keyshortcuts` per editable action (unbound omitted). */
+  ariaShortcuts?: ShortcutAria;
   /** Kept for shell compatibility; the search field no longer shows a kbd hint. */
   searchShortcut?: string;
   onCreateSession: () => void;
@@ -237,6 +241,7 @@ export function HomeView({
                   className="home-new"
                   onClick={onCreateSession}
                   disabled={projectDisabled}
+                  aria-keyshortcuts={ariaShortcuts?.newSession}
                   title={newSessionShortcut ? `New session (${newSessionShortcut})` : 'New session'}
                 >
                   <Plus size={14} aria-hidden="true" />

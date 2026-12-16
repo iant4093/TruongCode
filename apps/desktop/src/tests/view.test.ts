@@ -11,6 +11,7 @@ import {
   sessionMeta,
   toolStatusLabel,
   toolStatusTone,
+  shortcutAria,
   shortcutHints,
   shortcutTitle,
   viewTitle,
@@ -214,6 +215,9 @@ describe('shortcutHints', () => {
       files: '⌘\\',
       review: '⌥⌘B',
       browser: '⇧⌘E',
+      closeTab: '⌘W',
+      reopenClosedTab: '⇧⌘T',
+      toggleSidebar: '⇧⌘B',
     });
     expect(shortcutHints(false)).toEqual({
       home: 'Ctrl+B',
@@ -238,6 +242,9 @@ describe('shortcutHints', () => {
       files: 'Ctrl+\\',
       review: 'Ctrl+Shift+R',
       browser: 'Ctrl+Shift+E',
+      closeTab: 'Ctrl+W',
+      reopenClosedTab: 'Ctrl+Shift+T',
+      toggleSidebar: 'Ctrl+Shift+B',
     });
   });
 });
@@ -276,6 +283,62 @@ describe('shortcutHints with edits (T39)', () => {
     expect(shortcutTitle('Home', '⌘B')).toBe('Home (⌘B)');
     expect(shortcutTitle('Home', '')).toBe('Home');
     expect(shortcutTitle('Show files', '  ')).toBe('Show files');
+  });
+});
+
+describe('shortcutAria (T50)', () => {
+  it('lists every effective chord in ARIA tokens and omits unbound actions', () => {
+    const mac = shortcutAria(true);
+    expect(mac.toggleHome).toBe('Meta+B');
+    expect(mac.searchSessions).toBe('Meta+Shift+F');
+    expect(mac.newSession).toBe('Meta+T Meta+N');
+    expect(mac.openProject).toBe('Meta+O Meta+Shift+O');
+    expect(mac.pickModel).toBe("Meta+K Meta+'");
+    expect(mac.toggleReview).toBe('Meta+Alt+B Meta+Shift+R');
+    expect(mac.toggleTerminal).toBe('Meta+J');
+    expect(mac.closeTab).toBe('Meta+W');
+    expect(mac.reopenClosedTab).toBe('Meta+Shift+T');
+    expect(mac.toggleSidebar).toBe('Meta+Shift+B');
+    expect(mac.openSettings).toBe('Meta+,');
+    expect(mac.renameSession).toBe('Control+R');
+    expect(mac.previousSession).toBe('Alt+ArrowUp');
+
+    const win = shortcutAria(false);
+    expect(win.toggleHome).toBe('Control+B');
+    expect(win.newSession).toBe('Control+T Control+N');
+    expect(win.pickModel).toBe("Control+K Control+'");
+    expect(win.toggleReview).toBe('Control+Shift+R');
+    expect(win.toggleTerminal).toBe('Control+J');
+    expect(win.renameSession).toBe('Control+R');
+    expect(win.previousSession).toBe('Alt+ArrowUp');
+  });
+
+  it('follows overrides (including four chords), drops unbound entries and falls back on invalid data', () => {
+    const custom = shortcutAria(true, {
+      toggleHome: [],
+      newSession: ['Mod+T', 'Mod+N', 'Mod+Alt+N', 'Mod+Alt+M'],
+      toggleReview: ['Mod+Shift+R'],
+      commandPalette: ['Mod+B'],
+      pickModel: ['Mod+Alt+K'],
+    });
+    expect(custom.toggleHome).toBeUndefined();
+    expect('toggleHome' in custom).toBe(false);
+    expect(custom.newSession).toBe('Meta+T Meta+N Meta+Alt+N Meta+Alt+M');
+    expect(custom.toggleReview).toBe('Meta+Shift+R');
+    // Home is unbound in this map, so its old ⌘B chord is free for the palette.
+    expect(custom.commandPalette).toBe('Meta+B');
+    expect(custom.pickModel).toBe('Meta+Alt+K');
+    // Untouched actions keep their default tokens.
+    expect(custom.toggleTerminal).toBe('Meta+J');
+    // The same palette override without unbinding Home conflicts and falls
+    // back to the default token.
+    expect(shortcutAria(true, { commandPalette: ['Mod+B'] }).commandPalette).toBe(
+      'Meta+Shift+P',
+    );
+
+    const win = shortcutAria(false, { toggleHome: [], toggleTerminal: ['Mod+Alt+J'] });
+    expect(win.toggleHome).toBeUndefined();
+    expect(win.toggleTerminal).toBe('Control+Alt+J');
   });
 });
 

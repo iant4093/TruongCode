@@ -323,7 +323,7 @@ export function ReviewPanel({
               type="button"
               className="icon-button review-action"
               aria-label="Close review"
-              title={`Close review (${shortcut})`}
+              title={shortcut ? `Close review (${shortcut})` : 'Close review'}
               onClick={onClose}
             >
               <X size={15} aria-hidden="true" />

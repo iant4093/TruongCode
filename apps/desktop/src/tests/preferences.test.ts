@@ -213,7 +213,14 @@ describe('keymap override validation + persistence (T39)', () => {
           toggleFiles: 'Mod+Alt+G',
           notAnAction: ['Mod+Alt+X'],
           quickOpen: ['Mod+Q'],
-          searchSessions: ['Mod+Alt+S', 'Mod+Alt+Shift+S', 'Mod+Alt+O'],
+          // T50: five chords is over the four-chord limit (four would be valid).
+          searchSessions: [
+            'Mod+Alt+S',
+            'Mod+Alt+Shift+S',
+            'Mod+Alt+O',
+            'Mod+Alt+I',
+            'Mod+Alt+U',
+          ],
           findInSession: ['p'],
           closeTab: ['Mod+O'], // conflicts with Open project's default → ignored
           reopenClosedTab: ['Mod+Alt+S', 'Mod+Alt+S'], // duplicate within action
@@ -234,13 +241,28 @@ describe('keymap override validation + persistence (T39)', () => {
       keymapOverrides: {
         commandPalette: ['Mod+Alt+P'],
         toggleHome: [],
-        newSession: ['Mod+Alt+N'],
+        // T50: full four-chord action survives save/load round-trips.
+        newSession: ['Mod+T', 'Mod+Alt+N', 'Mod+Alt+M', 'Mod+Alt+K'],
       },
     };
     expect(savePreferences(prefs, storage)).toBe(true);
     // The platform is explicit here so the round-trip is deterministic on any host.
     expect(loadPreferences(storage, true)).toEqual(prefs);
     expect(loadPreferences(storage, false).keymapOverrides.commandPalette).toEqual(['Mod+Alt+P']);
+    // A persisted five-chord action is corrupt: the override is dropped and
+    // the action falls back to its platform defaults (other overrides survive).
+    const overLimit = memoryStorage({
+      [PREFS_STORAGE_KEY]: JSON.stringify({
+        keymapOverrides: {
+          newSession: ['Mod+Alt+N', 'Mod+Alt+M', 'Mod+Alt+K', 'Mod+Alt+J', 'Mod+Alt+U'],
+          commandPalette: ['Mod+Alt+P'],
+        },
+      }),
+    });
+    expect(loadPreferences(overLimit, true).keymapOverrides).toEqual({
+      commandPalette: ['Mod+Alt+P'],
+    });
+    expect(loadPreferences(overLimit, true).keymapOverrides.newSession).toBeUndefined();
     // Corrupt override field falls back to defaults without losing other prefs.
     const corrupt = memoryStorage({
       [PREFS_STORAGE_KEY]: JSON.stringify({ zoom: 110, keymapOverrides: [{ nope: true }] }),

@@ -9,6 +9,9 @@ import {
   MAX_CHORDS_PER_ACTION,
   actionIsCustomized,
   applyKeymapChord,
+  ariaKeyshortcuts,
+  ariaKeyshortcutsForAction,
+  ariaKeyshortcutsForChord,
   canonicalChord,
   checkKeymapChord,
   chordFromEvent,
@@ -27,6 +30,7 @@ import {
   matchesFixedReloadSwallow,
   matchesFixedStopTurn,
   parseChord,
+  removeKeymapChord,
   resetKeymapAction,
   resolveKeymapAction,
   setKeymapActionChord,
@@ -167,8 +171,11 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
 };
 
 describe('action registry', () => {
-  it('covers the real everyday actions, in groups, with unique ids and ≤2 canonical defaults', () => {
+  it('covers the real everyday actions, in groups, with unique ids and unchanged ≤2 canonical defaults', () => {
     expect(new Set(ACTION_IDS).size).toBe(ACTION_IDS.length);
+    // T50: the editable ceiling is four chords per action, but the shipped
+    // defaults are unchanged and still use at most two chords.
+    expect(MAX_CHORDS_PER_ACTION).toBe(4);
     // at least the core everyday set from the task card is editable
     for (const id of [
       'commandPalette',
@@ -214,6 +221,7 @@ describe('action registry', () => {
       for (const isMac of [true, false]) {
         const defaults = action.defaults[isMac ? 'mac' : 'other'];
         expect(defaults.length, `${action.id}/${isMac}`).toBeGreaterThanOrEqual(1);
+        expect(defaults.length, `${action.id}/${isMac}`).toBeLessThanOrEqual(2);
         expect(defaults.length, `${action.id}/${isMac}`).toBeLessThanOrEqual(MAX_CHORDS_PER_ACTION);
         for (const raw of defaults) {
           expect(validateChordForBinding(raw, isMac), `${action.id} ${raw}`).toBeNull();
@@ -531,11 +539,39 @@ describe('conflict detection and editing helpers', () => {
     expect(esc?.kind).toBe('reserved');
   });
 
-  it('enforces the two-chord limit and respects freed/unbound chords', () => {
-    const full = checkKeymapChord('Mod+Alt+N', 'newSession', null, {}, true);
+  it('enforces the four-chord limit and respects freed/unbound chords', () => {
+    // newSession ships with two defaults; a third and fourth are allowed.
+    expect(checkKeymapChord('Mod+Alt+N', 'newSession', null, {}, true)).toBeNull();
+    const three = applyKeymapChord({}, 'newSession', 'Mod+Alt+N', null, true);
+    expect(three.ok).toBe(true);
+    if (!three.ok) return;
+    expect(three.overrides.newSession).toEqual(['Mod+T', 'Mod+N', 'Mod+Alt+N']);
+    const four = applyKeymapChord(three.overrides, 'newSession', 'Mod+Alt+M', null, true);
+    expect(four.ok).toBe(true);
+    if (!four.ok) return;
+    expect(four.overrides.newSession).toEqual(['Mod+T', 'Mod+N', 'Mod+Alt+N', 'Mod+Alt+M']);
+    // The fifth chord is refused with the limit issue naming the action.
+    const full = checkKeymapChord('Mod+Alt+O', 'newSession', null, four.overrides, true);
     expect(full?.kind).toBe('limit');
     expect(full?.message).toContain('New session');
-    expect(checkKeymapChord('Mod+Alt+N', 'newSession', 1, {}, true)).toBeNull();
+    expect(full?.message).toContain('4');
+    const fifth = applyKeymapChord(four.overrides, 'newSession', 'Mod+Alt+O', null, true);
+    expect(fifth.ok).toBe(false);
+    if (!fifth.ok) expect(fifth.issue.kind).toBe('limit');
+    // Replacing any existing slot is still allowed at the limit.
+    expect(checkKeymapChord('Mod+Alt+O', 'newSession', 1, four.overrides, true)).toBeNull();
+    expect(checkKeymapChord('Mod+Alt+O', 'newSession', 3, four.overrides, true)).toBeNull();
+    // A valid 4-chord override is accepted by the effective keymap.
+    const map = effectiveKeymap(four.overrides, true);
+    expect(map.bindings.newSession).toEqual([
+      'Mod+T',
+      'Mod+N',
+      'Mod+Alt+N',
+      'Mod+Alt+M',
+    ]);
+    for (const chord of map.bindings.newSession) {
+      expect(resolveKeymapAction(eventFor(chord, true), map, true)).toBe('newSession');
+    }
 
     // After unbinding Home, its old ⌘B chord is free for the palette.
     expect(checkKeymapChord('Mod+B', 'commandPalette', 0, { toggleHome: [] }, true)).toBeNull();
@@ -548,14 +584,14 @@ describe('conflict detection and editing helpers', () => {
     expect(applyKeymapChord({}, 'commandPalette', 'Mod+B', 0, true).ok).toBe(false);
   });
 
-  it('applies replace/add edits, drops no-op overrides and resets per action', () => {
+  it('applies replace/add edits up to four chords, drops no-op overrides and resets per action', () => {
     // Replace the first (only) palette chord.
     const replaced = applyKeymapChord({}, 'commandPalette', 'Mod+Alt+P', 0, true);
     expect(replaced).toEqual({
       ok: true,
       overrides: { commandPalette: ['Mod+Alt+P'] },
     });
-    // Add a second chord (up to 2).
+    // Add a second, third and fourth chord (up to 4).
     const added = applyKeymapChord({}, 'commandPalette', 'Mod+Alt+P', null, true);
     expect(added).toEqual({
       ok: true,
@@ -563,8 +599,38 @@ describe('conflict detection and editing helpers', () => {
     });
     if (added.ok) {
       const third = applyKeymapChord(added.overrides, 'commandPalette', 'Mod+Alt+O', null, true);
-      expect(third.ok).toBe(false);
-      if (!third.ok) expect(third.issue.kind).toBe('limit');
+      expect(third).toEqual({
+        ok: true,
+        overrides: { commandPalette: ['Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+O'] },
+      });
+      if (third.ok) {
+        const fourth = applyKeymapChord(
+          third.overrides,
+          'commandPalette',
+          'Mod+Alt+I',
+          null,
+          true,
+        );
+        expect(fourth).toEqual({
+          ok: true,
+          overrides: {
+            commandPalette: ['Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+O', 'Mod+Alt+I'],
+          },
+        });
+        if (fourth.ok) {
+          const fifth = applyKeymapChord(
+            fourth.overrides,
+            'commandPalette',
+            'Mod+Alt+U',
+            null,
+            true,
+          );
+          expect(fifth.ok).toBe(false);
+          if (!fifth.ok) expect(fifth.issue.kind).toBe('limit');
+          // The rejected fifth write never mutated the four-chord map.
+          expect(fourth.overrides.commandPalette).toHaveLength(4);
+        }
+      }
     }
     // Recording the default back removes the override entirely.
     const back = applyKeymapChord(
@@ -723,7 +789,7 @@ describe('effective keymap: overrides, defaults and corruption fallback', () => 
       ['Mod+Q'],
       ['Ctrl+G'],
       ['Mod+Shift+P', 'Mod+Shift+P'],
-      ['Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+O'],
+      ['Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+O', 'Mod+Alt+I', 'Mod+Alt+U'],
       'Mod+Alt+P',
       [42],
       [['Mod+Alt+P']],
@@ -824,6 +890,231 @@ describe('effective keymap: overrides, defaults and corruption fallback', () => 
     const replaced = effectiveKeymap({ commandPalette: ['Mod+Alt+P'] }, true);
     expect(resolveKeymapAction(eventFor('Mod+Shift+P', true), replaced, true)).toBeNull();
     expect(resolveKeymapAction(eventFor('Mod+Alt+P', true), replaced, true)).toBe('commandPalette');
+  });
+});
+
+describe('T50 — four-chord bindings, per-chord removal and aria-keyshortcuts', () => {
+  it('builds a four-chord action through Add and keeps every chord dispatchable', () => {
+    let overrides: KeymapOverrides = {};
+    // One default chord + three Add recordings = the four-chord ceiling.
+    const added = ['Mod+Alt+P', 'Mod+Alt+O', 'Mod+Alt+I'];
+    for (const chord of added) {
+      const result = applyKeymapChord(overrides, 'commandPalette', chord, null, true);
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      overrides = result.overrides;
+    }
+    expect(overrides.commandPalette).toEqual(['Mod+Shift+P', ...added]);
+    const map = effectiveKeymap(overrides, true);
+    expect(map.bindings.commandPalette).toEqual(['Mod+Shift+P', ...added]);
+    for (const chord of ['Mod+Shift+P', ...added]) {
+      expect(resolveKeymapAction(eventFor(chord, true), map, true)).toBe('commandPalette');
+    }
+    // A fifth chord is refused with the limit issue; the four-chord list is
+    // untouched and survives a JSON/sanitize round-trip.
+    const fifth = applyKeymapChord(overrides, 'commandPalette', 'Mod+Alt+U', null, true);
+    expect(fifth.ok).toBe(false);
+    if (!fifth.ok) expect(fifth.issue.kind).toBe('limit');
+    expect(sanitizeKeymapOverrides(JSON.parse(JSON.stringify(overrides)), true)).toEqual(overrides);
+    // Five persisted chords for one action are rejected wholesale -> defaults.
+    const five = {
+      commandPalette: ['Mod+Alt+P', 'Mod+Alt+O', 'Mod+Alt+I', 'Mod+Alt+U', 'Mod+Alt+Z'],
+    } as unknown as KeymapOverrides;
+    expect(sanitizeKeymapOverrides(five, true)).toEqual({});
+    expect(effectiveKeymap(five, true).bindings.commandPalette).toEqual(['Mod+Shift+P']);
+    expect(
+      sanitizeKeymapOverrides({ newSession: ['Mod+T', 'Mod+N', 'Mod+Alt+N', 'Mod+Alt+M'] }, true),
+    ).toEqual({ newSession: ['Mod+T', 'Mod+N', 'Mod+Alt+N', 'Mod+Alt+M'] });
+    // Settings rows show all four keycaps in order.
+    const rows = shortcutGroups(true, overrides).flatMap((group) => group.rows);
+    const row = rows.find((entry) => entry.kind === 'action' && entry.action.id === 'commandPalette');
+    expect(row?.kind === 'action' ? row.keys : null).toEqual(['⇧⌘P', '⌥⌘P', '⌥⌘O', '⌥⌘I']);
+  });
+
+  it('removes one chord, leaves the others in order and lets the removed chord go dead', () => {
+    const four: KeymapOverrides = {
+      newSession: ['Mod+T', 'Mod+Alt+N', 'Mod+Alt+M', 'Mod+Alt+K'],
+    };
+    const removed = removeKeymapChord(four, 'newSession', 2, true);
+    expect(removed).toEqual({
+      ok: true,
+      overrides: { newSession: ['Mod+T', 'Mod+Alt+N', 'Mod+Alt+K'] },
+    });
+    if (!removed.ok) return;
+    const map = effectiveKeymap(removed.overrides, true);
+    expect(map.bindings.newSession).toEqual(['Mod+T', 'Mod+Alt+N', 'Mod+Alt+K']);
+    expect(resolveKeymapAction(eventFor('Mod+Alt+M', true), map, true)).toBeNull();
+    expect(resolveKeymapAction(eventFor('Mod+Alt+N', true), map, true)).toBe('newSession');
+    expect(resolveKeymapAction(eventFor('Mod+Alt+K', true), map, true)).toBe('newSession');
+    // Removing the first, then the last remaining chord ends explicitly unbound.
+    const first = removeKeymapChord(
+      { commandPalette: ['Mod+Alt+P', 'Mod+Alt+O'] },
+      'commandPalette',
+      0,
+      true,
+    );
+    expect(first).toEqual({ ok: true, overrides: { commandPalette: ['Mod+Alt+O'] } });
+    if (!first.ok) return;
+    const last = removeKeymapChord(first.overrides, 'commandPalette', 0, true);
+    expect(last).toEqual({ ok: true, overrides: { commandPalette: [] } });
+    if (!last.ok) return;
+    expect(effectiveKeymap(last.overrides, true).bindings.commandPalette).toEqual([]);
+    // Removing from an already unbound action is refused and mutates nothing.
+    const before: KeymapOverrides = { commandPalette: [] };
+    const rejected = removeKeymapChord(before, 'commandPalette', 0, true);
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) expect(rejected.issue.kind).toBe('invalid');
+    expect(before).toEqual({ commandPalette: [] });
+    // Out-of-range and non-integer slots are rejected too.
+    expect(removeKeymapChord({}, 'commandPalette', 1, true).ok).toBe(false);
+    expect(removeKeymapChord({}, 'commandPalette', -1, true).ok).toBe(false);
+    expect(removeKeymapChord({}, 'commandPalette', 0.5, true).ok).toBe(false);
+    expect(removeKeymapChord({ newSession: [] }, 'newSession', 0, true).ok).toBe(false);
+  });
+
+  it('removes individual chords from default pairs and restores via Reset', () => {
+    // newSession defaults to [⌘T, ⌘N]: removing the second leaves ⌘T only.
+    const one = removeKeymapChord({}, 'newSession', 1, true);
+    expect(one).toEqual({ ok: true, overrides: { newSession: ['Mod+T'] } });
+    if (!one.ok) return;
+    const map = effectiveKeymap(one.overrides, true);
+    expect(resolveKeymapAction(eventFor('Mod+T', true), map, true)).toBe('newSession');
+    expect(resolveKeymapAction(eventFor('Mod+N', true), map, true)).toBeNull();
+    expect(actionIsCustomized(one.overrides, 'newSession', true)).toBe(true);
+    // Removing the remaining chord unbinds completely (same as Unbind).
+    const none = removeKeymapChord(one.overrides, 'newSession', 0, true);
+    expect(none).toEqual({ ok: true, overrides: { newSession: [] } });
+    // Reset restores both default chords.
+    expect(resetKeymapAction({ newSession: [] }, 'newSession')).toEqual({});
+    // toggleReview has two macOS defaults; removing the first leaves ⇧⌘R.
+    expect(removeKeymapChord({}, 'toggleReview', 0, true)).toEqual({
+      ok: true,
+      overrides: { toggleReview: ['Mod+Shift+R'] },
+    });
+    // On non-mac it has one default chord -> removing it unbinds.
+    expect(removeKeymapChord({}, 'toggleReview', 0, false)).toEqual({
+      ok: true,
+      overrides: { toggleReview: [] },
+    });
+    // A 4-chord override that starts with the default pair drops back to Reset
+    // once only the default chords remain.
+    expect(
+      removeKeymapChord(
+        { newSession: ['Mod+T', 'Mod+N', 'Mod+Alt+N', 'Mod+Alt+M'] },
+        'newSession',
+        3,
+        true,
+      ),
+    ).toEqual({ ok: true, overrides: { newSession: ['Mod+T', 'Mod+N', 'Mod+Alt+N'] } });
+    expect(
+      removeKeymapChord(
+        { newSession: ['Mod+T', 'Mod+N', 'Mod+Alt+N'] },
+        'newSession',
+        2,
+        true,
+      ),
+    ).toEqual({ ok: true, overrides: {} });
+    // A custom single chord on a single-default action: removing it unbinds
+    // rather than silently restoring the default (Reset is the explicit way).
+    expect(removeKeymapChord({ commandPalette: ['Mod+Alt+P'] }, 'commandPalette', 0, true)).toEqual({
+      ok: true,
+      overrides: { commandPalette: [] },
+    });
+  });
+
+  it('keeps conflict, duplicate and reserved validation across three/four-chord lists', () => {
+    const four: KeymapOverrides = {
+      commandPalette: ['Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+O', 'Mod+Alt+I'],
+    };
+    // A 4th-slot conflict with another action is refused and named.
+    const conflict = checkKeymapChord('Mod+B', 'commandPalette', 3, four, true);
+    expect(conflict).toMatchObject({ kind: 'conflict', actionId: 'toggleHome' });
+    // Replacing with a chord already in the same action is a duplicate conflict.
+    expect(checkKeymapChord('Mod+Alt+O', 'commandPalette', 3, four, true)).toMatchObject({
+      kind: 'conflict',
+      actionId: 'commandPalette',
+    });
+    // Any slot can be replaced with a free chord while at the four-chord limit.
+    expect(applyKeymapChord(four, 'commandPalette', 'Mod+Alt+U', 3, true)).toEqual({
+      ok: true,
+      overrides: { commandPalette: ['Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+O', 'Mod+Alt+U'] },
+    });
+    // Reserved/invalid chords stay refused in any slot.
+    expect(checkKeymapChord('Mod+Q', 'commandPalette', 2, four, true)?.kind).toBe('reserved');
+    expect(checkKeymapChord('p', 'commandPalette', null, four, true)?.kind).toBe('invalid');
+    // A persisted 4-chord override that conflicts falls back per action while
+    // the other action keeps its chords.
+    const drop = effectiveKeymap(
+      { commandPalette: ['Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+O', 'Mod+B'] },
+      true,
+    );
+    expect(drop.bindings.commandPalette).toEqual(['Mod+Shift+P']);
+    expect(drop.bindings.toggleHome).toEqual(['Mod+B']);
+    // A 4-chord action may claim a chord freed by another action's unbind.
+    const freed = effectiveKeymap(
+      { toggleHome: [], commandPalette: ['Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+O', 'Mod+B'] },
+      true,
+    );
+    expect(freed.bindings.commandPalette).toEqual([
+      'Mod+Shift+P',
+      'Mod+Alt+P',
+      'Mod+Alt+O',
+      'Mod+B',
+    ]);
+    // Edit (replace-all) still collapses a 4-chord action to a single chord.
+    expect(setKeymapActionChord(four, 'commandPalette', 'Mod+Alt+Z', true)).toEqual({
+      ok: true,
+      overrides: { commandPalette: ['Mod+Alt+Z'] },
+    });
+  });
+
+  it('maps canonical chords to ARIA keyshortcuts tokens per platform', () => {
+    expect(ariaKeyshortcutsForChord('Mod+Shift+P', true)).toBe('Meta+Shift+P');
+    expect(ariaKeyshortcutsForChord('Mod+Shift+P', false)).toBe('Control+Shift+P');
+    expect(ariaKeyshortcutsForChord('Ctrl+R', true)).toBe('Control+R');
+    expect(ariaKeyshortcutsForChord('Ctrl+R', false)).toBe('Control+R');
+    expect(ariaKeyshortcutsForChord('Mod+Alt+B', true)).toBe('Meta+Alt+B');
+    expect(ariaKeyshortcutsForChord('Alt+ArrowUp', true)).toBe('Alt+ArrowUp');
+    expect(ariaKeyshortcutsForChord('Mod+Tab', true)).toBe('Meta+Tab');
+    expect(ariaKeyshortcutsForChord('Ctrl+Shift+Tab', false)).toBe('Control+Shift+Tab');
+    expect(ariaKeyshortcutsForChord('Mod+,', true)).toBe('Meta+,');
+    expect(ariaKeyshortcutsForChord('Mod+\\', true)).toBe('Meta+\\');
+    expect(ariaKeyshortcutsForChord('Mod+.', true)).toBe('Meta+.');
+    expect(ariaKeyshortcutsForChord('Mod+=', true)).toBe('Meta+=');
+    expect(ariaKeyshortcutsForChord('F5', true)).toBe('F5');
+    expect(ariaKeyshortcutsForChord('Mod+Space', true)).toBe('Meta+Space');
+    expect(ariaKeyshortcutsForChord('Alt+Shift+ArrowDown', false)).toBe('Alt+Shift+ArrowDown');
+    expect(ariaKeyshortcutsForChord('not-a-chord', true)).toBeNull();
+    expect(ariaKeyshortcutsForChord('Mod+Meta+P', true)).toBeNull();
+  });
+
+  it('lists every effective chord for aria-keyshortcuts and omits unbound actions', () => {
+    expect(ariaKeyshortcuts(['Mod+T', 'Mod+N'], true)).toBe('Meta+T Meta+N');
+    expect(ariaKeyshortcuts(['Mod+T', 'Mod+N'], false)).toBe('Control+T Control+N');
+    expect(ariaKeyshortcuts([], true)).toBeUndefined();
+    expect(ariaKeyshortcuts(['Mod+Shift+P', 'Mod+Shift+P'], true)).toBe('Meta+Shift+P');
+    const four = ['Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+O', 'Mod+Alt+I'];
+    expect(ariaKeyshortcuts(four, true)).toBe('Meta+Shift+P Meta+Alt+P Meta+Alt+O Meta+Alt+I');
+    expect(ariaKeyshortcuts(four, false)).toBe(
+      'Control+Shift+P Control+Alt+P Control+Alt+O Control+Alt+I',
+    );
+    expect(ariaKeyshortcutsForAction('newSession', {}, true)).toBe('Meta+T Meta+N');
+    expect(ariaKeyshortcutsForAction('toggleReview', {}, true)).toBe('Meta+Alt+B Meta+Shift+R');
+    expect(ariaKeyshortcutsForAction('toggleReview', {}, false)).toBe('Control+Shift+R');
+    expect(ariaKeyshortcutsForAction('pickModel', {}, true)).toBe("Meta+K Meta+'");
+    expect(ariaKeyshortcutsForAction('commandPalette', { commandPalette: four }, true)).toBe(
+      'Meta+Shift+P Meta+Alt+P Meta+Alt+O Meta+Alt+I',
+    );
+    // Unbound => undefined (attribute omitted), never a stale default.
+    expect(ariaKeyshortcutsForAction('toggleHome', { toggleHome: [] }, true)).toBeUndefined();
+    // Invalid or conflicting persisted overrides fall back to the defaults.
+    expect(ariaKeyshortcutsForAction('commandPalette', { commandPalette: ['Mod+B'] }, true)).toBe(
+      'Meta+Shift+P',
+    );
+    expect(ariaKeyshortcutsForAction('commandPalette', { commandPalette: ['Mod+Q'] }, true)).toBe(
+      'Meta+Shift+P',
+    );
+    expect(ariaKeyshortcutsForAction('commandPalette', { commandPalette: [] }, true)).toBeUndefined();
   });
 });
 
@@ -930,7 +1221,8 @@ describe('sanitizeKeymapOverrides', () => {
       toggleHome: [],
       toggleFiles: 'Mod+Alt+G',
       quickOpen: ['Mod+Q'], // reserved
-      searchSessions: ['Mod+Alt+S', 'Mod+Alt+Shift+S', 'Mod+Alt+O'], // over limit
+      // T50: five chords is over the four-chord limit (four would be valid).
+      searchSessions: ['Mod+Alt+S', 'Mod+Alt+Shift+S', 'Mod+Alt+O', 'Mod+Alt+I', 'Mod+Alt+U'],
       findInSession: ['p'], // modifier-less
       closeTab: ['Mod+O'], // conflicts with Open project's default
       reopenClosedTab: ['Mod+Alt+S', 'Mod+Alt+S'], // duplicate within action
