@@ -1664,6 +1664,35 @@ export function newSession(): Promise<SessionDetail> {
   return invoke<SessionDetail>('new_session');
 }
 
+/**
+ * T71: enter the ephemeral new-thread composer **without** creating a session
+ * row. The host clears its displayed session and returns the ready
+ * `WorkspaceSnapshot` (`session: null`; a running turn stays alive in the
+ * background as `busy: true` + `running_session_id`). The first `send_prompt`
+ * creates the real session on demand.
+ */
+export function beginNewThread(): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('begin_new_thread');
+}
+
+/**
+ * T71: ids of abandoned empty sessions — top-level, childless, default title,
+ * zero persisted messages — that the UI may hide and safely prune.
+ */
+export function listEmptySessions(): Promise<string[]> {
+  return invoke<string[]>('list_empty_sessions');
+}
+
+/**
+ * T71: delete abandoned empty sessions not in `keepIds` (pinned/archived/
+ * hidden/unread/muted/saved-draft ids). The host also protects the
+ * active/running session and never deletes content, children or renamed rows.
+ * Resolves with the ids actually removed.
+ */
+export function pruneEmptySessions(keepIds: readonly string[]): Promise<string[]> {
+  return invoke<string[]>('prune_empty_sessions', { keepIds });
+}
+
 /** Make an existing workspace session active and return its stored transcript. */
 export function loadSession(sessionId: string): Promise<SessionDetail> {
   return invoke<SessionDetail>('load_session', { sessionId });

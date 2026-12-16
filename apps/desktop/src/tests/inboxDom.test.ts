@@ -70,6 +70,10 @@ let rafSpy: ReturnType<typeof vi.spyOn>;
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(NOW);
+  // T71 collapse state persists in localStorage; each test starts clean
+  // (Inbox default: Archived collapsed, every other group expanded).
+  window.localStorage.clear();
+  document.documentElement.style.removeProperty('--sidebar-width');
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -377,11 +381,26 @@ describe('Sidebar — Inbox layout (T66)', () => {
     act(() => toggle.click());
     expect(rowIds('archived')).toEqual([]);
 
-    // Opening an archived thread keeps it visible as a collapsed peek.
+    // T71: navigating to an archived thread auto-expands its collapsed group
+    // (explicit navigation reveals the active row).
     act(() => root.unmount());
     root = createRoot(container);
     const peekProps = render({ activeSessionId: 'archived-1' });
     expect(rowIds('archived')).toEqual(['archived-1']);
+    expect(
+      container.querySelector('[data-testid="inbox-archived-toggle"]')?.getAttribute('aria-expanded'),
+    ).toBe('true');
+    // Collapsing the active group again is allowed and keeps the open archived
+    // thread visible as a peek with the explanatory note.
+    act(() =>
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="inbox-archived-toggle"]')!
+        .click(),
+    );
+    expect(rowIds('archived')).toEqual(['archived-1']);
+    expect(
+      container.querySelector('[data-testid="inbox-archived-toggle"]')?.getAttribute('aria-expanded'),
+    ).toBe('false');
     const peekRow = inboxRow('archived-1')!;
     expect(peekRow.getAttribute('aria-current')).toBe('true');
     expect(peekRow.getAttribute('data-archived')).toBe('true');
@@ -522,5 +541,129 @@ describe('Sidebar — Inbox layout (T66)', () => {
     root = createRoot(container);
     render({ layout: 'side', scope: 'all', tabs: [] });
     expect(container.querySelector('.session-section-label')?.textContent).toBe('Session');
+  });
+});
+
+describe('Sidebar — Inbox remembered groups + lazy new-thread draft (T71)', () => {
+  const toggle = (id: string) =>
+    container.querySelector<HTMLButtonElement>(`[data-inbox-group-toggle="${id}"]`)!;
+  const draftCard = () =>
+    container.querySelector<HTMLButtonElement>('[data-testid="inbox-draft-row-new"]');
+
+  it('gives every group a chevron toggle, remembers collapse, and auto-reveals on navigation', () => {
+    render();
+    for (const id of ['drafts', 'needs', 'working', 'pinned', 'recent']) {
+      expect(toggle(id).getAttribute('aria-expanded')).toBe('true');
+      expect(toggle(id).getAttribute('aria-controls')).toBe(`inbox-group-${id}-rows`);
+    }
+    expect(toggle('archived').getAttribute('aria-expanded')).toBe('false');
+    const recentCount = groupCount('recent');
+    expect(recentCount.length).toBeGreaterThan(0);
+
+    act(() => toggle('recent').click());
+    expect(toggle('recent').getAttribute('aria-expanded')).toBe('false');
+    expect(rowIds('recent')).toEqual([]);
+    // The header (name + count) stays visible when collapsed.
+    expect(section('recent')?.querySelector('.inbox-group-name')?.textContent).toBe('Recent');
+    expect(groupCount('recent')).toBe(recentCount);
+    expect(JSON.parse(window.localStorage.getItem('truongcode.ui.sidebarCollapsed.v1') ?? '{}')).toEqual({
+      version: 1,
+      projects: [],
+      inbox: ['archived', 'recent'],
+    });
+
+    // Remount: Recent is still collapsed; other groups keep their state.
+    act(() => root.unmount());
+    root = createRoot(container);
+    render();
+    expect(toggle('recent').getAttribute('aria-expanded')).toBe('false');
+    expect(rowIds('recent')).toEqual([]);
+    expect(toggle('needs').getAttribute('aria-expanded')).toBe('true');
+
+    // Navigating to a session whose group is collapsed reveals that group.
+    render({ activeSessionId: 'recent-1' });
+    expect(toggle('recent').getAttribute('aria-expanded')).toBe('true');
+    expect(rowIds('recent')).toContain('recent-1');
+    expect(inboxRow('recent-1')?.getAttribute('aria-current')).toBe('true');
+    expect(JSON.parse(window.localStorage.getItem('truongcode.ui.sidebarCollapsed.v1') ?? '{}').inbox).toEqual([
+      'archived',
+    ]);
+
+    // Collapsing the group holding the active session is allowed and persists.
+    act(() => toggle('recent').click());
+    expect(toggle('recent').getAttribute('aria-expanded')).toBe('false');
+    expect(rowIds('recent')).toEqual([]);
+    // A later navigation back into Recent reveals it again.
+    render({ activeSessionId: 'needs-unread' });
+    render({ activeSessionId: 'recent-1' });
+    expect(toggle('recent').getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('renders a started new-thread draft card without text (staged content/flags) and never for an untouched draft', () => {
+    const props = render({
+      activeSessionId: null,
+      drafts: {},
+      newThreadDraft: {
+        text: '',
+        imageCount: 1,
+        quoteCount: 0,
+        flags: ['Accept edits'],
+        active: true,
+        projectName: 'aurora',
+      },
+    });
+    expect(section('drafts')).not.toBeNull();
+    const card = draftCard()!;
+    expect(card.querySelector('.inbox-row-title')?.textContent).toBe('New thread draft');
+    expect(card.querySelector('[data-testid="inbox-draft-flags"]')?.textContent).toBe('Accept edits');
+    expect(card.classList.contains('is-active')).toBe(true);
+    expect(card.getAttribute('aria-current')).toBe('true');
+    expect(card.getAttribute('title')).toContain('Draft in aurora');
+    act(() => card.click());
+    expect(props.onOpenNewThreadDraft).toHaveBeenCalledTimes(1);
+
+    // Untouched new thread: no draft row, no Drafts group, no sidebar row.
+    render({ activeSessionId: null, drafts: {}, newThreadDraft: null });
+    expect(draftCard()).toBeNull();
+    expect(section('drafts')).toBeNull();
+    expect(container.querySelector('[data-testid="sidebar-new-thread-draft"]')).toBeNull();
+
+    // Text-only drafts (and the T66 `drafts.new` fallback) show the snippet.
+    render({
+      activeSessionId: 'needs-unread',
+      drafts: { 'session:draft-session': 'Finish the release notes', new: 'Saved new-thread text' },
+      newThreadDraft: {
+        text: 'Saved new-thread text',
+        imageCount: 0,
+        quoteCount: 0,
+        flags: [],
+        active: false,
+        projectName: 'aurora',
+      },
+    });
+    expect(draftCard()?.querySelector('.inbox-row-title')?.textContent).toBe('Saved new-thread text');
+    expect(draftCard()?.classList.contains('is-active')).toBe(false);
+  });
+
+  it('collapsing Drafts hides the new-thread draft card until expanded (state remembered)', () => {
+    render({
+      activeSessionId: null,
+      drafts: {},
+      newThreadDraft: {
+        text: '',
+        imageCount: 0,
+        quoteCount: 1,
+        flags: ['Model: Haiku'],
+        active: true,
+        projectName: 'aurora',
+      },
+    });
+    expect(draftCard()).not.toBeNull();
+    act(() => toggle('drafts').click());
+    expect(toggle('drafts').getAttribute('aria-expanded')).toBe('false');
+    expect(draftCard()).toBeNull();
+    act(() => toggle('drafts').click());
+    expect(toggle('drafts').getAttribute('aria-expanded')).toBe('true');
+    expect(draftCard()).not.toBeNull();
   });
 });

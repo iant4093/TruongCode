@@ -1310,6 +1310,116 @@ impl AppRuntime {
         result
     }
 
+    /// T71: enter the ephemeral new-thread state **without** creating a
+    /// session row.
+    ///
+    /// The UI's lazy New session no longer calls `new_session` (which remains
+    /// for API/test compatibility and the T64 concurrent path). Instead it
+    /// clears the displayed session here: `state.session` becomes `None`, the
+    /// idle runner is dropped and the pending agent returns to the default
+    /// **Build** agent. The next `send_prompt` then creates the session on
+    /// demand exactly like the existing T65/T23/T60 first-send path (pending
+    /// agent is persisted, access mode/draft/queue migrate in the WebView).
+    ///
+    /// A running turn is deliberately left untouched (T64): the displayed
+    /// session is cleared while `running_session_id`, the running runner/task
+    /// and their runtime keep going in the background; the returned snapshot
+    /// reports `session: null`, `busy: true` and `running_session_id`. The
+    /// browser's "Go to running session" opens it as usual, and once the turn
+    /// finishes the ephemeral thread is ready to send (creating its session on
+    /// demand).
+    ///
+    /// Idle-only in the sense that it never cancels or joins a turn; concurrent
+    /// lifecycle/display transitions are refused with the same clean message
+    /// as every other lifecycle command.
+    pub async fn begin_new_thread(&self) -> Result<WorkspaceSnapshot, String> {
+        {
+            let mut state = self.inner.lock().await;
+            if state.retired {
+                return Err("the TruongCode runtime has been shut down".to_owned());
+            }
+            if state.transitioning || state.display_switching {
+                return Err(
+                    "another workspace operation is in progress; try again in a moment".to_owned(),
+                );
+            }
+            if state.runtime.is_none() {
+                return Err(state.unavailable_error());
+            }
+            // No session row is created or deleted here: only the displayed
+            // identity is cleared. `state.mode` (Build on desktop) and the
+            // runtime model are kept so the composer shows the same model.
+            state.session = None;
+            state.runner = None;
+            state.agent = DEFAULT_AGENT_ID.to_owned();
+        }
+        self.snapshot().await
+    }
+
+    /// T71: ids of abandoned empty sessions that are safe to hide/prune.
+    ///
+    /// Candidates are top-level sessions with no child sessions, a default
+    /// title (empty host title or the literal `Untitled`) and **zero persisted
+    /// messages**. Anything with content, a rename, a child, or a non-default
+    /// title is never reported. The WebView additionally exempts the active,
+    /// running, pinned, drafted and overlay-held sessions when hiding/pruning.
+    pub async fn list_empty_sessions(&self) -> Result<Vec<String>, String> {
+        let runtime = self.require_runtime().await?;
+        Ok(empty_session_candidates(&runtime)?
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect())
+    }
+
+    /// T71: delete abandoned empty sessions that are not in `keep_ids`.
+    ///
+    /// Reuses [`empty_session_candidates`] (top-level, childless, default
+    /// title, zero messages) and protects every id the WebView holds (pinned,
+    /// archived, hidden, unread, muted, saved drafts) plus the active/running
+    /// session. Refuses (returns an empty list) during a lifecycle transition
+    /// or while a turn is running so pruning never races a send that is about
+    /// to create/adopt a session. Returns the ids actually removed; a database
+    /// error is surfaced instead of being swallowed.
+    pub async fn prune_empty_sessions(&self, keep_ids: &[String]) -> Result<Vec<String>, String> {
+        let mut protected: BTreeSet<Uuid> = BTreeSet::new();
+        for raw in keep_ids {
+            if let Ok(id) = Uuid::parse_str(raw.trim()) {
+                protected.insert(id);
+            }
+        }
+        let runtime = {
+            let state = self.inner.lock().await;
+            if state.retired || state.transitioning || state.display_switching || state.busy {
+                return Ok(Vec::new());
+            }
+            let Some(runtime) = state.runtime.clone() else {
+                return Ok(Vec::new());
+            };
+            if let Some(session) = &state.session {
+                protected.insert(session.id);
+            }
+            if let Some(id) = state.running_session_id {
+                protected.insert(id);
+            }
+            runtime
+        };
+        let candidates = empty_session_candidates(&runtime)?;
+        let mut removed = Vec::new();
+        for id in candidates {
+            if protected.contains(&id) {
+                continue;
+            }
+            match runtime.repository.delete_session(id) {
+                Ok(true) => removed.push(id.to_string()),
+                Ok(false) => {}
+                Err(error) => {
+                    return Err(format!("failed to prune an empty session: {error}"));
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     /// Make an existing workspace session active and return its transcript.
     ///
     /// Cancels and waits for any active turn first. When the session was
@@ -5172,6 +5282,51 @@ fn workspace_sessions(runtime: &Runtime) -> Result<Vec<SessionDto>, String> {
         .list_sessions_for_workspace(&runtime.workspace_key, None)
         .map_err(|error| format!("failed to list sessions: {error}"))?;
     Ok(sessions.iter().map(SessionDto::from).collect())
+}
+
+/// T71: the default/untitled title an abandoned empty session carries.
+///
+/// The host leaves `title` empty until the titler lands; the UI shows
+/// `Untitled`. Both spellings (and surrounding whitespace/case) count as the
+/// default title. Any real rename is user intent and is never treated as
+/// empty, even when the session has no messages.
+fn is_default_session_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("untitled")
+}
+
+/// T71: ids of abandoned empty sessions that are safe to hide/prune.
+///
+/// A candidate is a top-level session with no children, a default title and
+/// **zero persisted messages**. Message counts are only loaded for the
+/// candidate rows (default title + top-level + childless), so a database full
+/// of titled threads never loads their transcripts here.
+fn empty_session_candidates(runtime: &Runtime) -> Result<Vec<Uuid>, String> {
+    let sessions = runtime
+        .repository
+        .list_sessions()
+        .map_err(|error| format!("failed to list sessions: {error}"))?;
+    let parents: BTreeSet<Uuid> = sessions
+        .iter()
+        .filter_map(|session| session.parent_id)
+        .collect();
+    let mut ids = Vec::new();
+    for session in &sessions {
+        if session.parent_id.is_some() || parents.contains(&session.id) {
+            continue;
+        }
+        if !is_default_session_title(&session.title) {
+            continue;
+        }
+        let messages = runtime
+            .repository
+            .load_messages(session.id)
+            .map_err(|error| format!("failed to inspect session `{}`: {error}", session.id))?;
+        if messages.is_empty() {
+            ids.push(session.id);
+        }
+    }
+    Ok(ids)
 }
 
 /// Parse a session id argument or return the clean, user-facing error.

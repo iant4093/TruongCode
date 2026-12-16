@@ -10,6 +10,7 @@ import {
   buildInboxModel,
   cycleUnseenId,
   inboxDraftSnippet,
+  inboxGroupForSession,
   inboxIsCaughtUp,
   inboxRowCount,
   resolveInboxWaitingSignals,
@@ -602,5 +603,60 @@ describe('resolveInboxWaitingSignals (root attribution)', () => {
         sources: [{ sessionId: 'root-a', kind: 'question' }],
       }),
     ).toEqual([{ sessionId: 'root-a', kind: 'question' }]);
+  });
+});
+
+
+describe('T71 new-thread draft + Inbox group lookup', () => {
+  it('shows a started new-thread draft row even without text, with flags and the fallback title', () => {
+    const model = buildInboxModel(
+      input({
+        sessions: [],
+        overview: null,
+        newThreadDraft: '',
+        newThreadStarted: true,
+        newThreadFlags: ['Accept edits', 'Model: Haiku'],
+      }),
+    );
+    expect(model.empty).toBe(false);
+    expect(model.drafts).toHaveLength(1);
+    expect(model.drafts[0]).toMatchObject({
+      key: 'new',
+      sessionId: null,
+      snippet: 'New thread draft',
+      draft: '',
+      flags: ['Accept edits', 'Model: Haiku'],
+      projectName: 'aurora',
+    });
+    // The old default (no newThreadStarted) still requires non-empty text.
+    const untouched = buildInboxModel(input({ sessions: [], overview: null, newThreadDraft: '  ' }));
+    expect(untouched.empty).toBe(true);
+    expect(untouched.drafts).toEqual([]);
+  });
+
+  it('maps a session id to the section it currently appears in (for auto-reveal)', () => {
+    const model = buildInboxModel(
+      input({
+        sessions: [
+          session({ id: 'unread', title: 'Unread' }),
+          session({ id: 'pinned', title: 'Pinned' }),
+          session({ id: 'recent', title: 'Recent' }),
+          session({ id: 'archived', title: 'Archived' }),
+          session({ id: 'drafted', title: 'Drafted' }),
+        ],
+        overview: null,
+        unreadIds: ['unread'],
+        pinnedIds: ['pinned'],
+        archivedIds: ['archived'],
+        drafts: { 'session:drafted': 'half typed' },
+      }),
+    );
+    expect(inboxGroupForSession(model, 'unread')).toBe('needs');
+    expect(inboxGroupForSession(model, 'pinned')).toBe('pinned');
+    expect(inboxGroupForSession(model, 'recent')).toBe('recent');
+    expect(inboxGroupForSession(model, 'archived')).toBe('archived');
+    expect(inboxGroupForSession(model, 'drafted')).toBe('drafts');
+    expect(inboxGroupForSession(model, 'missing')).toBeNull();
+    expect(inboxGroupForSession(model, '')).toBeNull();
   });
 });

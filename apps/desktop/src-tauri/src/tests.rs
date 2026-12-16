@@ -22818,3 +22818,423 @@ async fn custom_primary_agent_survives_runtime_rebuilds_without_falling_back_to_
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// T71 — lazy new threads + abandoned empty-session cleanup
+// ---------------------------------------------------------------------------
+
+/// T71: `begin_new_thread` enters the ephemeral new-thread state without
+/// creating a row; a pending custom primary agent set there is persisted by the
+/// first `send_prompt`, which creates the session on demand (T65/T23/T60 path).
+/// `new_session` keeps its original create-a-row behavior for T64/API callers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn begin_new_thread_is_ephemeral_and_first_send_creates_session_with_pending_agent() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("EPHEMERAL_FIRST_OK")),
+        ScriptedTurn::new(text_turn("EPHEMERAL_SECOND_OK")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    write_custom_agent(
+        &fixture,
+        "coach",
+        "---\ndescription: Coach\nmode: primary\ntools: read\n---\nCOACH_EPHEMERAL_PROMPT\n",
+    );
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .expect("open fixture database");
+
+    // `new_session` still creates an empty row (T64/API compatibility).
+    let legacy = runtime.new_session().await.expect("legacy new_session");
+    assert_eq!(repo.list_sessions().expect("sessions").len(), 1);
+
+    // Entering the lazy new-thread state creates nothing and clears the
+    // displayed session; the default Build agent is reset for the new draft.
+    let ephemeral = runtime.begin_new_thread().await.expect("begin_new_thread");
+    assert!(ephemeral.session.is_none(), "no session is displayed");
+    assert!(!ephemeral.busy);
+    assert_eq!(ephemeral.agent, "build");
+    assert_eq!(ephemeral.model_id, TEST_MODEL);
+    assert!(ephemeral.messages.is_empty());
+    assert_eq!(
+        repo.list_sessions().expect("sessions").len(),
+        1,
+        "begin_new_thread must not create a row"
+    );
+
+    // A pending agent choice on the draft stays pending (no row) and is
+    // persisted by the first send that creates the session on demand.
+    let pending = runtime.set_agent("coach").await.expect("pending agent");
+    assert_eq!(pending.agent, "coach");
+    assert!(pending.session.is_none());
+    assert_eq!(repo.list_sessions().expect("sessions").len(), 1);
+
+    let sent = runtime
+        .send_prompt("hello from the ephemeral draft")
+        .await
+        .expect("first send from ephemeral thread");
+    let first_id = sent.session_id;
+    assert_ne!(first_id, legacy.session.id);
+    let finished = wait_for_turn_finished(&sink, first_id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(
+        idle.session.as_ref().map(|session| session.id),
+        Some(first_id)
+    );
+    assert_eq!(idle.agent, "coach");
+    assert!(assistant_prose(&idle.messages).ends_with("EPHEMERAL_FIRST_OK"));
+    assert_eq!(
+        repo.get_session_agent(first_id).expect("persisted agent"),
+        Some("coach".to_owned()),
+        "the pending agent selection is persisted when the row is created on demand"
+    );
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 1);
+    assert!(
+        request_system_text(&requests[0]).contains("COACH_EPHEMERAL_PROMPT"),
+        "the pending custom primary governed the first turn"
+    );
+    assert_eq!(
+        repo.list_sessions().expect("sessions").len(),
+        2,
+        "exactly one row was created by the first send"
+    );
+
+    // Leaving the adopted session again returns to the ephemeral draft;
+    // another first send creates a second real row.
+    let again = runtime.begin_new_thread().await.expect("begin again");
+    assert!(again.session.is_none());
+    assert_eq!(again.agent, "build", "a fresh draft resets to Build");
+    assert_eq!(repo.list_sessions().expect("sessions").len(), 2);
+    let second_sent = runtime
+        .send_prompt("second ephemeral send")
+        .await
+        .expect("second first-send");
+    assert_ne!(second_sent.session_id, first_id);
+    let second_finished =
+        wait_for_turn_finished(&sink, second_sent.session_id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        second_finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    assert_eq!(repo.list_sessions().expect("sessions").len(), 3);
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+/// T71/T64: `begin_new_thread` while a turn runs clears only the displayed
+/// session — the running turn keeps going in the background, the snapshot
+/// reports `session: null` + `busy: true` + `running_session_id`, and the next
+/// send after the hidden finish creates the session on demand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn begin_new_thread_while_running_keeps_turn_and_creates_on_next_send() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_tool_turn("sleep 0.9")),
+        ScriptedTurn::new(text_turn("A final answer")),
+        ScriptedTurn::new(text_turn("N follow-up answer")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let session_a = runtime.new_session().await.expect("session A").session;
+    runtime
+        .send_prompt("run the slow command in A")
+        .await
+        .expect("prompt accepted in A");
+    wait_for_tool_started(&sink, session_a.id, "bash", EVENT_TIMEOUT).await;
+
+    let ephemeral = runtime
+        .begin_new_thread()
+        .await
+        .expect("begin_new_thread while running must not cancel the turn");
+    assert!(
+        ephemeral.session.is_none(),
+        "the workbench shows the new draft"
+    );
+    assert!(ephemeral.busy, "A's turn is still running");
+    assert_eq!(ephemeral.running_session_id, Some(session_a.id));
+    assert!(ephemeral.messages.is_empty());
+    let snapshot = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap new-thread while A runs");
+    assert!(snapshot.session.is_none());
+    assert!(snapshot.busy);
+    assert_eq!(snapshot.running_session_id, Some(session_a.id));
+    assert!(
+        snapshot
+            .sessions
+            .iter()
+            .any(|session| session.id == session_a.id),
+        "the running session stays in the workspace list"
+    );
+    assert!(
+        !sink.events().iter().any(|event| matches!(
+            event,
+            AgentEvent::TurnFinished { session_id, .. } if *session_id == session_a.id
+        )),
+        "begin_new_thread must not cancel the running turn"
+    );
+    // A send while A still runs is refused cleanly (the composer is locked).
+    let refused = runtime
+        .send_prompt("too early")
+        .await
+        .expect_err("send while the background turn runs");
+    assert!(
+        refused.contains("turn is already running") || refused.contains("A turn is running"),
+        "clean busy refusal: {refused}"
+    );
+
+    // A's turn completes hidden: no auto-jump, running state clears and the
+    // ephemeral draft stays displayed.
+    let finished = wait_for_turn_finished(&sink, session_a.id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(!idle.busy);
+    assert_eq!(idle.running_session_id, None);
+    assert!(
+        idle.session.is_none(),
+        "no auto-jump into the finished session"
+    );
+    assert!(idle.messages.is_empty());
+
+    let sent = runtime
+        .send_prompt("follow up from the new thread")
+        .await
+        .expect("send from the ephemeral thread after the hidden finish");
+    let new_id = sent.session_id;
+    assert_ne!(new_id, session_a.id);
+    let new_finished = wait_for_turn_finished(&sink, new_id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        new_finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let after = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(
+        after.session.as_ref().map(|session| session.id),
+        Some(new_id)
+    );
+    assert!(assistant_prose(&after.messages).ends_with("N follow-up answer"));
+
+    let returned = runtime
+        .load_session(&session_a.id.to_string())
+        .await
+        .expect("return to A");
+    assert_eq!(assistant_prose(&returned.messages), "A final answer");
+    assert!(has_user_text(
+        &returned.messages,
+        "run the slow command in A"
+    ));
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+/// T71: empty-session candidates are only top-level, childless, default-title,
+/// zero-message rows; renaming/children/content keep a row. Pruning honours
+/// keep ids and never deletes the protected rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_session_list_and_prune_only_touch_abandoned_rows() {
+    let provider =
+        MockProvider::start(vec![ScriptedTurn::new(text_turn("EMPTY_PRUNE_CONTENT_OK"))]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .expect("open fixture database");
+
+    // e1: abandoned empty row.
+    let e1 = runtime.new_session().await.expect("e1").session;
+    // e2: empty but explicitly renamed → user intent, never hidden/pruned.
+    let e2 = runtime.new_session().await.expect("e2").session;
+    runtime
+        .rename_session("Renamed empty")
+        .await
+        .expect("rename e2");
+    // c: has messages → never a candidate.
+    let c = runtime.new_session().await.expect("c").session;
+    runtime
+        .send_prompt("hello content")
+        .await
+        .expect("send content");
+    let finished = wait_for_turn_finished(&sink, c.id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    // p: empty untitled parent with a child → not a candidate.
+    let p = runtime.new_session().await.expect("p").session;
+    let workspace_key = runtime.bootstrap().await.expect("bootstrap").workspace_path;
+    let child = repo
+        .create_session(
+            &opencode_storage::repository::NewSession::new(workspace_key.as_str(), TEST_MODEL)
+                .with_parent_id(p.id),
+        )
+        .expect("child session");
+    // e3: another abandoned empty row (displayed).
+    let e3 = runtime.new_session().await.expect("e3").session;
+
+    let listed = runtime.list_empty_sessions().await.expect("list empties");
+    let mut listed_sorted = listed.clone();
+    listed_sorted.sort();
+    let mut expected = vec![e1.id.to_string(), e3.id.to_string()];
+    expected.sort();
+    assert_eq!(
+        listed_sorted, expected,
+        "only e1/e3 are abandoned empties: {listed:?}"
+    );
+
+    // Keeping e3 (as the WebView would for the active draft) prunes only e1.
+    let kept = runtime
+        .prune_empty_sessions(&[e3.id.to_string()])
+        .await
+        .expect("prune with keep");
+    assert_eq!(kept, vec![e1.id.to_string()]);
+    let remaining: Vec<Uuid> = repo
+        .list_sessions()
+        .expect("sessions after prune")
+        .into_iter()
+        .map(|session| session.id)
+        .collect();
+    for kept_id in [e2.id, c.id, p.id, child.id, e3.id] {
+        assert!(
+            remaining.contains(&kept_id),
+            "kept session {kept_id} survived"
+        );
+    }
+    assert!(
+        !remaining.contains(&e1.id),
+        "abandoned empty row was removed"
+    );
+    assert_eq!(
+        runtime.list_empty_sessions().await.expect("list"),
+        vec![e3.id.to_string()]
+    );
+
+    // Entering the ephemeral draft creates no row; pruning with no keep ids
+    // removes the remaining abandoned empty e3 but nothing else.
+    let ephemeral = runtime.begin_new_thread().await.expect("begin_new_thread");
+    assert!(ephemeral.session.is_none());
+    assert_eq!(repo.list_sessions().expect("sessions").len(), 5);
+    let removed = runtime
+        .prune_empty_sessions(&[])
+        .await
+        .expect("prune all empties");
+    assert_eq!(removed, vec![e3.id.to_string()]);
+    assert_eq!(repo.list_sessions().expect("sessions").len(), 4);
+    assert!(runtime
+        .list_empty_sessions()
+        .await
+        .expect("list")
+        .is_empty());
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+/// T71: the three new Tauri commands are registered with the documented wire
+/// shape: `begin_new_thread` → WorkspaceSnapshot with `session: null`,
+/// `list_empty_sessions` → `Vec<String>`, `prune_empty_sessions { keepIds }`
+/// (camelCase) → removed ids. A first send from the ephemeral draft creates
+/// the real session through `send_prompt`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_thread_and_empty_session_ipc_commands_are_registered() {
+    let provider =
+        MockProvider::start(vec![ScriptedTurn::new(text_turn("IPC_EPHEMERAL_OK"))]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // New session keeps its T64/API behavior: it creates an empty row.
+    let created = invoke_ipc(&webview, "new_session", json!({})).expect("new_session IPC ok");
+    let empty_id = created["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    // begin_new_thread clears the displayed session without adding a row.
+    let cleared =
+        invoke_ipc(&webview, "begin_new_thread", json!({})).expect("begin_new_thread IPC ok");
+    assert!(cleared["session"].is_null());
+    assert_eq!(cleared["busy"], false);
+    assert_eq!(cleared["agent"], "build");
+    assert_eq!(cleared["messages"], json!([]));
+    let listed =
+        invoke_ipc(&webview, "list_empty_sessions", json!({})).expect("list_empty_sessions IPC ok");
+    assert_eq!(listed, json!([empty_id]));
+
+    // `keepIds` is camelCase on the wire; a kept id is not pruned.
+    let kept = invoke_ipc(
+        &webview,
+        "prune_empty_sessions",
+        json!({ "keepIds": [empty_id] }),
+    )
+    .expect("prune_empty_sessions keep IPC ok");
+    assert_eq!(kept, json!([]));
+    let removed = invoke_ipc(&webview, "prune_empty_sessions", json!({ "keepIds": [] }))
+        .expect("prune_empty_sessions IPC ok");
+    assert_eq!(removed, json!([empty_id]));
+
+    // First send from the ephemeral draft creates the real session on demand.
+    let sent = invoke_ipc(
+        &webview,
+        "send_prompt",
+        json!({"prompt": "hello from the IPC draft"}),
+    )
+    .expect("send_prompt from ephemeral draft IPC ok");
+    let new_id = sent["session_id"]
+        .as_str()
+        .expect("new session id")
+        .to_owned();
+    assert_ne!(new_id, empty_id);
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(
+        idle.session.as_ref().map(|session| session.id.to_string()),
+        Some(new_id.clone())
+    );
+    let after = invoke_ipc(&webview, "list_empty_sessions", json!({})).expect("list after send");
+    assert_eq!(
+        after,
+        json!([]),
+        "the created session has content and is not empty"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

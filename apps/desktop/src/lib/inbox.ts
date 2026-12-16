@@ -45,6 +45,7 @@ import { rootSessionIdFor } from './accessMode';
 import { homeSessionToDto } from './home';
 import { normalizeProjectPath } from './projects';
 import { workspaceBasename } from './view';
+import type { InboxGroupKey } from './sidebarCollapse';
 
 /** Recent shows this many rows before `Show more` (OpenCode `RECENT_LIMIT` is 10). */
 export const INBOX_RECENT_LIMIT = 8;
@@ -151,6 +152,8 @@ export interface InboxDraftRow {
   waiting: InboxWaitingKind | null;
   running: boolean;
   archived: boolean;
+  /** T71: non-default selection labels for the new-thread draft (e.g. `Accept edits`). */
+  flags?: readonly string[];
 }
 
 export interface InboxModel {
@@ -197,6 +200,14 @@ export interface InboxInput {
   drafts?: Readonly<Record<string, string>>;
   /** The bare new-thread draft, included only when no session is open. */
   newThreadDraft?: string | null;
+  /**
+   * T71: true when a new-thread draft was started by staged content or a
+   * non-default agent/model/access choice even without text. The row then
+   * uses the `New thread draft` fallback title. Defaults to "non-empty text".
+   */
+  newThreadStarted?: boolean;
+  /** T71: non-default selection labels shown on the new-thread draft card. */
+  newThreadFlags?: readonly string[];
 }
 
 /** Newest first: `updated_at` desc, `created_at` desc, id. */
@@ -319,17 +330,23 @@ export function buildInboxModel(input: InboxInput): InboxModel {
   }
 
   // 3) Drafts (highest priority): non-empty saved drafts whose session is
-  //    visible, plus the bare new-thread draft when no session is open.
+  //    visible, plus the started new-thread draft (T71: text, staged content or
+  //    a non-default agent/model/access choice — even with no text).
   const allDrafts: InboxDraftRow[] = [];
   const newThreadDraft = typeof input.newThreadDraft === 'string' ? input.newThreadDraft : '';
-  if (newThreadDraft.trim().length > 0) {
+  const newThreadStarted = input.newThreadStarted === true || newThreadDraft.trim().length > 0;
+  if (newThreadStarted) {
     const snippet = inboxDraftSnippet(newThreadDraft);
+    const flags = (input.newThreadFlags ?? []).filter(
+      (flag): flag is string => typeof flag === 'string' && flag.trim().length > 0,
+    );
     allDrafts.push({
       key: 'new',
       sessionId: null,
       session: null,
       snippet: snippet.length > 0 ? snippet : 'New thread draft',
       draft: newThreadDraft,
+      ...(flags.length > 0 ? { flags } : null),
       projectName:
         (workspacePath.length > 0 ? names.get(workspacePath) : undefined) ??
         (workspacePath.length > 0 ? workspaceBasename(workspacePath) : 'No workspace'),
@@ -518,4 +535,23 @@ export function cycleUnseenId(
 /** Convenience wrapper for callers that only need the unseen ids. */
 export function unseenIdsOf(model: InboxModel): string[] {
   return model.unseen.map((row) => row.session.id);
+}
+
+/**
+ * T71: the Inbox section a session currently appears in (or `null` when it is
+ * not listed). Used to auto-reveal a collapsed group when navigation opens a
+ * session inside it. Drafts win because a drafted session moves out of its
+ * status group into Drafts.
+ */
+export function inboxGroupForSession(model: InboxModel, sessionId: string): InboxGroupKey | null {
+  if (sessionId.length === 0) return null;
+  if (model.drafts.some((draft) => draft.sessionId === sessionId)) return 'drafts';
+  const has = (rows: readonly InboxSessionRow[]) =>
+    rows.some((row) => row.session.id === sessionId);
+  if (has(model.needs)) return 'needs';
+  if (has(model.working)) return 'working';
+  if (has(model.pinned)) return 'pinned';
+  if (has(model.recent)) return 'recent';
+  if (has(model.archived)) return 'archived';
+  return null;
 }

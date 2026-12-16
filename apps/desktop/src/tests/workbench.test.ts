@@ -1205,3 +1205,79 @@ describe('mid-turn steer state (T55)', () => {
     expect(state.turns[1].notices).toEqual([]);
   });
 });
+
+
+describe('T71 ephemeral new-thread draft vs a background turn (T64)', () => {
+  /** Ephemeral draft displayed while SESSION_ID's turn runs in the background. */
+  function detached(): WorkbenchState {
+    return {
+      ...baseState(),
+      activeSessionId: null,
+      activeSession: null,
+      turns: [],
+      busy: true,
+      runningSessionId: SESSION_ID,
+      streamingTurnId: null,
+      todos: [],
+      diagnostics: {},
+      permissions: [],
+    };
+  }
+
+  it('ignores deltas, tools, todos and errors from the background turn', () => {
+    const state = detached();
+    const afterDelta = apply(state, textDelta('background bleed'), NOW + 1);
+    expect(afterDelta.turns).toEqual([]);
+    expect(afterDelta.activeSessionId).toBeNull();
+    expect(afterDelta.streamingTurnId).toBeNull();
+    const afterTool = apply(state, started('call-bg', 'bash', { command: 'ls' }), NOW + 2);
+    expect(afterTool.turns).toEqual([]);
+    const afterTodo = apply(
+      state,
+      { type: 'todo_list_updated', session_id: SESSION_ID, todos: [{ id: 't1', content: 'bg', status: 'pending' }] },
+      NOW + 3,
+    );
+    expect(afterTodo.todos).toEqual([]);
+    const afterError = apply(
+      state,
+      { type: 'error', session_id: SESSION_ID, message: 'background failed', fatal: false },
+      NOW + 4,
+    );
+    expect(afterError.ledgerNotices).toEqual([]);
+    expect(afterError.alerts).toEqual([]);
+  });
+
+  it('settles a background turn_finished without adopting the session or touching the empty draft', () => {
+    const state = detached();
+    const after = apply(state, finished('completed', 2), NOW + 5);
+    expect(after.busy).toBe(false);
+    expect(after.runningSessionId).toBeNull();
+    expect(after.activeSessionId).toBeNull();
+    expect(after.activeSession).toBeNull();
+    expect(after.turns).toEqual([]);
+    expect(after.permissions).toEqual([]);
+    // Once idle, the first send's session_created + deltas are adopted normally.
+    let sending = beginOptimisticTurn(after, 'first prompt from the new thread', NOW + 6);
+    expect(sending.turns).toHaveLength(1);
+    sending = apply(
+      sending,
+      {
+        type: 'session_created',
+        session_id: SESSION_ID_2,
+        parent_id: null,
+        title: '',
+        workspace_path: '/work/demo',
+        mode: 'build',
+        model_id: 'claude-sonnet-4-5',
+        created_at: NOW + 6,
+      },
+      NOW + 7,
+    );
+    expect(sending.activeSessionId).toBe(SESSION_ID_2);
+    expect(sending.turns).toHaveLength(1);
+    sending = apply(sending, textDelta('first token', MESSAGE_ID, SESSION_ID_2), NOW + 8);
+    expect(sending.turns[0]?.blocks.map((block) => (block.kind === 'text' ? block.text : ''))).toEqual([
+      'first token',
+    ]);
+  });
+});

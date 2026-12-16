@@ -571,6 +571,31 @@ pub async fn new_session(state: State<'_, Arc<AppRuntime>>) -> Result<SessionDet
     state.inner().new_session().await
 }
 
+/// T71: enter the ephemeral new-thread composer without creating a session row.
+#[tauri::command]
+pub async fn begin_new_thread(
+    state: State<'_, Arc<AppRuntime>>,
+) -> Result<WorkspaceSnapshot, String> {
+    state.inner().begin_new_thread().await
+}
+
+/// T71: ids of abandoned empty sessions (top-level, childless, untitled, zero
+/// messages) that the WebView may hide and safely prune.
+#[tauri::command]
+pub async fn list_empty_sessions(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<String>, String> {
+    state.inner().list_empty_sessions().await
+}
+
+/// T71: delete abandoned empty sessions not in `keepIds` (pinned/archived/
+/// hidden/unread/muted/saved-draft ids); returns the ids actually removed.
+#[tauri::command]
+pub async fn prune_empty_sessions(
+    state: State<'_, Arc<AppRuntime>>,
+    keep_ids: Vec<String>,
+) -> Result<Vec<String>, String> {
+    state.inner().prune_empty_sessions(&keep_ids).await
+}
+
 /// Make an existing workspace session active and return its stored transcript.
 #[tauri::command]
 pub async fn load_session(
