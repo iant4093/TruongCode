@@ -27,6 +27,14 @@
 // Font-size changes apply live to every mounted xterm (`options.fontSize` →
 // `fit()` → xterm `onResize` → `terminal_resize`), preserving the scroll
 // position of scrolled-up views where possible.
+// T103: each xterm instance also owns a `SearchAddon` (search, highlight all
+// matches, active-match decoration, scroll-to-match and match count). A
+// compact in-panel search bar opens with ⌘F/Ctrl+F while the terminal owns
+// focus (or the toolbar Search button / right-click Find in terminal), runs a
+// live search as you type, exposes Case sensitive / Regex / Whole word
+// toggles, Enter/↓ next, Shift+Enter/↑ previous and Esc/X close (focus goes
+// back to the terminal). Search only covers the active tab's xterm buffer and
+// is re-targeted on tab switch; closing/hiding the panel closes the bar.
 
 import {
   memo,
@@ -35,23 +43,30 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type ChangeEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
+import { SearchAddon } from '@xterm/addon-search';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import {
+  CaseSensitive,
   ChevronDown,
+  ChevronUp,
   ClipboardPaste,
   Copy,
   Eraser,
   Plus,
   Quote as QuoteIcon,
+  Regex,
   RotateCcw,
+  Search,
   SquareTerminal,
   TextSelect,
+  WholeWord,
   X,
 } from 'lucide-react';
 import '@xterm/xterm/css/xterm.css';
@@ -103,6 +118,19 @@ import {
   terminalTabTooltip,
   type TerminalTab,
 } from '../lib/terminal';
+import {
+  EMPTY_TERMINAL_SEARCH_RESULT,
+  TERMINAL_SEARCH_DEFAULT_FLAGS,
+  TERMINAL_SEARCH_HIGHLIGHT_LIMIT,
+  isTerminalSearchShortcut,
+  terminalSearchDirectionForKey,
+  terminalSearchOptions,
+  terminalSearchShortcutLabel,
+  terminalSearchStatus,
+  validateTerminalSearchQuery,
+  type TerminalSearchFlags,
+  type TerminalSearchResult,
+} from '../lib/terminalSearch';
 
 export interface TerminalPanelProps {
   /** Panel visible state owned by App (⌘J / composer button / palette). */
@@ -136,6 +164,10 @@ export interface TerminalPanelProps {
 interface TerminalRuntime {
   term: Terminal;
   fit: FitAddon;
+  /** T103: real xterm search addon attached to this terminal instance. */
+  search: SearchAddon;
+  /** `SearchAddon.onDidChangeResults` subscription (disposed with the terminal). */
+  searchResults: { dispose(): void };
   container: HTMLDivElement;
   /** Input typed before `terminal_open` resolved, flushed once the id exists. */
   pendingInput: string[];
@@ -148,7 +180,28 @@ interface TerminalMenuState {
   hasSelection: boolean;
 }
 
-type TerminalMenuAction = 'copy' | 'quote' | 'paste' | 'select-all' | 'clear' | 'new' | 'close';
+type TerminalMenuAction =
+  | 'copy'
+  | 'quote'
+  | 'paste'
+  | 'select-all'
+  | 'find'
+  | 'clear'
+  | 'new'
+  | 'close';
+
+interface TerminalSearchUiState extends TerminalSearchFlags {
+  open: boolean;
+  query: string;
+}
+
+const DEFAULT_SEARCH_UI_STATE: TerminalSearchUiState = {
+  open: false,
+  query: '',
+  ...TERMINAL_SEARCH_DEFAULT_FLAGS,
+};
+
+type TerminalSearchDirection = 'start' | 'restart' | 'next' | 'previous';
 
 function isMacPlatform(): boolean {
   if (typeof navigator === 'undefined') return false;
@@ -178,7 +231,11 @@ function currentMonoFont(): string {
 
 function terminalOptions(fontSize: number = TERMINAL_FONT_SIZE_DEFAULT) {
   return {
-    allowProposedApi: false,
+    // T103: `@xterm/addon-search@0.16` (the official SearchAddon for xterm 6)
+    // needs xterm's proposed API for its selection position (`getSelectionPosition`)
+    // and match decorations (`registerDecoration`) — both throw unless this is
+    // enabled. Nothing else in the panel uses proposed APIs.
+    allowProposedApi: true,
     cursorBlink: true,
     cursorStyle: 'bar' as const,
     fontFamily: currentMonoFont(),
@@ -214,6 +271,13 @@ function TerminalPanelImpl({
   const [menu, setMenuState] = useState<TerminalMenuState | null>(null);
   const [notice, setNoticeState] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
+  // T103: in-panel search UI (per panel; the query/toggles are remembered while
+  // the app is open, never persisted to disk).
+  const [search, setSearchState] = useState<TerminalSearchUiState>(DEFAULT_SEARCH_UI_STATE);
+  const [searchResult, setSearchResult] = useState<TerminalSearchResult>(
+    EMPTY_TERMINAL_SEARCH_RESULT,
+  );
+  const [searchError, setSearchError] = useState<string | null>(null);
 
   // T96: resolve availability-aware effective shell for new tabs + live font.
   const {
@@ -245,6 +309,18 @@ function TerminalPanelImpl({
   const menuValueRef = useRef<TerminalMenuState | null>(null);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestHeightRef = useRef(height);
+  const searchRef = useRef<TerminalSearchUiState>(DEFAULT_SEARCH_UI_STATE);
+  searchRef.current = search;
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const openSearchRef = useRef<() => void>(() => undefined);
+  const runSearchRef = useRef<(direction: TerminalSearchDirection) => void>(() => undefined);
+  // Last search inputs seen by the live-search effect, so it can tell a new
+  // query (keep the current match when it still matches) from opening the bar,
+  // a tab switch or an option toggle (restart from the top of the buffer).
+  const previousSearchRef = useRef<TerminalSearchUiState & { activeKey: number | null }>({
+    ...DEFAULT_SEARCH_UI_STATE,
+    activeKey: null,
+  });
 
   const runtimesRef = useRef<Map<number, TerminalRuntime>>(new Map());
   const containersRef = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -315,6 +391,99 @@ function TerminalPanelImpl({
     if (key !== null) fitRuntime(key);
   }, [fitRuntime]);
 
+  // --- T103: in-panel search (xterm SearchAddon) ---------------------------
+
+  const clearRuntimeSearch = useCallback((runtime: TerminalRuntime, clearSelection = true) => {
+    try {
+      runtime.search.clearDecorations();
+    } catch {
+      // The addon/terminal may already be disposed while a tab closes.
+    }
+    if (clearSelection) {
+      try {
+        runtime.term.clearSelection();
+      } catch {
+        // Same as above.
+      }
+    }
+  }, []);
+
+  const runTerminalSearch = useCallback(
+    (direction: TerminalSearchDirection) => {
+      const state = searchRef.current;
+      const key = activeKeyRef.current;
+      const runtime = key === null ? undefined : runtimesRef.current.get(key);
+      if (!state.open || runtime === undefined) return;
+      const query = state.query;
+      const error = validateTerminalSearchQuery(query, state.regex);
+      if (error !== null) {
+        clearRuntimeSearch(runtime);
+        setSearchResult(EMPTY_TERMINAL_SEARCH_RESULT);
+        setSearchError(error);
+        return;
+      }
+      if (query.length === 0) {
+        clearRuntimeSearch(runtime);
+        setSearchResult(EMPTY_TERMINAL_SEARCH_RESULT);
+        setSearchError(null);
+        return;
+      }
+      try {
+        if (direction === 'restart') {
+          // Start at the top of the buffer. The addon keeps the current match
+          // when an extended query still matches, so only a fresh search (bar
+          // opened/retargeted, toggle changed) clears decorations + selection.
+          clearRuntimeSearch(runtime);
+        }
+        const options = terminalSearchOptions(state, currentResolvedScheme());
+        if (direction === 'previous') runtime.search.findPrevious(query, options);
+        else runtime.search.findNext(query, options);
+        setSearchError(null);
+      } catch {
+        // A pattern/column the engine rejects or a disposed buffer must never
+        // crash the panel: clear highlights and report an honest error.
+        clearRuntimeSearch(runtime);
+        setSearchResult(EMPTY_TERMINAL_SEARCH_RESULT);
+        setSearchError('Search failed');
+      }
+    },
+    [clearRuntimeSearch],
+  );
+
+  const openSearch = useCallback(() => {
+    setMenu(null);
+    const current = searchRef.current;
+    if (current.open) {
+      // Already open (⌘F again / menu item): focus and select the query.
+      const input = searchInputRef.current;
+      if (input !== null) {
+        input.focus();
+        input.select();
+      }
+      return;
+    }
+    setSearchState((previous) => (previous.open ? previous : { ...previous, open: true }));
+  }, [setMenu]);
+
+  const closeSearch = useCallback(
+    (restoreFocus = true) => {
+      for (const runtime of runtimesRef.current.values()) {
+        clearRuntimeSearch(runtime);
+      }
+      const key = activeKeyRef.current;
+      setSearchState((current) => (current.open ? { ...current, open: false } : current));
+      setSearchResult(EMPTY_TERMINAL_SEARCH_RESULT);
+      setSearchError(null);
+      if (restoreFocus && key !== null) focusRuntime(key);
+    },
+    [clearRuntimeSearch, focusRuntime],
+  );
+
+  // Mutable mirrors so the xterm key handler / async mount callback always call
+  // the latest callbacks without re-creating runtimes on every render.
+  openSearchRef.current = openSearch;
+  runSearchRef.current = runTerminalSearch;
+
   // --- terminal data / resize / exit --------------------------------------
 
   const handleTerminalData = useCallback((key: number, data: string) => {
@@ -363,8 +532,25 @@ function TerminalPanelImpl({
           void openExternalUrl(uri).catch(() => undefined);
         }),
       );
+      // T103: one real SearchAddon per xterm instance. `highlightLimit` matches
+      // the addon default; matches beyond it are not highlighted/counted.
+      const search = new SearchAddon({ highlightLimit: TERMINAL_SEARCH_HIGHLIGHT_LIMIT });
+      term.loadAddon(search);
       term.open(container);
-      const runtime: TerminalRuntime = { term, fit, container, pendingInput: [] };
+      const runtime: TerminalRuntime = {
+        term,
+        fit,
+        search,
+        searchResults: { dispose: () => undefined },
+        container,
+        pendingInput: [],
+      };
+      runtime.searchResults = search.onDidChangeResults((event) => {
+        // Only the active tab's count is displayed; a background tab re-runs
+        // its search when it becomes active again.
+        if (activeKeyRef.current !== key) return;
+        setSearchResult({ resultIndex: event.resultIndex, resultCount: event.resultCount });
+      });
       runtimesRef.current.set(key, runtime);
 
       term.onData((data) => {
@@ -382,6 +568,14 @@ function TerminalPanelImpl({
         // the app-level keydown handler and must not be typed into the shell.
         const mac = isMacPlatform();
         if (eventMatchesChords(event, toggleChordsRef.current, mac)) return false;
+        if (isTerminalSearchShortcut(event, mac)) {
+          // T103: ⌘F/Ctrl+F opens the in-panel search and never reaches the
+          // PTY (no ^F to the shell). preventDefault also keeps the App-level
+          // keymap from opening the transcript find bar or the WebView find.
+          event.preventDefault();
+          openSearchRef.current();
+          return false;
+        }
         if (isTerminalCopyShortcut(event, mac)) {
           const selection = term.getSelection();
           if (selection.length > 0) {
@@ -459,7 +653,10 @@ function TerminalPanelImpl({
         if (activeKeyRef.current === key && openRef.current && visibleRef.current) {
           requestAnimationFrame(() => {
             fitRuntime(key);
-            focusRuntime(key);
+            // T103: a shell starting/restarting while the search bar is open
+            // must not steal focus away from the query field.
+            if (searchRef.current.open) searchInputRef.current?.focus();
+            else focusRuntime(key);
           });
         }
       } finally {
@@ -468,6 +665,55 @@ function TerminalPanelImpl({
     },
     [fitRuntime, focusRuntime, updateTabs],
   );
+
+  // T103: dispose the search addon + its result subscription together with the
+  // terminal (explicitly, even though xterm also disposes loaded addons).
+  const disposeRuntime = useCallback((runtime: TerminalRuntime) => {
+    try {
+      runtime.searchResults.dispose();
+    } catch {
+      // Already disposed.
+    }
+    try {
+      runtime.search.dispose();
+    } catch {
+      // Already disposed.
+    }
+    try {
+      runtime.term.dispose();
+    } catch {
+      // Already disposed.
+    }
+  }, []);
+
+  // T103: replace the SearchAddon attached to a terminal after its buffer was
+  // cleared/reset. `term.clear()` does not invalidate the addon's internal
+  // line cache (and leaves old result/decorations state behind), so a fresh
+  // addon is the honest way to reset matches for the new buffer. The old
+  // addon + result listener are disposed and a new listener is registered.
+  const rebuildRuntimeSearch = useCallback((key: number, runtime: TerminalRuntime) => {
+    try {
+      runtime.searchResults.dispose();
+    } catch {
+      // Already disposed.
+    }
+    try {
+      runtime.search.dispose();
+    } catch {
+      // Already disposed.
+    }
+    const search = new SearchAddon({ highlightLimit: TERMINAL_SEARCH_HIGHLIGHT_LIMIT });
+    runtime.search = search;
+    runtime.searchResults = search.onDidChangeResults((event) => {
+      if (activeKeyRef.current !== key) return;
+      setSearchResult({ resultIndex: event.resultIndex, resultCount: event.resultCount });
+    });
+    try {
+      runtime.term.loadAddon(search);
+    } catch {
+      // A disposed terminal is being torn down; nothing left to search.
+    }
+  }, []);
 
   const createTab = useCallback(() => {
     const current = tabsRef.current;
@@ -485,13 +731,16 @@ function TerminalPanelImpl({
     (key: number) => {
       setMenu(null);
       if (activeKeyRef.current === key) {
-        focusRuntime(key);
+        // T103: with the search bar open the query field keeps focus; Enter/↑/↓
+        // continue to step matches in this tab.
+        if (searchRef.current.open) searchInputRef.current?.focus();
+        else focusRuntime(key);
         return;
       }
       setActiveKey(key);
       requestAnimationFrame(() => {
         fitRuntime(key);
-        focusRuntime(key);
+        if (!searchRef.current.open) focusRuntime(key);
       });
     },
     [fitRuntime, focusRuntime, setActiveKey, setMenu],
@@ -506,13 +755,7 @@ function TerminalPanelImpl({
       const runtime = runtimesRef.current.get(key);
       runtimesRef.current.delete(key);
       containersRef.current.delete(key);
-      if (runtime) {
-        try {
-          runtime.term.dispose();
-        } catch {
-          // Already disposed.
-        }
-      }
+      if (runtime) disposeRuntime(runtime);
       if (tab.id !== null) void closeTerminal(tab.id).catch(() => undefined);
       updateTabs((previous) => previous.filter((candidate) => candidate.key !== key));
       setMenu(null);
@@ -521,6 +764,8 @@ function TerminalPanelImpl({
       }
       if (current.length <= 1) {
         // Closing the last terminal closes the panel (the shells are all gone).
+        // T103: closing the last terminal also closes the search bar.
+        closeSearch(false);
         suppressCreateRef.current = true;
         onClosePanel();
         return;
@@ -528,11 +773,11 @@ function TerminalPanelImpl({
       if (neighbour !== null) {
         requestAnimationFrame(() => {
           fitRuntime(neighbour);
-          focusRuntime(neighbour);
+          if (!searchRef.current.open) focusRuntime(neighbour);
         });
       }
     },
-    [fitRuntime, focusRuntime, onClosePanel, setActiveKey, setMenu, updateTabs],
+    [closeSearch, disposeRuntime, fitRuntime, focusRuntime, onClosePanel, setActiveKey, setMenu, updateTabs],
   );
 
   const restartTab = useCallback(
@@ -540,11 +785,19 @@ function TerminalPanelImpl({
       const runtime = runtimesRef.current.get(key);
       if (!runtime) return;
       runtime.pendingInput.length = 0;
+      // T103: a restarted shell gets a fresh buffer — clear search decorations
+      // and (when this is the searched tab) re-run the query against it.
+      const searchWasOpen = searchRef.current.open && activeKeyRef.current === key;
+      clearRuntimeSearch(runtime);
       try {
         runtime.term.reset();
       } catch {
         // A fresh shell still works even if reset failed.
       }
+      // T103: reset() replaces the buffer; swap in a fresh SearchAddon so no
+      // cached lines/results from the old buffer survive.
+      rebuildRuntimeSearch(key, runtime);
+      if (searchWasOpen) runSearchRef.current('restart');
       updateTabs((current) =>
         current.map((tab) =>
           tab.key === key ? createTerminalTab(key, workspaceRef.current || tab.cwd) : tab,
@@ -553,7 +806,7 @@ function TerminalPanelImpl({
       setMenu(null);
       void startTab(key);
     },
-    [setMenu, startTab, updateTabs],
+    [clearRuntimeSearch, rebuildRuntimeSearch, setMenu, startTab, updateTabs],
   );
 
   // --- right-click menu ----------------------------------------------------
@@ -576,7 +829,7 @@ function TerminalPanelImpl({
       const runtime = runtimesRef.current.get(key);
       const hasSelection = runtime?.term.hasSelection() ?? false;
       const width = 208;
-      const height = 300;
+      const height = 330;
       const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1024;
       const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 768;
       // Keyboard-invoked contextmenu (Shift+F10) reports 0,0: anchor near the
@@ -632,8 +885,25 @@ function TerminalPanelImpl({
           runtime?.term.selectAll();
           focusRuntime(current.key);
           return;
+        case 'find':
+          // T103: open (or refocus) the in-panel search for the active tab.
+          openSearch();
+          return;
         case 'clear':
           runtime?.term.clear();
+          // T103: the cleared buffer invalidates the old match count; swap in
+          // a fresh SearchAddon (its line cache would otherwise still hold the
+          // pre-clear rows) and re-run the live query on the new buffer.
+          if (runtime !== undefined) {
+            rebuildRuntimeSearch(current.key, runtime);
+            if (searchRef.current.open && current.key === activeKeyRef.current) {
+              runSearchRef.current('restart');
+              // Keep the search interaction active: focus stays in the query
+              // field (Esc still closes the bar and returns to the terminal).
+              searchInputRef.current?.focus();
+              return;
+            }
+          }
           focusRuntime(current.key);
           return;
         case 'new':
@@ -646,7 +916,17 @@ function TerminalPanelImpl({
           return;
       }
     },
-    [closeTab, createTab, focusRuntime, onQuote, pasteFromClipboard, setMenu, setNotice],
+    [
+      closeTab,
+      createTab,
+      focusRuntime,
+      onQuote,
+      openSearch,
+      pasteFromClipboard,
+      rebuildRuntimeSearch,
+      setMenu,
+      setNotice,
+    ],
   );
 
   const handleMenuKeyDown = useCallback(
@@ -765,6 +1045,14 @@ function TerminalPanelImpl({
     wasPanelShownRef.current = panelShown;
   }, [panelShown, retryShellList]);
 
+  // T103: hiding/closing the panel closes the search bar and clears its
+  // highlights (the shells, buffers and remembered query stay alive for the
+  // next time the bar is opened).
+  useEffect(() => {
+    if (panelShown || !searchRef.current.open) return;
+    closeSearch(false);
+  }, [panelShown, closeSearch]);
+
   // Workspace switch: every shell belonged to the old workspace. Close all of
   // them (including in-flight starts), clear tabs, and let the create effect
   // open a fresh terminal in the new workspace when the panel is open.
@@ -772,20 +1060,21 @@ function TerminalPanelImpl({
     if (workspaceRef.current === workspacePath) return;
     workspaceRef.current = workspacePath;
     for (const runtime of runtimesRef.current.values()) {
-      try {
-        runtime.term.dispose();
-      } catch {
-        // Already disposed.
-      }
+      disposeRuntime(runtime);
     }
     runtimesRef.current.clear();
     containersRef.current.clear();
     startingRef.current.clear();
+    // T103: a workspace switch starts fresh terminals — drop the search UI
+    // state (query, toggles, highlights) along with them.
+    setSearchState(DEFAULT_SEARCH_UI_STATE);
+    setSearchResult(EMPTY_TERMINAL_SEARCH_RESULT);
+    setSearchError(null);
     updateTabs(() => []);
     setActiveKey(null);
     setMenu(null);
     void closeAllTerminals().catch(() => undefined);
-  }, [workspacePath, setActiveKey, setMenu, updateTabs]);
+  }, [workspacePath, disposeRuntime, setActiveKey, setMenu, updateTabs]);
 
   // Fit + focus when the panel opens, becomes visible, or switches tabs.
   useEffect(() => {
@@ -794,10 +1083,48 @@ function TerminalPanelImpl({
       const key = activeKeyRef.current;
       if (key === null) return;
       fitRuntime(key);
-      focusRuntime(key);
+      // T103: while the search bar is open, a tab switch keeps the query field
+      // focused so Enter/↑/↓ retarget the newly active terminal.
+      if (searchRef.current.open) searchInputRef.current?.focus();
+      else focusRuntime(key);
     });
     return () => cancelAnimationFrame(frame);
   }, [open, visible, activeKey, tabs.length, fitRuntime, focusRuntime]);
+
+  // T103: focus + select the query whenever the search bar opens (⌘F, toolbar
+  // button, right-click menu or re-opening with a remembered query).
+  useEffect(() => {
+    if (!search.open) return;
+    const input = searchInputRef.current;
+    if (input !== null) {
+      input.focus();
+      input.select();
+    }
+  }, [search.open]);
+
+  // T103: live search. Runs after the mount effect above, so a tab created in
+  // this commit already has its runtime/SearchAddon. A changed query extends
+  // the current match when it still matches (`start`); opening the bar, a tab
+  // switch or a toggle change restarts from the top of the active buffer.
+  useEffect(() => {
+    const previous = previousSearchRef.current;
+    previousSearchRef.current = { ...search, activeKey };
+    if (!search.open) return;
+    const queryChanged = previous.query !== search.query;
+    const flagsChanged =
+      previous.caseSensitive !== search.caseSensitive ||
+      previous.regex !== search.regex ||
+      previous.wholeWord !== search.wholeWord;
+    const opened = !previous.open;
+    const retargeted = previous.activeKey !== activeKey;
+    if (retargeted) {
+      for (const [runtimeKey, runtime] of runtimesRef.current) {
+        if (runtimeKey !== activeKey) clearRuntimeSearch(runtime);
+      }
+    }
+    if (opened || retargeted || flagsChanged) runTerminalSearch('restart');
+    else if (queryChanged) runTerminalSearch('start');
+  }, [search, activeKey, visible, tabs.length, clearRuntimeSearch, runTerminalSearch]);
 
   // Keep xterm sized with the pane (window resize, panel drag, tab switches).
   useEffect(() => {
@@ -936,11 +1263,7 @@ function TerminalPanelImpl({
     return () => {
       mountedRef.current = false;
       for (const runtime of runtimesRef.current.values()) {
-        try {
-          runtime.term.dispose();
-        } catch {
-          // Already disposed.
-        }
+        disposeRuntime(runtime);
       }
       runtimesRef.current.clear();
       containersRef.current.clear();
@@ -948,7 +1271,7 @@ function TerminalPanelImpl({
       tabsRef.current = [];
       if (hadTerminals) void closeAllTerminals().catch(() => undefined);
     };
-  }, []);
+  }, [disposeRuntime]);
 
   useEffect(
     () => () => {
@@ -1033,10 +1356,89 @@ function TerminalPanelImpl({
     [activateTab],
   );
 
+  // --- T103: search UI handlers --------------------------------------------
+
+  const handlePanelKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLElement>) => {
+      if (event.defaultPrevented) return;
+      if (!isTerminalSearchShortcut(event, isMacPlatform())) return;
+      // ⌘F/Ctrl+F anywhere inside the terminal panel (tab buttons, toolbar,
+      // context menu) opens the panel search. Focus outside the panel never
+      // reaches this handler, so the transcript find bar keeps working there;
+      // xterm's own handler above already opens it without sending ^F to the
+      // shell and marks the event defaultPrevented.
+      event.preventDefault();
+      event.stopPropagation();
+      openSearch();
+    },
+    [openSearch],
+  );
+
+  const handleSearchQueryChange = useCallback((event: ChangeEvent<HTMLInputElement>) => {
+    // Never trim: spaces are meaningful in terminal output (indentation, etc.).
+    const query = event.target.value;
+    setSearchState((current) => ({ ...current, query }));
+  }, []);
+
+  const toggleSearchFlag = useCallback((flag: keyof TerminalSearchFlags) => {
+    setSearchState((current) => ({ ...current, [flag]: !current[flag] }));
+  }, []);
+
+  const handleSearchInputKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLInputElement>) => {
+      if (isTerminalSearchShortcut(event, isMacPlatform())) {
+        // ⌘F/Ctrl+F while typing in the query refreshes like browser find.
+        event.preventDefault();
+        event.stopPropagation();
+        event.currentTarget.select();
+        return;
+      }
+      // Let an IME composition own its keys (Enter/arrow/Escape cancel the
+      // composition); never step matches mid-compose.
+      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeSearch(true);
+        return;
+      }
+      const direction = terminalSearchDirectionForKey(event);
+      if (direction !== null) {
+        event.preventDefault();
+        event.stopPropagation();
+        runSearchRef.current(direction);
+      }
+    },
+    [closeSearch],
+  );
+
+  const handleSearchBarKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (event.defaultPrevented) return;
+      if (event.key !== 'Escape') return;
+      // Esc from a toggle/nav button closes the bar and restores terminal focus
+      // (the input handles its own Esc and stops propagation first).
+      event.preventDefault();
+      event.stopPropagation();
+      closeSearch(true);
+    },
+    [closeSearch],
+  );
+
+  const keepSearchFocus = useCallback((event: ReactMouseEvent<HTMLButtonElement>) => {
+    // Clicking a toggle/next/previous button must not blur the query field, so
+    // typing continues to edit the query after a mouse click.
+    event.preventDefault();
+  }, []);
+
   const shown = open && visible;
   const mac = isMacPlatform();
   const copyHint = mac ? '⌘C' : 'Ctrl+Shift+C';
   const pasteHint = pasteShortcutLabel(mac);
+  const findHint = terminalSearchShortcutLabel(mac);
+  const searchStatus = terminalSearchStatus(search.query, searchResult, searchError);
+  const searchHasMatches =
+    searchError === null && search.query.length > 0 && searchResult.resultCount > 0;
   const visibleTabs = tabs;
 
   return (
@@ -1056,6 +1458,7 @@ function TerminalPanelImpl({
       aria-hidden={!shown}
       data-testid="terminal-panel"
       data-terminal-state={shown ? 'open' : 'closed'}
+      onKeyDown={handlePanelKeyDown}
     >
       <div
         className="terminal-resize-handle"
@@ -1137,6 +1540,21 @@ function TerminalPanelImpl({
           </button>
         </div>
         <div className="terminal-panel-actions">
+          <button
+            type="button"
+            className="terminal-panel-action"
+            aria-label="Find in terminal"
+            aria-pressed={search.open}
+            title={`Find in terminal · ${findHint}`}
+            data-testid="terminal-search-button"
+            disabled={tabs.length === 0}
+            onClick={() => {
+              if (searchRef.current.open) closeSearch(true);
+              else openSearch();
+            }}
+          >
+            <Search size={15} strokeWidth={1.9} aria-hidden="true" />
+          </button>
           <button
             type="button"
             className="terminal-panel-action"
@@ -1253,6 +1671,117 @@ function TerminalPanelImpl({
             <span>Starting terminal…</span>
           </div>
         )}
+        {search.open && shown && tabs.length > 0 && (
+          <div
+            className="terminal-search"
+            role="search"
+            aria-label="Find in terminal"
+            data-testid="terminal-search"
+            onKeyDown={handleSearchBarKeyDown}
+          >
+            <Search size={14} className="terminal-search-icon" aria-hidden="true" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              className="terminal-search-input"
+              aria-label="Find in terminal"
+              placeholder="Find in terminal"
+              value={search.query}
+              spellCheck={false}
+              autoComplete="off"
+              autoCapitalize="off"
+              autoCorrect="off"
+              data-testid="terminal-search-input"
+              onChange={handleSearchQueryChange}
+              onKeyDown={handleSearchInputKeyDown}
+            />
+            <span
+              className={`terminal-search-status${
+                searchStatus.tone === 'no-match' || searchStatus.tone === 'error' ? ' is-empty' : ''
+              }${searchStatus.tone === 'error' ? ' is-error' : ''}`}
+              role="status"
+              aria-live="polite"
+              data-testid="terminal-search-status"
+              data-tone={searchStatus.tone}
+              title={searchError !== null ? 'Invalid regular expression' : undefined}
+            >
+              {searchStatus.text}
+            </span>
+            <span className="terminal-search-toggles" role="group" aria-label="Search options">
+              <button
+                type="button"
+                className="terminal-search-button"
+                aria-label="Case sensitive"
+                aria-pressed={search.caseSensitive}
+                title="Case sensitive"
+                data-testid="terminal-search-case"
+                onMouseDown={keepSearchFocus}
+                onClick={() => toggleSearchFlag('caseSensitive')}
+              >
+                <CaseSensitive size={15} strokeWidth={1.9} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="terminal-search-button"
+                aria-label="Regular expression"
+                aria-pressed={search.regex}
+                title="Regular expression (regex)"
+                data-testid="terminal-search-regex"
+                onMouseDown={keepSearchFocus}
+                onClick={() => toggleSearchFlag('regex')}
+              >
+                <Regex size={15} strokeWidth={1.9} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="terminal-search-button"
+                aria-label="Whole word"
+                aria-pressed={search.wholeWord}
+                title="Whole word"
+                data-testid="terminal-search-whole-word"
+                onMouseDown={keepSearchFocus}
+                onClick={() => toggleSearchFlag('wholeWord')}
+              >
+                <WholeWord size={15} strokeWidth={1.9} aria-hidden="true" />
+              </button>
+            </span>
+            <span className="terminal-search-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className="terminal-search-button"
+              aria-label="Previous match"
+              title="Previous match (Shift+Enter / ↑)"
+              data-testid="terminal-search-previous"
+              disabled={!searchHasMatches}
+              onMouseDown={keepSearchFocus}
+              onClick={() => runSearchRef.current('previous')}
+            >
+              <ChevronUp size={15} strokeWidth={1.9} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="terminal-search-button"
+              aria-label="Next match"
+              title="Next match (Enter / ↓)"
+              data-testid="terminal-search-next"
+              disabled={!searchHasMatches}
+              onMouseDown={keepSearchFocus}
+              onClick={() => runSearchRef.current('next')}
+            >
+              <ChevronDown size={15} strokeWidth={1.9} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="terminal-search-button terminal-search-close"
+              aria-label="Close search"
+              title="Close search (Esc)"
+              data-testid="terminal-search-close"
+              onClick={() => closeSearch(true)}
+            >
+              <X size={14} strokeWidth={2} aria-hidden="true" />
+            </button>
+          </div>
+        )}
       </div>
       {notice !== null && (
         <div className="terminal-notice" role="status" aria-live="polite" data-testid="terminal-notice">
@@ -1314,6 +1843,17 @@ function TerminalPanelImpl({
           >
             <TextSelect size={13} strokeWidth={1.8} aria-hidden="true" />
             <span className="terminal-menu-label">Select all</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="terminal-menu-item"
+            data-testid="terminal-menu-find"
+            onClick={() => handleMenuAction('find')}
+          >
+            <Search size={13} strokeWidth={1.8} aria-hidden="true" />
+            <span className="terminal-menu-label">Find in terminal</span>
+            <kbd className="terminal-menu-shortcut">{findHint}</kbd>
           </button>
           <button
             type="button"
