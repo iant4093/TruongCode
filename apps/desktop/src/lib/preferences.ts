@@ -20,7 +20,7 @@ import {
   sanitizeKeymapOverrides,
   type KeymapOverrides,
 } from './keymap';
-import { MAX_OPEN_TABS, normalizeActiveTabId, normalizeOpenTabs, type OpenTab } from './tabs';
+import { HARD_MAX_OPEN_TABS, normalizeActiveTabId, normalizeOpenTabs, type OpenTab } from './tabs';
 import {
   DEFAULT_THEME_PRESET,
   normalizeThemePreset,
@@ -302,7 +302,9 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     raw.interfaceLayout === 'inbox';
   const followUpOk = raw.followUpBehavior === 'steer' || raw.followUpBehavior === 'queue';
   const submitKeyOk = raw.questionSubmitKey === 'enter' || raw.questionSubmitKey === 'modEnter';
-  const openTabs = normalizeOpenTabs(raw.openTabs).slice(0, MAX_OPEN_TABS);
+  // T73: restore up to the hard ceiling (20) so a legacy 15-tab list survives
+  // the upgrade; the auto-managed soft cap (8) trims LRU tabs on the next open.
+  const openTabs = normalizeOpenTabs(raw.openTabs).slice(0, HARD_MAX_OPEN_TABS);
   const activeTabId = normalizeActiveTabId(openTabs, raw.activeTabId);
   return {
     spellcheck: boolOr(raw.spellcheck, DEFAULT_PREFERENCES.spellcheck),

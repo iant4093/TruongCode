@@ -11574,133 +11574,13 @@ html[data-resolved-scheme='light'] .session-result-source {
   min-height: 12px;
 }
 
-/* Side tabs: "Open tabs" section in the sidebar above the session list. */
-.sidebar-tabs {
-  margin: 6px 0 2px;
-  min-width: 0;
-}
-
-.sidebar-tabs-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 4px 4px 3px 10px;
-}
-
+/* Generic quiet uppercase section label (used by sidebar groups and menus). */
 .sidebar-section-label {
   color: #777;
   font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.05em;
   text-transform: uppercase;
-}
-
-.sidebar-tabs-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 1px;
-}
-
-.sidebar-tabs-action {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: #8a8a8a;
-  cursor: pointer;
-}
-
-.sidebar-tabs-action:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.08);
-  color: #e5e5e5;
-}
-
-.sidebar-tabs-action:disabled {
-  opacity: 0.35;
-  cursor: default;
-}
-
-.sidebar-tabs-list {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  max-height: 174px;
-  overflow-y: auto;
-  padding: 1px 0;
-}
-
-.sidebar-tab-row {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  border-radius: 6px;
-}
-
-.sidebar-tab-row.is-active {
-  background: #2c2c2c;
-}
-
-.sidebar-tab {
-  flex: 1 1 auto;
-  min-width: 0;
-  gap: 7px;
-  padding: 6px 4px 6px 9px;
-  font-size: 12.5px;
-}
-
-.sidebar-tab:hover:not(:disabled) {
-  background: transparent;
-}
-
-.sidebar-tab-title {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.sidebar-tab-row.is-active .sidebar-tab {
-  color: #f0f0f0;
-}
-
-.sidebar-tab-busy {
-  color: var(--ok, #6ee7a0);
-  flex: none;
-}
-
-.sidebar-tab-close {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  margin-right: 3px;
-  padding: 0;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: #8a8a8a;
-  opacity: 0.55;
-  cursor: pointer;
-}
-
-.sidebar-tab-row:hover .sidebar-tab-close,
-.sidebar-tab-row.is-active .sidebar-tab-close,
-.sidebar-tab-close:focus-visible {
-  opacity: 1;
-}
-
-.sidebar-tab-close:hover {
-  background: rgba(255, 255, 255, 0.1);
-  color: #eee;
 }
 
 /* Top tabs layout: single column — top bar + main panel. */
@@ -12012,25 +11892,6 @@ html[data-resolved-scheme='light'] .sidebar-rail-button.is-active {
 
 html[data-resolved-scheme='light'] .sidebar-section-label {
   color: #8a857b;
-}
-
-html[data-resolved-scheme='light'] .sidebar-tab-row.is-active {
-  background: rgba(0, 0, 0, 0.07);
-}
-
-html[data-resolved-scheme='light'] .sidebar-tab-row.is-active .sidebar-tab {
-  color: #1f1e1b;
-}
-
-html[data-resolved-scheme='light'] .sidebar-tab-close,
-html[data-resolved-scheme='light'] .sidebar-tabs-action {
-  color: #6f6b62;
-}
-
-html[data-resolved-scheme='light'] .sidebar-tab-close:hover,
-html[data-resolved-scheme='light'] .sidebar-tabs-action:hover:not(:disabled) {
-  background: rgba(0, 0, 0, 0.07);
-  color: #1f1e1b;
 }
 
 html[data-resolved-scheme='light'] .top-tabs-bar {
@@ -15327,7 +15188,6 @@ html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='def
 }
 
 html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) .sidebar-rail-button.is-active,
-html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) .sidebar-tab-row.is-active,
 html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) .top-tabs-icon-button.is-active {
   background: var(--preset-active);
   color: var(--preset-text);
@@ -17478,8 +17338,8 @@ html[data-resolved-scheme='light'] .browser-tool-button.is-active {
 
 /* ===== T56 background session viewing additions ===== */
 
-/* Running indicators: the top strip already uses `.top-tab-busy` and the
-   sidebar Open tabs use `.sidebar-tab-busy`; session rows and Home/Search
+/* Running indicators: the Top tabs strip uses `.top-tab-busy` and the compact
+   Side tab strip uses `.session-tab-busy` (T73); session rows and Home/Search
    result rows get the same quiet spinner so the running session stays
    findable while another session is displayed. */
 .session-row-running,
@@ -17780,9 +17640,6 @@ html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='def
   border-radius: 50%;
   background: var(--info-text);
   box-shadow: 0 0 0 2px rgba(156, 196, 240, 0.14);
-}
-.sidebar-tab-unread {
-  margin-left: -1px;
 }
 .top-tab-unread {
   margin-left: 1px;
@@ -18343,3 +18200,319 @@ html[data-resolved-scheme='light'] .composer-agent-menu { background: #ffffff; b
 html[data-resolved-scheme='light'] .composer-agent-option:hover,
 html[data-resolved-scheme='light'] .composer-agent-option:focus-visible { background: rgba(0, 0, 0, 0.055); }
 html[data-resolved-scheme='light'] .composer-agent-option.is-active { background: rgba(0, 0, 0, 0.04); }
+
+/* ==========================================================================
+   T73 — Auto-managed open tabs: compact Side-layout strip + auto-manage menu note
+   ========================================================================== */
+
+/* The Side tabs strip is one slim row at the top of the workbench only (the
+   sidebar no longer has an Open-tabs section). It sits above the in-panel
+   session header; the empty new-thread stage remains centered in the rest of
+   the panel. Horizontal overflow scrolls inside `.session-tabs-scroll` while
+   + New tab and the Tab actions menu stay pinned on the right. */
+.session-tabs-strip {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  padding: 5px 10px 4px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+}
+
+.session-tabs-scroll {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  padding: 1px;
+}
+
+.session-tabs-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.session-tab {
+  flex: 0 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 84px;
+  max-width: 184px;
+  height: 26px;
+  padding: 0 3px 0 8px;
+  border-radius: 6px;
+  color: #9a9a9a;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  outline: none;
+}
+
+.session-tab:hover {
+  background: rgba(255, 255, 255, 0.055);
+  color: #e8e8e8;
+}
+
+.session-tab.is-active {
+  background: #242424;
+  color: #f0f0f0;
+  box-shadow: inset 0 0 0 1px #343434;
+}
+
+.session-tab:focus-visible {
+  box-shadow: inset 0 0 0 2px #6b6b6b;
+}
+
+.session-tab.is-busy {
+  color: #d8d8d8;
+}
+
+.session-tab-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-tab-busy {
+  flex: none;
+  color: var(--ok, #6ee7a0);
+}
+
+.session-tab-pin {
+  flex: none;
+  color: #858585;
+}
+
+.session-tab.is-active .session-tab-pin {
+  color: #bdbdbd;
+}
+
+.session-tab-close {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 19px;
+  height: 19px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: #9a9a9a;
+  opacity: 0.55;
+  cursor: pointer;
+}
+
+.session-tab:hover .session-tab-close,
+.session-tab.is-active .session-tab-close,
+.session-tab-close:focus-visible {
+  opacity: 1;
+}
+
+.session-tab-close:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+}
+
+.session-tabs-add {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #9a9a9a;
+  cursor: pointer;
+}
+
+.session-tabs-add:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: #eee;
+}
+
+.session-tabs-add:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.session-tabs-actions {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+}
+
+.session-tabs-menu-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  width: 34px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #9a9a9a;
+  cursor: pointer;
+}
+
+.session-tabs-menu-trigger:hover:not(:disabled),
+.session-tabs-menu-trigger[aria-expanded='true'] {
+  background: rgba(255, 255, 255, 0.08);
+  color: #eee;
+}
+
+.session-tabs-menu-trigger:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.session-tabs-menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  z-index: 95;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 232px;
+  padding: 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: #1f1f20;
+  box-shadow:
+    0 18px 50px rgba(0, 0, 0, 0.6),
+    0 4px 14px rgba(0, 0, 0, 0.35);
+}
+
+.session-tabs-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #e6e6e6;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.session-tabs-menu-item:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.session-tabs-menu-item:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.session-tabs-menu-sep {
+  height: 1px;
+  margin: 4px 4px;
+  background: var(--border-subtle);
+}
+
+/* Shared policy note at the bottom of both tab-actions menus. */
+.tabs-menu-note {
+  margin: 3px 2px 1px;
+  padding: 6px 7px 3px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 400;
+  line-height: 1.45;
+  white-space: normal;
+}
+
+.top-tabs-menu {
+  min-width: 232px;
+}
+
+.top-tab-pin {
+  flex: none;
+  color: #8a8a8a;
+}
+
+.top-tab.is-active .top-tab-pin {
+  color: #bdbdbd;
+}
+
+html[data-resolved-scheme='light'] .session-tabs-strip {
+  border-bottom-color: #e5e1d9;
+}
+
+html[data-resolved-scheme='light'] .session-tab {
+  color: #625e56;
+}
+
+html[data-resolved-scheme='light'] .session-tab:hover {
+  background: rgba(0, 0, 0, 0.05);
+  color: #1f1e1b;
+}
+
+html[data-resolved-scheme='light'] .session-tab.is-active {
+  background: #ffffff;
+  color: #1f1e1b;
+  box-shadow: inset 0 0 0 1px #d8d4cb;
+}
+
+html[data-resolved-scheme='light'] .session-tab.is-busy {
+  color: #1f1e1b;
+}
+
+html[data-resolved-scheme='light'] .session-tab-pin,
+html[data-resolved-scheme='light'] .top-tab-pin {
+  color: #6f6b62;
+}
+
+html[data-resolved-scheme='light'] .session-tab-close,
+html[data-resolved-scheme='light'] .session-tabs-add,
+html[data-resolved-scheme='light'] .session-tabs-menu-trigger {
+  color: #6f6b62;
+}
+
+html[data-resolved-scheme='light'] .session-tab-close:hover,
+html[data-resolved-scheme='light'] .session-tabs-add:hover:not(:disabled),
+html[data-resolved-scheme='light'] .session-tabs-menu-trigger:hover:not(:disabled),
+html[data-resolved-scheme='light'] .session-tabs-menu-trigger[aria-expanded='true'] {
+  background: rgba(0, 0, 0, 0.06);
+  color: #1f1e1b;
+}
+
+html[data-resolved-scheme='light'] .session-tabs-menu {
+  background: #ffffff;
+  border-color: #d3cec4;
+  box-shadow:
+    0 18px 50px rgba(31, 30, 27, 0.18),
+    0 4px 14px rgba(31, 30, 27, 0.12);
+}
+
+html[data-resolved-scheme='light'] .session-tabs-menu-item {
+  color: #1f1e1b;
+}
+
+html[data-resolved-scheme='light'] .session-tabs-menu-item:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.06);
+}
+
+html[data-resolved-scheme='light'] .session-tabs-menu-sep,
+html[data-resolved-scheme='light'] .tabs-menu-note {
+  border-color: #e3dfd7;
+}

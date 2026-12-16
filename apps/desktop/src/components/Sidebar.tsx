@@ -23,7 +23,6 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronsUpDown,
-  Copy,
   CornerDownRight,
   Folder,
   Folders,
@@ -33,13 +32,10 @@ import {
   MoreHorizontal,
   Pin,
   Plus,
-  RotateCcw,
   Search,
   Settings as SettingsIcon,
-  X,
 } from 'lucide-react';
 import type { HomeOverview, ProjectDto, SessionDto } from '../contract';
-import type { TabView } from '../lib/tabs';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
 import { layoutSessions, sessionTitle } from '../lib/sessions';
 import {
@@ -118,13 +114,6 @@ function SidebarImpl({
   sessionMenuId,
   onOpenSessionMenu,
   onRetryOverview,
-  tabs,
-  canReopenTab,
-  onSelectTab,
-  onCloseTab,
-  onReopenTab,
-  onDuplicateTab,
-  onOpenTabMenu,
   onProjectContextMenu,
 }: {
   /** Effective shortcut hints (follows user rebinds); defaults when omitted. */
@@ -200,17 +189,8 @@ function SidebarImpl({
   onOpenSessionMenu: (sessionId: string, anchor: HTMLElement, point?: ContextMenuPoint) => void;
   /** T62: retry a failed cross-workspace overview load (All-projects scope). */
   onRetryOverview?: () => void;
-  /** T27: open the tab context menu at the pointer for a sidebar open tab. */
-  onOpenTabMenu?: (tabId: string, anchor: HTMLElement, point: ContextMenuPoint) => void;
   /** T27: open the project-switcher context menu at the pointer. */
   onProjectContextMenu?: (anchor: HTMLElement, point: ContextMenuPoint) => void;
-  /** T22 open session tabs shown in the sidebar's Open tabs section. */
-  tabs: readonly TabView[];
-  canReopenTab: boolean;
-  onSelectTab: (tabId: string) => void;
-  onCloseTab: (tabId: string) => void;
-  onReopenTab: () => void;
-  onDuplicateTab: () => void;
 }) {
   const [collapsedGroups, setCollapsedGroups] = useState<readonly string[]>([]);
   const model = useMemo(
@@ -515,105 +495,6 @@ function SidebarImpl({
             )}
           </button>
         </div>
-
-        {ready && !inboxMode && tabs.length > 0 && (
-          <section className="sidebar-tabs" aria-label="Open tabs">
-            <div className="sidebar-tabs-head">
-              <span className="sidebar-section-label">Open tabs</span>
-              <span className="sidebar-tabs-actions">
-                <button
-                  type="button"
-                  className="sidebar-tabs-action"
-                  aria-label="Duplicate tab"
-                  title="Duplicate tab"
-                  disabled={pending || locked}
-                  onClick={onDuplicateTab}
-                >
-                  <Copy size={12} aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  className="sidebar-tabs-action"
-                  aria-label="Reopen closed tab"
-                  title={shortcutTitle('Reopen closed tab', hints.reopenClosedTab)}
-                  disabled={!canReopenTab || pending || locked}
-                  onClick={onReopenTab}
-                >
-                  <RotateCcw size={12} aria-hidden="true" />
-                </button>
-              </span>
-            </div>
-            <div className="sidebar-tabs-list" role="tablist" aria-label="Open tabs">
-              {tabs.map((tab) => (
-                <div
-                  key={tab.id}
-                  className={`sidebar-tab-row${tab.active ? ' is-active' : ''}${
-                    tab.busy ? ' is-busy' : ''
-                  }`}
-                  onContextMenu={(event) => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    const tabButton =
-                      event.currentTarget.querySelector<HTMLElement>('.sidebar-tab') ??
-                      event.currentTarget;
-                    onOpenTabMenu?.(tab.id, tabButton, {
-                      x: event.clientX,
-                      y: event.clientY,
-                    });
-                  }}
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={tab.active}
-                    className="nav-item sidebar-tab"
-                    data-tab-id={tab.id}
-                    data-session-id={tab.sessionId}
-                    data-unread={tab.unread ? 'true' : undefined}
-                    title={tab.unread ? `${tab.title} · Unread` : tab.title}
-                    disabled={pending || locked}
-                    onClick={() => onSelectTab(tab.id)}
-                    onKeyDown={(event) => {
-                      if (
-                        event.key === 'ContextMenu' ||
-                        (event.shiftKey && event.key === 'F10')
-                      ) {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        onOpenTabMenu?.(tab.id, event.currentTarget, pointFromElement(event.currentTarget));
-                      }
-                    }}
-                  >
-                    {tab.busy ? (
-                      <Loader2 size={13} className="spin sidebar-tab-busy" aria-label="Turn running" />
-                    ) : (
-                      <MessageSquare size={13} aria-hidden="true" />
-                    )}
-                    {tab.unread && !tab.busy && (
-                      <span
-                        className="tab-unread-dot sidebar-tab-unread"
-                        data-testid={`tab-unread-${tab.sessionId}`}
-                        aria-label="Unread"
-                        title="Unread"
-                      />
-                    )}
-                    <span className="sidebar-tab-title">{tab.title}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="sidebar-tab-close"
-                    aria-label={`Close ${tab.title}`}
-                    title={shortcutTitle('Close tab', hints.closeTab)}
-                    disabled={locked}
-                    onClick={() => onCloseTab(tab.id)}
-                  >
-                    <X size={12} aria-hidden="true" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          </section>
-        )}
 
         {ready && (
           <button
