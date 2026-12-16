@@ -35,6 +35,14 @@
 // toggles, Enter/↓ next, Shift+Enter/↑ previous and Esc/X close (focus goes
 // back to the terminal). Search only covers the active tab's xterm buffer and
 // is re-targeted on tab switch; closing/hiding the panel closes the bar.
+// T109: font family (curated installed-font stacks; `system` follows the
+// existing app mono stack), line height (1.0–1.6), cursor style (bar default /
+// block / underline) and cursor blink are preferences applied live to every
+// mounted xterm (`options.fontFamily` / `lineHeight` / `cursorStyle` /
+// `cursorBlink` → `fit()` → `onResize` → `terminal_resize`), preserving the
+// scrolled-up anchor where possible. New tabs mount with the current
+// appearance; no shell/PTY is restarted and the T96 font-size path is the same
+// live reflow.
 
 import {
   memo,
@@ -95,6 +103,23 @@ import {
   normalizeTerminalShell,
   type TerminalShellId,
 } from '../lib/terminalSettings';
+import {
+  DEFAULT_TERMINAL_CURSOR_BLINK,
+  DEFAULT_TERMINAL_CURSOR_STYLE,
+  DEFAULT_TERMINAL_FONT_FAMILY,
+  TERMINAL_LINE_HEIGHT_DEFAULT,
+  mergeTerminalOptions,
+  normalizeTerminalCursorBlink,
+  normalizeTerminalCursorStyle,
+  normalizeTerminalFontFamily,
+  normalizeTerminalLineHeight,
+  readTerminalSystemMono,
+  resolveTerminalAppearance,
+  terminalFontStack,
+  type TerminalAppearancePreferences,
+  type TerminalCursorStyle,
+  type TerminalFontFamilyId,
+} from '../lib/terminalAppearance';
 import { useTerminalShells } from '../lib/useTerminalShells';
 import {
   TERMINAL_DEFAULT_HEIGHT,
@@ -153,6 +178,14 @@ export interface TerminalPanelProps {
   terminalShell?: TerminalShellId;
   /** T96: xterm font size in px (11–20, default 13). */
   terminalFontSize?: number;
+  /** T109: curated terminal font family id (`system` = current mono stack). */
+  terminalFontFamily?: TerminalFontFamilyId;
+  /** T109: xterm line-height multiplier (1.0–1.6, default 1.2). */
+  terminalLineHeight?: number;
+  /** T109: xterm cursor style (default `bar`). */
+  terminalCursorStyle?: TerminalCursorStyle;
+  /** T109: blink the xterm cursor (default true). */
+  terminalCursorBlink?: boolean;
   /**
    * T49: add the selected terminal output to the composer's quote cards (App's
    * shared `handleAddQuote`). The menu's Quote item is enabled only with a
@@ -212,41 +245,28 @@ function pasteShortcutLabel(isMac: boolean): string {
   return isMac ? '⌘V' : 'Ctrl+Shift+V';
 }
 
-/** Effective monospace stack (`--font-mono`, driven by Settings → code font). */
-function currentMonoFont(): string {
-  if (typeof document === 'undefined' || typeof window === 'undefined') {
-    return 'ui-monospace, SFMono-Regular, Consolas, monospace';
-  }
-  try {
-    const value = window
-      .getComputedStyle(document.documentElement)
-      .getPropertyValue('--font-mono')
-      .trim();
-    if (value.length > 0) return value;
-  } catch {
-    // Fall through to the default stack.
-  }
-  return 'ui-monospace, SFMono-Regular, Consolas, monospace';
-}
-
-function terminalOptions(fontSize: number = TERMINAL_FONT_SIZE_DEFAULT) {
-  return {
-    // T103: `@xterm/addon-search@0.16` (the official SearchAddon for xterm 6)
-    // needs xterm's proposed API for its selection position (`getSelectionPosition`)
-    // and match decorations (`registerDecoration`) — both throw unless this is
-    // enabled. Nothing else in the panel uses proposed APIs.
-    allowProposedApi: true,
-    cursorBlink: true,
-    cursorStyle: 'bar' as const,
-    fontFamily: currentMonoFont(),
-    fontSize,
-    lineHeight: 1.2,
-    macOptionIsMeta: true,
-    minimumContrastRatio: 1,
-    rightClickSelectsWord: false,
-    scrollback: TERMINAL_SCROLLBACK,
-    theme: terminalThemeFor(currentResolvedScheme(), currentThemePreset()),
-  };
+/**
+ * xterm options for a new runtime: fixed panel options + the current T96/T109
+ * appearance (font family stack, size, line height, cursor style/blink). The
+ * live effects below mutate the same fields on already mounted terminals.
+ */
+function terminalOptions(appearance: TerminalAppearancePreferences = {}) {
+  return mergeTerminalOptions(
+    {
+      // T103: `@xterm/addon-search@0.16` (the official SearchAddon for xterm 6)
+      // needs xterm's proposed API for its selection position (`getSelectionPosition`)
+      // and match decorations (`registerDecoration`) — both throw unless this is
+      // enabled. Nothing else in the panel uses proposed APIs.
+      allowProposedApi: true,
+      macOptionIsMeta: true,
+      minimumContrastRatio: 1,
+      rightClickSelectsWord: false,
+      scrollback: TERMINAL_SCROLLBACK,
+      theme: terminalThemeFor(currentResolvedScheme(), currentThemePreset()),
+    },
+    appearance,
+    readTerminalSystemMono(),
+  );
 }
 
 const DEFAULT_TOGGLE_CHORDS: readonly string[] = ['Mod+J'];
@@ -261,6 +281,10 @@ function TerminalPanelImpl({
   onQuote,
   terminalShell = 'default',
   terminalFontSize = TERMINAL_FONT_SIZE_DEFAULT,
+  terminalFontFamily = DEFAULT_TERMINAL_FONT_FAMILY,
+  terminalLineHeight = TERMINAL_LINE_HEIGHT_DEFAULT,
+  terminalCursorStyle = DEFAULT_TERMINAL_CURSOR_STYLE,
+  terminalCursorBlink = DEFAULT_TERMINAL_CURSOR_BLINK,
 }: TerminalPanelProps) {
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
   const [activeKey, setActiveKeyState] = useState<number | null>(null);
@@ -286,12 +310,24 @@ function TerminalPanelImpl({
     retry: retryShellList,
   } = useTerminalShells();
   const fontSize = clampTerminalFontSize(terminalFontSize);
+  const fontFamily = normalizeTerminalFontFamily(terminalFontFamily);
+  const lineHeight = normalizeTerminalLineHeight(terminalLineHeight);
+  const cursorStyle = normalizeTerminalCursorStyle(terminalCursorStyle);
+  const cursorBlink = normalizeTerminalCursorBlink(terminalCursorBlink);
   const preferredShell = normalizeTerminalShell(terminalShell);
   const effectiveShell = effectiveTerminalShell(preferredShell, terminalShells);
   const effectiveShellRef = useRef<TerminalShellId>(effectiveShell);
   effectiveShellRef.current = effectiveShell;
-  const fontSizeRef = useRef(fontSize);
-  fontSizeRef.current = fontSize;
+  // T109: latest validated appearance (used by new runtimes in `mountRuntime`,
+  // whose callback is stable and must not close over a stale render).
+  const appearanceRef = useRef<TerminalAppearancePreferences>({});
+  appearanceRef.current = {
+    terminalFontFamily: fontFamily,
+    terminalFontSize: fontSize,
+    terminalLineHeight: lineHeight,
+    terminalCursorStyle: cursorStyle,
+    terminalCursorBlink: cursorBlink,
+  };
 
   // Mutable mirrors so event handlers / async callbacks always see live state
   // without re-subscribing listeners on every React render.
@@ -523,7 +559,7 @@ function TerminalPanelImpl({
   const mountRuntime = useCallback(
     (key: number, container: HTMLDivElement) => {
       if (runtimesRef.current.has(key)) return;
-      const term = new Terminal(terminalOptions(fontSizeRef.current));
+      const term = new Terminal(terminalOptions(appearanceRef.current));
       const fit = new FitAddon();
       term.loadAddon(fit);
       term.loadAddon(
@@ -1159,10 +1195,15 @@ function TerminalPanelImpl({
     const root = document.documentElement;
     const applyAppearance = () => {
       const theme = terminalThemeFor(currentResolvedScheme(), currentThemePreset());
-      const fontFamily = currentMonoFont();
+      // T109: `system` follows the app's live `--font-mono`; a curated family
+      // keeps its own fixed stack (the observer must never override it).
+      const resolvedFontFamily = resolveTerminalAppearance(
+        appearanceRef.current,
+        readTerminalSystemMono(),
+      ).fontFamily;
       for (const runtime of runtimesRef.current.values()) {
         runtime.term.options.theme = theme;
-        runtime.term.options.fontFamily = fontFamily;
+        runtime.term.options.fontFamily = resolvedFontFamily;
       }
       requestAnimationFrame(() => fitActive());
     };
@@ -1171,20 +1212,54 @@ function TerminalPanelImpl({
     return () => observer.disconnect();
   }, [fitActive]);
 
-  // T96: apply the terminal font size live to every mounted xterm. Setting
-  // `options.fontSize` reflows rows; `fit()` recalculates cols/rows and
-  // xterm's `onResize` handler sends the new size to the PTY. Scrolled-up
-  // views keep their anchor line where the buffer still allows it.
-  const appliedFontSizeRef = useRef(fontSize);
+  // T96/T109: apply font size and the T109 appearance (font family, line
+  // height, cursor style/blink) live to every mounted xterm. Setting these
+  // options reflows cells/rows; `fit()` recalculates cols/rows and xterm's
+  // `onResize` handler sends the new size to the PTY. Scrolled-up views keep
+  // their anchor line where the buffer still allows it. Cursor-only changes
+  // still run the same best-effort fit/anchor path (a no-op when metrics did
+  // not change) so all appearance controls share one live-update pipeline.
+  const appliedAppearanceRef = useRef({
+    fontSize,
+    fontFamily,
+    lineHeight,
+    cursorStyle,
+    cursorBlink,
+  });
   useEffect(() => {
-    if (appliedFontSizeRef.current === fontSize) return;
-    appliedFontSizeRef.current = fontSize;
+    const applied = appliedAppearanceRef.current;
+    const fontSizeChanged = applied.fontSize !== fontSize;
+    const fontFamilyChanged = applied.fontFamily !== fontFamily;
+    const lineHeightChanged = applied.lineHeight !== lineHeight;
+    const cursorStyleChanged = applied.cursorStyle !== cursorStyle;
+    const cursorBlinkChanged = applied.cursorBlink !== cursorBlink;
+    if (
+      !fontSizeChanged &&
+      !fontFamilyChanged &&
+      !lineHeightChanged &&
+      !cursorStyleChanged &&
+      !cursorBlinkChanged
+    ) {
+      return;
+    }
+    appliedAppearanceRef.current = {
+      fontSize,
+      fontFamily,
+      lineHeight,
+      cursorStyle,
+      cursorBlink,
+    };
+    const fontFamilyStack = terminalFontStack(fontFamily, readTerminalSystemMono());
     const saved = Array.from(runtimesRef.current.entries()).map(([key, runtime]) => {
       const buffer = runtime.term.buffer?.active;
       const viewportY = buffer?.viewportY ?? 0;
       const atBottom = buffer === undefined || viewportY >= buffer.baseY;
       try {
-        runtime.term.options.fontSize = fontSize;
+        if (fontSizeChanged) runtime.term.options.fontSize = fontSize;
+        if (fontFamilyChanged) runtime.term.options.fontFamily = fontFamilyStack;
+        if (lineHeightChanged) runtime.term.options.lineHeight = lineHeight;
+        if (cursorStyleChanged) runtime.term.options.cursorStyle = cursorStyle;
+        if (cursorBlinkChanged) runtime.term.options.cursorBlink = cursorBlink;
       } catch {
         // A disposed runtime is already gone from the map; skip it below.
       }
@@ -1214,7 +1289,7 @@ function TerminalPanelImpl({
       requestAnimationFrame(() => fitActive());
     });
     return () => cancelAnimationFrame(frame);
-  }, [fontSize, fitActive]);
+  }, [fontSize, fontFamily, lineHeight, cursorStyle, cursorBlink, fitActive]);
 
   // Context menu: focus first item, close on outside pointer/window blur.
   useEffect(() => {
@@ -1452,12 +1527,17 @@ function TerminalPanelImpl({
         {
           ...(shown ? { height: `${effectiveHeight}px` } : {}),
           '--terminal-font-size': `${fontSize}px`,
+          '--terminal-font-family': terminalFontStack(fontFamily, readTerminalSystemMono()),
         } as CSSProperties
       }
       aria-label="Terminal"
       aria-hidden={!shown}
       data-testid="terminal-panel"
       data-terminal-state={shown ? 'open' : 'closed'}
+      data-terminal-font-family={fontFamily}
+      data-terminal-line-height={String(lineHeight)}
+      data-terminal-cursor-style={cursorStyle}
+      data-terminal-cursor-blink={cursorBlink ? 'true' : 'false'}
       onKeyDown={handlePanelKeyDown}
     >
       <div

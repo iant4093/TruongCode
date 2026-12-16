@@ -22899,6 +22899,13 @@ AD
 
 .terminal-xterm {
   font-size: var(--terminal-font-size, 13px);
+  font-family: var(
+    --terminal-font-family,
+    ui-monospace,
+    SFMono-Regular,
+    Consolas,
+    monospace
+  );
 }
 
 .terminal-shell-control {
@@ -22976,7 +22983,7 @@ AD
   align-items: center;
   justify-content: center;
   flex: none;
-  min-width: 58px;
+  min-width: 92px;
   height: 42px;
   padding: 0 10px;
   border: 1px solid var(--border-subtle);
@@ -22984,7 +22991,9 @@ AD
   background: var(--surface-input);
   color: var(--text-primary);
   font-family: var(--font-mono);
+  font-size: 13px;
   line-height: 1.2;
+  white-space: nowrap;
   overflow: hidden;
 }
 
@@ -22998,9 +23007,102 @@ AD
   flex: none;
 }
 
+/* T109 — terminal appearance group (font family, line height, cursor). */
+.terminal-appearance-group {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.terminal-appearance-heading {
+  padding: 10px 16px 1px;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+
+.terminal-appearance-select {
+  min-width: 168px;
+  max-width: 100%;
+}
+
+.terminal-cursor-select {
+  min-width: 118px;
+}
+
+.terminal-lineheight-control {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.terminal-lineheight-select {
+  min-width: 80px;
+  padding-right: 26px;
+}
+
+.terminal-appearance-value {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  min-height: 28px;
+  padding: 2px 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  background: var(--surface-input);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.settings-terminal-appearance-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  padding: 0 16px 12px;
+}
+
+.settings-terminal-appearance-note {
+  flex: 1 1 220px;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.terminal-appearance-reset {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
 @media (max-width: 1050px) {
   .terminal-shell-select {
     min-width: 150px;
+  }
+
+  .terminal-appearance-select {
+    min-width: 132px;
+  }
+
+  .terminal-cursor-select {
+    min-width: 100px;
+  }
+
+  .terminal-appearance-heading {
+    padding: 9px 12px 1px;
+  }
+
+  .settings-terminal-appearance-foot {
+    padding: 0 12px 10px;
   }
 
   .settings-terminal-detail {

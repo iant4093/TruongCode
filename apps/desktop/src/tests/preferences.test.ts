@@ -74,6 +74,10 @@ describe('UI preference defaults', () => {
   codeFont: 'system',
   terminalShell: 'default',
   terminalFontSize: 13,
+  terminalFontFamily: 'system',
+  terminalLineHeight: 1.2,
+  terminalCursorStyle: 'bar',
+  terminalCursorBlink: true,
   notifyAgent: true,
       notifyPermissions: true,
       notifyQuestions: true,
@@ -216,6 +220,106 @@ describe('preference validation', () => {
       zoom: 110,
       terminalShell: 'default',
       terminalFontSize: 13,
+    });
+  });
+
+  it('T109 validates terminalFontFamily, terminalLineHeight, terminalCursorStyle and terminalCursorBlink: curated ids, clamp/quantize, corrupt fallback, round-trip', () => {
+    // Defaults preserve the pre-T109 terminal rendering: system mono stack,
+    // 1.2 line height, bar cursor, blinking cursor.
+    expect(DEFAULT_PREFERENCES.terminalFontFamily).toBe('system');
+    expect(DEFAULT_PREFERENCES.terminalLineHeight).toBe(1.2);
+    expect(DEFAULT_PREFERENCES.terminalCursorStyle).toBe('bar');
+    expect(DEFAULT_PREFERENCES.terminalCursorBlink).toBe(true);
+    expect(parsePreferences({})).toMatchObject({
+      terminalFontFamily: 'system',
+      terminalLineHeight: 1.2,
+      terminalCursorStyle: 'bar',
+      terminalCursorBlink: true,
+    });
+    // Every curated font family id round-trips; arbitrary names/CSS do not.
+    for (const family of ['system', 'sf-mono', 'menlo', 'monaco', 'jetbrains-mono', 'fira-code'] as const) {
+      expect(parsePreferences({ terminalFontFamily: family }).terminalFontFamily).toBe(family);
+    }
+    for (const bad of ['Comic Sans', 'Menlo; background:red', 'url(evil)', "Menlo'}", '', 'MENLO', 42, null, {}, []]) {
+      expect(parsePreferences({ terminalFontFamily: bad }).terminalFontFamily).toBe('system');
+    }
+    // Line height: finite numbers clamp to 1.0–1.6 and quantize to 0.1; all
+    // seven selectable values round-trip; non-numbers/non-finite → 1.2.
+    for (const height of [1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6]) {
+      expect(parsePreferences({ terminalLineHeight: height }).terminalLineHeight).toBe(height);
+    }
+    expect(parsePreferences({ terminalLineHeight: 0.1 }).terminalLineHeight).toBe(1.0);
+    expect(parsePreferences({ terminalLineHeight: -4 }).terminalLineHeight).toBe(1.0);
+    expect(parsePreferences({ terminalLineHeight: 9 }).terminalLineHeight).toBe(1.6);
+    expect(parsePreferences({ terminalLineHeight: 1.26 }).terminalLineHeight).toBe(1.3);
+    expect(parsePreferences({ terminalLineHeight: 1.049 }).terminalLineHeight).toBe(1.0);
+    expect(parsePreferences({ terminalLineHeight: 99.9 }).terminalLineHeight).toBe(1.6);
+    for (const bad of ['1.4', null, undefined, true, {}, [], Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(parsePreferences({ terminalLineHeight: bad }).terminalLineHeight).toBe(1.2);
+    }
+    // Cursor style: only block/bar/underline; everything else → bar.
+    for (const style of ['block', 'bar', 'underline'] as const) {
+      expect(parsePreferences({ terminalCursorStyle: style }).terminalCursorStyle).toBe(style);
+    }
+    for (const bad of ['beam', 'BLOCK', '', 'block; x', 1, null, {}, []]) {
+      expect(parsePreferences({ terminalCursorStyle: bad }).terminalCursorStyle).toBe('bar');
+    }
+    // Blink: strict booleans only; truthy/falsy non-booleans → true default.
+    expect(parsePreferences({ terminalCursorBlink: false }).terminalCursorBlink).toBe(false);
+    expect(parsePreferences({ terminalCursorBlink: true }).terminalCursorBlink).toBe(true);
+    for (const bad of ['false', 'true', 0, 1, null, undefined, {}, []]) {
+      expect(parsePreferences({ terminalCursorBlink: bad }).terminalCursorBlink).toBe(true);
+    }
+    // Persisted round-trip through localStorage keeps all four T109 fields plus
+    // the untouched T96 shell/font-size preferences.
+    const storage = memoryStorage();
+    const chosen: UiPreferences = {
+      ...DEFAULT_PREFERENCES,
+      terminalShell: 'zsh',
+      terminalFontSize: 17,
+      terminalFontFamily: 'jetbrains-mono',
+      terminalLineHeight: 1.5,
+      terminalCursorStyle: 'block',
+      terminalCursorBlink: false,
+    };
+    expect(savePreferences(chosen, storage)).toBe(true);
+    expect(loadPreferences(storage)).toEqual(chosen);
+    // A stored object with explicit T109 fields loads them verbatim.
+    // A pre-T109 (T96/T103-era) stored object without the four fields loads
+    // the rendering-preserving defaults; the T96 fields still round-trip.
+    storage.setItem(
+      PREFS_STORAGE_KEY,
+      JSON.stringify({
+        spellcheck: false,
+        terminalShell: 'bash',
+        terminalFontSize: 16,
+        terminalFontFamily: 'menlo',
+        terminalLineHeight: 1.4,
+        terminalCursorStyle: 'underline',
+        terminalCursorBlink: false,
+      }),
+    );
+    expect(loadPreferences(storage)).toMatchObject({
+      spellcheck: false,
+      terminalShell: 'bash',
+      terminalFontSize: 16,
+      terminalFontFamily: 'menlo',
+      terminalLineHeight: 1.4,
+      terminalCursorStyle: 'underline',
+      terminalCursorBlink: false,
+    });
+    storage.setItem(
+      PREFS_STORAGE_KEY,
+      JSON.stringify({ spellcheck: false, terminalShell: 'sh', terminalFontSize: 15 }),
+    );
+    expect(loadPreferences(storage)).toMatchObject({
+      spellcheck: false,
+      terminalShell: 'sh',
+      terminalFontSize: 15,
+      terminalFontFamily: 'system',
+      terminalLineHeight: 1.2,
+      terminalCursorStyle: 'bar',
+      terminalCursorBlink: true,
     });
   });
 
