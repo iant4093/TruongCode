@@ -261,6 +261,12 @@ describe('MCP management helpers (T13)', () => {
     url: '',
     env_keys: ['API_TOKEN', 'MODE'],
     header_keys: [],
+    connected: true,
+    tool_count: 3,
+    prompt_count: 1,
+    resource_count: 2,
+    resource_template_count: 1,
+    has_instructions: true,
   };
   const httpServer: McpServerSetting = {
     name: 'remote',
@@ -272,6 +278,12 @@ describe('MCP management helpers (T13)', () => {
     url: 'https://mcp.example.test/mcp',
     env_keys: [],
     header_keys: ['Authorization'],
+    connected: false,
+    tool_count: 0,
+    prompt_count: 0,
+    resource_count: 0,
+    resource_template_count: 0,
+    has_instructions: false,
   };
 
   it('builds a clean add form and prefills edit fields without any stored secret', () => {

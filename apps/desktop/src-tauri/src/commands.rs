@@ -20,9 +20,9 @@ use crate::attachments::{
     read_image_attachment as read_image_attachment_file, AttachmentInput, ReadImageAttachment,
 };
 use crate::dto::{
-    ComposerMenu, HomeOverview, McpImportApplyResult, McpImportPreview, ModelDto, ProjectDto,
-    SendPromptResult, SessionDetail, SessionDto, SessionReview, SettingsOverview,
-    SteerPromptResult, UndoResult, WorkspaceSnapshot,
+    ComposerMenu, HomeOverview, McpImportApplyResult, McpImportPreview, McpPromptResultDto,
+    ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto, SessionReview,
+    SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
 };
 use crate::open_in::OpenInEditor;
 use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionResolved};
@@ -418,6 +418,25 @@ pub async fn open_session_anywhere(
 #[tauri::command]
 pub async fn get_composer_menu(state: State<'_, Arc<AppRuntime>>) -> Result<ComposerMenu, String> {
     state.inner().composer_menu().await
+}
+
+/// Invoke one connected MCP prompt (`prompts/get`) and return the rendered prompt
+/// text ready to send as the next user prompt (T57).
+///
+/// `arguments` maps declared prompt argument names to values; missing required
+/// or unknown arguments, unknown prompts/servers and transport failures are
+/// clean error strings.
+#[tauri::command]
+pub async fn invoke_mcp_prompt(
+    state: State<'_, Arc<AppRuntime>>,
+    server: String,
+    prompt: String,
+    arguments: std::collections::BTreeMap<String, String>,
+) -> Result<McpPromptResultDto, String> {
+    state
+        .inner()
+        .invoke_mcp_prompt(&server, &prompt, arguments)
+        .await
 }
 
 /// Compact the active session's conversation context now (`/compact`).

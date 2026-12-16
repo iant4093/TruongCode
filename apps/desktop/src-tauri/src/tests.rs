@@ -5207,11 +5207,116 @@ async fn handle_mock_mcp_connection(
         "initialize" => (
             json!({
                 "protocolVersion": "2025-06-18",
-                "capabilities": { "tools": {} },
+                "capabilities": { "tools": {}, "prompts": {}, "resources": {} },
                 "serverInfo": { "name": "mock-mcp", "version": "0.1.0" },
+                "instructions": "Desktop demo MCP instructions.\nAlways cite the source.",
             }),
             Some("mock-session-1"),
         ),
+        "prompts/list" => (
+            json!({
+                "prompts": [
+                    {
+                        "name": "review",
+                        "title": "Code Review",
+                        "description": "Review a topic with the desktop demo server",
+                        "arguments": [
+                            { "name": "topic", "description": "What to review", "required": true },
+                            { "name": "style", "description": "short or long" }
+                        ]
+                    },
+                    { "name": "ping", "description": "A prompt with no arguments" }
+                ]
+            }),
+            None,
+        ),
+        "prompts/get" => {
+            let params = request.body.get("params").cloned().unwrap_or(Value::Null);
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            match name {
+                "review" => (
+                    json!({
+                        "description": "Desktop review prompt result",
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": {
+                                    "type": "text",
+                                    "text": format!(
+                                        "Review \"{}\" (style: {}) with the demo server.",
+                                        args.get("topic").and_then(Value::as_str).unwrap_or(""),
+                                        args.get("style").and_then(Value::as_str).unwrap_or("default")
+                                    )
+                                }
+                            },
+                            {
+                                "role": "assistant",
+                                "content": { "type": "text", "text": "Assistant checklist: be precise." }
+                            },
+                            {
+                                "role": "user",
+                                "content": { "type": "image", "mimeType": "image/png", "data": "QUJDRA==" }
+                            }
+                        ]
+                    }),
+                    None,
+                ),
+                "ping" => (
+                    json!({ "messages": [{ "role": "user", "content": { "type": "text", "text": "pong from demo" } }] }),
+                    None,
+                ),
+                other => {
+                    let response = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": format!("unknown prompt: {other}") },
+                    });
+                    let body = serde_json::to_vec(&response).unwrap_or_default();
+                    return write_mock_http(&mut stream, 200, "OK", None, &body).await;
+                }
+            }
+        }
+        "resources/list" => (
+            json!({
+                "resources": [
+                    { "uri": "file:///notes.md", "name": "notes", "title": "Project Notes", "mimeType": "text/markdown" },
+                    { "uri": "file:///blob.bin", "name": "blob", "mimeType": "application/octet-stream" }
+                ]
+            }),
+            None,
+        ),
+        "resources/templates/list" => (
+            json!({
+                "resourceTemplates": [
+                    { "uriTemplate": "file:///{name}", "name": "file template", "mimeType": "text/plain" }
+                ]
+            }),
+            None,
+        ),
+        "resources/read" => {
+            let params = request.body.get("params").cloned().unwrap_or(Value::Null);
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            match uri {
+                "file:///notes.md" => (
+                    json!({ "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": "# Notes\nhello from demo" }] }),
+                    None,
+                ),
+                "file:///blob.bin" => (
+                    json!({ "contents": [{ "uri": uri, "mimeType": "application/octet-stream", "blob": "QUJDRA==" }] }),
+                    None,
+                ),
+                other => {
+                    let response = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32002, "message": format!("resource not found: {other}") },
+                    });
+                    let body = serde_json::to_vec(&response).unwrap_or_default();
+                    return write_mock_http(&mut stream, 200, "OK", None, &body).await;
+                }
+            }
+        }
         "tools/list" => (
             json!({
                 "tools": [{
@@ -5848,6 +5953,297 @@ model = "test-model"
     mock_two.stop().await;
     mock_third.stop().await;
     mock_final.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// T57 — MCP prompts as composer slash commands, capabilities and instructions
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_prompts_composer_menu_invoke_capability_summary_and_instructions() {
+    use std::collections::BTreeMap;
+
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("Done with MCP.")),
+        ScriptedTurn::new(text_turn("MCP title")),
+        ScriptedTurn::new(text_turn("MCP title")),
+        ScriptedTurn::new(text_turn("MCP title")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let mock = MockMcpHttp::start().await;
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    // No MCP server: no fake prompt commands, empty mcp_prompts.
+    let empty_menu = runtime.composer_menu().await.expect("menu before MCP");
+    assert!(empty_menu.mcp_prompts.is_empty());
+
+    let overview = runtime
+        .upsert_mcp_server(mcp_http_input("demo", &mock.url(), &[], None, true))
+        .await
+        .expect("add demo MCP server");
+    let live = overview
+        .mcp_servers
+        .iter()
+        .find(|server| server.name == "demo")
+        .expect("demo row");
+    assert!(live.connected, "live MCP server should be connected");
+    assert_eq!(live.tool_count, 1);
+    assert_eq!(live.prompt_count, 2);
+    assert_eq!(live.resource_count, 2);
+    assert_eq!(live.resource_template_count, 1);
+    assert!(live.has_instructions);
+    assert!(
+        !format!("{overview:?}").contains("Desktop demo MCP instructions"),
+        "server instructions stay host-side and are never exposed in the overview"
+    );
+
+    // Composer menu exposes namespaced prompt commands with declared args/hints.
+    let menu = runtime.composer_menu().await.expect("menu with MCP");
+    let commands: Vec<&str> = menu
+        .mcp_prompts
+        .iter()
+        .map(|prompt| prompt.command.as_str())
+        .collect();
+    assert_eq!(commands, vec!["demo:ping", "demo:review"]);
+    let review = menu
+        .mcp_prompts
+        .iter()
+        .find(|prompt| prompt.name == "review")
+        .expect("review command");
+    assert_eq!(review.server, "demo");
+    assert_eq!(review.title.as_deref(), Some("Code Review"));
+    assert_eq!(review.arguments.len(), 2);
+    assert_eq!(review.hint.as_deref(), Some("<topic> [style]"));
+    let ping = menu
+        .mcp_prompts
+        .iter()
+        .find(|prompt| prompt.name == "ping")
+        .expect("ping command");
+    assert!(ping.arguments.is_empty());
+    assert!(ping.hint.is_none());
+
+    // Invocation: declared args -> prompts/get -> source-marked prompt text.
+    let mut args = BTreeMap::new();
+    args.insert("topic".to_owned(), "src/ui.tsx".to_owned());
+    args.insert("style".to_owned(), "brief".to_owned());
+    let before = mock.count("prompts/get");
+    let result = runtime
+        .invoke_mcp_prompt("demo", "review", args)
+        .await
+        .expect("invoke MCP prompt");
+    assert_eq!(result.server, "demo");
+    assert_eq!(result.name, "review");
+    assert_eq!(result.title.as_deref(), Some("Code Review"));
+    assert!(result.text.starts_with("MCP prompt · demo/review\n\n"));
+    assert!(result
+        .text
+        .contains("Review \"src/ui.tsx\" (style: brief) with the demo server."));
+    assert!(result
+        .text
+        .contains("Assistant: Assistant checklist: be precise."));
+    assert!(result.text.contains("[image: image/png, 8 base64 chars]"));
+    assert!(
+        !result.text.contains("QUJDRA=="),
+        "base64 payloads never become prompt text"
+    );
+    assert_eq!(result.messages.len(), 3);
+    assert_eq!(result.messages[1].role, "assistant");
+    assert!(!result.truncated);
+    assert_eq!(mock.count("prompts/get"), before + 1);
+
+    // Missing / unknown arguments are clean errors and never reach the server.
+    let before = mock.count("prompts/get");
+    let missing = runtime
+        .invoke_mcp_prompt("demo", "review", BTreeMap::new())
+        .await
+        .expect_err("missing required args");
+    assert!(
+        missing.contains("missing required argument(s): topic"),
+        "{missing}"
+    );
+    assert!(
+        missing.contains("Usage: /demo:review <topic> [style]"),
+        "{missing}"
+    );
+    let mut bad = BTreeMap::new();
+    bad.insert("bogus".to_owned(), "x".to_owned());
+    let unknown_arg = runtime
+        .invoke_mcp_prompt("demo", "review", bad)
+        .await
+        .expect_err("unknown argument");
+    assert!(
+        unknown_arg.contains("unknown argument `bogus`"),
+        "{unknown_arg}"
+    );
+    assert_eq!(
+        mock.count("prompts/get"),
+        before,
+        "invalid arguments never reach the server"
+    );
+    let unknown_prompt = runtime
+        .invoke_mcp_prompt("demo", "nope", BTreeMap::new())
+        .await
+        .expect_err("unknown prompt");
+    assert!(
+        unknown_prompt.contains("not offered by this server"),
+        "{unknown_prompt}"
+    );
+    let unknown_server = runtime
+        .invoke_mcp_prompt("ghost", "review", BTreeMap::new())
+        .await
+        .expect_err("unknown server");
+    assert!(
+        unknown_server.contains("is not connected"),
+        "{unknown_server}"
+    );
+
+    // A turn with MCP connected: the provider request carries the server
+    // instructions, the namespaced MCP tool and the read-only resource tools.
+    runtime
+        .send_prompt("Hello with MCP.")
+        .await
+        .expect("send prompt");
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let requests = provider.requests();
+    assert!(!requests.is_empty(), "provider was never called");
+    let body: Value = serde_json::from_str(&requests[0]).expect("provider request JSON");
+    let system = body
+        .get("system")
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    assert!(
+        system.contains("## MCP server: demo"),
+        "provider system prompt lacks MCP section: {system}"
+    );
+    assert!(system.contains("Desktop demo MCP instructions."));
+    let tool_names: Vec<&str> = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    for expected in ["demo_echo", "list_mcp_resources", "read_mcp_resource"] {
+        assert!(
+            tool_names.contains(&expected),
+            "provider request lacks `{expected}`: {tool_names:?}"
+        );
+    }
+    let exposed = runtime.active_tool_names().await;
+    assert!(exposed.iter().any(|name| name == "list_mcp_resources"));
+    assert!(exposed.iter().any(|name| name == "read_mcp_resource"));
+
+    runtime.shutdown().await;
+    mock.stop().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn composer_menu_and_invoke_mcp_prompt_ipc_round_trip() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let mock = MockMcpHttp::start().await;
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // Before any MCP server: mcp_prompts is an empty array; built-ins unchanged.
+    let menu = invoke_ipc(&webview, "get_composer_menu", json!({})).expect("menu IPC");
+    assert_eq!(menu["mcp_prompts"], json!([]));
+    assert_eq!(menu["commands"][0]["name"], "plan");
+    assert_eq!(menu["commands"][0]["builtin"], true);
+
+    runtime
+        .upsert_mcp_server(mcp_http_input("demo", &mock.url(), &[], None, true))
+        .await
+        .expect("connect mock MCP");
+
+    let menu = invoke_ipc(&webview, "get_composer_menu", json!({})).expect("menu IPC with MCP");
+    let prompts = menu["mcp_prompts"].as_array().expect("mcp_prompts array");
+    assert_eq!(prompts.len(), 2);
+    let review = prompts
+        .iter()
+        .find(|prompt| prompt["name"] == "review")
+        .expect("review prompt row");
+    assert_eq!(review["command"], "demo:review");
+    assert_eq!(review["server"], "demo");
+    assert_eq!(review["title"], "Code Review");
+    assert_eq!(review["hint"], "<topic> [style]");
+    assert_eq!(
+        review["arguments"][0],
+        json!({"name": "topic", "description": "What to review", "required": true})
+    );
+    assert_eq!(
+        review["arguments"][1],
+        json!({"name": "style", "description": "short or long", "required": false})
+    );
+
+    let invoked = invoke_ipc(
+        &webview,
+        "invoke_mcp_prompt",
+        json!({"server": "demo", "prompt": "review", "arguments": {"topic": "ipc topic"}}),
+    )
+    .expect("invoke_mcp_prompt IPC");
+    assert_eq!(invoked["server"], "demo");
+    assert_eq!(invoked["name"], "review");
+    assert_eq!(invoked["title"], "Code Review");
+    let text = invoked["text"].as_str().expect("prompt text");
+    assert!(text.starts_with("MCP prompt · demo/review\n\n"), "{text}");
+    assert!(
+        text.contains("Review \"ipc topic\" (style: default) with the demo server."),
+        "{text}"
+    );
+    assert!(text.contains("Assistant: Assistant checklist: be precise."));
+    assert_eq!(invoked["truncated"], false);
+    assert_eq!(invoked["messages"].as_array().map(Vec::len), Some(3));
+
+    let missing = invoke_ipc(
+        &webview,
+        "invoke_mcp_prompt",
+        json!({"server": "demo", "prompt": "review", "arguments": {}}),
+    )
+    .expect_err("missing required args IPC");
+    let message = missing.as_str().expect("error string");
+    assert!(
+        message.contains("missing required argument(s): topic"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Usage: /demo:review <topic> [style]"),
+        "{message}"
+    );
+    let ghost = invoke_ipc(
+        &webview,
+        "invoke_mcp_prompt",
+        json!({"server": "ghost", "prompt": "review", "arguments": {}}),
+    )
+    .expect_err("unknown server IPC");
+    assert!(ghost
+        .as_str()
+        .expect("error string")
+        .contains("is not connected"));
+
+    runtime.shutdown().await;
+    mock.stop().await;
+    provider.shutdown().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -8808,7 +9204,7 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let demo_keys = mcp[0].as_object().expect("mcp row object");
     assert_eq!(
         demo_keys.len(),
-        9,
+        15,
         "exact mcp row keys (no env/header values): {demo_keys:?}"
     );
     for key in [
@@ -8821,9 +9217,24 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
         "url",
         "env_keys",
         "header_keys",
+        "connected",
+        "tool_count",
+        "prompt_count",
+        "resource_count",
+        "resource_template_count",
+        "has_instructions",
     ] {
         assert!(demo_keys.contains_key(key), "missing mcp key `{key}`");
     }
+    assert_eq!(
+        demo_keys["connected"], false,
+        "fixture server is not connected"
+    );
+    assert_eq!(demo_keys["tool_count"], 0);
+    assert_eq!(demo_keys["prompt_count"], 0);
+    assert_eq!(demo_keys["resource_count"], 0);
+    assert_eq!(demo_keys["resource_template_count"], 0);
+    assert_eq!(demo_keys["has_instructions"], false);
     assert_eq!(demo_keys["command"], "demo-mcp");
     assert_eq!(demo_keys["args"], json!(["--stdio", "--verbose"]));
     assert_eq!(demo_keys["env_keys"], json!(["DEMO_SECRET"]));

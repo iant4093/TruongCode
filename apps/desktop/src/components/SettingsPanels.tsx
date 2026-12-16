@@ -739,7 +739,9 @@ export function McpPanel({
                   <div className="settings-card-title">No MCP servers</div>
                   <p className="muted settings-card-description">
                     Add a stdio command or HTTP endpoint. Tools appear as{' '}
-                    <code>&lt;server&gt;_&lt;tool&gt;</code>.
+                    <code>&lt;server&gt;_&lt;tool&gt;</code>; connected prompts become{' '}
+                    <code>/server:prompt</code> slash commands and resources are readable with
+                    the <code>list_mcp_resources</code> / <code>read_mcp_resource</code> tools.
                   </p>
                   <button
                     type="button"
@@ -804,6 +806,35 @@ export function McpPanel({
                             </span>
                           )}
                         </div>
+                        {server.enabled && (
+                          <div
+                            className="mcp-row-caps muted"
+                            data-testid={`mcp-capabilities-${server.name}`}
+                          >
+                            {server.connected ? (
+                              <>
+                                <span>
+                                  {server.tool_count}{' '}
+                                  {server.tool_count === 1 ? 'tool' : 'tools'}
+                                </span>
+                                <span>
+                                  · {server.prompt_count}{' '}
+                                  {server.prompt_count === 1 ? 'prompt' : 'prompts'}
+                                </span>
+                                <span>
+                                  · {server.resource_count}{' '}
+                                  {server.resource_count === 1 ? 'resource' : 'resources'}
+                                  {server.resource_template_count > 0
+                                    ? ` (+${server.resource_template_count} templates)`
+                                    : ''}
+                                </span>
+                                {server.has_instructions && <span>· server instructions</span>}
+                              </>
+                            ) : (
+                              <span>Not connected</span>
+                            )}
+                          </div>
+                        )}
                       </div>
                       <div className="mcp-row-actions">
                         <button

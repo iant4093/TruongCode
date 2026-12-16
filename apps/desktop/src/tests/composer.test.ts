@@ -1,7 +1,13 @@
 // Pure composer popup logic: `/` command detection + filtering, `@` workspace
 // file mentions, fuzzy ranking, draft insertion and the desktop command list.
 import { describe, expect, it } from 'vitest';
-import type { ComposerCommand, ComposerMenu, ComposerSkill, HomeSession } from '../contract';
+import type {
+  ComposerCommand,
+  ComposerMcpPrompt,
+  ComposerMenu,
+  ComposerSkill,
+  HomeSession,
+} from '../contract';
 import {
   COMPOSER_PLACEHOLDER,
   COMPOSER_QUEUE_PLACEHOLDER,
@@ -19,6 +25,7 @@ import {
   applyMention,
   applySlash,
   buildDesktopCommands,
+  buildMcpPromptArguments,
   buildMentionItems,
   commandPrefill,
   detectComposerTrigger,
@@ -27,6 +34,9 @@ import {
   filterWorkspaceFiles,
   groupMentionItems,
   isMentionableSkillId,
+  matchMcpPromptDraft,
+  mcpPromptUsage,
+  parseMcpPromptArguments,
   mentionEmptyLabel,
   mentionQuery,
   slashQuery,
@@ -310,6 +320,7 @@ describe('desktop command list', () => {
     ],
     files: ['README.md'],
     skills: [],
+    mcp_prompts: [],
   };
 
   it('merges host built-ins with opencode-like desktop names and custom templates', () => {
@@ -372,9 +383,11 @@ describe('desktop command list', () => {
     for (const entry of commands) {
       expect(entry.description.trim().length).toBeGreaterThan(0);
     }
-    expect(buildDesktopCommands({ commands: [], files: [], skills: [] }).map((entry) => entry.name)).toEqual(
-      commands.map((entry) => entry.name),
-    );
+    expect(
+      buildDesktopCommands({ commands: [], files: [], skills: [], mcp_prompts: [] }).map(
+        (entry) => entry.name,
+      ),
+    ).toEqual(commands.map((entry) => entry.name));
   });
 
   it('keeps every built-in slash command visible for the bare `/` query (including /fork)', () => {
@@ -778,5 +791,113 @@ describe('session mention helpers (T44)', () => {
     expect(skillInsert.value).toBe('use @release-notes ');
     const fileInsert = applyMention('@REA', { start: 0, end: 4 }, 'README.md');
     expect(fileInsert.value).toBe('@README.md ');
+  });
+});
+
+
+// ---------------------------------------------------------------------------
+// T57 — MCP prompts as composer slash commands
+// ---------------------------------------------------------------------------
+
+const mcpPrompt = (overrides: Partial<ComposerMcpPrompt> = {}): ComposerMcpPrompt => ({
+  command: 'demo:review',
+  server: 'demo',
+  name: 'review',
+  title: 'Code Review',
+  description: 'Review a topic with the demo server',
+  arguments: [
+    { name: 'topic', description: 'what to review', required: true },
+    { name: 'style', description: 'short or long', required: false },
+  ],
+  hint: '<topic> [style]',
+  ...overrides,
+});
+
+describe('MCP prompt slash commands (T57)', () => {
+  it('parses OpenCode-style positional arguments keeping quoted strings whole', () => {
+    expect(parseMcpPromptArguments('src/app.ts "fix the bug" \'two words\'')).toEqual([
+      'src/app.ts',
+      'fix the bug',
+      'two words',
+    ]);
+    expect(parseMcpPromptArguments('  ')).toEqual([]);
+    expect(parseMcpPromptArguments('[Image 1] look')).toEqual(['[Image 1]', 'look']);
+    // Unquoted arguments containing colons, slashes and equals stay intact.
+    expect(parseMcpPromptArguments('file:///x=1 key=value')).toEqual(['file:///x=1', 'key=value']);
+  });
+
+  it('matches only an exact connected MCP prompt command at the start of the draft', () => {
+    const prompts = [mcpPrompt()];
+    const match = matchMcpPromptDraft('/demo:review src/app.ts "hot fix"', prompts);
+    expect(match?.prompt.name).toBe('review');
+    expect(match?.args).toEqual(['src/app.ts', 'hot fix']);
+    expect(match?.rawArgs).toBe('src/app.ts "hot fix"');
+    expect(matchMcpPromptDraft('/demo:review', prompts)?.args).toEqual([]);
+    expect(matchMcpPromptDraft('/demo:review ', prompts)?.args).toEqual([]);
+    // No partial/prefix/case-folded matches, and ordinary prompts never match.
+    expect(matchMcpPromptDraft('/demo:reviews x', prompts)).toBeNull();
+    expect(matchMcpPromptDraft('/Demo:Review x', prompts)).toBeNull();
+    expect(matchMcpPromptDraft('/plan', prompts)).toBeNull();
+    expect(matchMcpPromptDraft('hello /demo:review', prompts)).toBeNull();
+    expect(matchMcpPromptDraft('/demo:review\nsecond line', prompts)?.args).toEqual([
+      'second',
+      'line',
+    ]);
+  });
+
+  it('validates required, optional and extra positional arguments with exact usage', () => {
+    const prompt = mcpPrompt();
+    expect(mcpPromptUsage(prompt)).toBe('/demo:review <topic> [style]');
+    const missing = buildMcpPromptArguments(prompt, []);
+    expect(missing.ok).toBe(false);
+    expect(missing.error).toContain('needs topic');
+    expect(missing.error).toContain('Usage: /demo:review <topic> [style]');
+    const requiredOnly = buildMcpPromptArguments(prompt, ['the diff']);
+    expect(requiredOnly.ok).toBe(true);
+    expect(requiredOnly.arguments).toEqual({ topic: 'the diff' });
+    const withOptional = buildMcpPromptArguments(prompt, ['the diff', 'short']);
+    expect(withOptional.ok).toBe(true);
+    expect(withOptional.arguments).toEqual({ topic: 'the diff', style: 'short' });
+    const tooMany = buildMcpPromptArguments(prompt, ['one', 'two', 'three']);
+    expect(tooMany.ok).toBe(false);
+    expect(tooMany.error).toContain('Too many arguments');
+    expect(tooMany.error).toContain('Usage: /demo:review <topic> [style]');
+    const noArgs = mcpPrompt({ command: 'demo:ping', name: 'ping', arguments: [], hint: null });
+    expect(mcpPromptUsage(noArgs)).toBe('/demo:ping');
+    expect(buildMcpPromptArguments(noArgs, []).ok).toBe(true);
+    expect(buildMcpPromptArguments(noArgs, ['surprise']).error).toContain('does not take arguments');
+  });
+
+  it('appends connected MCP prompts after custom commands with an MCP payload', () => {
+    const menu: ComposerMenu = {
+      commands: [command('explain', 'Explain a file', { builtin: false, template: 'Explain $ARGUMENTS' })],
+      files: [],
+      skills: [],
+      mcp_prompts: [mcpPrompt(), mcpPrompt({ command: 'explain', server: 'other', name: 'explain' })],
+    };
+    const commands = buildDesktopCommands(menu);
+    const mcpCommands = commands.filter((entry) => entry.mcp);
+    expect(mcpCommands).toHaveLength(1);
+    expect(mcpCommands[0]?.name).toBe('demo:review');
+    expect(mcpCommands[0]?.builtin).toBe(false);
+    expect(mcpCommands[0]?.template).toBeNull();
+    expect(mcpCommands[0]?.hint).toBe('<topic> [style]');
+    expect(mcpCommands[0]?.mcp?.server).toBe('demo');
+    // A custom command with the same name keeps precedence over the prompt row.
+    expect(commands.find((entry) => entry.name === 'explain')?.mcp).toBeUndefined();
+    // Search matches the namespaced command name and description.
+    expect(filterCommands(commands, 'demo').map((entry) => entry.name)).toContain('demo:review');
+    expect(filterCommands(commands, 'review a topic').map((entry) => entry.name)).toEqual([
+      'demo:review',
+    ]);
+  });
+
+  it('adds nothing for servers without prompts or when the host menu is unavailable', () => {
+    expect(buildDesktopCommands(null).some((entry) => entry.mcp)).toBe(false);
+    expect(
+      buildDesktopCommands({ commands: [], files: [], skills: [], mcp_prompts: [] }).some(
+        (entry) => entry.mcp,
+      ),
+    ).toBe(false);
   });
 });

@@ -329,6 +329,15 @@ pub fn mcp_server_settings(table: &toml::Table) -> Vec<McpServerSettingDto> {
             url: if http { url } else { String::new() },
             env_keys: if http { Vec::new() } else { env_keys },
             header_keys: if http { header_keys } else { Vec::new() },
+            // Live connection/capability fields are attached by the app layer
+            // from the running MCP manager (T57); the pure config build has no
+            // runtime to query.
+            connected: false,
+            tool_count: 0,
+            prompt_count: 0,
+            resource_count: 0,
+            resource_template_count: 0,
+            has_instructions: false,
         });
     }
     servers.sort_by(|left, right| left.name.cmp(&right.name));

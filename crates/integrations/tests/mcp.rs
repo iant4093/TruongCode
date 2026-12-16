@@ -6,7 +6,7 @@
 //! `tokio::net::TcpListener` mock that validates protocol headers and can answer with JSON or SSE.
 //! Nothing here touches the network beyond `127.0.0.1`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead as _, Write as _};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -25,8 +25,12 @@ use opencode_core::permission::{
 use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
 use opencode_core::tool::{Tool, ToolContext, ToolError};
 use opencode_integrations::mcp::{
-    namespaced_tool_name, sanitize_server_name, sanitize_tool_name, McpError, McpManager,
-    McpServerConfig, McpServerOutcome, McpTransport, DEFAULT_STARTUP_TIMEOUT,
+    namespaced_tool_name, render_instructions_section, sanitize_server_name, sanitize_tool_name,
+    ListMcpResourcesTool, McpError, McpManager, McpPromptRole, McpServerConfig,
+    McpServerInstructions, McpServerOutcome, McpTransport, ReadMcpResourceTool,
+    DEFAULT_STARTUP_TIMEOUT, LIST_MCP_RESOURCES_TOOL, MAX_INSTRUCTIONS_BYTES,
+    MAX_INSTRUCTIONS_TOTAL_BYTES, MAX_PROMPT_TOTAL_BYTES, MAX_RESOURCE_READ_BYTES,
+    READ_MCP_RESOURCE_TOOL,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -119,16 +123,14 @@ fn run_mock_stdio_server(mode: &str) {
         };
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let response = match method {
-            "initialize" => rpc_result(
-                &id,
-                json!({
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "mock-stdio", "version": "0.1.0" },
-                }),
-            ),
+            "initialize" => rpc_result(&id, mock_initialize_response(mode)),
             "tools/list" => mock_tools_list_response(&id, mode, &params),
             "tools/call" => mock_tools_call_response(&id, &params, &label),
+            "prompts/list" => mock_prompts_list_response(&id, mode, &params),
+            "prompts/get" => mock_prompts_get_response(&id, &params, &label),
+            "resources/list" => mock_resources_list_response(&id, mode, &params),
+            "resources/templates/list" => mock_resource_templates_response(&id, mode),
+            "resources/read" => mock_resources_read_response(&id, mode, &params),
             other => rpc_error(&id, -32601, &format!("unknown method: {other}")),
         };
         let _ = writeln!(out, "{response}");
@@ -322,6 +324,204 @@ fn mock_tools_call_response(id: &Value, params: &Value, label: &str) -> Value {
     }
 }
 
+// --- T57 mock extras (prompts, resources, instructions) -------------------
+
+fn mock_initialize_response(mode: &str) -> Value {
+    let capabilities = match mode {
+        "extras" | "extras_big" | "extras_unsupported" | "extras_broken_resources" => {
+            json!({ "tools": {}, "prompts": {}, "resources": {} })
+        }
+        "extras_no_resources" => json!({ "tools": {}, "prompts": {} }),
+        _ => json!({ "tools": {} }),
+    };
+    let mut result = json!({
+        "protocolVersion": "2025-06-18",
+        "capabilities": capabilities,
+        "serverInfo": { "name": "mock-stdio", "version": "0.1.0" },
+    });
+    match mode {
+        "extras" | "extras_unsupported" | "extras_broken_resources" | "extras_no_resources" => {
+            result["instructions"] = json!("Follow the demo server instructions.\nSecond line.");
+        }
+        "extras_big" => {
+            result["instructions"] = json!(format!("BIGINSTRUCTIONS:{}", "x".repeat(20_000)));
+        }
+        _ => {}
+    }
+    result
+}
+
+fn mock_prompts_list_response(id: &Value, mode: &str, params: &Value) -> Value {
+    if mode == "extras_unsupported" {
+        return rpc_error(id, -32601, "Method not found: prompts/list");
+    }
+    match params.get("cursor").and_then(Value::as_str) {
+        None => rpc_result(
+            id,
+            json!({
+                "prompts": [
+                    {
+                        "name": "review",
+                        "title": "Code Review",
+                        "description": "Review a topic with the demo server",
+                        "arguments": [
+                            { "name": "topic", "description": "What to review", "required": true },
+                            { "name": "style", "description": "short or long" }
+                        ]
+                    },
+                    { "name": "ping", "description": "A prompt with no arguments" }
+                ],
+                "nextCursor": "prompts-2"
+            }),
+        ),
+        Some("prompts-2") => rpc_result(
+            id,
+            json!({
+                "prompts": [
+                    { "name": "huge", "description": "A prompt with oversized content" },
+                    { "name": "slow", "description": "A prompt that answers slowly" },
+                    { "name": "", "description": "malformed entry without a name" }
+                ]
+            }),
+        ),
+        Some(other) => rpc_error(id, -32602, &format!("unknown cursor: {other}")),
+    }
+}
+
+fn mock_prompts_get_response(id: &Value, params: &Value, label: &str) -> Value {
+    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+    let args = params.get("arguments").cloned().unwrap_or(json!({}));
+    match name {
+        "review" => {
+            let topic = args.get("topic").and_then(Value::as_str).unwrap_or("");
+            let style = args
+                .get("style")
+                .and_then(Value::as_str)
+                .unwrap_or("default");
+            rpc_result(
+                id,
+                json!({
+                    "description": "Review prompt result",
+                    "messages": [
+                        { "role": "user", "content": { "type": "text", "text": format!("Review \"{topic}\" (style: {style}) with the demo server.") } },
+                        { "role": "assistant", "content": { "type": "text", "text": "Assistant checklist: be precise." } },
+                        { "role": "user", "content": { "type": "image", "mimeType": "image/png", "data": "QUJDRA==" } },
+                        { "role": "user", "content": { "type": "resource", "resource": { "uri": "file:///prompt-notes.txt", "mimeType": "text/plain", "text": format!("Embedded prompt notes for {topic}") } } },
+                        { "role": "user", "content": { "type": "resource", "resource": { "uri": "file:///prompt-blob.bin", "mimeType": "application/octet-stream", "blob": "QUJDRA==" } } }
+                    ]
+                }),
+            )
+        }
+        "ping" => rpc_result(
+            id,
+            json!({ "messages": [{ "role": "user", "content": { "type": "text", "text": format!("pong from {label}") } }] }),
+        ),
+        "huge" => rpc_result(
+            id,
+            json!({ "messages": [{ "role": "user", "content": { "type": "text", "text": format!("HUGE:{}", "é".repeat(30_000)) } }] }),
+        ),
+        "slow" => {
+            std::thread::sleep(Duration::from_millis(500));
+            rpc_result(
+                id,
+                json!({ "messages": [{ "role": "user", "content": { "type": "text", "text": "slow prompt done" } }] }),
+            )
+        }
+        other => rpc_error(id, -32602, &format!("unknown prompt: {other}")),
+    }
+}
+
+fn mock_resources_list_response(id: &Value, mode: &str, params: &Value) -> Value {
+    if mode == "extras_unsupported" {
+        return rpc_error(id, -32601, "Method not found: resources/list");
+    }
+    if mode == "extras_broken_resources" {
+        return rpc_error(id, -32000, "resources backend unavailable");
+    }
+    match params.get("cursor").and_then(Value::as_str) {
+        None => rpc_result(
+            id,
+            json!({
+                "resources": [
+                    {
+                        "uri": "file:///notes.md",
+                        "name": "notes",
+                        "title": "Project Notes",
+                        "description": "Notes for the demo",
+                        "mimeType": "text/markdown"
+                    },
+                    {
+                        "uri": "file:///blob.bin",
+                        "name": "blob",
+                        "mimeType": "application/octet-stream",
+                        "size": 8
+                    }
+                ],
+                "nextCursor": "resources-2"
+            }),
+        ),
+        Some("resources-2") => rpc_result(
+            id,
+            json!({
+                "resources": [
+                    { "uri": "file:///big.txt", "name": "big", "mimeType": "text/plain" },
+                    { "uri": "file:///no-name" }
+                ]
+            }),
+        ),
+        Some(other) => rpc_error(id, -32602, &format!("unknown cursor: {other}")),
+    }
+}
+
+fn mock_resource_templates_response(id: &Value, mode: &str) -> Value {
+    if mode == "extras_unsupported" || mode == "extras_broken_resources" {
+        return rpc_error(id, -32601, "Method not found: resources/templates/list");
+    }
+    rpc_result(
+        id,
+        json!({
+            "resourceTemplates": [
+                {
+                    "uriTemplate": "file:///{name}",
+                    "name": "file template",
+                    "description": "Read a named demo file",
+                    "mimeType": "text/plain"
+                }
+            ]
+        }),
+    )
+}
+
+fn mock_resources_read_response(id: &Value, mode: &str, params: &Value) -> Value {
+    if mode == "extras_unsupported" {
+        return rpc_error(id, -32601, "Method not found: resources/read");
+    }
+    let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+    match uri {
+        "file:///notes.md" => rpc_result(
+            id,
+            json!({ "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": "# Notes\nhello from demo" }] }),
+        ),
+        "file:///blob.bin" => rpc_result(
+            id,
+            json!({ "contents": [{ "uri": uri, "mimeType": "application/octet-stream", "blob": "QUJDRA==" }] }),
+        ),
+        "file:///big.txt" => rpc_result(
+            id,
+            json!({ "contents": [{ "uri": uri, "mimeType": "text/plain", "text": "é".repeat(40_000) }] }),
+        ),
+        "file:///multi" => rpc_result(
+            id,
+            json!({ "contents": [
+                { "uri": uri, "mimeType": "text/plain", "text": "first part" },
+                { "uri": "file:///multi.bin", "mimeType": "application/octet-stream", "blob": "QUJDRA==" }
+            ] }),
+        ),
+        "file:///missing" => rpc_error(id, -32002, "resource not found: file:///missing"),
+        other => rpc_error(id, -32602, &format!("unknown resource URI: {other}")),
+    }
+}
+
 /// Build a stdio config that spawns a re-executed copy of this test binary as a mock MCP server.
 fn stdio_config(name: &str, mode: &str, cwd: Option<&Path>) -> McpServerConfig {
     let executable = std::env::current_exe().expect("current test executable");
@@ -395,6 +595,21 @@ enum HttpMode {
     /// Every `tools/call` answers HTTP 404, even after re-initialization; the client must
     /// retry at most once and surface the HTTP error.
     AlwaysExpiredCall,
+    /// T57: prompts, resources, resource templates and server instructions over HTTP.
+    Extras,
+    /// T57: the first `prompts/get` answers 404 (expired session); after re-initialization the
+    /// retry succeeds.
+    SessionExpiredPrompt,
+    /// T57: the first `resources/read` answers 404 (expired session); after re-initialization
+    /// the retry succeeds.
+    SessionExpiredRead,
+}
+
+fn http_extras_mode(mode: HttpMode) -> bool {
+    matches!(
+        mode,
+        HttpMode::Extras | HttpMode::SessionExpiredPrompt | HttpMode::SessionExpiredRead
+    )
 }
 
 struct HttpMock {
@@ -583,7 +798,9 @@ async fn handle_http_connection(
     // `initialize`) is accepted.
     if initialize_count == 1
         && ((mode == HttpMode::SessionExpiredList && rpc_method == "tools/list")
-            || (mode == HttpMode::SessionExpiredCall && rpc_method == "tools/call"))
+            || (mode == HttpMode::SessionExpiredCall && rpc_method == "tools/call")
+            || (mode == HttpMode::SessionExpiredPrompt && rpc_method == "prompts/get")
+            || (mode == HttpMode::SessionExpiredRead && rpc_method == "resources/read"))
     {
         return write_text(&mut stream, 404, "Not Found", "session expired").await;
     }
@@ -615,11 +832,20 @@ async fn handle_http_connection(
         "initialize" => (
             rpc_result(
                 &id,
-                json!({
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "mock-http", "version": "0.1.0" },
-                }),
+                if http_extras_mode(mode) {
+                    json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": { "tools": {}, "prompts": {}, "resources": {} },
+                        "serverInfo": { "name": "mock-http", "version": "0.1.0" },
+                        "instructions": "HTTP demo server instructions.\nUse the remote resources.",
+                    })
+                } else {
+                    json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "mock-http", "version": "0.1.0" },
+                    })
+                },
             ),
             Some("sess-test-123"),
         ),
@@ -649,6 +875,23 @@ async fn handle_http_connection(
             (rpc_result(&id, result), None)
         }
         "tools/call" => (http_tool_call_response(&id, &rpc_params), None),
+        "prompts/list" if http_extras_mode(mode) => {
+            (mock_prompts_list_response(&id, "extras", &rpc_params), None)
+        }
+        "prompts/get" if http_extras_mode(mode) => {
+            (mock_prompts_get_response(&id, &rpc_params, "remote"), None)
+        }
+        "resources/list" if http_extras_mode(mode) => (
+            mock_resources_list_response(&id, "extras", &rpc_params),
+            None,
+        ),
+        "resources/templates/list" if http_extras_mode(mode) => {
+            (mock_resource_templates_response(&id, "extras"), None)
+        }
+        "resources/read" if http_extras_mode(mode) => (
+            mock_resources_read_response(&id, "extras", &rpc_params),
+            None,
+        ),
         other => (
             rpc_error(&id, -32601, &format!("unknown method: {other}")),
             None,
@@ -2503,4 +2746,852 @@ async fn stdio_scrubs_provider_api_key_env_vars_from_the_child_environment() {
         "explicit config.env should pass through: {output:?}"
     );
     manager.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T57 — MCP prompts, resources and server instructions
+// ---------------------------------------------------------------------------
+
+fn extras_config(name: &str, mode: &str) -> McpServerConfig {
+    stdio_config(name, mode, None)
+}
+
+fn connected_info(outcomes: Vec<McpServerOutcome>) -> opencode_integrations::mcp::McpServerInfo {
+    match outcomes.into_iter().next() {
+        Some(McpServerOutcome::Connected(info)) => info,
+        other => panic!("expected a connected server, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stdio_prompts_resources_instructions_are_cached_and_bounded() {
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let info = connected_info(
+        manager
+            .connect_all(&[extras_config("demo", "extras")])
+            .await,
+    );
+    assert_eq!(info.tool_count, 7);
+    assert_eq!(
+        info.prompt_count, 4,
+        "malformed prompt skipped; pages followed"
+    );
+    assert_eq!(
+        info.resource_count, 3,
+        "malformed resource skipped; pages followed"
+    );
+    assert_eq!(info.resource_template_count, 1);
+    assert!(info.has_instructions);
+
+    // Instructions: captured, trimmed, sorted and rendered as a bounded section.
+    let instructions = manager.instructions();
+    assert_eq!(instructions.len(), 1);
+    assert_eq!(instructions[0].server, "demo");
+    assert!(instructions[0]
+        .instructions
+        .contains("Follow the demo server instructions."));
+    let section = render_instructions_section(&instructions).expect("instructions section");
+    assert!(section.contains("## MCP server: demo"));
+    assert!(section.contains("Second line."));
+    assert!(section.contains("untrusted guidance"));
+
+    // Prompt definitions and unique slash-command names.
+    let prompts = manager.prompts();
+    let names: Vec<(&str, &str)> = prompts
+        .iter()
+        .map(|prompt| (prompt.command.as_str(), prompt.name.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("demo:huge", "huge"),
+            ("demo:ping", "ping"),
+            ("demo:review", "review"),
+            ("demo:slow", "slow"),
+        ]
+    );
+    let review = prompts
+        .iter()
+        .find(|prompt| prompt.name == "review")
+        .expect("review prompt");
+    assert_eq!(review.server, "demo");
+    assert_eq!(review.title.as_deref(), Some("Code Review"));
+    assert_eq!(review.arguments.len(), 2);
+    assert!(review.arguments[0].required);
+    assert_eq!(review.argument_hint(), "<topic> [style]");
+    assert_eq!(review.usage(), "/demo:review <topic> [style]");
+    let ping = prompts
+        .iter()
+        .find(|prompt| prompt.name == "ping")
+        .expect("ping prompt");
+    assert!(ping.arguments.is_empty());
+
+    // prompts/get: text, embedded resource, assistant role prefix, media placeholder.
+    let mut args = BTreeMap::new();
+    args.insert("topic".to_owned(), "src/lib.rs".to_owned());
+    args.insert("style".to_owned(), "short".to_owned());
+    let result = manager
+        .get_prompt("demo", "review", &args)
+        .await
+        .expect("prompts/get");
+    assert_eq!(result.messages.len(), 5);
+    assert!(result.messages[0]
+        .content
+        .contains("Review \"src/lib.rs\" (style: short) with the demo server."));
+    assert_eq!(result.messages[1].role, McpPromptRole::Assistant);
+    assert!(result.messages[1]
+        .content
+        .contains("Assistant checklist: be precise."));
+    assert!(result.messages[2]
+        .content
+        .contains("[image: image/png, 8 base64 chars]"));
+    assert!(result.messages[3]
+        .content
+        .contains("Embedded prompt notes for src/lib.rs"));
+    assert!(result.messages[4]
+        .content
+        .contains("[resource: file:///prompt-blob.bin, application/octet-stream, 8 base64 chars]"));
+    assert!(result
+        .text
+        .contains("Assistant: Assistant checklist: be precise."));
+    assert!(
+        !result.text.contains("QUJDRA=="),
+        "base64 payloads never reach the prompt: {}",
+        result.text
+    );
+    assert!(result
+        .submission_text()
+        .starts_with("MCP prompt · demo/review\n\n"));
+    assert!(result.text.contains("src/lib.rs"));
+    assert_eq!(result.description.as_deref(), Some("Review prompt result"));
+    assert!(!result.truncated);
+
+    // Missing required / unknown arguments never reach the server.
+    let missing = manager
+        .get_prompt("demo", "review", &BTreeMap::new())
+        .await
+        .expect_err("missing args");
+    assert!(
+        matches!(missing, McpError::InvalidPromptArguments { .. }),
+        "{missing:?}"
+    );
+    let message = missing.to_string();
+    assert!(
+        message.contains("missing required argument(s): topic"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Usage: /demo:review <topic> [style]"),
+        "{message}"
+    );
+    let mut unknown = BTreeMap::new();
+    unknown.insert("topic".to_owned(), "x".to_owned());
+    unknown.insert("bogus".to_owned(), "y".to_owned());
+    let unknown_error = manager
+        .get_prompt("demo", "review", &unknown)
+        .await
+        .expect_err("unknown argument");
+    assert!(
+        unknown_error
+            .to_string()
+            .contains("unknown argument `bogus`"),
+        "{unknown_error}"
+    );
+
+    // Unknown prompt / server errors are clean and contextual.
+    let unknown_prompt = manager
+        .get_prompt("demo", "nope", &BTreeMap::new())
+        .await
+        .expect_err("unknown prompt");
+    assert!(
+        unknown_prompt
+            .to_string()
+            .contains("is not offered by this server"),
+        "{unknown_prompt}"
+    );
+    let unknown_server = manager
+        .get_prompt("other", "review", &BTreeMap::new())
+        .await
+        .expect_err("unknown server");
+    assert!(matches!(
+        unknown_server,
+        McpError::ServerNotConnected { .. }
+    ));
+
+    // Oversized prompt results are truncated on a UTF-8 boundary with a notice.
+    let huge = manager
+        .get_prompt("demo", "huge", &BTreeMap::new())
+        .await
+        .expect("huge prompt");
+    assert!(huge.truncated);
+    assert!(
+        huge.text.len() <= MAX_PROMPT_TOTAL_BYTES + 200,
+        "huge prompt len {}",
+        huge.text.len()
+    );
+    assert!(huge.text.contains("MCP prompt truncated"));
+
+    // Resource catalog (live) and startup cache: pages followed, malformed skipped.
+    let catalog = manager
+        .resource_catalog(Some("demo"))
+        .await
+        .expect("catalog");
+    let uris: Vec<&str> = catalog
+        .resources
+        .iter()
+        .map(|resource| resource.uri.as_str())
+        .collect();
+    assert_eq!(
+        uris,
+        vec!["file:///notes.md", "file:///blob.bin", "file:///big.txt"]
+    );
+    assert_eq!(catalog.templates.len(), 1);
+    assert_eq!(catalog.templates[0].uri_template, "file:///{name}");
+    assert_eq!(
+        catalog.resources[0].mime_type.as_deref(),
+        Some("text/markdown")
+    );
+    assert_eq!(catalog.resources[1].size, Some(8));
+    assert!(catalog.errors.is_empty());
+    assert_eq!(manager.cached_resources(Some("demo")).len(), 3);
+    assert_eq!(manager.cached_resource_templates(Some("demo")).len(), 1);
+
+    // resources/read: text, blob, multi-part, oversized, missing and invalid URI.
+    let notes = manager
+        .read_resource("demo", "file:///notes.md")
+        .await
+        .expect("read notes");
+    assert_eq!(
+        notes.contents[0].text.as_deref(),
+        Some("# Notes\nhello from demo")
+    );
+    assert_eq!(
+        notes.contents[0].mime_type.as_deref(),
+        Some("text/markdown")
+    );
+    assert!(!notes.truncated);
+    let blob = manager
+        .read_resource("demo", "file:///blob.bin")
+        .await
+        .expect("read blob");
+    assert_eq!(blob.contents[0].blob_base64.as_deref(), Some("QUJDRA=="));
+    let multi = manager
+        .read_resource("demo", "file:///multi")
+        .await
+        .expect("read multi");
+    assert_eq!(multi.contents.len(), 2);
+    assert_eq!(multi.contents[1].blob_base64.as_deref(), Some("QUJDRA=="));
+    let big = manager
+        .read_resource("demo", "file:///big.txt")
+        .await
+        .expect("read big");
+    assert!(big.truncated);
+    let big_text = big.contents[0].text.as_deref().expect("big text");
+    assert!(
+        big_text.len() <= MAX_RESOURCE_READ_BYTES + 200,
+        "big text len {}",
+        big_text.len()
+    );
+    assert!(big_text.contains("truncated"));
+    let missing_resource = manager
+        .read_resource("demo", "file:///missing")
+        .await
+        .expect_err("missing resource");
+    assert!(
+        matches!(missing_resource, McpError::ResourceNotAvailable { .. }),
+        "{missing_resource:?}"
+    );
+    assert!(
+        missing_resource.to_string().contains("file:///missing"),
+        "{missing_resource}"
+    );
+    let invalid = manager
+        .read_resource("demo", "file:///bad\nuri")
+        .await
+        .expect_err("invalid uri");
+    assert!(matches!(invalid, McpError::InvalidResourceUri { .. }));
+
+    // read_resource_auto resolves the server from cached lists and gives a clean
+    // aggregated error when no server has the URI.
+    let auto = manager
+        .read_resource_auto("file:///notes.md", None)
+        .await
+        .expect("auto read");
+    assert_eq!(auto.server, "demo");
+    let auto_missing = manager
+        .read_resource_auto("file:///nope", None)
+        .await
+        .expect_err("auto missing");
+    assert!(
+        matches!(auto_missing, McpError::ResourceNotAvailable { .. }),
+        "{auto_missing:?}"
+    );
+
+    // Unknown server on catalog / read.
+    assert!(matches!(
+        manager
+            .resource_catalog(Some("ghost"))
+            .await
+            .expect_err("ghost catalog"),
+        McpError::ServerNotConnected { .. }
+    ));
+    assert!(matches!(
+        manager
+            .read_resource("ghost", "file:///notes.md")
+            .await
+            .expect_err("ghost read"),
+        McpError::ServerNotConnected { .. }
+    ));
+
+    manager.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resource_tools_are_read_only_and_gated_by_read_permission() {
+    let temp = TempDir::new().expect("temp dir");
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let outcomes = manager
+        .connect_all(&[extras_config("demo", "extras")])
+        .await;
+    assert!(outcomes[0].is_connected(), "{outcomes:?}");
+    let tools: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(ListMcpResourcesTool::new(manager.clone())),
+        Arc::new(ReadMcpResourceTool::new(manager.clone())),
+    ];
+    for tool in &tools {
+        assert!(
+            tool.is_read_only(),
+            "{} must stay read-only so Plan/Explore keep it",
+            tool.name()
+        );
+        assert_eq!(
+            tool.permission_action(),
+            Some(PermissionAction::Read),
+            "{} uses the Read action",
+            tool.name()
+        );
+        assert_eq!(tool.definition().name, tool.name());
+    }
+    let listing = find_tool(&tools, LIST_MCP_RESOURCES_TOOL);
+    let reading = find_tool(&tools, READ_MCP_RESOURCE_TOOL);
+
+    // Denied: the Read action targets are recorded and the server is never reached.
+    let requester = Arc::new(RecordingPermissionRequester::new(PermissionDecision::Deny));
+    let ctx = tool_context(&temp, requester.clone(), CancellationToken::new());
+    let denied = listing
+        .execute(json!({}), &ctx)
+        .await
+        .expect_err("denied listing");
+    assert!(
+        matches!(
+            denied,
+            ToolError::PermissionDenied {
+                action: PermissionAction::Read,
+                ..
+            }
+        ),
+        "{denied:?}"
+    );
+    let denied_read = reading
+        .execute(json!({"uri": "file:///notes.md"}), &ctx)
+        .await
+        .expect_err("denied read");
+    assert!(
+        matches!(
+            denied_read,
+            ToolError::PermissionDenied {
+                action: PermissionAction::Read,
+                ..
+            }
+        ),
+        "{denied_read:?}"
+    );
+    let recorded = requester.recorded();
+    assert_eq!(recorded[0].action, PermissionAction::Read);
+    assert_eq!(recorded[0].target, "mcp resources");
+    assert_eq!(recorded[1].action, PermissionAction::Read);
+    assert_eq!(recorded[1].target, "mcp resource: file:///notes.md");
+
+    // PermissionEngine policy: `read` pattern rules allow listing but an unmatched
+    // read target (`Ask`) becomes a denial in NonInteractive mode.
+    let rules = vec![permission_rule(
+        PermissionAction::Read,
+        "mcp resources*",
+        PermissionEffect::Allow,
+    )];
+    let engine = Arc::new(
+        PermissionEngine::new(EventBus::default(), rules, PermissionMode::NonInteractive)
+            .expect("permission engine"),
+    );
+    let ctx = tool_context(&temp, engine, CancellationToken::new());
+    let listed = listing
+        .execute(json!({"server": "demo"}), &ctx)
+        .await
+        .expect("mcp resources rule allows listing");
+    let text = listed.content;
+    assert!(text.contains("untrusted external data"));
+    assert!(text.contains("Resource: file:///notes.md"));
+    assert!(text.contains("Template: file:///{name}"));
+    assert!(text.contains("read_mcp_resource"));
+    let asked = reading
+        .execute(json!({"server": "demo", "uri": "file:///notes.md"}), &ctx)
+        .await
+        .expect_err("unmatched read rule asks, denied non-interactively");
+    assert!(
+        matches!(asked, ToolError::PermissionDenied { .. }),
+        "{asked:?}"
+    );
+
+    // Allowed by explicit read rules: server-scoped and auto-resolved reads work.
+    let rules = vec![
+        permission_rule(
+            PermissionAction::Read,
+            "mcp resource:*",
+            PermissionEffect::Allow,
+        ),
+        permission_rule(
+            PermissionAction::Read,
+            "mcp resources*",
+            PermissionEffect::Allow,
+        ),
+    ];
+    let engine = Arc::new(
+        PermissionEngine::new(EventBus::default(), rules, PermissionMode::NonInteractive)
+            .expect("permission engine"),
+    );
+    let ctx = tool_context(&temp, engine, CancellationToken::new());
+    let read = reading
+        .execute(json!({"server": "demo", "uri": "file:///notes.md"}), &ctx)
+        .await
+        .expect("allowed read");
+    assert!(read.content.contains("untrusted external data"));
+    assert!(read.content.contains("# Notes\nhello from demo"));
+    assert!(read.content.contains("MIME: text/markdown"));
+    let auto = reading
+        .execute(json!({"uri": "file:///blob.bin"}), &ctx)
+        .await
+        .expect("allowed auto read");
+    assert!(auto.content.contains("MIME: application/octet-stream"));
+    assert!(auto.content.contains("QUJDRA=="));
+
+    // Clean errors: invalid shape, unknown URI/server and an unconnected manager.
+    let invalid = reading
+        .execute(json!({}), &ctx)
+        .await
+        .expect_err("missing uri");
+    assert!(
+        matches!(invalid, ToolError::InvalidArguments(_)),
+        "{invalid:?}"
+    );
+    let unknown = reading
+        .execute(json!({"uri": "file:///nope", "server": "demo"}), &ctx)
+        .await
+        .expect_err("unknown uri");
+    assert!(unknown.to_string().contains("file:///nope"), "{unknown}");
+    let ghost = listing
+        .execute(json!({"server": "ghost"}), &ctx)
+        .await
+        .expect_err("ghost server");
+    assert!(
+        ghost.to_string().contains("`ghost` is not connected"),
+        "{ghost}"
+    );
+
+    manager.shutdown().await;
+    let after_shutdown = listing
+        .execute(json!({}), &ctx)
+        .await
+        .expect_err("no servers after shutdown");
+    assert!(
+        after_shutdown
+            .to_string()
+            .contains("No MCP servers are connected."),
+        "{after_shutdown}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extras_failures_are_non_fatal_isolated_and_namespaced() {
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let outcomes = manager
+        .connect_all(&[
+            extras_config("broken", "extras_broken_resources"),
+            extras_config("unsupported", "extras_unsupported"),
+            extras_config("promptonly", "extras_no_resources"),
+        ])
+        .await;
+    assert_eq!(outcomes.len(), 3);
+    assert!(
+        outcomes.iter().all(McpServerOutcome::is_connected),
+        "one bad prompts/resources server must not fail startup: {outcomes:?}"
+    );
+    let infos: Vec<&opencode_integrations::mcp::McpServerInfo> = outcomes
+        .iter()
+        .filter_map(|outcome| match outcome {
+            McpServerOutcome::Connected(info) => Some(info),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        infos[0].prompt_count, 4,
+        "prompts still loaded when resources fail"
+    );
+    assert_eq!(infos[0].resource_count, 0);
+    assert_eq!(
+        infos[1].prompt_count, 0,
+        "method-not-found prompts list is empty"
+    );
+    assert_eq!(infos[1].resource_count, 0);
+    assert_eq!(infos[2].prompt_count, 4);
+    assert_eq!(
+        infos[2].resource_count, 0,
+        "server without resources capability"
+    );
+
+    // Prompts from every healthy server are namespaced; an unsupported list adds nothing.
+    let prompts = manager.prompts();
+    assert!(prompts
+        .iter()
+        .any(|prompt| prompt.server == "broken" && prompt.command == "broken:review"));
+    assert!(prompts
+        .iter()
+        .any(|prompt| prompt.server == "promptonly" && prompt.command == "promptonly:ping"));
+    assert!(!prompts.iter().any(|prompt| prompt.server == "unsupported"));
+
+    // Aggregated catalog: one server's list error is reported, the others still contribute.
+    let catalog = manager
+        .resource_catalog(None)
+        .await
+        .expect("aggregate catalog does not fail on one bad server");
+    assert!(catalog.resources.is_empty());
+    assert_eq!(catalog.errors.len(), 1, "{:?}", catalog.errors);
+    assert_eq!(catalog.errors[0].server, "broken");
+    assert!(
+        catalog.errors[0].message.contains("resources/list failed"),
+        "{}",
+        catalog.errors[0].message
+    );
+    // Explicit broken server errors cleanly; explicit unsupported server is empty.
+    let broken = manager
+        .resource_catalog(Some("broken"))
+        .await
+        .expect_err("broken server errors");
+    assert!(
+        broken.to_string().contains("resources/list failed"),
+        "{broken}"
+    );
+    let unsupported = manager
+        .resource_catalog(Some("unsupported"))
+        .await
+        .expect("method-not-found catalog is empty");
+    assert!(unsupported.is_empty());
+    let unsupported_read = manager
+        .read_resource("unsupported", "file:///x")
+        .await
+        .expect_err("unsupported read");
+    assert!(
+        matches!(unsupported_read, McpError::ResourceNotAvailable { .. }),
+        "{unsupported_read:?}"
+    );
+    assert!(
+        unsupported_read
+            .to_string()
+            .contains("does not expose resources"),
+        "{unsupported_read}"
+    );
+    let no_resources_read = manager
+        .read_resource("promptonly", "file:///x")
+        .await
+        .expect_err("capability-less read");
+    assert!(
+        no_resources_read
+            .to_string()
+            .contains("does not expose resources"),
+        "{no_resources_read}"
+    );
+
+    // list_mcp_resources over all servers still renders the healthy rows + error block.
+    let temp = TempDir::new().expect("temp dir");
+    let requester = Arc::new(RecordingPermissionRequester::new(PermissionDecision::Allow));
+    let ctx = tool_context(&temp, requester, CancellationToken::new());
+    let listing = ListMcpResourcesTool::new(manager.clone());
+    let output = listing
+        .execute(json!({}), &ctx)
+        .await
+        .expect("aggregate listing");
+    assert!(output.content.contains("untrusted external data"));
+    assert!(output.content.contains("Server errors"));
+    assert!(output.content.contains("broken"));
+
+    // Same prompt names on two servers route to the right server.
+    let manager2 = McpManager::with_timeout(SMALL_TIMEOUT);
+    let outcomes = manager2
+        .connect_all(&[
+            extras_config("beta", "extras"),
+            extras_config("alpha", "extras"),
+        ])
+        .await;
+    assert!(outcomes.iter().all(McpServerOutcome::is_connected));
+    let prompts = manager2.prompts();
+    assert_eq!(
+        prompts
+            .iter()
+            .filter(|prompt| prompt.name == "review")
+            .map(|prompt| prompt.command.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha:review", "beta:review"]
+    );
+    let alpha = manager2
+        .get_prompt("alpha", "ping", &BTreeMap::new())
+        .await
+        .expect("alpha ping");
+    let beta = manager2
+        .get_prompt("beta", "ping", &BTreeMap::new())
+        .await
+        .expect("beta ping");
+    assert_eq!(alpha.text, "pong from alpha");
+    assert_eq!(beta.text, "pong from beta");
+    assert_ne!(alpha.submission_text(), beta.submission_text());
+
+    manager.shutdown().await;
+    manager2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn instructions_are_bounded_per_server_and_in_total() {
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let outcomes = manager
+        .connect_all(&[extras_config("big", "extras_big")])
+        .await;
+    assert!(outcomes[0].is_connected(), "{outcomes:?}");
+    let instructions = manager.instructions();
+    assert_eq!(instructions.len(), 1);
+    assert!(instructions[0].instructions.starts_with("BIGINSTRUCTIONS:"));
+    assert!(
+        instructions[0].instructions.len() <= MAX_INSTRUCTIONS_BYTES,
+        "instructions len {}",
+        instructions[0].instructions.len()
+    );
+    assert!(instructions[0]
+        .instructions
+        .contains("instructions truncated"));
+    let section = render_instructions_section(&instructions).expect("section");
+    assert!(
+        section.len() <= MAX_INSTRUCTIONS_TOTAL_BYTES,
+        "section len {}",
+        section.len()
+    );
+    assert!(!section.contains("MCP server instructions truncated"));
+
+    // Several servers' instructions share a 16 KiB total cap with a notice.
+    let oversized: Vec<McpServerInstructions> = ["alpha", "beta", "gamma"]
+        .iter()
+        .map(|server| McpServerInstructions {
+            server: (*server).to_owned(),
+            instructions: "y".repeat(MAX_INSTRUCTIONS_BYTES),
+        })
+        .collect();
+    let section = render_instructions_section(&oversized).expect("oversized section");
+    assert!(
+        section.len() <= MAX_INSTRUCTIONS_TOTAL_BYTES,
+        "section len {}",
+        section.len()
+    );
+    assert!(section.contains("MCP server instructions truncated"));
+    assert!(section.contains("## MCP server: alpha"));
+
+    // Multiple servers are rendered in caller (deterministic) order under headings.
+    let sorted = vec![
+        McpServerInstructions {
+            server: "alpha".to_owned(),
+            instructions: "Alpha guidance.".to_owned(),
+        },
+        McpServerInstructions {
+            server: "zeta".to_owned(),
+            instructions: "Zeta guidance.".to_owned(),
+        },
+    ];
+    let section = render_instructions_section(&sorted).expect("multi section");
+    let alpha = section.find("## MCP server: alpha").expect("alpha heading");
+    let zeta = section.find("## MCP server: zeta").expect("zeta heading");
+    assert!(alpha < zeta);
+    assert!(section.contains("Alpha guidance."));
+    assert!(section.contains("Zeta guidance."));
+    assert_eq!(render_instructions_section(&[]), None);
+
+    // A tools-only server contributes no instructions section.
+    let plain = McpManager::with_timeout(SMALL_TIMEOUT);
+    let outcomes = plain
+        .connect_all(&[stdio_config("plain", "normal", None)])
+        .await;
+    assert!(outcomes[0].is_connected(), "{outcomes:?}");
+    assert!(plain.instructions().is_empty());
+    assert_eq!(render_instructions_section(&plain.instructions()), None);
+
+    manager.shutdown().await;
+    plain.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_calls_have_a_per_call_timeout() {
+    let manager = McpManager::with_timeouts(SMALL_TIMEOUT, Duration::from_millis(120));
+    let outcomes = manager
+        .connect_all(&[extras_config("demo", "extras")])
+        .await;
+    assert!(outcomes[0].is_connected(), "{outcomes:?}");
+    let started = Instant::now();
+    let error = manager
+        .get_prompt("demo", "slow", &BTreeMap::new())
+        .await
+        .expect_err("slow prompt times out");
+    assert!(
+        matches!(
+            error,
+            McpError::RequestTimeout {
+                operation: "prompts/get",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("prompts/get"), "{error}");
+    assert!(
+        started.elapsed() < Duration::from_millis(450),
+        "per-call timeout did not fire promptly: {:?}",
+        started.elapsed()
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_extras_prompts_resources_instructions_and_session_expiry_reinit() {
+    let mock = HttpMock::start(HttpMode::Extras).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let info = connected_info(manager.connect_all(&[mock.config("remote")]).await);
+    assert_eq!(info.prompt_count, 4);
+    assert_eq!(info.resource_count, 3);
+    assert_eq!(info.resource_template_count, 1);
+    assert!(info.has_instructions);
+    let section =
+        render_instructions_section(&manager.instructions()).expect("HTTP instructions section");
+    assert!(section.contains("## MCP server: remote"));
+    assert!(section.contains("HTTP demo server instructions."));
+    assert!(manager
+        .prompts()
+        .iter()
+        .any(|prompt| prompt.command == "remote:review"));
+    let mut args = BTreeMap::new();
+    args.insert("topic".to_owned(), "http".to_owned());
+    let prompt = manager
+        .get_prompt("remote", "review", &args)
+        .await
+        .expect("HTTP prompts/get");
+    assert!(prompt
+        .text
+        .contains("Review \"http\" (style: default) with the demo server."));
+    assert!(prompt
+        .submission_text()
+        .starts_with("MCP prompt · remote/review"));
+    let catalog = manager
+        .resource_catalog(Some("remote"))
+        .await
+        .expect("HTTP resource catalog");
+    assert_eq!(catalog.resources.len(), 3);
+    assert_eq!(catalog.templates.len(), 1);
+    let notes = manager
+        .read_resource("remote", "file:///notes.md")
+        .await
+        .expect("HTTP resources/read");
+    assert!(notes.contents[0]
+        .text
+        .as_deref()
+        .unwrap_or("")
+        .contains("hello from demo"));
+    let blob = manager
+        .read_resource("remote", "file:///blob.bin")
+        .await
+        .expect("HTTP blob read");
+    assert_eq!(blob.contents[0].blob_base64.as_deref(), Some("QUJDRA=="));
+    let methods: Vec<String> = mock
+        .recorded()
+        .iter()
+        .filter_map(|request| request.rpc_method().map(str::to_owned))
+        .collect();
+    assert!(methods.iter().any(|method| method == "prompts/list"));
+    assert!(methods.iter().any(|method| method == "resources/list"));
+    assert!(methods
+        .iter()
+        .any(|method| method == "resources/templates/list"));
+    assert!(methods.iter().any(|method| method == "prompts/get"));
+    assert!(methods.iter().any(|method| method == "resources/read"));
+    manager.shutdown().await;
+    mock.stop().await;
+
+    // A 404 on prompts/get (expired session) re-initializes once and retries.
+    let mock = HttpMock::start(HttpMode::SessionExpiredPrompt).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let outcomes = manager.connect_all(&[mock.config("remote")]).await;
+    assert!(outcomes[0].is_connected(), "{outcomes:?}");
+    let prompt = manager
+        .get_prompt("remote", "review", &args)
+        .await
+        .expect("prompts/get after session expiry");
+    assert!(prompt.text.contains("Review \"http\""));
+    let methods: Vec<String> = mock
+        .recorded()
+        .iter()
+        .filter_map(|request| request.rpc_method().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        methods
+            .iter()
+            .filter(|method| method.as_str() == "initialize")
+            .count(),
+        2,
+        "expected one re-initialize: {methods:?}"
+    );
+    assert_eq!(
+        methods
+            .iter()
+            .filter(|method| method.as_str() == "prompts/get")
+            .count(),
+        2,
+        "expected one retry: {methods:?}"
+    );
+    manager.shutdown().await;
+    mock.stop().await;
+
+    // A 404 on resources/read (expired session) re-initializes once and retries.
+    let mock = HttpMock::start(HttpMode::SessionExpiredRead).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let outcomes = manager.connect_all(&[mock.config("remote")]).await;
+    assert!(outcomes[0].is_connected(), "{outcomes:?}");
+    let notes = manager
+        .read_resource("remote", "file:///notes.md")
+        .await
+        .expect("resources/read after session expiry");
+    assert_eq!(notes.contents.len(), 1);
+    let methods: Vec<String> = mock
+        .recorded()
+        .iter()
+        .filter_map(|request| request.rpc_method().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        methods
+            .iter()
+            .filter(|method| method.as_str() == "resources/read")
+            .count(),
+        2,
+        "expected one retry after re-initialize: {methods:?}"
+    );
+    assert_eq!(
+        methods
+            .iter()
+            .filter(|method| method.as_str() == "initialize")
+            .count(),
+        2,
+        "expected one re-initialize: {methods:?}"
+    );
+    manager.shutdown().await;
+    mock.stop().await;
 }

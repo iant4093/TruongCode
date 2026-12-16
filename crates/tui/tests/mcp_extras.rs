@@ -1,0 +1,689 @@
+//! T57 runtime integration tests: connected MCP servers' instructions reach the provider
+//! system prompt (main + Plan + subagent runners), and the read-only MCP resource tools are
+//! registered and exposed where MCP tools are available.
+//!
+//! Deterministic and offline: the stdio MCP server is this same test binary re-executed
+//! (`mcp_extras_stdio_entrypoint`), the provider is a loopback cassette server replaying
+//! Anthropic SSE frames written to a temp file, and all config/data/state roots are temp dirs.
+
+mod support;
+
+use std::io::{BufRead as _, Write as _};
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+use opencode_core::event::TurnStopReason;
+use opencode_core::mode::AgentMode;
+use opencode_core::permission::engine::PermissionMode;
+use opencode_integrations::config::ConfigPaths;
+use opencode_tui::runtime::{canonicalize_workspace, Runtime, RuntimeOptions};
+
+use support::MockCassetteServer;
+
+const MOCK_ENTRY_TEST: &str = "mcp_extras_stdio_entrypoint";
+const MOCK_MODE_ENV: &str = "OPENCODE_TUI_MCP_MODE";
+const MCP_INSTRUCTION: &str = "TUI demo MCP instruction marker: cite resources before answering.";
+const AGENTS_MARKER: &str = "AGENTS RULES MARKER: always confirm before editing.";
+const TEST_MODEL: &str = "test-model";
+const TEST_API_KEY: &str = "tui-mcp-extras-test-key";
+
+// ---------------------------------------------------------------------------
+// Mock stdio MCP server (re-executed test binary)
+// ---------------------------------------------------------------------------
+
+/// When `OPENCODE_TUI_MCP_MODE` is set this test becomes a newline-delimited JSON-RPC MCP
+/// server; otherwise it is a no-op passing test.
+#[test]
+fn mcp_extras_stdio_entrypoint() {
+    let Ok(mode) = std::env::var(MOCK_MODE_ENV) else {
+        return;
+    };
+    run_mock_stdio_server(&mode);
+    std::process::exit(0);
+}
+
+fn run_mock_stdio_server(mode: &str) {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(message) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        let Some(id) = message.get("id").cloned() else {
+            continue;
+        };
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let response = mock_response(mode, method, &id, &params);
+        let _ = writeln!(out, "{response}");
+        let _ = out.flush();
+    }
+}
+
+fn rpc_result(id: &Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+fn mock_response(mode: &str, method: &str, id: &Value, params: &Value) -> Value {
+    let extras = mode == "extras";
+    match method {
+        "initialize" => {
+            let capabilities = if extras {
+                json!({ "tools": {}, "prompts": {}, "resources": {} })
+            } else {
+                json!({ "tools": {} })
+            };
+            let mut result = json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": capabilities,
+                "serverInfo": { "name": "tui-mock", "version": "0.1.0" },
+            });
+            if extras {
+                result["instructions"] = json!(MCP_INSTRUCTION);
+            }
+            rpc_result(id, result)
+        }
+        "tools/list" => rpc_result(
+            id,
+            json!({
+                "tools": [{
+                    "name": "ping",
+                    "description": "Ping the demo MCP server.",
+                    "inputSchema": { "type": "object", "properties": {} }
+                }]
+            }),
+        ),
+        "tools/call" => rpc_result(
+            id,
+            json!({ "content": [{ "type": "text", "text": "pong" }], "isError": false }),
+        ),
+        "prompts/list" if extras => rpc_result(
+            id,
+            json!({
+                "prompts": [{
+                    "name": "review",
+                    "description": "Review a topic with the demo server",
+                    "arguments": [{ "name": "topic", "required": true }]
+                }]
+            }),
+        ),
+        "prompts/get" if extras => {
+            let topic = params
+                .get("arguments")
+                .and_then(|args| args.get("topic"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            rpc_result(
+                id,
+                json!({ "messages": [{ "role": "user", "content": { "type": "text", "text": format!("Review {topic} with the demo server.") } }] }),
+            )
+        }
+        "resources/list" if extras => rpc_result(
+            id,
+            json!({
+                "resources": [{
+                    "uri": "file:///demo.txt",
+                    "name": "demo",
+                    "mimeType": "text/plain"
+                }]
+            }),
+        ),
+        "resources/templates/list" if extras => rpc_result(id, json!({ "resourceTemplates": [] })),
+        "resources/read" if extras => rpc_result(
+            id,
+            json!({ "contents": [{ "uri": "file:///demo.txt", "mimeType": "text/plain", "text": "demo resource body" }] }),
+        ),
+        other => rpc_error(id, -32601, &format!("unknown method: {other}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Harness: temp config roots + loopback provider cassette + MCP stdio server
+// ---------------------------------------------------------------------------
+
+fn escape_toml(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn anthropic_turn(frames: &[(&str, Value)]) -> String {
+    let sse_frames: Vec<String> = frames
+        .iter()
+        .map(|(event, data)| {
+            format!(
+                "event: {event}\ndata: {}\n\n",
+                serde_json::to_string(data).unwrap_or_default()
+            )
+        })
+        .collect();
+    serde_json::to_string(&json!({ "status": 200, "headers": {}, "sse_frames": sse_frames }))
+        .unwrap_or_default()
+}
+
+fn text_turn(text: &str) -> String {
+    anthropic_turn(&[
+        (
+            "message_start",
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_tui_mcp",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": TEST_MODEL,
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": { "input_tokens": 20, "output_tokens": 1 }
+                }
+            }),
+        ),
+        (
+            "content_block_start",
+            json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }),
+        ),
+        (
+            "content_block_delta",
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": text } }),
+        ),
+        (
+            "content_block_stop",
+            json!({ "type": "content_block_stop", "index": 0 }),
+        ),
+        (
+            "message_delta",
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": "end_turn", "stop_sequence": null },
+                "usage": { "output_tokens": 10 }
+            }),
+        ),
+        ("message_stop", json!({ "type": "message_stop" })),
+    ])
+}
+
+fn tool_use_turn(tool_id: &str, name: &str, input: &Value) -> String {
+    let partial = serde_json::to_string(input).unwrap_or_default();
+    anthropic_turn(&[
+        (
+            "message_start",
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_tui_mcp_tool",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": TEST_MODEL,
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": { "input_tokens": 20, "output_tokens": 1 }
+                }
+            }),
+        ),
+        (
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "tool_use", "id": tool_id, "name": name, "input": {} }
+            }),
+        ),
+        (
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "input_json_delta", "partial_json": partial }
+            }),
+        ),
+        (
+            "content_block_stop",
+            json!({ "type": "content_block_stop", "index": 0 }),
+        ),
+        (
+            "message_delta",
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": "tool_use", "stop_sequence": null },
+                "usage": { "output_tokens": 10 }
+            }),
+        ),
+        ("message_stop", json!({ "type": "message_stop" })),
+    ])
+}
+
+struct Harness {
+    _root: TempDir,
+    runtime: Runtime,
+    mock: MockCassetteServer,
+}
+
+impl Harness {
+    async fn shutdown(self) {
+        self.runtime.shutdown().await;
+        self.mock.shutdown().await;
+    }
+}
+
+/// Build a runtime with a temp config/data/state root, a loopback provider cassette and one
+/// stdio MCP server (`mode` = `extras` or `plain`).
+async fn harness(mode: &str, agent_mode: AgentMode, cassette_lines: Vec<String>) -> Harness {
+    let root = TempDir::new().expect("temp root");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    let workspace = canonicalize_workspace(&workspace).expect("canonicalize workspace");
+    let config_home = root.path().join("config-home");
+    let data_home = root.path().join("data-home");
+    let state_home = root.path().join("state-home");
+    for dir in [&config_home, &data_home, &state_home] {
+        std::fs::create_dir_all(dir).expect("create temp root dir");
+    }
+
+    let cassette_path = root.path().join("cassette.jsonl");
+    std::fs::write(&cassette_path, cassette_lines.join("\n")).expect("write cassette");
+    let mock = MockCassetteServer::start(&cassette_path).await;
+    let base = mock.base_url().trim_end_matches('/').to_owned();
+
+    let models_path = root.path().join("models.toml");
+    let catalog = format!(
+        "[[providers]]\n\
+         id = \"anthropic\"\n\
+         kind = \"anthropic\"\n\
+         base_url = \"{base}\"\n\
+         api_key_env = \"ANTHROPIC_API_KEY\"\n\n\
+         [[models]]\n\
+         id = \"{TEST_MODEL}\"\n\
+         provider = \"anthropic\"\n\
+         context_window = 200000\n\
+         max_output = 16384\n\
+         supports_thinking = false\n\
+         supports_caching = false\n\
+         input_cost_per_mtok = 1.0\n\
+         output_cost_per_mtok = 2.0\n"
+    );
+    std::fs::write(&models_path, catalog).expect("write models.toml");
+
+    let paths = ConfigPaths::from_roots(&config_home, &data_home, &workspace)
+        .with_model_catalog(&models_path);
+    std::fs::create_dir_all(&paths.global_config_dir).expect("create global config dir");
+    let executable = std::env::current_exe().expect("current test executable");
+    let global_config = format!(
+        "default_model = \"{TEST_MODEL}\"\n\n\
+         [agents.build]\n\
+         model = \"{TEST_MODEL}\"\n\n\
+         [agents.plan]\n\
+         model = \"{TEST_MODEL}\"\n\n\
+         [permissions]\n\
+         read = \"allow\"\n\
+         edit = \"allow\"\n\
+         glob = \"allow\"\n\
+         grep = \"allow\"\n\
+         shell = \"allow\"\n\
+         webfetch = \"allow\"\n\
+         subagent = \"allow\"\n\
+         mcp = \"allow\"\n\n\
+         [mcp.servers.demo]\n\
+         transport = \"stdio\"\n\
+         command = \"{}\"\n\
+         args = [\"--exact\", \"{MOCK_ENTRY_TEST}\", \"--nocapture\", \"--format\", \"terse\", \"--test-threads=1\"]\n\n\
+         [mcp.servers.demo.env]\n\
+         {MOCK_MODE_ENV} = \"{mode}\"\n",
+        escape_toml(&executable.display().to_string())
+    );
+    std::fs::write(&paths.global_config, global_config).expect("write global config");
+    std::fs::write(&paths.global_instructions, AGENTS_MARKER).expect("write global AGENTS.md");
+    // Two custom subagents: one allowlists only `read` (no MCP tool -> no MCP
+    // instructions), one inherits the parent toolset (MCP tool -> instructions).
+    let agents_dir = workspace.join(".opencode/agents");
+    std::fs::create_dir_all(&agents_dir).expect("create project agents dir");
+    std::fs::write(
+        agents_dir.join("readonly-helper.md"),
+        "---\ndescription: Read-only helper\ntools: read\n---\nCUSTOM READONLY HELPER BODY.\n",
+    )
+    .expect("write readonly custom agent");
+    std::fs::write(
+        agents_dir.join("full-helper.md"),
+        "---\ndescription: Full helper\n---\nCUSTOM FULL HELPER BODY.\n",
+    )
+    .expect("write full custom agent");
+    paths
+        .auth_store()
+        .save_api_key("anthropic", TEST_API_KEY)
+        .expect("seed auth key");
+
+    let runtime = Runtime::build(
+        RuntimeOptions::new(workspace)
+            .with_mode(agent_mode)
+            .with_paths(paths)
+            .with_state_root(state_home)
+            .with_permission_mode(PermissionMode::Interactive),
+    )
+    .await
+    .expect("build runtime with mock MCP server");
+    Harness {
+        _root: root,
+        runtime,
+        mock,
+    }
+}
+
+fn system_text(body: &Value) -> String {
+    body.get("system")
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+fn request_tool_names(body: &Value) -> Vec<String> {
+    body.get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Several cassette turns so detached title generation (and any retry) can also be served.
+fn filler_turns() -> Vec<String> {
+    (0..6).map(|_| text_turn("filler")).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_injects_mcp_instructions_into_provider_request_and_keeps_agents_last() {
+    let mut lines = vec![text_turn("hello from the model")];
+    lines.extend(filler_turns());
+    let harness = harness("extras", AgentMode::Build, lines).await;
+    let runtime = &harness.runtime;
+
+    // Runtime wiring: MCP connected, instructions captured, resource tools registered.
+    assert_eq!(runtime.mcp_outcomes.len(), 1);
+    assert!(
+        runtime.mcp_outcomes[0].is_connected(),
+        "MCP server should connect: {:?}",
+        runtime.mcp_outcomes
+    );
+    let section = runtime
+        .mcp_instructions_section()
+        .expect("MCP instructions section");
+    assert!(section.contains("## MCP server: demo"));
+    assert!(section.contains(MCP_INSTRUCTION));
+    assert!(runtime.system_prompt.contains("## MCP server: demo"));
+    let mcp_position = runtime
+        .system_prompt
+        .find("## MCP server: demo")
+        .expect("MCP section in system prompt");
+    let agents_position = runtime
+        .system_prompt
+        .find(AGENTS_MARKER)
+        .expect("AGENTS instructions in system prompt");
+    assert!(
+        mcp_position < agents_position,
+        "MCP instructions must precede AGENTS.md, which stays last"
+    );
+    assert!(runtime.system_prompt.trim_end().ends_with(AGENTS_MARKER));
+    let tool_names: Vec<&str> = runtime.tools.iter().map(|tool| tool.name()).collect();
+    for expected in ["demo_ping", "list_mcp_resources", "read_mcp_resource"] {
+        assert!(
+            tool_names.contains(&expected),
+            "missing tool `{expected}` in {tool_names:?}"
+        );
+    }
+
+    // Provider request includes the instructions and the MCP tools.
+    let session = runtime.create_session().expect("create session");
+    let outcome = runtime
+        .runner_for(&session)
+        .run_turn("Please answer.")
+        .await
+        .expect("run turn");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    let requests = harness.mock.recorded_requests();
+    assert!(!requests.is_empty(), "provider was never called");
+    assert_eq!(harness.mock.request_count(), requests.len());
+    assert!(
+        harness.mock.remaining_turns() > 0,
+        "the cassette should still have spare turns for titling"
+    );
+    assert!(
+        requests[0].header("x-api-key").is_some(),
+        "provider request should carry the seeded auth header"
+    );
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/v1/messages");
+    let body = requests[0].json();
+    let system = system_text(&body);
+    assert!(
+        system.contains("## MCP server: demo"),
+        "provider system prompt lacks MCP section: {system}"
+    );
+    assert!(
+        system.contains(MCP_INSTRUCTION),
+        "provider system prompt lacks server instructions"
+    );
+    let mcp_pos = system.find("## MCP server: demo").expect("MCP heading");
+    let agents_pos = system.find(AGENTS_MARKER).expect("AGENTS marker");
+    assert!(
+        mcp_pos < agents_pos,
+        "MCP instructions must precede AGENTS.md"
+    );
+    assert!(system.trim_end().ends_with(AGENTS_MARKER));
+    let sent_tools = request_tool_names(&body);
+    for expected in ["demo_ping", "list_mcp_resources", "read_mcp_resource"] {
+        assert!(
+            sent_tools.iter().any(|name| name == expected),
+            "provider request lacks tool `{expected}`: {sent_tools:?}"
+        );
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plan_runner_keeps_read_only_mcp_resource_tools_and_instructions() {
+    let mut lines = vec![text_turn("planned")];
+    lines.extend(filler_turns());
+    let harness = harness("extras", AgentMode::Plan, lines).await;
+    let runtime = &harness.runtime;
+    let session = runtime.create_session().expect("create plan session");
+    assert_eq!(session.mode, AgentMode::Plan);
+    let outcome = runtime
+        .runner_for(&session)
+        .run_turn("Plan something.")
+        .await
+        .expect("run plan turn");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    let requests = harness.mock.recorded_requests();
+    let body = requests[0].json();
+    let sent_tools = request_tool_names(&body);
+    assert!(
+        sent_tools.iter().any(|name| name == "list_mcp_resources"),
+        "Plan keeps read-only resource tools: {sent_tools:?}"
+    );
+    assert!(
+        sent_tools.iter().any(|name| name == "read_mcp_resource"),
+        "Plan keeps read-only resource tools: {sent_tools:?}"
+    );
+    assert!(
+        !sent_tools.iter().any(|name| name == "demo_ping"),
+        "Plan must not expose non-read-only MCP tools: {sent_tools:?}"
+    );
+    let system = system_text(&body);
+    assert!(system.contains("## MCP server: demo"));
+    assert!(system.contains(MCP_INSTRUCTION));
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_runners_receive_mcp_instructions_when_their_tools_allow_mcp() {
+    // Turn 1: main calls subagent `general`; 2: general answers; 3: main calls the
+    // default (Explore) subagent; 4: explore answers; 5: main calls the read-only
+    // custom agent; 6: it answers; 7: main calls the inheriting custom agent; 8: it
+    // answers; 9: main finishes.
+    let mut lines = vec![
+        tool_use_turn(
+            "toolu_general",
+            "subagent",
+            &json!({ "agent": "general", "prompt": "Do the general task." }),
+        ),
+        text_turn("general finished"),
+        tool_use_turn(
+            "toolu_explore",
+            "subagent",
+            &json!({ "prompt": "Look around read-only." }),
+        ),
+        text_turn("explore finished"),
+        tool_use_turn(
+            "toolu_readonly",
+            "subagent",
+            &json!({ "agent": "readonly-helper", "prompt": "Read the docs." }),
+        ),
+        text_turn("readonly helper finished"),
+        tool_use_turn(
+            "toolu_full",
+            "subagent",
+            &json!({ "agent": "full-helper", "prompt": "Handle the full task." }),
+        ),
+        text_turn("full helper finished"),
+        text_turn("all done"),
+    ];
+    lines.extend(filler_turns());
+    let harness = harness("extras", AgentMode::Build, lines).await;
+    let runtime = &harness.runtime;
+    let session = runtime.create_session().expect("create session");
+    let outcome = runtime
+        .runner_for(&session)
+        .run_turn("Delegate this.")
+        .await
+        .expect("run turn with subagents");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    let requests = harness.mock.recorded_requests();
+    assert!(
+        requests.len() >= 9,
+        "expected main/general/main/explore/main/readonly/main/full/main requests, got {}",
+        requests.len()
+    );
+
+    // Request 1 = General child: all parent tools, so MCP instructions and normal MCP tools.
+    let general_system = system_text(&requests[1].json());
+    assert!(
+        general_system.contains("## MCP server: demo"),
+        "General child lacks MCP instructions: {general_system}"
+    );
+    assert!(general_system.contains(MCP_INSTRUCTION));
+    let general_tools = request_tool_names(&requests[1].json());
+    for expected in ["demo_ping", "list_mcp_resources", "read_mcp_resource"] {
+        assert!(
+            general_tools.iter().any(|name| name == expected),
+            "General child lacks tool `{expected}`: {general_tools:?}"
+        );
+    }
+
+    // Request 3 = Explore child: read-only tools only, so only the resource tools apply.
+    let explore_system = system_text(&requests[3].json());
+    assert!(
+        explore_system.contains("## MCP server: demo"),
+        "Explore child lacks MCP instructions: {explore_system}"
+    );
+    assert!(explore_system.contains(MCP_INSTRUCTION));
+    let explore_tools = request_tool_names(&requests[3].json());
+    assert!(
+        explore_tools.iter().any(|name| name == "read_mcp_resource"),
+        "Explore child should keep read-only MCP resource tools: {explore_tools:?}"
+    );
+    assert!(
+        !explore_tools.iter().any(|name| name == "demo_ping"),
+        "Explore child must not get non-read-only MCP tools: {explore_tools:?}"
+    );
+
+    // Request 5 = readonly-helper custom agent: `tools: read` leaves no MCP tool,
+    // so its custom body stays exactly as written with no MCP instructions.
+    let readonly_system = system_text(&requests[5].json());
+    assert!(readonly_system.contains("CUSTOM READONLY HELPER BODY."));
+    assert!(
+        !readonly_system.contains("## MCP server: demo"),
+        "custom agent without MCP tools must not get MCP instructions: {readonly_system}"
+    );
+    let readonly_tools = request_tool_names(&requests[5].json());
+    assert!(readonly_tools.iter().any(|name| name == "read"));
+    assert!(!readonly_tools
+        .iter()
+        .any(|name| name == "read_mcp_resource"));
+    assert!(!readonly_tools.iter().any(|name| name == "demo_ping"));
+
+    // Request 7 = full-helper custom agent: inherits the parent toolset (MCP
+    // tools included), so its body is followed by the MCP instructions section.
+    let full_system = system_text(&requests[7].json());
+    assert!(full_system.contains("CUSTOM FULL HELPER BODY."));
+    assert!(
+        full_system.contains("## MCP server: demo"),
+        "custom agent with MCP tools should get MCP instructions: {full_system}"
+    );
+    assert!(full_system.contains(MCP_INSTRUCTION));
+    let full_tools = request_tool_names(&requests[7].json());
+    for expected in ["demo_ping", "list_mcp_resources", "read_mcp_resource"] {
+        assert!(
+            full_tools.iter().any(|name| name == expected),
+            "full custom agent lacks tool `{expected}`: {full_tools:?}"
+        );
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_instructions_means_no_mcp_section_and_tools_only_server_still_connects() {
+    let mut lines = vec![text_turn("plain reply")];
+    lines.extend(filler_turns());
+    let harness = harness("plain", AgentMode::Build, lines).await;
+    let runtime = &harness.runtime;
+    assert_eq!(runtime.mcp_outcomes.len(), 1);
+    assert!(
+        runtime.mcp_outcomes[0].is_connected(),
+        "tools-only server should connect: {:?}",
+        runtime.mcp_outcomes
+    );
+    assert_eq!(runtime.mcp_instructions_section(), None);
+    assert!(!runtime.system_prompt.contains("## MCP server:"));
+    assert!(!runtime.system_prompt.contains("MCP server instructions"));
+    assert!(runtime.system_prompt.trim_end().ends_with(AGENTS_MARKER));
+    // Resource tools are still registered for a connected server (it may answer lists
+    // with method-not-found at call time), while no prompt commands exist.
+    assert!(runtime.mcp.prompts().is_empty());
+    let session = runtime.create_session().expect("create session");
+    let outcome = runtime
+        .runner_for(&session)
+        .run_turn("Plain question.")
+        .await
+        .expect("plain turn");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    let requests = harness.mock.recorded_requests();
+    let system = system_text(&requests[0].json());
+    assert!(!system.contains("## MCP server:"));
+    assert!(system.trim_end().ends_with(AGENTS_MARKER));
+    harness.shutdown().await;
+}
