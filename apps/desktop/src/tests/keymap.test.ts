@@ -119,6 +119,7 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   quickOpen: ['⌘P'],
   toggleFiles: ['⌘\\'],
   toggleReview: ['⌥⌘B', '⇧⌘R'],
+  toggleBrowser: ['⇧⌘E'],
   toggleHome: ['⌘B'],
   openSettings: ['⌘,'],
   openProject: ['⌘O', '⇧⌘O'],
@@ -145,6 +146,7 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   quickOpen: ['Ctrl+P'],
   toggleFiles: ['Ctrl+\\'],
   toggleReview: ['Ctrl+Shift+R'],
+  toggleBrowser: ['Ctrl+Shift+E'],
   toggleHome: ['Ctrl+B'],
   openSettings: ['Ctrl+,'],
   openProject: ['Ctrl+O', 'Ctrl+Shift+O'],
@@ -978,7 +980,7 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 23, fixed: 14 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 24, fixed: 14 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
@@ -992,7 +994,7 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 23, fixed: 14 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 24, fixed: 14 });
     for (const group of other) {
       for (const row of group.rows) {
         if (row.kind === 'action') expect(row.keys, row.action.id).toEqual(OTHER_KEYS[row.action.id]);

@@ -322,7 +322,6 @@ import {
   revealFailureToast,
   revealLabel,
 } from './lib/openIn';
-AD
 import { providerLabel, shortcutHints, shortcutTitle, workspaceBasename, type AppView } from './lib/view';
 import {
   chordFromEvent,
@@ -7285,8 +7284,8 @@ export function App() {
               aria-pressed={state.browserOpen}
               title={
                 state.browserOpen
-                  ? `Hide browser (${SHORTCUTS.browser})`
-                  : `Open browser (${SHORTCUTS.browser})`
+                  ? `Hide browser (${shortcuts.browser})`
+                  : `Open browser (${shortcuts.browser})`
               }
               onClick={toggleBrowser}
               data-browser-toggle
@@ -7734,7 +7733,7 @@ export function App() {
       <BrowserPanel
         open={state.browserOpen}
         active={browserActive}
-        shortcut={SHORTCUTS.browser}
+        shortcut={shortcuts.browser}
         onClose={() => closeBrowser(true)}
       />
     </div>

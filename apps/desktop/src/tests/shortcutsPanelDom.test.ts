@@ -112,7 +112,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     return patch.keymapOverrides;
   }
 
-  it('renders six groups, 23 editable rows and 14 fixed rows; fixed rows have no edit controls', () => {
+  it('renders six groups, 24 editable rows and 14 fixed rows; fixed rows have no edit controls', () => {
     renderPanel();
     expect(Array.from(container.querySelectorAll('.shortcut-group-title')).map((el) => el.textContent?.trim())).toEqual([
       'General',
@@ -124,7 +124,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     ]);
     const editable = container.querySelectorAll('.shortcut-edit-row');
     const fixed = container.querySelectorAll('.shortcut-fixed-row');
-    expect(editable).toHaveLength(23);
+    expect(editable).toHaveLength(24);
     expect(fixed).toHaveLength(14);
     // Default palette row shows the current keycap and the action buttons.
     const palette = row('commandPalette');
