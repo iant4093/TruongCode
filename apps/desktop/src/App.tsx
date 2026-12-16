@@ -12145,6 +12145,7 @@ export function App() {
               terminalLineHeight={state.preferences.terminalLineHeight}
               terminalCursorStyle={state.preferences.terminalCursorStyle}
               terminalCursorBlink={state.preferences.terminalCursorBlink}
+              terminalPalette={state.preferences.terminalPalette}
               onQuote={handleAddQuote}
               onClosePanel={onCloseTerminalPanelStable}
             />

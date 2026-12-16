@@ -43,6 +43,11 @@
 // scrolled-up anchor where possible. New tabs mount with the current
 // appearance; no shell/PTY is restarted and the T96 font-size path is the same
 // live reflow.
+// T114: a curated terminal color palette (Follow app / Dark / Light / High
+// contrast) is applied live to every mounted xterm `options.theme` (no PTY
+// restart or reflow) and to the T103 search decorations; `auto` keeps
+// following the app scheme + theme preset, explicit palettes stay pinned when
+// the app scheme changes. New tabs mount with the current palette.
 
 import {
   memo,
@@ -95,7 +100,13 @@ import { copyToClipboard, readClipboardText } from '../lib/clipboard';
 import { eventMatchesChords } from '../lib/keymap';
 import { QUOTE_COPY, terminalQuoteDraft, type QuoteDraft } from '../lib/messageQuotes';
 import { openExternalUrl } from '../lib/tauri';
-import { currentResolvedScheme, currentThemePreset, terminalThemeFor } from '../lib/themes';
+import { currentResolvedScheme, currentThemePreset } from '../lib/themes';
+import {
+  DEFAULT_TERMINAL_PALETTE,
+  normalizeTerminalPalette,
+  terminalPaletteTheme,
+  type TerminalPalettePreference,
+} from '../lib/terminalPalette';
 import {
   TERMINAL_FONT_SIZE_DEFAULT,
   clampTerminalFontSize,
@@ -186,6 +197,8 @@ export interface TerminalPanelProps {
   terminalCursorStyle?: TerminalCursorStyle;
   /** T109: blink the xterm cursor (default true). */
   terminalCursorBlink?: boolean;
+  /** T114: curated terminal palette (`auto` follows the app scheme/preset). */
+  terminalPalette?: TerminalPalettePreference;
   /**
    * T49: add the selected terminal output to the composer's quote cards (App's
    * shared `handleAddQuote`). The menu's Quote item is enabled only with a
@@ -247,10 +260,14 @@ function pasteShortcutLabel(isMac: boolean): string {
 
 /**
  * xterm options for a new runtime: fixed panel options + the current T96/T109
- * appearance (font family stack, size, line height, cursor style/blink). The
- * live effects below mutate the same fields on already mounted terminals.
+ * appearance (font family stack, size, line height, cursor style/blink) + the
+ * T114 terminal palette theme. The live effects below mutate the same fields on
+ * already mounted terminals.
  */
-function terminalOptions(appearance: TerminalAppearancePreferences = {}) {
+function terminalOptions(
+  appearance: TerminalAppearancePreferences = {},
+  palette: TerminalPalettePreference = DEFAULT_TERMINAL_PALETTE,
+) {
   return mergeTerminalOptions(
     {
       // T103: `@xterm/addon-search@0.16` (the official SearchAddon for xterm 6)
@@ -262,11 +279,39 @@ function terminalOptions(appearance: TerminalAppearancePreferences = {}) {
       minimumContrastRatio: 1,
       rightClickSelectsWord: false,
       scrollback: TERMINAL_SCROLLBACK,
-      theme: terminalThemeFor(currentResolvedScheme(), currentThemePreset()),
+      theme: terminalPaletteTheme(
+        palette,
+        currentResolvedScheme(),
+        currentThemePreset(),
+      ),
     },
     appearance,
     readTerminalSystemMono(),
   );
+}
+
+interface TerminalPaletteSurface {
+  background: string;
+  foreground: string;
+}
+
+/**
+ * T114: the canvas surface actually visible behind xterm. xterm's DOM renderer
+ * paints ANSI/foreground colors but leaves the background transparent, so
+ * `.terminal-panes` carries the theme background (and previously followed only
+ * the app scheme/preset CSS). Resolve it from the same palette theme so an
+ * explicit palette (e.g. High contrast on a Light app) really renders black.
+ */
+function currentPaletteSurface(palette: TerminalPalettePreference): TerminalPaletteSurface {
+  const theme = terminalPaletteTheme(
+    palette,
+    currentResolvedScheme(),
+    currentThemePreset(),
+  );
+  return {
+    background: typeof theme.background === 'string' ? theme.background : '#0d0d0d',
+    foreground: typeof theme.foreground === 'string' ? theme.foreground : '#e8e8e8',
+  };
 }
 
 const DEFAULT_TOGGLE_CHORDS: readonly string[] = ['Mod+J'];
@@ -285,6 +330,7 @@ function TerminalPanelImpl({
   terminalLineHeight = TERMINAL_LINE_HEIGHT_DEFAULT,
   terminalCursorStyle = DEFAULT_TERMINAL_CURSOR_STYLE,
   terminalCursorBlink = DEFAULT_TERMINAL_CURSOR_BLINK,
+  terminalPalette = DEFAULT_TERMINAL_PALETTE,
 }: TerminalPanelProps) {
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
   const [activeKey, setActiveKeyState] = useState<number | null>(null);
@@ -314,6 +360,7 @@ function TerminalPanelImpl({
   const lineHeight = normalizeTerminalLineHeight(terminalLineHeight);
   const cursorStyle = normalizeTerminalCursorStyle(terminalCursorStyle);
   const cursorBlink = normalizeTerminalCursorBlink(terminalCursorBlink);
+  const palette = normalizeTerminalPalette(terminalPalette);
   const preferredShell = normalizeTerminalShell(terminalShell);
   const effectiveShell = effectiveTerminalShell(preferredShell, terminalShells);
   const effectiveShellRef = useRef<TerminalShellId>(effectiveShell);
@@ -328,6 +375,18 @@ function TerminalPanelImpl({
     terminalCursorStyle: cursorStyle,
     terminalCursorBlink: cursorBlink,
   };
+  // T114: latest validated palette for new runtimes and bare callbacks.
+  const paletteRef = useRef<TerminalPalettePreference>(palette);
+  paletteRef.current = palette;
+  // The xterm DOM renderer is transparent: `.terminal-panes` needs the palette
+  // background too. Derived during render (so palette prop changes repaint the
+  // surface immediately); a revision state bumps when an `auto` scheme/preset
+  // switch changes the resolved surface.
+  const paletteSurface = currentPaletteSurface(palette);
+  const paletteSurfaceKey = `${paletteSurface.background}|${paletteSurface.foreground}`;
+  const paletteSurfaceKeyRef = useRef<string>(paletteSurfaceKey);
+  paletteSurfaceKeyRef.current = paletteSurfaceKey;
+  const [, setPaletteSurfaceRevision] = useState(0);
 
   // Mutable mirrors so event handlers / async callbacks always see live state
   // without re-subscribing listeners on every React render.
@@ -353,9 +412,15 @@ function TerminalPanelImpl({
   // Last search inputs seen by the live-search effect, so it can tell a new
   // query (keep the current match when it still matches) from opening the bar,
   // a tab switch or an option toggle (restart from the top of the buffer).
-  const previousSearchRef = useRef<TerminalSearchUiState & { activeKey: number | null }>({
+  const previousSearchRef = useRef<
+    TerminalSearchUiState & {
+      activeKey: number | null;
+      palette: TerminalPalettePreference;
+    }
+  >({
     ...DEFAULT_SEARCH_UI_STATE,
     activeKey: null,
+    palette: DEFAULT_TERMINAL_PALETTE,
   });
 
   const runtimesRef = useRef<Map<number, TerminalRuntime>>(new Map());
@@ -471,7 +536,14 @@ function TerminalPanelImpl({
           // opened/retargeted, toggle changed) clears decorations + selection.
           clearRuntimeSearch(runtime);
         }
-        const options = terminalSearchOptions(state, currentResolvedScheme());
+        // T114: highlight decorations follow the palette actually rendered —
+        // `auto` resolves to the current app scheme; explicit Dark/Light/High
+        // contrast palettes use their own curated decorations.
+        const options = terminalSearchOptions(
+          state,
+          currentResolvedScheme(),
+          paletteRef.current,
+        );
         if (direction === 'previous') runtime.search.findPrevious(query, options);
         else runtime.search.findNext(query, options);
         setSearchError(null);
@@ -559,7 +631,9 @@ function TerminalPanelImpl({
   const mountRuntime = useCallback(
     (key: number, container: HTMLDivElement) => {
       if (runtimesRef.current.has(key)) return;
-      const term = new Terminal(terminalOptions(appearanceRef.current));
+      const term = new Terminal(
+        terminalOptions(appearanceRef.current, paletteRef.current),
+      );
       const fit = new FitAddon();
       term.loadAddon(fit);
       term.loadAddon(
@@ -1142,9 +1216,11 @@ function TerminalPanelImpl({
   // this commit already has its runtime/SearchAddon. A changed query extends
   // the current match when it still matches (`start`); opening the bar, a tab
   // switch or a toggle change restarts from the top of the active buffer.
+  // T114: a palette change restarts the search with decorations for the new
+  // actual palette (same query/toggles, highlights stay visible).
   useEffect(() => {
     const previous = previousSearchRef.current;
-    previousSearchRef.current = { ...search, activeKey };
+    previousSearchRef.current = { ...search, activeKey, palette };
     if (!search.open) return;
     const queryChanged = previous.query !== search.query;
     const flagsChanged =
@@ -1153,14 +1229,15 @@ function TerminalPanelImpl({
       previous.wholeWord !== search.wholeWord;
     const opened = !previous.open;
     const retargeted = previous.activeKey !== activeKey;
+    const paletteChanged = previous.palette !== palette;
     if (retargeted) {
       for (const [runtimeKey, runtime] of runtimesRef.current) {
         if (runtimeKey !== activeKey) clearRuntimeSearch(runtime);
       }
     }
-    if (opened || retargeted || flagsChanged) runTerminalSearch('restart');
+    if (opened || retargeted || flagsChanged || paletteChanged) runTerminalSearch('restart');
     else if (queryChanged) runTerminalSearch('start');
-  }, [search, activeKey, visible, tabs.length, clearRuntimeSearch, runTerminalSearch]);
+  }, [search, activeKey, visible, tabs.length, palette, clearRuntimeSearch, runTerminalSearch]);
 
   // Keep xterm sized with the pane (window resize, panel drag, tab switches).
   useEffect(() => {
@@ -1191,10 +1268,19 @@ function TerminalPanelImpl({
   // Sync xterm theme + code font with the app's live appearance settings
   // (`data-resolved-scheme` covers System→Light OS switches, `data-theme-preset`
   // covers curated presets (T40); `style` covers Settings → code font changes).
+  // T114: the theme comes from the palette preference — `auto` follows the
+  // resolved scheme + preset, explicit palettes stay pinned. When `auto`
+  // follows a scheme switch and the search bar is open, restart the search so
+  // its highlight decorations match the new canvas.
+  const observedThemeKeyRef = useRef<string>(
+    `${currentResolvedScheme()}:${currentThemePreset()}`,
+  );
   useEffect(() => {
     const root = document.documentElement;
     const applyAppearance = () => {
-      const theme = terminalThemeFor(currentResolvedScheme(), currentThemePreset());
+      const scheme = currentResolvedScheme();
+      const preset = currentThemePreset();
+      const theme = terminalPaletteTheme(paletteRef.current, scheme, preset);
       // T109: `system` follows the app's live `--font-mono`; a curated family
       // keeps its own fixed stack (the observer must never override it).
       const resolvedFontFamily = resolveTerminalAppearance(
@@ -1205,12 +1291,50 @@ function TerminalPanelImpl({
         runtime.term.options.theme = theme;
         runtime.term.options.fontFamily = resolvedFontFamily;
       }
+      const nextSurface = currentPaletteSurface(paletteRef.current);
+      const nextSurfaceKey = `${nextSurface.background}|${nextSurface.foreground}`;
+      if (nextSurfaceKey !== paletteSurfaceKeyRef.current) {
+        paletteSurfaceKeyRef.current = nextSurfaceKey;
+        setPaletteSurfaceRevision((value) => value + 1);
+      }
+      const themeKey = `${scheme}:${preset}`;
+      const previousThemeKey = observedThemeKeyRef.current;
+      observedThemeKeyRef.current = themeKey;
+      if (
+        paletteRef.current === 'auto' &&
+        previousThemeKey !== themeKey &&
+        searchRef.current.open
+      ) {
+        runSearchRef.current('restart');
+      }
       requestAnimationFrame(() => fitActive());
     };
     const observer = new MutationObserver(applyAppearance);
     observer.observe(root, { attributes: true, attributeFilter: ['data-resolved-scheme', 'data-theme-preset', 'style'] });
     return () => observer.disconnect();
   }, [fitActive]);
+
+  // T114: palette changes repaint every mounted xterm (visible or hidden) in
+  // place — only `options.theme` changes, so there is no fit/PTY resize, no
+  // shell restart and the scrollback/search state stays intact. New tabs pick
+  // the palette up through `paletteRef` in `mountRuntime`.
+  const appliedPaletteRef = useRef<TerminalPalettePreference>(palette);
+  useEffect(() => {
+    if (appliedPaletteRef.current === palette) return;
+    appliedPaletteRef.current = palette;
+    const theme = terminalPaletteTheme(
+      palette,
+      currentResolvedScheme(),
+      currentThemePreset(),
+    );
+    for (const runtime of runtimesRef.current.values()) {
+      try {
+        runtime.term.options.theme = theme;
+      } catch {
+        // A disposed runtime is already gone from the map; skip it.
+      }
+    }
+  }, [palette]);
 
   // T96/T109: apply font size and the T109 appearance (font family, line
   // height, cursor style/blink) live to every mounted xterm. Setting these
@@ -1538,6 +1662,7 @@ function TerminalPanelImpl({
       data-terminal-line-height={String(lineHeight)}
       data-terminal-cursor-style={cursorStyle}
       data-terminal-cursor-blink={cursorBlink ? 'true' : 'false'}
+      data-terminal-palette={palette}
       onKeyDown={handlePanelKeyDown}
     >
       <div
@@ -1650,6 +1775,8 @@ function TerminalPanelImpl({
       <div
         ref={panesRef}
         className="terminal-panes"
+        data-terminal-palette-bg={paletteSurface.background}
+        style={{ background: paletteSurface.background }}
         onContextMenu={(event) => event.preventDefault()}
       >
         {tabs.map((tab) => {

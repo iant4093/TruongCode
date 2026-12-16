@@ -14,6 +14,11 @@
 // older preference blob loads with the same appearance as before.
 
 import { TERMINAL_FONT_SIZE_DEFAULT, clampTerminalFontSize } from './terminalSettings';
+import {
+  DEFAULT_TERMINAL_PALETTE,
+  normalizeTerminalPalette,
+  type TerminalPalettePreference,
+} from './terminalPalette';
 
 /** Curated terminal font family ids persisted in preferences. */
 export type TerminalFontFamilyId =
@@ -131,6 +136,8 @@ export interface TerminalAppearancePreferences {
   terminalLineHeight?: unknown;
   terminalCursorStyle?: unknown;
   terminalCursorBlink?: unknown;
+  /** T114: curated terminal palette (`auto` follows the app scheme/preset). */
+  terminalPalette?: unknown;
 }
 
 /** Defaults for every appearance field (current T96/T103 rendering). */
@@ -143,14 +150,16 @@ export const DEFAULT_TERMINAL_APPEARANCE: TerminalAppearance = {
 };
 
 /**
- * Reset patch for the T109 "Reset appearance" button: resets only font family,
- * line height and cursor (style + blink). Shell and font size are untouched.
+ * Reset patch for the "Reset appearance" button: resets font family, line
+ * height and cursor (T109) plus the T114 terminal palette. Shell (T96) and
+ * font size are untouched.
  */
 export interface TerminalAppearanceResetPatch {
   terminalFontFamily: TerminalFontFamilyId;
   terminalLineHeight: number;
   terminalCursorStyle: TerminalCursorStyle;
   terminalCursorBlink: boolean;
+  terminalPalette: TerminalPalettePreference;
 }
 
 export const TERMINAL_APPEARANCE_RESET: TerminalAppearanceResetPatch = {
@@ -158,11 +167,12 @@ export const TERMINAL_APPEARANCE_RESET: TerminalAppearanceResetPatch = {
   terminalLineHeight: TERMINAL_LINE_HEIGHT_DEFAULT,
   terminalCursorStyle: DEFAULT_TERMINAL_CURSOR_STYLE,
   terminalCursorBlink: DEFAULT_TERMINAL_CURSOR_BLINK,
+  terminalPalette: DEFAULT_TERMINAL_PALETTE,
 };
 
 /** Copy shown next to the Reset appearance button. */
 export const TERMINAL_APPEARANCE_RESET_NOTE =
-  'Resets font family, line height and cursor; shell and font size stay as set.';
+  'Resets font family, line height, cursor and color palette; shell and font size stay as set.';
 
 /** True for a curated font family id (anything else is rejected). */
 export function isTerminalFontFamilyId(value: unknown): value is TerminalFontFamilyId {
@@ -348,9 +358,10 @@ export function mergeTerminalOptions<T extends Record<string, unknown>>(
 }
 
 /**
- * True when every T109 appearance field already holds its default (used to
- * disable the Reset appearance button). Corrupt values normalize to defaults,
- * matching what the controls display.
+ * True when every appearance field (T109 font/line-height/cursor + T114
+ * palette) already holds its default (used to disable the Reset appearance
+ * button). Corrupt values normalize to defaults, matching what the controls
+ * display.
  */
 export function terminalAppearanceIsDefault(
   prefs: TerminalAppearancePreferences = {},
@@ -360,6 +371,7 @@ export function terminalAppearanceIsDefault(
     appearance.fontFamily === DEFAULT_TERMINAL_FONT_FAMILY &&
     appearance.lineHeight === TERMINAL_LINE_HEIGHT_DEFAULT &&
     appearance.cursorStyle === DEFAULT_TERMINAL_CURSOR_STYLE &&
-    appearance.cursorBlink === DEFAULT_TERMINAL_CURSOR_BLINK
+    appearance.cursorBlink === DEFAULT_TERMINAL_CURSOR_BLINK &&
+    normalizeTerminalPalette(prefs.terminalPalette) === DEFAULT_TERMINAL_PALETTE
   );
 }

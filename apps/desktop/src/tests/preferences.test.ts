@@ -78,6 +78,7 @@ describe('UI preference defaults', () => {
   terminalLineHeight: 1.2,
   terminalCursorStyle: 'bar',
   terminalCursorBlink: true,
+  terminalPalette: 'auto',
   notifyAgent: true,
       notifyPermissions: true,
       notifyQuestions: true,
@@ -320,6 +321,85 @@ describe('preference validation', () => {
       terminalLineHeight: 1.2,
       terminalCursorStyle: 'bar',
       terminalCursorBlink: true,
+    });
+  });
+
+  it('T114 validates terminalPalette: curated ids round-trip, corrupt falls back to auto, pre-T114 prefs load auto', () => {
+    // Default = follow the app scheme (pre-T114 terminal rendering).
+    expect(DEFAULT_PREFERENCES.terminalPalette).toBe('auto');
+    expect(parsePreferences({}).terminalPalette).toBe('auto');
+    expect(defaultPreferences().terminalPalette).toBe('auto');
+    for (const palette of ['auto', 'dark', 'light', 'high-contrast'] as const) {
+      expect(parsePreferences({ terminalPalette: palette }).terminalPalette).toBe(palette);
+    }
+    for (const bad of [
+      'neon',
+      'AUTO',
+      'Dark',
+      'High Contrast',
+      'high contrast',
+      '',
+      'auto; background:red',
+      42,
+      null,
+      undefined,
+      true,
+      {},
+      [],
+    ]) {
+      expect(parsePreferences({ terminalPalette: bad }).terminalPalette).toBe('auto');
+    }
+    // A palette choice persists through localStorage alongside the T96/T109
+    // fields; the rest of the blob round-trips unchanged.
+    const storage = memoryStorage();
+    const chosen: UiPreferences = {
+      ...DEFAULT_PREFERENCES,
+      terminalShell: 'zsh',
+      terminalFontSize: 16,
+      terminalFontFamily: 'menlo',
+      terminalLineHeight: 1.4,
+      terminalCursorStyle: 'underline',
+      terminalCursorBlink: false,
+      terminalPalette: 'high-contrast',
+    };
+    expect(savePreferences(chosen, storage)).toBe(true);
+    expect(loadPreferences(storage)).toEqual(chosen);
+    expect(loadPreferences(storage).terminalPalette).toBe('high-contrast');
+    // Explicit Dark/Light round-trip too.
+    for (const palette of ['dark', 'light'] as const) {
+      storage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ terminalPalette: palette }));
+      expect(loadPreferences(storage).terminalPalette).toBe(palette);
+    }
+    // A pre-T114 stored object (no terminalPalette field) loads `auto` while
+    // every existing field keeps its stored value.
+    storage.setItem(
+      PREFS_STORAGE_KEY,
+      JSON.stringify({
+        spellcheck: false,
+        colorScheme: 'light',
+        terminalShell: 'sh',
+        terminalFontSize: 15,
+        terminalFontFamily: 'fira-code',
+        terminalCursorStyle: 'block',
+      }),
+    );
+    expect(loadPreferences(storage)).toMatchObject({
+      spellcheck: false,
+      colorScheme: 'light',
+      terminalShell: 'sh',
+      terminalFontSize: 15,
+      terminalFontFamily: 'fira-code',
+      terminalCursorStyle: 'block',
+      terminalPalette: 'auto',
+    });
+    // A corrupt stored palette falls back to auto without touching other fields.
+    storage.setItem(
+      PREFS_STORAGE_KEY,
+      JSON.stringify({ terminalPalette: '#ff0000', terminalFontSize: 17 }),
+    );
+    expect(loadPreferences(storage)).toMatchObject({
+      terminalPalette: 'auto',
+      terminalFontSize: 17,
     });
   });
 

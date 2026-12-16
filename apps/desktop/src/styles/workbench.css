@@ -23084,12 +23084,68 @@ AD
   gap: 5px;
 }
 
+/* T114 — terminal color palette (Colors group + mini terminal preview). */
+.terminal-palette-select {
+  min-width: 168px;
+}
+
+.terminal-palette-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 16px 12px;
+}
+
+.terminal-palette-preview {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  flex: none;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--palette-bg, var(--surface-input));
+  color: var(--palette-fg, var(--text-primary));
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.terminal-palette-preview-aa {
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.terminal-palette-preview-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+
+.terminal-palette-swatch {
+  display: inline-block;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(127, 127, 127, 0.35);
+}
+
 @media (max-width: 1050px) {
   .terminal-shell-select {
     min-width: 150px;
   }
 
   .terminal-appearance-select {
+    min-width: 132px;
+  }
+
+  .terminal-palette-select {
     min-width: 132px;
   }
 
@@ -23111,6 +23167,10 @@ AD
 
   .settings-terminal-preview-row {
     padding: 10px 12px 12px;
+  }
+
+  .terminal-palette-preview-row {
+    padding: 9px 12px 11px;
   }
 }
 

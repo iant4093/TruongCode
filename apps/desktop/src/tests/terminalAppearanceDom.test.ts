@@ -184,7 +184,7 @@ describe('Preferences — Terminal Appearance (T109)', () => {
     expect(summary).toContain('Bar cursor');
     expect(summary).toContain('blink on');
     expect(byTestId('terminal-appearance-foot').textContent).toContain(
-      'Resets font family, line height and cursor; shell and font size stay as set.',
+      'Resets font family, line height, cursor and color palette; shell and font size stay as set.',
     );
     expect(byTestId<HTMLButtonElement>('terminal-appearance-reset').disabled).toBe(true);
 
@@ -345,7 +345,7 @@ describe('Preferences — Terminal Appearance (T109)', () => {
     expect(byTestId('terminal-appearance-summary').textContent).toContain('blink off');
   });
 
-  it('Reset appearance resets only the T109 fields and leaves shell + font size untouched', async () => {
+  it('Reset appearance resets the appearance fields incl. palette and leaves shell + font size untouched', async () => {
     const onChange = render({
       terminalShell: 'zsh',
       terminalFontSize: 18,
@@ -353,6 +353,7 @@ describe('Preferences — Terminal Appearance (T109)', () => {
       terminalLineHeight: 1.5,
       terminalCursorStyle: 'underline',
       terminalCursorBlink: false,
+      terminalPalette: 'high-contrast',
     });
     await flush();
     expect(byTestId<HTMLSelectElement>('terminal-shell-select').value).toBe('zsh');
@@ -361,6 +362,7 @@ describe('Preferences — Terminal Appearance (T109)', () => {
     expect(byTestId<HTMLSelectElement>('terminal-line-height-select').value).toBe('1.5');
     expect(byTestId<HTMLSelectElement>('terminal-cursor-style-select').value).toBe('underline');
     expect(switchControl().getAttribute('aria-checked')).toBe('false');
+    expect(byTestId<HTMLSelectElement>('terminal-palette-select').value).toBe('high-contrast');
     const reset = byTestId<HTMLButtonElement>('terminal-appearance-reset');
     expect(reset.disabled).toBe(false);
     expect(reset.getAttribute('aria-label')).toBe('Reset terminal appearance');
@@ -375,16 +377,19 @@ describe('Preferences — Terminal Appearance (T109)', () => {
       'terminalCursorStyle',
       'terminalFontFamily',
       'terminalLineHeight',
+      'terminalPalette',
     ]);
     expect(payload).not.toHaveProperty('terminalFontSize');
     expect(payload).not.toHaveProperty('terminalShell');
+    expect(payload.terminalPalette).toBe('auto');
 
-    // After the harness applies the patch, all T109 controls are back to
-    // defaults and the T96 preferences round-trip unchanged.
+    // After the harness applies the patch, all appearance controls (incl. the
+    // palette) are back to defaults and the T96 preferences round-trip unchanged.
     expect(byTestId<HTMLSelectElement>('terminal-font-family-select').value).toBe('system');
     expect(byTestId<HTMLSelectElement>('terminal-line-height-select').value).toBe('1.2');
     expect(byTestId<HTMLSelectElement>('terminal-cursor-style-select').value).toBe('bar');
     expect(switchControl().getAttribute('aria-checked')).toBe('true');
+    expect(byTestId<HTMLSelectElement>('terminal-palette-select').value).toBe('auto');
     expect(byTestId('terminal-line-height-value').textContent).toBe('1.2');
     expect(byTestId('terminal-font-preview').style.fontFamily).toBe(TERMINAL_FONT_STACKS.system);
     expect(byTestId('terminal-font-preview').style.fontSize).toBe('18px');

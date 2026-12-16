@@ -11,6 +11,7 @@ import {
   TERMINAL_SEARCH_HIGHLIGHT_LIMIT,
   isTerminalSearchShortcut,
   terminalSearchDecorations,
+  terminalSearchDecorationsForPalette,
   terminalSearchDirectionForKey,
   terminalSearchOptions,
   terminalSearchShortcutLabel,
@@ -18,6 +19,7 @@ import {
   validateTerminalSearchQuery,
   type TerminalSearchKeyEvent,
 } from '../lib/terminalSearch';
+import { terminalPaletteTheme } from '../lib/terminalPalette';
 
 function key(overrides: Partial<TerminalShortcutEvent> = {}): TerminalShortcutEvent {
   return {
@@ -198,4 +200,86 @@ describe('terminalSearch — T103 pure helpers', () => {
     expect(contrast('#22211d', light.matchBackground)).toBeGreaterThanOrEqual(4.5);
     expect(contrast('#22211d', light.activeMatchBackground)).toBeGreaterThanOrEqual(4.5);
   });
+
+  it('T114: resolves search decorations for the actual palette (auto by scheme, explicit pinned, High contrast distinct)', () => {
+    const dark = terminalSearchDecorations('dark');
+    const light = terminalSearchDecorations('light');
+    // auto follows the resolved app scheme.
+    expect(terminalSearchDecorationsForPalette('auto', 'dark')).toEqual(dark);
+    expect(terminalSearchDecorationsForPalette('auto', 'light')).toEqual(light);
+    // Explicit palettes stay pinned when the app scheme is the opposite one.
+    expect(terminalSearchDecorationsForPalette('dark', 'light')).toEqual(dark);
+    expect(terminalSearchDecorationsForPalette('light', 'dark')).toEqual(light);
+    // High contrast has its own bright decorations regardless of scheme.
+    const highContrast = terminalSearchDecorationsForPalette('high-contrast', 'dark');
+    expect(highContrast).toEqual(terminalSearchDecorationsForPalette('high-contrast', 'light'));
+    expect(highContrast).not.toEqual(dark);
+    expect(highContrast).not.toEqual(light);
+    // Corrupt/missing palettes fall back to auto (scheme-based).
+    expect(terminalSearchDecorationsForPalette('neon', 'light')).toEqual(light);
+    expect(terminalSearchDecorationsForPalette(undefined, 'dark')).toEqual(dark);
+
+    // The addon options carry the palette-aware decorations (third argument);
+    // the T103 two-argument form still follows the scheme.
+    const flags = { caseSensitive: true, regex: false, wholeWord: true };
+    expect(terminalSearchOptions(flags, 'dark').decorations).toEqual(dark);
+    expect(terminalSearchOptions(flags, 'light').decorations).toEqual(light);
+    expect(terminalSearchOptions(flags, 'dark', 'high-contrast').decorations).toEqual(highContrast);
+    expect(terminalSearchOptions(flags, 'dark', 'light').decorations).toEqual(light);
+    expect(terminalSearchOptions(flags, 'light', 'dark').decorations).toEqual(dark);
+    expect(terminalSearchOptions(flags, 'dark', 'auto').decorations).toEqual(dark);
+  });
+
+  it('T114: keeps search highlights readable and visible on Dark, Light and High contrast', () => {
+    const paletteForegrounds: Record<string, string> = {
+      dark: terminalPaletteTheme('dark', 'dark').foreground as string,
+      light: terminalPaletteTheme('light', 'light').foreground as string,
+      'high-contrast': terminalPaletteTheme('high-contrast', 'light').foreground as string,
+    };
+    const paletteBackgrounds: Record<string, string> = {
+      dark: terminalPaletteTheme('dark', 'dark').background as string,
+      light: terminalPaletteTheme('light', 'light').background as string,
+      'high-contrast': terminalPaletteTheme('high-contrast', 'light').background as string,
+    };
+    for (const id of ['dark', 'light', 'high-contrast'] as const) {
+      const decorations = terminalSearchDecorationsForPalette(id, 'dark');
+      for (const value of Object.values(decorations)) {
+        expect(value, `${id} decoration`).toMatch(/^#[0-9a-f]{6}$/i);
+      }
+      // Match and active match stay visually distinct (fills + borders).
+      expect(decorations.activeMatchBackground).not.toBe(decorations.matchBackground);
+      expect(decorations.activeMatchBorder).not.toBe(decorations.matchBorder);
+      // The terminal foreground stays readable on both highlight fills.
+      expect(
+        contrast(paletteForegrounds[id]!, decorations.matchBackground),
+        `${id} fg on match`,
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        contrast(paletteForegrounds[id]!, decorations.activeMatchBackground),
+        `${id} fg on active match`,
+      ).toBeGreaterThanOrEqual(4.5);
+      // Borders remain visible against their fill.
+      expect(contrast(decorations.matchBorder, decorations.matchBackground)).toBeGreaterThanOrEqual(2.5);
+      expect(contrast(decorations.activeMatchBorder, decorations.activeMatchBackground)).toBeGreaterThanOrEqual(2.5);
+      // The active match is a stronger highlight than a passive match.
+      expect(contrast(decorations.activeMatchBackground, decorations.matchBackground)).toBeGreaterThanOrEqual(1.2);
+      const matchOnCanvas = contrast(decorations.matchBackground, paletteBackgrounds[id]!);
+      const activeOnCanvas = contrast(decorations.activeMatchBackground, paletteBackgrounds[id]!);
+      expect(activeOnCanvas).toBeGreaterThan(matchOnCanvas);
+      if (id === 'high-contrast') {
+        // On the black canvas both fills clear 3:1 as non-text indicators.
+        expect(matchOnCanvas).toBeGreaterThanOrEqual(3);
+        expect(activeOnCanvas).toBeGreaterThanOrEqual(3);
+      } else {
+        expect(matchOnCanvas).toBeGreaterThan(1.1);
+      }
+    }
+    // High contrast decorations are brighter than the dark-palette amber.
+    const highContrast = terminalSearchDecorationsForPalette('high-contrast', 'dark');
+    const dark = terminalSearchDecorations('dark');
+    expect(contrast(highContrast.matchBorder, '#000000')).toBeGreaterThan(
+      contrast(dark.matchBorder, '#0d0d0d'),
+    );
+  });
+
 });

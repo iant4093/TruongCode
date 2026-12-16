@@ -11,6 +11,10 @@
 import type { ISearchOptions } from '@xterm/addon-search';
 import type { ResolvedScheme } from './themes';
 import type { TerminalShortcutEvent } from './terminal';
+import {
+  resolveTerminalPaletteId,
+  type TerminalPalettePreference,
+} from './terminalPalette';
 
 /** `SearchAddon` default: at most this many matches are highlighted/counted. */
 export const TERMINAL_SEARCH_HIGHLIGHT_LIMIT = 1000;
@@ -164,9 +168,39 @@ const LIGHT_SEARCH_DECORATIONS: TerminalSearchDecorations = {
   activeMatchColorOverviewRuler: '#b26a00',
 };
 
+// High contrast (T114) terminal: the canvas is pure black with white text, so
+// the amber match fills are pushed brighter (still ≥4.5:1 for white text) and
+// the borders go bright yellow/white. Both fills stay clearly distinct from
+// the black background (≥3:1) and from each other.
+const HIGH_CONTRAST_SEARCH_DECORATIONS: TerminalSearchDecorations = {
+  matchBackground: '#6e5800',
+  matchBorder: '#ffe066',
+  matchOverviewRuler: '#ffe066',
+  activeMatchBackground: '#8f7200',
+  activeMatchBorder: '#ffffff',
+  activeMatchColorOverviewRuler: '#ffffff',
+};
+
 /** Resolve highlight colors for the current resolved scheme (Dark or Light). */
 export function terminalSearchDecorations(scheme: ResolvedScheme): TerminalSearchDecorations {
   return scheme === 'light' ? LIGHT_SEARCH_DECORATIONS : DARK_SEARCH_DECORATIONS;
+}
+
+/**
+ * T114: resolve highlight colors for the terminal palette that is actually
+ * rendered. `auto` follows the app's resolved scheme (Dark/Light); explicit
+ * `dark`, `light` and `high-contrast` palettes get their own fixed decorations
+ * so search highlights stay visible even when the terminal is pinned to a
+ * palette that differs from the app scheme. Corrupt values fall back to auto.
+ */
+export function terminalSearchDecorationsForPalette(
+  palette: unknown,
+  scheme: ResolvedScheme,
+): TerminalSearchDecorations {
+  const resolved = resolveTerminalPaletteId(palette, scheme);
+  if (resolved === 'light') return LIGHT_SEARCH_DECORATIONS;
+  if (resolved === 'high-contrast') return HIGH_CONTRAST_SEARCH_DECORATIONS;
+  return DARK_SEARCH_DECORATIONS;
 }
 
 /**
@@ -174,15 +208,18 @@ export function terminalSearchDecorations(scheme: ResolvedScheme): TerminalSearc
  *
  * `decorations` is always present: the addon only highlights matches and emits
  * `onDidChangeResults` (the match count) when decorations are enabled.
+ * The optional T114 palette defaults to `auto` (scheme-based), preserving the
+ * T103 call sites; TerminalPanel passes the effective terminal palette.
  */
 export function terminalSearchOptions(
   flags: TerminalSearchFlags,
   scheme: ResolvedScheme,
+  palette: TerminalPalettePreference = 'auto',
 ): ISearchOptions {
   return {
     caseSensitive: flags.caseSensitive,
     regex: flags.regex,
     wholeWord: flags.wholeWord,
-    decorations: terminalSearchDecorations(scheme),
+    decorations: terminalSearchDecorationsForPalette(palette, scheme),
   };
 }
