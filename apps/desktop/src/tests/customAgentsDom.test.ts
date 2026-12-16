@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-// T52 DOM-level tests: the read-only Custom subagents list under Settings →
-// Models shows loaded definitions (name, description, scope, model override /
-// Automatic, tool policy summary), the empty hint, and loader notices without
-// disturbing the Title / Explore / General model selectors.
+// T52/T65 DOM-level tests: the read-only Custom agents list under Settings →
+// Models shows loaded definitions (name, mode badge, description, scope, model
+// override / Automatic, tool policy summary), the empty hint, and loader
+// notices without disturbing the Title / Explore / General model selectors.
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -29,9 +29,18 @@ const MODELS: ModelDto[] = [
 
 const CUSTOM_AGENTS: CustomAgentSetting[] = [
   {
+    name: 'coach',
+    description: 'Coaches the chat with a custom prompt',
+    scope: 'project',
+    mode: 'primary',
+    model: null,
+    tools: 'Only: read, glob, subagent',
+  },
+  {
     name: 'reviewer',
     description: 'Reviews diffs and reports findings',
     scope: 'project',
+    mode: 'subagent',
     model: null,
     tools: 'Only: read, glob, grep',
   },
@@ -39,13 +48,14 @@ const CUSTOM_AGENTS: CustomAgentSetting[] = [
     name: 'writer',
     description: 'Writes release notes',
     scope: 'global',
+    mode: 'all',
     model: 'claude-sonnet-4-5',
     tools: 'Full toolset except subagent',
   },
 ];
 
 const NOTICES = [
-  'skipped custom agent `primary`: mode `primary` custom agents are not supported yet; only `subagent` and `all` definitions are invokable through the subagent tool',
+  'custom agent `writer` (`/tmp/agents/writer.md`): `permission` frontmatter is ignored; TruongCode permissions come from the global permission engine',
 ];
 
 function renderPanel(options?: {
@@ -88,7 +98,7 @@ function renderPanel(options?: {
   return { container, root };
 }
 
-describe('Settings → Models — Custom subagents list (T52)', () => {
+describe('Settings → Models — Custom agents list (T52/T65)', () => {
   let mounted: { container: HTMLDivElement; root: Root } | null = null;
 
   beforeEach(() => {
@@ -107,24 +117,45 @@ describe('Settings → Models — Custom subagents list (T52)', () => {
     mounted = renderPanel();
     const section = mounted.container.querySelector('[data-testid="settings-custom-agents"]');
     expect(section).not.toBeNull();
-    expect(section?.textContent).toContain('Custom subagents');
-    expect(section?.textContent).toContain('2 loaded');
+    expect(section?.textContent).toContain('Custom agents');
+    expect(section?.textContent).not.toContain('Custom subagents');
+    expect(section?.textContent).toContain('3 loaded');
+    expect(section?.textContent).toContain('primary');
+    expect(section?.textContent).toContain('subagent');
+    expect(section?.textContent).toContain('composer agent picker');
 
     const rows = Array.from(mounted.container.querySelectorAll('[data-custom-agent]'));
     expect(rows.map((row) => row.getAttribute('data-custom-agent'))).toEqual([
+      'coach',
       'reviewer',
       'writer',
     ]);
+    expect(rows.map((row) => row.getAttribute('data-custom-agent-mode'))).toEqual([
+      'primary',
+      'subagent',
+      'all',
+    ]);
 
-    const reviewer = rows[0] as HTMLElement;
+    // T65: primary agents are listed with a Primary badge (loaded, never skipped).
+    const coach = rows[0] as HTMLElement;
+    expect(coach.textContent).toContain('coach');
+    expect(coach.textContent).toContain('Primary');
+    expect(coach.textContent).toContain('Coaches the chat with a custom prompt');
+    expect(coach.textContent).toContain('Project');
+    expect(coach.textContent).toContain('Model: Automatic');
+    expect(coach.textContent).toContain('Tools: Only: read, glob, subagent');
+
+    const reviewer = rows[1] as HTMLElement;
     expect(reviewer.textContent).toContain('reviewer');
+    expect(reviewer.textContent).toContain('Subagent');
     expect(reviewer.textContent).toContain('Reviews diffs and reports findings');
     expect(reviewer.textContent).toContain('Project');
     expect(reviewer.textContent).toContain('Model: Automatic');
     expect(reviewer.textContent).toContain('Tools: Only: read, glob, grep');
 
-    const writer = rows[1] as HTMLElement;
+    const writer = rows[2] as HTMLElement;
     expect(writer.textContent).toContain('writer');
+    expect(writer.textContent).toContain('All');
     expect(writer.textContent).toContain('Writes release notes');
     expect(writer.textContent).toContain('Global');
     expect(writer.textContent).toContain(`Model: ${modelDisplayName('claude-sonnet-4-5')}`);
@@ -134,8 +165,11 @@ describe('Settings → Models — Custom subagents list (T52)', () => {
     const notices = mounted.container.querySelector(
       '.settings-custom-agents-notices',
     ) as HTMLElement | null;
-    expect(notices?.textContent).toContain('mode `primary` custom agents are not supported yet');
+    expect(notices?.getAttribute('aria-label')).toBe('Custom agent notices');
+    expect(notices?.textContent).toContain('`permission` frontmatter is ignored');
     expect(notices?.querySelectorAll('li')).toHaveLength(1);
+    expect(mounted.container.querySelector('[data-testid="settings-custom-agents"]')?.textContent)
+      .not.toContain('mode `primary` custom agents are not supported yet');
 
     // The three role selectors are unchanged alongside the read-only list.
     for (const id of ['settings-title-model', 'settings-subagent-model', 'settings-general-model']) {

@@ -143,6 +143,8 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   toggleAutoAccept: ['⇧⌘A'],
   pickModel: ["⌘'"],
   cycleVariant: ['⇧⌘D'],
+  cycleAgent: ['⌘.'],
+  reverseCycleAgent: ['⇧⌘.'],
   toggleTerminal: ['⌘J', '⌃`'],
 };
 
@@ -173,6 +175,8 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   toggleAutoAccept: ['Ctrl+Shift+A'],
   pickModel: ["Ctrl+'"],
   cycleVariant: ['Ctrl+Shift+D'],
+  cycleAgent: ['Ctrl+.'],
+  reverseCycleAgent: ['Ctrl+Shift+.'],
   toggleTerminal: ['Ctrl+J', 'Ctrl+`'],
 };
 
@@ -202,6 +206,8 @@ describe('action registry', () => {
       'closeTab',
       'reopenClosedTab',
       'cycleVariant',
+      'cycleAgent',
+      'reverseCycleAgent',
       'toggleAutoAccept',
       'previousSession',
       'nextSession',
@@ -216,7 +222,8 @@ describe('action registry', () => {
     // T54: +2 editable actions (Archive session ⇧⌘S, Focus composer ⌃L).
     // T60: -1 (Toggle Build / Plan removed — no artificial mode switch).
     // T66: +2 editable actions (Previous / Next unread session ⌥⇧↑ / ⌥⇧↓).
-    expect(ACTION_IDS).toHaveLength(27);
+    // T65: +2 (Cycle agent ⌘., Reverse cycle agent ⇧⌘.) → 29 editable.
+    expect(ACTION_IDS).toHaveLength(29);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',
@@ -775,6 +782,13 @@ describe('effective keymap: overrides, defaults and corruption fallback', () => 
     expect(other.bindings.archiveSession).toEqual(['Mod+Shift+S']);
     expect(other.bindings.focusComposer).toEqual(['Mod+L']);
     expect(formatChord(other.bindings.renameSession[0], false)).toBe('Ctrl+R');
+    // T65: agent cycle follows OpenCode `agent.cycle` / `agent.cycle.reverse`.
+    expect(mac.bindings.cycleAgent).toEqual(['Mod+.']);
+    expect(mac.bindings.reverseCycleAgent).toEqual(['Mod+Shift+.']);
+    expect(other.bindings.cycleAgent).toEqual(['Mod+.']);
+    expect(other.bindings.reverseCycleAgent).toEqual(['Mod+Shift+.']);
+    expect(formatChord(mac.bindings.cycleAgent[0], true)).toBe('⌘.');
+    expect(formatChord(mac.bindings.reverseCycleAgent[0], true)).toBe('⇧⌘.');
   });
 
   it('genuinely replaces the default: old chord no longer resolves after rebind or unbind', () => {
@@ -1572,6 +1586,13 @@ describe('T54 — OpenCode keymap truth (palette ⌘K, model ⌘\', browser ⌃�
       expect(resolveKeymapAction(eventFor('Mod+Shift+S', isMac), map, isMac)).toBe('archiveSession');
       expect(defaultBindings('focusComposer', isMac)).toEqual([isMac ? 'Ctrl+L' : 'Mod+L']);
       expect(resolveKeymapAction(eventFor('Ctrl+L', isMac), map, isMac)).toBe('focusComposer');
+      // T65: agent cycle / reverse cycle (OpenCode agent.cycle / agent.cycle.reverse).
+      expect(defaultBindings('cycleAgent', isMac)).toEqual(['Mod+.']);
+      expect(defaultBindings('reverseCycleAgent', isMac)).toEqual(['Mod+Shift+.']);
+      expect(resolveKeymapAction(eventFor('Mod+.', isMac), map, isMac)).toBe('cycleAgent');
+      expect(
+        resolveKeymapAction(eventFor('Mod+Shift+.', isMac), map, isMac),
+      ).toBe('reverseCycleAgent');
     }
     // Ctrl+L on macOS is Control+L (not ⌘L); ⌘L is not a default.
     expect(resolveKeymapAction(eventFor('Mod+L', true), effectiveKeymap({}, true), true)).toBeNull();

@@ -7,11 +7,13 @@
 //! * `review` — bounded read-only session review (T30)
 //! * `git_review` — read-only Git uncommitted/branch review sources (T68)
 //! * `history` — message-boundary fork prefix + rewind planning (T36)
+//! * `session_agents` — per-chat custom primary-agent selection sidecar (T65)
 
 pub mod git_review;
 pub mod history;
 pub mod migrations;
 pub mod repository;
 pub mod review;
+pub mod session_agents;
 pub mod snapshot_history;
 pub mod snapshots;

@@ -35,12 +35,13 @@ pub struct LoadedConfig {
     /// Skills keyed by skill id (directory name); project entries override
     /// global entries with the same id.
     pub skills: BTreeMap<String, SkillDefinition>,
-    /// Custom subagent definitions keyed by agent name (`[a-z0-9][a-z0-9_-]{0,31}`);
-    /// project definitions override global definitions with the same name and
-    /// `agents/` wins over the `agent/` alias within a layer.
+    /// Custom agent definitions (primary, subagent and all modes) keyed by agent
+    /// name (`[a-z0-9][a-z0-9_-]{0,31}`); project definitions override global
+    /// definitions with the same name and `agents/` wins over the `agent/`
+    /// alias within a layer.
     pub custom_agents: BTreeMap<String, CustomAgentDefinition>,
-    /// Non-fatal notices from custom-agent loading (skipped invalid/primary/
-    /// hidden/disabled definitions and ignored OpenCode fields).
+    /// Non-fatal notices from custom-agent loading (skipped invalid/hidden/
+    /// disabled definitions and ignored OpenCode fields).
     pub custom_agent_notices: Vec<String>,
     /// Effective system prompt (project override > global override > bundled).
     pub system_prompt: SystemPrompt,

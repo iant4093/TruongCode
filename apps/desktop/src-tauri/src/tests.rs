@@ -10353,8 +10353,8 @@ async fn settings_overview_reports_loaded_custom_agents_without_leaking_prompt_b
         .collect();
     assert_eq!(
         names,
-        ["global-only", "reviewer", "writer"],
-        "sorted by name"
+        ["global-only", "primary", "reviewer", "writer"],
+        "sorted by name; T65 primary-mode definitions are loaded, not skipped"
     );
 
     let reviewer = overview
@@ -10364,8 +10364,20 @@ async fn settings_overview_reports_loaded_custom_agents_without_leaking_prompt_b
         .expect("reviewer listed");
     assert_eq!(reviewer.description, "Project reviewer");
     assert_eq!(reviewer.scope, "project");
+    assert_eq!(reviewer.mode, "all", "missing mode defaults to all");
     assert_eq!(reviewer.model, None, "missing model is shown as Automatic");
     assert_eq!(reviewer.tools, "Only: read, glob, grep");
+
+    let primary = overview
+        .custom_agents
+        .iter()
+        .find(|agent| agent.name == "primary")
+        .expect("primary listed (T65)");
+    assert_eq!(primary.description, "Primary agent");
+    assert_eq!(primary.scope, "project");
+    assert_eq!(primary.mode, "primary");
+    assert_eq!(primary.model, None, "missing model is shown as Automatic");
+    assert_eq!(primary.tools, "Full toolset except subagent");
 
     let writer = overview
         .custom_agents
@@ -10373,6 +10385,7 @@ async fn settings_overview_reports_loaded_custom_agents_without_leaking_prompt_b
         .find(|agent| agent.name == "writer")
         .expect("writer listed");
     assert_eq!(writer.scope, "project");
+    assert_eq!(writer.mode, "all");
     assert_eq!(writer.model.as_deref(), Some("test-model"));
     assert_eq!(writer.tools, "Full toolset except subagent");
 
@@ -10384,19 +10397,13 @@ async fn settings_overview_reports_loaded_custom_agents_without_leaking_prompt_b
     assert_eq!(global_only.scope, "global");
     assert_eq!(global_only.tools, "All except: write, bash");
 
-    // Primary-mode definitions are skipped with a notice instead of failing.
+    // T65: primary mode loads as a selectable main-chat agent with no skip
+    // notice; only genuinely invalid definitions produce notices.
     assert!(
-        overview
-            .custom_agent_notices
-            .iter()
-            .any(|notice| notice.contains("mode `primary` custom agents are not supported yet")),
-        "expected primary-mode notice: {:?}",
+        overview.custom_agent_notices.is_empty(),
+        "primary mode is supported; unexpected notices: {:?}",
         overview.custom_agent_notices
     );
-    assert!(!overview
-        .custom_agents
-        .iter()
-        .any(|agent| agent.name == "primary"));
 
     // The read-only overview never exposes the system-prompt bodies.
     let wire = serde_json::to_string(&overview).expect("serialize overview");
@@ -21537,6 +21544,1186 @@ async fn t64_any_session_ipc_wire_different_model_new_session_and_cross_workspac
                 .is_some_and(|parts| parts.iter().any(|part| part["text"] == "T64 A done."))
     }));
 
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T65: custom primary agents — picker state, per-chat persistence, runner
+// ---------------------------------------------------------------------------
+
+fn write_custom_agent(fixture: &WorkspaceFixture, name: &str, markdown: &str) {
+    let dir = fixture.workspace.join(".opencode").join("agents");
+    std::fs::create_dir_all(&dir).expect("create agents dir");
+    std::fs::write(dir.join(format!("{name}.md")), markdown).expect("write custom agent");
+}
+
+fn request_system_text(body: &str) -> String {
+    let value: Value = serde_json::from_str(body).expect("request body is JSON");
+    match &value["system"] {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn request_temperature(body: &str) -> Option<f64> {
+    let value: Value = serde_json::from_str(body).expect("request body is JSON");
+    value["temperature"].as_f64()
+}
+
+fn request_subagent_description(body: &str) -> String {
+    let value: Value = serde_json::from_str(body).expect("request body is JSON");
+    value["tools"]
+        .as_array()
+        .and_then(|tools| tools.iter().find(|tool| tool["name"] == "subagent"))
+        .and_then(|tool| tool["description"].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// One assistant tool-use turn calling the built-in `subagent` tool with an
+/// explicit custom agent name (T65).
+fn named_subagent_tool_turn(agent: &str, prompt: &str) -> Vec<String> {
+    let arguments =
+        serde_json::to_string(&json!({"agent": agent, "prompt": prompt})).expect("subagent args");
+    vec![
+        message_start(),
+        sse(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_desktop_subagent_named",
+                    "name": "subagent",
+                    "input": {},
+                },
+            }),
+        ),
+        sse(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": arguments},
+            }),
+        ),
+        sse(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ),
+        message_delta("tool_use", 22),
+        message_stop(),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_primary_agent_runs_the_main_turn_with_override_prompt_tools_and_per_chat_agent() {
+    let main_provider =
+        MockProvider::start(vec![ScriptedTurn::new(text_turn("BUILD_ANSWER"))]).await;
+    let coach_provider = MockProvider::start(vec![ScriptedTurn::new(text_turn(
+        "COACH_LIVE_MARKER reply",
+    ))])
+    .await;
+    let title_provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&main_provider.base_url);
+    write_subagent_provider_models(
+        fixture
+            .paths
+            .model_catalog
+            .as_deref()
+            .expect("fixture model catalog"),
+        &main_provider.base_url,
+        &coach_provider.base_url,
+        &title_provider.base_url,
+    );
+    fixture.seed_auth();
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("agentprov", "coach-test-key")
+        .expect("seed coach provider auth");
+    write_custom_agent(
+        &fixture,
+        "coach",
+        "---\ndescription: Coach agent\nmode: primary\nmodel: agent-model\ntools: read, glob, subagent\ntemperature: 0.4\nsteps: 3\n---\nCOACH_CUSTOM_PROMPT_MARKER\nAlways end replies with COACH_MARKER.\n",
+    );
+    write_custom_agent(
+        &fixture,
+        "reviewer",
+        "---\ndescription: Reviewer\nmode: subagent\ntools: read\n---\nREVIEWER_CUSTOM_PROMPT\n",
+    );
+    write_custom_agent(
+        &fixture,
+        "helper",
+        "---\ndescription: Helper\nmode: all\ntools: read\n---\nHELPER_CUSTOM_PROMPT\n",
+    );
+    fixture.write_workspace_file("AGENTS.md", "DESKTOP_AGENTS_MARKER_LAST\n");
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    // Picker data on bootstrap: custom primary (`primary` + `all`) only, sorted;
+    // Build is implicit and starts selected.
+    let boot = runtime.bootstrap().await.expect("bootstrap");
+    assert_eq!(boot.agent, "build");
+    assert_eq!(boot.model_id, TEST_MODEL);
+    let names: Vec<&str> = boot
+        .agents
+        .iter()
+        .map(|agent| agent.name.as_str())
+        .collect();
+    assert_eq!(names, ["coach", "helper"], "only primary + all, sorted");
+    assert_eq!(boot.agents[0].mode, "primary");
+    assert_eq!(boot.agents[0].description, "Coach agent");
+    assert_eq!(boot.agents[0].scope, "project");
+    assert_eq!(boot.agents[0].model.as_deref(), Some("agent-model"));
+    assert_eq!(boot.agents[0].tools, "Only: read, glob, subagent");
+    assert_eq!(boot.agents[1].mode, "all");
+    assert_eq!(boot.agents[1].model, None);
+
+    let created = runtime.new_session().await.expect("new session");
+    assert_eq!(created.agent, "build");
+    assert_eq!(created.model_id, TEST_MODEL);
+    let session_id = created.session.id;
+
+    // Select the custom primary: effective model is the override; the session
+    // row's own chat model and agent sidecar stay clean.
+    let selected = runtime.set_agent("coach").await.expect("select coach");
+    assert_eq!(selected.agent, "coach");
+    assert_eq!(
+        selected.model_id, "agent-model",
+        "SessionDetail/snapshot report the effective override"
+    );
+    assert_eq!(
+        selected
+            .session
+            .as_ref()
+            .map(|session| session.model_id.as_str()),
+        Some(TEST_MODEL),
+        "the stored chat model is never overwritten by the override"
+    );
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .expect("open fixture database");
+    assert_eq!(
+        repo.get_session_agent(session_id).expect("session agent"),
+        Some("coach".to_owned())
+    );
+    assert_eq!(
+        repo.get_session(session_id)
+            .expect("session")
+            .expect("exists")
+            .model_id,
+        TEST_MODEL
+    );
+
+    // The main turn runs on the coach's override provider/model with its
+    // custom prompt, tool allowlist, temperature and the AGENTS-last order.
+    runtime
+        .send_prompt("hello coach")
+        .await
+        .expect("send coach prompt");
+    let finished = wait_for_turn_finished(&sink, session_id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(
+        assistant_prose(&idle.messages).contains("COACH_LIVE_MARKER"),
+        "coach reply persisted: {}",
+        assistant_prose(&idle.messages)
+    );
+    let coach_requests = non_title_requests(&coach_provider);
+    assert_eq!(
+        coach_requests.len(),
+        1,
+        "the main turn hit the override provider"
+    );
+    let body = &coach_requests[0];
+    assert_eq!(request_model(body), "agent-model");
+    assert!(
+        coach_provider.request_heads().iter().all(|head| head
+            .to_ascii_lowercase()
+            .contains("x-api-key: coach-test-key")),
+        "the override provider's own auth key is used: {:?}",
+        coach_provider.request_heads()
+    );
+    let system = request_system_text(body);
+    assert!(
+        system.contains("COACH_CUSTOM_PROMPT_MARKER"),
+        "custom body was sent"
+    );
+    assert!(
+        system.contains("DESKTOP_AGENTS_MARKER_LAST"),
+        "AGENTS stayed in the prompt"
+    );
+    assert!(
+        system.trim_end().ends_with("DESKTOP_AGENTS_MARKER_LAST"),
+        "AGENTS stays last: {system}"
+    );
+    assert!(
+        !system.contains("You are a read-only Explore subagent."),
+        "the main turn is not the Explore prompt"
+    );
+    let temperature = request_temperature(body).expect("temperature sent");
+    assert!(
+        (temperature - 0.4).abs() < 1e-6,
+        "temperature {temperature}"
+    );
+    let tools = request_tool_names(body);
+    for expected in ["read", "glob", "subagent"] {
+        assert!(
+            tools.iter().any(|name| name == expected),
+            "coach keeps `{expected}`: {tools:?}"
+        );
+    }
+    for excluded in [
+        "write",
+        "edit",
+        "apply_patch",
+        "bash",
+        "webfetch",
+        "todowrite",
+    ] {
+        assert!(
+            !tools.iter().any(|name| name == excluded),
+            "coach allowlist excludes `{excluded}`: {tools:?}"
+        );
+    }
+    let subagent_description = request_subagent_description(body);
+    assert!(
+        subagent_description.contains("`reviewer`") && subagent_description.contains("`helper`"),
+        "subagent/all definitions stay callable: {subagent_description}"
+    );
+    assert!(
+        !subagent_description.contains("`coach`"),
+        "primary-only coach is not advertised as a subagent target: {subagent_description}"
+    );
+    assert!(
+        non_title_requests(&main_provider).is_empty(),
+        "the coach main turn never hit the chat provider"
+    );
+    assert!(
+        idle.warnings.is_empty(),
+        "no fallback warning when the override resolves: {:?}",
+        idle.warnings
+    );
+
+    // Switching back to Build restores the session's own chat model and runner.
+    let back = runtime.set_agent("build").await.expect("back to build");
+    assert_eq!(back.agent, "build");
+    assert_eq!(back.model_id, TEST_MODEL);
+    assert_eq!(
+        back.session
+            .as_ref()
+            .map(|session| session.model_id.as_str()),
+        Some(TEST_MODEL)
+    );
+    assert_eq!(
+        repo.get_session_agent(session_id).expect("agent cleared"),
+        None
+    );
+    let before_build = sink.events().len();
+    runtime
+        .send_prompt("hello build")
+        .await
+        .expect("send build prompt");
+    let build_finished =
+        wait_for_turn_finished_from(&sink, session_id, before_build, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        build_finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let build_idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let prose = assistant_prose(&build_idle.messages);
+    assert!(
+        prose.contains("COACH_LIVE_MARKER") && prose.ends_with("BUILD_ANSWER"),
+        "{prose}"
+    );
+    let main_non_title = non_title_requests(&main_provider);
+    assert_eq!(main_non_title.len(), 1, "Build ran on the chat provider");
+    assert_eq!(request_model(&main_non_title[0]), TEST_MODEL);
+    let build_system = request_system_text(&main_non_title[0]);
+    assert!(
+        !build_system.contains("COACH_CUSTOM_PROMPT_MARKER"),
+        "Build has no coach body"
+    );
+    assert!(build_system
+        .trim_end()
+        .ends_with("DESKTOP_AGENTS_MARKER_LAST"));
+    assert_eq!(
+        non_title_requests(&coach_provider).len(),
+        1,
+        "Build never calls the coach provider"
+    );
+
+    // Per-chat selection: a new chat defaults to Build; reloading the coach
+    // chat restores coach and its effective model without changing the DB row.
+    runtime.set_agent("coach").await.expect("coach again");
+    let other = runtime.new_session().await.expect("new chat B");
+    assert_eq!(other.agent, "build", "new chats default to Build");
+    assert_eq!(other.model_id, TEST_MODEL);
+    let other_id = other.session.id;
+    let reloaded = runtime
+        .load_session(&session_id.to_string())
+        .await
+        .expect("reload coach chat");
+    assert_eq!(reloaded.agent, "coach");
+    assert_eq!(reloaded.model_id, "agent-model");
+    let boot_again = runtime.bootstrap().await.expect("bootstrap coach chat");
+    assert_eq!(boot_again.agent, "coach");
+    assert_eq!(boot_again.model_id, "agent-model");
+    assert_eq!(
+        boot_again.session.as_ref().map(|session| session.id),
+        Some(session_id)
+    );
+    assert_eq!(
+        repo.get_session(session_id)
+            .expect("session")
+            .expect("exists")
+            .model_id,
+        TEST_MODEL
+    );
+    let reloaded_b = runtime
+        .load_session(&other_id.to_string())
+        .await
+        .expect("reload Build chat");
+    assert_eq!(reloaded_b.agent, "build");
+    assert_eq!(reloaded_b.model_id, TEST_MODEL);
+
+    // A model pick while a custom primary is active returns the chat to Build
+    // so the chosen chat model takes effect (and clears the sidecar row).
+    runtime
+        .set_agent("coach")
+        .await
+        .expect("coach before model pick");
+    let picked = runtime
+        .set_model(TEST_MODEL)
+        .await
+        .expect("model pick resets agent");
+    assert_eq!(picked.agent, "build");
+    assert_eq!(picked.model_id, TEST_MODEL);
+    assert_eq!(
+        repo.get_session_agent(other_id)
+            .expect("active chat agent cleared"),
+        None
+    );
+    assert_eq!(
+        repo.get_session_agent(session_id)
+            .expect("other chat keeps coach"),
+        Some("coach".to_owned()),
+        "clearing one chat's agent never touches another chat"
+    );
+
+    runtime.shutdown().await;
+    main_provider.shutdown().await;
+    coach_provider.shutdown().await;
+    title_provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_primary_agent_steps_and_temperature_limit_the_main_turn() {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(bash_tool_turn("true"))]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    write_custom_agent(
+        &fixture,
+        "coach",
+        "---\ndescription: Coach\nmode: primary\ntools: bash\ntemperature: 0.4\nsteps: 1\n---\nCOACH_STEP_PROMPT\n",
+    );
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let session = runtime.new_session().await.expect("new session").session;
+    runtime.set_agent("coach").await.expect("select coach");
+    runtime.send_prompt("run one step").await.expect("send");
+    let finished = wait_for_turn_finished(&sink, session.id, EVENT_TIMEOUT).await;
+    assert!(
+        matches!(
+            finished,
+            AgentEvent::TurnFinished {
+                reason: TurnStopReason::MaxSteps,
+                ..
+            }
+        ),
+        "steps: 1 caps the turn after the tool step: {finished:?}"
+    );
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(!idle.busy);
+    let requests = non_title_requests(&provider);
+    assert_eq!(
+        requests.len(),
+        1,
+        "the step budget stopped before a second provider call"
+    );
+    let body = &requests[0];
+    assert_eq!(
+        request_model(body),
+        TEST_MODEL,
+        "Automatic falls back to the chat model"
+    );
+    let temperature = request_temperature(body).expect("temperature sent");
+    assert!(
+        (temperature - 0.4).abs() < 1e-6,
+        "temperature {temperature}"
+    );
+    assert_eq!(
+        request_tool_names(body),
+        vec!["bash".to_owned()],
+        "only the allowlisted main tool is advertised"
+    );
+    assert!(request_system_text(body).contains("COACH_STEP_PROMPT"));
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_agent_is_idle_only_validates_ids_and_leaves_state_unchanged_on_refusal() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_tool_turn("sleep 1.2")),
+        ScriptedTurn::new(text_turn("DONE_AFTER_BUSY")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    write_custom_agent(
+        &fixture,
+        "coach",
+        "---\ndescription: Coach\nmode: primary\n---\nCOACH_PROMPT\n",
+    );
+    write_custom_agent(
+        &fixture,
+        "reviewer",
+        "---\ndescription: Reviewer\nmode: subagent\n---\nREVIEWER_PROMPT\n",
+    );
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let session = runtime.new_session().await.expect("new session").session;
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .expect("open fixture database");
+
+    runtime.send_prompt("run slowly").await.expect("send");
+    wait_for_tool_started(&sink, session.id, "bash", EVENT_TIMEOUT).await;
+
+    // Busy: clean safe refusal, no cancellation, no state/DB change.
+    let error = runtime
+        .set_agent("coach")
+        .await
+        .expect_err("switching while busy must be refused");
+    assert_eq!(error, crate::app::AGENT_BUSY_ERROR);
+    assert_eq!(error, "Finish the running turn before switching agents.");
+    let during = runtime.bootstrap().await.expect("bootstrap while busy");
+    assert!(during.busy);
+    assert_eq!(
+        during.agent, "build",
+        "the running turn's agent is unchanged"
+    );
+    assert_eq!(repo.get_session_agent(session.id).expect("agent"), None);
+    let finished = wait_for_turn_finished(&sink, session.id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(assistant_prose(&idle.messages), "DONE_AFTER_BUSY");
+    assert_eq!(
+        non_title_requests(&provider).len(),
+        2,
+        "the busy refusal did not cancel or restart the Build turn"
+    );
+
+    // Validation: empty, unknown, and subagent-only ids are clean errors and
+    // never write a row or swap the runner.
+    let empty = runtime.set_agent("  ").await.expect_err("empty id refused");
+    assert!(empty.contains("agent id cannot be empty"), "{empty}");
+    let unknown = runtime
+        .set_agent("ghost")
+        .await
+        .expect_err("unknown id refused");
+    assert!(unknown.contains("Unknown agent `ghost`"), "{unknown}");
+    assert!(
+        unknown.contains("build, coach"),
+        "lists available agents: {unknown}"
+    );
+    let subagent_only = runtime
+        .set_agent("reviewer")
+        .await
+        .expect_err("subagent-only id refused");
+    assert!(
+        subagent_only.contains("is a subagent and cannot be selected as the main chat agent"),
+        "{subagent_only}"
+    );
+    assert_eq!(runtime.bootstrap().await.expect("bootstrap").agent, "build");
+    assert_eq!(repo.get_session_agent(session.id).expect("agent"), None);
+
+    // Explore sessions are read-only and refuse custom agent selection.
+    runtime
+        .switch_mode(AgentMode::Explore)
+        .await
+        .expect("explore mode");
+    let explore_error = runtime
+        .set_agent("coach")
+        .await
+        .expect_err("Explore refuses agent selection");
+    assert_eq!(explore_error, crate::app::AGENT_EXPLORE_ERROR);
+    assert_eq!(repo.get_session_agent(session.id).expect("agent"), None);
+    runtime
+        .switch_mode(AgentMode::Build)
+        .await
+        .expect("build mode");
+
+    // Idle: select, then clear back to Build; the sidecar follows.
+    let selected = runtime.set_agent("coach").await.expect("select coach");
+    assert_eq!(selected.agent, "coach");
+    assert_eq!(
+        repo.get_session_agent(session.id).expect("agent"),
+        Some("coach".to_owned())
+    );
+    let cleared = runtime.set_agent("build").await.expect("back to Build");
+    assert_eq!(cleared.agent, "build");
+    assert_eq!(repo.get_session_agent(session.id).expect("agent"), None);
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_primary_agent_subagent_children_use_their_custom_prompt_and_cannot_recurse() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(named_subagent_tool_turn("helper", "find the facts")),
+        ScriptedTurn::new(text_turn("HELPER_CHILD_MARKER")),
+        ScriptedTurn::new(text_turn("PARENT_RELAY HELPER_CHILD_MARKER")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    seed_subagent_global_config(&fixture, None);
+    write_custom_agent(
+        &fixture,
+        "coach",
+        "---\ndescription: Coach\nmode: primary\ntools: read, glob, subagent\n---\nCOACH_CUSTOM_PRIMARY_PROMPT\n",
+    );
+    write_custom_agent(
+        &fixture,
+        "helper",
+        "---\ndescription: Helper\nmode: all\ntools: read\n---\nHELPER_CUSTOM_CHILD_PROMPT\n",
+    );
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let created = runtime.new_session().await.expect("new session");
+    let session_id = created.session.id;
+    runtime.set_agent("coach").await.expect("select coach");
+    runtime
+        .send_prompt("delegate to the helper")
+        .await
+        .expect("send");
+    let finished = wait_for_turn_finished(&sink, session_id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(
+        assistant_prose(&idle.messages).ends_with("PARENT_RELAY HELPER_CHILD_MARKER"),
+        "parent relayed the child's summary: {}",
+        assistant_prose(&idle.messages)
+    );
+
+    // Three main-provider calls: coach prompt → helper child → coach follow-up.
+    let requests = non_title_requests(&provider);
+    assert_eq!(
+        requests.len(),
+        3,
+        "coach parent + custom child + parent follow-up"
+    );
+    assert!(request_system_text(&requests[0]).contains("COACH_CUSTOM_PRIMARY_PROMPT"));
+    assert!(request_tool_names(&requests[0])
+        .iter()
+        .any(|name| name == "subagent"));
+    let child_system = request_system_text(&requests[1]);
+    assert!(
+        child_system.contains("HELPER_CUSTOM_CHILD_PROMPT"),
+        "child uses its own body"
+    );
+    assert!(
+        !child_system.contains("COACH_CUSTOM_PRIMARY_PROMPT"),
+        "child has no parent prompt"
+    );
+    assert_eq!(
+        request_tool_names(&requests[1]),
+        vec!["read".to_owned()],
+        "the child keeps only its allowlisted read-only tool and never `subagent`"
+    );
+    assert!(request_system_text(&requests[2]).contains("COACH_CUSTOM_PRIMARY_PROMPT"));
+
+    // A real child session was persisted under the coach session.
+    let sessions = runtime.list_sessions().await.expect("list sessions");
+    let child = sessions
+        .iter()
+        .find(|session| session.parent_id == Some(session_id) && session.id != session_id)
+        .expect("custom child session persisted");
+    assert_ne!(child.id, session_id);
+    let child_messages = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap")
+        .messages
+        .iter()
+        .filter(|message| message.session_id == child.id)
+        .count();
+    assert_eq!(
+        child_messages, 0,
+        "child transcript never leaks into the parent snapshot"
+    );
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_primary_agent_conversation_survives_restart_and_removed_definitions_fall_back_to_build(
+) {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("RESTARTED_COACH_ANSWER")),
+        ScriptedTurn::new(text_turn("BUILD_AFTER_STALE_AGENT")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    write_custom_agent(
+        &fixture,
+        "coach",
+        "---\ndescription: Coach\nmode: primary\n---\nRESTART_COACH_PROMPT\n",
+    );
+
+    // First app run: select coach on a chat and quit.
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let session_id = runtime.new_session().await.expect("new session").session.id;
+    runtime.set_agent("coach").await.expect("select coach");
+    runtime.shutdown().await;
+
+    // Second app run (same DB/state): the chat reloads with coach and runs on
+    // its custom prompt without a new selection.
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let boot = runtime.bootstrap().await.expect("bootstrap after restart");
+    assert_eq!(boot.session, None, "no session is auto-loaded on restart");
+    let loaded = runtime
+        .load_session(&session_id.to_string())
+        .await
+        .expect("load persisted coach chat");
+    assert_eq!(loaded.agent, "coach", "per-chat agent survives app restart");
+    assert_eq!(loaded.model_id, TEST_MODEL);
+    let boot = runtime.bootstrap().await.expect("bootstrap loaded chat");
+    assert_eq!(boot.agent, "coach");
+    let before = sink.events().len();
+    runtime
+        .send_prompt("continue after restart")
+        .await
+        .expect("send");
+    let _ = wait_for_turn_finished_from(&sink, session_id, before, EVENT_TIMEOUT).await;
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(assistant_prose(&idle.messages).ends_with("RESTARTED_COACH_ANSWER"));
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 1);
+    assert!(request_system_text(&requests[0]).contains("RESTART_COACH_PROMPT"));
+    runtime.shutdown().await;
+
+    // Third run: the definition was removed. Loading the chat falls back to
+    // Build, clears the stale row and never blocks startup or the next turn.
+    std::fs::remove_file(
+        fixture
+            .workspace
+            .join(".opencode")
+            .join("agents")
+            .join("coach.md"),
+    )
+    .expect("remove coach definition");
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let boot = runtime.bootstrap().await.expect("bootstrap without coach");
+    assert!(
+        boot.agents.is_empty(),
+        "no selectable custom primaries remain"
+    );
+    assert_eq!(boot.agent, "build");
+    let loaded = runtime
+        .load_session(&session_id.to_string())
+        .await
+        .expect("load chat with stale agent");
+    assert_eq!(
+        loaded.agent, "build",
+        "removed definition falls back to Build"
+    );
+    assert_eq!(loaded.model_id, TEST_MODEL);
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .expect("open fixture database");
+    assert_eq!(
+        repo.get_session_agent(session_id)
+            .expect("stale agent cleared"),
+        None
+    );
+    let before = sink.events().len();
+    runtime
+        .send_prompt("build after stale")
+        .await
+        .expect("send");
+    let _ = wait_for_turn_finished_from(&sink, session_id, before, EVENT_TIMEOUT).await;
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(assistant_prose(&idle.messages).ends_with("BUILD_AFTER_STALE_AGENT"));
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 2);
+    assert!(!request_system_text(&requests[1]).contains("RESTART_COACH_PROMPT"));
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_primary_agent_model_override_and_automatic_fallback_warn_without_blocking() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    write_custom_agent(
+        &fixture,
+        "unknown-model",
+        "---\ndescription: Stale model\nmode: primary\nmodel: removed-model\n---\nUNKNOWN_MODEL_PROMPT\n",
+    );
+    write_custom_agent(
+        &fixture,
+        "automatic",
+        "---\ndescription: Automatic\nmode: primary\n---\nAUTO_PROMPT\n",
+    );
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    // Startup never blocks; both primaries are selectable, the stale override
+    // resolves to Automatic (the chat model) and surfaces a warning.
+    let boot = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap with stale override");
+    let names: Vec<&str> = boot
+        .agents
+        .iter()
+        .map(|agent| agent.name.as_str())
+        .collect();
+    assert_eq!(names, ["automatic", "unknown-model"]);
+    let selected = runtime
+        .set_agent("unknown-model")
+        .await
+        .expect("select stale-override agent");
+    assert_eq!(selected.agent, "unknown-model");
+    assert_eq!(
+        selected.model_id, TEST_MODEL,
+        "falls back to the chat model"
+    );
+    assert!(
+        selected.warnings.iter().any(|warning| warning
+            .contains("Custom agent `unknown-model` model `removed-model` is unavailable")),
+        "fallback warning surfaced: {:?}",
+        selected.warnings
+    );
+    let auto = runtime
+        .set_agent("automatic")
+        .await
+        .expect("select automatic");
+    assert_eq!(auto.agent, "automatic");
+    assert_eq!(auto.model_id, TEST_MODEL);
+    assert!(
+        !auto
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("`automatic`")),
+        "no fallback warning for an Automatic agent: {:?}",
+        auto.warnings
+    );
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+/// T65 IPC wire: `WorkspaceSnapshot.agent` + `agents`, `SessionDetail.agent`,
+/// and the idle-only `set_agent` command (`{ agentId }`) round-trip through
+/// mock Tauri IPC; unknown and subagent-only ids are clean errors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_primary_agent_ipc_commands_round_trip_with_the_documented_wire_shape() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    write_custom_agent(
+        &fixture,
+        "coach",
+        "---\ndescription: Coach\nmode: primary\ntools: read\n---\nIPC_COACH_PROMPT\n",
+    );
+    write_custom_agent(
+        &fixture,
+        "reviewer",
+        "---\ndescription: Reviewer\nmode: subagent\n---\nIPC_REVIEWER_PROMPT\n",
+    );
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    let boot = invoke_ipc(&webview, "bootstrap", json!({})).expect("bootstrap IPC");
+    assert_eq!(boot["agent"], "build");
+    assert_eq!(boot["model_id"], TEST_MODEL);
+    let agents = boot["agents"].as_array().expect("agents array");
+    assert_eq!(
+        agents.len(),
+        1,
+        "only custom primaries are listed; Build is implicit"
+    );
+    let agent = agents[0].as_object().expect("agent option object");
+    assert_eq!(
+        agent.len(),
+        6,
+        "exact custom-agent keys (name, description, scope, mode, model, tools): {agent:?}"
+    );
+    for key in ["name", "description", "scope", "mode", "model", "tools"] {
+        assert!(
+            agent.contains_key(key),
+            "missing agent key `{key}`: {agent:?}"
+        );
+    }
+    assert_eq!(agents[0]["name"], "coach");
+    assert_eq!(agents[0]["mode"], "primary");
+    assert_eq!(agents[0]["scope"], "project");
+    assert_eq!(agents[0]["model"], Value::Null);
+    assert_eq!(agents[0]["tools"], "Only: read");
+
+    let created = invoke_ipc(&webview, "new_session", json!({})).expect("new_session IPC");
+    let session_id = created["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+    assert_eq!(created["agent"], "build");
+    assert_eq!(created["model_id"], TEST_MODEL);
+
+    // `set_agent` takes camelCase `{ agentId }` and resolves with the snapshot.
+    let selected =
+        invoke_ipc(&webview, "set_agent", json!({"agentId": "coach"})).expect("set_agent IPC ok");
+    assert_eq!(selected["agent"], "coach");
+    assert_eq!(selected["session"]["id"], session_id.as_str());
+    assert_eq!(
+        selected["session"]["model_id"], TEST_MODEL,
+        "the session row's chat model is untouched"
+    );
+    assert_eq!(
+        selected["model_id"], TEST_MODEL,
+        "coach has no override → Automatic"
+    );
+    assert_eq!(
+        selected["agents"], boot["agents"],
+        "the picker list is unchanged by a selection"
+    );
+
+    let loaded = invoke_ipc(&webview, "load_session", json!({"sessionId": session_id}))
+        .expect("load_session IPC");
+    assert_eq!(loaded["agent"], "coach");
+    assert_eq!(loaded["model_id"], TEST_MODEL);
+
+    let other = invoke_ipc(&webview, "new_session", json!({})).expect("new_session B IPC");
+    assert_eq!(other["agent"], "build");
+    let reloaded = invoke_ipc(&webview, "load_session", json!({"sessionId": session_id}))
+        .expect("reload A IPC");
+    assert_eq!(reloaded["agent"], "coach", "selection is per chat");
+
+    let unknown = invoke_ipc(&webview, "set_agent", json!({"agentId": "ghost"}))
+        .expect_err("unknown agent refused");
+    let unknown = unknown.as_str().expect("error string");
+    assert!(unknown.contains("Unknown agent `ghost`"), "{unknown}");
+    assert!(unknown.contains("build, coach"), "{unknown}");
+    let subagent_only = invoke_ipc(&webview, "set_agent", json!({"agentId": "reviewer"}))
+        .expect_err("subagent-only refused");
+    let subagent_only = subagent_only.as_str().expect("error string");
+    assert!(
+        subagent_only.contains("is a subagent and cannot be selected as the main chat agent"),
+        "{subagent_only}"
+    );
+
+    let cleared = invoke_ipc(&webview, "set_agent", json!({"agentId": "build"}))
+        .expect("set_agent build IPC");
+    assert_eq!(cleared["agent"], "build");
+    assert_eq!(cleared["model_id"], TEST_MODEL);
+    let detail = invoke_ipc(&webview, "load_session", json!({"sessionId": session_id}))
+        .expect("load A after clear");
+    assert_eq!(detail["agent"], "build");
+
+    // `set_agent` is idle-only: refused while a turn runs (the turn stays alive).
+    let slow = MockProvider::start(vec![
+        ScriptedTurn::new(bash_tool_turn("sleep 1.2")),
+        ScriptedTurn::new(text_turn("IPC_BUSY_DONE")),
+    ])
+    .await;
+    let busy_fixture = WorkspaceFixture::new(&slow.base_url);
+    allow_shell_permissions(&busy_fixture);
+    write_custom_agent(
+        &busy_fixture,
+        "coach",
+        "---\ndescription: Coach\nmode: primary\n---\nBUSY_COACH_PROMPT\n",
+    );
+    let busy_runtime =
+        Arc::new(AppRuntime::start(busy_fixture.options(), Arc::new(RecordingSink::new())).await);
+    let busy_app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build busy mock Tauri application");
+    busy_app.manage(Arc::clone(&busy_runtime));
+    let busy_webview = WebviewWindowBuilder::new(&busy_app, "main", Default::default())
+        .build()
+        .expect("create busy mock webview");
+    invoke_ipc(&busy_webview, "new_session", json!({})).expect("new busy session");
+    invoke_ipc(
+        &busy_webview,
+        "send_prompt",
+        json!({"prompt": "hold the turn open"}),
+    )
+    .expect("send busy prompt");
+    let busy_error = invoke_ipc(&busy_webview, "set_agent", json!({"agentId": "coach"}))
+        .expect_err("set_agent while busy refused");
+    assert_eq!(
+        busy_error,
+        "Finish the running turn before switching agents."
+    );
+    let during = invoke_ipc(&busy_webview, "bootstrap", json!({})).expect("bootstrap busy");
+    assert_eq!(during["busy"], true);
+    assert_eq!(during["agent"], "build");
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let snap = invoke_ipc(&busy_webview, "bootstrap", json!({})).expect("poll idle");
+        if snap["busy"] == false {
+            break;
+        }
+        assert!(Instant::now() < deadline, "busy turn did not finish");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let after = invoke_ipc(&busy_webview, "set_agent", json!({"agentId": "coach"}))
+        .expect("set_agent after busy");
+    assert_eq!(after["agent"], "coach");
+    busy_runtime.shutdown().await;
+    slow.shutdown().await;
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_primary_agent_pending_draft_first_send_and_fork_inheritance() {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(text_turn("COACH_DRAFT_OK"))]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    write_custom_agent(
+        &fixture,
+        "coach",
+        "---\ndescription: Coach\nmode: primary\ntools: read\n---\nCOACH_DRAFT_PROMPT\n",
+    );
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .expect("open fixture database");
+
+    // A fresh draft has no session: selecting a custom primary is a pending
+    // choice that does not create a session or write a row yet.
+    let boot = runtime.bootstrap().await.expect("bootstrap draft");
+    assert_eq!(boot.agent, "build");
+    assert!(boot.session.is_none());
+    let pending = runtime.set_agent("coach").await.expect("pending selection");
+    assert_eq!(pending.agent, "coach");
+    assert_eq!(pending.model_id, TEST_MODEL);
+    assert!(
+        pending.session.is_none(),
+        "selecting an agent on a draft never creates a session"
+    );
+    assert!(repo.list_sessions().expect("sessions").is_empty());
+
+    // The first send creates the session, persists the pending selection and
+    // runs the custom primary's prompt through the real provider.
+    let sent = runtime
+        .send_prompt("hello from the draft")
+        .await
+        .expect("send from draft");
+    let session_id = sent.session_id;
+    let finished = wait_for_turn_finished(&sink, session_id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(idle.agent, "coach");
+    assert_eq!(
+        idle.session.as_ref().map(|session| session.id),
+        Some(session_id)
+    );
+    assert!(assistant_prose(&idle.messages).ends_with("COACH_DRAFT_OK"));
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 1);
+    assert!(
+        request_system_text(&requests[0]).contains("COACH_DRAFT_PROMPT"),
+        "the pending agent's prompt governed the first turn"
+    );
+    assert_eq!(
+        repo.get_session_agent(session_id).expect("persisted agent"),
+        Some("coach".to_owned()),
+        "the pending selection is persisted when the session is created"
+    );
+    assert_eq!(
+        repo.get_session(session_id)
+            .expect("session row")
+            .expect("exists")
+            .model_id,
+        TEST_MODEL,
+        "the session's own chat model stays in sessions.model_id"
+    );
+
+    // Forking inherits the selected primary agent and keeps the chat model.
+    let forked = runtime.fork_session(None).await.expect("fork coach chat");
+    assert_eq!(forked.agent, "coach", "a fork inherits the source agent");
+    let fork_id = forked
+        .session
+        .as_ref()
+        .map(|session| session.id)
+        .expect("fork session");
+    assert_ne!(fork_id, session_id);
+    assert_eq!(
+        repo.get_session_agent(fork_id).expect("fork agent"),
+        Some("coach".to_owned())
+    );
+    assert_eq!(
+        repo.get_session(fork_id)
+            .expect("fork row")
+            .expect("exists")
+            .model_id,
+        TEST_MODEL
+    );
+    let boot_fork = runtime.bootstrap().await.expect("bootstrap fork");
+    assert_eq!(boot_fork.agent, "coach");
+    assert_eq!(
+        boot_fork.session.as_ref().map(|session| session.id),
+        Some(fork_id)
+    );
+
+    // A new chat defaults to Build and never disturbs the other chats' rows.
+    let fresh = runtime.new_session().await.expect("new chat");
+    assert_eq!(fresh.agent, "build", "new chats default to Build");
+    assert_eq!(fresh.model_id, TEST_MODEL);
+    assert_eq!(
+        repo.get_session_agent(fork_id).expect("fork keeps coach"),
+        Some("coach".to_owned())
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_primary_agent_survives_runtime_rebuilds_without_falling_back_to_build() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("REBUILD_BEFORE")),
+        ScriptedTurn::new(text_turn("REBUILD_AFTER")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    write_custom_agent(
+        &fixture,
+        "coach",
+        "---\ndescription: Coach\nmode: primary\ntools: read\n---\nCOACH_REBUILD_PROMPT\n",
+    );
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let session = runtime.new_session().await.expect("new session").session;
+    runtime.set_agent("coach").await.expect("select coach");
+
+    // First coach turn.
+    runtime
+        .send_prompt("before rebuild")
+        .await
+        .expect("send before");
+    let finished = wait_for_turn_finished(&sink, session.id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let before = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(assistant_prose(&before.messages).ends_with("REBUILD_BEFORE"));
+    assert_eq!(before.agent, "coach");
+
+    // A live-config change rebuilds the runtime (title model here; the same
+    // path is shared by permissions, MCP and subagent/title/general model
+    // saves). The rebuilt runner must stay on the selected primary agent.
+    runtime
+        .set_title_model(Some(CHEAP_MODEL))
+        .await
+        .expect("title-model rebuild");
+    let after_rebuild = runtime.bootstrap().await.expect("bootstrap after rebuild");
+    assert_eq!(
+        after_rebuild.agent, "coach",
+        "rebuild preserves the selected agent"
+    );
+    assert_eq!(after_rebuild.model_id, TEST_MODEL);
+
+    // The next turn still runs the custom prompt, not Build.
+    let before_second = sink.events().len();
+    runtime
+        .send_prompt("after rebuild")
+        .await
+        .expect("send after");
+    let finished =
+        wait_for_turn_finished_from(&sink, session.id, before_second, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let after = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(assistant_prose(&after.messages).ends_with("REBUILD_AFTER"));
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 2, "both turns hit the provider");
+    for body in &requests {
+        assert!(
+            request_system_text(body).contains("COACH_REBUILD_PROMPT"),
+            "the rebuilt runner kept the custom prompt"
+        );
+        assert!(
+            !request_system_text(body).contains("You are a coding agent"),
+            "not Build's prompt"
+        );
+    }
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .expect("open fixture database");
+    assert_eq!(
+        repo.get_session_agent(session.id).expect("persisted agent"),
+        Some("coach".to_owned())
+    );
+    assert_eq!(
+        repo.get_session(session.id)
+            .expect("session row")
+            .expect("exists")
+            .model_id,
+        TEST_MODEL
+    );
     runtime.shutdown().await;
     provider.shutdown().await;
 }

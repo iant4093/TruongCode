@@ -361,6 +361,21 @@ export interface WorkspaceSnapshot {
   model_id: string;
   /** Effective agent mode for the active/next session. */
   mode: AgentMode;
+  /**
+   * T65: selected primary agent for the active session (or the pending
+   * selection for the next chat created on send): `'build'` for the default
+   * agentic Build agent, otherwise a loaded custom primary agent's name.
+   * Optional for tolerant consumption of older/partial snapshots; the host
+   * always sends it and `stateFromSnapshot` defaults missing values to Build.
+   */
+  agent?: string;
+  /**
+   * T65: loaded custom **primary** agents (`mode: 'primary'` or `'all'`),
+   * sorted by name. Empty when there are no custom primaries — the composer
+   * agent picker is hidden and `⌘.` / `⇧⌘.` are no-ops. Build is implicit and
+   * never listed here. Optional for older/partial snapshots (defaults to `[]`).
+   */
+  agents?: AgentOption[];
   /** Current reasoning variant for the active model; `null` = Default. */
   reasoning_effort: ReasoningEffort | null;
   /** Selectable variants for the active model, `Default` first. */
@@ -393,6 +408,14 @@ export interface SessionDetail {
   model_id: string;
   /** Effective mode used for the next turn in this session. */
   mode: AgentMode;
+  /**
+   * T65: selected primary agent for this session: `'build'` by default,
+   * otherwise the persisted custom primary agent's name. The chat's own model
+   * stays in `session.model_id`; `model_id` above reports the custom override
+   * when one is effective. Optional for tolerant consumption of older/partial
+   * details; the host always sends it.
+   */
+  agent?: string;
   /** Current reasoning variant for the effective model (T6.1); null = Default. */
   reasoning_effort: ReasoningEffort | null;
   /** Selectable reasoning variants for the effective model, Default first. */
@@ -1131,14 +1154,15 @@ export interface SettingsOverview {
    */
   general_model: string | null;
   /**
-   * Loaded custom subagent definitions (T52), sorted by name, from the global
-   * `agents/` dir and the workspace `.opencode/agents/` dir (project overrides
-   * global). Read-only: the prompt body never leaves the backend.
+   * Loaded custom agent definitions (T52/T65: primary, subagent and all
+   * modes), sorted by name, from the global `agents/` dir and the workspace
+   * `.opencode/agents/` dir (project overrides global). Read-only: the prompt
+   * body never leaves the backend.
    */
   custom_agents: CustomAgentSetting[];
   /**
-   * Non-fatal custom-agent loader notices (skipped invalid/primary/hidden/
-   * disabled definitions and ignored OpenCode fields).
+   * Non-fatal custom-agent loader notices (skipped invalid/hidden/disabled
+   * definitions and ignored OpenCode fields).
    */
   custom_agent_notices: string[];
   permissions: PermissionSetting[];
@@ -1146,22 +1170,28 @@ export interface SettingsOverview {
 }
 
 /**
- * One loaded custom subagent definition (T52) for the read-only Custom
- * subagents list under Settings → Models. `model` is the configured override
- * (`null` = Automatic, the chat model); `tools` is a compact policy summary.
+ * One loaded custom agent definition (T52/T65) for the read-only Custom agents
+ * list under Settings → Models and for the composer's custom-primary picker
+ * (`WorkspaceSnapshot.agents`). `model` is the configured override (`null` =
+ * Automatic, the chat model); `tools` is a compact policy summary.
  */
 export interface CustomAgentSetting {
-  /** Agent name (filename stem), used as `subagent { agent: "<name>" }`. */
+  /** Agent name (filename stem); a primary is addressed as `set_agent { agentId }`. */
   name: string;
   /** One-line description (frontmatter `description` or first prompt line). */
   description: string;
   /** Which layer the effective definition came from: `global` or `project`. */
   scope: string;
+  /** OpenCode mode: `primary` (main chat only), `subagent` (`subagent` tool only) or `all` (both). */
+  mode: string;
   /** Configured model override, or `null` for Automatic. */
   model: string | null;
   /** Compact tool policy summary, e.g. `Only: read, glob, grep`. */
   tools: string;
 }
+
+/** T65: a selectable custom primary agent (same shape as the Settings row). */
+export type AgentOption = CustomAgentSetting;
 
 /**
  * Settings overview (T6.3): global config path, the eight permission actions'
@@ -1524,6 +1554,18 @@ export function loadSession(sessionId: string): Promise<SessionDetail> {
 /** Rebuild the runtime for another catalog model; keeps the workspace and active session. */
 export function setModel(modelId: string): Promise<WorkspaceSnapshot> {
   return invoke<WorkspaceSnapshot>('set_model', { modelId });
+}
+
+/**
+ * T65: select the primary agent for the active chat (`'build'` or a loaded
+ * custom primary agent's name). Idle-only — the host refuses cleanly with
+ * `Finish the running turn before switching agents.` while a turn runs and
+ * leaves the current selection untouched. The per-chat selection is persisted
+ * in the backend and survives reload/restart; the returned snapshot reports
+ * the effective model (`model_id`) for a custom agent's `model` override.
+ */
+export function setAgent(agentId: string): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('set_agent', { agentId });
 }
 
 /**

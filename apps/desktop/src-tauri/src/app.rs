@@ -48,13 +48,14 @@ use std::time::Duration;
 use opencode_core::agent::{AgentRunner, ImageAttachment};
 use opencode_core::message::{Message, MessagePart};
 use opencode_core::mode::AgentMode;
+use opencode_core::model::ModelSpec;
 use opencode_core::permission::engine::PermissionMode;
 use opencode_core::permission::{PermissionDecision, PermissionRequest};
 use opencode_core::provider::ReasoningEffort;
 use opencode_core::{FileTracker, SnapshotManager};
 use opencode_integrations::config::{
     catalog_for, load_config, load_model_catalog, load_opencode_mcp_import, ConfigError,
-    ConfigPaths,
+    ConfigPaths, CustomAgentDefinition,
 };
 use opencode_integrations::mcp::{McpManager, McpPromptRole, McpServerOutcome};
 use opencode_storage::history::HistoryError;
@@ -75,10 +76,11 @@ use crate::bridge::{
 };
 use crate::dto::{
     project_name, reasoning_variants, ComposerCommand, ComposerMcpPrompt,
-    ComposerMcpPromptArgument, ComposerMenu, ComposerSkill, HomeOverview, HomeSessionDto,
-    McpImportApplyResult, McpImportPreview, McpPromptMessageDto, McpPromptResultDto, MessageDto,
-    ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto, SessionExport,
-    SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
+    ComposerMcpPromptArgument, ComposerMenu, ComposerSkill, CustomAgentSettingDto, HomeOverview,
+    HomeSessionDto, McpImportApplyResult, McpImportPreview, McpPromptMessageDto,
+    McpPromptResultDto, MessageDto, ModelDto, ProjectDto, ReasoningVariantDto, SendPromptResult,
+    SessionDetail, SessionDto, SessionExport, SettingsOverview, SteerPromptResult, UndoResult,
+    WorkspaceSnapshot,
 };
 use crate::export_file::write_session_export_file;
 use crate::mcp_import::{
@@ -121,6 +123,15 @@ pub const HOME_SESSION_LIMIT: usize = 200;
 
 /// Maximum length (Unicode scalar values) accepted by `rename_session`.
 pub const SESSION_TITLE_MAX_CHARS: usize = 120;
+
+/// T65: default primary agent id — the built-in agentic **Build** agent.
+pub const DEFAULT_AGENT_ID: &str = "build";
+/// T65: clean refusal from `set_agent` while a turn is running (idle-only:
+/// switching rebuilds the active runner and never cancels a turn).
+pub const AGENT_BUSY_ERROR: &str = "Finish the running turn before switching agents.";
+/// T65: refusal for selecting a custom agent in a read-only Explore session.
+pub const AGENT_EXPLORE_ERROR: &str =
+    "Custom agents cannot be selected in a read-only Explore session.";
 
 /// Options used to build (and rebuild) the in-process runtime.
 ///
@@ -235,6 +246,10 @@ struct Inner {
     /// progress (serializes display switches without cancelling the turn).
     display_switching: bool,
     mode: AgentMode,
+    /// T65: selected primary agent for the active session (or the pending
+    /// selection for the next session created on send): `"build"` or a loaded
+    /// custom primary agent's name. Mirrors the persisted `session_agents` row.
+    agent: String,
     bridge: Option<BridgeHandle>,
     startup_error: Option<String>,
     retired: bool,
@@ -255,6 +270,7 @@ impl Inner {
             transitioning: false,
             display_switching: false,
             mode,
+            agent: DEFAULT_AGENT_ID.to_owned(),
             bridge: None,
             startup_error: None,
             retired: false,
@@ -286,6 +302,7 @@ fn adopt_display_runtime(
     bridge: BridgeHandle,
     session: &SessionRecord,
     mode: AgentMode,
+    agent: &str,
 ) -> RetiredRuntime {
     let old_runtime = state.runtime.take();
     let old_bridge = state.bridge.take();
@@ -304,12 +321,13 @@ fn adopt_display_runtime(
     } else {
         (old_bridge, old_runtime)
     };
-    let runner = runtime.runner_for(session);
+    let runner = build_runner(&runtime, session, agent, mode);
     state.runtime = Some(runtime);
     state.bridge = Some(bridge);
     state.session = Some(session.clone());
     state.runner = Some(Arc::new(runner));
     state.mode = mode;
+    state.agent = agent.to_owned();
     retire
 }
 
@@ -363,6 +381,108 @@ fn overview_with_custom_agents(runtime: &Runtime, raw: &toml::Table) -> Settings
     );
     attach_mcp_capabilities(&runtime.mcp, &mut overview);
     overview
+}
+
+/// T65: the custom **primary** agents offered by the composer picker / `@`
+/// menu / Settings, sorted by name. Build is implicit and never listed; an
+/// empty list means the picker and `⌘.` cycle are hidden/no-ops.
+fn primary_agent_options(runtime: &Runtime) -> Vec<CustomAgentSettingDto> {
+    let definitions: BTreeMap<String, CustomAgentDefinition> = runtime
+        .primary_agents()
+        .into_iter()
+        .map(|custom| (custom.definition.name.clone(), custom.definition.clone()))
+        .collect();
+    crate::settings::custom_agent_settings(&definitions)
+}
+
+/// T65: normalize a requested/stored agent id: Build or a loaded custom
+/// primary. Unknown ids and subagent-only definitions fall back to Build.
+fn normalize_agent(runtime: &Runtime, agent: &str) -> String {
+    if agent == DEFAULT_AGENT_ID || runtime.custom_primary_agent(agent).is_some() {
+        agent.to_owned()
+    } else {
+        DEFAULT_AGENT_ID.to_owned()
+    }
+}
+
+/// T65: load the persisted primary agent for `session` and fall back to Build
+/// when the definition was removed (clearing the stale row with a warning).
+fn persisted_agent(runtime: &Runtime, session: &SessionRecord) -> String {
+    match runtime.repository.get_session_agent(session.id) {
+        Ok(Some(agent_id)) if runtime.custom_primary_agent(&agent_id).is_some() => agent_id,
+        Ok(Some(stale)) => {
+            tracing::warn!(
+                session = %session.id,
+                agent = %stale,
+                "persisted custom agent is no longer loaded; falling back to Build"
+            );
+            if let Err(error) = runtime.repository.set_session_agent(session.id, None) {
+                tracing::warn!(%error, "failed to clear the stale session agent");
+            }
+            DEFAULT_AGENT_ID.to_owned()
+        }
+        Ok(None) => DEFAULT_AGENT_ID.to_owned(),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                session = %session.id,
+                "failed to read the session agent; falling back to Build"
+            );
+            DEFAULT_AGENT_ID.to_owned()
+        }
+    }
+}
+
+/// T65: effective model/effort/variants of the selected agent. A custom
+/// primary's `model` override (or Automatic fallback resolved at runtime
+/// build) wins; Build uses the runtime's selected chat model. The reasoning
+/// effort is the persisted selection filtered to the effective model.
+fn effective_model_view(
+    runtime: &Runtime,
+    agent: &str,
+) -> (ModelSpec, Option<ReasoningEffort>, Vec<ReasoningVariantDto>) {
+    let model = runtime.effective_model_for_agent(agent);
+    let effort = runtime
+        .reasoning_effort
+        .or(runtime.loaded.config.reasoning_effort)
+        .filter(|effort| model.reasoning_efforts().contains(effort));
+    let variants = reasoning_variants(&model);
+    (model, effort, variants)
+}
+
+/// T65: build an idle runner for `session` using the selected primary agent
+/// and the active mode. Unknown agent ids fall back to Build inside
+/// [`Runtime::runner_for_agent`].
+fn build_runner(
+    runtime: &Runtime,
+    session: &SessionRecord,
+    agent: &str,
+    mode: AgentMode,
+) -> AgentRunner {
+    let runner = runtime.runner_for_agent(session, Some(agent));
+    if runner.mode() != mode {
+        runner.set_mode(mode);
+    }
+    runner
+}
+
+/// T65: user-facing warnings for custom agent `model` overrides that could not
+/// be resolved and fell back to Automatic (the chat model) at runtime build.
+fn custom_agent_model_warnings(runtime: &Runtime) -> Vec<String> {
+    runtime
+        .custom_agents
+        .iter()
+        .filter_map(|custom| {
+            let requested = custom.definition.model.as_deref()?;
+            if custom.model.id == requested {
+                return None;
+            }
+            Some(format!(
+                "Custom agent `{}` model `{requested}` is unavailable; using Automatic (`{}`).",
+                custom.definition.name, custom.model.id
+            ))
+        })
+        .collect()
 }
 
 /// Attach the live MCP connection/capability summary (T57) to the configured
@@ -569,6 +689,10 @@ impl AppRuntime {
             return Err("prompt cannot be empty".to_owned());
         }
 
+        // T65: the selected primary agent for this turn. A pending selection
+        // made on a fresh draft is persisted when the session is created on
+        // demand; existing sessions already carry their `session_agents` row.
+        let agent = normalize_agent(&runtime, &state.agent);
         // Create the active session on demand (honouring the effective mode).
         let session = match state.session.clone() {
             Some(session) => session,
@@ -580,7 +704,14 @@ impl AppRuntime {
                     .repository
                     .create_session(&new_session)
                     .map_err(|error| format!("failed to create a session: {error}"))?;
+                if agent != DEFAULT_AGENT_ID {
+                    runtime
+                        .repository
+                        .set_session_agent(session.id, Some(&agent))
+                        .map_err(|error| format!("failed to save the session agent: {error}"))?;
+                }
                 state.session = Some(session.clone());
+                state.agent = agent.clone();
                 state.runner = None;
                 runtime.announce_session(&session);
                 session
@@ -596,19 +727,18 @@ impl AppRuntime {
             .invalidate_redo(&runtime.snapshot_manager, session.id);
 
         // Reuse the runner unless its cancellation token is spent (for example
-        // after `cancel_turn`); a fresh runner starts in the live mode.
+        // after `cancel_turn`); a fresh runner starts in the live mode with the
+        // selected primary agent (Build or a custom primary).
         let runner = match state.runner.clone().filter(|runner| !runner.is_cancelled()) {
             Some(runner) => runner,
             None => {
-                let fresh = runtime.runner_for(&session);
-                if fresh.mode() != state.mode {
-                    fresh.set_mode(state.mode);
-                }
+                let fresh = build_runner(&runtime, &session, &agent, state.mode);
                 let fresh = Arc::new(fresh);
                 state.runner = Some(Arc::clone(&fresh));
                 fresh
             }
         };
+        state.agent = agent;
 
         state.busy = true;
         // T56: remember which session owns the running turn. The displayed
@@ -684,10 +814,7 @@ impl AppRuntime {
                         runner.session_id() != displayed.id || runner.is_cancelled()
                     });
                     if needs_fresh {
-                        let fresh = runtime.runner_for(&displayed);
-                        if fresh.mode() != state.mode {
-                            fresh.set_mode(state.mode);
-                        }
+                        let fresh = build_runner(&runtime, &displayed, &state.agent, state.mode);
                         state.runner = Some(Arc::new(fresh));
                     }
                 }
@@ -865,7 +992,7 @@ impl AppRuntime {
             Some(runner) if !runner.is_cancelled() => runner.set_mode(mode),
             _ => {
                 if let Some(session) = state.session.clone() {
-                    let fresh = runtime.runner_for(&session);
+                    let fresh = runtime.runner_for_agent(&session, Some(&state.agent));
                     fresh.set_mode(mode);
                     state.runner = Some(Arc::new(fresh));
                 }
@@ -1055,12 +1182,16 @@ impl AppRuntime {
                 state.session = Some(session.clone());
                 state.runner = Some(Arc::new(runner));
                 state.mode = mode;
+                // T65: every new chat starts on the default Build agent; the
+                // running turn keeps its own runner and selected agent.
+                state.agent = DEFAULT_AGENT_ID.to_owned();
                 runtime.announce_session(&session);
                 Some(SessionDetail {
                     session: SessionDto::from(&session),
                     messages: Vec::new(),
                     model_id: runtime.model.id.clone(),
                     mode,
+                    agent: DEFAULT_AGENT_ID.to_owned(),
                     reasoning_effort: runtime.reasoning_effort,
                     reasoning_variants: reasoning_variants(&runtime.model),
                     busy: true,
@@ -1091,6 +1222,9 @@ impl AppRuntime {
                 state.session = Some(session.clone());
                 state.runner = Some(Arc::new(runner));
                 state.mode = mode;
+                // T65: a new chat defaults to Build; a pending draft selection
+                // is not carried across an explicit New session.
+                state.agent = DEFAULT_AGENT_ID.to_owned();
                 state.busy = false;
                 state.running_session_id = None;
                 state.running_runner = None;
@@ -1103,6 +1237,7 @@ impl AppRuntime {
                 messages: Vec::new(),
                 model_id: runtime.model.id.clone(),
                 mode,
+                agent: DEFAULT_AGENT_ID.to_owned(),
                 reasoning_effort: runtime.reasoning_effort,
                 reasoning_variants: reasoning_variants(&runtime.model),
                 busy: false,
@@ -1196,25 +1331,31 @@ impl AppRuntime {
                     || display.loaded.catalog.model(&session.model_id).is_none());
             if display_fits {
                 let is_running = state.running_session_id == Some(id);
+                // T65: consult the target session's persisted primary agent for
+                // its idle runner (a running target keeps its running runner).
+                let agent = persisted_agent(&display, &session);
                 let runner = if is_running {
                     state
                         .running_runner
                         .clone()
                         .or_else(|| state.runner.clone())
                 } else {
-                    Some(Arc::new(display.runner_for(&session)))
+                    Some(Arc::new(display.runner_for_agent(&session, Some(&agent))))
                 };
                 let mode = session.mode;
                 state.session = Some(session.clone());
                 state.runner = runner;
                 state.mode = mode;
+                state.agent = agent.clone();
+                let (model, effort, variants) = effective_model_view(&display, &agent);
                 return Ok(Some(SessionDetail {
                     session: SessionDto::from(&session),
                     messages: messages.iter().map(MessageDto::from).collect(),
-                    model_id: display.model.id.clone(),
+                    model_id: model.id.clone(),
                     mode,
-                    reasoning_effort: display.reasoning_effort,
-                    reasoning_variants: reasoning_variants(&display.model),
+                    agent,
+                    reasoning_effort: effort,
+                    reasoning_variants: variants,
                     busy: true,
                     running_session_id: state.running_session_id,
                 }));
@@ -1232,25 +1373,31 @@ impl AppRuntime {
                 if running_fits {
                     let retire = switch_display_to_running(&mut state, Arc::clone(&running))?;
                     let is_running = state.running_session_id == Some(id);
+                    // T65: the target's persisted primary agent drives its idle
+                    // runner and effective model.
+                    let agent = persisted_agent(&running, &session);
                     let runner = if is_running {
                         state
                             .running_runner
                             .clone()
                             .or_else(|| state.runner.clone())
                     } else {
-                        Some(Arc::new(running.runner_for(&session)))
+                        Some(Arc::new(running.runner_for_agent(&session, Some(&agent))))
                     };
                     let mode = session.mode;
                     state.session = Some(session.clone());
                     state.runner = runner;
                     state.mode = mode;
+                    state.agent = agent.clone();
+                    let (model, effort, variants) = effective_model_view(&running, &agent);
                     let detail = SessionDetail {
                         session: SessionDto::from(&session),
                         messages: messages.iter().map(MessageDto::from).collect(),
-                        model_id: running.model.id.clone(),
+                        model_id: model.id.clone(),
                         mode,
-                        reasoning_effort: running.reasoning_effort,
-                        reasoning_variants: reasoning_variants(&running.model),
+                        agent,
+                        reasoning_effort: effort,
+                        reasoning_variants: variants,
                         busy: true,
                         running_session_id: state.running_session_id,
                     };
@@ -1332,20 +1479,26 @@ impl AppRuntime {
         // displayed runtime and the session is idle.
         let busy = state.busy;
         let running_session_id = state.running_session_id;
+        // T65: the target's persisted primary agent drives its runner and the
+        // effective model reported to the composer.
+        let agent = persisted_agent(&new_runtime, &session);
         let retire = adopt_display_runtime(
             &mut state,
             Arc::clone(&new_runtime),
             new_bridge,
             &session,
             session.mode,
+            &agent,
         );
+        let (model, effort, variants) = effective_model_view(&new_runtime, &agent);
         let detail = SessionDetail {
             session: SessionDto::from(&session),
             messages: messages.iter().map(MessageDto::from).collect(),
-            model_id: new_runtime.model.id.clone(),
+            model_id: model.id.clone(),
             mode: session.mode,
-            reasoning_effort: new_runtime.reasoning_effort,
-            reasoning_variants: reasoning_variants(&new_runtime.model),
+            agent,
+            reasoning_effort: effort,
+            reasoning_variants: variants,
             busy,
             running_session_id,
         };
@@ -1411,12 +1564,17 @@ impl AppRuntime {
             runtime = new_runtime;
         }
 
-        let runner = runtime.runner_for(&session);
+        // T65: load the persisted per-chat primary agent (Build when unset or
+        // when the definition was removed) and build the runner for it.
+        let agent = persisted_agent(&runtime, &session);
+        let runner = build_runner(&runtime, &session, &agent, session.mode);
+        let (model, effort, variants) = effective_model_view(&runtime, &agent);
         {
             let mut state = self.inner.lock().await;
             state.session = Some(session.clone());
             state.runner = Some(Arc::new(runner));
             state.mode = session.mode;
+            state.agent = agent.clone();
             state.busy = false;
             state.running_session_id = None;
             state.running_runner = None;
@@ -1426,10 +1584,11 @@ impl AppRuntime {
         Ok(SessionDetail {
             session: SessionDto::from(&session),
             messages: messages.iter().map(MessageDto::from).collect(),
-            model_id: runtime.model.id.clone(),
+            model_id: model.id.clone(),
             mode: session.mode,
-            reasoning_effort: runtime.reasoning_effort,
-            reasoning_variants: reasoning_variants(&runtime.model),
+            agent,
+            reasoning_effort: effort,
+            reasoning_variants: variants,
             busy: false,
             running_session_id: None,
         })
@@ -1713,8 +1872,16 @@ impl AppRuntime {
                     return Err(format!("failed to copy the session history: {error}"));
                 }
             }
+            // T65: a fork inherits the source chat's selected primary agent.
+            let agent = persisted_agent(&runtime, &source);
+            if agent != DEFAULT_AGENT_ID {
+                if let Err(error) = runtime.repository.set_session_agent(fork.id, Some(&agent)) {
+                    let _ = runtime.repository.delete_session(fork.id);
+                    return Err(format!("failed to copy the session agent: {error}"));
+                }
+            }
             runtime.announce_session(&fork);
-            let runner = runtime.runner_for(&fork);
+            let runner = build_runner(&runtime, &fork, &agent, fork.mode);
             {
                 let mut state = self.inner.lock().await;
                 if state.retired {
@@ -1724,6 +1891,7 @@ impl AppRuntime {
                 state.session = Some(fork.clone());
                 state.runner = Some(Arc::new(runner));
                 state.mode = fork.mode;
+                state.agent = agent;
                 state.busy = false;
             }
             Ok(())
@@ -1788,8 +1956,19 @@ impl AppRuntime {
                     ),
                     other => format!("failed to fork the session: {other}"),
                 })?;
+            // T65: a fork inherits the source chat's selected primary agent.
+            let agent = persisted_agent(&runtime, &source);
+            if agent != DEFAULT_AGENT_ID {
+                if let Err(error) = runtime
+                    .repository
+                    .set_session_agent(fork.session.id, Some(&agent))
+                {
+                    let _ = runtime.repository.delete_session(fork.session.id);
+                    return Err(format!("failed to copy the session agent: {error}"));
+                }
+            }
             runtime.announce_session(&fork.session);
-            let runner = runtime.runner_for(&fork.session);
+            let runner = build_runner(&runtime, &fork.session, &agent, fork.session.mode);
             {
                 let mut state = self.inner.lock().await;
                 if state.retired {
@@ -1799,6 +1978,7 @@ impl AppRuntime {
                 state.session = Some(fork.session.clone());
                 state.runner = Some(Arc::new(runner));
                 state.mode = fork.session.mode;
+                state.agent = agent;
                 state.busy = false;
             }
             Ok(())
@@ -2006,16 +2186,20 @@ impl AppRuntime {
                 });
                 match remaining.into_iter().next() {
                     Some(next) => {
-                        let runner = runtime.runner_for(&next);
+                        // T65: fall back to the next session's persisted agent.
+                        let agent = persisted_agent(&runtime, &next);
+                        let runner = build_runner(&runtime, &next, &agent, next.mode);
                         state.mode = next.mode;
                         state.session = Some(next);
                         state.runner = Some(Arc::new(runner));
+                        state.agent = agent;
                     }
                     None => {
                         // Clean new-thread state; the next prompt creates a
                         // fresh session with the current mode/model.
                         state.session = None;
                         state.runner = None;
+                        state.agent = DEFAULT_AGENT_ID.to_owned();
                     }
                 }
             }
@@ -2249,10 +2433,9 @@ impl AppRuntime {
                 let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
                 let old_bridge = state.bridge.replace(new_bridge);
                 if let Some(session) = state.session.clone() {
-                    let runner = new_runtime.runner_for(&session);
-                    if runner.mode() != state.mode {
-                        runner.set_mode(state.mode);
-                    }
+                    // T65: preserve the selected primary agent across every
+                    // runtime rebuild (settings, permissions, MCP, reasoning…).
+                    let runner = build_runner(&new_runtime, &session, &state.agent, state.mode);
                     state.runner = Some(Arc::new(runner));
                 } else {
                     state.runner = None;
@@ -2411,10 +2594,9 @@ impl AppRuntime {
                 let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
                 let old_bridge = state.bridge.replace(new_bridge);
                 if let Some(session) = state.session.clone() {
-                    let runner = new_runtime.runner_for(&session);
-                    if runner.mode() != state.mode {
-                        runner.set_mode(state.mode);
-                    }
+                    // T65: preserve the selected primary agent across every
+                    // runtime rebuild (settings, permissions, MCP, reasoning…).
+                    let runner = build_runner(&new_runtime, &session, &state.agent, state.mode);
                     state.runner = Some(Arc::new(runner));
                 } else {
                     state.runner = None;
@@ -2620,10 +2802,9 @@ impl AppRuntime {
                 let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
                 let old_bridge = state.bridge.replace(new_bridge);
                 if let Some(session) = state.session.clone() {
-                    let runner = new_runtime.runner_for(&session);
-                    if runner.mode() != state.mode {
-                        runner.set_mode(state.mode);
-                    }
+                    // T65: preserve the selected primary agent across every
+                    // runtime rebuild (settings, permissions, MCP, reasoning…).
+                    let runner = build_runner(&new_runtime, &session, &state.agent, state.mode);
                     state.runner = Some(Arc::new(runner));
                 } else {
                     state.runner = None;
@@ -2795,12 +2976,15 @@ impl AppRuntime {
                 Some(runtime) => Arc::clone(runtime),
                 None => return Err(state.unavailable_error()),
             };
+            // T65: validate against the effective model of the selected agent
+            // (a custom primary's model override, else the chat model).
+            let effective_model = runtime.effective_model_for_agent(&state.agent);
             if let Some(value) = requested {
-                if !runtime.model.reasoning_efforts().contains(&value) {
+                if !effective_model.reasoning_efforts().contains(&value) {
                     return Err(format!(
                         "reasoning effort `{}` is not supported by model `{}`",
                         value.as_str(),
-                        runtime.model.id
+                        effective_model.id
                     ));
                 }
             }
@@ -2828,12 +3012,21 @@ impl AppRuntime {
                         return Err(format!("failed to apply the reasoning variant: {error}"));
                     }
                 };
-            if new_runtime.reasoning_effort != requested {
-                let applied_model = new_runtime.model.id.clone();
+            // The persisted choice is applied when the effective model of the
+            // selected agent (Build chat model or custom primary override)
+            // supports it; the chat model may legitimately differ.
+            let applied_agent = self.inner.lock().await.agent.clone();
+            let applied_model = new_runtime.effective_model_for_agent(&applied_agent);
+            let applied = match requested {
+                None => true,
+                Some(value) => applied_model.reasoning_efforts().contains(&value),
+            };
+            if !applied {
+                let applied_model_id = applied_model.id.clone();
                 new_runtime.shutdown().await;
                 let _ = persist_reasoning_effort(&paths, old_effort);
                 return Err(format!(
-                    "reasoning effort `{}` could not be applied to model `{applied_model}`",
+                    "reasoning effort `{}` could not be applied to model `{applied_model_id}`",
                     requested.map_or("default", ReasoningEffort::as_str)
                 ));
             }
@@ -2848,10 +3041,9 @@ impl AppRuntime {
                 let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
                 let old_bridge = state.bridge.replace(new_bridge);
                 if let Some(session) = state.session.clone() {
-                    let runner = new_runtime.runner_for(&session);
-                    if runner.mode() != state.mode {
-                        runner.set_mode(state.mode);
-                    }
+                    // T65: preserve the selected primary agent across every
+                    // runtime rebuild (settings, permissions, MCP, reasoning…).
+                    let runner = build_runner(&new_runtime, &session, &state.agent, state.mode);
                     state.runner = Some(Arc::new(runner));
                 } else {
                     state.runner = None;
@@ -2865,6 +3057,108 @@ impl AppRuntime {
         .await;
         self.end_transition().await;
         result?;
+        self.snapshot().await
+    }
+
+    /// T65: select the primary agent for the active chat (or keep a pending
+    /// selection for the next chat created on send when no session exists yet).
+    ///
+    /// * `"build"` selects the default agentic Build agent and clears the
+    ///   persisted selection; any custom primary agent name (`mode: primary` or
+    ///   `mode: all`) selects that agent.
+    /// * The selection is persisted per session in the `session_agents` sidecar
+    ///   table and survives app restarts/session switches. It never modifies
+    ///   `sessions.model_id`: a custom agent's `model` override is effective at
+    ///   runtime only, and switching back to Build restores the session's own
+    ///   chat model (reported as `model_id` in the returned snapshot).
+    /// * Idle-only: while a turn runs the command refuses cleanly with
+    ///   [`AGENT_BUSY_ERROR`] without cancelling, switching or changing
+    ///   anything. Read-only Explore sessions refuse with
+    ///   [`AGENT_EXPLORE_ERROR`].
+    /// * Unknown ids, subagent-only definitions and empty ids are clean errors;
+    ///   nothing is written on failure. A selected custom primary whose model
+    ///   override is unavailable already fell back to Automatic at runtime
+    ///   build (with a warning in `warnings`), so switching never blocks.
+    pub async fn set_agent(&self, agent_id: &str) -> Result<WorkspaceSnapshot, String> {
+        let agent_id = agent_id.trim();
+        if agent_id.is_empty() {
+            return Err("agent id cannot be empty".to_owned());
+        }
+        {
+            let mut state = self.inner.lock().await;
+            if state.retired {
+                return Err("the TruongCode runtime has been shut down".to_owned());
+            }
+            if state.transitioning || state.display_switching {
+                return Err(
+                    "another workspace operation is in progress; try again in a moment".to_owned(),
+                );
+            }
+            if state.busy {
+                return Err(AGENT_BUSY_ERROR.to_owned());
+            }
+            let runtime = match &state.runtime {
+                Some(runtime) => Arc::clone(runtime),
+                None => return Err(state.unavailable_error()),
+            };
+            // Validate before writing anything.
+            if agent_id != DEFAULT_AGENT_ID && runtime.custom_primary_agent(agent_id).is_none() {
+                if runtime
+                    .custom_agents
+                    .iter()
+                    .any(|custom| custom.definition.name == agent_id)
+                {
+                    return Err(format!(
+                        "Agent `{agent_id}` is a subagent and cannot be selected as the main chat agent."
+                    ));
+                }
+                let mut available = vec![DEFAULT_AGENT_ID.to_owned()];
+                available.extend(
+                    runtime
+                        .primary_agents()
+                        .iter()
+                        .map(|custom| custom.definition.name.clone()),
+                );
+                return Err(format!(
+                    "Unknown agent `{agent_id}`. Available agents: {}.",
+                    available.join(", ")
+                ));
+            }
+            if state.mode == AgentMode::Explore
+                || state
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.mode == AgentMode::Explore)
+            {
+                return Err(AGENT_EXPLORE_ERROR.to_owned());
+            }
+            if state.agent == agent_id {
+                drop(state);
+                return self.snapshot().await;
+            }
+            // No active session yet: keep the selection pending; `send_prompt`
+            // persists it when it creates the session on demand.
+            let Some(session) = state.session.clone() else {
+                state.agent = agent_id.to_owned();
+                drop(state);
+                return self.snapshot().await;
+            };
+            let stored = if agent_id == DEFAULT_AGENT_ID {
+                None
+            } else {
+                Some(agent_id)
+            };
+            // Persist first: a database failure leaves the current selection
+            // and runner untouched.
+            runtime
+                .repository
+                .set_session_agent(session.id, stored)
+                .map_err(|error| format!("failed to save the session agent: {error}"))?;
+            let runner = build_runner(&runtime, &session, agent_id, state.mode);
+            state.runner = Some(Arc::new(runner));
+            state.agent = agent_id.to_owned();
+            drop(state);
+        }
         self.snapshot().await
     }
 
@@ -2883,7 +3177,10 @@ impl AppRuntime {
         {
             let state = self.inner.lock().await;
             if let Some(runtime) = &state.runtime {
-                if runtime.model.id == model_id {
+                // T65: picking the model that is already shown is a no-op only
+                // for Build; with a custom agent active a model pick resets to
+                // Build so the chosen chat model really takes effect.
+                if runtime.model.id == model_id && state.agent == DEFAULT_AGENT_ID {
                     drop(state);
                     return self.snapshot().await;
                 }
@@ -2917,6 +3214,12 @@ impl AppRuntime {
                     new_runtime.shutdown().await;
                     return Err(format!("failed to update the session model: {error}"));
                 }
+                // T65: choosing a chat model returns the session to Build; the
+                // custom agent's override is never written to `sessions.model_id`.
+                if let Err(error) = new_runtime.repository.set_session_agent(session.id, None) {
+                    new_runtime.shutdown().await;
+                    return Err(format!("failed to reset the session agent: {error}"));
+                }
             }
             // Remember the pick as the global default so new sessions and the
             // next launch start on the same model (opencode's last-used-model
@@ -2945,11 +3248,11 @@ impl AppRuntime {
                 if let Some(session) = state.session.as_mut() {
                     session.model_id = model_id.to_owned();
                 }
+                // T65: a model pick always returns the chat to the default Build
+                // agent; a pending draft agent selection is cleared as well.
+                state.agent = DEFAULT_AGENT_ID.to_owned();
                 if let Some(session) = state.session.clone() {
-                    let runner = new_runtime.runner_for(&session);
-                    if runner.mode() != state.mode {
-                        runner.set_mode(state.mode);
-                    }
+                    let runner = build_runner(&new_runtime, &session, &state.agent, state.mode);
                     state.runner = Some(Arc::new(runner));
                 } else {
                     state.runner = None;
@@ -3450,10 +3753,7 @@ impl AppRuntime {
             let runner = match state.runner.clone().filter(|runner| !runner.is_cancelled()) {
                 Some(runner) => runner,
                 None => {
-                    let fresh = runtime.runner_for(&session);
-                    if fresh.mode() != state.mode {
-                        fresh.set_mode(state.mode);
-                    }
+                    let fresh = build_runner(&runtime, &session, &state.agent, state.mode);
                     let fresh = Arc::new(fresh);
                     state.runner = Some(Arc::clone(&fresh));
                     fresh
@@ -3789,7 +4089,7 @@ impl AppRuntime {
 
     /// Build the JSON snapshot of the current state (runtime must exist).
     pub(crate) async fn snapshot(&self) -> Result<WorkspaceSnapshot, String> {
-        let (runtime, session, mode, busy, running_session_id) = {
+        let (runtime, session, mode, busy, running_session_id, agent) = {
             let state = self.inner.lock().await;
             let runtime = match &state.runtime {
                 Some(runtime) => Arc::clone(runtime),
@@ -3801,8 +4101,16 @@ impl AppRuntime {
                 state.mode,
                 state.busy,
                 state.running_session_id,
+                state.agent.clone(),
             )
         };
+        // T65: report the effective model/effort/variants of the selected agent
+        // (custom primary override, else the chat model) plus the selectable
+        // custom primary agents and the current agent id.
+        let agent = normalize_agent(&runtime, &agent);
+        let (model, reasoning_effort, variants) = effective_model_view(&runtime, &agent);
+        let mut warnings = mcp_warnings(&runtime);
+        warnings.extend(custom_agent_model_warnings(&runtime));
         let sessions = workspace_sessions(&runtime)?;
         let messages = match &session {
             Some(session) => runtime
@@ -3818,17 +4126,19 @@ impl AppRuntime {
         };
         Ok(WorkspaceSnapshot {
             workspace_path: runtime.workspace_key.clone(),
-            model_id: runtime.model.id.clone(),
+            model_id: model.id.clone(),
             mode,
-            reasoning_effort: runtime.reasoning_effort,
-            reasoning_variants: reasoning_variants(&runtime.model),
+            agent,
+            agents: primary_agent_options(&runtime),
+            reasoning_effort,
+            reasoning_variants: variants,
             busy,
             running_session_id,
             session: session.as_ref().map(SessionDto::from),
             sessions,
             messages: messages.iter().map(MessageDto::from).collect(),
             models: models(&runtime),
-            warnings: mcp_warnings(&runtime),
+            warnings,
         })
     }
 
@@ -3890,6 +4200,7 @@ impl AppRuntime {
             let old_bridge = state.bridge.replace(new_bridge);
             state.session = None;
             state.runner = None;
+            state.agent = DEFAULT_AGENT_ID.to_owned();
             state.running_session_id = None;
             state.running_runner = None;
             state.turn_task = None;

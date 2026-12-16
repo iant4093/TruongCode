@@ -310,6 +310,7 @@ fn invalid_or_unsupported_definitions_are_skipped_with_notices_and_other_agents_
         &dir.join("general.md"),
         &agent_md("Shadow", "Shadow prompt."),
     );
+    fixture.write(&dir.join("build.md"), &agent_md("Shadow", "Shadow prompt."));
     // Name too long (33 chars).
     fixture.write(
         &dir.join(format!("{}.md", "a".repeat(33))),
@@ -322,11 +323,6 @@ fn invalid_or_unsupported_definitions_are_skipped_with_notices_and_other_agents_
     fixture.write(
         &dir.join("empty.md"),
         "---\ndescription: Empty body\n---\n\n",
-    );
-    // Primary mode is not supported yet.
-    fixture.write(
-        &dir.join("primary.md"),
-        "---\ndescription: Primary\ntools: read\nmode: primary\n---\nPrimary prompt.\n",
     );
     // Unknown mode.
     fixture.write(
@@ -386,11 +382,11 @@ fn invalid_or_unsupported_definitions_are_skipped_with_notices_and_other_agents_
     for expected in [
         "invalid agent name `BadName`",
         "reserved for the built-in subagent",
+        "reserved for the built-in Build agent",
         "at most 32 characters",
         "unterminated frontmatter",
         "expected `key: value`",
         "missing prompt body",
-        "mode `primary` custom agents are not supported yet",
         "invalid mode `secondary`",
         "`hidden: true` disables",
         "`disable: true` disables",
@@ -572,4 +568,100 @@ fn loaded_config_without_agent_dirs_has_empty_custom_agents() {
     assert!(loaded.custom_agents.is_empty());
     assert!(loaded.custom_agent_notices.is_empty());
     assert_eq!(loaded.custom_agent("reviewer"), None);
+}
+
+#[test]
+fn modes_primary_subagent_and_all_select_primary_and_subagent_targets() {
+    let fixture = Fixture::new();
+    let dir = fixture.paths.project_agents_dir.clone();
+    fixture.write(
+        &dir.join("coach.md"),
+        "---\ndescription: Coach\nmode: primary\nmodel: test-model\ntools: read, glob\ntemperature: 0.4\nsteps: 4\n---\nCOACH PROMPT\n",
+    );
+    fixture.write(
+        &dir.join("reviewer.md"),
+        "---\ndescription: Reviewer\nmode: subagent\nmodel: test-cheap\n---\nREVIEWER PROMPT\n",
+    );
+    fixture.write(
+        &dir.join("helper.md"),
+        "---\ndescription: Helper\nmode: all\n---\nHELPER PROMPT\n",
+    );
+    fixture.write(
+        &dir.join("default.md"),
+        "---\ndescription: Default mode\n---\nDEFAULT PROMPT\n",
+    );
+
+    let loaded = fixture.load();
+    assert!(
+        loaded.custom_agent_notices.is_empty(),
+        "{:?}",
+        loaded.custom_agent_notices
+    );
+    assert_eq!(
+        loaded
+            .custom_agents
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["coach", "default", "helper", "reviewer"]
+    );
+    let coach = &loaded.custom_agents["coach"];
+    assert_eq!(coach.mode, CustomAgentMode::Primary);
+    assert_eq!(coach.mode.as_str(), "primary");
+    assert!(coach.mode.is_primary_selectable());
+    assert!(!coach.mode.is_subagent_selectable());
+    assert_eq!(coach.description, "Coach");
+    assert_eq!(coach.body, "COACH PROMPT");
+    assert_eq!(coach.model.as_deref(), Some("test-model"));
+    assert_eq!(
+        coach.tools,
+        CustomAgentToolPolicy::Allow(vec!["read".to_owned(), "glob".to_owned()])
+    );
+    assert_eq!(coach.temperature, Some(0.4));
+    assert_eq!(coach.max_steps_per_turn, Some(4));
+
+    let reviewer = &loaded.custom_agents["reviewer"];
+    assert_eq!(reviewer.mode, CustomAgentMode::Subagent);
+    assert_eq!(reviewer.mode.as_str(), "subagent");
+    assert!(!reviewer.mode.is_primary_selectable());
+    assert!(reviewer.mode.is_subagent_selectable());
+
+    let helper = &loaded.custom_agents["helper"];
+    assert_eq!(helper.mode, CustomAgentMode::All);
+    assert!(helper.mode.is_primary_selectable());
+    assert!(helper.mode.is_subagent_selectable());
+
+    let default = &loaded.custom_agents["default"];
+    assert_eq!(default.mode, CustomAgentMode::All);
+
+    // ConfigLoader exposes the same definitions for the runtime/settings.
+    let config = ConfigLoader::new(fixture.paths.clone())
+        .load()
+        .expect("config load");
+    assert_eq!(config.custom_agents["coach"].mode, CustomAgentMode::Primary);
+}
+
+#[test]
+fn build_agent_name_is_reserved_for_the_built_in_primary() {
+    let fixture = Fixture::new();
+    let dir = fixture.paths.project_agents_dir.clone();
+    fixture.write(&dir.join("build.md"), &agent_md("Shadow", "Shadow prompt."));
+    fixture.write(&dir.join("coach.md"), &agent_md("Coach", "Coach prompt."));
+    let loaded = fixture.load();
+    assert_eq!(
+        loaded
+            .custom_agents
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["coach"]
+    );
+    assert!(
+        loaded
+            .custom_agent_notices
+            .iter()
+            .any(|notice| notice.contains("reserved for the built-in Build agent")),
+        "{:?}",
+        loaded.custom_agent_notices
+    );
 }

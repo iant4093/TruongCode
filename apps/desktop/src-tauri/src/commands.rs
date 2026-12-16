@@ -354,6 +354,17 @@ pub async fn workspace_relative_path(
     state.inner().workspace_relative_path(&path).await
 }
 
+/// T65: select the primary agent for the active chat (`build` or a loaded
+/// custom primary agent). Idle-only; the host persists the per-session
+/// selection and rebuilds the main runner (custom prompt/model/tools).
+#[tauri::command]
+pub async fn set_agent(
+    state: State<'_, Arc<AppRuntime>>,
+    agent_id: String,
+) -> Result<WorkspaceSnapshot, String> {
+    state.inner().set_agent(&agent_id).await
+}
+
 /// Change the reasoning-effort variant for the active model; persists globally
 /// and resolves with the refreshed workspace snapshot.
 #[tauri::command]

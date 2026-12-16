@@ -6,9 +6,11 @@
 // boundary; Queue (T23) parks it for auto-send after the turn; Alt+Enter always
 // does the other one), opencode-style `/` command and `@` workspace-file
 // popups, focus handling driven by `focusSignal`, and the composer-centric
-// toolbar: the per-chat access-mode control (T60: Ask / Accept edits / Accept
-// all — there is no Build/Plan picker), the model trigger (opens the App-owned
-// searchable model picker dialog) and the reasoning-variant dropdown live
+// toolbar: the custom primary agent picker (T65; only shown when custom
+// primary agents exist), the per-chat access-mode control (T60: Ask / Accept
+// edits / Accept all — there is no Build/Plan picker), the model trigger (opens
+// the App-owned searchable model picker dialog) and the reasoning-variant
+// dropdown live
 // inside the card, while the footer shows only the current project switcher
 // plus workspace path like OpenCode's `project ⌄ /path`.
 // Prompt history (T18): ArrowUp on the first line recalls older sent prompts
@@ -37,6 +39,7 @@ import type {
 } from 'react';
 import {
   ArrowUp,
+  Bot,
   Check,
   ChevronDown,
   ChevronsUpDown,
@@ -62,6 +65,7 @@ import {
   readImageAttachment,
   workspaceRelativePath,
   type AgentMode,
+  type AgentOption,
   type ComposerCommand,
   type ComposerSkill,
   type HomeSession,
@@ -92,6 +96,7 @@ import {
   COMPOSER_PLACEHOLDER,
   COMPOSER_QUEUE_PLACEHOLDER,
   COMPOSER_STEER_PLACEHOLDER,
+  MAX_AGENT_ITEMS,
   MAX_COMPOSER_ITEMS,
   MAX_SESSION_ITEMS,
   MAX_SKILL_ITEMS,
@@ -103,10 +108,12 @@ import {
   groupMentionItems,
   isMentionableSkillId,
   mentionEmptyLabel,
+  removeMention,
   stepMentionIndex,
   type MentionGroup,
   type MentionItem,
 } from '../lib/composer';
+import { agentDisplayName, agentModelBadge } from '../lib/agents';
 import {
   ACCESS_MODE_OPTIONS,
   accessModeDescription,
@@ -164,6 +171,12 @@ function ComposerImpl({
   skills,
   sessions,
   mode,
+  agents = [],
+  agent = 'build',
+  onAgent = () => {},
+  agentPending = false,
+  modePending = false,
+  cycleAgentHint = '',
   accessMode,
   onAccessMode,
   modelId,
@@ -284,6 +297,24 @@ function ComposerImpl({
    * thread and archived/hidden/pending-delete threads are never passed.
    */
   sessions: readonly HomeSession[];
+  /**
+   * T65: loaded custom primary agents. Empty hides the composer agent picker
+   * entirely (matching OpenCode with no custom agents); Build is implicit.
+   */
+  agents?: readonly AgentOption[];
+  /** T65: current primary agent id (`build` or a custom primary agent name). */
+  agent?: string;
+  /**
+   * T65: select the current chat's agent. App performs the backend selection
+   * (idle-only) and shows the busy/Explore toast when refused.
+   */
+  onAgent?: (agentId: string) => void;
+  /** T65: true while `set_agent` is in flight (disables the picker). */
+  agentPending?: boolean;
+  /** T65: true while a legacy mode transition is in flight (disables the picker). */
+  modePending?: boolean;
+  /** T65: effective `⌘.` hint for the tooltip ('' when unbound). */
+  cycleAgentHint?: string;
   onCommand: (command: ComposerCommand) => void;
   /** Called when a popup opens so the host can refresh workspace files and skills. */
   onMenuOpen?: () => void;
@@ -352,6 +383,11 @@ function ComposerImpl({
   imagesRef.current = images;
   const [accessOpen, setAccessOpen] = useState(false);
   const accessRef = useRef<HTMLDivElement>(null);
+  // T65: custom primary agent picker (shown only when `agents` is non-empty).
+  const [agentOpen, setAgentOpen] = useState(false);
+  const agentRef = useRef<HTMLDivElement>(null);
+  const agentTriggerRef = useRef<HTMLButtonElement>(null);
+  const agentMenuId = useId();
   const accessTriggerRef = useRef<HTMLButtonElement>(null);
   const accessMenuId = useId();
   const listId = useId();
@@ -414,6 +450,65 @@ function ComposerImpl({
   useEffect(() => {
     if (locked || mode === 'explore') setAccessOpen(false);
   }, [locked, mode]);
+  // T65: close the agent picker on outside interaction; busy, Explore, locked,
+  // pending or a hidden list also dismiss it (the trigger is disabled then).
+  useEffect(() => {
+    if (!agentOpen) return;
+    const dismiss = (event: Event) => {
+      if (event.target instanceof Node && agentRef.current?.contains(event.target)) return;
+      setAgentOpen(false);
+    };
+    document.addEventListener('pointerdown', dismiss, true);
+    return () => document.removeEventListener('pointerdown', dismiss, true);
+  }, [agentOpen]);
+  const agentPickerDisabled =
+    locked ||
+    busy ||
+    cancelling ||
+    mode === 'explore' ||
+    modelBusy ||
+    agentPending ||
+    modePending ||
+    modelPickerOpen ||
+    agents.length === 0;
+  useEffect(() => {
+    if (agentPickerDisabled) setAgentOpen(false);
+  }, [agentPickerDisabled]);
+  const agentOptions = useMemo(
+    () => [
+      {
+        id: 'build',
+        label: 'Build',
+        description: 'Default agentic agent — full toolset and access modes',
+        badge: 'Default',
+      },
+      ...agents.map((option) => ({
+        id: option.name,
+        label: option.name,
+        description: option.description,
+        badge: agentModelBadge(option, models),
+      })),
+    ],
+    [agents, models],
+  );
+  const agentLabel = agentDisplayName(agent);
+  const agentDisabledTitle =
+    busy || cancelling
+      ? 'Finish the running turn before switching agents.'
+      : mode === 'explore'
+        ? 'Explore sessions run read-only'
+        : locked
+          ? 'The workspace is busy'
+          : agentPending
+            ? 'Switching agent…'
+            : modelBusy
+              ? 'Wait for the model switch to finish'
+              : modePending
+                ? 'Switching mode…'
+                : undefined;
+  const agentTitle =
+    agentDisabledTitle ??
+    `${agentLabel} agent${cycleAgentHint ? ` · Switch agent (${cycleAgentHint})` : ' · Switch agent'}`;
 
   // Opening the App-owned model picker (mod+k / mod+' / `/model` / palette /
   // composer button) owns the screen, so close the slash/@ popup and the "+"
@@ -423,6 +518,7 @@ function ComposerImpl({
     setDismissed(true);
     setPlusOpen(false);
     setAccessOpen(false);
+    setAgentOpen(false);
   }, [modelPickerOpen]);
 
   const trigger = useMemo(() => {
@@ -436,6 +532,13 @@ function ComposerImpl({
   const mentionSkills = useMemo(
     () => skills.filter((skill) => isMentionableSkillId(skill.id)),
     [skills],
+  );
+  // T65: custom primary agents offered in the `@` popup Agents group. Only
+  // custom primaries are listed (Build is implicit); selecting one sets the
+  // chat's agent instead of inserting a token.
+  const mentionAgents = useMemo(
+    () => agents.filter((option) => option.name.length > 0),
+    [agents],
   );
   // T44: only top-level sessions with a valid UUID can be one `@session:` token.
   // Archived/hidden/pending-delete/active filtering is done by App.
@@ -455,20 +558,30 @@ function ComposerImpl({
         command,
       }));
     }
-    // `@` mentions: matching Skills first (T33), then Sessions (T44), then
-    // workspace Files.
-    return buildMentionItems(files, mentionSkills, mentionSessions, trigger.query, {
-      skills: MAX_SKILL_ITEMS,
-      sessions: MAX_SESSION_ITEMS,
-      files: MAX_COMPOSER_ITEMS,
-    });
-  }, [trigger, commands, files, mentionSkills, mentionSessions]);
+    // `@` mentions: matching Skills first (T33), then custom primary Agents
+    // (T65), then Sessions (T44), then workspace Files.
+    return buildMentionItems(
+      files,
+      mentionSkills,
+      mentionSessions,
+      trigger.query,
+      {
+        skills: MAX_SKILL_ITEMS,
+        agents: MAX_AGENT_ITEMS,
+        sessions: MAX_SESSION_ITEMS,
+        files: MAX_COMPOSER_ITEMS,
+      },
+      mentionAgents,
+    );
+  }, [trigger, commands, files, mentionSkills, mentionAgents, mentionSessions]);
 
-  // Sections are rendered whenever the popup can offer skills or sessions, so
-  // the `@` popup reads "Skills" / "Sessions" / "Files"; a workspace with
-  // neither keeps the original flat file list (and "Workspace files" label).
+  // Sections are rendered whenever the popup can offer skills, agents or
+  // sessions, so the `@` popup reads "Skills" / "Agents" / "Sessions" /
+  // "Files"; a workspace with none keeps the original flat file list (and
+  // "Workspace files" label).
   const showMentionSections =
-    trigger?.kind === 'mention' && (mentionSkills.length > 0 || mentionSessions.length > 0);
+    trigger?.kind === 'mention' &&
+    (mentionSkills.length > 0 || mentionAgents.length > 0 || mentionSessions.length > 0);
   const mentionGroups = useMemo<MentionGroup[]>(() => {
     if (trigger?.kind !== 'mention' || !showMentionSections) return [];
     return groupMentionItems(items.filter((item): item is MentionItem => item.kind !== 'command'));
@@ -483,6 +596,8 @@ function ComposerImpl({
         ? `c:${item.command.name}`
         : item.kind === 'skill'
         ? `k:${item.skill.id}`
+        : item.kind === 'agent'
+          ? `a:${item.agent.name}`
         : item.kind === 'session'
           ? `s:${item.session.id}`
           : `f:${item.path}`,
@@ -624,6 +739,24 @@ function ComposerImpl({
       queueMicrotask(() => {
         const textarea = textareaRef.current;
         if (textarea && !textarea.disabled) textarea.focus();
+      });
+      return;
+    }
+    // T65: an Agents row selects the chat's primary agent — it never inserts a
+    // prompt token. Remove the typed `@query` so no stray text stays in the draft.
+    if (item.kind === 'agent') {
+      const removed = removeMention(value, trigger);
+      pendingCaret.current = removed.caret;
+      setDismissed(true);
+      setCaret(removed.caret);
+      if (removed.value !== value) onChange(removed.value);
+      onAgent(item.agent.name);
+      queueMicrotask(() => {
+        const textarea = textareaRef.current;
+        if (!textarea || textarea.disabled) return;
+        textarea.focus();
+        const position = Math.min(removed.caret, textarea.value.length);
+        textarea.setSelectionRange(position, position);
       });
       return;
     }
@@ -934,6 +1067,93 @@ function ComposerImpl({
     }
   }
 
+  // --- T65: custom primary agent picker (role=menu / menuitemradio) --------
+  function closeAgent(restoreFocus = true) {
+    setAgentOpen(false);
+    if (restoreFocus) requestAnimationFrame(() => agentTriggerRef.current?.focus());
+  }
+
+  function focusAgentOption(delta: number) {
+    const options = Array.from(
+      agentRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? [],
+    );
+    if (options.length === 0) return;
+    const current = options.indexOf(document.activeElement as HTMLButtonElement);
+    let next: number;
+    if (Math.abs(delta) >= 999) {
+      // Home (negative) / End (positive) jump to the edges without wrapping.
+      next = delta > 0 ? options.length - 1 : 0;
+    } else if (current < 0) {
+      next = delta > 0 ? 0 : options.length - 1;
+    } else {
+      next = (current + delta + options.length) % options.length;
+    }
+    options[next]?.focus();
+  }
+
+  function openAgentMenu(focus: 'first' | 'last' = 'first') {
+    if (agentPickerDisabled) return;
+    setDismissed(true);
+    setPlusOpen(false);
+    setAgentOpen(true);
+    requestAnimationFrame(() => {
+      // Open with focus on the currently selected option, not always the first.
+      const options = Array.from(
+        agentRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? [],
+      );
+      const selected = options.find((option) => option.getAttribute('aria-checked') === 'true');
+      if (selected) selected.focus();
+      else focusAgentOption(focus === 'first' ? 1 : -1);
+    });
+  }
+
+  function chooseAgent(next: string) {
+    setAgentOpen(false);
+    if (next !== agent) onAgent(next);
+    requestAnimationFrame(() => agentTriggerRef.current?.focus());
+  }
+
+  function handleAgentTriggerKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      openAgentMenu(event.key === 'ArrowDown' ? 'first' : 'last');
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeAgent(true);
+    }
+  }
+
+  function handleAgentMenuKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeAgent(true);
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      focusAgentOption(1);
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      focusAgentOption(-1);
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      focusAgentOption(-999);
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      focusAgentOption(999);
+    } else if (event.key === 'Enter' || event.key === ' ') {
+      // Explicit activation mirrors native buttons and works with any
+      // assistive tech; the focused menuitemradio is chosen.
+      const active = document.activeElement;
+      if (active instanceof HTMLButtonElement && active.getAttribute('role') === 'menuitemradio') {
+        event.preventDefault();
+        active.click();
+      }
+    } else if (event.key === 'Tab') {
+      setAgentOpen(false);
+    }
+  }
+
   function handleKeydown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (popupOpen && (items.length > 0 || event.key === 'Escape')) {
       if (items.length === 0) {
@@ -1127,6 +1347,31 @@ function ComposerImpl({
         </div>
       );
     }
+    if (item.kind === 'agent') {
+      const modeBadge = item.agent.mode === 'primary' ? 'Primary' : 'All';
+      return (
+        <div
+          key={`agent:${item.agent.name}:${index}`}
+          id={optionId}
+          role="option"
+          aria-selected={selected}
+          data-mention-kind="agent"
+          data-agent-id={item.agent.name}
+          className={`composer-popup-row composer-popup-agent${selected ? ' is-active' : ''}`}
+          onMouseMove={() => setActiveIndex(index)}
+          onClick={() => selectItem(index)}
+          title={`${item.agent.name} — ${item.agent.description} · selects this agent for the chat (no @token inserted)`}
+        >
+          <Bot size={13} className="composer-popup-icon" aria-hidden="true" />
+          <span className="composer-popup-name">{item.agent.name}</span>
+          <span className="composer-popup-badge">{modeBadge}</span>
+          {item.agent.description && (
+            <span className="composer-popup-description">{item.agent.description}</span>
+          )}
+          <span className="composer-popup-hint">{agentModelBadge(item.agent, models)}</span>
+        </div>
+      );
+    }
     if (item.kind === 'session') {
       const title = homeSessionTitle(item.session);
       const meta = sessionMentionMeta(item.session);
@@ -1188,14 +1433,16 @@ function ComposerImpl({
             trigger?.kind === 'slash'
               ? 'Slash commands'
               : showMentionSections
-                ? 'Mention skills, sessions and files'
+                ? mentionAgents.length > 0
+                  ? 'Mention skills, agents, sessions and files'
+                  : 'Mention skills, sessions and files'
                 : 'Workspace files'
           }
           onMouseDown={(event) => event.preventDefault()}
         >
           {mentionEmpty ? (
             <div className="composer-popup-empty" role="presentation">
-              {mentionEmptyLabel(mentionSkills, mentionSessions)}
+              {mentionEmptyLabel(mentionSkills, mentionSessions, mentionAgents)}
             </div>
           ) : showMentionSections ? (
             mentionGroups.map((group) => (
@@ -1458,6 +1705,65 @@ function ComposerImpl({
                 <Plus size={16} strokeWidth={1.8} aria-hidden="true" />
               )}
             </button>
+            {agents.length > 0 && (
+              <div className={`composer-agent${agent === 'build' ? '' : ' is-custom'}`} ref={agentRef}>
+                <button
+                  ref={agentTriggerRef}
+                  type="button"
+                  className="composer-agent-trigger"
+                  aria-haspopup="menu"
+                  aria-expanded={agentOpen}
+                  aria-controls={agentOpen ? agentMenuId : undefined}
+                  aria-label={`Agent: ${agentLabel}`}
+                  aria-keyshortcuts={ariaShortcuts?.cycleAgent}
+                  title={agentTitle}
+                  data-testid="composer-agent-trigger"
+                  data-agent={agent}
+                  disabled={agentPickerDisabled}
+                  onClick={() => {
+                    if (agentOpen) closeAgent(false);
+                    else openAgentMenu('first');
+                  }}
+                  onKeyDown={handleAgentTriggerKeyDown}
+                >
+                  <Bot size={13} strokeWidth={1.9} aria-hidden="true" />
+                  <span className="composer-agent-label">{agentLabel}</span>
+                  <ChevronDown size={12} aria-hidden="true" />
+                </button>
+                {agentOpen && (
+                  <div
+                    id={agentMenuId}
+                    className="composer-agent-menu"
+                    role="menu"
+                    aria-label="Agent"
+                    onKeyDown={handleAgentMenuKeyDown}
+                  >
+                    {agentOptions.map((option) => {
+                      const selected = agent === option.id;
+                      return (
+                        <button
+                          key={option.id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={selected}
+                          data-agent-option={option.id}
+                          className={`composer-agent-option${selected ? ' is-active' : ''}`}
+                          onClick={() => chooseAgent(option.id)}
+                          title={`${option.label} — ${option.description}`}
+                        >
+                          <span className="composer-agent-option-top">
+                            <span className="composer-agent-option-label">{option.label}</span>
+                            <span className="composer-agent-option-badge">{option.badge}</span>
+                            {selected && <Check size={13} aria-hidden="true" />}
+                          </span>
+                          <span className="composer-agent-option-desc">{option.description}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
             {mode === 'explore' && (
               <span
                 className="composer-readonly-note"

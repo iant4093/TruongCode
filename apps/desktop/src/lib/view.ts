@@ -52,6 +52,10 @@ export interface ShortcutHints {
   focusComposer: string;
   /** mod+shift+d — cycle the active model's reasoning variant. */
   cycleVariant: string;
+  /** mod+. — cycle to the next primary agent (Build ↔ custom primaries; no-op when none). */
+  cycleAgent: string;
+  /** mod+shift+. — cycle to the previous primary agent (no-op when none). */
+  reverseCycleAgent: string;
   /** alt+up — previous top-level session in this workspace. */
   previousSession: string;
   /** alt+down — next top-level session in this workspace. */
@@ -110,6 +114,8 @@ export function shortcutHints(isMac: boolean, overrides: KeymapOverrides = {}): 
     modelPicker: label('pickModel'),
     focusComposer: label('focusComposer'),
     cycleVariant: label('cycleVariant'),
+    cycleAgent: label('cycleAgent'),
+    reverseCycleAgent: label('reverseCycleAgent'),
     previousSession: label('previousSession'),
     nextSession: label('nextSession'),
     previousUnseen: label('previousUnseen'),

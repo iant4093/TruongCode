@@ -297,14 +297,15 @@ pub struct SettingsOverview {
     /// falls back to the chat model when the configured model is unavailable.
     /// It never affects the main chat model, Explore, compaction or titling.
     pub general_model: Option<String>,
-    /// Loaded custom subagent definitions (T52), sorted by name, read from the
-    /// global `agents/` dir and the workspace `.opencode/agents/` dir (project
-    /// overrides global). Read-only: the desktop only lists them; definitions
-    /// are authored as Markdown files. No file contents beyond the one-line
-    /// description and the compact tool summary are exposed.
+    /// Loaded custom agent definitions (T52/T65: primary, subagent and all
+    /// modes), sorted by name, read from the global `agents/` dir and the
+    /// workspace `.opencode/agents/` dir (project overrides global). Read-only:
+    /// the desktop only lists them; definitions are authored as Markdown files.
+    /// No file contents beyond the one-line description and the compact tool
+    /// summary are exposed.
     pub custom_agents: Vec<CustomAgentSettingDto>,
-    /// Non-fatal custom-agent loader notices (skipped invalid/primary/hidden/
-    /// disabled definitions and ignored OpenCode fields); secret-free.
+    /// Non-fatal custom-agent loader notices (skipped invalid/hidden/disabled
+    /// definitions and ignored OpenCode fields); secret-free.
     pub custom_agent_notices: Vec<String>,
     /// The nine canonical permission actions in fixed order.
     pub permissions: Vec<PermissionSettingDto>,
@@ -312,9 +313,15 @@ pub struct SettingsOverview {
     pub mcp_servers: Vec<McpServerSettingDto>,
 }
 
-/// One loaded custom subagent definition for the Settings → Models list (T52).
+/// Default primary agent id: the built-in agentic **Build** agent (T65).
+pub fn default_agent_id() -> String {
+    "build".to_owned()
+}
+
+/// One loaded custom agent definition for the Settings → Models list (T52)
+/// and for the composer's custom-primary picker (T65).
 ///
-/// The read-only list shows the name, one-line description, layer scope,
+/// The read-only list shows the name, one-line description, layer scope, mode,
 /// configured model override (or Automatic when `None`) and a compact tool
 /// policy summary. The full system prompt body is never sent to the webview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,6 +332,9 @@ pub struct CustomAgentSettingDto {
     pub description: String,
     /// `global` or `project`.
     pub scope: String,
+    /// OpenCode mode: `primary` (main chat only), `subagent` (`subagent` tool
+    /// only) or `all` (both).
+    pub mode: String,
     /// Configured `model` override, or `None` for **Automatic** (the chat model).
     pub model: Option<String>,
     /// Compact tool policy summary (for example `Only: read, glob, grep`).
@@ -473,6 +483,17 @@ pub struct WorkspaceSnapshot {
     pub model_id: String,
     /// Effective mode for the active session or the next created session.
     pub mode: AgentMode,
+    /// T65: selected primary agent for the active session (or the pending
+    /// selection for the next created session): `"build"` for the default
+    /// agentic Build agent, otherwise the custom primary agent's name.
+    #[serde(default = "default_agent_id")]
+    pub agent: String,
+    /// T65: loaded custom **primary** agents (`mode: primary` or `all`),
+    /// sorted by name. Empty when there are no custom primaries — the composer
+    /// agent picker and `⌘.` cycle are hidden/no-ops in that case. Build is
+    /// implicit and never listed here.
+    #[serde(default)]
+    pub agents: Vec<CustomAgentSettingDto>,
     /// Current reasoning-effort selection for the active model (T6.1):
     /// `None` is the `Default` variant (no explicit effort sent to providers).
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -508,10 +529,17 @@ pub struct SessionDetail {
     pub session: SessionDto,
     /// Stored messages in display order (empty for a brand-new session).
     pub messages: Vec<MessageDto>,
-    /// Effective model the next turn will use in this session.
+    /// Effective model the next turn will use in this session. When the
+    /// selected custom primary agent has a `model` override this reports the
+    /// override's resolved catalog model (the session's own `model_id` in the
+    /// database is untouched; switching back to Build restores it).
     pub model_id: String,
     /// Effective mode the next turn will use in this session.
     pub mode: AgentMode,
+    /// T65: selected primary agent for this session: `"build"` by default,
+    /// otherwise the persisted custom primary agent's name.
+    #[serde(default = "default_agent_id")]
+    pub agent: String,
     /// Current reasoning-effort variant for the effective model (T6.1);
     /// `None` is the Default variant. Lets the composer update its variant
     /// control when `load_session`/`new_session` switch models.
@@ -861,6 +889,8 @@ mod tests {
             workspace_path: "/work/demo".to_owned(),
             model_id: "claude-sonnet-4-5".to_owned(),
             mode: AgentMode::Plan,
+            agent: "build".to_owned(),
+            agents: Vec::new(),
             reasoning_effort: Some(ReasoningEffort::High),
             reasoning_variants: variants.clone(),
             busy: false,
@@ -876,6 +906,8 @@ mod tests {
             "workspace_path",
             "model_id",
             "mode",
+            "agent",
+            "agents",
             "reasoning_effort",
             "reasoning_variants",
             "busy",

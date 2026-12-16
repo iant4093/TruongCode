@@ -35,7 +35,8 @@ use opencode_core::permission::{
 };
 use opencode_core::snapshot::SnapshotManager;
 use opencode_integrations::config::{
-    load_auth_file, ConfigPaths, ConfigScope, CustomAgentToolPolicy, BUNDLED_SYSTEM_PROMPT,
+    load_auth_file, ConfigPaths, ConfigScope, CustomAgentMode, CustomAgentToolPolicy,
+    BUNDLED_SYSTEM_PROMPT,
 };
 use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
 use opencode_storage::snapshots::GitSnapshotManager;
@@ -2764,5 +2765,388 @@ async fn runtime_custom_agent_models_fall_back_to_automatic_on_unknown_model_and
         runtime.general_model.id, TEST_MODEL,
         "general stays Automatic without [agents.general]"
     );
+    runtime.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 17. Runtime wiring: custom primary agents (T65)
+// ---------------------------------------------------------------------------
+
+fn tool_names(runner: &opencode_core::agent::AgentRunner) -> Vec<String> {
+    let mut names: Vec<String> = runner
+        .config()
+        .tools
+        .iter()
+        .map(|tool| tool.name().to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_custom_primary_runner_uses_prompt_tools_model_temperature_and_steps() {
+    let env = TestEnv::new();
+    env.write_models_with_general_provider("http://127.0.0.1:9", "http://127.0.0.1:8");
+    let paths = ConfigPaths::from_roots(&env.config_home, &env.data_home, &env.workspace)
+        .with_model_catalog(&env.models_path);
+    paths
+        .auth_store()
+        .save_api_key("anthropic", TEST_API_KEY)
+        .expect("seed temp anthropic auth");
+    paths
+        .auth_store()
+        .save_api_key("generalprov", "general-test-key")
+        .expect("seed temp general provider auth");
+    std::fs::write(
+        &env.config_path,
+        format!(
+            "default_model = \"{TEST_MODEL}\"\n\n\
+             [agents.explore]\n\
+             model = \"{CHEAP_MODEL}\"\n\n\
+             [agents.general]\n\
+             model = \"general-model\"\n"
+        ),
+    )
+    .expect("write project config");
+    // Layered AGENTS.md instructions must stay LAST in the custom primary
+    // prompt; a project skill listing must stay in the composition before it.
+    std::fs::write(
+        env.workspace.join("AGENTS.md"),
+        "PROJECT_AGENTS_MARKER_LAST\n",
+    )
+    .expect("write AGENTS.md");
+    let skill_dir = env
+        .workspace
+        .join(".opencode")
+        .join("skills")
+        .join("review");
+    std::fs::create_dir_all(&skill_dir).expect("create skill dir");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: Review helper\ndescription: Reviews diffs\n---\nSkill body.\n",
+    )
+    .expect("write SKILL.md");
+
+    let project_agents = env.workspace.join(".opencode").join("agents");
+    write_agent_file(
+        &project_agents,
+        "coach.md",
+        "---\ndescription: Coach\nmode: primary\nmodel: general-model\ntools: read, glob, subagent\ntemperature: 0.4\nsteps: 4\n---\nCOACH PROMPT BODY\n",
+    );
+    write_agent_file(
+        &project_agents,
+        "readonly.md",
+        "---\ndescription: Read only\nmode: primary\ntools: read, glob\n---\nREADONLY PROMPT BODY\n",
+    );
+    write_agent_file(
+        &project_agents,
+        "helper.md",
+        "---\ndescription: Helper\nmode: all\n---\nHELPER PROMPT BODY\n",
+    );
+    write_agent_file(
+        &project_agents,
+        "reviewer.md",
+        "---\ndescription: Reviewer\nmode: subagent\n---\nREVIEWER PROMPT BODY\n",
+    );
+    write_agent_file(
+        &project_agents,
+        "deny.md",
+        "---\ndescription: Deny tools\nmode: primary\ntools:\n  write: false\n  bash: false\n  subagent: false\n---\nDENY PROMPT BODY\n",
+    );
+
+    let runtime = Runtime::build(
+        RuntimeOptions::new(env.workspace.clone())
+            .with_paths(paths.clone())
+            .with_state_root(env.state_home.clone()),
+    )
+    .await
+    .expect("build runtime with custom primary agents");
+    assert!(runtime.loaded.custom_agent_notices.is_empty());
+
+    // Selectable primary agents: `primary` + `all`, never `subagent`-only. The
+    // subagent tool target list is the complement.
+    let primaries: Vec<&str> = runtime
+        .primary_agents()
+        .iter()
+        .map(|custom| custom.definition.name.as_str())
+        .collect();
+    assert_eq!(primaries, ["coach", "deny", "helper", "readonly"]);
+    assert!(runtime.custom_primary_agent("coach").is_some());
+    assert!(runtime.custom_primary_agent("helper").is_some());
+    assert!(
+        runtime.custom_primary_agent("reviewer").is_none(),
+        "subagent-only definitions are not selectable as main chat agents"
+    );
+    assert_eq!(
+        runtime
+            .custom_primary_agent("coach")
+            .map(|c| c.definition.mode),
+        Some(CustomAgentMode::Primary)
+    );
+    assert_eq!(
+        runtime
+            .custom_primary_agent("helper")
+            .map(|c| c.definition.mode),
+        Some(CustomAgentMode::All)
+    );
+    assert_eq!(
+        runtime.effective_model_for_agent("coach").id,
+        "general-model"
+    );
+    assert_eq!(runtime.effective_model_for_agent("build").id, TEST_MODEL);
+    assert_eq!(runtime.effective_model_for_agent("unknown").id, TEST_MODEL);
+    assert_eq!(
+        runtime.model.id, TEST_MODEL,
+        "custom primary definitions never change the Build chat model"
+    );
+
+    let session = runtime.create_session().expect("create session");
+    let coach = runtime
+        .custom_primary_agent("coach")
+        .expect("coach resolved")
+        .clone();
+    let runner = runtime.runner_for_agent(&session, Some("coach"));
+    let config = runner.config();
+    assert_eq!(
+        config.model.id, "general-model",
+        "model override is effective"
+    );
+    assert!(
+        Arc::ptr_eq(&config.provider, &coach.provider),
+        "the override's dedicated authenticated provider is used"
+    );
+    assert!(!Arc::ptr_eq(&config.provider, &runtime.provider));
+    assert_eq!(config.temperature, Some(0.4));
+    assert_eq!(config.max_steps_per_turn, 4);
+    assert_eq!(config.mode, AgentMode::Build);
+    let names = tool_names(&runner);
+    for expected in ["subagent", "read", "glob"] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "coach keeps `{expected}`: {names:?}"
+        );
+    }
+    for excluded in [
+        "write",
+        "edit",
+        "apply_patch",
+        "bash",
+        "webfetch",
+        "todowrite",
+        "skill",
+    ] {
+        assert!(
+            !names.iter().any(|name| name == excluded),
+            "coach allowlist excludes `{excluded}` (skills filter like built-ins): {names:?}"
+        );
+    }
+    // Prompt composition: model-optimized base → skills → custom body → AGENTS last.
+    let prompt = &config.system_prompt;
+    assert!(prompt.contains("COACH PROMPT BODY"), "custom body present");
+    assert!(
+        prompt.contains("PROJECT_AGENTS_MARKER_LAST"),
+        "AGENTS present"
+    );
+    assert!(
+        prompt.ends_with("PROJECT_AGENTS_MARKER_LAST"),
+        "AGENTS stays last: {prompt:?}"
+    );
+    let base_line = runtime
+        .loaded
+        .system_prompt
+        .content
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .expect("base prompt line");
+    let base_at = prompt.find(base_line).expect("base prompt present");
+    let skills_at = prompt
+        .find("Available skills")
+        .expect("skills listing present");
+    let body_at = prompt.find("COACH PROMPT BODY").expect("body present");
+    let agents_at = prompt
+        .find("PROJECT_AGENTS_MARKER_LAST")
+        .expect("AGENTS present");
+    assert!(
+        base_at < skills_at && skills_at < body_at && body_at < agents_at,
+        "prompt order base < skills < custom body < AGENTS (base {base_at}, skills {skills_at}, body {body_at}, agents {agents_at})"
+    );
+    // Explore/General/custom-subagent wiring is untouched; primary-only
+    // definitions are excluded from the subagent tool enum (`subagent` + `all` only).
+    assert_eq!(
+        config.subagent.as_ref().expect("explore").model.id,
+        CHEAP_MODEL
+    );
+    assert_eq!(
+        config.general_subagent.as_ref().expect("general").model.id,
+        "general-model"
+    );
+    let subagents: Vec<&str> = config
+        .custom_subagents
+        .iter()
+        .map(|custom| custom.name.as_str())
+        .collect();
+    assert_eq!(subagents, ["helper", "reviewer"]);
+
+    // Read-only primary: no subagent tool, allowlisted main tools only, default
+    // steps/temperature, while Explore/General/subagent wiring stays configured.
+    let readonly = runtime.runner_for_agent(&session, Some("readonly"));
+    let readonly_config = readonly.config();
+    assert_eq!(readonly_config.model.id, TEST_MODEL);
+    assert!(Arc::ptr_eq(&readonly_config.provider, &runtime.provider));
+    assert_eq!(readonly_config.temperature, None);
+    assert_eq!(
+        readonly_config.max_steps_per_turn,
+        runtime.loaded.config.max_steps_per_turn
+    );
+    assert_eq!(tool_names(&readonly), ["glob", "read"]);
+    assert!(readonly_config.subagent.is_some());
+    assert!(readonly_config.general_subagent.is_some());
+    assert_eq!(
+        readonly_config.custom_subagents.len(),
+        2,
+        "subagent wiring still exists even when the main toolset hides the tool"
+    );
+    assert!(readonly_config
+        .system_prompt
+        .contains("READONLY PROMPT BODY"));
+    assert!(readonly_config
+        .system_prompt
+        .ends_with("PROJECT_AGENTS_MARKER_LAST"));
+
+    // `all` primary: Automatic model keeps the full main toolset incl. the
+    // skill loader (skills loaded) and the subagent tool.
+    let helper = runtime.runner_for_agent(&session, Some("helper"));
+    assert_eq!(helper.config().model.id, TEST_MODEL);
+    assert!(Arc::ptr_eq(&helper.config().provider, &runtime.provider));
+    assert!(helper.config().system_prompt.contains("HELPER PROMPT BODY"));
+    let helper_tools = tool_names(&helper);
+    for expected in [
+        "subagent",
+        "read",
+        "write",
+        "edit",
+        "bash",
+        "todowrite",
+        "skill",
+    ] {
+        assert!(
+            helper_tools.iter().any(|name| name == expected),
+            "helper keeps `{expected}` (incl. skills and subagent): {helper_tools:?}"
+        );
+    }
+
+    // Deny-map primary: removes the named tools AND the subagent tool; every
+    // other live main tool (including the skill loader) stays advertised and
+    // the child wiring for Explore/General/custom subagents stays configured.
+    let deny = runtime.runner_for_agent(&session, Some("deny"));
+    let deny_tools = tool_names(&deny);
+    for excluded in ["write", "bash", "subagent"] {
+        assert!(
+            !deny_tools.iter().any(|name| name == excluded),
+            "deny map removes `{excluded}`: {deny_tools:?}"
+        );
+    }
+    for expected in ["read", "edit", "glob", "grep", "skill"] {
+        assert!(
+            deny_tools.iter().any(|name| name == expected),
+            "deny map keeps `{expected}`: {deny_tools:?}"
+        );
+    }
+    assert!(deny.config().subagent.is_some());
+    assert!(deny.config().general_subagent.is_some());
+    assert_eq!(deny.config().custom_subagents.len(), 2);
+    assert!(deny.config().system_prompt.contains("DENY PROMPT BODY"));
+    assert!(deny
+        .config()
+        .system_prompt
+        .ends_with("PROJECT_AGENTS_MARKER_LAST"));
+
+    // Build (`runner_for` / None / a subagent-only id) is unchanged.
+    let build = runtime.runner_for(&session);
+    assert_eq!(build.config().model.id, TEST_MODEL);
+    assert_eq!(build.config().system_prompt, runtime.system_prompt);
+    assert_eq!(build.config().temperature, None);
+    assert!(Arc::ptr_eq(&build.config().provider, &runtime.provider));
+    let as_build = runtime.runner_for_agent(&session, Some("reviewer"));
+    assert_eq!(as_build.config().system_prompt, runtime.system_prompt);
+    assert_eq!(as_build.config().model.id, TEST_MODEL);
+    assert_eq!(
+        as_build.config().custom_subagents.len(),
+        2,
+        "Build advertises only subagent/all definitions"
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_custom_primary_model_override_falls_back_to_automatic_and_stays_selectable() {
+    let env = TestEnv::new();
+    env.write_models_with_general_provider("http://127.0.0.1:9", "http://127.0.0.1:8");
+    let paths = ConfigPaths::from_roots(&env.config_home, &env.data_home, &env.workspace)
+        .with_model_catalog(&env.models_path);
+    // Only the Anthropic key exists: `generalprov` is keyless.
+    paths
+        .auth_store()
+        .save_api_key("anthropic", TEST_API_KEY)
+        .expect("seed temp anthropic auth");
+    std::fs::write(
+        &env.config_path,
+        format!("default_model = \"{TEST_MODEL}\"\n"),
+    )
+    .expect("write project config");
+    let project_agents = env.workspace.join(".opencode").join("agents");
+    write_agent_file(
+        &project_agents,
+        "fallback.md",
+        "---\ndescription: Fallback\nmode: primary\nmodel: removed-model\ntools: read\n---\nFALLBACK PROMPT\n",
+    );
+    write_agent_file(
+        &project_agents,
+        "keyless.md",
+        "---\ndescription: Keyless\nmode: primary\nmodel: general-model\n---\nKEYLESS PROMPT\n",
+    );
+    write_agent_file(
+        &project_agents,
+        "auto.md",
+        "---\ndescription: Auto\nmode: primary\n---\nAUTO PROMPT\n",
+    );
+
+    // Unknown model / missing provider key never block startup; primary agents
+    // remain selectable and fall back to Automatic (the chat model/provider).
+    let runtime = Runtime::build(
+        RuntimeOptions::new(env.workspace.clone())
+            .with_paths(paths.clone())
+            .with_state_root(env.state_home.clone()),
+    )
+    .await
+    .expect("bad custom primary models must not block startup");
+    let primaries: Vec<&str> = runtime
+        .primary_agents()
+        .iter()
+        .map(|custom| custom.definition.name.as_str())
+        .collect();
+    assert_eq!(primaries, ["auto", "fallback", "keyless"]);
+    for name in ["fallback", "keyless", "auto"] {
+        let resolved = runtime
+            .custom_primary_agent(name)
+            .unwrap_or_else(|| panic!("`{name}` resolved"));
+        assert_eq!(
+            resolved.model.id, TEST_MODEL,
+            "`{name}` falls back to Automatic"
+        );
+        assert!(
+            Arc::ptr_eq(&resolved.provider, &runtime.provider),
+            "`{name}` falls back to the chat provider"
+        );
+    }
+    let session = runtime.create_session().expect("create session");
+    let fallback = runtime.runner_for_agent(&session, Some("fallback"));
+    assert_eq!(fallback.config().model.id, TEST_MODEL);
+    assert!(fallback.config().system_prompt.contains("FALLBACK PROMPT"));
+    // A read-only allowlist still hides the subagent tool on the fallback runner.
+    assert_eq!(tool_names(&fallback), ["read"]);
+    let keyless = runtime.runner_for_agent(&session, Some("keyless"));
+    assert!(keyless.config().system_prompt.contains("KEYLESS PROMPT"));
+    assert_eq!(keyless.config().model.id, TEST_MODEL);
     runtime.shutdown().await;
 }
