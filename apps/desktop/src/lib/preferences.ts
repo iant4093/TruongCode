@@ -13,12 +13,15 @@
 // field, and a failing storage backend never breaks the app.
 
 import type { ModelDto } from '../contract';
+import { MAX_OPEN_TABS, normalizeActiveTabId, normalizeOpenTabs, type OpenTab } from './tabs';
 
 export type ColorSchemePref = 'dark' | 'light' | 'system';
 export type ReduceMotionPref = 'system' | 'on' | 'off';
 export type ZoomPercent = 90 | 100 | 110 | 120;
 export type UiFontId = 'system' | 'sans' | 'serif';
 export type CodeFontId = 'system' | 'menlo' | 'sfmono' | 'consolas' | 'courier';
+/** T22 interface layout: current sidebar + tabs (default) or OpenCode-style Top tabs. */
+export type InterfaceLayout = 'side' | 'top';
 
 export interface UiPreferences {
   /** Show the compact Build/Plan agent dropdown in the composer (OpenCode default OFF). */
@@ -50,6 +53,14 @@ export interface UiPreferences {
   hiddenModels: string[];
   /** Model ids starred in the searchable model picker (T18); shown as a Favourites section. */
   favouriteModels: string[];
+  /** T22 interface layout: Side tabs (default, sidebar) or Top tabs (no sidebar, top tab bar). */
+  interfaceLayout: InterfaceLayout;
+  /** T22 sidebar visibility in Side tabs (toggled with ⇧⌘B; persists). */
+  sidebarVisible: boolean;
+  /** T22 open session tabs (id + sessionId; duplicates share a sessionId), max 15. */
+  openTabs: OpenTab[];
+  /** T22 active tab id (must reference an open tab, else null). */
+  activeTabId: string | null;
 }
 
 export const PREFS_STORAGE_KEY = 'truongcode.ui.preferences.v1';
@@ -72,7 +83,16 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   soundInterface: false,
   hiddenModels: [],
   favouriteModels: [],
+  interfaceLayout: 'side',
+  sidebarVisible: true,
+  openTabs: [],
+  activeTabId: null,
 };
+
+export const INTERFACE_LAYOUT_OPTIONS: ReadonlyArray<readonly [InterfaceLayout, string]> = [
+  ['side', 'Side tabs'],
+  ['top', 'Top tabs'],
+];
 
 export const ZOOM_OPTIONS: ReadonlyArray<readonly [ZoomPercent, string]> = [
   [90, '90%'],
@@ -165,6 +185,9 @@ export function parsePreferences(raw: unknown): UiPreferences {
   const schemeOk = raw.colorScheme === 'dark' || raw.colorScheme === 'light' || raw.colorScheme === 'system';
   const uiFontOk = UI_FONT_OPTIONS.some(([value]) => value === raw.uiFont);
   const codeFontOk = CODE_FONT_OPTIONS.some(([value]) => value === raw.codeFont);
+  const layoutOk = raw.interfaceLayout === 'side' || raw.interfaceLayout === 'top';
+  const openTabs = normalizeOpenTabs(raw.openTabs).slice(0, MAX_OPEN_TABS);
+  const activeTabId = normalizeActiveTabId(openTabs, raw.activeTabId);
   return {
     showAgent: boolOr(raw.showAgent, DEFAULT_PREFERENCES.showAgent),
     spellcheck: boolOr(raw.spellcheck, DEFAULT_PREFERENCES.spellcheck),
@@ -186,12 +209,21 @@ export function parsePreferences(raw: unknown): UiPreferences {
     soundInterface: boolOr(raw.soundInterface, DEFAULT_PREFERENCES.soundInterface),
     hiddenModels: normalizeModelIds(raw.hiddenModels),
     favouriteModels: normalizeModelIds(raw.favouriteModels),
+    interfaceLayout: layoutOk ? (raw.interfaceLayout as InterfaceLayout) : DEFAULT_PREFERENCES.interfaceLayout,
+    sidebarVisible: boolOr(raw.sidebarVisible, DEFAULT_PREFERENCES.sidebarVisible),
+    openTabs,
+    activeTabId,
   };
 }
 
 /** A fresh copy of the defaults (arrays are never shared with callers). */
 export function defaultPreferences(): UiPreferences {
-  return { ...DEFAULT_PREFERENCES, hiddenModels: [], favouriteModels: [] };
+  return {
+    ...DEFAULT_PREFERENCES,
+    hiddenModels: [],
+    favouriteModels: [],
+    openTabs: [],
+  };
 }
 
 /** Minimal storage surface so tests and non-browser callers can inject one. */

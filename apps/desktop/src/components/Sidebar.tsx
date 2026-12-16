@@ -11,6 +11,7 @@
 import { memo, useMemo } from 'react';
 import {
   ChevronsUpDown,
+  Copy,
   CornerDownRight,
   Folder,
   Home,
@@ -19,9 +20,12 @@ import {
   MoreHorizontal,
   Pin,
   Plus,
+  RotateCcw,
   Search,
+  X,
 } from 'lucide-react';
 import type { SessionDto } from '../contract';
+import type { TabView } from '../lib/tabs';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
 import { layoutSessions, sessionTitle } from '../lib/sessions';
 import {
@@ -60,6 +64,12 @@ function SidebarImpl({
   onOpenProjectMenu,
   sessionMenuId,
   onOpenSessionMenu,
+  tabs,
+  canReopenTab,
+  onSelectTab,
+  onCloseTab,
+  onReopenTab,
+  onDuplicateTab,
 }: {
   view: AppView;
   phase: ShellPhase;
@@ -92,6 +102,13 @@ function SidebarImpl({
   sessionMenuId: string | null;
   /** Open the row action menu (Rename / Fork / Delete) anchored to its ⋯ button. */
   onOpenSessionMenu: (sessionId: string, anchor: HTMLElement) => void;
+  /** T22 open session tabs shown in the sidebar's Open tabs section. */
+  tabs: readonly TabView[];
+  canReopenTab: boolean;
+  onSelectTab: (tabId: string) => void;
+  onCloseTab: (tabId: string) => void;
+  onReopenTab: () => void;
+  onDuplicateTab: () => void;
 }) {
   const rows = useMemo(() => layoutSessions(sessions, pinnedIds), [sessions, pinnedIds]);
   const pending = pendingSessionId !== null || resyncing;
@@ -164,6 +181,75 @@ function SidebarImpl({
             <span className="nav-item-aside">{hints.newSession}</span>
           </button>
         </div>
+
+        {ready && tabs.length > 0 && (
+          <section className="sidebar-tabs" aria-label="Open tabs">
+            <div className="sidebar-tabs-head">
+              <span className="sidebar-section-label">Open tabs</span>
+              <span className="sidebar-tabs-actions">
+                <button
+                  type="button"
+                  className="sidebar-tabs-action"
+                  aria-label="Duplicate tab"
+                  title="Duplicate tab"
+                  disabled={pending || locked}
+                  onClick={onDuplicateTab}
+                >
+                  <Copy size={12} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="sidebar-tabs-action"
+                  aria-label="Reopen closed tab"
+                  title="Reopen closed tab (⇧⌘T)"
+                  disabled={!canReopenTab || pending || locked}
+                  onClick={onReopenTab}
+                >
+                  <RotateCcw size={12} aria-hidden="true" />
+                </button>
+              </span>
+            </div>
+            <div className="sidebar-tabs-list" role="tablist" aria-label="Open tabs">
+              {tabs.map((tab) => (
+                <div
+                  key={tab.id}
+                  className={`sidebar-tab-row${tab.active ? ' is-active' : ''}${
+                    tab.busy ? ' is-busy' : ''
+                  }`}
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab.active}
+                    className="nav-item sidebar-tab"
+                    data-tab-id={tab.id}
+                    data-session-id={tab.sessionId}
+                    title={tab.title}
+                    disabled={pending || locked}
+                    onClick={() => onSelectTab(tab.id)}
+                  >
+                    {tab.busy ? (
+                      <Loader2 size={13} className="spin sidebar-tab-busy" aria-label="Turn running" />
+                    ) : (
+                      <MessageSquare size={13} aria-hidden="true" />
+                    )}
+                    <span className="sidebar-tab-title">{tab.title}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="sidebar-tab-close"
+                    aria-label={`Close ${tab.title}`}
+                    title="Close tab (⌘W)"
+                    disabled={locked}
+                    onClick={() => onCloseTab(tab.id)}
+                  >
+                    <X size={12} aria-hidden="true" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
 
         {ready && (
           <button

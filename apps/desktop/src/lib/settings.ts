@@ -673,7 +673,7 @@ export interface ShortcutRow {
 }
 
 export interface ShortcutGroup {
-  id: 'general' | 'sessions' | 'composer' | 'models';
+  id: 'general' | 'tabs' | 'sessions' | 'composer' | 'models';
   title: string;
   note?: string;
   rows: ShortcutRow[];
@@ -734,13 +734,39 @@ export function shortcutGroups(isMac: boolean): ShortcutGroup[] {
       ],
     },
     {
-      id: 'sessions',
-      title: 'Sessions',
+      id: 'tabs',
+      title: 'Tabs',
       rows: [
         {
           keys: [chord('⌘T', 'Ctrl+T'), chord('⌘N', 'Ctrl+N')],
-          description: 'Start a new session',
+          description: 'New tab / session',
         },
+        {
+          keys: [chord('⌘W', 'Ctrl+W')],
+          description: 'Close active tab',
+        },
+        {
+          keys: [chord('⇧⌘T', 'Ctrl+Shift+T')],
+          description: 'Reopen closed tab',
+        },
+        {
+          keys: [chord('⌘1…⌘9', 'Ctrl+1…9')],
+          description: 'Switch to tab 1–9',
+        },
+        {
+          keys: ['Ctrl+Tab', 'Ctrl+Shift+Tab'],
+          description: 'Next / previous tab',
+        },
+        {
+          keys: [chord('⇧⌘B', 'Ctrl+Shift+B')],
+          description: 'Toggle sidebar (Side tabs)',
+        },
+      ],
+    },
+    {
+      id: 'sessions',
+      title: 'Sessions',
+      rows: [
         {
           keys: [chord('⌥↑', 'Alt+↑')],
           description: 'Open the previous session in this workspace',

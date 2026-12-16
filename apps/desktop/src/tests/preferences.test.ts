@@ -68,6 +68,10 @@ describe('UI preference defaults', () => {
       soundInterface: false,
       hiddenModels: [],
       favouriteModels: [],
+      interfaceLayout: 'side',
+      sidebarVisible: true,
+      openTabs: [],
+      activeTabId: null,
     });
     expect(ZOOM_OPTIONS.map(([value]) => value)).toEqual([90, 100, 110, 120]);
   });
@@ -327,5 +331,79 @@ describe('model visibility helpers', () => {
     // Blank ids are ignored; bulk actions never touch unrelated hidden ids.
     expect(setProviderModelsVisible(['keep'], [' ', 'x'], false)).toEqual(['keep', 'x']);
     expect(setProviderModelsVisible(['keep'], [' ', 'x'], true)).toEqual(['keep']);
+  });
+});
+
+
+// ---------------------------------------------------------------------------
+// T22 — interface layout, sidebar visibility + open-tabs persistence
+// ---------------------------------------------------------------------------
+
+describe('T22 layout and tabs preferences', () => {
+  it('defaults to Side tabs with the sidebar visible and no open tabs', () => {
+    expect(DEFAULT_PREFERENCES.interfaceLayout).toBe('side');
+    expect(DEFAULT_PREFERENCES.sidebarVisible).toBe(true);
+    expect(DEFAULT_PREFERENCES.openTabs).toEqual([]);
+    expect(DEFAULT_PREFERENCES.activeTabId).toBeNull();
+  });
+
+  it('validates interfaceLayout / sidebarVisible and tab records field by field', () => {
+    expect(parsePreferences({ interfaceLayout: 'top', sidebarVisible: false }).interfaceLayout).toBe('top');
+    expect(parsePreferences({ interfaceLayout: 'top', sidebarVisible: false }).sidebarVisible).toBe(false);
+    expect(parsePreferences({ interfaceLayout: 'inbox' }).interfaceLayout).toBe('side');
+    expect(parsePreferences({ interfaceLayout: 5 }).interfaceLayout).toBe('side');
+    expect(parsePreferences({ sidebarVisible: 'no' }).sidebarVisible).toBe(true);
+    const parsed = parsePreferences({
+      openTabs: [
+        { id: 'tab:a', sessionId: 'a' },
+        { id: 'tab:a', sessionId: 'b' },
+        { id: '', sessionId: 'x' },
+        { id: 'tab:y' },
+        { id: 'tab:z', sessionId: 'z' },
+        'nope',
+      ],
+      activeTabId: 'tab:z',
+    });
+    expect(parsed.openTabs).toEqual([
+      { id: 'tab:a', sessionId: 'a' },
+      { id: 'tab:z', sessionId: 'z' },
+    ]);
+    expect(parsed.activeTabId).toBe('tab:z');
+    // Active must reference an open tab, otherwise null; over-long lists cap at 15.
+    expect(parsePreferences({ openTabs: [{ id: 'tab:a', sessionId: 'a' }], activeTabId: 'tab:missing' }).activeTabId).toBeNull();
+    const many = Array.from({ length: 20 }, (_, i) => ({ id: `tab:s${i}`, sessionId: `s${i}` }));
+    const capped = parsePreferences({ openTabs: many, activeTabId: 'tab:s0' });
+    expect(capped.openTabs).toHaveLength(15);
+    expect(capped.activeTabId).toBe('tab:s0');
+  });
+
+  it('round-trips layout, sidebar and duplicate tabs through localStorage', () => {
+    const storage = memoryStorage();
+    const prefs: UiPreferences = {
+      ...DEFAULT_PREFERENCES,
+      interfaceLayout: 'top',
+      sidebarVisible: false,
+      openTabs: [
+        { id: 'tab:a1', sessionId: 'a1' },
+        { id: 'tab:a1~2', sessionId: 'a1' },
+        { id: 'tab:b2', sessionId: 'b2' },
+      ],
+      activeTabId: 'tab:a1~2',
+    };
+    expect(savePreferences(prefs, storage)).toBe(true);
+    const raw = storage.getItem(PREFS_STORAGE_KEY) ?? '';
+    expect(raw).toContain('interfaceLayout');
+    const loaded = loadPreferences(storage);
+    expect(loaded.interfaceLayout).toBe('top');
+    expect(loaded.sidebarVisible).toBe(false);
+    expect(loaded.openTabs).toEqual(prefs.openTabs);
+    expect(loaded.activeTabId).toBe('tab:a1~2');
+    // Existing preferences survive a reload with corrupt tab data.
+    storage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ ...prefs, openTabs: 'nope', activeTabId: 7 }));
+    const recovered = loadPreferences(storage);
+    expect(recovered.openTabs).toEqual([]);
+    expect(recovered.activeTabId).toBeNull();
+    expect(recovered.interfaceLayout).toBe('top');
+    expect(recovered.zoom).toBe(100);
   });
 });

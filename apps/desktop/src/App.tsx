@@ -111,6 +111,8 @@ import { SESSION_MENU_ID, SessionMenu } from './components/SessionMenu';
 import { SettingsView } from './components/SettingsView';
 import { SetupView } from './components/SetupView';
 import { Sidebar } from './components/Sidebar';
+import { SidebarRail } from './components/SidebarRail';
+import { TopTabsBar } from './components/TopTabsBar';
 import { TurnCard } from './components/TurnCard';
 import {
   WindowsCaptionButtons,
@@ -140,6 +142,19 @@ import { adjacentSessionId, sessionTitle } from './lib/sessions';
 import { paletteCommands, type PaletteCommandId } from './lib/palette';
 import { stepFindIndex } from './lib/find';
 import { scanTranscriptFind, type FindOverlayRect } from './lib/findDom';
+import {
+  MAX_CLOSED_TABS,
+  closeAllTabs,
+  closeOtherTabs,
+  closeTabRecord,
+  cycleTab,
+  duplicateTab as duplicateTabModel,
+  reopenTab as reopenTabModel,
+  syncTabsWithSession,
+  tabAt,
+  type OpenTab,
+  type TabView,
+} from './lib/tabs';
 import { permissionEffectLabel, permissionLabel, titleModelLabel, type SettingsTabId } from './lib/settings';
 import { permissionActionLabel } from './lib/permission';
 import {
@@ -334,6 +349,8 @@ interface AppState {
   toasts: Toast[];
   followLatest: boolean;
   showJump: boolean;
+  /** T22 closed-tab stack (in-memory; newest last) for ⇧⌘T reopen. */
+  closedTabs: OpenTab[];
   /** T17 in-session find (⌘F): query, active match, total + overlay rectangles. */
   findOpen: boolean;
   findQuery: string;
@@ -450,6 +467,7 @@ function initialAppState(): AppState {
     toasts: [],
     followLatest: true,
     showJump: false,
+    closedTabs: [],
     findOpen: false,
     findQuery: '',
     findIndex: 0,
@@ -1726,6 +1744,12 @@ export function App() {
     ) {
       return;
     }
+    // T22: a new tab/session must not silently cancel the active turn (the
+    // host's begin_transition would cancel it). Block with a quiet toast.
+    if (cur.board.busy || cur.board.cancelling) {
+      pushToast('info', 'Turn is running.');
+      return;
+    }
     update((s) => ({ ...s, pendingSessionId: '__new__' }));
     try {
       const detail = await newSession();
@@ -1772,7 +1796,12 @@ export function App() {
     ) {
       return;
     }
+    if ((cur.board.busy || cur.board.cancelling) && sessionId !== cur.board.activeSessionId) {
+      pushToast('info', 'Turn is running.');
+      return;
+    }
     if (sessionId === cur.board.activeSessionId) {
+      ensureTabForSession(sessionId);
       update((s) => ({
         ...s,
         view: 'workbench',
@@ -2097,6 +2126,13 @@ export function App() {
       void refreshProjects(true);
       void refreshHomeOverview(true);
       void refreshComposerMenu(true);
+      // T22: drop any tabs for the deleted session; the effect re-syncs the
+      // active tab to whatever session the host activated next.
+      const prefsNow = ref.current.preferences;
+      const nextTabs = prefsNow.openTabs.filter((tab) => tab.sessionId !== target.id);
+      if (nextTabs.length !== prefsNow.openTabs.length) {
+        updatePreferences({ openTabs: nextTabs });
+      }
       pushToast('success', 'Session deleted.');
     } catch (reason) {
       update((s) => ({
@@ -2180,6 +2216,10 @@ export function App() {
       cur.workspaceBusy ||
       isUpdateInFlight(cur.update.phase)
     ) {
+      return;
+    }
+    if ((cur.board.busy || cur.board.cancelling) && sessionId !== cur.board.activeSessionId) {
+      pushToast('info', 'Turn is running.');
       return;
     }
     flushPendingDeltas();
@@ -2336,6 +2376,268 @@ export function App() {
       );
       fallback?.focus();
     });
+  }
+
+  // --- T22 tabs & interface layout -----------------------------------------
+
+  /** Resolve a tab title from the active session, current-workspace list, or
+   *  the cross-workspace overview; fall back to the quiet "New thread". */
+  function tabTitleFor(sessionId: string): string {
+    const cur = ref.current;
+    const tidy = (title: string | null | undefined): string | null => {
+      const trimmed = typeof title === 'string' ? title.trim() : '';
+      return trimmed.length > 0 ? trimmed : null;
+    };
+    if (cur.board.activeSession?.id === sessionId) {
+      const activeTitle = tidy(cur.board.activeSession.title);
+      if (activeTitle !== null) return activeTitle;
+    }
+    const inWorkspace = cur.board.sessions.find((session) => session.id === sessionId);
+    if (inWorkspace) return tidy(inWorkspace.title) ?? 'New thread';
+    const inOverview = (cur.overview?.sessions ?? []).find((session) => session.id === sessionId);
+    if (inOverview) return tidy(inOverview.title) ?? 'New thread';
+    return 'New thread';
+  }
+
+  /** Ensure the active session has a tab (e.g. reselecting a session right
+   *  after its last tab was closed on Home). */
+  function ensureTabForSession(sessionId: string) {
+    const cur = ref.current;
+    const prefs = cur.preferences;
+    const current = prefs.openTabs.find((tab) => tab.id === prefs.activeTabId);
+    if (current?.sessionId === sessionId) return;
+    const existing = prefs.openTabs.find((tab) => tab.sessionId === sessionId);
+    if (existing) {
+      updatePreferences({ activeTabId: existing.id });
+      return;
+    }
+    const next = syncTabsWithSession(prefs.openTabs, prefs.activeTabId, sessionId);
+    updatePreferences({ openTabs: next.tabs, activeTabId: next.activeTabId });
+  }
+
+  function rememberClosed(records: readonly OpenTab[]) {
+    if (records.length === 0) return;
+    update((s) => ({
+      ...s,
+      closedTabs: [...s.closedTabs, ...records.map((tab) => ({ ...tab }))].slice(-MAX_CLOSED_TABS),
+    }));
+  }
+
+  /** Switch to a tab by id. A different session while a turn is running is
+   *  blocked (the single runtime would cancel the turn), with a short toast. */
+  async function activateTabRecord(tabId: string) {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    const prefs = cur.preferences;
+    const tab = prefs.openTabs.find((entry) => entry.id === tabId);
+    if (!tab) return;
+    if (tab.sessionId === cur.board.activeSessionId) {
+      updatePreferences({ activeTabId: tab.id });
+      update((s) => ({
+        ...s,
+        view: 'workbench',
+        projectMenuAnchor: null,
+        sessionMenu: null,
+        searchInitialQuery: '',
+      }));
+      return;
+    }
+    if (cur.board.busy || cur.board.cancelling) {
+      pushToast('info', 'Turn is running.');
+      return;
+    }
+    if (
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      cur.workspaceBusy ||
+      isUpdateInFlight(cur.update.phase) ||
+      currentPermission(cur.board.permissions) !== null
+    ) {
+      return;
+    }
+    const priorActive = prefs.activeTabId;
+    const priorTabs = prefs.openTabs;
+    updatePreferences({ activeTabId: tab.id });
+    await handleSelectSession(tab.sessionId, {});
+    const after = ref.current;
+    if (after.board.activeSessionId === tab.sessionId) {
+      if (after.preferences.activeTabId !== tab.id) updatePreferences({ activeTabId: tab.id });
+      return;
+    }
+    // Failed load: restore the previous active tab and drop a stale tab.
+    const known =
+      after.board.sessions.some((session) => session.id === tab.sessionId) ||
+      (after.overview?.sessions ?? []).some((session) => session.id === tab.sessionId);
+    if (known) {
+      updatePreferences({ activeTabId: priorActive });
+    } else {
+      const restoredTabs = after.preferences.openTabs.filter((entry) => entry.id !== tab.id);
+      updatePreferences({
+        openTabs: restoredTabs,
+        activeTabId:
+          priorActive !== null && restoredTabs.some((entry) => entry.id === priorActive)
+            ? priorActive
+            : null,
+      });
+      pushToast('info', 'Session unavailable.');
+    }
+    void priorTabs;
+  }
+
+  /** Close a tab: non-active closes immediately; the active tab selects its
+   *  neighbour or lands on Home. Busy active tabs are protected. */
+  async function closeTabById(tabId: string) {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    const prefs = cur.preferences;
+    const result = closeTabRecord(prefs.openTabs, prefs.activeTabId, tabId);
+    if (result.closed === null) return;
+    if (tabId !== prefs.activeTabId) {
+      updatePreferences({ openTabs: result.tabs });
+      rememberClosed([result.closed]);
+      return;
+    }
+    if (cur.board.busy || cur.board.cancelling) {
+      pushToast('info', 'Turn is running.');
+      return;
+    }
+    if (result.activeTabId !== null && result.nextSessionId !== null) {
+      await activateTabRecord(result.activeTabId);
+      const after = ref.current;
+      if (after.board.activeSessionId === result.nextSessionId) {
+        updatePreferences({
+          openTabs: after.preferences.openTabs.filter((entry) => entry.id !== tabId),
+          activeTabId: result.activeTabId,
+        });
+        rememberClosed([result.closed]);
+      }
+      return;
+    }
+    // Last tab closed → Home with no active tab (the loaded session stays in
+    // the sidebar; clicking it opens a fresh tab).
+    rememberClosed([result.closed]);
+    updatePreferences({ openTabs: [], activeTabId: null });
+    update((s) => ({
+      ...s,
+      view: 'home',
+      projectMenuAnchor: null,
+      sessionMenu: null,
+      inspectorOpen: false,
+      searchInitialQuery: '',
+    }));
+    void refreshHomeOverview(true);
+  }
+
+  async function reopenClosedTab() {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    const last = cur.closedTabs.length > 0 ? cur.closedTabs[cur.closedTabs.length - 1]! : null;
+    if (last === null) {
+      pushToast('info', 'No closed tabs.');
+      return;
+    }
+    update((s) => ({ ...s, closedTabs: s.closedTabs.slice(0, -1) }));
+    const reopened = reopenTabModel(cur.preferences.openTabs, cur.preferences.activeTabId, last);
+    updatePreferences({ openTabs: reopened.tabs, activeTabId: reopened.activeTabId });
+    if (reopened.restored === null) return;
+    if (last.sessionId === cur.board.activeSessionId) {
+      update((s) => ({ ...s, view: 'workbench' }));
+      return;
+    }
+    if (cur.board.busy || cur.board.cancelling) {
+      pushToast('info', 'Turn is running.');
+      return;
+    }
+    // Restore is already in the strip; switch to the session then keep the
+    // restored tab selected even if another tab points at the same session.
+    updatePreferences({ activeTabId: cur.preferences.activeTabId });
+    await handleSelectSession(last.sessionId, {});
+    if (ref.current.board.activeSessionId === last.sessionId && reopened.restored !== null) {
+      updatePreferences({ activeTabId: reopened.restored.id });
+    }
+  }
+
+  /** Duplicate the active tab: same session, new tab id, no new session or
+   *  backend switch (the runtime stays on the same live session). */
+  function duplicateActiveTab() {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    const activeTabId = cur.preferences.activeTabId;
+    if (activeTabId === null) {
+      pushToast('info', 'No active tab.');
+      return;
+    }
+    const result = duplicateTabModel(cur.preferences.openTabs, activeTabId, activeTabId);
+    if (result.duplicated === null) return;
+    updatePreferences({ openTabs: result.tabs, activeTabId: result.activeTabId });
+    update((s) => ({
+      ...s,
+      view: 'workbench',
+      projectMenuAnchor: null,
+      sessionMenu: null,
+    }));
+  }
+
+  function closeOtherTabsAction() {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    const activeTabId = cur.preferences.activeTabId;
+    if (activeTabId === null) return;
+    const result = closeOtherTabs(cur.preferences.openTabs, activeTabId, activeTabId);
+    if (result.closed.length === 0) return;
+    updatePreferences({ openTabs: result.state.tabs, activeTabId: result.state.activeTabId });
+    rememberClosed(result.closed);
+  }
+
+  function closeAllTabsAction() {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    if (cur.preferences.openTabs.length === 0) return;
+    if (cur.board.busy || cur.board.cancelling) {
+      pushToast('info', 'Turn is running.');
+      return;
+    }
+    const tabs = cur.preferences.openTabs;
+    const activeTab = tabs.find((tab) => tab.id === cur.preferences.activeTabId) ?? null;
+    const result = closeAllTabs(tabs);
+    // Active tab last so ⇧⌘T reopens the one the user was just looking at.
+    const ordered = activeTab
+      ? [...result.closed.filter((tab) => tab.id !== activeTab.id), activeTab]
+      : result.closed;
+    updatePreferences({ openTabs: [], activeTabId: null });
+    rememberClosed(ordered);
+    update((s) => ({
+      ...s,
+      view: 'home',
+      projectMenuAnchor: null,
+      sessionMenu: null,
+      inspectorOpen: false,
+      searchInitialQuery: '',
+    }));
+    void refreshHomeOverview(true);
+  }
+
+  function selectTabByIndex(index: number) {
+    const tab = tabAt(ref.current.preferences.openTabs, index);
+    if (tab) void activateTabRecord(tab.id);
+  }
+
+  function cycleOpenTabs(delta: 1 | -1) {
+    const cur = ref.current;
+    const next = cycleTab(cur.preferences.openTabs, cur.preferences.activeTabId, delta);
+    if (next !== null) void activateTabRecord(next);
+  }
+
+  /** ⇧⌘B: toggle the sidebar in Side tabs (icon rail ↔ full sidebar). In Top
+   *  tabs there is no sidebar, so the shortcut explains itself with a toast. */
+  function toggleSidebar() {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    if (cur.preferences.interfaceLayout === 'top') {
+      pushToast('info', 'No sidebar in Top tabs.');
+      return;
+    }
+    updatePreferences({ sidebarVisible: !cur.preferences.sidebarVisible });
   }
 
   function canUseWorkbenchOverlay(): boolean {
@@ -3429,6 +3731,22 @@ export function App() {
     // Permission/workspace/rename/delete dialogs own their Escape/Tab handling.
     if (cur.renameOpen || cur.deleteTarget !== null) return;
 
+    // T22 Ctrl+Tab / Ctrl+Shift+Tab cycle open tabs (macOS Control, Linux/
+    // Windows Ctrl). ⌘Tab is left to the OS; plain Tab is untouched.
+    if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === 'Tab') {
+      if (cur.workspaceOpen || currentPermission(cur.board.permissions) !== null) return;
+      if (
+        cur.projectMenuAnchor !== null ||
+        cur.sessionMenu !== null ||
+        document.querySelector('.composer-popup, .plus-menu, .composer-agent-menu, .dropdown-menu')
+      ) {
+        return;
+      }
+      event.preventDefault();
+      cycleOpenTabs(event.shiftKey ? -1 : 1);
+      return;
+    }
+
     // Esc: close the palette (above), otherwise stop a running turn like
     // OpenCode's prompt.stop. Composer popups, dropdowns, the project menu and
     // template dialogs handle Escape first and stop propagation; a modal that
@@ -3514,6 +3832,22 @@ export function App() {
     // A shell shortcut closes the row action menu before acting on the shell.
     if (cur.sessionMenu !== null) closeSessionMenu(false);
 
+    // T22: ⌘1…⌘9 select a tab by index; ⌘W closes the active tab. Both are
+    // handled before other shell shortcuts and never fire behind modals (the
+    // guards above returned already). Active-tab close/switch is blocked with
+    // "Turn is running." while a turn is active.
+    if (!event.shiftKey && key >= '1' && key <= '9') {
+      event.preventDefault();
+      selectTabByIndex(Number(key) - 1);
+      return;
+    }
+    if (key === 'w' && !event.shiftKey) {
+      event.preventDefault();
+      const activeTabId = cur.preferences.activeTabId;
+      if (activeTabId !== null) void closeTabById(activeTabId);
+      return;
+    }
+
     // Ctrl+R (Ctrl on every platform, matching OpenCode) renames the current
     // session. Cmd+R is swallowed so the webview never reloads.
     if (key === 'r' && !event.shiftKey && (event.ctrlKey || event.metaKey)) {
@@ -3532,6 +3866,18 @@ export function App() {
     // switcher · mod+shift+a auto-accept · mod+shift+d cycle variant ·
     // mod+shift+. reverse agent cycle · mod+shift+= / mod+shift+- zoom.
     if (event.shiftKey) {
+      // T22: ⇧⌘T reopens the last closed tab (or restores it without switching
+      // while busy); ⇧⌘B toggles the sidebar in Side tabs.
+      if (key === 't') {
+        event.preventDefault();
+        void reopenClosedTab();
+        return;
+      }
+      if (key === 'b') {
+        event.preventDefault();
+        toggleSidebar();
+        return;
+      }
       if (key === 'p') {
         if (busyGuard) return;
         event.preventDefault();
@@ -3718,6 +4064,23 @@ export function App() {
     handleComposerCommand(command);
   }, []);
 
+  // T22: keep persisted tabs/active tab in step with the live backend session.
+  // Explicit tab actions set activeTabId first; this effect adds/reuses tabs
+  // for every other route (sidebar, Home, Search, new session, fork, delete).
+  useEffect(() => {
+    if (state.phase !== 'ready' || state.setupReconfigure) return;
+    const prefs = ref.current.preferences;
+    const activeSessionId = state.board.activeSessionId;
+    if (activeSessionId === null) {
+      if (prefs.activeTabId !== null) updatePreferences({ activeTabId: null });
+      return;
+    }
+    const next = syncTabsWithSession(prefs.openTabs, prefs.activeTabId, activeSessionId);
+    if (next.tabs !== prefs.openTabs || next.activeTabId !== prefs.activeTabId) {
+      updatePreferences({ openTabs: next.tabs, activeTabId: next.activeTabId });
+    }
+  }, [state.phase, state.setupReconfigure, state.board.activeSessionId]);
+
   // --- Derived view state --------------------------------------------------
   const board = state.board;
   // Sidebar-visible sessions (T20): archived threads (and children of archived
@@ -3744,6 +4107,18 @@ export function App() {
     (board.activeSession.title.trim().length === 0 && board.turns.length === 0)
       ? 'New thread'
       : sessionTitle(board.activeSession);
+  // T22: resolved tab views for the sidebar Open tabs section and the Top tabs
+  // strip. Only the active tab can show busy — the runtime executes one turn.
+  const tabViews: TabView[] = state.preferences.openTabs.map((tab) => {
+    const active = tab.id === state.preferences.activeTabId;
+    return {
+      id: tab.id,
+      sessionId: tab.sessionId,
+      title: tabTitleFor(tab.sessionId),
+      active,
+      busy: active && (board.busy || board.cancelling),
+    };
+  });
   const statusText = streamingLabel(board);
   const modalOpen =
     permissionRequest !== null ||
@@ -4147,8 +4522,20 @@ export function App() {
   }, [state.phase, state.view, state.board.turns.length]);
 
   // --- Render --------------------------------------------------------------
+  // T22 interface layout: Top tabs hides the sidebar and shows the top bar;
+  // Side tabs keeps the sidebar (full, or the compact rail when ⇧⌘B hides it).
+  // Setup/reconfigure always use the side shell so onboarding keeps its layout.
+  const topLayoutActive =
+    state.preferences.interfaceLayout === 'top' &&
+    state.phase === 'ready' &&
+    !state.setupReconfigure;
+  const sideLayout = !topLayoutActive;
+  const showSidebar = sideLayout && state.preferences.sidebarVisible;
+  const showRail = sideLayout && !state.preferences.sidebarVisible;
   const frameClass = [
     'app-window-frame studio-shell',
+    topLayoutActive ? 'layout-top' : 'layout-side',
+    showRail ? 'sidebar-collapsed' : '',
     nativeMacTitlebar ? 'native-titlebar' : '',
     windowsCaption ? 'windows-caption' : '',
   ]
@@ -4663,28 +5050,67 @@ export function App() {
   return (
     <>
       <div className={frameClass} inert={modalOpen}>
-        <Sidebar
-          view={state.view}
-          phase={state.phase}
-          sessions={visibleSessions}
-          pinnedIds={state.sessionUi.pinned}
-          activeSessionId={board.activeSessionId}
-          workspacePath={board.workspacePath}
-          pendingSessionId={state.pendingSessionId}
-          resyncing={state.resyncing}
-          locked={updateBusy || state.setupReconfigure}
-          appVersion={state.appVersion}
-          projectMenuOpen={projectMenuOpen}
-          projectDisabled={projectSwitchLocked}
-          onOpenHome={handleOpenHome}
-          onOpenSearch={() => handleOpenSearch('')}
-          onNewSession={onNewSessionStable}
-          onSelectSession={onSelectSessionStable}
-          onOpenProjectMenu={onOpenProjectMenuStable}
-          onOpenSettings={onOpenSettingsStable}
-          sessionMenuId={state.sessionMenu?.sessionId ?? null}
-          onOpenSessionMenu={onOpenSessionMenuStable}
-        />
+        {topLayoutActive && (
+          <TopTabsBar
+            tabs={tabViews}
+            view={state.view}
+            nativeTitlebar={nativeMacTitlebar}
+            canReopen={state.closedTabs.length > 0}
+            disabled={updateBusy || state.setupReconfigure}
+            onHome={handleOpenHome}
+            onSearch={() => handleOpenSearch('')}
+            onSettings={handleOpenSettings}
+            onNewTab={() => void handleNewSession()}
+            onSelectTab={(tabId) => void activateTabRecord(tabId)}
+            onCloseTab={(tabId) => void closeTabById(tabId)}
+            onDuplicateTab={duplicateActiveTab}
+            onReopenTab={() => void reopenClosedTab()}
+            onCloseOthers={closeOtherTabsAction}
+            onCloseAll={closeAllTabsAction}
+          />
+        )}
+        {showSidebar && (
+          <Sidebar
+            view={state.view}
+            phase={state.phase}
+            sessions={visibleSessions}
+            pinnedIds={state.sessionUi.pinned}
+            activeSessionId={board.activeSessionId}
+            workspacePath={board.workspacePath}
+            pendingSessionId={state.pendingSessionId}
+            resyncing={state.resyncing}
+            locked={updateBusy || state.setupReconfigure}
+            appVersion={state.appVersion}
+            projectMenuOpen={projectMenuOpen}
+            projectDisabled={projectSwitchLocked}
+            onOpenHome={handleOpenHome}
+            onOpenSearch={() => handleOpenSearch('')}
+            onNewSession={onNewSessionStable}
+            onSelectSession={onSelectSessionStable}
+            onOpenProjectMenu={onOpenProjectMenuStable}
+            onOpenSettings={onOpenSettingsStable}
+            sessionMenuId={state.sessionMenu?.sessionId ?? null}
+            onOpenSessionMenu={onOpenSessionMenuStable}
+            tabs={tabViews}
+            canReopenTab={state.closedTabs.length > 0}
+            onSelectTab={(tabId) => void activateTabRecord(tabId)}
+            onCloseTab={(tabId) => void closeTabById(tabId)}
+            onReopenTab={() => void reopenClosedTab()}
+            onDuplicateTab={duplicateActiveTab}
+          />
+        )}
+        {showRail && (
+          <SidebarRail
+            view={state.view}
+            phase={state.phase}
+            locked={updateBusy || state.setupReconfigure}
+            onOpenHome={handleOpenHome}
+            onOpenSearch={() => handleOpenSearch('')}
+            onNewSession={onNewSessionStable}
+            onOpenSettings={handleOpenSettings}
+            onShowSidebar={() => updatePreferences({ sidebarVisible: true })}
+          />
+        )}
 
         <main className="workspace panel-shell">
           <div className="panel-drag-strip" data-tauri-drag-region aria-hidden="true" />

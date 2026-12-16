@@ -1,0 +1,265 @@
+// T22 OpenCode-style Top tabs layout: a compact top bar (no sidebar) with the
+// TruongCode brand/Home on the left, the horizontal tab strip (titles, active
+// highlight, busy dot on the active tab, close X, middle-click close), a New
+// tab + button, a tab-actions menu (new / reopen / duplicate / close / close
+// others / close all) and Search/Settings shortcuts. Rendered only in the Top
+// tabs interface layout; Side tabs keeps the sidebar and its Open tabs section.
+import { useEffect, useRef, useState } from 'react';
+import {
+  ChevronDown,
+  Copy,
+  Home,
+  MoreHorizontal,
+  Plus,
+  RotateCcw,
+  Search,
+  Settings as SettingsIcon,
+  X,
+} from 'lucide-react';
+import type { AppView } from '../lib/view';
+import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
+import type { TabView } from '../lib/tabs';
+
+export function TopTabsBar({
+  tabs,
+  view,
+  nativeTitlebar,
+  canReopen,
+  disabled,
+  onHome,
+  onSearch,
+  onSettings,
+  onNewTab,
+  onSelectTab,
+  onCloseTab,
+  onDuplicateTab,
+  onReopenTab,
+  onCloseOthers,
+  onCloseAll,
+}: {
+  tabs: readonly TabView[];
+  view: AppView;
+  nativeTitlebar: boolean;
+  canReopen: boolean;
+  disabled: boolean;
+  onHome: () => void;
+  onSearch: () => void;
+  onSettings: () => void;
+  onNewTab: () => void;
+  onSelectTab: (tabId: string) => void;
+  onCloseTab: (tabId: string) => void;
+  onDuplicateTab: () => void;
+  onReopenTab: () => void;
+  onCloseOthers: () => void;
+  onCloseAll: () => void;
+}) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuWrapRef = useRef<HTMLDivElement>(null);
+  const activeTab = tabs.find((tab) => tab.active) ?? null;
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (menuWrapRef.current && !menuWrapRef.current.contains(event.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [menuOpen]);
+
+  function run(action: () => void) {
+    setMenuOpen(false);
+    action();
+  }
+
+  return (
+    <header className="top-tabs-bar" aria-label="Tabs and navigation">
+      {nativeTitlebar && <div className="top-tabs-titlebar" data-tauri-drag-region />}
+      <div className="top-tabs-row">
+        <button
+          type="button"
+          className="top-tabs-brand"
+          aria-label={brandHomeLabel()}
+          title={`${BRAND_NAME} — Home`}
+          disabled={disabled}
+          onClick={onHome}
+        >
+          <img src="/app-icon.png" width={18} height={18} alt="" draggable={false} />
+          <span>{BRAND_NAME}</span>
+        </button>
+        <div className="top-tabs-nav" role="group" aria-label="Views">
+          <button
+            type="button"
+            className={`top-tabs-icon-button${view === 'home' ? ' is-active' : ''}`}
+            aria-label="Home"
+            aria-current={view === 'home' ? 'page' : undefined}
+            title="Home (⌘B)"
+            disabled={disabled}
+            onClick={onHome}
+          >
+            <Home size={15} strokeWidth={1.7} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className={`top-tabs-icon-button${view === 'search' ? ' is-active' : ''}`}
+            aria-label="Search sessions"
+            aria-current={view === 'search' ? 'page' : undefined}
+            title="Search sessions (⇧⌘F)"
+            disabled={disabled}
+            onClick={onSearch}
+          >
+            <Search size={15} strokeWidth={1.7} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="top-tabs-strip-wrap">
+          <div className="top-tabs-scroll" role="tablist" aria-label="Open tabs">
+            {tabs.map((tab) => (
+              <div
+                key={tab.id}
+                role="tab"
+                aria-selected={tab.active}
+                tabIndex={tab.active ? 0 : -1}
+                title={tab.title}
+                data-tab-id={tab.id}
+                data-session-id={tab.sessionId}
+                className={`top-tab${tab.active ? ' is-active' : ''}${tab.busy ? ' is-busy' : ''}`}
+                onClick={() => onSelectTab(tab.id)}
+                onAuxClick={(event) => {
+                  if (event.button === 1) {
+                    event.preventDefault();
+                    onCloseTab(tab.id);
+                  }
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault();
+                    onSelectTab(tab.id);
+                  }
+                }}
+              >
+                {tab.busy && <span className="top-tab-busy" aria-label="Turn running" />}
+                <span className="top-tab-title">{tab.title}</span>
+                <button
+                  type="button"
+                  className="top-tab-close"
+                  aria-label={`Close ${tab.title}`}
+                  title="Close tab (⌘W)"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onCloseTab(tab.id);
+                  }}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              </div>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="top-tabs-add"
+            aria-label="New tab"
+            title="New tab (⌘T)"
+            disabled={disabled}
+            onClick={onNewTab}
+          >
+            <Plus size={15} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="top-tabs-actions" ref={menuWrapRef}>
+          <button
+            type="button"
+            className="top-tabs-icon-button top-tabs-menu-trigger"
+            aria-label="Tab actions"
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            title="Tab actions"
+            disabled={disabled}
+            onClick={() => setMenuOpen((open) => !open)}
+          >
+            <MoreHorizontal size={16} aria-hidden="true" />
+            <ChevronDown size={11} aria-hidden="true" />
+          </button>
+          {menuOpen && (
+            <div className="top-tabs-menu" role="menu" aria-label="Tab actions">
+              <button type="button" role="menuitem" className="top-tabs-menu-item" onClick={() => run(onNewTab)}>
+                <Plus size={13} aria-hidden="true" /> New tab
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="top-tabs-menu-item"
+                disabled={!canReopen}
+                onClick={() => run(onReopenTab)}
+              >
+                <RotateCcw size={13} aria-hidden="true" /> Reopen closed tab
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="top-tabs-menu-item"
+                disabled={activeTab === null}
+                onClick={() => run(onDuplicateTab)}
+              >
+                <Copy size={13} aria-hidden="true" /> Duplicate tab
+              </button>
+              <div className="top-tabs-menu-sep" role="separator" />
+              <button
+                type="button"
+                role="menuitem"
+                className="top-tabs-menu-item"
+                disabled={activeTab === null}
+                onClick={() => (activeTab ? run(() => onCloseTab(activeTab.id)) : undefined)}
+              >
+                <X size={13} aria-hidden="true" /> Close tab
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="top-tabs-menu-item"
+                disabled={tabs.length <= 1}
+                onClick={() => run(onCloseOthers)}
+              >
+                Close others
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="top-tabs-menu-item"
+                disabled={tabs.length === 0}
+                onClick={() => run(onCloseAll)}
+              >
+                Close all tabs
+              </button>
+            </div>
+          )}
+        </div>
+
+        <button
+          type="button"
+          className={`top-tabs-icon-button${view === 'settings' ? ' is-active' : ''}`}
+          aria-label="Settings"
+          aria-current={view === 'settings' ? 'page' : undefined}
+          title="Settings (⌘,)"
+          disabled={disabled}
+          onClick={onSettings}
+        >
+          <SettingsIcon size={15} strokeWidth={1.7} aria-hidden="true" />
+        </button>
+      </div>
+    </header>
+  );
+}
