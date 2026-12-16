@@ -56,7 +56,7 @@ use opencode_integrations::config::{
     catalog_for, load_config, load_model_catalog, load_opencode_mcp_import, ConfigError,
     ConfigPaths,
 };
-use opencode_integrations::mcp::McpServerOutcome;
+use opencode_integrations::mcp::{McpManager, McpPromptRole, McpServerOutcome};
 use opencode_storage::history::HistoryError;
 use opencode_storage::repository::{NewSession, SessionRecord};
 use opencode_storage::review::SessionReview;
@@ -74,10 +74,11 @@ use crate::bridge::{
     spawn_event_bridge, BridgeHandle, EventSink, PendingPermissions, PermissionCaptureSink,
 };
 use crate::dto::{
-    project_name, reasoning_variants, ComposerCommand, ComposerMenu, ComposerSkill, HomeOverview,
-    HomeSessionDto, McpImportApplyResult, McpImportPreview, MessageDto, ModelDto, ProjectDto,
-    SendPromptResult, SessionDetail, SessionDto, SessionExport, SettingsOverview,
-    SteerPromptResult, UndoResult, WorkspaceSnapshot,
+    project_name, reasoning_variants, ComposerCommand, ComposerMcpPrompt,
+    ComposerMcpPromptArgument, ComposerMenu, ComposerSkill, HomeOverview, HomeSessionDto,
+    McpImportApplyResult, McpImportPreview, McpPromptMessageDto, McpPromptResultDto, MessageDto,
+    ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto, SessionExport,
+    SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
 };
 use crate::export_file::write_session_export_file;
 use crate::mcp_import::{
@@ -263,11 +264,30 @@ pub struct AppRuntime {
 /// Build a settings overview from the global config table and attach the
 /// runtime's loaded custom subagent definitions + loader notices (T52).
 fn overview_with_custom_agents(runtime: &Runtime, raw: &toml::Table) -> SettingsOverview {
-    attach_custom_agents(
+    let mut overview = attach_custom_agents(
         build_settings_overview(&runtime.loaded.paths.global_config, raw),
         &runtime.loaded.custom_agents,
         &runtime.loaded.custom_agent_notices,
-    )
+    );
+    attach_mcp_capabilities(&runtime.mcp, &mut overview);
+    overview
+}
+
+/// Attach the live MCP connection/capability summary (T57) to the configured
+/// server rows. Only counts and booleans are exposed; server instructions and
+/// secrets stay host-side. Disconnected/disabled/failed rows keep zero counts.
+fn attach_mcp_capabilities(mcp: &McpManager, overview: &mut SettingsOverview) {
+    let connected = mcp.servers();
+    for server in &mut overview.mcp_servers {
+        if let Some(info) = connected.iter().find(|info| info.name == server.name) {
+            server.connected = true;
+            server.tool_count = info.tool_count;
+            server.prompt_count = info.prompt_count;
+            server.resource_count = info.resource_count;
+            server.resource_template_count = info.resource_template_count;
+            server.has_instructions = info.has_instructions;
+        }
+    }
 }
 
 impl AppRuntime {
@@ -2663,10 +2683,87 @@ impl AppRuntime {
                 path: opencode_core::normalize_path(&skill.path),
             })
             .collect();
+        let mcp_prompts = runtime
+            .mcp
+            .prompts()
+            .into_iter()
+            .map(|prompt| {
+                let hint = prompt.argument_hint();
+                let description = prompt.display_description();
+                ComposerMcpPrompt {
+                    command: prompt.command,
+                    server: prompt.server,
+                    name: prompt.name,
+                    title: prompt.title,
+                    description,
+                    arguments: prompt
+                        .arguments
+                        .into_iter()
+                        .map(|argument| ComposerMcpPromptArgument {
+                            name: argument.name,
+                            description: argument.description,
+                            required: argument.required,
+                        })
+                        .collect(),
+                    hint: if hint.is_empty() { None } else { Some(hint) },
+                }
+            })
+            .collect();
         Ok(ComposerMenu {
             commands,
             files,
             skills,
+            mcp_prompts,
+        })
+    }
+
+    /// Invoke one connected MCP prompt (`prompts/get`) and return the rendered prompt text
+    /// ready to send as the next user prompt (T57).
+    ///
+    /// The composer parses OpenCode-style positional arguments, validates required arguments
+    /// and calls this on submit. Missing/unknown arguments, unknown prompts or servers and
+    /// transport failures come back as clean error strings (never a panic). The call is
+    /// read-only and allowed while a turn is running so prompt output can still be steered or
+    /// queued. Prompt results are untrusted server data: they are not persisted or logged by
+    /// this method, and the returned text carries a `MCP prompt · server/prompt` marker.
+    pub async fn invoke_mcp_prompt(
+        &self,
+        server: &str,
+        prompt: &str,
+        arguments: BTreeMap<String, String>,
+    ) -> Result<McpPromptResultDto, String> {
+        let runtime = self.require_runtime().await?;
+        let server = server.trim();
+        let prompt = prompt.trim();
+        let title = runtime
+            .mcp
+            .prompts()
+            .into_iter()
+            .find(|definition| definition.server == server && definition.name == prompt)
+            .and_then(|definition| definition.title);
+        let result = runtime
+            .mcp
+            .get_prompt(server, prompt, &arguments)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(McpPromptResultDto {
+            server: result.server.clone(),
+            name: result.name.clone(),
+            title,
+            text: result.submission_text(),
+            messages: result
+                .messages
+                .iter()
+                .map(|message| McpPromptMessageDto {
+                    role: match message.role {
+                        McpPromptRole::User => "user",
+                        McpPromptRole::Assistant => "assistant",
+                    }
+                    .to_owned(),
+                    content: message.content.clone(),
+                })
+                .collect(),
+            truncated: result.truncated,
         })
     }
 

@@ -5,7 +5,13 @@
 // No React, DOM or Tauri here so every rule is unit-testable and shared by
 // `Composer.tsx` (popup rendering) and `App.tsx` (command execution).
 
-import type { ComposerCommand, ComposerMenu, ComposerSkill, HomeSession } from '../contract';
+import type {
+  ComposerCommand,
+  ComposerMcpPrompt,
+  ComposerMenu,
+  ComposerSkill,
+  HomeSession,
+} from '../contract';
 import {
   MAX_SESSION_ITEMS,
   filterMentionSessions,
@@ -23,10 +29,11 @@ export const MAX_COMPOSER_ITEMS = 10;
 /**
  * Maximum number of slash-command rows rendered in the composer popup. The
  * thirteen built-in desktop commands (ending with `/fork`) plus custom commands
- * fit without truncation; the popup itself is height-capped and scrolls when
- * the composer sits low in a short viewport (e.g. 940×640 empty state).
+ * and a few connected MCP prompts (T57) fit without truncation; the popup
+ * itself is height-capped and scrolls when the composer sits low in a short
+ * viewport (e.g. 940×640 empty state). Typing filters the full command list.
  */
-export const MAX_SLASH_ITEMS = 16;
+export const MAX_SLASH_ITEMS = 20;
 
 /**
  * Maximum number of skill rows offered in the `@` mention popup. Skills are
@@ -625,13 +632,118 @@ const HOST_BUILTIN_ALIASES: Record<string, string> = { clear: 'new' };
 const HIDDEN_HOST_BUILTINS = new Set(['sessions']);
 
 /**
+ * Split a command's argument text on whitespace, keeping double- or
+ * single-quoted strings and `[Image N]` placeholders whole (OpenCode's
+ * `Command.parseArguments` rule). Surrounding quotes are stripped.
+ */
+export function parseMcpPromptArguments(input: string): string[] {
+  const matches = input.match(/(?:\[Image\s+\d+\]|"[^"]*"|'[^']*'|[^\s"']+)/gi) ?? [];
+  return matches.map((argument) => argument.replace(/^["']|["']$/g, ''));
+}
+
+/** Usage line for an MCP prompt, e.g. `/demo:review <topic> [style]`. */
+export function mcpPromptUsage(prompt: ComposerMcpPrompt): string {
+  return prompt.hint ? `/${prompt.command} ${prompt.hint}` : `/${prompt.command}`;
+}
+
+/** Active MCP prompt command in a composer draft. */
+export interface McpPromptDraftMatch {
+  /** Cached prompt definition the command resolves to. */
+  prompt: ComposerMcpPrompt;
+  /** Positional argument values parsed from the draft (quotes stripped). */
+  args: string[];
+  /** Raw argument text after the command token (for diagnostics). */
+  rawArgs: string;
+}
+
+/**
+ * Match a draft that starts with `/command args…` against the connected MCP
+ * prompt commands. Only an exact command token matches; ordinary prompts,
+ * built-in commands and custom `.opencode/commands` templates return null.
+ */
+export function matchMcpPromptDraft(
+  draft: string,
+  prompts: readonly ComposerMcpPrompt[],
+): McpPromptDraftMatch | null {
+  const match = /^\/([^\s]+)(?:\s+([\s\S]*))?$/.exec(draft);
+  if (!match) return null;
+  const token = match[1] ?? '';
+  const prompt = prompts.find((candidate) => candidate.command === token);
+  if (!prompt) return null;
+  const rawArgs = (match[2] ?? '').trim();
+  return { prompt, args: parseMcpPromptArguments(rawArgs), rawArgs };
+}
+
+/** Validation result for one MCP prompt draft. */
+export interface McpPromptArgumentResult {
+  /** True when the positional values satisfy the prompt's declared arguments. */
+  ok: boolean;
+  /** Declared argument map for `invoke_mcp_prompt`; absent optional args are omitted. */
+  arguments: Record<string, string>;
+  /** User-facing validation error with usage, or null when ok. */
+  error: string | null;
+  /** Usage line including the command name. */
+  usage: string;
+}
+
+/**
+ * Map OpenCode-style positional values onto an MCP prompt's declared
+ * arguments (declaration order). Extra values are rejected rather than
+ * silently dropped; missing required arguments produce a clean error with the
+ * exact usage line. Absent optional arguments are omitted from the map (they
+ * are never sent as empty strings).
+ */
+export function buildMcpPromptArguments(
+  prompt: ComposerMcpPrompt,
+  values: readonly string[],
+): McpPromptArgumentResult {
+  const usage = mcpPromptUsage(prompt);
+  const args: Record<string, string> = {};
+  if (values.length > prompt.arguments.length) {
+    const extra = values.slice(prompt.arguments.length);
+    return {
+      ok: false,
+      arguments: args,
+      usage,
+      error:
+        prompt.arguments.length === 0
+          ? `/${prompt.command} does not take arguments. Usage: ${usage}`
+          : `Too many arguments for /${prompt.command} (unexpected: ${extra
+              .map((value) => JSON.stringify(value))
+              .join(', ')}). Usage: ${usage}`,
+    };
+  }
+  prompt.arguments.forEach((argument, index) => {
+    const value = values[index];
+    if (value !== undefined) args[argument.name] = value;
+  });
+  const missing = prompt.arguments.filter(
+    (argument) => argument.required && args[argument.name] === undefined,
+  );
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      arguments: args,
+      usage,
+      error: `/${prompt.command} needs ${missing
+        .map((argument) => argument.name)
+        .join(', ')}. Usage: ${usage}`,
+    };
+  }
+  return { ok: true, arguments: args, usage, error: null };
+}
+
+/**
  * Merge the host's built-in + custom slash commands with the desktop-only
- * commands. The desktop exposes opencode-like names (`/new` instead of the
- * TUI's `/clear`; `/sessions` is omitted because the sidebar lists sessions),
- * keeps the host's descriptions for its built-ins and appends every custom
- * `.opencode/commands` template (a custom command shadows a same-named
- * desktop command). Falls back to the local built-ins when the host menu is
- * unavailable, so the composer always works.
+ * commands and connected MCP prompts (T57). The desktop exposes opencode-like
+ * names (`/new` instead of the TUI's `/clear`; `/sessions` is omitted because
+ * the sidebar lists sessions), keeps the host's descriptions for its built-ins
+ * and appends every custom `.opencode/commands` template (a custom command
+ * shadows a same-named desktop command). Connected MCP prompts are appended
+ * after custom commands as OpenCode-style `<server>:<prompt>` entries with an
+ * `mcp` payload; a custom command with the same name keeps precedence. Falls
+ * back to the local built-ins when the host menu is unavailable, so the
+ * composer always works; when no server exposes prompts nothing is added.
  */
 export function buildDesktopCommands(menu: ComposerMenu | null): ComposerCommand[] {
   const host = menu?.commands ?? [];
@@ -660,5 +772,19 @@ export function buildDesktopCommands(menu: ComposerMenu | null): ComposerCommand
     );
   }
   commands.push(...customs);
+  const taken = new Set(commands.map((command) => command.name.trim().toLowerCase()));
+  for (const prompt of menu?.mcp_prompts ?? []) {
+    const name = prompt.command.trim();
+    if (name.length === 0 || taken.has(name.toLowerCase())) continue;
+    taken.add(name.toLowerCase());
+    commands.push({
+      name,
+      description: prompt.description.trim() || `MCP prompt from ${prompt.server}`,
+      hint: prompt.hint,
+      template: null,
+      builtin: false,
+      mcp: prompt,
+    });
+  }
   return commands;
 }

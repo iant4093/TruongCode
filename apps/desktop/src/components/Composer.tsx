@@ -203,6 +203,7 @@ function ComposerImpl({
   quotes,
   onRemoveQuote,
   onClearQuotes,
+  mcpPromptHint = null,
 }: {
   value: string;
   onChange: (next: string) => void;
@@ -317,6 +318,15 @@ function ComposerImpl({
   onRemoveQuote: (id: string) => void;
   /** Remove every quote card (Clear all). */
   onClearQuotes: () => void;
+  /**
+   * T57: inline helper for an active MCP prompt command draft: prompt name,
+   * usage line and a positional-argument validation error (null when valid).
+   */
+  mcpPromptHint?: {
+    title: string;
+    usage: string;
+    error: string | null;
+  } | null;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
@@ -1063,6 +1073,7 @@ function ComposerImpl({
         >
           <Terminal size={13} className="composer-popup-icon" aria-hidden="true" />
           <span className="composer-popup-name mono">/{item.command.name}</span>
+          {item.command.mcp && <span className="composer-popup-badge">MCP</span>}
           <span className="composer-popup-description">{item.command.description}</span>
           {item.command.hint && (
             <span className="composer-popup-hint mono">{item.command.hint}</span>
@@ -1354,6 +1365,23 @@ function ComposerImpl({
           onClick={syncCaret}
           disabled={locked}
         />
+        {mcpPromptHint && (
+          <div
+            className={`composer-mcp-hint${mcpPromptHint.error ? ' is-error' : ''}`}
+            role="status"
+            data-testid="composer-mcp-hint"
+            title={mcpPromptHint.error ?? `MCP prompt · ${mcpPromptHint.title}`}
+          >
+            <span className="composer-popup-badge">MCP</span>
+            <span className="composer-mcp-hint-title mono">{mcpPromptHint.title}</span>
+            <span className="composer-mcp-hint-usage mono">{mcpPromptHint.usage}</span>
+            {mcpPromptHint.error !== null && (
+              <span className="composer-mcp-hint-error" role="alert">
+                {mcpPromptHint.error}
+              </span>
+            )}
+          </div>
+        )}
         <div className="composer-toolbar">
           <div className="composer-toolbar-main">
             <button

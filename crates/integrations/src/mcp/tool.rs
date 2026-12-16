@@ -1,6 +1,7 @@
 //! `opencode_core::tool::Tool` adapter for one discovered MCP tool.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use opencode_core::permission::PermissionAction;
@@ -23,6 +24,7 @@ pub struct McpTool {
     name: String,
     description: String,
     parameters: Value,
+    request_timeout: Duration,
 }
 
 impl McpTool {
@@ -31,6 +33,7 @@ impl McpTool {
         server: &str,
         name: &str,
         descriptor: &McpToolDescriptor,
+        request_timeout: Duration,
     ) -> Self {
         Self {
             client,
@@ -39,6 +42,7 @@ impl McpTool {
             name: name.to_owned(),
             description: descriptor.description.clone(),
             parameters: descriptor.input_schema.clone(),
+            request_timeout,
         }
     }
 
@@ -93,10 +97,20 @@ impl Tool for McpTool {
         let call = self
             .client
             .call_tool(&self.original_name, Value::Object(arguments));
+        // Per-call timeout (T57): a server that stops answering never parks the turn forever.
+        let bounded = tokio::time::timeout(self.request_timeout, call);
         let outcome = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
-            result = call => result.map_err(|error| tool_error_from_mcp(&error))?,
+            result = bounded => match result {
+                Ok(result) => result.map_err(|error| tool_error_from_mcp(&error))?,
+                Err(_) => {
+                    return Err(ToolError::Timeout(format!(
+                        "MCP tool `{}` on server `{}` did not answer within {:?}",
+                        self.name, self.server, self.request_timeout
+                    )))
+                }
+            },
         };
         if outcome.is_error {
             let message = if outcome.content.trim().is_empty() {
@@ -115,7 +129,9 @@ impl Tool for McpTool {
 
 fn tool_error_from_mcp(error: &McpError) -> ToolError {
     match error {
-        McpError::StartupTimeout { .. } => ToolError::Timeout(error.to_string()),
+        McpError::StartupTimeout { .. } | McpError::RequestTimeout { .. } => {
+            ToolError::Timeout(error.to_string())
+        }
         McpError::Io(_) => ToolError::Io(error.to_string()),
         _ => ToolError::Other(error.to_string()),
     }

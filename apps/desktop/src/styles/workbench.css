@@ -6012,6 +6012,16 @@
   flex: 1 1 200px;
 }
 
+.mcp-row-caps {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 .mcp-row-keys {
   margin-top: 3px;
   overflow-wrap: anywhere;
@@ -14154,6 +14164,37 @@ html[data-resolved-scheme='light'] .settings-worktree-startup-output > pre {
   line-height: 1.4;
   pointer-events: none;
   user-select: none;
+}
+
+.composer-mcp-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px 2px 4px 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.composer-mcp-hint-title {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.composer-mcp-hint-usage {
+  flex: none;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.composer-mcp-hint-error {
+  flex: 1 1 100%;
+  min-width: 0;
+  color: var(--danger-text);
+  overflow-wrap: anywhere;
 }
 
 .composer-attachments {

@@ -55,6 +55,7 @@ import {
   getSetupInfo,
   getWorktreeSettings,
   installNativeUpdate,
+  invokeMcpPrompt,
   listOpenInEditors,
   listProjects,
   listWorktrees,
@@ -211,7 +212,13 @@ import {
   modelDisplayName,
   pluralize,
 } from './lib/format';
-import { buildDesktopCommands, commandPrefill } from './lib/composer';
+import {
+  buildDesktopCommands,
+  buildMcpPromptArguments,
+  commandPrefill,
+  matchMcpPromptDraft,
+  mcpPromptUsage,
+} from './lib/composer';
 import { sameProjectPath, shellBreadcrumb } from './lib/projects';
 import { adjacentSessionId, fallbackSessionId, sessionSubtreeIds, sessionTitle } from './lib/sessions';
 import { buildSessionLinkIndex, selectMentionSessions } from './lib/sessionMentions';
@@ -1410,7 +1417,7 @@ export function App() {
    * saved in the active session's queue. Alt+Enter is queue-first even while
    * idle: the queue then drains immediately from the head.
    */
-  function handleQueueDraft() {
+  async function handleQueueDraft() {
     flushPendingDeltas();
     const cur = ref.current;
     // T34: the queue is text-only. Never enqueue (or silently drop) a prompt
@@ -1431,12 +1438,20 @@ export function App() {
     ) {
       return;
     }
+    // T57: queue the expanded MCP prompt text (arguments validated first); on
+    // error the raw command draft, quotes and queue stay untouched.
+    const expanded = await expandMcpPromptDraft(cur.draft);
+    if (expanded !== null && 'busy' in expanded) return;
+    if (expanded !== null && 'error' in expanded) {
+      pushToast('error', expanded.error);
+      return;
+    }
     const sessionId = cur.board.activeSessionId;
     // T46: queue the composed prompt (quoted context + user text) so the
     // queued item and the eventual `send_prompt` carry the quotes exactly
     // once. Cards are cleared only after a successful enqueue; a rejected
     // enqueue (full / too long) leaves the draft, quotes and queue untouched.
-    const composed = composePromptWithQuotes(cur.draft, cur.quotes);
+    const composed = composePromptWithQuotes(expanded?.text ?? cur.draft, cur.quotes);
     const result = enqueuePrompt(queuesRef.current, sessionId, composed, {
       now: Date.now(),
     });
@@ -1497,7 +1512,15 @@ export function App() {
       return;
     }
     if (!hasSendablePrompt(cur.draft, 0)) return;
-    const composed = composePromptWithQuotes(cur.draft, cur.quotes);
+    // T57: steer carries the expanded MCP prompt text; a validation/transport
+    // error leaves the raw command draft in place and toasts.
+    const expanded = await expandMcpPromptDraft(cur.draft);
+    if (expanded !== null && 'busy' in expanded) return;
+    if (expanded !== null && 'error' in expanded) {
+      pushToast('error', expanded.error);
+      return;
+    }
+    const composed = composePromptWithQuotes(expanded?.text ?? cur.draft, cur.quotes);
     const draftSnapshot = cur.draft;
     let result: SteerPromptResult;
     try {
@@ -1509,7 +1532,7 @@ export function App() {
         // Stop, a spent step budget and a full pending-steer cap. When the
         // workspace is already idle it drains immediately as a direct send.
         pushToast('info', 'Couldn’t steer — queued as a follow-up.');
-        handleQueueDraft();
+        await handleQueueDraft();
       } else {
         pushToast('error', message);
       }
@@ -1620,6 +1643,10 @@ export function App() {
   // The menu is additive: when the host cannot list files (for example while
   // the runtime is unavailable) the composer keeps its local built-in commands.
   const composerMenuAtRef = useRef(0);
+  // T57: one MCP `prompts/get` at a time; a double Enter while the prompt is
+  // being fetched must never fall through and send the raw `/server:prompt`
+  // text or duplicate the turn.
+  const mcpPromptBusyRef = useRef(false);
   async function refreshComposerMenu(force = false): Promise<void> {
     if (ref.current.phase !== 'ready') return;
     const now = Date.now();
@@ -1639,6 +1666,45 @@ export function App() {
     // visible while it loads).
     void refreshHomeOverview();
   }, []);
+
+  // --- MCP prompt slash commands (T57) -------------------------------------
+  // A draft starting with a connected `/server:prompt args…` command is
+  // expanded through `invoke_mcp_prompt` (`prompts/get`) at the submit
+  // boundary: positional arguments are validated against the cached prompt
+  // definition, missing required/extra arguments are rejected with usage, and
+  // the rendered prompt text (with its `MCP prompt · server/prompt` marker) is
+  // what send/queue/steer then carries. Returns null for every ordinary draft,
+  // so all non-MCP paths stay exactly as they were.
+  async function expandMcpPromptDraft(
+    rawDraft: string,
+  ): Promise<{ text: string } | { error: string } | { busy: true } | null> {
+    const match = matchMcpPromptDraft(rawDraft, ref.current.composerMenu?.mcp_prompts ?? []);
+    if (match === null) return null;
+    // A second Enter while the first `prompts/get` is in flight is ignored
+    // silently (the first submit owns the draft) — never send raw command text.
+    if (mcpPromptBusyRef.current) return { busy: true };
+    const validated = buildMcpPromptArguments(match.prompt, match.args);
+    if (!validated.ok) {
+      return {
+        error:
+          validated.error ??
+          `Invalid arguments for /${match.prompt.command}. Usage: ${validated.usage}`,
+      };
+    }
+    mcpPromptBusyRef.current = true;
+    try {
+      const result = await invokeMcpPrompt(
+        match.prompt.server,
+        match.prompt.name,
+        validated.arguments,
+      );
+      return { text: result.text };
+    } catch (reason) {
+      return { error: describeError(reason) };
+    } finally {
+      mcpPromptBusyRef.current = false;
+    }
+  }
 
   // --- Recent projects (project switcher) ---------------------------------
   // Best-effort: a failed refresh keeps the previous list, and the menu always
@@ -3041,13 +3107,24 @@ export function App() {
     ) {
       return;
     }
+    // T57: resolve a leading MCP prompt command (`/server:prompt args…`) to
+    // the rendered `prompts/get` text before anything is cleared or sent; a
+    // validation/transport error keeps the draft untouched and toasts.
+    const expanded = await expandMcpPromptDraft(cur.draft);
+    if (expanded !== null && 'busy' in expanded) return;
+    if (expanded !== null && 'error' in expanded) {
+      pushToast('error', expanded.error);
+      return;
+    }
     // T46: compose the quoted context once, at the send boundary. The raw
     // draft (persisted by drafts, restored on failure) stays the user's words;
     // the composed text is what the optimistic bubble, `send_prompt`, prompt
     // history and the persisted transcript carry. With no quote cards,
-    // `composePromptWithQuotes` returns `cur.draft` unchanged — the historical
-    // payload is preserved exactly.
-    const rawPrompt = cur.draft;
+    // `composePromptWithQuotes` returns the prompt unchanged — the historical
+    // payload is preserved exactly. For MCP prompts the expanded text is the
+    // prompt and the raw command draft is what a failed send restores (T57).
+    const rawDraft = cur.draft;
+    const rawPrompt = expanded?.text ?? rawDraft;
     const prompt = composePromptWithQuotes(rawPrompt, cur.quotes);
     const quotes = cur.quotes;
     // T34: snapshot the staged images for this send. They are cleared
@@ -3125,14 +3202,14 @@ export function App() {
       // Keep the user's text: restore the raw draft when the composer is still
       // empty so a failed send can be retried without retyping (and persist it
       // again). The raw text — not the composed prompt — is restored, so the
-      // retry recomposes the quotes exactly once.
+      // retry recomposes the quotes exactly once and re-invokes an MCP prompt.
       if (ref.current.draft.length === 0) {
-        persistDraftForSession(ref.current.board.activeSessionId, rawPrompt);
+        persistDraftForSession(ref.current.board.activeSessionId, rawDraft);
       }
       update((s) => ({
         ...s,
         board: next,
-        draft: s.draft.length === 0 ? rawPrompt : s.draft,
+        draft: s.draft.length === 0 ? rawDraft : s.draft,
         // Failed send keeps the staged images so the user can retry without
         // re-attaching. If new images were staged while the send was in
         // flight, keep those instead (never merge beyond the caps).
@@ -6311,6 +6388,21 @@ export function App() {
   function handleComposerCommand(command: ComposerCommand) {
     const cur = ref.current;
     if (cur.phase !== 'ready') return;
+    // T57: choosing an MCP prompt row inserts `/server:prompt ` into the draft
+    // (never sends by itself). The user types positional arguments and presses
+    // Enter; the send/queue/steer boundary resolves `prompts/get`.
+    if (command.mcp) {
+      const insertion = `/${command.mcp.command} `;
+      persistDraftForSession(ref.current.board.activeSessionId, insertion);
+      update((s) => ({
+        ...s,
+        draft: insertion,
+        historyCursor: null,
+        historyDraft: '',
+        focusSignal: s.focusSignal + 1,
+      }));
+      return;
+    }
     const name = command.name.trim().toLowerCase();
     // Custom command templates and prompt-prefill commands fill the composer
     // and focus it; nothing runs until the user sends.
@@ -7200,7 +7292,7 @@ export function App() {
     void handleSend();
   }, []);
   const onQueueStable = useCallback(() => {
-    handleQueueDraft();
+    void handleQueueDraft();
   }, []);
   const onSteerStable = useCallback(() => {
     void handleSteerDraft();
@@ -7466,6 +7558,19 @@ export function App() {
     () => buildDesktopCommands(state.composerMenu),
     [state.composerMenu],
   );
+  // T57: when the draft starts with a connected MCP prompt command, show the
+  // prompt name, usage line and any positional-argument validation error under
+  // the textarea (the send boundary re-validates and never sends raw args).
+  const mcpPromptHint = useMemo(() => {
+    const match = matchMcpPromptDraft(state.draft, state.composerMenu?.mcp_prompts ?? []);
+    if (match === null) return null;
+    const validated = buildMcpPromptArguments(match.prompt, match.args);
+    return {
+      title: `${match.prompt.server}/${match.prompt.name}`,
+      usage: mcpPromptUsage(match.prompt),
+      error: validated.error,
+    };
+  }, [state.draft, state.composerMenu]);
   const composerFiles = state.composerMenu?.files ?? NO_FILES;
   const composerSkills = state.composerMenu?.skills ?? NO_SKILLS;
 
@@ -8370,6 +8475,7 @@ export function App() {
           quotes={state.quotes}
           onRemoveQuote={handleRemoveQuote}
           onClearQuotes={handleClearQuotes}
+          mcpPromptHint={mcpPromptHint}
           terminalOpen={state.terminalOpen}
           onToggleTerminal={onToggleTerminalStable}
           terminalShortcut={shortcuts.terminal}

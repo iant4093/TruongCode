@@ -479,6 +479,12 @@ export interface ComposerCommand {
   template: string | null;
   /** True for built-in commands, false for workspace command templates. */
   builtin: boolean;
+  /**
+   * T57: client-only marker for an MCP prompt row. Present only on rows derived
+   * from `ComposerMenu.mcp_prompts`; never sent by the host and never part of
+   * `.opencode/commands` templates.
+   */
+  mcp?: ComposerMcpPrompt;
 }
 
 /**
@@ -502,7 +508,69 @@ export interface ComposerSkill {
   path: string;
 }
 
-/** Composer autocomplete payload: slash commands, `@` workspace files and loaded skills. */
+/** One declared argument of an MCP prompt (T57). */
+export interface ComposerMcpPromptArgument {
+  /** Argument name sent in `prompts/get` `arguments`. */
+  name: string;
+  /** Optional server-provided description. */
+  description: string | null;
+  /** True when the prompt declares the argument as required. */
+  required: boolean;
+}
+
+/**
+ * One connected MCP prompt exposed as a composer slash command (T57).
+ *
+ * `command` is the OpenCode-style `<sanitized server>:<sanitized prompt>` name
+ * without the leading `/`; selecting the row inserts `/command ` into the
+ * draft. Positional arguments (`/command arg1 "arg two"`) are parsed against
+ * `arguments` and `invoke_mcp_prompt` fetches the rendered prompt on submit.
+ */
+export interface ComposerMcpPrompt {
+  /** Slash command name without the leading `/`, e.g. `demo:review`. */
+  command: string;
+  /** Configured MCP server name (lookup key for `invoke_mcp_prompt`). */
+  server: string;
+  /** Original prompt name (lookup key for `invoke_mcp_prompt`). */
+  name: string;
+  /** Optional display title from the server. */
+  title: string | null;
+  /** One-line description shown in the composer popup. */
+  description: string;
+  /** Declared arguments in server order. */
+  arguments: ComposerMcpPromptArgument[];
+  /** Usage hint without the command name, e.g. `<topic> [style]`; null when none. */
+  hint: string | null;
+}
+
+/** One rendered message of an MCP `prompts/get` result (T57). */
+export interface McpPromptMessage {
+  /** `user` or `assistant`. */
+  role: 'user' | 'assistant';
+  /** Model-readable text (text/embedded text resource, or a media placeholder). */
+  content: string;
+}
+
+/** Result of `invoke_mcp_prompt`: the rendered prompt ready to send (T57). */
+export interface McpPromptResult {
+  /** Configured server name. */
+  server: string;
+  /** Original prompt name. */
+  name: string;
+  /** Optional prompt title from the cached definition. */
+  title: string | null;
+  /** `MCP prompt · server/prompt` marker followed by the rendered messages. */
+  text: string;
+  /** Parsed messages in server order (never raw base64 payloads). */
+  messages: McpPromptMessage[];
+  /** True when any message content was truncated at the size cap. */
+  truncated: boolean;
+}
+
+/**
+ * Composer autocomplete payload: slash commands, `@` workspace files, loaded
+ * skills and connected MCP prompts (T57).
+ */
 export interface ComposerMenu {
   /** Built-in commands first, then custom `.opencode/commands` entries. */
   commands: ComposerCommand[];
@@ -510,6 +578,8 @@ export interface ComposerMenu {
   files: string[];
   /** Loaded global + project skills for `@` mentions, sorted by id (T33). */
   skills: ComposerSkill[];
+  /** Connected MCP prompts exposed as `<server>:<prompt>` slash commands (T57). */
+  mcp_prompts: ComposerMcpPrompt[];
 }
 
 // ---------------------------------------------------------------------------
@@ -947,6 +1017,18 @@ export interface McpServerSetting {
   env_keys: string[];
   /** Names of configured request headers — never values. */
   header_keys: string[];
+  /** Whether the live runtime has this server connected (T57). */
+  connected: boolean;
+  /** Number of tools registered from the connected server (0 when not connected). */
+  tool_count: number;
+  /** Number of prompts cached from the connected server's `prompts/list` (T57). */
+  prompt_count: number;
+  /** Number of resources cached from the connected server's `resources/list` (T57). */
+  resource_count: number;
+  /** Number of resource templates cached from `resources/templates/list` (T57). */
+  resource_template_count: number;
+  /** True when the connected server supplied non-empty `initialize` instructions (T57). */
+  has_instructions: boolean;
 }
 
 /** One key/value row in the MCP add/edit form. */
@@ -1564,6 +1646,20 @@ export function readImageAttachment(path: string): Promise<ReadImageAttachment> 
  */
 export function getComposerMenu(): Promise<ComposerMenu> {
   return invoke<ComposerMenu>('get_composer_menu');
+}
+
+/**
+ * T57: invoke one connected MCP prompt (`prompts/get`) and return the rendered
+ * prompt text ready to send as the next user prompt. `arguments` maps declared
+ * prompt argument names to string values; missing required or unknown arguments,
+ * unknown prompts/servers and transport failures reject with clean error strings.
+ */
+export function invokeMcpPrompt(
+  server: string,
+  prompt: string,
+  args: Record<string, string>,
+): Promise<McpPromptResult> {
+  return invoke<McpPromptResult>('invoke_mcp_prompt', { server, prompt, arguments: args });
 }
 
 /**

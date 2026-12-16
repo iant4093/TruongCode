@@ -81,15 +81,40 @@
 //!   `Mcp-Session-Id`) and retries the request once; a second 404 is reported as a normal HTTP
 //!   error.
 //!
+//! # Prompts, resources and server instructions (T57)
+//!
+//! After `tools/list`, each connected server's advertised `prompts` and `resources` capabilities
+//! are listed once and cached on the connection (bounded pages/items/cursors, non-fatal per
+//! server, all within the startup budget): `prompts/list`, `resources/list` and best-effort
+//! `resources/templates/list`. A server that does not advertise a capability is not asked, and a
+//! JSON-RPC `-32601` (method not found) answer is treated as an empty list without warning spam.
+//! `initialize`'s optional `instructions` string is captured per server (trimmed, 8 KiB cap) and
+//! exposed through [`McpManager::instructions`] for the runtime system prompt.
+//!
+//! * [`McpManager::prompts`] returns cached prompt definitions with a unique composer command
+//!   name (`<sanitized server>:<sanitized prompt>`); [`McpManager::get_prompt`] validates
+//!   required/unknown arguments and calls `prompts/get` under a per-call timeout, rendering
+//!   text and embedded text resources while summarizing images/audio/binary resources as
+//!   placeholders. Messages are combined into one user prompt (assistant messages prefixed
+//!   `Assistant: `), with a `MCP prompt · server/prompt` marker in
+//!   [`McpPromptResult::submission_text`].
+//! * [`McpManager::resource_catalog`] / [`McpManager::read_resource`] call `resources/list`,
+//!   `resources/templates/list` and `resources/read` live under the same timeout. Text and
+//!   blob payloads share a 64 KiB budget with explicit truncation notices.
+//! * [`ListMcpResourcesTool`] (`list_mcp_resources`) and [`ReadMcpResourceTool`]
+//!   (`read_mcp_resource`) expose the catalog/reads as read-only agent tools gated by the
+//!   `Read` permission action (`mcp resources`, `mcp resources: <server>`,
+//!   `mcp resource: <server>:<uri>`), so Plan/Explore keep access and user `read` rules apply.
+//!
 //! This is a deliberately thin JSON-RPC client built on the pinned `reqwest`/`tokio` crates rather
 //! than the pinned `rmcp` 3.14 client: rmcp 3.14 negotiates the newer `2026-07-28` sessionless
 //! protocol by default and drives a heavier worker/service layer; the subset needed here
-//! (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`) is small and easier to
-//! keep deterministic against local mock servers. This client advertises revision `2025-06-18` and
-//! does **not** implement the `2026-07-28` sessionless handshake (its `_meta` envelope and
-//! `supportedVersions` negotiation); servers that only speak `2026-07-28` are not supported yet.
-//! OAuth, resources, prompts, elicitation, sampling and server-initiated requests beyond `ping`
-//! are intentionally out of scope.
+//! (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`, `prompts/*`,
+//! `resources/*`) is small and easier to keep deterministic against local mock servers. This
+//! client advertises revision `2025-06-18` and does **not** implement the `2026-07-28` sessionless
+//! handshake (its `_meta` envelope and `supportedVersions` negotiation); servers that only speak
+//! `2026-07-28` are not supported yet. OAuth, elicitation, sampling, resource subscriptions and
+//! server-initiated requests beyond `ping` are intentionally out of scope.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -98,13 +123,38 @@ use serde::{Deserialize, Serialize};
 
 mod client;
 mod http;
+mod limits;
 mod manager;
+mod prompts;
 mod protocol;
+mod resource_tool;
+mod resources;
 mod stdio;
 mod tool;
 mod transport;
 
-pub use manager::{McpManager, McpServerInfo, McpServerOutcome};
+pub use limits::{
+    MAX_ARGUMENT_NAME_CHARS, MAX_CURSOR_CHARS, MAX_HINT_CHARS, MAX_INSTRUCTIONS_BYTES,
+    MAX_INSTRUCTIONS_TOTAL_BYTES, MAX_LIST_PAGES, MAX_METADATA_CHARS, MAX_MIME_CHARS,
+    MAX_NAME_CHARS, MAX_PROMPTS_PER_SERVER, MAX_PROMPT_ARGUMENTS, MAX_PROMPT_ARGUMENT_BYTES,
+    MAX_PROMPT_ARGUMENT_CHARS, MAX_PROMPT_MESSAGES, MAX_PROMPT_MESSAGE_BYTES,
+    MAX_PROMPT_NAME_CHARS, MAX_PROMPT_TOTAL_BYTES, MAX_RESOURCES_PER_SERVER, MAX_RESOURCE_CONTENTS,
+    MAX_RESOURCE_READ_BYTES, MAX_RESOURCE_TEMPLATES_PER_SERVER, MAX_RESOURCE_URI_CHARS,
+};
+pub use manager::{
+    render_instructions_section, McpManager, McpServerInfo, McpServerInstructions,
+    McpServerOutcome, DEFAULT_REQUEST_TIMEOUT,
+};
+pub use prompts::{
+    McpPromptArgument, McpPromptInfo, McpPromptMessage, McpPromptResult, McpPromptRole,
+};
+pub use resource_tool::{
+    ListMcpResourcesTool, ReadMcpResourceTool, LIST_MCP_RESOURCES_TOOL, READ_MCP_RESOURCE_TOOL,
+};
+pub use resources::{
+    McpResourceCatalog, McpResourceContent, McpResourceInfo, McpResourceRead,
+    McpResourceTemplateInfo, McpServerFailure,
+};
 pub use tool::McpTool;
 
 /// Default per-server startup timeout (10 seconds).
@@ -305,4 +355,57 @@ pub enum McpError {
     /// I/O failure while writing to a stdio transport.
     #[error("MCP i/o error: {0}")]
     Io(String),
+    /// A connected server did not answer `operation` within the per-call timeout.
+    #[error("MCP server `{server}` did not answer {operation} within {timeout:?}")]
+    RequestTimeout {
+        /// Configured server name.
+        server: String,
+        /// Operation label (for example `prompts/get` or `resources/read`).
+        operation: &'static str,
+        /// The per-call timeout that elapsed.
+        timeout: Duration,
+    },
+    /// An MCP operation failed with server/operation context.
+    #[error("MCP server `{server}` {operation} failed: {message}")]
+    Operation {
+        /// Configured server name.
+        server: String,
+        /// Operation label (for example `prompts/get` or `resources/read`).
+        operation: &'static str,
+        /// Underlying diagnostic (secret-free).
+        message: String,
+    },
+    /// A prompt or resource operation named a server that is not connected.
+    #[error("MCP server `{server}` is not connected")]
+    ServerNotConnected {
+        /// Requested server name.
+        server: String,
+    },
+    /// Prompt arguments were missing, unknown or over the caps.
+    #[error("MCP prompt `{server}:{prompt}`: {message}")]
+    InvalidPromptArguments {
+        /// Configured server name.
+        server: String,
+        /// Original prompt name.
+        prompt: String,
+        /// User-facing validation message including usage.
+        message: String,
+    },
+    /// No MCP servers are currently connected.
+    #[error("No MCP servers are connected.")]
+    NoServersConnected,
+    /// The requested resource is not available on the target server(s).
+    #[error("MCP resource `{uri}` is not available: {message}")]
+    ResourceNotAvailable {
+        /// Requested resource URI.
+        uri: String,
+        /// Clean explanation (server without resources, rejected URI, per-server failures).
+        message: String,
+    },
+    /// A resource URI was empty, too long or contained control characters.
+    #[error("invalid MCP resource URI: {message}")]
+    InvalidResourceUri {
+        /// What is wrong with the URI.
+        message: String,
+    },
 }

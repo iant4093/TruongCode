@@ -254,6 +254,20 @@ pub struct McpServerSettingDto {
     pub env_keys: Vec<String>,
     /// Sorted names of configured request headers — **never** values.
     pub header_keys: Vec<String>,
+    /// Whether the live runtime currently has this server connected (T57). False for
+    /// disabled, failed or not-yet-connected entries.
+    pub connected: bool,
+    /// Number of tools registered from the connected server (0 when not connected).
+    pub tool_count: usize,
+    /// Number of prompts cached from the connected server's `prompts/list` (T57).
+    pub prompt_count: usize,
+    /// Number of resources cached from the connected server's `resources/list` (T57).
+    pub resource_count: usize,
+    /// Number of resource templates cached from `resources/templates/list` (T57).
+    pub resource_template_count: usize,
+    /// True when the connected server supplied non-empty `initialize` instructions (T57).
+    /// The instructions text itself is never sent to the webview.
+    pub has_instructions: bool,
 }
 
 /// Settings overview returned by `get_settings_overview` / `set_permission` (T6.3).
@@ -570,9 +584,74 @@ pub struct ComposerSkill {
     pub path: String,
 }
 
+/// One declared argument of an MCP prompt exposed as a composer slash command (T57).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposerMcpPromptArgument {
+    /// Argument name sent in `prompts/get` `arguments`.
+    pub name: String,
+    /// Optional server-provided description.
+    pub description: Option<String>,
+    /// True when the prompt declares the argument as required.
+    pub required: bool,
+}
+
+/// One connected MCP prompt exposed as a composer slash command (T57).
+///
+/// `command` is the OpenCode-style `<sanitized server>:<sanitized prompt>` name
+/// (unique across connected servers, without the leading `/`). Selecting the
+/// prompt inserts `/command ` into the draft; positional arguments are parsed
+/// against `arguments` and sent to `invoke_mcp_prompt`. Prompt results are
+/// fetched on submit, never cached in the webview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposerMcpPrompt {
+    /// Slash command name without the leading `/`, e.g. `demo:review`.
+    pub command: String,
+    /// Configured MCP server name (lookup key for `invoke_mcp_prompt`).
+    pub server: String,
+    /// Original prompt name (lookup key for `invoke_mcp_prompt`).
+    pub name: String,
+    /// Optional display title from the server.
+    pub title: Option<String>,
+    /// One-line description shown in the composer popup.
+    pub description: String,
+    /// Declared arguments in server order.
+    pub arguments: Vec<ComposerMcpPromptArgument>,
+    /// Usage hint without the command name, e.g. `<topic> [style]`; `None` when the
+    /// prompt takes no arguments.
+    pub hint: Option<String>,
+}
+
+/// One rendered message of an MCP `prompts/get` result (T57).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPromptMessageDto {
+    /// `user` or `assistant`.
+    pub role: String,
+    /// Model-readable text (text/embedded text resource, or a media placeholder).
+    pub content: String,
+}
+
+/// Result of `invoke_mcp_prompt` (T57): the rendered prompt ready to send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPromptResultDto {
+    /// Configured server name.
+    pub server: String,
+    /// Original prompt name.
+    pub name: String,
+    /// Optional prompt title from the cached definition.
+    pub title: Option<String>,
+    /// Submission text: a `MCP prompt · server/prompt` source marker followed by the
+    /// rendered messages (assistant messages prefixed `Assistant: `). The composer
+    /// sends this as the next user prompt through the normal send/steer/queue path.
+    pub text: String,
+    /// Parsed messages in server order (never includes raw base64 payloads).
+    pub messages: Vec<McpPromptMessageDto>,
+    /// True when any message content was truncated at the size cap.
+    pub truncated: bool,
+}
+
 /// Complete composer autocomplete payload returned by `get_composer_menu`:
-/// slash commands, `@` workspace files (normalized relative paths) and loaded
-/// agent skills.
+/// slash commands, `@` workspace files (normalized relative paths), loaded
+/// agent skills and connected MCP prompts (T57).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComposerMenu {
     /// Built-in commands first, then custom `.opencode/commands` entries.
@@ -581,6 +660,9 @@ pub struct ComposerMenu {
     pub files: Vec<String>,
     /// Loaded global + project skills for `@` mentions, sorted by id.
     pub skills: Vec<ComposerSkill>,
+    /// Connected MCP prompts exposed as `<server>:<prompt>` slash commands, sorted by
+    /// server then prompt name. Empty when no server connected or advertises prompts.
+    pub mcp_prompts: Vec<ComposerMcpPrompt>,
 }
 
 // ---------------------------------------------------------------------------
@@ -975,6 +1057,7 @@ mod tests {
                 scope: "project".to_owned(),
                 path: "/work/demo/.opencode/skills/release-notes/SKILL.md".to_owned(),
             }],
+            mcp_prompts: Vec::new(),
         };
         let value = serde_json::to_value(&menu).expect("serialize composer menu");
         assert_eq!(
@@ -1006,6 +1089,7 @@ mod tests {
                         "path": "/work/demo/.opencode/skills/release-notes/SKILL.md",
                     },
                 ],
+                "mcp_prompts": [],
             })
         );
         let round_trip: ComposerMenu =

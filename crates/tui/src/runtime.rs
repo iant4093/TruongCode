@@ -53,6 +53,7 @@
 //! `NonInteractive` `Ask` → `Deny` and explicit `Deny` rules) so the CLI can
 //! exit `2` even when the agent turn itself completed.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,7 +86,10 @@ use opencode_integrations::config::{
     LoadedConfig,
 };
 use opencode_integrations::lsp::{LspConfig, LspManager};
-use opencode_integrations::mcp::{McpManager, McpServerConfig, McpServerOutcome};
+use opencode_integrations::mcp::{
+    render_instructions_section, ListMcpResourcesTool, McpManager, McpServerConfig,
+    McpServerOutcome, ReadMcpResourceTool, LIST_MCP_RESOURCES_TOOL, READ_MCP_RESOURCE_TOOL,
+};
 use opencode_providers::anthropic::{AnthropicConfig, AnthropicProvider};
 use opencode_providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
 use opencode_storage::repository::{
@@ -391,16 +395,20 @@ pub struct Runtime {
     /// Effective system prompt for [`Runtime::model`]: the loaded prompt
     /// (bundled or overridden) optimized for the selected model id via
     /// [`optimize_system_prompt`], followed by the concise **Available skills**
-    /// listing when any skills are loaded (T33), followed by layered `AGENTS.md`
-    /// instructions when present. Model addenda therefore always precede the
-    /// skills listing and project instructions, and project instructions stay
-    /// last. With no skills loaded the prompt is unchanged from pre-T33
-    /// composition.
+    /// listing when any skills are loaded (T33), followed by the bounded MCP
+    /// server instructions section when connected servers supplied `initialize`
+    /// instructions (T57), followed by layered `AGENTS.md` instructions when
+    /// present. Model addenda therefore always precede the skills listing, MCP
+    /// instructions and project instructions, and project instructions stay
+    /// last. With no skills and no MCP instructions the prompt is unchanged
+    /// from pre-T33 composition.
     pub system_prompt: String,
     /// Tool registry registered on every runner: all built-in tools followed
     /// by the `skill` loader tool when skills are loaded (T33), then the
-    /// connected MCP tools. `AgentRunner::new` appends the built-in `subagent`
-    /// tool because [`Runtime::runner_for`] wires [`SubagentConfig`].
+    /// connected MCP tools and — when at least one MCP server connected — the
+    /// read-only `list_mcp_resources` / `read_mcp_resource` tools (T57).
+    /// `AgentRunner::new` appends the built-in `subagent` tool because
+    /// [`Runtime::runner_for`] wires [`SubagentConfig`].
     pub tools: Vec<Arc<dyn Tool>>,
     /// In-memory file freshness tracker shared by the tools (clear it after an
     /// undo so later edits must re-read).
@@ -581,18 +589,17 @@ impl Runtime {
             None => None,
         };
 
-        // --- system prompt = model-optimized prompt + skills + AGENTS.md -----
+        // --- system prompt: model-optimized prompt + skills ------------------
         // The model addendum is selected from the effective model chosen above
         // and applied to whichever base prompt was loaded (bundled or user
-        // override). The concise skill listing comes next and the layered
-        // instructions always stay last. With no loaded skills the prompt is
+        // override). The concise skill listing comes next. Connected MCP
+        // servers' `initialize` instructions (T57) are appended after the MCP
+        // connect below, and the layered AGENTS.md instructions always stay
+        // last. With no loaded skills and no MCP instructions the prompt is
         // byte-for-byte the pre-T33 composition.
         let optimized_prompt = optimize_system_prompt(&loaded.system_prompt.content, &model.id);
-        let system_prompt = compose_system_prompt_with_skills(
-            &optimized_prompt,
-            &loaded.skills,
-            &loaded.instructions.text,
-        );
+        let prompt_with_skills =
+            compose_system_prompt_with_skills(&optimized_prompt, &loaded.skills, "");
 
         // --- persistence, snapshots, events -----------------------------------
         let db_path = database_path(&loaded.paths);
@@ -660,6 +667,22 @@ impl Runtime {
             mcp.connect_all(&enabled_servers).await
         };
         tools.extend(mcp.tools());
+        // T57: read-only MCP resource tools exist only when at least one server
+        // connected, so a workspace without MCP keeps the exact built-in tool
+        // list. They are read-only, so Plan/Explore keep them.
+        if !mcp.servers().is_empty() {
+            tools.push(Arc::new(ListMcpResourcesTool::new(mcp.clone())));
+            tools.push(Arc::new(ReadMcpResourceTool::new(mcp.clone())));
+        }
+        // T57: bounded server instructions go after skills and before layered
+        // AGENTS.md (which stays last). Sorted by server name; absent when no
+        // connected server supplied instructions.
+        let mcp_section = render_instructions_section(&mcp.instructions());
+        let prompt_with_mcp = match &mcp_section {
+            Some(section) => compose_system_prompt(&prompt_with_skills, section),
+            None => prompt_with_skills,
+        };
+        let system_prompt = compose_system_prompt(&prompt_with_mcp, &loaded.instructions.text);
 
         // --- lazy LSP manager rooted at the workspace --------------------------
         let lsp = Arc::new(LspManager::with_config(
@@ -696,6 +719,13 @@ impl Runtime {
             mcp_outcomes,
             tool_output_dir,
         })
+    }
+
+    /// The bounded MCP server instructions section for the currently connected
+    /// servers (T57), or `None` when no server supplied non-empty `initialize`
+    /// instructions.
+    pub fn mcp_instructions_section(&self) -> Option<String> {
+        render_instructions_section(&self.mcp.instructions())
     }
 
     /// Publish the `SessionCreated` event for an already-persisted session
@@ -744,6 +774,29 @@ impl Runtime {
     /// [`AgentRunner::cancel`] or [`spawn_ctrl_c_canceller`]).
     pub fn runner_for(&self, session: &SessionRecord) -> AgentRunner {
         let store: Arc<dyn MessageStore> = Arc::new(self.repository.clone());
+        // T57: the same MCP instructions section is available to every runner
+        // that can reach MCP tools: the main turn, General, Explore (read-only
+        // resource tools only) and custom subagents whose tool policy includes
+        // at least one MCP tool. Compaction and titling keep their own separate
+        // prompts and are never touched.
+        let mcp_section = self.mcp_instructions_section();
+        let mcp_connected = !self.mcp.servers().is_empty();
+        let mut mcp_tool_names: BTreeSet<String> = self
+            .mcp
+            .tools()
+            .iter()
+            .map(|tool| tool.name().to_owned())
+            .collect();
+        if mcp_connected {
+            mcp_tool_names.insert(LIST_MCP_RESOURCES_TOOL.to_owned());
+            mcp_tool_names.insert(READ_MCP_RESOURCE_TOOL.to_owned());
+        }
+        let with_mcp = |prompt: String| -> String {
+            match &mcp_section {
+                Some(section) => compose_system_prompt(&prompt, section),
+                None => prompt,
+            }
+        };
         let snapshots: Arc<dyn SnapshotManager> = Arc::new(self.snapshot_manager.clone());
         let file_tracker: Arc<dyn FileTracker> = self.file_tracker.clone();
         let lsp_client: Arc<dyn LspClient> = self.lsp.clone();
@@ -771,10 +824,10 @@ impl Runtime {
                 Arc::clone(&self.explore_provider),
                 self.explore_model.clone(),
             )
-            .with_system_prompt(optimize_system_prompt(
+            .with_system_prompt(with_mcp(optimize_system_prompt(
                 DEFAULT_EXPLORE_SYSTEM_PROMPT,
                 &self.explore_model.id,
-            )),
+            ))),
         )
         // T47: the write-capable General child gets its own provider/model and
         // the concise general prompt optimized for that model id, exactly like
@@ -784,17 +837,17 @@ impl Runtime {
                 Arc::clone(&self.general_provider),
                 self.general_model.clone(),
             )
-            .with_system_prompt(optimize_system_prompt(
+            .with_system_prompt(with_mcp(optimize_system_prompt(
                 DEFAULT_GENERAL_SYSTEM_PROMPT,
                 &self.general_model.id,
-            )),
+            ))),
         );
         // T52: custom subagents use their loaded prompt body verbatim, the
         // resolved provider/model (definition `model` override or Automatic)
         // and the definition's tool/temperature/step policy. The body is not
         // model-optimized: a custom prompt is user-authored and sent as written.
         if !self.custom_agents.is_empty() {
-            let custom = self.custom_subagent_configs();
+            let custom = self.custom_subagent_configs(mcp_section.as_deref(), &mcp_tool_names);
             config = config.with_custom_subagents(custom);
         }
         // A dedicated title model overrides only the detached titler; the main
@@ -809,7 +862,11 @@ impl Runtime {
     /// (T52): definition body as system prompt, resolved provider/model, tool
     /// policy mapped to [`CustomSubagentTools`], and optional temperature and
     /// step budget.
-    fn custom_subagent_configs(&self) -> Vec<CustomSubagentConfig> {
+    fn custom_subagent_configs(
+        &self,
+        mcp_section: Option<&str>,
+        mcp_tool_names: &BTreeSet<String>,
+    ) -> Vec<CustomSubagentConfig> {
         self.custom_agents
             .iter()
             .map(|custom| {
@@ -822,12 +879,30 @@ impl Runtime {
                         CustomSubagentTools::Except(names.clone())
                     }
                 };
+                // T57: append the MCP instructions section only when this
+                // custom agent's tool policy leaves it with an MCP tool
+                // (normal server tools or the read-only resource tools).
+                let includes_mcp = match &custom.definition.tools {
+                    CustomAgentToolPolicy::Inherit => !mcp_tool_names.is_empty(),
+                    CustomAgentToolPolicy::Allow(names) => {
+                        names.iter().any(|name| mcp_tool_names.contains(name))
+                    }
+                    CustomAgentToolPolicy::Disable(names) => {
+                        mcp_tool_names.iter().any(|name| !names.contains(name))
+                    }
+                };
+                let system_prompt = match (includes_mcp, mcp_section) {
+                    (true, Some(section)) => {
+                        compose_system_prompt(&custom.definition.body, section)
+                    }
+                    _ => custom.definition.body.clone(),
+                };
                 let mut config = CustomSubagentConfig::new(
                     custom.definition.name.clone(),
                     custom.definition.description.clone(),
                     Arc::clone(&custom.provider),
                     custom.model.clone(),
-                    custom.definition.body.clone(),
+                    system_prompt,
                 )
                 .with_tools(tools);
                 if let Some(max_steps_per_turn) = custom.definition.max_steps_per_turn {
