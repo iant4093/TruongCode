@@ -1258,6 +1258,63 @@ export interface SettingsOverview {
   custom_agent_notices: string[];
   permissions: PermissionSetting[];
   mcp_servers: McpServerSetting[];
+  /**
+   * Custom slash commands (T79) read live from the project
+   * `.opencode/commands/` and global `commands/` directories. For each name
+   * the project row (effective) comes before a shadowed global row; both
+   * scopes stay listed so either file can be edited or deleted. Templates are
+   * user content shown only in the user's own Settings editor.
+   */
+  custom_commands: CustomCommandSetting[];
+  /**
+   * Non-fatal custom-command loader notices (skipped malformed/symlinked
+   * files or directories); secret-free.
+   */
+  custom_command_notices: string[];
+}
+
+/** T79: layer a custom command file lives in (`project` overrides `global`). */
+export type CustomCommandScope = 'project' | 'global';
+
+/**
+ * One custom command file row for Settings → Commands (T79). Unlike the
+ * composer's effective slash menu, both scopes stay visible: a global command
+ * hidden by a same-named project command is still listed with
+ * `shadowed: true`, and the project row carries `overrides_global: true`.
+ */
+export interface CustomCommandSetting {
+  /** Command name without the leading slash (filename stem). */
+  name: string;
+  /** One-line `description` frontmatter value, or `null` when absent. */
+  description: string | null;
+  /** Optional `argument-hint` frontmatter value. */
+  argument_hint: string | null;
+  /** Prompt template body (Markdown; may contain `$ARGUMENTS` / `$1..$N`). */
+  template: string;
+  /** `project` (`.opencode/commands`) or `global` (`commands`) layer. */
+  scope: CustomCommandScope;
+  /** Source Markdown file path, normalized to `/` separators (display only). */
+  path: string;
+  /** True for a project command that overrides a same-named global command. */
+  overrides_global: boolean;
+  /** True for a global command hidden by a same-named project command. */
+  shadowed: boolean;
+  /** Names of unknown frontmatter keys preserved verbatim when editing. */
+  extra_fields: string[];
+}
+
+/** T79: editor input for `save_custom_command`. */
+export interface CustomCommandInput {
+  /** Command name without the leading slash (`[a-z0-9][a-z0-9_-]{0,31}`). */
+  name: string;
+  /** Required one-line description (≤200 characters). */
+  description: string;
+  /** Optional one-line argument hint (≤120 characters); blank/omitted = none. */
+  argument_hint?: string | null;
+  /** Required prompt template body (≤16 KiB). */
+  body: string;
+  /** `project` or `global`. */
+  scope: CustomCommandScope;
 }
 
 /**
@@ -1291,6 +1348,30 @@ export type AgentOption = CustomAgentSetting;
  */
 export function getSettingsOverview(): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('get_settings_overview');
+}
+
+/**
+ * T79: create or edit one custom command Markdown file in the project
+ * `.opencode/commands/` or global `commands/` directory. Saving an existing
+ * name in the same scope edits that file (unknown frontmatter preserved); the
+ * same name may exist in both scopes (project overrides global). Resolves with
+ * the refreshed overview; the composer slash menu is read live so the command
+ * is usable immediately without a restart. Rejects with a clean string for
+ * validation, reserved built-in names, symlinked paths and malformed files.
+ */
+export function saveCustomCommand(input: CustomCommandInput): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('save_custom_command', { input });
+}
+
+/**
+ * T79: delete one custom command file from the project or global scope and
+ * resolve with the refreshed overview. A missing command is a clean error.
+ */
+export function deleteCustomCommand(
+  name: string,
+  scope: CustomCommandScope,
+): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('delete_custom_command', { name, scope });
 }
 
 /**

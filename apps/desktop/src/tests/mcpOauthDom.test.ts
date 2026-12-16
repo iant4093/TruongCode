@@ -62,6 +62,8 @@ function overview(mcp_servers: McpServerSetting[]): SettingsOverview {
     general_model: null,
     custom_agents: [],
     custom_agent_notices: [],
+    custom_commands: [],
+    custom_command_notices: [],
     permissions: [],
     mcp_servers,
   };

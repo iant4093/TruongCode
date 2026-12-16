@@ -13,6 +13,7 @@ import {
   ArrowLeft,
   Bell,
   Boxes,
+  Command,
   Folder,
   GitBranch,
   Info,
@@ -25,6 +26,8 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import type {
+  CustomCommandInput,
+  CustomCommandScope,
   HomeOverview,
   McpServerInput,
   PermissionEffect,
@@ -43,6 +46,7 @@ import { ServerPanel } from './ServerPanel';
 import type { UiPreferences } from '../lib/preferences';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import type { ShellPhase } from './Sidebar';
+import { CommandsPanel } from './CommandsPanel';
 import { McpPanel, PermissionsPanel, ShortcutsPanel } from './SettingsPanels';
 import { WorktreesPanel } from './WorktreesPanel';
 import {
@@ -63,6 +67,7 @@ const SETTINGS_TAB_ICONS = {
   shortcuts: Keyboard,
   providers: Plug,
   models: Boxes,
+  commands: Command,
   projects: Folder,
   worktrees: GitBranch,
   about: Info,
@@ -100,6 +105,8 @@ export function SettingsView({
   onSetTitleModel,
   onSetSubagentModel,
   onSetGeneralModel,
+  onSaveCustomCommand,
+  onDeleteCustomCommand,
   setupInfo,
   setupLoading,
   setupError,
@@ -195,6 +202,13 @@ export function SettingsView({
   onSetTitleModel: (model: string | null) => void;
   onSetSubagentModel: (model: string | null) => void;
   onSetGeneralModel: (model: string | null) => void;
+  /** T79: save (create/edit) one custom command; resolves with the host error or null. */
+  onSaveCustomCommand: (input: CustomCommandInput) => Promise<string | null>;
+  /** T79: delete one project/global custom command; resolves with the host error or null. */
+  onDeleteCustomCommand: (
+    name: string,
+    scope: CustomCommandScope,
+  ) => Promise<string | null>;
   setupInfo: SetupInfo | null;
   setupLoading: boolean;
   setupError: string | null;
@@ -462,6 +476,19 @@ export function SettingsView({
               onSetGeneralModel={onSetGeneralModel}
               customAgents={overview?.custom_agents ?? []}
               customAgentNotices={overview?.custom_agent_notices ?? []}
+            />
+          )}
+
+          {activeTab === 'commands' && (
+            <CommandsPanel
+              phase={phase}
+              locked={inFlight}
+              overview={overview}
+              loading={overviewLoading}
+              error={overviewError}
+              onRetry={onRefreshOverview}
+              onSave={onSaveCustomCommand}
+              onDelete={onDeleteCustomCommand}
             />
           )}
 

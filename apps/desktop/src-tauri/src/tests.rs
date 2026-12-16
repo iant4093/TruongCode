@@ -10496,11 +10496,12 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
         .build()
         .expect("create mock webview");
 
-    // `get_settings_overview` (no args): config path + 8 permissions + 2 global MCP servers.
+    // `get_settings_overview` (no args): config path + 8 permissions + 2 global MCP
+    // servers + the T79 custom-command rows/notices.
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 8, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 10, "exact overview keys: {object:?}");
     assert!(object.contains_key("config_path"));
     assert!(object.contains_key("title_model"));
     assert!(object.contains_key("subagent_model"));
@@ -10509,6 +10510,18 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     assert!(object.contains_key("custom_agent_notices"));
     assert!(object.contains_key("permissions"));
     assert!(object.contains_key("mcp_servers"));
+    assert!(object.contains_key("custom_commands"));
+    assert!(object.contains_key("custom_command_notices"));
+    assert_eq!(
+        overview["custom_commands"],
+        json!([]),
+        "no custom command files in this workspace yields an empty list"
+    );
+    assert_eq!(
+        overview["custom_command_notices"],
+        json!([]),
+        "no skipped command files yields no notices"
+    );
     assert!(
         overview["title_model"].is_null(),
         "missing title_model is Automatic"
@@ -24329,6 +24342,735 @@ async fn new_thread_and_empty_session_ipc_commands_are_registered() {
         after,
         json!([]),
         "the created session has content and is not empty"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T79 — custom commands manager
+// ---------------------------------------------------------------------------
+
+fn custom_command_input(name: &str, scope: &str) -> crate::dto::CustomCommandInputDto {
+    crate::dto::CustomCommandInputDto {
+        name: name.to_owned(),
+        description: "Review a change with the team checklist".to_owned(),
+        argument_hint: Some("<focus>".to_owned()),
+        body: "Review the following carefully: $ARGUMENTS".to_owned(),
+        scope: scope.to_owned(),
+    }
+}
+
+fn custom_command_names(menu: &crate::dto::ComposerMenu) -> Vec<(String, bool)> {
+    menu.commands
+        .iter()
+        .map(|command| (command.name.clone(), command.builtin))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_commands_crud_updates_overview_and_slash_menu_live_and_preserves_scopes() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    // Baseline: eight TUI built-ins in the host menu, no custom files.
+    let menu = runtime.composer_menu().await.expect("baseline menu");
+    assert_eq!(menu.commands.len(), 8);
+    assert!(menu.commands.iter().all(|command| command.builtin));
+    let overview = runtime
+        .settings_overview()
+        .await
+        .expect("baseline overview");
+    assert!(overview.custom_commands.is_empty());
+    assert!(overview.custom_command_notices.is_empty());
+
+    // Create a project command: it appears in the overview and slash menu at
+    // once (both read the command directories live; no runtime rebuild).
+    let overview = runtime
+        .save_custom_command(custom_command_input("review2", "project"))
+        .await
+        .expect("save project command");
+    assert_eq!(overview.custom_commands.len(), 1);
+    let row = &overview.custom_commands[0];
+    let project_path = fixture.workspace.join(".opencode/commands/review2.md");
+    assert_eq!(row.name, "review2");
+    assert_eq!(
+        row.description.as_deref(),
+        Some("Review a change with the team checklist")
+    );
+    assert_eq!(row.argument_hint.as_deref(), Some("<focus>"));
+    assert_eq!(row.template, "Review the following carefully: $ARGUMENTS");
+    assert_eq!(row.scope, "project");
+    assert_eq!(row.path, opencode_core::normalize_path(&project_path));
+    assert!(!row.overrides_global);
+    assert!(!row.shadowed);
+    assert!(row.extra_fields.is_empty());
+    assert!(overview.custom_command_notices.is_empty());
+    let written = std::fs::read_to_string(&project_path).expect("read saved project command");
+    assert!(written.starts_with("---\ndescription: \"Review a change with the team checklist\"\n"));
+    assert!(written.contains("argument-hint: \"<focus>\"\n"));
+    assert!(written.ends_with("Review the following carefully: $ARGUMENTS\n"));
+    assert_eq!(
+        std::fs::read_dir(fixture.workspace.join(".opencode/commands"))
+            .expect("read commands dir")
+            .count(),
+        1,
+        "only the one command file is written (no temp leftovers)"
+    );
+    let global_dir = fixture.paths.global_commands_dir.clone();
+    assert!(
+        !global_dir.exists(),
+        "project save never touches the global layer"
+    );
+
+    let menu = runtime.composer_menu().await.expect("menu after save");
+    assert_eq!(
+        custom_command_names(&menu),
+        vec![
+            ("plan".to_owned(), true),
+            ("build".to_owned(), true),
+            ("compact".to_owned(), true),
+            ("undo".to_owned(), true),
+            ("redo".to_owned(), true),
+            ("clear".to_owned(), true),
+            ("model".to_owned(), true),
+            ("sessions".to_owned(), true),
+            ("review2".to_owned(), false),
+        ],
+        "TUI built-ins stay in palette order; custom command appended"
+    );
+    let custom = menu
+        .commands
+        .iter()
+        .find(|command| command.name == "review2")
+        .expect("custom menu row");
+    assert_eq!(
+        custom.description,
+        "Review a change with the team checklist"
+    );
+    assert_eq!(custom.hint.as_deref(), Some("<focus>"));
+    assert_eq!(
+        custom.template.as_deref(),
+        Some("Review the following carefully: $ARGUMENTS")
+    );
+    assert!(
+        menu.files.iter().all(|path| !path.contains(".opencode")),
+        "hidden command files stay out of @files"
+    );
+
+    // Editing the same name in the same scope updates the one file and both
+    // the overview and the menu.
+    let mut edit = custom_command_input("review2", "project");
+    edit.description = "Edited description".to_owned();
+    edit.body = "Edited template: $ARGUMENTS".to_owned();
+    let overview = runtime
+        .save_custom_command(edit)
+        .await
+        .expect("edit project command");
+    assert_eq!(overview.custom_commands.len(), 1);
+    assert_eq!(
+        overview.custom_commands[0].description.as_deref(),
+        Some("Edited description")
+    );
+    assert_eq!(
+        overview.custom_commands[0].template,
+        "Edited template: $ARGUMENTS"
+    );
+    assert_eq!(
+        std::fs::read_dir(fixture.workspace.join(".opencode/commands"))
+            .expect("read commands dir")
+            .count(),
+        1,
+        "editing replaces the same file"
+    );
+    let menu = runtime.composer_menu().await.expect("menu after edit");
+    let custom = menu
+        .commands
+        .iter()
+        .find(|command| command.name == "review2")
+        .expect("custom row after edit");
+    assert_eq!(
+        custom.template.as_deref(),
+        Some("Edited template: $ARGUMENTS")
+    );
+
+    // A global command with the same name is a separate file: both rows stay
+    // visible in Settings and the project one wins in the effective menu.
+    let mut global = custom_command_input("review2", "global");
+    global.description = "Global variant".to_owned();
+    global.body = "Global template: $ARGUMENTS".to_owned();
+    global.argument_hint = None;
+    let overview = runtime
+        .save_custom_command(global)
+        .await
+        .expect("save global command");
+    assert_eq!(overview.custom_commands.len(), 2, "both scopes stay listed");
+    let project_row = &overview.custom_commands[0];
+    assert_eq!(project_row.scope, "project");
+    assert!(
+        project_row.overrides_global,
+        "project row overrides the global command"
+    );
+    assert!(!project_row.shadowed);
+    let global_row = &overview.custom_commands[1];
+    assert_eq!(global_row.scope, "global");
+    assert!(!global_row.overrides_global);
+    assert!(
+        global_row.shadowed,
+        "global row is shadowed by the project command"
+    );
+    assert_eq!(global_row.template, "Global template: $ARGUMENTS");
+    assert_eq!(global_row.argument_hint, None);
+    assert!(fixture
+        .paths
+        .global_commands_dir
+        .join("review2.md")
+        .is_file());
+    let menu = runtime
+        .composer_menu()
+        .await
+        .expect("menu with both scopes");
+    let custom_rows: Vec<&crate::dto::ComposerCommand> = menu
+        .commands
+        .iter()
+        .filter(|command| !command.builtin)
+        .collect();
+    assert_eq!(
+        custom_rows.len(),
+        1,
+        "project command overrides the global one in the menu"
+    );
+    assert_eq!(custom_rows[0].name, "review2");
+    assert_eq!(
+        custom_rows[0].template.as_deref(),
+        Some("Edited template: $ARGUMENTS")
+    );
+    assert_eq!(custom_rows[0].description, "Edited description");
+    assert_eq!(
+        menu.commands
+            .iter()
+            .filter(|command| command.builtin)
+            .count(),
+        8
+    );
+
+    // A malformed file added after startup: the tolerant menu/overview keep
+    // working with a notice, the malformed file is never overwritten, and the
+    // valid commands are untouched.
+    let broken_path = fixture.workspace.join(".opencode/commands/broken.md");
+    let malformed = "---\ndescription: \"unterminated\n---\nBroken body\n";
+    std::fs::write(&broken_path, malformed).expect("write malformed command");
+    let overview = runtime
+        .settings_overview()
+        .await
+        .expect("overview with malformed");
+    assert_eq!(overview.custom_commands.len(), 2, "valid rows still listed");
+    assert_eq!(overview.custom_command_notices.len(), 1);
+    assert!(overview.custom_command_notices[0].contains("/broken"));
+    assert!(overview.custom_command_notices[0].contains("unterminated"));
+    let menu = runtime
+        .composer_menu()
+        .await
+        .expect("menu with malformed file");
+    let custom_rows: Vec<&str> = menu
+        .commands
+        .iter()
+        .filter(|command| !command.builtin)
+        .map(|command| command.name.as_str())
+        .collect();
+    assert_eq!(custom_rows, vec!["review2"]);
+    let error = runtime
+        .save_custom_command(custom_command_input("broken", "project"))
+        .await
+        .expect_err("malformed existing file must not be overwritten");
+    assert!(error.contains("malformed"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(&broken_path).expect("read broken"),
+        malformed
+    );
+    std::fs::remove_file(&broken_path).expect("remove malformed file for the delete checks");
+
+    // Delete the global layer first: the project command stays effective.
+    let overview = runtime
+        .delete_custom_command("review2", "global")
+        .await
+        .expect("delete global command");
+    assert_eq!(overview.custom_commands.len(), 1);
+    assert_eq!(overview.custom_commands[0].scope, "project");
+    assert!(!overview.custom_commands[0].overrides_global);
+    assert!(!fixture
+        .paths
+        .global_commands_dir
+        .join("review2.md")
+        .exists());
+    assert!(project_path.is_file());
+    assert_eq!(
+        runtime
+            .composer_menu()
+            .await
+            .expect("menu after global delete")
+            .commands
+            .iter()
+            .filter(|command| !command.builtin)
+            .count(),
+        1
+    );
+
+    // Delete the project layer: no custom commands remain; the built-ins and
+    // the other command files are intact.
+    let overview = runtime
+        .delete_custom_command("review2", "project")
+        .await
+        .expect("delete project command");
+    assert!(overview.custom_commands.is_empty());
+    assert!(!project_path.exists());
+    let menu = runtime.composer_menu().await.expect("menu after deletes");
+    assert_eq!(menu.commands.len(), 8);
+    assert!(menu.commands.iter().all(|command| command.builtin));
+    let error = runtime
+        .delete_custom_command("review2", "project")
+        .await
+        .expect_err("second delete is not found");
+    assert_eq!(
+        error,
+        "command `/review2` was not found in the project scope"
+    );
+
+    // Validation and path-safety errors are clean strings and never write.
+    let error = runtime
+        .save_custom_command(custom_command_input("review", "project"))
+        .await
+        .expect_err("reserved built-in name");
+    assert!(error.contains("built-in command"), "{error}");
+    let error = runtime
+        .save_custom_command(custom_command_input("../escape", "project"))
+        .await
+        .expect_err("path-like name");
+    assert!(error.contains("not a valid command name"), "{error}");
+    let mut empty_description = custom_command_input("standup", "project");
+    empty_description.description = "   ".to_owned();
+    let error = runtime
+        .save_custom_command(empty_description)
+        .await
+        .expect_err("empty description");
+    assert!(error.contains("description"), "{error}");
+    let mut oversized = custom_command_input("standup", "project");
+    oversized.body = "x".repeat(opencode_integrations::config::COMMAND_BODY_MAX_BYTES + 1);
+    let error = runtime
+        .save_custom_command(oversized)
+        .await
+        .expect_err("oversized body");
+    assert!(error.contains("16 KiB"), "{error}");
+    let error = runtime
+        .save_custom_command(custom_command_input("standup", "elsewhere"))
+        .await
+        .expect_err("unknown scope");
+    assert!(error.contains("unknown command scope"), "{error}");
+    assert!(!fixture
+        .workspace
+        .join(".opencode/commands/review.md")
+        .exists());
+    assert!(!fixture
+        .workspace
+        .join(".opencode/commands/standup.md")
+        .exists());
+    assert!(!fixture.workspace.join("escape.md").exists());
+    assert_eq!(
+        std::fs::read_dir(fixture.workspace.join(".opencode/commands"))
+            .expect("read commands dir")
+            .count(),
+        0,
+        "failed saves never leave files behind"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_commands_can_be_saved_while_a_turn_runs_and_follow_workspace_switches() {
+    let provider = MockProvider::start(vec![ScriptedTurn::delayed(
+        text_turn("slow reply"),
+        Duration::from_millis(1500),
+    )])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    let overview = runtime
+        .save_custom_command(custom_command_input("review2", "project"))
+        .await
+        .expect("save before turn");
+    assert_eq!(overview.custom_commands.len(), 1);
+
+    // Start a slow turn: saving/deleting a command while it runs is allowed
+    // (it only affects future prompts) and does not cancel the turn.
+    runtime.new_session().await.expect("new session");
+    runtime
+        .send_prompt("slow turn")
+        .await
+        .expect("send slow turn");
+    let mut busy = false;
+    let deadline = Instant::now() + Duration::from_millis(1000);
+    while Instant::now() < deadline {
+        if runtime.snapshot().await.expect("snapshot").busy {
+            busy = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(busy, "the delayed turn should report busy");
+
+    let overview = runtime
+        .save_custom_command(custom_command_input("standup", "project"))
+        .await
+        .expect("save while a turn is running");
+    let names: Vec<&str> = overview
+        .custom_commands
+        .iter()
+        .map(|row| row.name.as_str())
+        .collect();
+    assert_eq!(names, ["review2", "standup"]);
+    let menu = runtime.composer_menu().await.expect("menu while busy");
+    let custom_rows: Vec<&str> = menu
+        .commands
+        .iter()
+        .filter(|command| !command.builtin)
+        .map(|command| command.name.as_str())
+        .collect();
+    assert_eq!(custom_rows, ["review2", "standup"]);
+    assert_eq!(
+        menu.commands
+            .iter()
+            .filter(|command| command.builtin)
+            .count(),
+        8,
+        "TUI built-ins are unaffected by custom commands"
+    );
+
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(!idle.busy, "the running turn still finishes normally");
+
+    // Switching workspace reloads project commands from the new workspace's
+    // `.opencode/commands`; the old workspace's commands are not shown.
+    let second = fixture.add_workspace("workspace-two");
+    let second_commands = second.join(".opencode/commands");
+    std::fs::create_dir_all(&second_commands).expect("create second commands dir");
+    std::fs::write(
+        second_commands.join("other.md"),
+        "---\ndescription: Other workspace command\n---\nOther body: $ARGUMENTS\n",
+    )
+    .expect("write other workspace command");
+    runtime
+        .open_workspace(&second.to_string_lossy())
+        .await
+        .expect("switch to workspace two");
+    let menu = runtime
+        .composer_menu()
+        .await
+        .expect("menu in workspace two");
+    let custom_rows: Vec<&str> = menu
+        .commands
+        .iter()
+        .filter(|command| !command.builtin)
+        .map(|command| command.name.as_str())
+        .collect();
+    assert_eq!(
+        custom_rows,
+        ["other"],
+        "project commands follow the active workspace"
+    );
+    let overview = runtime
+        .settings_overview()
+        .await
+        .expect("overview in workspace two");
+    assert_eq!(overview.custom_commands.len(), 1);
+    assert_eq!(overview.custom_commands[0].name, "other");
+    assert_eq!(overview.custom_commands[0].scope, "project");
+    assert_eq!(overview.custom_command_notices.len(), 0);
+
+    // A project save writes into the active workspace, never the previous one.
+    runtime
+        .save_custom_command(custom_command_input("second", "project"))
+        .await
+        .expect("save in workspace two");
+    assert!(second_commands.join("second.md").is_file());
+    assert!(!fixture
+        .workspace
+        .join(".opencode/commands/second.md")
+        .exists());
+    let menu = runtime
+        .composer_menu()
+        .await
+        .expect("menu after second save");
+    let custom_rows: Vec<&str> = menu
+        .commands
+        .iter()
+        .filter(|command| !command.builtin)
+        .map(|command| command.name.as_str())
+        .collect();
+    assert_eq!(custom_rows, ["other", "second"]);
+
+    // Switching back restores the first workspace's commands and hides the
+    // other workspace's project commands.
+    runtime
+        .open_workspace(&fixture.workspace.to_string_lossy())
+        .await
+        .expect("switch back to workspace one");
+    let menu = runtime
+        .composer_menu()
+        .await
+        .expect("menu back in workspace one");
+    let custom_rows: Vec<&str> = menu
+        .commands
+        .iter()
+        .filter(|command| !command.builtin)
+        .map(|command| command.name.as_str())
+        .collect();
+    assert_eq!(custom_rows, ["review2", "standup"]);
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_command_ipc_save_delete_and_composer_menu_refresh_wire() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // Baseline: overview carries the additive custom-command keys and the host
+    // menu carries only the eight built-ins.
+    let overview =
+        invoke_ipc(&webview, "get_settings_overview", json!({})).expect("baseline overview IPC ok");
+    assert_eq!(overview["custom_commands"], json!([]));
+    assert_eq!(overview["custom_command_notices"], json!([]));
+    let menu = invoke_ipc(&webview, "get_composer_menu", json!({})).expect("baseline menu IPC ok");
+    assert_eq!(menu["commands"].as_array().expect("commands").len(), 8);
+
+    // `save_custom_command` takes `{ input: { ...snake_case fields } }` and
+    // resolves with the refreshed overview (same shape as `get_settings_overview`).
+    let saved = invoke_ipc(
+        &webview,
+        "save_custom_command",
+        json!({
+            "input": {
+                "name": "review2",
+                "description": "Review with the team checklist",
+                "argument_hint": "<focus>",
+                "body": "Review the diff carefully: $ARGUMENTS",
+                "scope": "project"
+            }
+        }),
+    )
+    .expect("save_custom_command IPC ok");
+    let rows = saved["custom_commands"]
+        .as_array()
+        .expect("custom_commands rows");
+    assert_eq!(rows.len(), 1);
+    let row = rows[0].as_object().expect("custom command row object");
+    let mut row_keys: Vec<&str> = row.keys().map(String::as_str).collect();
+    row_keys.sort_unstable();
+    assert_eq!(
+        row_keys,
+        [
+            "argument_hint",
+            "description",
+            "extra_fields",
+            "name",
+            "overrides_global",
+            "path",
+            "scope",
+            "shadowed",
+            "template"
+        ],
+        "exact custom command row keys"
+    );
+    assert_eq!(rows[0]["name"], "review2");
+    assert_eq!(rows[0]["description"], "Review with the team checklist");
+    assert_eq!(rows[0]["argument_hint"], "<focus>");
+    assert_eq!(rows[0]["template"], "Review the diff carefully: $ARGUMENTS");
+    assert_eq!(rows[0]["scope"], "project");
+    assert_eq!(rows[0]["overrides_global"], false);
+    assert_eq!(rows[0]["shadowed"], false);
+    assert_eq!(rows[0]["extra_fields"], json!([]));
+    let path = rows[0]["path"].as_str().expect("row path");
+    assert!(
+        path.ends_with("/.opencode/commands/review2.md"),
+        "normalized path: {path}"
+    );
+    assert!(path.starts_with('/'), "absolute normalized path: {path}");
+    assert!(
+        std::path::Path::new(path).is_file(),
+        "saved file exists at {path}"
+    );
+
+    // Slash menu is refreshed immediately: the custom command follows the
+    // eight built-ins with its template and hint intact.
+    let menu = invoke_ipc(&webview, "get_composer_menu", json!({}))
+        .expect("composer menu after save IPC ok");
+    let commands = menu["commands"].as_array().expect("commands");
+    assert_eq!(commands.len(), 9);
+    assert_eq!(commands[8]["name"], "review2");
+    assert_eq!(commands[8]["builtin"], false);
+    assert_eq!(commands[8]["description"], "Review with the team checklist");
+    assert_eq!(commands[8]["hint"], "<focus>");
+    assert_eq!(
+        commands[8]["template"],
+        "Review the diff carefully: $ARGUMENTS"
+    );
+
+    // Saving a global command with the same name keeps both rows; the project
+    // command wins in the menu and the global row is marked shadowed.
+    let saved = invoke_ipc(
+        &webview,
+        "save_custom_command",
+        json!({
+            "input": {
+                "name": "review2",
+                "description": "Global variant",
+                "body": "Global template: $ARGUMENTS",
+                "scope": "global"
+            }
+        }),
+    )
+    .expect("save global command IPC ok");
+    let rows = saved["custom_commands"].as_array().expect("rows");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["scope"], "project");
+    assert_eq!(rows[0]["overrides_global"], true);
+    assert_eq!(rows[0]["shadowed"], false);
+    assert_eq!(rows[1]["scope"], "global");
+    assert_eq!(rows[1]["overrides_global"], false);
+    assert_eq!(rows[1]["shadowed"], true);
+    assert_eq!(rows[1]["argument_hint"], json!(null));
+    let menu = invoke_ipc(&webview, "get_composer_menu", json!({})).expect("menu with shadowing");
+    let commands = menu["commands"].as_array().expect("commands");
+    let custom: Vec<&Value> = commands
+        .iter()
+        .filter(|command| command["builtin"] == false)
+        .collect();
+    assert_eq!(custom.len(), 1);
+    assert_eq!(
+        custom[0]["template"],
+        "Review the diff carefully: $ARGUMENTS"
+    );
+
+    // Reserved built-in names and path-like names are clean IPC errors; the
+    // rejected saves leave both scopes unchanged.
+    let error = invoke_ipc(
+        &webview,
+        "save_custom_command",
+        json!({
+            "input": {
+                "name": "review",
+                "description": "Shadow the built-in",
+                "body": "nope",
+                "scope": "project"
+            }
+        }),
+    )
+    .expect_err("reserved name must be rejected over IPC");
+    let error_text = error
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    assert!(error_text.contains("built-in command"), "{error_text}");
+    let error = invoke_ipc(
+        &webview,
+        "save_custom_command",
+        json!({
+            "input": {
+                "name": "../escape",
+                "description": "Escape",
+                "body": "nope",
+                "scope": "project"
+            }
+        }),
+    )
+    .expect_err("path-like name must be rejected over IPC");
+    let error_text = error
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    assert!(
+        error_text.contains("not a valid command name"),
+        "{error_text}"
+    );
+    assert!(!fixture
+        .workspace
+        .join(".opencode/commands/review.md")
+        .exists());
+    assert!(!fixture.workspace.join("escape.md").exists());
+
+    // Delete global: resolves with the refreshed overview and the project
+    // command stays in the menu. Delete project: the custom command disappears
+    // from both the overview and the slash menu; a second delete is a clean
+    // not-found error.
+    let after_global = invoke_ipc(
+        &webview,
+        "delete_custom_command",
+        json!({"name": "review2", "scope": "global"}),
+    )
+    .expect("delete global IPC ok");
+    assert_eq!(
+        after_global["custom_commands"]
+            .as_array()
+            .expect("rows")
+            .len(),
+        1
+    );
+    assert_eq!(after_global["custom_commands"][0]["scope"], "project");
+    assert_eq!(
+        invoke_ipc(&webview, "get_composer_menu", json!({})).expect("menu after global delete")
+            ["commands"]
+            .as_array()
+            .expect("commands")
+            .len(),
+        9,
+        "project command still in the menu"
+    );
+    let after_project = invoke_ipc(
+        &webview,
+        "delete_custom_command",
+        json!({"name": "review2", "scope": "project"}),
+    )
+    .expect("delete project IPC ok");
+    assert_eq!(after_project["custom_commands"], json!([]));
+    let menu = invoke_ipc(&webview, "get_composer_menu", json!({})).expect("menu after delete");
+    assert_eq!(menu["commands"].as_array().expect("commands").len(), 8);
+    assert!(
+        menu["commands"]
+            .as_array()
+            .expect("commands")
+            .iter()
+            .all(|command| command["builtin"] == true),
+        "only the eight built-ins remain"
+    );
+    let error = invoke_ipc(
+        &webview,
+        "delete_custom_command",
+        json!({"name": "review2", "scope": "project"}),
+    )
+    .expect_err("second delete IPC error");
+    let error_text = error
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    assert_eq!(
+        error_text,
+        "command `/review2` was not found in the project scope"
     );
 
     runtime.shutdown().await;

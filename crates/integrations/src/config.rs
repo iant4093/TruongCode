@@ -206,7 +206,14 @@ pub use auth::{
     load_auth_file, resolve_api_key, resolve_api_key_with_env, save_api_key, AuthFile,
     AuthProvider, AuthStore, KEYCHAIN_SERVICE,
 };
-pub use commands::{load_commands, CommandDefinition};
+pub use commands::{
+    delete_custom_command, load_commands, load_custom_commands, save_custom_command,
+    validate_argument_hint, validate_command_body, validate_command_name,
+    validate_command_name_format, validate_description, CommandDefinition, CommandFileEntry,
+    CommandStoreError, CustomCommandInput, LoadedCustomCommands, COMMAND_ARGUMENT_HINT_MAX_CHARS,
+    COMMAND_BODY_MAX_BYTES, COMMAND_DESCRIPTION_MAX_CHARS, COMMAND_NAME_MAX_CHARS,
+    RESERVED_COMMAND_NAMES,
+};
 pub use error::{ConfigError, MissingApiKey};
 pub use instructions::{
     load_instructions, load_instructions_for, ConfigScope, InstructionFile, Instructions,

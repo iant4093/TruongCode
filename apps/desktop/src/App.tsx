@@ -45,6 +45,7 @@ import {
   closeAllBrowserTabs,
   compactNow,
   createWorktree,
+  deleteCustomCommand,
   deleteMcpServer,
   deleteSession,
   exportSessionJson,
@@ -86,6 +87,7 @@ import {
   revealInFileManager,
   rewindSessionToMessage,
   redoSnapshot,
+  saveCustomCommand,
   sendPrompt,
   sendPromptToSession,
   setAgent,
@@ -109,6 +111,8 @@ import {
   type ComposerCommand,
   type ComposerMenu,
   type ComposerSkill,
+  type CustomCommandInput,
+  type CustomCommandScope,
   type HomeOverview,
   type HomeSession,
   type McpAuthChangedEvent,
@@ -237,6 +241,7 @@ import {
   matchMcpPromptDraft,
   mcpPromptUsage,
 } from './lib/composer';
+import { expandCustomCommandTemplate, matchCustomCommandDraft } from './lib/commands';
 import { sameProjectPath, shellBreadcrumb } from './lib/projects';
 import {
   closeWorkspaceDock,
@@ -1881,7 +1886,7 @@ export function App() {
     }
     // T57: queue the expanded MCP prompt text (arguments validated first); on
     // error the raw command draft, quotes and queue stay untouched.
-    const expanded = await expandMcpPromptDraft(cur.draft);
+    const expanded = await expandCommandDraft(cur.draft);
     if (expanded !== null && 'busy' in expanded) return;
     if (expanded !== null && 'error' in expanded) {
       pushToast('error', expanded.error);
@@ -1955,7 +1960,7 @@ export function App() {
     if (!hasSendablePrompt(cur.draft, 0)) return;
     // T57: steer carries the expanded MCP prompt text; a validation/transport
     // error leaves the raw command draft in place and toasts.
-    const expanded = await expandMcpPromptDraft(cur.draft);
+    const expanded = await expandCommandDraft(cur.draft);
     if (expanded !== null && 'busy' in expanded) return;
     if (expanded !== null && 'error' in expanded) {
       pushToast('error', expanded.error);
@@ -2116,9 +2121,23 @@ export function App() {
   // the rendered prompt text (with its `MCP prompt · server/prompt` marker) is
   // what send/queue/steer then carries. Returns null for every ordinary draft,
   // so all non-MCP paths stay exactly as they were.
-  async function expandMcpPromptDraft(
+  //
+  // T79: a leading **custom** slash command (`/name` or `/name args…`, matched
+  // against the live composer menu) expands its saved Markdown template at the
+  // same send/queue/steer boundary: `$ARGUMENTS` → the typed text, `$1..$N` →
+  // positional arguments (appended after a blank line when no placeholder is
+  // present). Built-ins, MCP prompts (`server:prompt`) and unknown names still
+  // fall through unchanged.
+  async function expandCommandDraft(
     rawDraft: string,
   ): Promise<{ text: string } | { error: string } | { busy: true } | null> {
+    const customMatch = matchCustomCommandDraft(
+      rawDraft,
+      ref.current.composerMenu?.commands ?? [],
+    );
+    if (customMatch !== null) {
+      return { text: expandCustomCommandTemplate(customMatch.template, customMatch.argsText) };
+    }
     const match = matchMcpPromptDraft(rawDraft, ref.current.composerMenu?.mcp_prompts ?? []);
     if (match === null) return null;
     // A second Enter while the first `prompts/get` is in flight is ignored
@@ -3010,6 +3029,71 @@ export function App() {
     } catch (reason) {
       const message = describeError(reason);
       pushToast('error', `Could not update the MCP server: ${message}`);
+      return message;
+    }
+  }
+
+  // Custom command management (T79). Each handler writes one Markdown file on
+  // the host (project `.opencode/commands/` or global `commands/`), resolves
+  // with the refreshed overview and forces the composer menu to reload so the
+  // slash palette includes the change immediately. Saving/deleting is allowed
+  // while a turn runs: the command list is read live and running turns are not
+  // touched (only future prompts see the change). Returns the clean host error
+  // (or null on success) so the editor/delete dialogs can show it inline.
+  async function handleSaveCustomCommand(input: CustomCommandInput): Promise<string | null> {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) {
+      const message = 'Settings are read-only right now; try again in a moment.';
+      pushToast('error', message);
+      return message;
+    }
+    settingsSeqRef.current += 1;
+    try {
+      const overview = await saveCustomCommand(input);
+      update((s) => ({
+        ...s,
+        settingsOverview: overview,
+        settingsLoading: false,
+        settingsError: null,
+      }));
+      composerMenuAtRef.current = 0;
+      void refreshComposerMenu(true);
+      const scopeLabel = input.scope === 'project' ? 'project' : 'global';
+      pushToast('success', `Command /${input.name.trim()} saved to ${scopeLabel} commands.`);
+      return null;
+    } catch (reason) {
+      const message = describeError(reason);
+      pushToast('error', `Could not save the command: ${message}`);
+      return message;
+    }
+  }
+
+  async function handleDeleteCustomCommand(
+    name: string,
+    scope: CustomCommandScope,
+  ): Promise<string | null> {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) {
+      const message = 'Settings are read-only right now; try again in a moment.';
+      pushToast('error', message);
+      return message;
+    }
+    settingsSeqRef.current += 1;
+    try {
+      const overview = await deleteCustomCommand(name, scope);
+      update((s) => ({
+        ...s,
+        settingsOverview: overview,
+        settingsLoading: false,
+        settingsError: null,
+      }));
+      composerMenuAtRef.current = 0;
+      void refreshComposerMenu(true);
+      pushToast('success', `Command /${name} deleted from ${scope} commands.`);
+      return null;
+    } catch (reason) {
+      const message = describeError(reason);
+      pushToast('error', `Could not delete the command: ${message}`);
       return message;
     }
   }
@@ -4054,7 +4138,7 @@ export function App() {
     // T57: resolve a leading MCP prompt command (`/server:prompt args…`) to
     // the rendered `prompts/get` text before anything is cleared or sent; a
     // validation/transport error keeps the draft untouched and toasts.
-    const expanded = await expandMcpPromptDraft(cur.draft);
+    const expanded = await expandCommandDraft(cur.draft);
     if (expanded !== null && 'busy' in expanded) {
       sendInFlightRef.current = false;
       return;
@@ -10523,6 +10607,8 @@ export function App() {
         onSetTitleModel={(model) => void handleSetTitleModel(model)}
         onSetSubagentModel={(model) => void handleSetSubagentModel(model)}
         onSetGeneralModel={(model) => void handleSetGeneralModel(model)}
+        onSaveCustomCommand={handleSaveCustomCommand}
+        onDeleteCustomCommand={handleDeleteCustomCommand}
         setupInfo={state.settingsSetup}
         setupLoading={state.settingsSetupLoading}
         setupError={state.settingsSetupError}
