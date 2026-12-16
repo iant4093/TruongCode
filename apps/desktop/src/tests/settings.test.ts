@@ -44,7 +44,7 @@ import {
 } from '../lib/settings';
 
 describe('settings tabs', () => {
-  it('lists OpenCode-order settings pages incl. Server, with our advanced pages last (T9/T14)', () => {
+  it('lists OpenCode-order settings pages incl. Worktrees and Server, with our advanced pages last (T9/T14/T37)', () => {
     expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual([
       'preferences',
       'appearance',
@@ -53,6 +53,7 @@ describe('settings tabs', () => {
       'providers',
       'models',
       'projects',
+      'worktrees',
       'about',
       'server',
       'permissions',
@@ -66,6 +67,7 @@ describe('settings tabs', () => {
       'Providers',
       'Models',
       'Projects',
+      'Worktrees',
       'About',
       'Server',
       'Permissions',
@@ -75,7 +77,8 @@ describe('settings tabs', () => {
     const ids = SETTINGS_TABS.map((tab) => tab.id) as string[];
     expect(ids.indexOf('notifications')).toBe(ids.indexOf('appearance') + 1);
     expect(ids.indexOf('server')).toBe(ids.indexOf('about') + 1);
-    for (const omitted of ['extensions', 'worktrees', 'pairing', 'browser', 'experimental', 'questions']) {
+    expect(ids.indexOf('worktrees')).toBe(ids.indexOf('projects') + 1);
+    for (const omitted of ['extensions', 'pairing', 'browser', 'experimental', 'questions']) {
       expect(ids).not.toContain(omitted);
     }
   });

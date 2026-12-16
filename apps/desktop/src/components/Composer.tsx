@@ -33,6 +33,7 @@ import {
   ChevronsUpDown,
   FileText,
   Folder,
+  GitBranch,
   ListPlus,
   Plus,
   Sparkles,
@@ -75,6 +76,7 @@ import { Dropdown } from './Dropdown';
 import { PLUS_MENU_ID, PlusMenu, type PlusMenuAction } from './PlusMenu';
 import { PROJECT_MENU_ID } from './ProjectMenu';
 import { Spinner } from './ui';
+import { WORKTREE_MENU_ID } from './WorktreeMenu';
 
 const MIN_HEIGHT = 46;
 const MAX_HEIGHT = 192;
@@ -121,6 +123,12 @@ function ComposerImpl({
   projectMenuOpen,
   projectDisabled,
   onOpenProjectMenu,
+  worktreeLabel,
+  worktreeTitle,
+  worktreeActive,
+  worktreeMenuOpen,
+  worktreeDisabled,
+  onOpenWorktreeMenu,
   onCommand,
   onMenuOpen,
   onAttachError,
@@ -178,6 +186,18 @@ function ComposerImpl({
   projectDisabled: boolean;
   /** Open the shared recent-project menu anchored to the project button. */
   onOpenProjectMenu: (anchor: HTMLElement) => void;
+  /** T37: compact location-control label (`Worktrees` or the current worktree name). */
+  worktreeLabel: string;
+  /** Full tooltip for the worktree control (branch/path or repository context). */
+  worktreeTitle: string;
+  /** True when the active workspace is a linked worktree. */
+  worktreeActive: boolean;
+  /** True while the App-owned worktree picker is open. */
+  worktreeMenuOpen: boolean;
+  /** True while switching/opening is unavailable. */
+  worktreeDisabled: boolean;
+  /** Open the worktree picker anchored to the worktree button. */
+  onOpenWorktreeMenu: (anchor: HTMLElement) => void;
   /** Desktop command list (built-ins merged with custom `.opencode/commands`). */
   commands: readonly ComposerCommand[];
   /** Workspace-relative files offered for `@` context mentions. */
@@ -1062,6 +1082,25 @@ function ComposerImpl({
               >
                 <Folder size={13} strokeWidth={1.7} aria-hidden="true" />
                 <span className="project-switcher-name">{projectName}</span>
+                <ChevronsUpDown size={12} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={`project-switcher composer-worktree-switcher${
+                  worktreeActive ? ' is-worktree-active' : ''
+                }`}
+                aria-haspopup="dialog"
+                aria-expanded={worktreeMenuOpen}
+                aria-controls={worktreeMenuOpen ? WORKTREE_MENU_ID : undefined}
+                aria-label={`Worktrees. ${
+                  worktreeActive ? `Current worktree: ${worktreeLabel}.` : 'Choose or create a worktree.'
+                }`}
+                title={worktreeTitle}
+                disabled={worktreeDisabled || workspacePath.trim().length === 0}
+                onClick={(event) => onOpenWorktreeMenu(event.currentTarget)}
+              >
+                <GitBranch size={13} strokeWidth={1.7} aria-hidden="true" />
+                <span className="project-switcher-name">{worktreeLabel}</span>
                 <ChevronsUpDown size={12} aria-hidden="true" />
               </button>
               <span

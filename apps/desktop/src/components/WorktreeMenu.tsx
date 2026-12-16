@@ -1,0 +1,413 @@
+// T37 new-thread worktree picker: a compact popover anchored to the composer's
+// project/location row. It lists the main checkout and every linked worktree
+// (current marked with a check), lets the user switch the workspace to an
+// existing worktree through the normal open_workspace flow, and creates +
+// opens a new worktree (`truongcode/<name>`) in one step. A non-Git workspace
+// shows the quiet `Not a git repository.` state instead of a broken form.
+//
+// Portal lives on document.body so the composer can never clip it. Position is
+// clamped/flipped by `placePopover` (fits 940×640); Escape closes and returns
+// focus to the trigger, click-away/focus-out dismisses, and the list scrolls
+// independently so the create form stays reachable.
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { CSSProperties, FormEvent } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  Check,
+  GitBranch,
+  Plus,
+  RefreshCw,
+  WifiOff,
+} from 'lucide-react';
+import type { WorktreeList } from '../contract';
+import { placePopover } from '../lib/popover';
+import {
+  compactWorktreePath,
+  isNotGitRepository,
+  validateWorktreeName,
+  worktreeBadges,
+  worktreeBaseOptions,
+  worktreeBranchLabel,
+  worktreeBranchName,
+  worktreeCanOpen,
+  worktreeCountLabel,
+} from '../lib/worktrees';
+import { Spinner } from './ui';
+
+/** Shared id so the composer trigger can point `aria-controls` at the popover. */
+export const WORKTREE_MENU_ID = 'worktree-menu';
+
+export function WorktreeMenu({
+  anchor,
+  list,
+  loading,
+  error,
+  busy,
+  createError,
+  switchLocked,
+  createLocked,
+  onRefresh,
+  onOpen,
+  onCreate,
+  onClose,
+}: {
+  /** Composer location control the popover is positioned against. */
+  anchor: HTMLElement;
+  list: WorktreeList | null;
+  loading: boolean;
+  error: string | null;
+  busy: string | null;
+  createError: string | null;
+  /** Opening/switching is unavailable (sync, workspace switch, update, create). */
+  switchLocked: boolean;
+  /** Creating is unavailable (switch lock + running turn). */
+  createLocked: boolean;
+  onRefresh: () => void;
+  onOpen: (path: string) => void;
+  onCreate: (name: string, base: string) => Promise<boolean>;
+  onClose: () => void;
+}) {
+  const menuRef = useRef<HTMLDivElement>(null);
+  const nameRef = useRef<HTMLInputElement>(null);
+  const callbacks = useRef({ onClose });
+  callbacks.current.onClose = onClose;
+  const [position, setPosition] = useState<CSSProperties>({});
+  const [name, setName] = useState('');
+  const [base, setBase] = useState('');
+  const [localError, setLocalError] = useState<string | null>(null);
+  const focusedOnce = useRef(false);
+
+  const options = worktreeBaseOptions(list?.branches ?? []);
+  const branchesKey = (list?.branches ?? []).join('\n');
+  useEffect(() => {
+    if (base.length > 0 && !options.some((option) => option.value === base)) {
+      setBase('');
+    }
+    // `branchesKey` stands in for the options array identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [base, branchesKey]);
+
+  // Fixed positioning against the trigger rect, clamped inside the viewport
+  // and flipped upward when the composer trigger has no room below.
+  useLayoutEffect(() => {
+    const place = () => {
+      if (!anchor.isConnected) {
+        callbacks.current.onClose();
+        return;
+      }
+      const placement = placePopover(
+        anchor.getBoundingClientRect(),
+        { width: window.innerWidth, height: window.innerHeight },
+        { minWidth: 340, preferredWidth: 430, maxHeight: 470, estimatedHeight: 400 },
+      );
+      setPosition({
+        left: placement.left,
+        width: placement.width,
+        maxHeight: placement.maxHeight,
+        ...(placement.side === 'up' ? { bottom: placement.bottom } : { top: placement.top }),
+      });
+    };
+    place();
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
+  }, [anchor]);
+
+  // Focus the menu on open; once a loaded repository is available focus the
+  // name field so a new worktree can be typed immediately. When the list was
+  // still loading at open, the container keeps focus (Tab reaches the rows).
+  useEffect(() => {
+    const target =
+      list !== null && !isNotGitRepository(error) ? nameRef.current : menuRef.current;
+    (target ?? menuRef.current)?.focus();
+    focusedOnce.current = target === nameRef.current;
+    // Only on mount: the menu is mounted fresh for each open.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (focusedOnce.current) return;
+    if (list !== null && !isNotGitRepository(error)) {
+      focusedOnce.current = true;
+      nameRef.current?.focus();
+    } else if (!loading && error !== null) {
+      focusedOnce.current = true;
+      menuRef.current?.focus();
+    }
+  }, [list, loading, error]);
+
+  // Click-away, focus-out and Escape. Pointer-down on the trigger itself is
+  // ignored so the trigger's own click handler can toggle the menu closed.
+  useEffect(() => {
+    const isInside = (target: EventTarget | null): boolean => {
+      if (!(target instanceof Node)) return false;
+      return Boolean(menuRef.current?.contains(target) || anchor.contains(target));
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (!isInside(event.target)) callbacks.current.onClose();
+    };
+    const onFocusIn = (event: FocusEvent) => {
+      if (!isInside(event.target)) callbacks.current.onClose();
+    };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      event.preventDefault();
+      event.stopPropagation();
+      callbacks.current.onClose();
+      if (anchor.isConnected) anchor.focus();
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('focusin', onFocusIn, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [anchor]);
+
+  const creating = busy === 'create';
+  const formLocked = createLocked || creating;
+  const formError = localError ?? createError;
+  const nonGit = isNotGitRepository(error);
+  const loaded = list !== null && !nonGit;
+  const initialLoading = loading && list === null && error === null;
+  const branchPreview = worktreeBranchName(name.trim().length > 0 ? name.trim() : '<name>');
+  const menuHint = `Creates ${branchPreview} ${
+    base.trim().length > 0 ? `from ${base.trim()}` : 'from the current HEAD'
+  } in the app worktrees folder.`;
+
+  async function submitCreate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (formLocked) return;
+    const message = validateWorktreeName(name);
+    if (message !== null) {
+      setLocalError(message);
+      nameRef.current?.focus();
+      return;
+    }
+    setLocalError(null);
+    const ok = await onCreate(name.trim(), base);
+    if (ok) {
+      setName('');
+      setBase('');
+      setLocalError(null);
+    }
+  }
+
+  return createPortal(
+    <div
+      ref={menuRef}
+      id={WORKTREE_MENU_ID}
+      className="project-menu worktree-menu"
+      role="dialog"
+      aria-label="Worktrees"
+      aria-modal="false"
+      tabIndex={-1}
+      style={position}
+    >
+      <div className="worktree-menu-head">
+        <div className="worktree-menu-heading">
+          <div className="project-menu-label worktree-menu-label">Worktrees</div>
+          {list !== null && (
+            <div className="worktree-menu-repo">
+              <GitBranch size={12} aria-hidden="true" />
+              <span className="worktree-menu-repo-name">{list.repo_name}</span>
+              <span className="worktree-menu-count muted">
+                · {worktreeCountLabel(list.worktrees.length)}
+              </span>
+            </div>
+          )}
+        </div>
+        <button
+          type="button"
+          className="icon-button worktree-menu-refresh"
+          aria-label="Refresh worktrees"
+          title="Refresh worktrees"
+          onClick={onRefresh}
+          disabled={loading || busy !== null}
+        >
+          <RefreshCw size={13} aria-hidden="true" className={loading ? 'spin' : undefined} />
+        </button>
+      </div>
+
+      {initialLoading && (
+        <div className="worktree-menu-state" role="status">
+          <Spinner size={14} />
+          <span>Loading worktrees…</span>
+        </div>
+      )}
+
+      {!initialLoading && nonGit && (
+        <div className="worktree-menu-state worktree-menu-empty" data-worktree-non-git>
+          <WifiOff size={16} aria-hidden="true" />
+          <div>
+            <div className="worktree-menu-state-title">{error}</div>
+            <p className="muted">
+              Open a Git repository to create worktrees and switch between them.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {!initialLoading && error !== null && !nonGit && list === null && (
+        <div className="worktree-menu-state worktree-menu-error" role="alert">
+          <div>
+            <div className="worktree-menu-state-title">Could not load worktrees</div>
+            <p className="muted">{error}</p>
+          </div>
+          <button
+            type="button"
+            className="button button-quiet worktree-menu-retry"
+            onClick={onRefresh}
+            disabled={loading}
+          >
+            <RefreshCw size={12} aria-hidden="true" />
+            Retry
+          </button>
+        </div>
+      )}
+
+      {loaded && list !== null && (
+        <>
+          <div className="worktree-menu-section-label">Checkouts</div>
+          <div className="worktree-menu-list" role="group" aria-label="Worktrees">
+            {list.worktrees.map((info) => {
+              const current = info.is_current;
+              const canOpen = worktreeCanOpen(info);
+              const disabled = current || switchLocked || busy !== null || !canOpen;
+              const badges = worktreeBadges(info);
+              const title = current
+                ? `Current worktree · ${worktreeBranchLabel(info)} · ${info.path}`
+                : `${worktreeBranchLabel(info)} · ${info.path}`;
+              return (
+                <button
+                  key={info.path}
+                  type="button"
+                  className={`project-menu-item worktree-menu-item${
+                    current ? ' is-current' : ''
+                  }${info.prunable ? ' is-prunable' : ''}`}
+                  aria-current={current ? 'true' : undefined}
+                  aria-label={
+                    current
+                      ? `Current worktree ${info.name}`
+                      : info.prunable
+                        ? `Worktree ${info.name} (folder missing)`
+                        : `Open worktree ${info.name}`
+                  }
+                  title={title}
+                  disabled={disabled}
+                  data-worktree={info.name}
+                  onClick={() => {
+                    if (!disabled) onOpen(info.path);
+                  }}
+                >
+                  <span className="project-menu-item-icon" aria-hidden="true">
+                    {current ? <Check size={15} /> : <GitBranch size={15} strokeWidth={1.7} />}
+                  </span>
+                  <span className="project-menu-item-copy">
+                    <span className="project-menu-name-row">
+                      <span className="project-menu-name">{info.name}</span>
+                      {badges
+                        .filter((badge) => badge !== 'Current')
+                        .map((badge) => (
+                          <span key={badge} className="worktree-menu-badge">
+                            {badge}
+                          </span>
+                        ))}
+                      <span className="project-menu-item-aside">
+                        {current ? (
+                          <span className="project-menu-current">Current</span>
+                        ) : info.prunable ? (
+                          <span>Missing</span>
+                        ) : (
+                          <span>Open</span>
+                        )}
+                      </span>
+                    </span>
+                    <span className="worktree-menu-branch mono">{worktreeBranchLabel(info)}</span>
+                    <span className="project-menu-path mono" title={info.path}>
+                      {compactWorktreePath(info.path)}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="project-menu-separator" role="separator" />
+
+          <form className="worktree-menu-form" onSubmit={(event) => void submitCreate(event)} noValidate>
+            <div className="project-menu-label worktree-menu-label">New worktree</div>
+            <div className="worktree-menu-fields">
+              <label className="worktree-menu-field worktree-menu-field-name">
+                <span>Name</span>
+                <input
+                  ref={nameRef}
+                  type="text"
+                  className="text-input"
+                  name="worktree-name"
+                  placeholder="e.g. fix-login"
+                  aria-label="New worktree name"
+                  aria-invalid={formError !== null ? true : undefined}
+                  aria-describedby={formError !== null ? 'worktree-menu-error' : undefined}
+                  value={name}
+                  onChange={(event) => {
+                    setName(event.target.value);
+                    setLocalError(null);
+                  }}
+                  disabled={formLocked}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </label>
+              <label className="worktree-menu-field worktree-menu-field-base">
+                <span>Base branch</span>
+                <select
+                  className="text-input"
+                  name="worktree-base"
+                  aria-label="Base branch"
+                  value={base}
+                  onChange={(event) => setBase(event.target.value)}
+                  disabled={formLocked}
+                >
+                  {options.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            {formError !== null && (
+              <div id="worktree-menu-error" className="error-banner worktree-menu-error" role="alert">
+                {formError}
+              </div>
+            )}
+            <p className="muted worktree-menu-hint" title={menuHint}>
+              {menuHint}
+            </p>
+            {createLocked && !creating && (
+              <p className="muted worktree-menu-busy-note">
+                Stop the running turn to create a worktree.
+              </p>
+            )}
+            <button
+              type="submit"
+              className="button button-primary worktree-menu-create"
+              disabled={formLocked || switchLocked}
+              title="Create the worktree and switch this workspace to it"
+            >
+              {creating ? <Spinner size={13} /> : <Plus size={14} aria-hidden="true" />}
+              {creating ? 'Creating worktree…' : 'Create & open worktree'}
+            </button>
+          </form>
+        </>
+      )}
+    </div>,
+    document.body,
+  );
+}

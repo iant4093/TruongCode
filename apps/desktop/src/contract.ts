@@ -210,6 +210,44 @@ export interface ProjectDto {
   updated_at: number;
 }
 
+/**
+ * T37: one Git worktree of the active workspace's repository (`list_worktrees`
+ * / `create_worktree`). Paths are canonical absolute paths with `/` separators.
+ */
+export interface WorktreeInfo {
+  /** Final path component (for example `main` or `fix-login`). */
+  name: string;
+  /** Canonical absolute path (`/` separators); pass back to `open_workspace` / `remove_worktree`. */
+  path: string;
+  /** Short branch name (`main`, `truongcode/fix-login`), or `null` when detached. */
+  branch: string | null;
+  /** Full HEAD commit id, when Git reported one. */
+  head: string | null;
+  /** True for the repository's primary checkout. */
+  is_main: boolean;
+  /** True for the checkout containing the active workspace. */
+  is_current: boolean;
+  detached: boolean;
+  /** Locked with `git worktree lock`; removal refuses until unlocked. */
+  locked: boolean;
+  /** Git reports the folder as missing/stale (prunable). */
+  prunable: boolean;
+}
+
+/**
+ * T37 worktree inventory for the active repository. `worktrees` lists the main
+ * checkout first, then the remaining worktrees in Git order; `branches` are the
+ * local branches usable as a create base.
+ */
+export interface WorktreeList {
+  repo_root: string;
+  repo_name: string;
+  /** App-managed parent folder for new worktrees (`${data_dir}/worktrees/<repo-hash>`). */
+  worktrees_dir: string;
+  branches: string[];
+  worktrees: WorktreeInfo[];
+}
+
 export interface MessageDto {
   id: string;
   session_id: string;
@@ -1053,6 +1091,38 @@ export function setReasoningEffort(
 /** Rebuild the runtime for another project directory. `path` is an absolute directory path. */
 export function openWorkspace(path: string): Promise<WorkspaceSnapshot> {
   return invoke<WorkspaceSnapshot>('open_workspace', { path });
+}
+
+// ---------------------------------------------------------------------------
+// Git worktrees (T37)
+// ---------------------------------------------------------------------------
+
+/**
+ * Worktrees of the Git repository containing the active workspace. Rejects
+ * with `Not a git repository.` for a plain folder, `Bare Git repositories are
+ * not supported for worktrees.` for a bare repository.
+ */
+export function listWorktrees(): Promise<WorktreeList> {
+  return invoke<WorktreeList>('list_worktrees');
+}
+
+/**
+ * Create worktree `name` (branch `truongcode/<name>`) in the app data folder.
+ * `base` is `null`/blank for the active checkout's HEAD or an existing local
+ * branch name. Resolves with the new row; switch to it with `openWorkspace`.
+ */
+export function createWorktree(name: string, base: string | null = null): Promise<WorktreeInfo> {
+  return invoke<WorktreeInfo>('create_worktree', { name, base });
+}
+
+/**
+ * Remove a worktree reported by `listWorktrees`. Never forced: dirty/untracked
+ * worktrees, the main checkout, the active worktree and locked worktrees are
+ * refused with clean errors. The branch is kept. Resolves with the refreshed
+ * inventory.
+ */
+export function removeWorktree(path: string): Promise<WorktreeList> {
+  return invoke<WorktreeList>('remove_worktree', { path });
 }
 
 // ---------------------------------------------------------------------------

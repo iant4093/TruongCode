@@ -93,6 +93,7 @@ use crate::setup::{
     write_global_config, CustomProviderInput, SetupInfo, CUSTOM_LOCAL_KEY_PLACEHOLDER,
 };
 use crate::updater::UpdateLockGuard;
+use crate::worktrees::{WorktreeInfo, WorktreeList};
 
 /// Environment variable that overrides the workspace opened at startup.
 ///
@@ -1916,6 +1917,55 @@ impl AppRuntime {
         self.snapshot().await
     }
 
+    /// T37: worktrees of the Git repository that contains the active workspace.
+    ///
+    /// The repository is discovered from the live runtime workspace (never from
+    /// a frontend path); a plain folder resolves to a clean
+    /// `Not a git repository.` error. Git runs on a blocking worker so the
+    /// runtime mutex is never held across a subprocess.
+    pub async fn list_worktrees(&self) -> Result<WorktreeList, String> {
+        let (workspace, data_dir) = self.worktree_context().await?;
+        run_worktree_task(move || crate::worktrees::list_worktrees(&workspace, &data_dir)).await
+    }
+
+    /// T37: create worktree `truongcode/<name>` at the app-managed worktrees
+    /// folder, based on `HEAD` (default) or an existing local branch. The
+    /// runtime keeps serving the current workspace; callers switch with
+    /// [`AppRuntime::open_workspace`] when they want to open the new worktree.
+    pub async fn create_worktree(
+        &self,
+        name: &str,
+        base: Option<&str>,
+    ) -> Result<WorktreeInfo, String> {
+        crate::worktrees::validate_worktree_name(name).map_err(|error| error.to_string())?;
+        let (workspace, data_dir) = self.worktree_context().await?;
+        let name = name.trim().to_owned();
+        let base = base.map(ToOwned::to_owned);
+        run_worktree_task(move || {
+            crate::worktrees::create_worktree(&workspace, &data_dir, &name, base.as_deref())
+        })
+        .await
+    }
+
+    /// T37: remove one worktree currently listed for the active repository.
+    /// Refuses the main checkout, the active worktree, locked and dirty
+    /// worktrees; never forces and keeps the branch. Resolves with the
+    /// refreshed inventory.
+    pub async fn remove_worktree(&self, path: &str) -> Result<WorktreeList, String> {
+        let (workspace, data_dir) = self.worktree_context().await?;
+        let path = path.to_owned();
+        run_worktree_task(move || crate::worktrees::remove_worktree(&workspace, &data_dir, &path))
+            .await
+    }
+
+    /// Active workspace root + resolved app data directory for worktree storage.
+    async fn worktree_context(&self) -> Result<(PathBuf, PathBuf), String> {
+        let runtime = self.require_runtime().await?;
+        let workspace = runtime.workspace_root.clone();
+        let data_dir = self.paths_for(&workspace)?.data_dir;
+        Ok((workspace, data_dir))
+    }
+
     /// Describe the guided first-run setup: providers/models from the loaded
     /// catalog, the workspace to prefill, the configured build model and where
     /// each provider's API key currently comes from.
@@ -2595,6 +2645,19 @@ impl AppRuntime {
             })
             .unwrap_or_default()
     }
+}
+
+/// Run a blocking Git worktree operation on a worker thread and flatten its
+/// typed error to the clean IPC string.
+async fn run_worktree_task<T, F>(task: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, crate::worktrees::WorktreeError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|error| format!("Worktree task failed: {error}"))?
+        .map_err(|error| error.to_string())
 }
 
 /// Resolve the workspace opened by [`AppRuntime::start`].

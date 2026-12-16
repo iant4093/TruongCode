@@ -393,7 +393,9 @@ fn convert_message(message: &Message, out: &mut Vec<WireMessage>) {
                 },
             }),
             MessagePart::Compaction { summary, .. } => aggregate.text.push(summary.clone()),
-            MessagePart::Image { media_type, data, .. } => {
+            MessagePart::Image {
+                media_type, data, ..
+            } => {
                 if !is_assistant {
                     aggregate.images.push(WireContentPart::ImageUrl {
                         image_url: WireImageUrl {

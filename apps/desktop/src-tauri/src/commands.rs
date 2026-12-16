@@ -27,6 +27,7 @@ use crate::settings::McpServerInput;
 use crate::setup::CustomProviderInput;
 use crate::setup::SetupInfo;
 use crate::workspace_files::{WorkspaceFileContent, WorkspaceFileMatch, WorkspaceTreeListing};
+use crate::worktrees::{WorktreeInfo, WorktreeList};
 
 /// Runtime snapshot for initial load and for recovering from a startup error.
 #[tauri::command]
@@ -363,6 +364,33 @@ pub async fn open_workspace(
     path: String,
 ) -> Result<WorkspaceSnapshot, String> {
     state.inner().open_workspace(&path).await
+}
+
+/// T37: worktrees of the Git repository containing the active workspace.
+#[tauri::command]
+pub async fn list_worktrees(state: State<'_, Arc<AppRuntime>>) -> Result<WorktreeList, String> {
+    state.inner().list_worktrees().await
+}
+
+/// T37: create a worktree (`truongcode/<name>`) at the app-managed location;
+/// `base` is `null`/blank for the current HEAD or an existing local branch.
+#[tauri::command]
+pub async fn create_worktree(
+    state: State<'_, Arc<AppRuntime>>,
+    name: String,
+    base: Option<String>,
+) -> Result<WorktreeInfo, String> {
+    state.inner().create_worktree(&name, base.as_deref()).await
+}
+
+/// T37: remove a listed worktree (never forced; the branch is kept). Resolves
+/// with the refreshed worktree inventory.
+#[tauri::command]
+pub async fn remove_worktree(
+    state: State<'_, Arc<AppRuntime>>,
+    path: String,
+) -> Result<WorktreeList, String> {
+    state.inner().remove_worktree(&path).await
 }
 
 /// Provider/model choices, prefilled workspace and key detection for guided

@@ -11,7 +11,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Folder, FolderOpen } from 'lucide-react';
+import { Check, Folder, FolderOpen, GitBranch } from 'lucide-react';
 import type { ProjectDto } from '../contract';
 import { placePopover } from '../lib/popover';
 import { projectMenuEntries, projectMenuMeta, type ProjectMenuEntry } from '../lib/projects';
@@ -26,6 +26,7 @@ export function ProjectMenu({
   locked,
   onSelect,
   onOpenFolder,
+  onOpenWorktrees,
   onClose,
 }: {
   /** Element the menu is positioned against (the trigger that opened it). */
@@ -36,6 +37,8 @@ export function ProjectMenu({
   locked: boolean;
   onSelect: (path: string) => void;
   onOpenFolder: () => void;
+  /** T37: jump to Settings → Worktrees (create/open/remove Git worktrees). */
+  onOpenWorktrees?: () => void;
   onClose: () => void;
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
@@ -239,6 +242,29 @@ export function ProjectMenu({
           <span className="project-menu-path">Choose another workspace on this machine</span>
         </span>
       </button>
+      {onOpenWorktrees && (
+        <button
+          ref={(node) => {
+            itemRefs.current[entries.length + 1] = node;
+          }}
+          type="button"
+          role="menuitem"
+          className="project-menu-item project-menu-worktrees"
+          disabled={locked}
+          tabIndex={-1}
+          onClick={() => {
+            if (!locked) onOpenWorktrees();
+          }}
+        >
+          <span className="project-menu-item-icon" aria-hidden="true">
+            <GitBranch size={15} strokeWidth={1.7} />
+          </span>
+          <span className="project-menu-item-copy">
+            <span className="project-menu-name">Worktrees…</span>
+            <span className="project-menu-path">Create, open or remove Git worktrees</span>
+          </span>
+        </button>
+      )}
     </div>,
     document.body,
   );

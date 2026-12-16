@@ -27,6 +27,7 @@ export type SettingsTabId =
   | 'providers'
   | 'models'
   | 'projects'
+  | 'worktrees'
   | 'about'
   | 'server'
   | 'permissions'
@@ -40,10 +41,11 @@ export interface SettingsTab {
 /**
  * Settings nav in OpenCode's order (T9 + T10): Preferences, Appearance,
  * Notifications, Shortcuts, Providers, Models, Projects, About, then our
- * advanced Permissions and MCP servers pages (T6.3). Unimplemented OpenCode
- * categories (Extensions, Worktrees, Server, Pairing, Browser, Experimental)
- * are omitted rather than faked; Notifications only exposes real toggles for
- * this app's events (no Questions, no named sound packs).
+ * advanced Permissions and MCP servers pages (T6.3); T37 adds the real
+ * Worktrees page after Projects. Unimplemented OpenCode categories
+ * (Extensions, Pairing, Browser, Experimental) are omitted rather than faked;
+ * Notifications only exposes real toggles for this app's events (no
+ * Questions, no named sound packs).
  */
 export const SETTINGS_TABS: readonly SettingsTab[] = [
   { id: 'preferences', label: 'Preferences' },
@@ -53,6 +55,7 @@ export const SETTINGS_TABS: readonly SettingsTab[] = [
   { id: 'providers', label: 'Providers' },
   { id: 'models', label: 'Models' },
   { id: 'projects', label: 'Projects' },
+  { id: 'worktrees', label: 'Worktrees' },
   { id: 'about', label: 'About' },
   { id: 'server', label: 'Server' },
   { id: 'permissions', label: 'Permissions' },
