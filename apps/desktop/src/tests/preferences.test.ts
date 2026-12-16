@@ -51,9 +51,8 @@ function models(ids: string[]): ModelDto[] {
 }
 
 describe('UI preference defaults', () => {
-  it('matches the OpenCode defaults: Show agent on, spellcheck on, auto-accept off, dark, 100%, system motion, all models visible', () => {
+  it('matches the defaults: spellcheck on, auto-accept fallback off, dark, 100%, system motion, all models visible (no Show agent field since T60)', () => {
     expect(DEFAULT_PREFERENCES).toEqual({
-      showAgent: true,
       spellcheck: true,
       autoAcceptPermissions: false,
       followUpBehavior: 'steer',
@@ -102,8 +101,6 @@ describe('preference validation', () => {
     });
     expect(parsed).toEqual({
       ...DEFAULT_PREFERENCES,
-      // 'yes' is not a boolean: falls back to the OpenCode default (on).
-      showAgent: true,
       spellcheck: false,
       autoAcceptPermissions: true,
       colorScheme: 'dark',
@@ -116,7 +113,6 @@ describe('preference validation', () => {
 
   it('accepts the supported enum/zoom values', () => {
     const parsed = parsePreferences({
-      showAgent: true,
       spellcheck: false,
       autoAcceptPermissions: true,
       colorScheme: 'system',
@@ -127,7 +123,6 @@ describe('preference validation', () => {
     });
     expect(parsed).toEqual<UiPreferences>({
       ...DEFAULT_PREFERENCES,
-      showAgent: true,
       spellcheck: false,
       autoAcceptPermissions: true,
       colorScheme: 'system',
@@ -167,7 +162,7 @@ describe('preference validation', () => {
     expect(parsePreferences({ followUpBehavior: 'steer' }).followUpBehavior).toBe('steer');
     expect(parsePreferences({ followUpBehavior: 'queue' }).followUpBehavior).toBe('queue');
     // Backward compatible: a stored T23-era object without the field loads Steer.
-    expect(parsePreferences({ showAgent: true }).followUpBehavior).toBe('steer');
+    expect(parsePreferences({ spellcheck: false }).followUpBehavior).toBe('steer');
     // Corrupt/unknown values fall back to the OpenCode default (Steer).
     expect(parsePreferences({ followUpBehavior: 'inbox' }).followUpBehavior).toBe('steer');
     expect(parsePreferences({ followUpBehavior: 1 }).followUpBehavior).toBe('steer');
@@ -178,21 +173,18 @@ describe('preference validation', () => {
 });
 
 describe('localStorage persistence', () => {
-  it('defaults Show agent on (OpenCode `general.showCustomAgents`) and still honours an explicit off', () => {
-    expect(DEFAULT_PREFERENCES.showAgent).toBe(true);
-    expect(parsePreferences({}).showAgent).toBe(true);
-    expect(parsePreferences({ showAgent: false }).showAgent).toBe(false);
-    expect(parsePreferences({ showAgent: 'off' }).showAgent).toBe(true);
+  it('ignores a legacy Show agent field from old stored preferences (T60 removed Show agent)', () => {
+    expect('showAgent' in DEFAULT_PREFERENCES).toBe(false);
+    expect(parsePreferences({ showAgent: false })).toEqual(DEFAULT_PREFERENCES);
     expect(
-      loadPreferences(memoryStorage({ [PREFS_STORAGE_KEY]: '{"showAgent":false}' })).showAgent,
-    ).toBe(false);
+      loadPreferences(memoryStorage({ [PREFS_STORAGE_KEY]: '{"showAgent":false,"zoom":90}' })),
+    ).toMatchObject({ zoom: 90, spellcheck: true, autoAcceptPermissions: false });
   });
 
   it('round-trips preferences under the typed key', () => {
     const storage = memoryStorage();
     const prefs: UiPreferences = {
       ...DEFAULT_PREFERENCES,
-      showAgent: true,
       zoom: 110,
       reduceMotion: 'on',
       colorScheme: 'system',
@@ -210,8 +202,8 @@ describe('localStorage persistence', () => {
   it('returns defaults for missing or corrupt JSON and never throws on storage failure', () => {
     expect(loadPreferences(memoryStorage())).toEqual(DEFAULT_PREFERENCES);
     expect(loadPreferences(memoryStorage({ [PREFS_STORAGE_KEY]: '{not json' }))).toEqual(DEFAULT_PREFERENCES);
-    expect(loadPreferences(memoryStorage({ [PREFS_STORAGE_KEY]: '{"showAgent":true,"zoom":90}' }))).toMatchObject(
-      { showAgent: true, zoom: 90, spellcheck: true, hiddenModels: [] },
+    expect(loadPreferences(memoryStorage({ [PREFS_STORAGE_KEY]: '{"spellcheck":false,"zoom":90}' }))).toMatchObject(
+      { zoom: 90, spellcheck: false, hiddenModels: [] },
     );
     const broken: PreferenceStorage = {
       getItem: () => {
@@ -229,7 +221,7 @@ describe('localStorage persistence', () => {
 describe('keymap override validation + persistence (T39)', () => {
   it('loads old preferences without keymapOverrides and keeps overrides validated per action', () => {
     // Backward compatible: an old blob without keymapOverrides yields {}.
-    expect(parsePreferences({ showAgent: true }).keymapOverrides).toEqual({});
+    expect(parsePreferences({}).keymapOverrides).toEqual({});
     expect(parsePreferences({ keymapOverrides: 'nope' }).keymapOverrides).toEqual({});
     expect(parsePreferences({ keymapOverrides: [] }).keymapOverrides).toEqual({});
 

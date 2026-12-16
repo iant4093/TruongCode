@@ -141,7 +141,6 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   toggleAutoAccept: ['⇧⌘A'],
   pickModel: ["⌘'"],
   cycleVariant: ['⇧⌘D'],
-  toggleMode: ['⌘.', '⇧⌘.'],
   toggleTerminal: ['⌘J', '⌃`'],
 };
 
@@ -170,7 +169,6 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   toggleAutoAccept: ['Ctrl+Shift+A'],
   pickModel: ["Ctrl+'"],
   cycleVariant: ['Ctrl+Shift+D'],
-  toggleMode: ['Ctrl+.', 'Ctrl+Shift+.'],
   toggleTerminal: ['Ctrl+J', 'Ctrl+`'],
 };
 
@@ -200,7 +198,6 @@ describe('action registry', () => {
       'closeTab',
       'reopenClosedTab',
       'cycleVariant',
-      'toggleMode',
       'toggleAutoAccept',
       'previousSession',
       'nextSession',
@@ -211,7 +208,8 @@ describe('action registry', () => {
       expect(ACTION_IDS).toContain(id);
     }
     // T54: +2 editable actions (Archive session ⇧⌘S, Focus composer ⌃L).
-    expect(ACTION_IDS).toHaveLength(26);
+    // T60: -1 (Toggle Build / Plan removed — no artificial mode switch).
+    expect(ACTION_IDS).toHaveLength(25);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',
@@ -1308,7 +1306,7 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 26, fixed: 14 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 25, fixed: 14 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
@@ -1322,7 +1320,7 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 26, fixed: 14 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 25, fixed: 14 });
     for (const group of other) {
       for (const row of group.rows) {
         if (row.kind === 'action') expect(row.keys, row.action.id).toEqual(OTHER_KEYS[row.action.id]);

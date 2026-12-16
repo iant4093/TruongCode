@@ -97,7 +97,6 @@ import {
   upsertMcpServer,
   writeSessionExport,
   type AgentEvent,
-  type AgentMode,
   type ComposerCommand,
   type ComposerMenu,
   type ComposerSkill,
@@ -271,6 +270,19 @@ import {
   type SettingsTabId,
 } from './lib/settings';
 import { permissionActionLabel } from './lib/permission';
+import {
+  ACCEPT_ALL_IN_CHAT_TOAST,
+  NEW_CHAT_ACCESS_KEY,
+  adoptNewChatAccessMode,
+  autoAcceptedPermissionToast,
+  effectiveAccessMode,
+  loadAccessModes,
+  permissionAutoApproved,
+  rootSessionIdFor,
+  saveAccessModes,
+  setChatAccessMode,
+  type AccessMode,
+} from './lib/accessMode';
 import {
   ensureNotificationPermission,
   sendDesktopNotification,
@@ -542,8 +554,13 @@ interface AppState {
   /** General subagent model change in flight + inline error (T47). */
   generalModelPending: boolean;
   generalModelError: string | null;
-  /** Persisted UI preferences (T9): Show agent, spellcheck, auto-accept, appearance, hidden models. */
+  /** Persisted UI preferences (T9): spellcheck, auto-accept fallback, appearance, hidden models. */
   preferences: UiPreferences;
+  /**
+   * T60: per-chat access modes (sessionId → Ask/Accept edits/Accept all),
+   * persisted separately from preferences; the new-thread bucket is `'new'`.
+   */
+  accessModes: Record<string, AccessMode>;
   /** Local session UI overlay (T20): pinned + archived ids, persisted in localStorage. */
   sessionUi: SessionUiState;
   /** Settings → Providers: live setup info (connected vs available providers). */
@@ -632,7 +649,8 @@ interface AppState {
   deleteError: string | null;
   /** T31: session tree hidden while its 8 s Undo window is open (not persisted). */
   pendingDelete: PendingDeleteEntry | null;
-  modePending: boolean;
+  /** T60: true while a legacy Plan session is being normalized to Build. */
+  legacyModePending: boolean;
   undoing: boolean;
   /** T58: redo snapshot in flight. */
   redoing: boolean;
@@ -775,6 +793,7 @@ function initialAppState(): AppState {
     generalModelPending: false,
     generalModelError: null,
     preferences,
+    accessModes: loadAccessModes(),
     sessionUi,
     settingsSetup: null,
     settingsSetupLoading: false,
@@ -828,7 +847,7 @@ function initialAppState(): AppState {
     deleting: false,
     deleteError: null,
     pendingDelete: null,
-    modePending: false,
+    legacyModePending: false,
     undoing: false,
     redoing: false,
     importing: false,
@@ -910,6 +929,66 @@ export function App() {
     quotesSessionRef.current = state.board.activeSessionId;
     update((s) => (s.quotes.length > 0 ? { ...s, quotes: [] } : s));
   }, [state.board.activeSessionId, update]);
+
+  // T60: desktop no longer exposes Plan mode (OpenCode has no Build/Plan
+  // switch), so sessions stored with the legacy `plan` mode are normalized to
+  // the straight agentic Build flow once per load. `switch_mode` is the real
+  // runtime switch: it updates the runner's advertised tools and persists the
+  // session row, so a legacy read-only session is never trapped. Explore
+  // subagent sessions stay read-only and are never normalized.
+  const legacyNormalizeRef = useRef<{ sessionId: string; attempts: number } | null>(null);
+  useEffect(() => {
+    if (state.phase !== 'ready') return;
+    if (state.board.mode !== 'plan' || state.board.activeSessionId === null) {
+      legacyNormalizeRef.current = null;
+      return;
+    }
+    if (
+      state.legacyModePending ||
+      state.resyncing ||
+      state.pendingSessionId !== null ||
+      state.switchingModel ||
+      state.workspaceBusy ||
+      isUpdateInFlight(state.update.phase)
+    ) {
+      return;
+    }
+    const sessionId = state.board.activeSessionId;
+    const previous = legacyNormalizeRef.current;
+    const attempts = previous?.sessionId === sessionId ? previous.attempts : 0;
+    if (attempts >= 2) return; // bounded retry (2 tries) per session load
+    legacyNormalizeRef.current = { sessionId, attempts: attempts + 1 };
+    update((s) => ({ ...s, legacyModePending: true }));
+    void (async () => {
+      try {
+        const effective = await switchMode('build');
+        update((s) =>
+          // Only apply to the session we normalized; if the user switched
+          // away while the call was in flight, the new session's own effect
+          // handles its legacy mode (never overwrite an Explore board).
+          s.board.activeSessionId === sessionId && s.board.mode === 'plan'
+            ? { ...s, board: setMode(s.board, effective), legacyModePending: false }
+            : { ...s, legacyModePending: false },
+        );
+      } catch {
+        // One bounded retry happens because `legacyModePending` flips back;
+        // the composer still shows no Plan indicator and offers no read-only
+        // trap even if the host refuses the switch.
+        update((s) => ({ ...s, legacyModePending: false }));
+      }
+    })();
+  }, [
+    state.phase,
+    state.board.mode,
+    state.board.activeSessionId,
+    state.legacyModePending,
+    state.resyncing,
+    state.pendingSessionId,
+    state.switchingModel,
+    state.workspaceBusy,
+    state.update.phase,
+    update,
+  ]);
 
   // --- Composer drafts + prompt history store (T18) -----------------------
   // Loaded once synchronously at mount so the first session switch / reload
@@ -997,6 +1076,14 @@ export function App() {
     if (migrated.store !== queuesRef.current) commitQueues(migrated.store);
     if (heldQueuesRef.current.delete(NEW_THREAD_QUEUE_KEY)) {
       heldQueuesRef.current.add(queueStorageKey(sessionId));
+    }
+    // T60: an access mode chosen on the empty new-thread composer follows the
+    // first adopted session (so the choice applies to that chat, and never
+    // leaks to a different chat opened later).
+    const adoptedAccess = adoptNewChatAccessMode(ref.current.accessModes, sessionId);
+    if (adoptedAccess.moved) {
+      saveAccessModes(adoptedAccess.modes);
+      update((s) => ({ ...s, accessModes: adoptedAccess.modes }));
     }
     return migrated.moved;
   }
@@ -1988,16 +2075,42 @@ export function App() {
     if (enablingDesktopNotification) void requestNotificationPermission();
   }
 
-  /** mod+shift+a: flip the auto-accept preference (allow-once for new prompts). */
+  /**
+   * mod+shift+a: flip the legacy auto-accept fallback for chats without an
+   * explicit per-chat access mode (T60: explicit choices are never overwritten).
+   */
   function toggleAutoAcceptPermissions() {
     const next = !ref.current.preferences.autoAcceptPermissions;
     updatePreferences({ autoAcceptPermissions: next });
     pushToast(
       next ? 'success' : 'info',
       next
-        ? 'Auto-accept permissions on — new prompts are allowed once automatically.'
-        : 'Auto-accept permissions off — prompts will ask first.',
+        ? 'Auto-accept default on — chats without a chosen access mode accept all.'
+        : 'Auto-accept default off — chats without a chosen access mode ask first.',
     );
+  }
+
+  /**
+   * T60: persist one chat's access mode. `rootSessionId` is a root session id,
+   * or null for the new-thread composer bucket (moved onto the session when
+   * the first prompt is adopted). Per-chat choices never mutate the global
+   * `autoAcceptPermissions` preference.
+   */
+  function applyAccessMode(rootSessionId: string | null, mode: AccessMode): void {
+    const next = setChatAccessMode(ref.current.accessModes, rootSessionId, mode);
+    if (next === ref.current.accessModes) return;
+    saveAccessModes(next);
+    update((s) => ({ ...s, accessModes: next }));
+  }
+
+  /** T60: composer access control — change only the displayed root chat's mode. */
+  function handleAccessModeChange(next: AccessMode): void {
+    const cur = ref.current;
+    const rootId =
+      cur.board.activeSessionId === null
+        ? null
+        : rootSessionIdFor(cur.board.sessions, cur.board.activeSessionId);
+    applyAccessMode(rootId, next);
   }
 
   /** mod+= / mod+- / mod+0: step or reset the persisted Appearance zoom. */
@@ -3052,17 +3165,34 @@ export function App() {
         void replyPermission(request.id, 'deny').catch(() => undefined);
         return;
       }
-      // Auto-accept preference (T9): answer allow-once silently without ever
-      // showing the permission dialog. Only reaches here for rules that would
-      // otherwise prompt — global Deny rules never emit permission_requested.
-      if (cur.preferences.autoAcceptPermissions) {
+      // T60: resolve the root chat that owns this request (subagent children
+      // inherit their parent's access mode) and apply its effective access
+      // mode. `acceptAll` allows every ask; `acceptEdits` allows only `edit`;
+      // `ask` prompts. The legacy global auto-accept preference is only the
+      // fallback when the chat has no explicit choice. Only requests that
+      // would otherwise prompt reach here — explicit Deny rules are enforced
+      // by the Rust permission engine and never emit permission_requested.
+      const requestRoot = rootSessionIdFor(cur.board.sessions, request.session_id);
+      let requestAccess = effectiveAccessMode(
+        cur.accessModes,
+        requestRoot,
+        cur.preferences.autoAcceptPermissions,
+      );
+      // The new-thread access bucket still owns the chat in the tiny window
+      // after a first send before session adoption has been observed; never
+      // fall back to Ask and lose the user's explicit new-chat choice there.
+      if (
+        cur.accessModes[requestRoot] === undefined &&
+        cur.accessModes[NEW_CHAT_ACCESS_KEY] !== undefined &&
+        cur.board.activeSessionId === null
+      ) {
+        requestAccess = cur.accessModes[NEW_CHAT_ACCESS_KEY];
+      }
+      if (permissionAutoApproved(requestAccess, request.action)) {
         void replyPermission(request.id, 'allow')
           .then((delivered) => {
             if (delivered) {
-              pushToast(
-                'info',
-                `Auto-accepted ${request.action} permission for ${request.target}.`,
-              );
+              pushToast('info', autoAcceptedPermissionToast(request.action, request.target));
             }
           })
           .catch(() => {
@@ -3195,6 +3325,18 @@ export function App() {
     }
 
     update((s) => ({ ...s, board: nextBoard }));
+
+    // T60: a first prompt sent from the empty new-thread composer creates its
+    // session via `session_created`. Move any access-mode choice made in that
+    // new-thread bucket onto the created chat immediately — before the first
+    // permission request can arrive — so the choice applies to this chat only.
+    if (event.type === 'session_created' && event.parent_id === null) {
+      const adopted = adoptNewChatAccessMode(ref.current.accessModes, event.session_id);
+      if (adopted.moved) {
+        saveAccessModes(adopted.modes);
+        update((s) => ({ ...s, accessModes: adopted.modes }));
+      }
+    }
 
     // Title generation (and only title generation) emits `session_updated`;
     // refresh the project menu so its relative-time/session-count metadata
@@ -3590,35 +3732,6 @@ export function App() {
     }
   }
 
-  async function handleMode(next: AgentMode) {
-    // Build and Plan are the only modes the UI ever exposes (never Explore).
-    if (next !== 'build' && next !== 'plan') return;
-    flushPendingDeltas();
-    const cur = ref.current;
-    if (cur.phase !== 'ready' || cur.modePending || cur.resyncing || cur.board.mode === next) {
-      return;
-    }
-    update((s) => ({ ...s, modePending: true }));
-    try {
-      const effective = await switchMode(next);
-      update((s) => ({
-        ...s,
-        board: setMode(s.board, effective),
-        modePending: false,
-      }));
-      // Mode switches update the active session row; keep recent-project
-      // last-used metadata in step when the host bumps `updated_at`.
-      void refreshProjects(true);
-      void refreshHomeOverview(true);
-    } catch (reason) {
-      update((s) => ({
-        ...s,
-        board: commandFailed(s.board, `Could not switch mode: ${describeError(reason)}`),
-        modePending: false,
-      }));
-    }
-  }
-
   async function handleSelectModel(modelId: string) {
     flushPendingDeltas();
     const cur = ref.current;
@@ -3665,7 +3778,6 @@ export function App() {
       cur.switchingEffort ||
       cur.switchingModel ||
       cur.resyncing ||
-      cur.modePending ||
       isUpdateInFlight(cur.update.phase) ||
       (cur.board.reasoningEffort ?? null) === effort
     ) {
@@ -3708,17 +3820,6 @@ export function App() {
     const next = nextReasoningVariant(cur.board.reasoningVariants, cur.board.reasoningEffort);
     if (next === null) return;
     void handleSelectReasoningEffort(next.id === 'default' ? null : next.id);
-  }
-
-  /**
-   * Toggle the writable agent modes (Build ↔ Plan). Explore subagent sessions
-   * stay read-only and running turns keep the palette's busy guard.
-   */
-  function toggleBuildPlanMode() {
-    const cur = ref.current;
-    if (cur.board.mode === 'explore' || cur.board.busy || cur.modePending) return;
-    update((s) => (s.view === 'workbench' ? s : { ...s, view: 'workbench' }));
-    void handleMode(cur.board.mode === 'plan' ? 'build' : 'plan');
   }
 
   async function handleNewSession() {
@@ -6121,10 +6222,6 @@ export function App() {
       case 'toggle-terminal':
         toggleTerminalPanel();
         return;
-      case 'toggle-mode': {
-        toggleBuildPlanMode();
-        return;
-      }
       case 'compact':
         update((s) => ({ ...s, view: 'workbench' }));
         void handleCompact();
@@ -6618,6 +6715,23 @@ export function App() {
     }
   }
 
+  /**
+   * T60: the modal's "Accept all in this chat" action — answer the current
+   * request allow-once and switch the request's ROOT chat (subagent children
+   * resolve to their parent) to `acceptAll`, persisted per chat. Only that
+   * chat is affected; the global auto-accept preference is untouched. One
+   * toast is shown on success; the modal's normal error path handles failures.
+   */
+  async function handlePermissionAcceptAllInChat(
+    request: PermissionRequest,
+  ): Promise<{ ok: boolean; message?: string }> {
+    const rootId = rootSessionIdFor(ref.current.board.sessions, request.session_id);
+    applyAccessMode(rootId, 'acceptAll');
+    const result = await handlePermissionDecision(request, 'allow');
+    if (result.ok) pushToast('success', ACCEPT_ALL_IN_CHAT_TOAST);
+    return result;
+  }
+
   // --- Selection / inspector ----------------------------------------------
   // Stable identity: `TurnCard` is memoized and receives this callback, so a
   // new closure per App render would defeat the memo check on every card.
@@ -6945,11 +7059,6 @@ export function App() {
     }
     resetDraft();
     switch (name) {
-      case 'plan':
-      case 'build':
-        if (cur.board.mode === name || cur.modePending) return;
-        void handleMode(name);
-        return;
       case 'compact':
         void handleCompact();
         return;
@@ -7440,7 +7549,7 @@ export function App() {
         cur.projectMenuAnchor !== null ||
         cur.worktreeMenuAnchor !== null ||
         cur.sessionMenu !== null ||
-        document.querySelector('.composer-popup, .plus-menu, .composer-agent-menu, .dropdown-menu')
+        document.querySelector('.composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu')
       ) {
         return;
       }
@@ -7484,7 +7593,7 @@ export function App() {
         // Composer popovers/dropdowns own their keys locally; never stop the
         // running turn out from under an open overlay.
         document.querySelector(
-          '.composer-popup, .plus-menu, .composer-agent-menu, .dropdown-menu, .followup-queue',
+          '.composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu, .followup-queue',
         )
       ) {
         return;
@@ -7683,13 +7792,6 @@ export function App() {
         cycleReasoningVariant();
         return;
       }
-      case 'toggleMode': {
-        if (busyGuard) return;
-        if (cur.board.mode === 'explore' || cur.board.busy || cur.modePending) return;
-        event.preventDefault();
-        toggleBuildPlanMode();
-        return;
-      }
       case 'findInSession': {
         // Outside the find bar (the open-find case is handled above).
         if (cur.view === 'workbench' && cur.phase === 'ready' && !cur.setupReconfigure) {
@@ -7821,8 +7923,8 @@ export function App() {
   const onAttachErrorStable = useCallback((message: string) => {
     pushToast('error', message);
   }, []);
-  const onModeStable = useCallback((next: AgentMode) => {
-    void handleMode(next);
+  const onAccessModeStable = useCallback((next: AccessMode) => {
+    handleAccessModeChange(next);
   }, []);
   const onOpenModelPickerStable = useCallback(() => {
     openModelPicker();
@@ -7980,6 +8082,25 @@ export function App() {
   const diagnosticsCount = countDiagnostics(board.diagnostics);
   const permissionRequest = currentPermission(board.permissions);
   const permissionId = permissionRequest?.id ?? null;
+  // T60: access mode for the displayed chat (root session; the new-thread
+  // bucket when no session exists yet) and for the permission modal's chat.
+  const activeAccessRootId =
+    board.activeSessionId === null
+      ? null
+      : rootSessionIdFor(board.sessions, board.activeSessionId);
+  const activeAccessMode = effectiveAccessMode(
+    state.accessModes,
+    activeAccessRootId,
+    state.preferences.autoAcceptPermissions,
+  );
+  const permissionAccessMode =
+    permissionRequest === null
+      ? undefined
+      : effectiveAccessMode(
+          state.accessModes,
+          rootSessionIdFor(board.sessions, permissionRequest.session_id),
+          state.preferences.autoAcceptPermissions,
+        );
   // T43: the dock shows the oldest pending question; later ones surface as
   // soon as it is answered/skipped (the backend keeps them in arrival order).
   const activeQuestion = state.questions.pending[0] ?? null;
@@ -8104,7 +8225,6 @@ export function App() {
     hasSession: board.activeSessionId !== null,
     busy: board.busy,
     inspectorOpen: state.inspectorOpen,
-    mode: board.mode,
     canPrevious:
       adjacentSessionId(visibleSessions, board.activeSessionId, 'previous', state.sessionUi.pinned) !==
       null,
@@ -9097,8 +9217,8 @@ export function App() {
           }
           focusSignal={state.focusSignal}
           mode={board.mode}
-          modePending={state.modePending}
-          onMode={onModeStable}
+          accessMode={activeAccessMode}
+          onAccessMode={onAccessModeStable}
           modelId={board.modelId}
           models={board.models}
           modelBusy={state.switchingModel}
@@ -9143,7 +9263,6 @@ export function App() {
           queuedCount={activeQueue.length}
           onCancel={onCancelStable}
           showProjectRow={emptyThread}
-          showAgent={state.preferences.showAgent}
           spellcheck={state.preferences.spellcheck}
           hiddenModelIds={state.preferences.hiddenModels}
         />
@@ -9611,6 +9730,8 @@ export function App() {
         <PermissionModal
           key={permissionRequest.id}
           request={permissionRequest}
+          accessMode={permissionAccessMode}
+          onAcceptAllInChat={() => handlePermissionAcceptAllInChat(permissionRequest)}
           onDecide={(decision) => handlePermissionDecision(permissionRequest, decision)}
         />
       )}

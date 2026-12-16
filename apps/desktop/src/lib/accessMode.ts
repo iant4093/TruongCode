@@ -1,0 +1,260 @@
+// T60: per-chat access modes (harness-style convenience layered over the
+// OpenCode permission rules).
+//
+// OpenCode itself only knows the global permission rules (allow / ask / deny):
+// an `ask` decision pauses on a permission request and the user answers once or
+// always. TruongCode keeps that engine as the source of truth and adds a
+// per-chat *access mode* that decides what happens when an `ask` request would
+// otherwise reach the modal:
+//
+//   ask         – prompt as today (default; identical to plain OpenCode).
+//   acceptEdits – auto-allow `edit` requests only; shell/read/webfetch/
+//                 subagent/mcp/browser still prompt.
+//   acceptAll   – auto-allow every permission request in this chat.
+//
+// The mode is stored per *root chat* (a subagent child resolves to its parent
+// root) in its own localStorage map, separate from the global UI preferences.
+// The pre-existing `autoAcceptPermissions` preference remains the fallback for
+// chats that have no explicit choice: effective = override ?? (global ? acceptAll : ask).
+// A per-chat choice never touches the global preference, and changing the
+// global preference never overwrites an explicit per-chat choice.
+//
+// Security invariants: an explicit `deny` rule is enforced by the Rust
+// permission engine before `permission_requested` is ever emitted, so none of
+// these modes can bypass it (the UI simply never sees a denied request). The
+// engine's workspace/path guards and the global config remain authoritative —
+// access modes only answer an `ask` prompt that the engine already produced.
+//
+// Everything here is pure (no React/Tauri) so Vitest can lock the behavior.
+
+import type { PermissionAction, SessionDto } from '../contract';
+import type { PreferenceStorage } from './preferences';
+
+export type AccessMode = 'ask' | 'acceptEdits' | 'acceptAll';
+
+export interface AccessModeOption {
+  value: AccessMode;
+  /** Compact label shown in the composer trigger, modal and menu radio rows. */
+  label: string;
+  /** One-line description shown under the label in the access menu. */
+  description: string;
+}
+
+/** Storage key for the per-chat map (separate from `truongcode.ui.preferences.v1`). */
+export const ACCESS_MODE_STORAGE_KEY = 'truongcode.ui.accessModes.v1';
+
+/** Bucket used while the composer is on a brand-new thread (no session id yet). */
+export const NEW_CHAT_ACCESS_KEY = 'new';
+
+export const ACCESS_MODE_OPTIONS: readonly AccessModeOption[] = [
+  {
+    value: 'ask',
+    label: 'Ask',
+    description: 'Prompt before edits, shell and other actions.',
+  },
+  {
+    value: 'acceptEdits',
+    label: 'Accept edits',
+    description: 'Auto-allow file edits; still ask for shell and other actions.',
+  },
+  {
+    value: 'acceptAll',
+    label: 'Accept all',
+    description: 'Auto-allow all permission requests in this chat. Deny rules still apply.',
+  },
+] as const;
+
+const ACCESS_MODE_VALUES: ReadonlySet<string> = new Set(
+  ACCESS_MODE_OPTIONS.map((option) => option.value),
+);
+
+/** True for the three valid access-mode ids (corrupt/unknown values are ignored). */
+export function isAccessMode(value: unknown): value is AccessMode {
+  return typeof value === 'string' && ACCESS_MODE_VALUES.has(value);
+}
+
+/** Human label for a mode (`Ask`, `Accept edits`, `Accept all`). */
+export function accessModeLabel(mode: AccessMode): string {
+  const option = ACCESS_MODE_OPTIONS.find((entry) => entry.value === mode);
+  return option?.label ?? 'Ask';
+}
+
+/** One-line description for a mode; used by the composer access menu + tooltip. */
+export function accessModeDescription(mode: AccessMode): string {
+  const option = ACCESS_MODE_OPTIONS.find((entry) => entry.value === mode);
+  return option?.description ?? '';
+}
+
+/** The default for a chat with no explicit choice: legacy global auto-accept or Ask. */
+export function defaultAccessMode(legacyAutoAccept: boolean): AccessMode {
+  return legacyAutoAccept ? 'acceptAll' : 'ask';
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * Validate arbitrary parsed JSON into a sessionId → access mode map. Non-object
+ * input returns `{}`; blank/unsafe keys and unknown mode values are dropped
+ * individually so one corrupt entry never loses the rest.
+ */
+export function parseAccessModes(raw: unknown): Record<string, AccessMode> {
+  if (!isRecord(raw)) return {};
+  const result: Record<string, AccessMode> = {};
+  for (const [rawKey, rawValue] of Object.entries(raw)) {
+    const key = rawKey.trim();
+    if (key.length === 0 || UNSAFE_KEYS.has(key)) continue;
+    if (!isAccessMode(rawValue)) continue;
+    result[key] = rawValue;
+  }
+  return result;
+}
+
+function defaultAccessStorage(): PreferenceStorage | null {
+  try {
+    if (typeof window === 'undefined' || window.localStorage === undefined) return null;
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+/** Load the validated per-chat access-mode map (empty map on missing/corrupt/errors). */
+export function loadAccessModes(
+  storage: PreferenceStorage | null = defaultAccessStorage(),
+): Record<string, AccessMode> {
+  if (storage === null) return {};
+  try {
+    const raw = storage.getItem(ACCESS_MODE_STORAGE_KEY);
+    if (raw === null || raw.trim().length === 0) return {};
+    return parseAccessModes(JSON.parse(raw) as unknown);
+  } catch {
+    return {};
+  }
+}
+
+/** Persist the per-chat map; returns false when storage is unavailable or throws. */
+export function saveAccessModes(
+  modes: Readonly<Record<string, AccessMode>>,
+  storage: PreferenceStorage | null = defaultAccessStorage(),
+): boolean {
+  if (storage === null) return false;
+  try {
+    storage.setItem(ACCESS_MODE_STORAGE_KEY, JSON.stringify(modes));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Map key for a chat: the root session id, or the new-thread bucket before any session. */
+export function accessModeChatKey(sessionId: string | null): string {
+  return sessionId ?? NEW_CHAT_ACCESS_KEY;
+}
+
+/**
+ * Effective access mode for a chat: an explicit per-chat override always wins;
+ * otherwise fall back to the legacy global auto-accept preference.
+ */
+export function effectiveAccessMode(
+  modes: Readonly<Record<string, AccessMode>>,
+  sessionId: string | null,
+  legacyAutoAccept: boolean,
+): AccessMode {
+  const explicit = modes[accessModeChatKey(sessionId)];
+  return explicit ?? defaultAccessMode(legacyAutoAccept);
+}
+
+/**
+ * Set one chat's access mode (immutable; returns the same map when unchanged).
+ * `sessionId === null` targets the new-thread bucket until the first send
+ * adopts a real session (see `adoptNewChatAccessMode`).
+ */
+export function setChatAccessMode(
+  modes: Readonly<Record<string, AccessMode>>,
+  sessionId: string | null,
+  mode: AccessMode,
+): Record<string, AccessMode> {
+  const key = accessModeChatKey(sessionId);
+  if (modes[key] === mode) return modes as Record<string, AccessMode>;
+  return { ...modes, [key]: mode };
+}
+
+/**
+ * Move a new-thread access choice onto the freshly created session when the
+ * first prompt is adopted, so the choice made before sending applies to that
+ * chat and never leaks to other chats. Returns the same map when nothing moved.
+ */
+export function adoptNewChatAccessMode(
+  modes: Readonly<Record<string, AccessMode>>,
+  sessionId: string,
+): { modes: Record<string, AccessMode>; moved: boolean } {
+  const pending = modes[NEW_CHAT_ACCESS_KEY];
+  if (pending === undefined || sessionId === NEW_CHAT_ACCESS_KEY) {
+    return { modes: modes as Record<string, AccessMode>, moved: false };
+  }
+  if (modes[sessionId] !== undefined) {
+    const next = { ...modes };
+    delete next[NEW_CHAT_ACCESS_KEY];
+    return { modes: next, moved: false };
+  }
+  const next = { ...modes, [sessionId]: pending };
+  delete next[NEW_CHAT_ACCESS_KEY];
+  return { modes: next, moved: true };
+}
+
+/**
+ * Resolve the root chat for a session id by walking `parent_id` links through
+ * the workspace session list. Subagent (Explore / General / custom) children
+ * share the root chat's access mode and permission decisions. Unknown ids (not
+ * in the list) and cycles resolve to the starting session, so callers always
+ * get a usable key.
+ */
+export function rootSessionIdFor(
+  sessions: readonly Pick<SessionDto, 'id' | 'parent_id'>[],
+  sessionId: string,
+): string {
+  const byId = new Map(sessions.map((session) => [session.id, session]));
+  let current = sessionId;
+  const seen = new Set<string>();
+  while (!seen.has(current)) {
+    seen.add(current);
+    const parent = byId.get(current)?.parent_id ?? null;
+    if (parent === null || parent.length === 0 || !byId.has(parent)) break;
+    current = parent;
+  }
+  return current;
+}
+
+/**
+ * Whether an access mode auto-approves one `ask` permission request.
+ *
+ *  * `acceptAll` – every action.
+ *  * `acceptEdits` – only `edit` (write/edit/apply_patch report the canonical
+ *    `edit` action); shell, read, webfetch, subagent, mcp and browser still ask.
+ *  * `ask` – never.
+ *
+ * Only called for requests the host already emitted, i.e. requests that would
+ * otherwise show the permission modal. Explicit `deny` rules never get here.
+ */
+export function permissionAutoApproved(mode: AccessMode, action: PermissionAction): boolean {
+  switch (mode) {
+    case 'acceptAll':
+      return true;
+    case 'acceptEdits':
+      return action === 'edit';
+    case 'ask':
+      return false;
+  }
+}
+
+/** Existing T9 auto-accept toast copy, kept action-aware. */
+export function autoAcceptedPermissionToast(action: PermissionAction, target: string): string {
+  return `Auto-accepted ${action} permission for ${target}.`;
+}
+
+/** One toast for the modal's "Accept all in this chat" action. */
+export const ACCEPT_ALL_IN_CHAT_TOAST = 'Allowed once — Accept all is now on for this chat.';

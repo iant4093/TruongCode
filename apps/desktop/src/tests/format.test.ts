@@ -7,7 +7,6 @@ import {
   formatDuration,
   formatRelativeTime,
   formatTokens,
-  modeLabel,
   modelDisplayName,
   pluralize,
   prettyJson,
@@ -203,12 +202,6 @@ describe('misc formatting helpers', () => {
     expect(pluralize(1, 'step')).toBe('1 step');
     expect(pluralize(2, 'step')).toBe('2 steps');
     expect(pluralize(3, 'file')).toBe('3 files');
-  });
-
-  it('labels modes, including the read-only Explore badge', () => {
-    expect(modeLabel('build')).toBe('Build');
-    expect(modeLabel('plan')).toBe('Plan');
-    expect(modeLabel('explore')).toBe('Explore');
   });
 
   it('describes unknown errors / Tauri string rejections', () => {

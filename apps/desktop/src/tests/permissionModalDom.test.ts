@@ -1,0 +1,211 @@
+// @vitest-environment jsdom
+// T60 DOM tests for the permission alertdialog: the three wire choices keep
+// their order/shortcuts, "Accept all in this chat" is an extra secondary action
+// (allow-once + switch the root chat to acceptAll), keyboard `c` triggers it,
+// the current chat access mode is labelled, and failures keep the dialog open.
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PermissionModal } from '../components/PermissionModal';
+import type { PermissionRequest } from '../contract';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const REQUEST: PermissionRequest = {
+  id: '11111111-1111-4111-8111-111111111111',
+  session_id: '22222222-2222-4222-8222-222222222222',
+  action: 'edit',
+  target: 'src/main.rs',
+  description: 'Edit src/main.rs',
+};
+
+type DecisionResult = { ok: boolean; message?: string };
+
+function key(key: string): void {
+  act(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+  });
+}
+
+describe('PermissionModal — T60 accept all in this chat', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  interface Harness {
+    onDecide: ReturnType<typeof vi.fn>;
+    onAcceptAllInChat: ReturnType<typeof vi.fn>;
+  }
+
+  function render(options: {
+    accessMode?: 'ask' | 'acceptEdits' | 'acceptAll';
+    onDecide?: (decision: string) => Promise<DecisionResult>;
+    onAcceptAllInChat?: (() => Promise<DecisionResult>) | null;
+  } = {}): Harness {
+    const onDecide = vi.fn(options.onDecide ?? (async () => ({ ok: true })));
+    const onAcceptAllInChat = vi.fn(options.onAcceptAllInChat ?? (async () => ({ ok: true })));
+    act(() => {
+      root.render(
+        createElement(PermissionModal, {
+          request: REQUEST,
+          accessMode: options.accessMode,
+          onAcceptAllInChat:
+            options.onAcceptAllInChat === null ? undefined : onAcceptAllInChat,
+          onDecide: (decision) => onDecide(decision),
+        }),
+      );
+    });
+    return { onDecide, onAcceptAllInChat };
+  }
+
+  function decisionButtons(): HTMLButtonElement[] {
+    return Array.from(container.querySelectorAll<HTMLButtonElement>('button[data-decision]'));
+  }
+
+  it('renders Deny / Allow once / Always allow / Accept all in a sensible order with access context', () => {
+    render({ accessMode: 'ask' });
+    expect(decisionButtons().map((button) => button.dataset.decision)).toEqual([
+      'allow',
+      'allow_always',
+      'accept-all',
+      'deny',
+    ]);
+    const acceptAll = container.querySelector<HTMLButtonElement>(
+      'button[data-decision="accept-all"]',
+    );
+    expect(acceptAll?.textContent).toContain('Accept all in this chat');
+    expect(acceptAll?.textContent).toContain('Deny rules still apply');
+    expect(container.querySelector('[data-testid="permission-chat-access"]')?.textContent).toBe(
+      'Ask',
+    );
+    // Focus starts on the primary Allow once choice, as before.
+    expect(document.activeElement).toBe(
+      container.querySelector<HTMLButtonElement>('button[data-decision="allow"]'),
+    );
+    // The footer advertises the extra shortcut without removing the old keys.
+    expect(container.querySelector('.permission-foot')?.textContent).toContain('accept all in chat');
+  });
+
+  it('shows the root chat access mode when it is Accept edits or Accept all', () => {
+    render({ accessMode: 'acceptEdits' });
+    expect(container.querySelector('[data-testid="permission-chat-access"]')?.textContent).toBe(
+      'Accept edits',
+    );
+    act(() => root.unmount());
+    root = createRoot(container);
+    render({ accessMode: 'acceptAll' });
+    expect(container.querySelector('[data-testid="permission-chat-access"]')?.textContent).toBe(
+      'Accept all',
+    );
+  });
+
+  it('clicking Accept all in this chat calls only that action (not onDecide) and shows pending state', async () => {
+    let resolveAccept!: (result: DecisionResult) => void;
+    const pending = new Promise<DecisionResult>((resolve) => {
+      resolveAccept = resolve;
+    });
+    const { onDecide, onAcceptAllInChat } = render({ onAcceptAllInChat: () => pending });
+    const acceptAll = container.querySelector<HTMLButtonElement>(
+      'button[data-decision="accept-all"]',
+    );
+    await act(async () => {
+      acceptAll?.click();
+    });
+    expect(onAcceptAllInChat).toHaveBeenCalledTimes(1);
+    expect(onDecide).not.toHaveBeenCalled();
+    expect(acceptAll?.disabled).toBe(true);
+    expect(acceptAll?.textContent).toContain('Sending…');
+    await act(async () => {
+      resolveAccept({ ok: true });
+      await pending;
+    });
+    // Awaiting the host's permission_resolved event; the dialog stays mounted.
+    expect(acceptAll?.textContent).toContain('Confirming…');
+    expect(onDecide).not.toHaveBeenCalled();
+  });
+
+  it('keyboard C triggers Accept all in this chat; Y / A / N / Esc keep their decisions', async () => {
+    const harness = render();
+    await act(async () => {
+      key('c');
+    });
+    expect(harness.onAcceptAllInChat).toHaveBeenCalledTimes(1);
+
+    for (const [pressed, expected] of [
+      ['y', 'allow'],
+      ['a', 'allow_always'],
+      ['n', 'deny'],
+      ['Escape', 'deny'],
+    ] as const) {
+      act(() => root.unmount());
+      root = createRoot(container);
+      const next = render();
+      await act(async () => {
+        key(pressed);
+      });
+      expect(next.onDecide, pressed).toHaveBeenCalledWith(expected);
+      expect(next.onAcceptAllInChat, pressed).not.toHaveBeenCalled();
+    }
+  });
+
+  it('keeps the dialog open with an error and re-enables choices when Accept all fails', async () => {
+    const { onAcceptAllInChat } = render({
+      onAcceptAllInChat: async () => ({ ok: false, message: 'That chat is gone.' }),
+    });
+    const acceptAll = container.querySelector<HTMLButtonElement>(
+      'button[data-decision="accept-all"]',
+    );
+    await act(async () => {
+      acceptAll?.click();
+    });
+    expect(onAcceptAllInChat).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('.permission-error')?.textContent).toContain(
+      'That chat is gone.',
+    );
+    expect(acceptAll?.disabled).toBe(false);
+    expect(acceptAll?.classList.contains('is-chosen')).toBe(false);
+    expect(container.querySelector<HTMLButtonElement>('button[data-decision="allow"]')?.disabled).toBe(
+      false,
+    );
+  });
+
+  it('omits the extra action (and C) when no Accept-all handler is supplied', async () => {
+    const { onDecide, onAcceptAllInChat } = render({ onAcceptAllInChat: null });
+    expect(decisionButtons().map((button) => button.dataset.decision)).toEqual([
+      'allow',
+      'allow_always',
+      'deny',
+    ]);
+    await act(async () => {
+      key('c');
+    });
+    expect(onAcceptAllInChat).not.toHaveBeenCalled();
+    expect(onDecide).not.toHaveBeenCalled();
+  });
+
+  it('still sends allow / allow_always / deny clicks through onDecide', async () => {
+    for (const decision of ['allow', 'allow_always', 'deny'] as const) {
+      act(() => root.unmount());
+      root = createRoot(container);
+      const { onDecide, onAcceptAllInChat } = render();
+      const button = container.querySelector<HTMLButtonElement>(
+        `button[data-decision="${decision}"]`,
+      );
+      await act(async () => {
+        button?.click();
+      });
+      expect(onDecide).toHaveBeenCalledWith(decision);
+      expect(onAcceptAllInChat).not.toHaveBeenCalled();
+    }
+  });
+});

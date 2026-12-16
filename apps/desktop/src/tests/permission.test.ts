@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ACCEPT_ALL_IN_CHAT_HINT,
   PERMISSION_CHOICES,
   choiceForKey,
+  isAcceptAllInChatKey,
   permissionActionLabel,
   permissionDecisionLabel,
   permissionDecisionTone,
@@ -38,6 +40,24 @@ describe('permission choices', () => {
     expect(choiceForKey('Enter')).toBeNull();
     expect(choiceForKey('q')).toBeNull();
     expect(choiceForKey('')).toBeNull();
+  });
+
+  it('T60: maps c to the separate "Accept all in this chat" action without changing the wire choices', () => {
+    expect(ACCEPT_ALL_IN_CHAT_HINT).toBe('C');
+    expect(isAcceptAllInChatKey('c')).toBe(true);
+    expect(isAcceptAllInChatKey('C')).toBe(true);
+    expect(isAcceptAllInChatKey('y')).toBe(false);
+    expect(isAcceptAllInChatKey('a')).toBe(false);
+    expect(isAcceptAllInChatKey('n')).toBe(false);
+    expect(isAcceptAllInChatKey('')).toBe(false);
+    expect(isAcceptAllInChatKey('cc')).toBe(false);
+    // `c` is not a wire decision: the three choices stay allow / allow_always / deny.
+    expect(choiceForKey('c')).toBeNull();
+    expect(PERMISSION_CHOICES.map((choice) => choice.decision)).toEqual([
+      'allow',
+      'allow_always',
+      'deny',
+    ]);
   });
 
   it('labels resolved decisions for ledger notices', () => {

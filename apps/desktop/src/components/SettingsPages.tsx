@@ -23,7 +23,7 @@ import { Badge, SectionTitle, SegmentedControl, Spinner } from './ui';
 import { UpdateSettingsCard } from './UpdateSettingsCard';
 import { versionLabel } from '../lib/update';
 import type { UpdateState } from '../lib/update';
-import { modeLabel, modelDisplayName } from '../lib/format';
+import { modelDisplayName } from '../lib/format';
 import { modelDisplayLabel, providerLabel } from '../lib/view';
 import { sameProjectPath } from '../lib/projects';
 import { openExternalUrl } from '../lib/tauri';
@@ -221,16 +221,6 @@ export function PreferencesPanel({
           />
         </Row>
         <Row
-          title="Show agent"
-          description="Switch between agents in the composer. When hidden, defaults to Build agent."
-        >
-          <ToggleSwitch
-            checked={preferences.showAgent}
-            onChange={(next) => onChangePreferences({ showAgent: next })}
-            label="Show agent"
-          />
-        </Row>
-        <Row
           title="Spellcheck"
           description="Underline misspellings."
         >
@@ -241,8 +231,8 @@ export function PreferencesPanel({
           />
         </Row>
         <Row
-          title="Auto-accept permissions"
-          description="Approve prompts allow-once. Global Deny still applies."
+          title="Auto-accept permissions by default"
+          description="Default access mode for chats without an explicit choice: Accept all instead of Ask. Per-chat access modes are unchanged; global Deny rules still apply."
         >
           <ToggleSwitch
             checked={preferences.autoAcceptPermissions}
@@ -309,7 +299,6 @@ export function PreferencesPanel({
             <Badge tone={phase === 'ready' ? 'ok' : phase === 'setup' ? 'warn' : 'muted'}>
               {phase === 'ready' ? 'Connected' : phase === 'setup' ? 'Get started' : 'Starting…'}
             </Badge>
-            {phase === 'ready' && <Badge>{modeLabel(board.mode)} mode</Badge>}
             {provider !== null && <Badge>{provider}</Badge>}
             {modelLabel !== null && <Badge title={board.modelId}>{modelLabel}</Badge>}
             {phase === 'ready' && (

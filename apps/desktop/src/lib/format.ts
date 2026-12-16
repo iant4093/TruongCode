@@ -5,8 +5,6 @@
 // numbers into compact ledger labels so every surface (rail, header, turn
 // card, inspector) formats them the same way.
 
-import type { AgentMode } from '../contract';
-
 /** Coerce an unknown rejection / thrown value into a readable message. */
 export function describeError(reason: unknown): string {
   if (reason instanceof Error) {
@@ -368,16 +366,4 @@ export function summarizeToolCall(name: string, args: unknown): string {
 /** `1 step` / `2 steps`. */
 export function pluralize(count: number, singular: string, plural?: string): string {
   return `${count} ${count === 1 ? singular : (plural ?? `${singular}s`)}`;
-}
-
-/** Display label for an agent mode. Explore is only ever shown read-only. */
-export function modeLabel(mode: AgentMode): string {
-  switch (mode) {
-    case 'build':
-      return 'Build';
-    case 'plan':
-      return 'Plan';
-    case 'explore':
-      return 'Explore';
-  }
 }

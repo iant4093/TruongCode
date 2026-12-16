@@ -10,7 +10,6 @@ import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   ArrowDown,
   ArrowUp,
-  Compass,
   CornerDownLeft,
   Cpu,
   FileDiff,
@@ -75,7 +74,6 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   review: FileDiff,
   browser: Globe2,
   'toggle-terminal': SquareTerminal,
-  'toggle-mode': Compass,
   compact: Minimize2,
   'open-model': Cpu,
   'cycle-variant': Gauge,

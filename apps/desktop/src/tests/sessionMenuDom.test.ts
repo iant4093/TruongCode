@@ -77,7 +77,7 @@ describe('SessionMenu — cross-project row policy (T62)', () => {
   it('shows the row title, Open session first and the open-first note', () => {
     render();
     expect(menu().querySelector('.session-menu-title')?.textContent).toBe('Borealis thread');
-    expect(menu().querySelector('.session-menu-meta')?.textContent).toContain('Build');
+    expect(menu().querySelector('.session-menu-meta')?.textContent).toContain('just now');
     expect(menu().querySelector('.session-menu-note')?.textContent).toBe(CROSS_PROJECT_MENU_NOTE);
     expect(actionIds()[0]).toBe('open');
     const open = items()[0]!;

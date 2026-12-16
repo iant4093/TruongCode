@@ -276,7 +276,7 @@ export function isTerminalTarget(target: EventTarget | null): boolean {
 export function isOwnMenuSurface(target: Element): boolean {
   return Boolean(
     target.closest(
-      '.project-menu, .context-menu, .top-tabs-menu, .composer-popup, .composer-agent-menu, .dropdown-menu, .palette-panel, .plus-menu',
+      '.project-menu, .context-menu, .top-tabs-menu, .composer-popup, .composer-access-menu, .dropdown-menu, .palette-panel, .plus-menu',
     ),
   );
 }

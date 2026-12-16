@@ -517,20 +517,6 @@ export function commandPrefill(name: string): string | null {
 
 /** Fallback definitions for commands the desktop executes directly. */
 const DESKTOP_COMMANDS: Record<string, ComposerCommand> = {
-  plan: {
-    name: 'plan',
-    description: 'Switch to Plan mode (read-only)',
-    hint: null,
-    template: null,
-    builtin: true,
-  },
-  build: {
-    name: 'build',
-    description: 'Switch to Build mode',
-    hint: null,
-    template: null,
-    builtin: true,
-  },
   compact: {
     name: 'compact',
     description: 'Compact the conversation context',
@@ -626,8 +612,6 @@ const DESKTOP_COMMANDS: Record<string, ComposerCommand> = {
 
 /** Display order of the desktop command menu. */
 const DESKTOP_ORDER = [
-  'plan',
-  'build',
   'compact',
   'undo',
   'redo',
@@ -643,9 +627,15 @@ const DESKTOP_ORDER = [
   'fork',
 ] as const;
 
-/** Backend built-ins that are aliases or are represented elsewhere in the desktop shell. */
+/**
+ * Backend built-ins that are aliases or are represented elsewhere in the
+ * desktop shell. T60: the TUI's `/plan` and `/build` built-ins are hidden from
+ * the desktop composer too — the desktop has no Build/Plan mode switch, it is
+ * always the straight agentic flow (OpenCode 2.5.1 has no agent picker without
+ * custom agents).
+ */
 const HOST_BUILTIN_ALIASES: Record<string, string> = { clear: 'new' };
-const HIDDEN_HOST_BUILTINS = new Set(['sessions']);
+const HIDDEN_HOST_BUILTINS = new Set(['sessions', 'plan', 'build']);
 
 /**
  * Split a command's argument text on whitespace, keeping double- or

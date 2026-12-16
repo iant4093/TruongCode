@@ -24,7 +24,6 @@ const BASE: PaletteCommandInput = {
   hasSession: true,
   busy: false,
   inspectorOpen: false,
-  mode: 'build',
   canPrevious: true,
   canNext: true,
   canCycleVariant: true,
@@ -75,13 +74,12 @@ describe('paletteCommands', () => {
       'review',
       'browser',
       'toggle-terminal',
-      'toggle-mode',
       'compact',
       'open-model',
       'cycle-variant',
       'focus-composer',
     ]);
-    expect(commands).toHaveLength(27);
+    expect(commands).toHaveLength(26);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -192,7 +190,7 @@ describe('paletteCommands', () => {
   it('disables turn-conflicting commands while busy and explains why; rename/export/inspector stay usable', () => {
     const commands = paletteCommands(commandInput({ busy: true }));
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
-    for (const id of ['undo', 'redo', 'toggle-mode', 'compact', 'import-session']) {
+    for (const id of ['undo', 'redo', 'compact', 'import-session']) {
       expect(byId[id]?.disabled, id).toBe(true);
       expect(byId[id]?.disabledReason).toBe('Unavailable while a turn is running');
     }
@@ -210,22 +208,16 @@ describe('paletteCommands', () => {
     }
   });
 
-  it('reflects inspector state and build/plan mode in labels', () => {
+  it('reflects inspector state in labels (no Build/Plan mode command since T60)', () => {
     const build = Object.fromEntries(paletteCommands(commandInput()).map((c) => [c.id, c]));
     expect(build['toggle-inspector']?.label).toBe('Show inspector');
-    expect(build['toggle-mode']?.label).toBe('Switch to Plan mode');
+    expect(build['toggle-mode']).toBeUndefined();
+    expect(build['compact']?.label).toBe('Compact context');
 
-    const plan = Object.fromEntries(
-      paletteCommands(commandInput({ inspectorOpen: true, mode: 'plan' })).map((c) => [c.id, c]),
+    const inspector = Object.fromEntries(
+      paletteCommands(commandInput({ inspectorOpen: true })).map((c) => [c.id, c]),
     );
-    expect(plan['toggle-inspector']?.label).toBe('Hide inspector');
-    expect(plan['toggle-mode']?.label).toBe('Switch to Build mode');
-
-    const explore = Object.fromEntries(
-      paletteCommands(commandInput({ mode: 'explore' })).map((c) => [c.id, c]),
-    );
-    expect(explore['toggle-mode']?.disabled).toBe(true);
-    expect(explore['toggle-mode']?.disabledReason).toBe('Subagent sessions stay read-only');
+    expect(inspector['toggle-inspector']?.label).toBe('Hide inspector');
   });
 
   it('disables previous/next session when no target exists', () => {
@@ -256,7 +248,7 @@ describe('filterPaletteCommands', () => {
     expect(filterPaletteCommands(commands, 'JSON file').map((c) => c.id)).toEqual([
       'save-session-export',
     ]);
-    expect(filterPaletteCommands(commands, 'read-only').map((c) => c.id)).toEqual(['toggle-mode']);
+    expect(filterPaletteCommands(commands, 'read-only')).toEqual([]);
     expect(filterPaletteCommands(commands, 'find').map((c) => c.id)).toEqual([
       'search-sessions',
       'find-in-session',
@@ -267,7 +259,6 @@ describe('filterPaletteCommands', () => {
     expect(filterPaletteCommands(commands, 'shell').map((c) => c.id)).toEqual(['toggle-terminal']);
     expect(filterPaletteCommands(commands, 'mode').map((c) => c.id)).toEqual([
       'settings',
-      'toggle-mode',
       'open-model',
       'cycle-variant',
     ]);
@@ -368,13 +359,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(27);
+    expect(all.commands).toHaveLength(26);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(29);
+    expect(all.entries).toHaveLength(28);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[27]?.kind).toBe('session');
+    expect(all.entries[26]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[27] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[26] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([

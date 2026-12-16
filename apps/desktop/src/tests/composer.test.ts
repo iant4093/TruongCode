@@ -326,8 +326,6 @@ describe('desktop command list', () => {
   it('merges host built-ins with opencode-like desktop names and custom templates', () => {
     const commands = buildDesktopCommands(host);
     expect(commands.map((entry) => entry.name)).toEqual([
-      'plan',
-      'build',
       'compact',
       'undo',
       'redo',
@@ -346,10 +344,10 @@ describe('desktop command list', () => {
     // TUI-only names are never shown as dead desktop items.
     expect(commands.some((entry) => entry.name === 'sessions')).toBe(false);
     expect(commands.some((entry) => entry.name === 'clear')).toBe(false);
+    // T60: the TUI's /plan and /build mode switches are hidden on the desktop —
+    // the desktop is always the straight agentic flow (no agent/mode picker).
+    expect(commands.some((entry) => entry.name === 'plan' || entry.name === 'build')).toBe(false);
     // The host's descriptions/aliases are reused.
-    expect(commands.find((entry) => entry.name === 'plan')?.description).toBe(
-      'Take it slow (host description)',
-    );
     expect(commands.find((entry) => entry.name === 'new')?.description).toBe(
       'Start over with a fresh session',
     );
@@ -367,8 +365,6 @@ describe('desktop command list', () => {
   it('falls back to the local built-ins when the host menu is unavailable', () => {
     const commands = buildDesktopCommands(null);
     expect(commands.map((entry) => entry.name)).toEqual([
-      'plan',
-      'build',
       'compact',
       'undo',
       'redo',
@@ -398,8 +394,6 @@ describe('desktop command list', () => {
     const commands = buildDesktopCommands(null);
     const visible = filterCommands(commands, '');
     expect(visible.map((entry) => entry.name)).toEqual([
-      'plan',
-      'build',
       'compact',
       'undo',
       'redo',
@@ -414,7 +408,8 @@ describe('desktop command list', () => {
       'open',
       'fork',
     ]);
-    expect(visible).toHaveLength(15);
+    expect(visible).toHaveLength(13);
+    expect(visible.some((entry) => entry.name === 'plan' || entry.name === 'build')).toBe(false);
     expect(MAX_SLASH_ITEMS).toBeGreaterThanOrEqual(visible.length);
     expect(visible[visible.length - 1]?.name).toBe('fork');
     // The workspace-file mention cap stays at ten rows.
