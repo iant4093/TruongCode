@@ -44,10 +44,12 @@ export interface ShortcutHints {
   projectSwitch: string;
   /** mod+o — open the recent-project switcher / folder dialog. */
   openProject: string;
-  /** mod+shift+p — command palette. */
+  /** mod+k / mod+shift+p — command palette (OpenCode `command.palette`). */
   palette: string;
-  /** mod+k — open/focus the composer model picker. */
+  /** mod+' — open/focus the composer model picker (OpenCode `model.choose`). */
   modelPicker: string;
+  /** ctrl+l — focus the composer prompt (OpenCode `input.focus`). */
+  focusComposer: string;
   /** mod+shift+d — cycle the active model's reasoning variant. */
   cycleVariant: string;
   /** mod+. — toggle Build / Plan mode. */
@@ -71,7 +73,7 @@ export interface ShortcutHints {
   files: string;
   /** mod+alt+b (macOS) / mod+shift+r — toggle the session Review pane (T30). */
   review: string;
-  /** mod+shift+e — toggle the in-app Browser panel (T38). */
+  /** ⌃⌘B (macOS) / Ctrl+Alt+B — toggle the in-app Browser panel (T38; OpenCode browser `open`). */
   browser: string;
   /** mod+w — close the active tab. */
   closeTab: string;
@@ -104,6 +106,7 @@ export function shortcutHints(isMac: boolean, overrides: KeymapOverrides = {}): 
     openProject: label('openProject'),
     palette: label('commandPalette'),
     modelPicker: label('pickModel'),
+    focusComposer: label('focusComposer'),
     cycleVariant: label('cycleVariant'),
     cycleMode: label('toggleMode'),
     previousSession: label('previousSession'),

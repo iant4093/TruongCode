@@ -200,8 +200,9 @@ describe('shortcutHints', () => {
       settings: '⌘,',
       projectSwitch: '⇧⌘O',
       openProject: '⌘O',
-      palette: '⇧⌘P',
-      modelPicker: '⌘K',
+      palette: '⌘K',
+      modelPicker: "⌘'",
+      focusComposer: '⌃L',
       cycleVariant: '⇧⌘D',
       cycleMode: '⌘.',
       previousSession: '⌥↑',
@@ -214,7 +215,7 @@ describe('shortcutHints', () => {
       terminal: '⌘J',
       files: '⌘\\',
       review: '⌥⌘B',
-      browser: '⇧⌘E',
+      browser: '⌃⌘B',
       closeTab: '⌘W',
       reopenClosedTab: '⇧⌘T',
       toggleSidebar: '⇧⌘B',
@@ -227,8 +228,9 @@ describe('shortcutHints', () => {
       settings: 'Ctrl+,',
       projectSwitch: 'Ctrl+Shift+O',
       openProject: 'Ctrl+O',
-      palette: 'Ctrl+Shift+P',
-      modelPicker: 'Ctrl+K',
+      palette: 'Ctrl+K',
+      modelPicker: "Ctrl+'",
+      focusComposer: 'Ctrl+L',
       cycleVariant: 'Ctrl+Shift+D',
       cycleMode: 'Ctrl+.',
       previousSession: 'Alt+↑',
@@ -241,7 +243,7 @@ describe('shortcutHints', () => {
       terminal: 'Ctrl+J',
       files: 'Ctrl+\\',
       review: 'Ctrl+Shift+R',
-      browser: 'Ctrl+Shift+E',
+      browser: 'Ctrl+Alt+B',
       closeTab: 'Ctrl+W',
       reopenClosedTab: 'Ctrl+Shift+T',
       toggleSidebar: 'Ctrl+Shift+B',
@@ -293,9 +295,13 @@ describe('shortcutAria (T50)', () => {
     expect(mac.searchSessions).toBe('Meta+Shift+F');
     expect(mac.newSession).toBe('Meta+T Meta+N');
     expect(mac.openProject).toBe('Meta+O Meta+Shift+O');
-    expect(mac.pickModel).toBe("Meta+K Meta+'");
+    expect(mac.pickModel).toBe("Meta+'");
+    expect(mac.commandPalette).toBe('Meta+K Meta+Shift+P');
+    expect(mac.focusComposer).toBe('Control+L');
+    expect(mac.archiveSession).toBe('Meta+Shift+S');
+    expect(mac.toggleBrowser).toBe('Meta+Control+B');
     expect(mac.toggleReview).toBe('Meta+Alt+B Meta+Shift+R');
-    expect(mac.toggleTerminal).toBe('Meta+J');
+    expect(mac.toggleTerminal).toBe('Meta+J Control+`');
     expect(mac.closeTab).toBe('Meta+W');
     expect(mac.reopenClosedTab).toBe('Meta+Shift+T');
     expect(mac.toggleSidebar).toBe('Meta+Shift+B');
@@ -306,9 +312,12 @@ describe('shortcutAria (T50)', () => {
     const win = shortcutAria(false);
     expect(win.toggleHome).toBe('Control+B');
     expect(win.newSession).toBe('Control+T Control+N');
-    expect(win.pickModel).toBe("Control+K Control+'");
+    expect(win.pickModel).toBe("Control+'");
+    expect(win.commandPalette).toBe('Control+K Control+Shift+P');
+    expect(win.toggleBrowser).toBe('Control+Alt+B');
+    expect(win.focusComposer).toBe('Control+L');
     expect(win.toggleReview).toBe('Control+Shift+R');
-    expect(win.toggleTerminal).toBe('Control+J');
+    expect(win.toggleTerminal).toBe('Control+J Control+`');
     expect(win.renameSession).toBe('Control+R');
     expect(win.previousSession).toBe('Alt+ArrowUp');
   });
@@ -328,12 +337,12 @@ describe('shortcutAria (T50)', () => {
     // Home is unbound in this map, so its old ⌘B chord is free for the palette.
     expect(custom.commandPalette).toBe('Meta+B');
     expect(custom.pickModel).toBe('Meta+Alt+K');
-    // Untouched actions keep their default tokens.
-    expect(custom.toggleTerminal).toBe('Meta+J');
+    // Untouched actions keep their default tokens (terminal keeps both chords).
+    expect(custom.toggleTerminal).toBe('Meta+J Control+`');
     // The same palette override without unbinding Home conflicts and falls
     // back to the default token.
     expect(shortcutAria(true, { commandPalette: ['Mod+B'] }).commandPalette).toBe(
-      'Meta+Shift+P',
+      'Meta+K Meta+Shift+P',
     );
 
     const win = shortcutAria(false, { toggleHome: [], toggleTerminal: ['Mod+Alt+J'] });

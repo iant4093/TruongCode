@@ -272,6 +272,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       label: 'Focus composer',
       description: 'Jump to prompt',
       keywords: ['prompt', 'input', 'type', 'write', 'ask'],
+      shortcut: hints.focusComposer,
     },
   ];
   return commands;

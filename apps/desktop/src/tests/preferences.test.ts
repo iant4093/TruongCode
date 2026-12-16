@@ -49,9 +49,9 @@ function models(ids: string[]): ModelDto[] {
 }
 
 describe('UI preference defaults', () => {
-  it('matches the OpenCode defaults: agent off, spellcheck on, auto-accept off, dark, 100%, system motion, all models visible', () => {
+  it('matches the OpenCode defaults: Show agent on, spellcheck on, auto-accept off, dark, 100%, system motion, all models visible', () => {
     expect(DEFAULT_PREFERENCES).toEqual({
-      showAgent: false,
+      showAgent: true,
       spellcheck: true,
       autoAcceptPermissions: false,
       colorScheme: 'dark',
@@ -99,7 +99,8 @@ describe('preference validation', () => {
     });
     expect(parsed).toEqual({
       ...DEFAULT_PREFERENCES,
-      showAgent: false,
+      // 'yes' is not a boolean: falls back to the OpenCode default (on).
+      showAgent: true,
       spellcheck: false,
       autoAcceptPermissions: true,
       colorScheme: 'dark',
@@ -159,6 +160,16 @@ describe('preference validation', () => {
 });
 
 describe('localStorage persistence', () => {
+  it('defaults Show agent on (OpenCode `general.showCustomAgents`) and still honours an explicit off', () => {
+    expect(DEFAULT_PREFERENCES.showAgent).toBe(true);
+    expect(parsePreferences({}).showAgent).toBe(true);
+    expect(parsePreferences({ showAgent: false }).showAgent).toBe(false);
+    expect(parsePreferences({ showAgent: 'off' }).showAgent).toBe(true);
+    expect(
+      loadPreferences(memoryStorage({ [PREFS_STORAGE_KEY]: '{"showAgent":false}' })).showAgent,
+    ).toBe(false);
+  });
+
   it('round-trips preferences under the typed key', () => {
     const storage = memoryStorage();
     const prefs: UiPreferences = {

@@ -71,11 +71,13 @@ export type KeymapActionId =
   | 'previousSession'
   | 'nextSession'
   | 'renameSession'
+  | 'archiveSession'
   | 'toggleAutoAccept'
   | 'pickModel'
   | 'cycleVariant'
   | 'toggleMode'
-  | 'toggleTerminal';
+  | 'toggleTerminal'
+  | 'focusComposer';
 
 /** Maximum chords bound to one action (defaults use at most two). */
 export const MAX_CHORDS_PER_ACTION = 4;
@@ -91,8 +93,10 @@ export interface KeymapAction {
 
 /**
  * Every editable action in display order. Actions are grouped for Settings;
- * `shortcutGroups` renders them in this order. Defaults reproduce the original
- * hardcoded Handler behaviour exactly (including the two-chord actions).
+ * `shortcutGroups` renders them in this order. Defaults reproduce OpenCode
+ * 2.5.1's keymap (`opencode-ui/src/keymap/mod.rs` + `base.rs`) where one
+ * exists, plus the TruongCode-specific actions; T54 corrected the palette,
+ * model picker, browser and tab defaults that earlier builds had inverted.
  */
 export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
   {
@@ -100,7 +104,8 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     group: 'general',
     label: 'Command palette',
     description: 'Open the command palette',
-    defaults: { mac: ['Mod+Shift+P'], other: ['Mod+Shift+P'] },
+    // OpenCode `command.palette`: mod+k, mod+shift+p (both platforms).
+    defaults: { mac: ['Mod+K', 'Mod+Shift+P'], other: ['Mod+K', 'Mod+Shift+P'] },
   },
   {
     id: 'searchSessions',
@@ -147,7 +152,8 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     group: 'general',
     label: 'Browser',
     description: 'Toggle the in-app Browser panel',
-    defaults: { mac: ['Mod+Shift+E'], other: ['Mod+Shift+E'] },
+    // OpenCode browser plugin `open`: ctrl+mod+b on macOS, ctrl+alt+b elsewhere.
+    defaults: { mac: ['Mod+Ctrl+B'], other: ['Ctrl+Alt+B'] },
   },
   {
     id: 'toggleHome',
@@ -172,6 +178,14 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
       mac: ['Mod+O', 'Mod+Shift+O'],
       other: ['Mod+O', 'Mod+Shift+O'],
     },
+  },
+  {
+    id: 'focusComposer',
+    group: 'general',
+    label: 'Focus composer',
+    description: 'Jump to the prompt from any view',
+    // OpenCode `input.focus`: ctrl+l on every platform (Ctrl stays Control on macOS).
+    defaults: { mac: ['Ctrl+L'], other: ['Ctrl+L'] },
   },
   {
     id: 'newSession',
@@ -199,14 +213,22 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     group: 'tabs',
     label: 'Next tab',
     description: 'Switch to the next open tab',
-    defaults: { mac: ['Ctrl+Tab'], other: ['Ctrl+Tab'] },
+    // OpenCode `tab.next`: mod+alt+right first, ctrl+tab kept as the second chord.
+    defaults: {
+      mac: ['Mod+Alt+ArrowRight', 'Ctrl+Tab'],
+      other: ['Mod+Alt+ArrowRight', 'Ctrl+Tab'],
+    },
   },
   {
     id: 'prevTab',
     group: 'tabs',
     label: 'Previous tab',
     description: 'Switch to the previous open tab',
-    defaults: { mac: ['Ctrl+Shift+Tab'], other: ['Ctrl+Shift+Tab'] },
+    // OpenCode `tab.prev`: mod+alt+left first, ctrl+shift+tab kept as the second chord.
+    defaults: {
+      mac: ['Mod+Alt+ArrowLeft', 'Ctrl+Shift+Tab'],
+      other: ['Mod+Alt+ArrowLeft', 'Ctrl+Shift+Tab'],
+    },
   },
   {
     id: 'toggleSidebar',
@@ -237,6 +259,14 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     defaults: { mac: ['Ctrl+R'], other: ['Ctrl+R'] },
   },
   {
+    id: 'archiveSession',
+    group: 'sessions',
+    label: 'Archive session',
+    description: 'Archive or unarchive the active session (nothing is deleted)',
+    // OpenCode `session.archive`: mod+shift+s.
+    defaults: { mac: ['Mod+Shift+S'], other: ['Mod+Shift+S'] },
+  },
+  {
     id: 'toggleAutoAccept',
     group: 'sessions',
     label: 'Toggle auto-accept',
@@ -248,8 +278,8 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     group: 'models',
     label: 'Model picker',
     description: 'Open the composer model picker from any view',
-    // mod+' is the source-compatible OpenCode chord kept from earlier builds.
-    defaults: { mac: ['Mod+K', "Mod+'"], other: ['Mod+K', "Mod+'"] },
+    // OpenCode `model.choose`: mod+' only. ⌘K belongs to the command palette.
+    defaults: { mac: ["Mod+'"], other: ["Mod+'"] },
   },
   {
     id: 'cycleVariant',
@@ -273,7 +303,8 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     group: 'terminal',
     label: 'Toggle terminal',
     description: 'Show or hide the integrated terminal',
-    defaults: { mac: ['Mod+J'], other: ['Mod+J'] },
+    // OpenCode terminal plugin `terminal.toggle`: ctrl+` (kept alongside ⌘J).
+    defaults: { mac: ['Mod+J', 'Ctrl+`'], other: ['Mod+J', 'Ctrl+`'] },
   },
 ];
 

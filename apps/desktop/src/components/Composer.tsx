@@ -187,7 +187,7 @@ function ComposerImpl({
   queuedCount,
   onCancel,
   showProjectRow = false,
-  showAgent = false,
+  showAgent = true,
   spellcheck = true,
   hiddenModelIds = [],
   images,

@@ -515,7 +515,7 @@ interface AppState {
   remoteLoading: boolean;
   remoteError: string | null;
   remoteBusy: boolean;
-  /** App-wide command palette (mod+shift+p). */
+  /** App-wide command palette (⌘K / ⇧⌘P; Ctrl+K / Ctrl+Shift+P elsewhere). */
   paletteOpen: boolean;
   /** Rename session dialog (Ctrl+R, palette, `/rename`). */
   renameOpen: boolean;
@@ -548,7 +548,7 @@ interface AppState {
   worktreeSettingsSaveError: string | null;
   /** T48: latest startup run, shown inline in Settings → Worktrees. */
   worktreeStartupReport: WorktreeStartupReport | null;
-  /** Searchable model picker dialog (T18): composer button, ⌘K/⌘' or palette. */
+  /** Searchable model picker dialog (T18): composer button, ⌘' or palette. */
   modelPickerOpen: boolean;
   /** Active Settings tab (controlled by App so the picker can deep-link Models/Providers). */
   settingsTab: SettingsTabId;
@@ -6035,7 +6035,7 @@ export function App() {
         : browserTriggerRef.current);
     update((s) => ({
       ...s,
-      // The palette command / ⇧⌘E work from Home / Search / Settings: bring
+      // The palette command / ⌃⌘B work from Home / Search / Settings: bring
       // the workbench forward with the focused Browser drawer.
       view: 'workbench',
       browserOpen: true,
@@ -6553,13 +6553,14 @@ export function App() {
 
   // --- Global shortcuts (T39 editable keymap + fixed keys) -----------------
   // Editable actions resolve from the effective keymap: platform defaults
-  // (mod+k / mod+' model picker · mod+shift+p palette · mod+shift+f Search
+  // (mod+k / mod+shift+p palette · mod+' model picker · mod+shift+f Search
   // sessions · mod+b Home · mod+t / mod+n new session · mod+, Settings · mod+o
   // / mod+shift+o project switcher · mod+shift+d cycle variant · mod+. /
-  // mod+shift+. Build/Plan · mod+shift+a auto-accept · mod+shift+r review ·
-  // mod+j terminal · mod+\ Files · mod+p Quick Open · mod+f find · alt+up/down
-  // sessions · Ctrl+R rename · ctrl+tab tabs …) plus persisted per-action
-  // overrides. The old hardcoded default chords are gone: a rebound or unbound
+  // mod+shift+. Build/Plan · mod+shift+a auto-accept · mod+alt+b / mod+shift+r
+  // review · mod+j / ctrl+` terminal · mod+\ Files · mod+p Quick Open · mod+f
+  // find · alt+up/down sessions · Ctrl+R rename · mod+shift+s archive ·
+  // ctrl+l focus composer · mod+alt+arrow / ctrl+tab tabs …) plus persisted
+  // per-action overrides. The old hardcoded default chords are gone: a rebound or unbound
   // action no longer fires its default, and old default chords are swallowed
   // so the WebView never prints/reloads/closes in their place.
   //
@@ -6872,6 +6873,25 @@ export function App() {
         handleOpenRename();
         return;
       }
+      case 'archiveSession': {
+        // OpenCode `session.archive` (⇧⌘S): the same archive/unarchive action
+        // as the session row menu, on the active session. Subagent children
+        // are not listed in the sidebar/Home/Search and the row menu omits
+        // Archive for them, so the shortcut does too. Nothing is deleted.
+        event.preventDefault();
+        if (busyGuard || cur.workspaceBusy) return;
+        const active = cur.board.activeSession;
+        if (active === null || cur.board.activeSessionId === null) {
+          pushToast('info', 'Start a conversation before archiving.');
+          return;
+        }
+        if (active.parent_id !== null) {
+          pushToast('info', 'Subagent sessions can’t be archived.');
+          return;
+        }
+        handleToggleArchived(active.id);
+        return;
+      }
       case 'reopenClosedTab': {
         event.preventDefault();
         void reopenClosedTab();
@@ -6892,6 +6912,19 @@ export function App() {
         if (busyGuard) return;
         event.preventDefault();
         openPalette();
+        return;
+      }
+      case 'focusComposer': {
+        // OpenCode `input.focus`: Ctrl+L brings the prompt forward from any
+        // view, exactly like the palette's Focus composer command.
+        if (busyGuard) return;
+        event.preventDefault();
+        update((s) => ({
+          ...s,
+          view: 'workbench',
+          setupReconfigure: false,
+          focusSignal: s.focusSignal + 1,
+        }));
         return;
       }
       case 'searchSessions': {
