@@ -56,7 +56,7 @@ import {
   type TerminalInfo,
   type TerminalOutputEvent,
 } from '../contract';
-import { copyToClipboard } from '../lib/clipboard';
+import { copyToClipboard, readClipboardText } from '../lib/clipboard';
 import { openExternalUrl } from '../lib/tauri';
 import {
   TERMINAL_DEFAULT_HEIGHT,
@@ -345,11 +345,8 @@ function TerminalPanelImpl({
       if (!runtime) return;
       focusRuntime(key);
       try {
-        const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
-        if (clipboard === undefined || typeof clipboard.readText !== 'function') {
-          throw new Error('Clipboard read is unavailable');
-        }
-        const text = await clipboard.readText();
+        const text = await readClipboardText();
+        if (text === null) throw new Error('Clipboard read is unavailable');
         if (text.length > 0 && runtimesRef.current.has(key)) runtime.term.paste(text);
       } catch {
         // Async clipboard read was denied/unavailable. The next paste chord is
@@ -410,13 +407,9 @@ function TerminalPanelImpl({
             nativePasteFallbackRef.current = false;
             return true; // let the native paste event reach xterm
           }
-          const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
-          if (clipboard !== undefined && typeof clipboard.readText === 'function') {
-            event.preventDefault();
-            void pasteFromClipboard(key);
-            return false;
-          }
-          return true; // no async clipboard API → native paste event path
+          event.preventDefault();
+          void pasteFromClipboard(key);
+          return false;
         }
         return true;
       });
