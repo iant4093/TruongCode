@@ -10352,7 +10352,6 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
   position: relative;
 }
 
-AD
 /* ------------------------------------------------- T24 full-text search -- */
 /* Search hits add a match count + snippet lines under the shared row's title
    line. The title/project/time line keeps its T5.1/T20 layout inside
