@@ -58,6 +58,7 @@ function overview(mcp_servers: McpServerSetting[]): SettingsOverview {
   return {
     config_path: '/home/tester/.config/opencode-rs/config.toml',
     title_model: null,
+    auto_resume: true,
     subagent_model: null,
     general_model: null,
     custom_agents: [],

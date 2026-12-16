@@ -1271,3 +1271,316 @@ async fn workspace_shutdown_kills_running_shells_and_clears_registry(
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// T90: full log files under the state-dir root
+// ---------------------------------------------------------------------------
+
+/// Spawn a background shell with an enabled full-log root.
+async fn spawn_with_logs(
+    harness: &ShellHarness,
+    log_root: &Path,
+    command: &str,
+) -> Result<opencode_core::ToolOutput, ToolError> {
+    BashTool::with_log_root(log_root)
+        .execute(
+            json!({ "command": command, "background": true }),
+            &harness.ctx(),
+        )
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_log_records_exact_output_with_private_mode_and_is_referenced_everywhere(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let harness = ShellHarness::new();
+    let log_root = harness
+        .temp
+        .path()
+        .join("state-home")
+        .join("opencode-rs")
+        .join("background-shells");
+    let spawned = spawn_with_logs(&harness, &log_root, "printf 'alpha\\nbeta\\n'").await?;
+    let shell_id = spawned.metadata["shell_id"]
+        .as_str()
+        .expect("shell id")
+        .to_owned();
+    let expected_path = log_root
+        .join(harness.session.to_string())
+        .join(format!("{shell_id}.log"));
+    let normalized = opencode_core::normalize_path(&expected_path);
+    assert_eq!(spawned.metadata["log_path"], json!(normalized));
+    assert_eq!(
+        spawned.metadata["log_cap_bytes"],
+        json!(opencode_core::background_shells::BACKGROUND_LOG_CAP_BYTES)
+    );
+    let spawn_content = content_of(&spawned);
+    assert!(
+        spawn_content.contains(&format!("Full log: {normalized}\n")),
+        "spawn output names the full log: {spawn_content}"
+    );
+    assert!(spawn_content.contains("full output is written to the log file"));
+    assert!(!spawn_content.contains("no full log file is written"));
+
+    // Wait for the shell to finish through the registry (so the notice stays
+    // unclaimed for the notice assertions below).
+    let entry = BackgroundShells::global()
+        .find(harness.session, harness.temp.path(), &shell_id)
+        .expect("registered entry");
+    let completion = tokio::time::timeout(Duration::from_secs(8), entry.wait_for_completion())
+        .await
+        .expect("shell exits");
+    assert_eq!(completion.status, ShellStatus::Exited);
+    assert_eq!(completion.exit_code, Some(0));
+
+    // The full log is the exact decoded stdout bytes (single stream, no
+    // normalization/ANSI change on plain text), at the state-dir path.
+    let bytes = std::fs::read(&expected_path).expect("read full log");
+    assert_eq!(String::from_utf8(bytes)?, "alpha\nbeta\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file_mode = std::fs::metadata(&expected_path)?.permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "full log file must be owner-only");
+        let session_dir_mode = std::fs::metadata(expected_path.parent().expect("session dir"))?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(session_dir_mode, 0o700, "session log dir must be 0700");
+        let root_mode = std::fs::metadata(&log_root)?.permissions().mode() & 0o777;
+        assert_eq!(root_mode, 0o700, "log root must be 0700");
+    }
+
+    // bash_output (pure read) reports the path and does not claim the notice.
+    let output = harness
+        .output(json!({ "shell_id": shell_id, "max_bytes": 1024 }))
+        .await?;
+    assert!(content_of(&output).contains(&format!("Full log: {normalized}\n")));
+    assert!(content_of(&output).contains("alpha"));
+    assert_eq!(output.metadata["log_path"], json!(normalized));
+    assert_eq!(
+        BackgroundShells::global().pending_notice_count(harness.session),
+        1
+    );
+
+    // The completion notice carries the bounded tail and the full-log path.
+    let notices = BackgroundShells::global().take_pending_notices(harness.session);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].log_path.as_deref(), Some(normalized.as_str()));
+    let rendered = notices[0].render();
+    assert!(
+        rendered.contains(&format!("Full log: {normalized}\n")),
+        "{rendered}"
+    );
+    assert!(rendered.contains("alpha\nbeta"));
+
+    // bash_wait and bash_kill also include the full-log path in their final
+    // results.
+    let waited = harness
+        .wait(json!({ "shell_id": shell_id, "timeout_ms": 5000 }))
+        .await?;
+    assert!(content_of(&waited).contains(&format!("Full log: {normalized}\n")));
+    assert_eq!(waited.metadata["log_path"], json!(normalized));
+    let killed = harness.kill(&shell_id).await?;
+    assert!(content_of(&killed).contains(&format!("Full log: {normalized}\n")));
+    assert_eq!(killed.metadata["log_path"], json!(normalized));
+
+    // A second shell with interleaved stderr: the raw log keeps both streams,
+    // while the decoded tail strips ANSI exactly like bash_output.
+    let started = spawn_with_logs(
+        &harness,
+        &log_root,
+        "printf 'out-line\\n'; printf 'err-line\\n' >&2; awk 'BEGIN { printf \"\\033[31mred\\033[0m\\n\" }'",
+    )
+    .await?;
+    let second_id = started.metadata["shell_id"]
+        .as_str()
+        .expect("second shell id")
+        .to_owned();
+    let waited = harness
+        .wait(json!({ "shell_id": second_id, "timeout_ms": 8000 }))
+        .await?;
+    let second_path = log_root
+        .join(harness.session.to_string())
+        .join(format!("{second_id}.log"));
+    let second_log = std::fs::read_to_string(&second_path)?;
+    assert!(second_log.contains("out-line\n"), "log: {second_log:?}");
+    assert!(second_log.contains("err-line\n"), "log: {second_log:?}");
+    assert!(
+        second_log.contains("\u{1b}[31mred\u{1b}[0m"),
+        "the full log is raw capture with ANSI preserved: {second_log:?}"
+    );
+    let second_content = content_of(&waited);
+    assert!(second_content.contains("out-line"));
+    assert!(second_content.contains("err-line"));
+    assert!(
+        second_content.contains("\nred\n"),
+        "bash_wait strips ANSI: {second_content}"
+    );
+    assert!(
+        !second_content.contains("\u{1b}["),
+        "the model-visible wait output stays ANSI-stripped"
+    );
+
+    // Session shutdown/delete removes the session's log directory and files.
+    let session_dir = log_root.join(harness.session.to_string());
+    assert!(session_dir.is_dir());
+    harness.cleanup().await;
+    assert!(!session_dir.exists(), "cleanup removes the session log dir");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn full_log_is_capped_at_8_mib_with_one_truncation_marker(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let harness = ShellHarness::new();
+    let log_root = harness
+        .temp
+        .path()
+        .join("state-home")
+        .join("opencode-rs")
+        .join("background-shells");
+    // 9,000,000 bytes of output: > 8 MiB cap, still small enough to finish fast.
+    let spawned = spawn_with_logs(
+        &harness,
+        &log_root,
+        "printf 'LOG_START\\n'; yes x | head -c 9000000; printf '\\nLOG_END\\n'",
+    )
+    .await?;
+    let shell_id = spawned.metadata["shell_id"]
+        .as_str()
+        .expect("shell id")
+        .to_owned();
+    let waited = harness
+        .wait(json!({ "shell_id": shell_id, "timeout_ms": 30000 }))
+        .await?;
+    assert!(
+        content_of(&waited).contains("LOG_END"),
+        "tail keeps newest bytes"
+    );
+    assert_eq!(waited.metadata["status"], json!("exited"));
+    assert_eq!(waited.metadata["truncated"], json!(true));
+    assert!(
+        content_of(&waited).contains("earlier output is in the full log file"),
+        "truncated tail points at the full log"
+    );
+
+    let path = log_root
+        .join(harness.session.to_string())
+        .join(format!("{shell_id}.log"));
+    let cap = opencode_core::background_shells::BACKGROUND_LOG_CAP_BYTES;
+    let marker = opencode_core::background_shells::BACKGROUND_LOG_TRUNCATION_MARKER;
+    let metadata = std::fs::metadata(&path)?;
+    assert_eq!(
+        metadata.len() as usize,
+        cap + marker.len(),
+        "file is exactly the 8 MiB cap plus the one-time truncation marker"
+    );
+    let log = std::fs::read_to_string(&path)?;
+    assert!(
+        log.starts_with("LOG_START\n"),
+        "log starts at the first byte"
+    );
+    assert!(log.ends_with(marker), "log ends with the truncation marker");
+    assert!(
+        !log.contains("LOG_END"),
+        "output after the cap is not recorded in the log"
+    );
+    assert_eq!(
+        log.matches("log truncated").count(),
+        1,
+        "marker written once"
+    );
+    // The in-memory tail (last 64 KiB) still carries the newest output.
+    let output = harness
+        .output(json!({ "shell_id": shell_id, "max_bytes": 65536 }))
+        .await?;
+    assert!(content_of(&output).contains("LOG_END"));
+    assert_eq!(output.metadata["truncated"], json!(true));
+    assert_eq!(
+        output.metadata["total_output_bytes"].as_u64().unwrap_or(0),
+        9_000_019,
+        "total output bytes still counted beyond the log cap"
+    );
+    harness.cleanup().await;
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_log_creation_failures_are_graceful_and_symlinks_are_refused(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let harness = ShellHarness::new();
+    let victim = harness.temp.path().join("victim");
+    std::fs::create_dir_all(&victim)?;
+
+    // 1. The log root is a regular file: log creation fails, the shell still runs.
+    let as_file = harness.temp.path().join("not-a-dir");
+    std::fs::write(&as_file, b"file")?;
+    let spawned = spawn_with_logs(
+        &harness,
+        &as_file,
+        "sleep 0.05; printf 'NO_LOG_STILL_RUNS\\n'",
+    )
+    .await?;
+    assert!(spawned.metadata["log_path"].is_null());
+    assert!(!content_of(&spawned).contains("Full log:"));
+    assert!(content_of(&spawned).contains("no full log file is written"));
+    let shell_id = spawned.metadata["shell_id"]
+        .as_str()
+        .expect("shell id")
+        .to_owned();
+    let waited = harness
+        .wait(json!({ "shell_id": shell_id, "timeout_ms": 5000 }))
+        .await?;
+    assert!(content_of(&waited).contains("NO_LOG_STILL_RUNS"));
+    assert!(waited.metadata["log_path"].is_null());
+    assert!(!content_of(&waited).contains("Full log:"));
+    harness.cleanup().await;
+
+    // 2. The log root is a symlink: refused, nothing is written through it.
+    let symlink_root = harness.temp.path().join("linked-root");
+    std::os::unix::fs::symlink(&victim, &symlink_root)?;
+    let spawned = spawn_with_logs(&harness, &symlink_root, "printf 'SYMLINK_REFUSED\\n'").await?;
+    assert!(spawned.metadata["log_path"].is_null());
+    assert!(!content_of(&spawned).contains("Full log:"));
+    let shell_id = spawned.metadata["shell_id"]
+        .as_str()
+        .expect("shell id")
+        .to_owned();
+    let waited = harness
+        .wait(json!({ "shell_id": shell_id, "timeout_ms": 5000 }))
+        .await?;
+    assert!(content_of(&waited).contains("SYMLINK_REFUSED"));
+    assert!(
+        std::fs::read_dir(&victim)?.next().is_none(),
+        "a symlinked log root must not receive any file"
+    );
+    harness.cleanup().await;
+
+    // 3. A symlinked per-session directory is refused as well.
+    let safe_root = harness.temp.path().join("safe-root");
+    std::fs::create_dir_all(&safe_root)?;
+    let session_dir = safe_root.join(harness.session.to_string());
+    std::os::unix::fs::symlink(&victim, &session_dir)?;
+    let spawned =
+        spawn_with_logs(&harness, &safe_root, "printf 'SESSION_SYMLINK_REFUSED\\n'").await?;
+    assert!(spawned.metadata["log_path"].is_null());
+    assert!(!content_of(&spawned).contains("Full log:"));
+    let shell_id = spawned.metadata["shell_id"]
+        .as_str()
+        .expect("shell id")
+        .to_owned();
+    let waited = harness
+        .wait(json!({ "shell_id": shell_id, "timeout_ms": 5000 }))
+        .await?;
+    assert!(content_of(&waited).contains("SESSION_SYMLINK_REFUSED"));
+    assert!(
+        std::fs::read_dir(&victim)?.next().is_none(),
+        "a symlinked session dir must not receive any file"
+    );
+    harness.cleanup().await;
+    Ok(())
+}

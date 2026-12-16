@@ -84,10 +84,10 @@ pub use commands::{
     reply_permission, retry_mcp_auth, reveal_in_file_manager, review_changes, review_session,
     rewind_session_to_message, save_custom_agent, save_custom_command, save_custom_skill,
     search_sessions, search_workspace_files, send_prompt, send_prompt_to_session, set_agent,
-    set_general_model, set_mcp_server_enabled, set_model, set_permission, set_reasoning_effort,
-    set_subagent_model, set_title_model, set_worktree_startup, sign_out_mcp, skip_question,
-    start_mcp_oauth, steer_prompt, steer_session_prompt, stop_session_turn, switch_mode,
-    undo_snapshot, upsert_mcp_server, workspace_file_stat, workspace_relative_path,
+    set_auto_resume, set_general_model, set_mcp_server_enabled, set_model, set_permission,
+    set_reasoning_effort, set_subagent_model, set_title_model, set_worktree_startup, sign_out_mcp,
+    skip_question, start_mcp_oauth, steer_prompt, steer_session_prompt, stop_session_turn,
+    switch_mode, undo_snapshot, upsert_mcp_server, workspace_file_stat, workspace_relative_path,
     write_session_export,
 };
 pub use dto::{
@@ -176,7 +176,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .with_mcp_auth_sink(mcp_auth_sink),
                 sink,
             ));
-            let runtime = Arc::new(runtime);
+            // T90: `AppRuntime::start` already returns an `Arc<AppRuntime>`
+            // (the background-shell completion listener holds a weak handle).
             let remote = Arc::new(RemoteControl::new(Arc::clone(&runtime)));
             let terminal_sink: Arc<dyn TerminalEventSink> =
                 Arc::new(TauriTerminalSink::new(handle.clone()));
@@ -307,6 +308,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             get_settings_overview,
             set_permission,
             set_title_model,
+            set_auto_resume,
             set_subagent_model,
             set_general_model,
             add_permission_rule,

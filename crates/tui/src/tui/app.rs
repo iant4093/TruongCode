@@ -10,6 +10,15 @@
 //!   prompts, token/cost steps, turn completion);
 //! * **background jobs** — turn and compaction tasks send their final result
 //!   over an unbounded channel so the UI never blocks on a provider call.
+//! * **background-shell completions** (T90) — the process-global
+//!   [`opencode_core::background_shells::BackgroundShells`] completion broadcast
+//!   wakes the host after a short debounce; if the currently displayed session
+//!   is idle and still has a pending completion notice, the host starts a
+//!   normal turn that delivers it (the TUI equivalent of the desktop
+//!   `AppRuntime` auto-resume). `auto_resume = false` in the global config
+//!   disables it at TUI startup. Inline `bash_wait`/`bash_kill` claims suppress
+//!   it exactly as on the desktop, and the one-shot `run` CLI path never
+//!   auto-resumes.
 //!
 //! Effects returned by [`crate::tui::state::AppState::handle_key`] are executed
 //! here against the runtime: `runner.run_turn`, `runner.cancel`, `set_mode`,
@@ -20,6 +29,7 @@
 //! cancelled or abandoned turn from a previous session can therefore never
 //! overwrite the state of the session the user switched to.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, EventStream};
@@ -28,6 +38,7 @@ use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
 use opencode_core::agent::{AgentError, AgentRunner, CompactionResult, TurnOutcome};
+use opencode_core::background_shells::{BackgroundShells, BACKGROUND_RESUME_DEBOUNCE};
 use opencode_core::event::{AgentEvent, TurnStopReason};
 use opencode_core::permission::PermissionDecision;
 use opencode_storage::repository::NewSession;
@@ -52,6 +63,11 @@ enum Background {
         job_id: u64,
         result: Result<Option<CompactionResult>, AgentError>,
     },
+    /// T90: a debounced background-shell completion for `session_id` (already
+    /// filtered to this host's workspace by the listener). The handler checks
+    /// the displayed session, idleness and pending notices before starting an
+    /// auto-resume turn.
+    ShellCompleted { session_id: Uuid },
 }
 
 /// Event-loop host owning the runtime, the current runner/session and state.
@@ -68,6 +84,46 @@ pub(crate) struct Host {
     active_job: Option<u64>,
     denied_at_turn_start: bool,
     quitting: bool,
+    /// T90: background-shell completion listener task; aborted when the host
+    /// is dropped so it never outlives the TUI.
+    shell_listener: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.shell_listener.abort();
+    }
+}
+
+/// T90: read the top-level global `auto_resume` boolean from the raw config
+/// file. Missing/unreadable/invalid values default to `true` (OpenCode
+/// parity); only lines before the first `[table]` header are considered.
+fn auto_resume_enabled(global_config: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(global_config) else {
+        return true;
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            break;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "auto_resume" {
+            continue;
+        }
+        let value = value.split('#').next().unwrap_or("").trim();
+        return match value {
+            "false" => false,
+            "true" => true,
+            _ => true,
+        };
+    }
+    true
 }
 
 impl Host {
@@ -89,6 +145,33 @@ impl Host {
         state.begin_session(&session, &[]);
         state.model_id = runtime.model.id.clone();
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
+        // T90: listen for background-shell completions in this workspace and
+        // wake the host after the shared debounce window. The handler only
+        // starts a turn when the displayed session is idle and a notice is
+        // still pending; the listener is aborted when the host is dropped.
+        let auto_resume = auto_resume_enabled(&runtime.loaded.paths.global_config);
+        let mut completions = BackgroundShells::global().subscribe_completions();
+        let shell_tx = bg_tx.clone();
+        let shell_workspace = runtime.workspace_root.clone();
+        let shell_listener = tokio::spawn(async move {
+            loop {
+                match completions.recv().await {
+                    Ok(event) => {
+                        if !auto_resume || event.workspace_root != shell_workspace {
+                            continue;
+                        }
+                        let session_id = event.session_id;
+                        let wake = shell_tx.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(BACKGROUND_RESUME_DEBOUNCE).await;
+                            let _ = wake.send(Background::ShellCompleted { session_id });
+                        });
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
         Ok(Self {
             runtime,
             options,
@@ -102,6 +185,7 @@ impl Host {
             active_job: None,
             denied_at_turn_start: false,
             quitting: false,
+            shell_listener,
         })
     }
 
@@ -271,6 +355,39 @@ impl Host {
         tokio::spawn(async move {
             let result = runner.compact_now().await;
             let _ = sender.send(Background::Compact { job_id, result });
+        });
+    }
+
+    /// T90: start a normal turn that delivers pending background-shell
+    /// completion notices to the currently displayed session, without a user
+    /// prompt. The caller has already checked `!busy`, `!quitting`, the session
+    /// id and that at least one notice is pending; the runner re-checks the
+    /// notices at its first step boundary (and finishes with zero steps and no
+    /// provider call if they disappeared in the meantime).
+    fn start_auto_resume_turn(&mut self) {
+        if self.state.busy || self.quitting {
+            return;
+        }
+        if self.runner.is_cancelled() {
+            self.rebuild_runner();
+        }
+        self.runtime
+            .snapshot_history
+            .invalidate_redo(&self.runtime.snapshot_manager, self.session_id);
+        self.state.busy = true;
+        self.state.cancelling = false;
+        self.state.last_error = None;
+        self.state.last_stop = None;
+        self.state.turn_finished_seen = false;
+        self.job_seq = self.job_seq.wrapping_add(1);
+        let job_id = self.job_seq;
+        self.active_job = Some(job_id);
+        self.denied_at_turn_start = self.runtime.permission_tracker.is_denied();
+        let runner = self.runner.clone();
+        let sender = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let result = runner.run_background_resume_turn().await;
+            let _ = sender.send(Background::Turn { job_id, result });
         });
     }
 
@@ -550,6 +667,22 @@ impl Host {
 
     async fn handle_background(&mut self, message: Background) {
         match message {
+            Background::ShellCompleted { session_id } => {
+                // T90: debounced completion wake-up. Only the displayed session
+                // can auto-resume in the single-session TUI, and only while it
+                // is idle; inline bash_wait/bash_kill (or a user turn that
+                // started during the debounce) already claimed the notice, so
+                // the pending count is the final source of truth. Never retry
+                // in a loop: a refused/idle-race attempt simply waits for the
+                // next user turn or the next completion.
+                if self.quitting || self.state.busy || session_id != self.session_id {
+                    return;
+                }
+                if BackgroundShells::global().pending_notice_count(session_id) == 0 {
+                    return;
+                }
+                self.start_auto_resume_turn();
+            }
             Background::Turn { job_id, result } => {
                 if self.active_job != Some(job_id) {
                     return;
@@ -632,5 +765,460 @@ pub(crate) fn report_mcp_outcomes(runtime: &Runtime) {
             }
             opencode_integrations::mcp::McpServerOutcome::Connected(_) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use opencode_core::background_shells::{ShellCompletion, ShellEntry, ShellStatus};
+    use opencode_core::mode::AgentMode;
+    use opencode_integrations::config::ConfigPaths;
+    use serde_json::{json, Value};
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::tui::state::TranscriptEntry;
+
+    fn sse(event: &str, data: Value) -> String {
+        format!("event: {event}\ndata: {data}\n\n")
+    }
+
+    /// Minimal Anthropic SSE text answer (same frame contract as the desktop
+    /// scripted provider; every request gets a valid one-step text turn).
+    fn text_sse(text: &str) -> String {
+        [
+            sse(
+                "message_start",
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_tui_test",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "test-model",
+                        "content": [],
+                        "stop_reason": null,
+                        "stop_sequence": null,
+                        "usage": {
+                            "input_tokens": 12,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 0,
+                            "output_tokens": 1
+                        }
+                    }
+                }),
+            ),
+            sse(
+                "content_block_start",
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""}
+                }),
+            ),
+            sse(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": text}
+                }),
+            ),
+            sse(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": 0}),
+            ),
+            sse(
+                "message_delta",
+                json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                    "usage": {"output_tokens": 5}
+                }),
+            ),
+            sse("message_stop", json!({"type": "message_stop"})),
+        ]
+        .concat()
+    }
+
+    /// Loopback Anthropic-compatible provider for TUI auto-resume tests. Title
+    /// requests are answered immediately with a mock title and excluded from
+    /// [`Self::turn_requests`].
+    struct MockAnthropic {
+        base_url: String,
+        requests: Arc<Mutex<Vec<String>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl MockAnthropic {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock provider");
+            let address = listener.local_addr().expect("mock provider address");
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&requests);
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let recorded = Arc::clone(&recorded);
+                    tokio::spawn(async move {
+                        let mut buffer: Vec<u8> = Vec::new();
+                        let mut scratch = [0u8; 4096];
+                        let body_start = loop {
+                            if let Some(position) =
+                                buffer.windows(4).position(|window| window == b"\r\n\r\n")
+                            {
+                                break position + 4;
+                            }
+                            if buffer.len() > 512 * 1024 {
+                                return;
+                            }
+                            let Ok(read) = stream.read(&mut scratch).await else {
+                                return;
+                            };
+                            if read == 0 {
+                                return;
+                            }
+                            buffer.extend_from_slice(&scratch[..read]);
+                        };
+                        let head = String::from_utf8_lossy(&buffer[..body_start]).into_owned();
+                        let content_length: usize = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                if name.eq_ignore_ascii_case("content-length") {
+                                    value.trim().parse().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        let mut body = buffer[body_start..].to_vec();
+                        while body.len() < content_length {
+                            let Ok(read) = stream.read(&mut scratch).await else {
+                                return;
+                            };
+                            if read == 0 {
+                                break;
+                            }
+                            body.extend_from_slice(&scratch[..read]);
+                        }
+                        body.truncate(content_length);
+                        let body = String::from_utf8_lossy(&body).into_owned();
+                        if let Ok(mut guard) = recorded.lock() {
+                            guard.push(body.clone());
+                        }
+                        let payload = if body.contains("You create short titles") {
+                            text_sse("Mock TUI title")
+                        } else {
+                            text_sse("TUI auto response")
+                        };
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(payload.as_bytes()).await;
+                        let _ = stream.flush().await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+            Self {
+                base_url: format!("http://{address}"),
+                requests,
+                task,
+            }
+        }
+
+        fn turn_requests(&self) -> Vec<String> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .filter(|body| !body.contains("You create short titles"))
+                .cloned()
+                .collect()
+        }
+
+        fn shutdown(self) {
+            self.task.abort();
+        }
+    }
+
+    struct TuiFixture {
+        _root: TempDir,
+        workspace: PathBuf,
+        paths: ConfigPaths,
+        state_root: PathBuf,
+    }
+
+    impl TuiFixture {
+        fn new(base_url: &str) -> Self {
+            let root = TempDir::new().expect("temp root");
+            let workspace = root.path().join("workspace");
+            let config_home = root.path().join("config-home");
+            let data_home = root.path().join("data-home");
+            let state_root = root.path().join("state-home");
+            for dir in [&workspace, &config_home, &data_home, &state_root] {
+                std::fs::create_dir_all(dir).expect("create temp dir");
+            }
+            let base = base_url.trim_end_matches('/');
+            let models_path = root.path().join("models.toml");
+            std::fs::write(
+                &models_path,
+                format!(
+                    "[[providers]]\n\
+                     id = \"anthropic\"\n\
+                     kind = \"anthropic\"\n\
+                     base_url = \"{base}\"\n\
+                     api_key_env = \"TRUONGCODE_TUI_AUTO_RESUME_TEST_KEY\"\n\n\
+                     [[models]]\n\
+                     id = \"test-model\"\n\
+                     provider = \"anthropic\"\n\
+                     context_window = 200000\n\
+                     max_output = 16384\n\
+                     input_cost_per_mtok = 1.0\n\
+                     output_cost_per_mtok = 2.0\n"
+                ),
+            )
+            .expect("write models.toml");
+            std::fs::write(
+                workspace.join("opencode.toml"),
+                "default_model = \"test-model\"\n\n\
+                 [agents.build]\n\
+                 model = \"test-model\"\n\n\
+                 [agents.plan]\n\
+                 model = \"test-model\"\n\n\
+                 [agents.explore]\n\
+                 model = \"test-model\"\n",
+            )
+            .expect("write opencode.toml");
+            let paths = ConfigPaths::from_roots(&config_home, &data_home, &workspace)
+                .with_model_catalog(&models_path);
+            paths
+                .auth_store()
+                .save_api_key("anthropic", "tui-test-key")
+                .expect("seed temp auth");
+            Self {
+                _root: root,
+                workspace,
+                paths,
+                state_root,
+            }
+        }
+
+        fn options(&self) -> TuiOptions {
+            TuiOptions::new(&self.workspace)
+                .with_mode(AgentMode::Build)
+                .with_paths(self.paths.clone())
+                .with_state_root(&self.state_root)
+        }
+    }
+
+    async fn test_host(fixture: &TuiFixture) -> Host {
+        let runtime = Runtime::build(fixture.options().runtime_options())
+            .await
+            .expect("build TUI runtime");
+        Host::new(runtime, fixture.options()).expect("build TUI host")
+    }
+
+    fn finish_shell(host: &Host, output: &str, claim_first: bool) -> Arc<ShellEntry> {
+        let entry = Arc::new(ShellEntry::new(
+            host.session_id,
+            host.runtime.workspace_root.clone(),
+            "printf 'TUI_AUTO_DONE\\n'",
+            Some(1234),
+        ));
+        BackgroundShells::global()
+            .register(Arc::clone(&entry))
+            .expect("register shell");
+        if claim_first {
+            // Exactly what inline `bash_wait` / `bash_kill` do when they return
+            // the final result to the model.
+            assert!(entry.claim_notice());
+        }
+        entry.append_output(output.as_bytes());
+        entry.finish(ShellCompletion {
+            status: ShellStatus::Exited,
+            exit_code: Some(0),
+            signal: None,
+            completed_at: opencode_core::now_millis().max(entry.started_at() + 1),
+        });
+        entry
+    }
+
+    #[test]
+    fn auto_resume_enabled_reads_only_the_top_level_global_key() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        assert!(auto_resume_enabled(&path), "missing config defaults to ON");
+        std::fs::write(&path, "[permissions]\nshell = \"allow\"\n").expect("write");
+        assert!(auto_resume_enabled(&path), "absent key defaults to ON");
+        std::fs::write(
+            &path,
+            "auto_resume = false\n[permissions]\nshell = \"allow\"\n",
+        )
+        .expect("write");
+        assert!(
+            !auto_resume_enabled(&path),
+            "explicit false disables TUI auto-resume"
+        );
+        std::fs::write(&path, "auto_resume = true\n").expect("write");
+        assert!(auto_resume_enabled(&path));
+        std::fs::write(&path, "  auto_resume = false  # desktop preference\n").expect("write");
+        assert!(!auto_resume_enabled(&path), "comments are tolerated");
+        std::fs::write(&path, "[background]\nauto_resume = false\n").expect("write");
+        assert!(
+            auto_resume_enabled(&path),
+            "a nested table key is not the top-level auto_resume preference"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_auto_resumes_the_idle_displayed_session_when_a_background_shell_finishes() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let session_id = host.session_id;
+
+        // A shell owned by the displayed session exits while the TUI is idle.
+        let entry = finish_shell(&host, "TUI_AUTO_DONE\n", false);
+        assert_eq!(
+            BackgroundShells::global().pending_notice_count(session_id),
+            1
+        );
+
+        // The completion listener debounces, then wakes the host through the
+        // normal background channel.
+        let wake = tokio::time::timeout(Duration::from_secs(3), host.bg_rx.recv())
+            .await
+            .expect("debounced shell completion wake-up")
+            .expect("background message");
+        assert!(
+            matches!(wake, Background::ShellCompleted { session_id: id } if id == session_id),
+            "expected a ShellCompleted wake-up"
+        );
+        assert!(
+            !host.state.busy,
+            "the TUI is idle before the wake-up is handled"
+        );
+        host.handle_background(wake).await;
+        assert!(host.state.busy, "the auto-resume turn started on the host");
+
+        // The auto turn finishes like any other TUI turn.
+        let turn_message = tokio::time::timeout(Duration::from_secs(10), host.bg_rx.recv())
+            .await
+            .expect("auto-resume turn result")
+            .expect("background turn message");
+        let (job_id, result) = match turn_message {
+            Background::Turn { job_id, result } => (job_id, result),
+            _ => panic!("expected a turn result"),
+        };
+        let outcome = result.expect("auto-resume turn succeeds");
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(outcome.steps, 1, "one provider step answers the notice");
+        assert_eq!(outcome.final_text.as_deref(), Some("TUI auto response"));
+        host.handle_background(Background::Turn {
+            job_id,
+            result: Ok(outcome),
+        })
+        .await;
+        assert!(
+            !host.state.busy,
+            "the TUI is idle again after the auto turn"
+        );
+
+        // Transcript: synthetic notice + model answer, through the same
+        // SteerInjected/TextDelta/TurnFinished reducer as a user turn.
+        assert!(
+            host.state.transcript.iter().any(|entry| matches!(
+                entry,
+                TranscriptEntry::User { text } if text.contains("TUI_AUTO_DONE") && text.contains("<background-result")
+            )),
+            "the synthetic completion notice is shown in the TUI transcript: {:?}",
+            host.state.transcript
+        );
+        assert!(
+            host.state.transcript.iter().any(|entry| matches!(
+                entry,
+                TranscriptEntry::Assistant { text, .. } if text.contains("TUI auto response")
+            )),
+            "the auto turn's assistant answer is shown in the TUI transcript"
+        );
+        let turn_requests = provider.turn_requests();
+        assert_eq!(
+            turn_requests.len(),
+            1,
+            "exactly one auto-resume turn request"
+        );
+        assert!(turn_requests[0].contains("<background-result"));
+        assert!(turn_requests[0].contains("TUI_AUTO_DONE"));
+        assert_eq!(
+            BackgroundShells::global().pending_notice_count(session_id),
+            0,
+            "the notice was claimed exactly once"
+        );
+        assert_eq!(entry.status(), ShellStatus::Exited);
+        BackgroundShells::global()
+            .shutdown_session(session_id, Duration::from_millis(200))
+            .await;
+        drop(host);
+        provider.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_inline_claim_and_busy_sessions_do_not_auto_resume() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let session_id = host.session_id;
+
+        // 1. A notice already claimed inline (bash_wait / bash_kill) must not
+        // start a turn even though the completion event still wakes the host.
+        let _claimed = finish_shell(&host, "CLAIMED_INLINE\n", true);
+        let wake = tokio::time::timeout(Duration::from_secs(3), host.bg_rx.recv())
+            .await
+            .expect("completion wake-up")
+            .expect("background message");
+        host.handle_background(wake).await;
+        tokio::time::sleep(BACKGROUND_RESUME_DEBOUNCE * 3).await;
+        assert!(!host.state.busy, "a claimed notice must not start a turn");
+        assert!(
+            provider.turn_requests().is_empty(),
+            "a claimed notice must not call the provider"
+        );
+
+        // 2. A busy TUI (user turn / compaction in progress) never starts an
+        // auto-resume turn; the pending notice stays for the next user turn.
+        host.state.busy = true;
+        let pending = finish_shell(&host, "BUSY_PENDING\n", false);
+        let wake = tokio::time::timeout(Duration::from_secs(3), host.bg_rx.recv())
+            .await
+            .expect("completion wake-up while busy")
+            .expect("background message");
+        host.handle_background(wake).await;
+        tokio::time::sleep(BACKGROUND_RESUME_DEBOUNCE * 3).await;
+        assert!(provider.turn_requests().is_empty());
+        assert_eq!(
+            BackgroundShells::global().pending_notice_count(session_id),
+            1,
+            "the busy TUI leaves the notice pending: {}",
+            pending.id()
+        );
+        assert!(host.state.busy, "the host stayed busy and started nothing");
+        BackgroundShells::global()
+            .shutdown_session(session_id, Duration::from_millis(200))
+            .await;
+        drop(host);
+        provider.shutdown();
     }
 }

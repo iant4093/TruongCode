@@ -67,13 +67,34 @@ pub const MAX_BASH_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const BASH_TRUNCATION_MARKER: &str = "\n... [bash output truncated at 2 MiB] ...\n";
 
 /// Shell command tool backed by an in-process PTY.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct BashTool;
+///
+/// T90: the tool optionally carries a full-log root for background shells
+/// (`<state_root>/opencode-rs/background-shells`). [`BashTool::new`] writes no
+/// full logs (existing direct callers/tests keep the T81 behavior);
+/// [`BashTool::with_log_root`] enables private per-shell log files, which the
+/// shared runtime always does with the resolved state root.
+#[derive(Debug, Default, Clone)]
+pub struct BashTool {
+    log_root: Option<PathBuf>,
+}
 
 impl BashTool {
     /// Create the `bash` tool.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// T90: create the `bash` tool with full background-shell logs written
+    /// under `log_root` (normally `<state_root>/opencode-rs/background-shells`).
+    pub fn with_log_root(log_root: impl Into<PathBuf>) -> Self {
+        Self {
+            log_root: Some(log_root.into()),
+        }
+    }
+
+    /// Root directory for full background-shell logs, when configured.
+    pub(crate) fn background_log_root(&self) -> Option<&Path> {
+        self.log_root.as_deref()
     }
 }
 
@@ -199,6 +220,7 @@ impl Tool for BashTool {
                 &ctx.workspace_root,
                 ctx.session_id,
                 background_timeout,
+                self.background_log_root(),
             )
             .await;
         }

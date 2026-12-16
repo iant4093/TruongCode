@@ -400,6 +400,14 @@ pub struct SettingsOverview {
     /// model, else the chat model). The runtime falls back to Automatic when a
     /// configured model is unavailable.
     pub title_model: Option<String>,
+    /// T90: global `auto_resume` preference: when `true` (the default and
+    /// OpenCode-parity behavior), a background shell that finishes while its
+    /// session is idle in the active workspace automatically starts a new turn
+    /// delivering the pending completion notice(s). Persisted as top-level
+    /// `auto_resume` in the global config; applied immediately by
+    /// `set_auto_resume`.
+    #[serde(default = "default_auto_resume")]
+    pub auto_resume: bool,
     /// Global subagent (Explore) model setting (T41): the model used by
     /// Explore subagents, compaction and Automatic title generation, read from
     /// `[agents.explore] model` in the global config, or `None` for
@@ -549,6 +557,11 @@ pub struct CustomSkillInputDto {
 /// Default primary agent id: the built-in agentic **Build** agent (T65).
 pub fn default_agent_id() -> String {
     "build".to_owned()
+}
+
+/// T90: default for [`SettingsOverview::auto_resume`] (on when absent).
+pub fn default_auto_resume() -> bool {
+    true
 }
 
 /// One loaded custom agent definition for the Settings → Models list (T52)

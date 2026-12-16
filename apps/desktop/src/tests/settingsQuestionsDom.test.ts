@@ -66,6 +66,11 @@ function PreferencesHarness({
     onOpenSetup: () => undefined,
     canChangeSetup: true,
     sidebarShortcut: '⇧⌘B',
+    autoResume: true,
+    autoResumeReady: true,
+    autoResumePending: false,
+    autoResumeError: null,
+    onSetAutoResume: () => undefined,
   });
 }
 

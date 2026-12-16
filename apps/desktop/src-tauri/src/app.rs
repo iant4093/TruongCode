@@ -46,6 +46,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use opencode_core::agent::{AgentRunner, ImageAttachment};
+use opencode_core::background_shells::{
+    BackgroundCompletionEvent, BackgroundShells, BACKGROUND_RESUME_DEBOUNCE,
+};
 use opencode_core::message::{Message, MessagePart};
 use opencode_core::mode::AgentMode;
 use opencode_core::model::ModelSpec;
@@ -107,13 +110,13 @@ use crate::questions::{
     QuestionResolved,
 };
 use crate::settings::{
-    add_permission_rule, apply_general_model, apply_imported_mcp_server, apply_mcp_server,
-    apply_permission, apply_subagent_model, apply_title_model, attach_custom_agents,
-    build_settings_overview, canonical_action, canonical_effect, custom_agent_rows,
-    custom_command_settings, custom_skill_rows, general_model_setting, mcp_server_settings,
-    permission_setting, remove_mcp_server, remove_permission_rule, set_mcp_server_enabled,
-    subagent_model_setting, title_model_setting, validate_general_model, validate_subagent_model,
-    McpServerInput,
+    add_permission_rule, apply_auto_resume, apply_general_model, apply_imported_mcp_server,
+    apply_mcp_server, apply_permission, apply_subagent_model, apply_title_model,
+    attach_custom_agents, auto_resume_setting, build_settings_overview, canonical_action,
+    canonical_effect, custom_agent_rows, custom_command_settings, custom_skill_rows,
+    general_model_setting, mcp_server_settings, permission_setting, remove_mcp_server,
+    remove_permission_rule, set_mcp_server_enabled, subagent_model_setting, title_model_setting,
+    validate_general_model, validate_subagent_model, McpServerInput,
 };
 use crate::setup::{
     apply_onboarding_config, build_setup_info, persist_default_model, persist_reasoning_effort,
@@ -318,6 +321,19 @@ struct Inner {
     /// `sign_out_mcp` (which increments it) always wins a race with a pending
     /// browser sign-in.
     mcp_auth_generations: BTreeMap<String, u64>,
+    /// T90: background-shell auto-resume toggle, mirrored from the global
+    /// config key `auto_resume` (default `true`) and updated immediately by
+    /// [`AppRuntime::set_auto_resume`] without rebuilding the runtime.
+    auto_resume: bool,
+    /// T90: sessions with a debounce task scheduled (or an auto-resume start
+    /// being built). At most one scheduled attempt per session; cleared when
+    /// the attempt commits, fails or is superseded.
+    auto_scheduled: BTreeSet<Uuid>,
+    /// T90: sessions whose currently running turn was started automatically to
+    /// deliver background-shell completion notices. Cleared when the turn
+    /// settles; used by diagnostics/tests and to keep `finish_running_turn`
+    /// state consistent.
+    auto_resumed: BTreeSet<Uuid>,
 }
 
 impl Inner {
@@ -342,6 +358,9 @@ impl Inner {
             retired: false,
             mcp_auth_overrides: BTreeMap::new(),
             mcp_auth_generations: BTreeMap::new(),
+            auto_resume: true,
+            auto_scheduled: BTreeSet::new(),
+            auto_resumed: BTreeSet::new(),
         }
     }
 
@@ -561,6 +580,10 @@ pub struct AppRuntime {
     /// root), shared by the display runtime and turn runtimes so concurrent
     /// turns' hidden-Git snapshot operations serialize on its git lock.
     shared_snapshots: std::sync::Mutex<HashMap<PathBuf, GitSnapshotManager>>,
+    /// T90: task listening for process-global background-shell completion
+    /// events. Holds only a `Weak<AppRuntime>`, so it never keeps the runtime
+    /// alive; aborted by [`AppRuntime::shutdown`].
+    background_listener: std::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
 /// Build a settings overview from the global config table and attach the live
@@ -885,7 +908,11 @@ impl AppRuntime {
     /// workspace: the failure is stored and returned by [`AppRuntime::bootstrap`]
     /// (and retried by it) so the application window can still open and show
     /// the actionable error.
-    pub async fn start(mut options: DesktopOptions, sink: Arc<dyn EventSink>) -> Self {
+    ///
+    /// T90: returns an `Arc<Self>` so the background-shell completion listener
+    /// can hold a `Weak` handle to the runtime and auto-resume idle sessions
+    /// through the normal turn machinery.
+    pub async fn start(mut options: DesktopOptions, sink: Arc<dyn EventSink>) -> Arc<Self> {
         // T43: every desktop runtime gets a question broker + `question` tool.
         // Production passes a broker wired to the Tauri `main` webview; tests
         // and embedders that do not pass one still get the tool, with a
@@ -929,6 +956,14 @@ impl AppRuntime {
                 inner.startup_error = Some(startup_error_message(&workspace, &error));
             }
         }
+        // T90: global `auto_resume` (default ON). Missing/unreadable config
+        // keeps the OpenCode-parity default; `set_auto_resume` updates both the
+        // file and the live flag immediately.
+        inner.auto_resume = inner.runtime.as_ref().is_none_or(|runtime| {
+            read_global_config(&runtime.loaded.paths.global_config)
+                .map(|raw| auto_resume_setting(&raw))
+                .unwrap_or(true)
+        });
         let mcp_auth_sink = options.mcp_auth_sink.clone();
         let oauth_opener = options.oauth_opener.clone();
         let initial_repository = inner
@@ -948,7 +983,7 @@ impl AppRuntime {
             })
             .into_iter()
             .collect();
-        let app = Self {
+        let app = Arc::new(Self {
             options,
             sink,
             inner: Arc::new(Mutex::new(inner)),
@@ -961,7 +996,11 @@ impl AppRuntime {
             skills_dirty: AtomicBool::new(false),
             shared_repository: std::sync::Mutex::new(initial_repository),
             shared_snapshots: std::sync::Mutex::new(initial_snapshots),
-        };
+            background_listener: std::sync::Mutex::new(None),
+        });
+        // T90: subscribe before returning so a background shell finishing right
+        // after startup is still observed.
+        app.spawn_background_resume_listener();
         // T87: the startup runtime is the first displayed runtime; watch its MCP manager for
         // live catalog changes too (later display runtimes go through adopt_display_runtime).
         let startup_runtime = app.inner.lock().await.runtime.clone();
@@ -1122,7 +1161,7 @@ impl AppRuntime {
         prompt: &str,
     ) -> Result<SendPromptResult, String> {
         let id = parse_session_id(session_id)?;
-        self.start_turn(Some(id), prompt, Vec::new()).await
+        self.start_turn(Some(id), Some(prompt), Vec::new()).await
     }
 
     /// Start a turn for `prompt` with optional image attachments.
@@ -1149,20 +1188,27 @@ impl AppRuntime {
         prompt: &str,
         attachments: Vec<AttachmentInput>,
     ) -> Result<SendPromptResult, String> {
-        self.start_turn(None, prompt, attachments).await
+        self.start_turn(None, Some(prompt), attachments).await
     }
 
     /// T70: shared implementation for displayed-session sends (`target = None`),
-    /// on-demand new-session sends, and explicit-session sends (queue drain).
+    /// on-demand new-session sends, explicit-session sends (queue drain) and
+    /// T90 automatic background-resume turns (`prompt = None`, `target = Some`).
     async fn start_turn(
         &self,
         target: Option<Uuid>,
-        prompt: &str,
+        prompt: Option<&str>,
         attachments: Vec<AttachmentInput>,
     ) -> Result<SendPromptResult, String> {
         let images: Vec<ImageAttachment> = validate_attachments_owned(attachments)?;
-        if prompt.trim().is_empty() && images.is_empty() {
-            return Err("prompt cannot be empty".to_owned());
+        // T90: `prompt = None` is an automatic background-resume turn: no user
+        // prompt is persisted; it only delivers pending shell completion
+        // notices. Public send paths always pass `Some`.
+        let resume = prompt.is_none();
+        if let Some(prompt) = prompt {
+            if prompt.trim().is_empty() && images.is_empty() {
+                return Err("prompt cannot be empty".to_owned());
+            }
         }
 
         struct TurnPlan {
@@ -1204,6 +1250,26 @@ impl AppRuntime {
                         "a turn is already running in this session; steer it or wait for it to finish"
                             .to_owned(),
                     );
+                }
+            }
+            if resume {
+                let session = existing.as_ref().ok_or_else(|| {
+                    "background auto-resume requires an existing session".to_owned()
+                })?;
+                // T90: auto-resume only targets the active workspace. A
+                // workspace switch stops the old workspace's shells, and an
+                // auto turn must never resurrect another project's session
+                // while the user is looking elsewhere.
+                if session.workspace_path != runtime.workspace_key {
+                    return Err(
+                        "background auto-resume only applies to the active workspace".to_owned(),
+                    );
+                }
+                if !state.auto_resume {
+                    return Err("background auto-resume is disabled".to_owned());
+                }
+                if BackgroundShells::global().pending_notice_count(session.id) == 0 {
+                    return Err("no pending background-shell completion notice".to_owned());
                 }
             }
             let in_flight = state.running.len()
@@ -1395,14 +1461,21 @@ impl AppRuntime {
                 bridge: Some(turn_bridge),
             },
         );
+        if resume {
+            state.auto_resumed.insert(session.id);
+        }
         state.sync_running_summary();
         let inner = Arc::clone(&self.inner);
         let turn_runner = Arc::clone(&runner);
         let turn_session_id = session.id;
-        let turn_prompt = prompt.to_owned();
+        let turn_prompt = prompt.map(str::to_owned);
         let handle = tokio::spawn(async move {
             // The runner emits `Error`/`TurnFinished` itself on every path.
-            if let Err(error) = turn_runner.run_turn_with_images(&turn_prompt, images).await {
+            let result = match turn_prompt {
+                Some(prompt) => turn_runner.run_turn_with_images(&prompt, images).await,
+                None => turn_runner.run_background_resume_turn().await,
+            };
+            if let Err(error) = result {
                 tracing::warn!(%error, "desktop agent turn failed");
             }
             finish_running_turn(&inner, turn_session_id, &turn_runner).await;
@@ -5825,6 +5898,18 @@ impl AppRuntime {
     /// reaped. Idempotent; after shutdown every command returns a clean
     /// "shut down" error.
     pub async fn shutdown(&self) {
+        // T90: stop watching background-shell completions before anything is
+        // killed; debounce tasks that already woke re-check `retired` under the
+        // state lock and refuse to start. The listener holds only a weak handle,
+        // so aborting it lets the runtime be dropped.
+        if let Some(handle) = self
+            .background_listener
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            handle.abort();
+        }
         let (tasks, display_bridge, display_runtime, mut turns) = {
             let mut state = self.inner.lock().await;
             if state.retired {
@@ -5842,6 +5927,8 @@ impl AppRuntime {
                 .collect();
             state.pending_turns.clear();
             state.pending_new_session = false;
+            state.auto_scheduled.clear();
+            state.auto_resumed.clear();
             state.running_session_id = None;
             state.runner = None;
             state.busy = false;
@@ -6015,6 +6102,12 @@ impl AppRuntime {
     /// lifecycle commands cannot race the swap; background turns keep running.
     async fn install_runtime(&self, runtime: Runtime) -> Result<(), String> {
         let (new_runtime, new_bridge) = self.adopt_display_runtime(runtime);
+        // T90: keep the live auto-resume flag in sync with the (possibly
+        // retried/reloaded) global config; `set_auto_resume` already updated
+        // both the file and the flag, so this is a no-op for normal rebuilds.
+        let auto_resume = read_global_config(&new_runtime.loaded.paths.global_config)
+            .map(|raw| auto_resume_setting(&raw))
+            .unwrap_or(true);
         let (old_runtime, old_bridge) = {
             let mut state = self.inner.lock().await;
             if state.retired {
@@ -6028,6 +6121,7 @@ impl AppRuntime {
             state.runner = None;
             state.agent = DEFAULT_AGENT_ID.to_owned();
             state.startup_error = None;
+            state.auto_resume = auto_resume;
             state.sync_running_summary();
             (old_runtime, old_bridge)
         };
@@ -6204,6 +6298,7 @@ impl AppRuntime {
                     entry.runner.cancel();
                     subtree = subtree_session_ids(&entry.runtime, entry.session_id);
                     task = state.turn_tasks.remove(&id);
+                    state.auto_resumed.remove(&id);
                     turn = Some(entry);
                 }
             }
@@ -6282,6 +6377,152 @@ impl AppRuntime {
                 }
             }
         });
+    }
+
+    // -----------------------------------------------------------------------
+    // T90: background-shell completion auto-resume
+    // -----------------------------------------------------------------------
+
+    /// T90: subscribe to the process-global [`BackgroundShells`] completion
+    /// broadcast and schedule auto-resume turns for idle sessions in the active
+    /// workspace.
+    ///
+    /// The listener holds only a `Weak<AppRuntime>` so it can never keep the
+    /// runtime alive after `shutdown`/drop; `shutdown` also aborts it.
+    fn spawn_background_resume_listener(self: &Arc<Self>) {
+        let mut completions = BackgroundShells::global().subscribe_completions();
+        let weak = Arc::downgrade(self);
+        let handle = tokio::spawn(async move {
+            loop {
+                match completions.recv().await {
+                    Ok(event) => {
+                        let Some(app) = weak.upgrade() else {
+                            break;
+                        };
+                        app.note_background_completion(event).await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        // Notices stay pending in the registry; the next user
+                        // turn (or the next completion event) delivers them.
+                        tracing::warn!(
+                            skipped,
+                            "background shell completion events lagged; a pending notice remains available for the next turn"
+                        );
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        match self.background_listener.lock() {
+            Ok(mut slot) => *slot = Some(handle),
+            Err(poisoned) => *poisoned.into_inner() = Some(handle),
+        }
+    }
+
+    /// T90: decide whether a shell completion should schedule an auto-resume
+    /// turn for its session. Never blocks a user turn and never claims the
+    /// completion notice; it only starts a per-session debounce timer.
+    ///
+    /// Guards (all under one short state lock):
+    /// * auto-resume disabled, runtime retired, or a lifecycle transition
+    ///   (workspace switch / delete-active / update / settings rebuild) active;
+    /// * completion workspace differs from the active workspace;
+    /// * the session already has a running/starting turn (its runner claims
+    ///   pending notices at step boundaries — no second turn is started; a
+    ///   notice the running turn does not claim stays pending);
+    /// * a debounce attempt is already scheduled for this session (batching).
+    async fn note_background_completion(self: &Arc<Self>, event: BackgroundCompletionEvent) {
+        let session_id = event.session_id;
+        {
+            let mut state = self.inner.lock().await;
+            if state.retired || state.transitioning || state.display_switching {
+                return;
+            }
+            if !state.auto_resume {
+                return;
+            }
+            let Some(runtime) = state.runtime.as_ref() else {
+                return;
+            };
+            if runtime.workspace_root != event.workspace_root {
+                return;
+            }
+            if state.running.contains_key(&session_id) || state.pending_turns.contains(&session_id)
+            {
+                return;
+            }
+            if !state.auto_scheduled.insert(session_id) {
+                // A debounce timer is already pending: this completion joins
+                // the same batch (oldest-first at claim time).
+                return;
+            }
+        }
+        let app = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(BACKGROUND_RESUME_DEBOUNCE).await;
+            app.run_scheduled_auto_resume(session_id).await;
+        });
+    }
+
+    /// T90: after the debounce window, try to start the single batched resume
+    /// turn for `session_id`. Re-validates everything inside `start_turn`
+    /// (auto_resume flag, idleness, active workspace, cap, pending notices);
+    /// any refusal (cap full, user turn won the race, deleted session,
+    /// shutdown, disabled toggle) leaves pending notices untouched for the
+    /// next user turn or a later completion — it never retries in a loop.
+    async fn run_scheduled_auto_resume(self: &Arc<Self>, session_id: Uuid) {
+        if let Err(reason) = self.start_turn(Some(session_id), None, Vec::new()).await {
+            tracing::debug!(
+                %session_id,
+                %reason,
+                "background shell completion did not start an auto-resume turn"
+            );
+        }
+        let mut state = self.inner.lock().await;
+        state.auto_scheduled.remove(&session_id);
+    }
+
+    /// T90: enable/disable automatic background-shell resume immediately.
+    ///
+    /// Persists the top-level global config key `auto_resume` (every other key
+    /// is preserved) and updates the live flag without rebuilding the runtime:
+    /// a disabled flag prevents any new auto turn (pending debounce timers
+    /// re-check it when they fire), and an in-flight auto turn is a normal turn
+    /// that is not cancelled. A notice that stays pending can still be
+    /// delivered by the next user turn. Does not disturb running turns.
+    pub async fn set_auto_resume(&self, enabled: bool) -> Result<SettingsOverview, String> {
+        let runtime = self.require_runtime().await?;
+        {
+            let state = self.inner.lock().await;
+            if state.retired {
+                return Err("the TruongCode runtime has been shut down".to_owned());
+            }
+        }
+        let paths = runtime.loaded.paths.clone();
+        let mut raw = read_global_config(&paths.global_config)?;
+        apply_auto_resume(&mut raw, enabled);
+        let serialized = serialize_global_config(&raw)?;
+        write_global_config(&paths.global_config, &serialized)?;
+        {
+            let mut state = self.inner.lock().await;
+            state.auto_resume = enabled;
+            if !enabled {
+                // Scheduled timers still fire and see the disabled flag; drop
+                // their batch markers so re-enabling starts from a clean slate.
+                state.auto_scheduled.clear();
+            }
+        }
+        self.settings_overview().await
+    }
+
+    /// Test-only: `(running auto-resumed session ids, scheduled session ids)`.
+    #[cfg(test)]
+    pub(crate) async fn auto_resume_debug(&self) -> (Vec<Uuid>, Vec<Uuid>) {
+        let state = self.inner.lock().await;
+        (
+            state.auto_resumed.iter().copied().collect(),
+            state.auto_scheduled.iter().copied().collect(),
+        )
     }
 
     /// Clone the active runtime or return the stored clean error.
@@ -7143,6 +7384,7 @@ async fn finish_running_turn(
     }
     let turn = state.running.remove(&session_id);
     state.turn_tasks.remove(&session_id);
+    state.auto_resumed.remove(&session_id);
     // Make sure the displayed session has a usable idle runner for its next
     // send. The displayed runtime never runs turns itself (each turn has its
     // own runtime), so in the common case its idle runner is still valid; it

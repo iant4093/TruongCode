@@ -1467,6 +1467,7 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
     SettingsOverview {
         config_path: config_path.display().to_string(),
         title_model: title_model_setting(table),
+        auto_resume: auto_resume_setting(table),
         subagent_model: subagent_model_setting(table),
         general_model: general_model_setting(table),
         custom_agents: Vec::new(),
@@ -1644,6 +1645,25 @@ pub fn title_model_setting(table: &toml::Table) -> Option<String> {
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .map(str::to_owned)
+}
+
+/// T90: global `auto_resume` setting for background-shell completion
+/// auto-resume. Missing, non-boolean or otherwise invalid values fall back to
+/// the OpenCode-parity default **on** (`true`).
+pub fn auto_resume_setting(table: &toml::Table) -> bool {
+    table
+        .get("auto_resume")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// T90: persist the top-level global `auto_resume = true|false` preference.
+///
+/// Only that key is touched; every other key (models, permissions, MCP,
+/// custom-agent wiring, unknown keys) is preserved. Project config is never
+/// written: auto-resume is a process/desktop-host preference.
+pub fn apply_auto_resume(table: &mut toml::Table, enabled: bool) {
+    table.insert("auto_resume".to_owned(), toml::Value::Boolean(enabled));
 }
 
 /// Persist the global `title_model` preference (`None` = Automatic).
@@ -3373,6 +3393,80 @@ command = "demo"
             .expect_err("blank model")
             .contains("Choose a title-generation model"));
         assert_eq!(parsed, before);
+    }
+
+    // --- T90: auto_resume preference --------------------------------------
+
+    #[test]
+    fn auto_resume_setting_defaults_on_and_apply_preserves_every_other_key() {
+        // Missing or non-boolean values fall back to the default ON.
+        let empty = table("");
+        assert!(auto_resume_setting(&empty), "missing key defaults to ON");
+        assert!(
+            build_settings_overview(Path::new("/tmp/config.toml"), &empty).auto_resume,
+            "the overview reports the default ON"
+        );
+        let wrong_type = table("auto_resume = \"yes\"\n");
+        assert!(
+            auto_resume_setting(&wrong_type),
+            "a non-boolean value falls back to ON"
+        );
+        let explicit_on = table("auto_resume = true\n");
+        assert!(auto_resume_setting(&explicit_on));
+
+        // Explicit OFF is honored and read by the overview.
+        let mut parsed = table(
+            r#"
+reasoning_effort = "high"
+title_model = "test-model"
+future_key = "keep-me"
+auto_resume = false
+
+[permissions]
+shell = "allow"
+
+[mcp.servers.demo]
+transport = "stdio"
+command = "demo"
+"#,
+        );
+        assert!(!auto_resume_setting(&parsed));
+        let overview = build_settings_overview(Path::new("/tmp/config.toml"), &parsed);
+        assert!(!overview.auto_resume);
+        assert_eq!(overview.title_model.as_deref(), Some("test-model"));
+
+        // Toggling writes only the top-level boolean and preserves everything else.
+        apply_auto_resume(&mut parsed, true);
+        assert!(auto_resume_setting(&parsed));
+        assert_eq!(parsed.get("auto_resume"), Some(&toml::Value::Boolean(true)));
+        assert_eq!(
+            parsed.get("reasoning_effort").and_then(toml::Value::as_str),
+            Some("high")
+        );
+        assert_eq!(
+            parsed.get("future_key").and_then(toml::Value::as_str),
+            Some("keep-me")
+        );
+        assert_eq!(
+            parsed
+                .get("permissions")
+                .and_then(toml::Value::as_table)
+                .and_then(|table| table.get("shell"))
+                .and_then(toml::Value::as_str),
+            Some("allow")
+        );
+        assert!(parsed.get("mcp").is_some());
+
+        apply_auto_resume(&mut parsed, false);
+        assert!(!auto_resume_setting(&parsed));
+        assert_eq!(
+            parsed.get("auto_resume"),
+            Some(&toml::Value::Boolean(false))
+        );
+        // An explicit `true` is written back (not removed): the key always
+        // reflects the last saved choice.
+        apply_auto_resume(&mut parsed, true);
+        assert_eq!(parsed.get("auto_resume"), Some(&toml::Value::Boolean(true)));
     }
 
     // --- T41: subagent (Explore) model ------------------------------------

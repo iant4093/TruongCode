@@ -839,3 +839,245 @@ async fn notice_output_tail_is_bounded_for_a_huge_shell_output() {
     assert!(notice.contains("truncated") || notice.contains("last "));
     h.cleanup().await;
 }
+
+// ---------------------------------------------------------------------------
+// T90: background-resume turns (no new user prompt; deliver pending notices)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_resume_turn_delivers_pending_notices_without_a_new_user_prompt() {
+    let mut h = Harness::new(vec![
+        Script::text("started the shell"),
+        Script::text("the background shell printed RESUME_DONE"),
+    ]);
+    let first = h
+        .runner
+        .run_turn("start a slow shell")
+        .await
+        .expect("turn 1");
+    assert_eq!(first.reason, TurnStopReason::Completed);
+    let _ = h.drain_events();
+
+    let entry = h.register_shell("sleep 1; echo RESUME_DONE");
+    entry.append_output(b"RESUME_DONE\n");
+    entry.finish(ShellCompletion {
+        status: ShellStatus::Exited,
+        exit_code: Some(0),
+        signal: None,
+        completed_at: entry.started_at() + 9,
+    });
+
+    // The resume turn is started without any prompt text.
+    let outcome = h
+        .runner
+        .run_background_resume_turn()
+        .await
+        .expect("resume turn");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.steps, 1, "one provider step answers the notice");
+    assert_eq!(
+        outcome.final_text.as_deref(),
+        Some("the background shell printed RESUME_DONE")
+    );
+
+    let requests = h.provider.requests();
+    assert_eq!(requests.len(), 2, "one request per turn");
+    let resume_request = &requests[1];
+    let notices = notice_texts(resume_request);
+    assert_eq!(
+        notices.len(),
+        1,
+        "the pending notice is in the resume request"
+    );
+    assert!(notices[0].contains("RESUME_DONE"));
+    assert!(notices[0].contains("exit_code=\"0\""));
+    assert_eq!(
+        user_texts(resume_request),
+        vec!["start a slow shell".to_owned(), notices[0].clone()],
+        "no empty user prompt is persisted; the only new user message is the synthetic notice"
+    );
+    assert_eq!(
+        BackgroundShells::global().pending_notice_count(h.session_id),
+        0,
+        "the notice was claimed exactly once"
+    );
+
+    // Persisted history: original prompt, assistant 1, synthetic notice,
+    // assistant 2 — no extra empty user message.
+    let messages = h.store.load_messages(h.session_id).expect("load messages");
+    assert_eq!(messages.len(), 4, "messages: {messages:?}");
+    assert_eq!(messages[0].role, Role::User);
+    assert_eq!(messages[1].role, Role::Assistant);
+    assert_eq!(messages[2].role, Role::User);
+    assert_eq!(messages[2].id, entry.notification_id());
+    assert_eq!(messages[3].role, Role::Assistant);
+
+    let events = h.drain_events();
+    let injected = steer_injected(&events);
+    assert_eq!(injected.len(), 1);
+    assert_eq!(injected[0].0, entry.notification_id());
+    assert!(injected[0].1.contains("RESUME_DONE"));
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentEvent::TurnFinished {
+                steps: 1,
+                reason: TurnStopReason::Completed,
+                ..
+            }
+        )),
+        "a normal turn_finished is emitted: {events:?}"
+    );
+    h.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_resume_turn_for_multiple_notices_is_one_turn_oldest_first() {
+    let mut h = Harness::new(vec![Script::text("both shells finished")]);
+    let first = h.register_shell("echo first");
+    let second = h.register_shell("echo second");
+    // Complete in reverse spawn order to prove ordering is by completion time.
+    second.append_output(b"second output\n");
+    second.finish(ShellCompletion {
+        status: ShellStatus::Exited,
+        exit_code: Some(2),
+        signal: None,
+        completed_at: 2_000,
+    });
+    first.append_output(b"first output\n");
+    first.finish(ShellCompletion {
+        status: ShellStatus::Exited,
+        exit_code: Some(0),
+        signal: None,
+        completed_at: 1_000,
+    });
+
+    let outcome = h
+        .runner
+        .run_background_resume_turn()
+        .await
+        .expect("resume turn");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.steps, 1, "both notices fit one provider step");
+    let requests = h.provider.requests();
+    assert_eq!(requests.len(), 1, "one auto-resume turn, not one per shell");
+    let notices = notice_texts(&requests[0]);
+    assert_eq!(notices.len(), 2);
+    assert!(
+        notices[0].contains("first output"),
+        "oldest completion first"
+    );
+    assert!(notices[1].contains("second output"));
+    let events = h.drain_events();
+    let injected = steer_injected(&events);
+    assert_eq!(injected[0].0, first.notification_id());
+    assert_eq!(injected[1].0, second.notification_id());
+    assert_eq!(
+        BackgroundShells::global().pending_notice_count(h.session_id),
+        0
+    );
+    h.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_resume_turn_without_claimable_notices_makes_no_provider_call() {
+    let mut h = Harness::new(vec![Script::text("must not be requested")]);
+
+    // Nothing pending at all.
+    let outcome = h
+        .runner
+        .run_background_resume_turn()
+        .await
+        .expect("no-op resume");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.steps, 0);
+    assert!(outcome.final_text.is_none());
+    assert!(
+        h.provider.requests().is_empty(),
+        "no provider call without a notice"
+    );
+    assert!(h
+        .store
+        .load_messages(h.session_id)
+        .expect("load")
+        .is_empty());
+
+    // A finished shell whose notice was already claimed inline (bash_wait /
+    // bash_kill semantics): the resume turn must not answer the old prompt.
+    let entry = h.register_shell("echo claimed inline");
+    h.finish_entry(&entry, "claimed inline\n", 0);
+    assert!(entry.claim_notice(), "inline claim");
+    let outcome = h
+        .runner
+        .run_background_resume_turn()
+        .await
+        .expect("claimed resume is a no-op");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.steps, 0);
+    assert!(
+        h.provider.requests().is_empty(),
+        "a claimed notice must not trigger a provider call"
+    );
+    let events = h.drain_events();
+    assert!(steer_injected(&events).is_empty());
+    assert!(events.iter().all(|event| !matches!(
+        event,
+        AgentEvent::Error { .. } | AgentEvent::StepFinished { .. }
+    )));
+    h.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_background_resume_turn_preserves_pending_notices() {
+    let cancel = CancellationToken::new();
+    let h = harness(
+        vec![Script::text("must not be requested")],
+        vec![],
+        50,
+        cancel.clone(),
+    );
+    let entry = h.register_shell("sleep 1; echo KEEP_ME");
+    h.finish_entry(&entry, "KEEP_ME\n", 0);
+    cancel.cancel();
+
+    let outcome = h
+        .runner
+        .run_background_resume_turn()
+        .await
+        .expect("cancelled resume");
+    assert_eq!(outcome.reason, TurnStopReason::Cancelled);
+    assert_eq!(outcome.steps, 0);
+    assert!(
+        h.provider.requests().is_empty(),
+        "a cancelled resume turn makes no provider call"
+    );
+    assert_eq!(
+        BackgroundShells::global().pending_notice_count(h.session_id),
+        1,
+        "a pre-cancelled resume turn never claims the pending notice"
+    );
+    assert!(h
+        .store
+        .load_messages(h.session_id)
+        .expect("load")
+        .is_empty());
+
+    // The notice is still available to the next user turn.
+    let plain = Harness::new(vec![Script::text("saw KEEP_ME")]);
+    let entry = plain.register_shell("sleep 1; echo KEEP_ME");
+    plain.finish_entry(&entry, "KEEP_ME\n", 0);
+    let outcome = plain
+        .runner
+        .run_background_resume_turn()
+        .await
+        .expect("resume after cancellation in a fresh harness");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.steps, 1);
+    assert_eq!(
+        notice_texts(&plain.provider.requests()[0]).len(),
+        1,
+        "the preserved pending notice is delivered by a later resume turn"
+    );
+    plain.cleanup().await;
+    h.cleanup().await;
+}

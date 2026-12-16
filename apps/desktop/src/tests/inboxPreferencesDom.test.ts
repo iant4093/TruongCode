@@ -40,6 +40,11 @@ function render(preferences: UiPreferences) {
         onOpenSetup: vi.fn(),
         canChangeSetup: true,
         sidebarShortcut: '⇧⌘B',
+        autoResume: true,
+        autoResumeReady: true,
+        autoResumePending: false,
+        autoResumeError: null,
+        onSetAutoResume: vi.fn(),
       }),
     );
   });
