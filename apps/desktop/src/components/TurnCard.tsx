@@ -11,16 +11,28 @@
 // completed block renders through the sanitized MarkdownView exactly once, and
 // the final assistant answer is full Markdown as soon as the turn completes.
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronRight, Copy, Minimize2, X } from 'lucide-react';
+import type { MouseEvent as ReactMouseEvent } from 'react';
+import { Check, ChevronRight, Code, Copy, Minimize2, SquareCheckBig, TextSelect, X } from 'lucide-react';
 import { copyToClipboard } from '../lib/clipboard';
+import { messageMenuSections } from '../lib/contextMenu';
+import { composerFallback, findCodeBlockText, selectElementText } from '../lib/fieldEdit';
 import type { TurnView } from '../lib/ledger';
 import { turnCopyText, turnFeed } from '../lib/ledger';
+import { emitToast } from '../lib/toastBus';
+import { showContextMenu, toContextSections, type ContextMenuIcon } from './ContextMenu';
 import { MarkdownView } from './MarkdownView';
 import { NoticeBanner } from './Notice';
 import { ToolTimeline } from './ToolTimeline';
 
 /** How long the Copy action keeps its Copied / Copy failed feedback. */
 const COPY_FEEDBACK_MS = 1600;
+
+const MESSAGE_MENU_ICONS: Record<string, ContextMenuIcon> = {
+  'copy-message': Copy,
+  'copy-selection': TextSelect,
+  'copy-code': Code,
+  'select-all': SquareCheckBig,
+};
 
 type CopyState = 'idle' | 'copied' | 'failed';
 
@@ -95,6 +107,68 @@ function TurnCardImpl({
     }, COPY_FEEDBACK_MS);
   }
 
+  // T27: right-click on the user bubble or assistant response opens a compact
+  // copy menu for this message (Copy message / Copy selection / Copy code /
+  // Select all). Buttons, links and inputs keep their own handling: the
+  // document fallback shows link/edit/generic menus for those targets.
+  function handleTurnContextMenu(event: ReactMouseEvent<HTMLElement>) {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    if (
+      target.closest('button, a[href], input, textarea, select, [contenteditable="true"]')
+    ) {
+      return;
+    }
+    const isRequest = Boolean(target.closest('.turn-request-row'));
+    const messageText = isRequest ? (turn.request?.text ?? '') : copyText;
+    const selectionText = window.getSelection()?.toString() ?? '';
+    const codeText = findCodeBlockText(target);
+    const hasContent = (event.currentTarget.textContent ?? '').trim().length > 0;
+    const specs = messageMenuSections({ messageText, selectionText, codeText, hasContent });
+    if (specs.length === 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const copyWithToast = async (text: string, success: string, failure: string) => {
+      const ok = await copyToClipboard(text);
+      emitToast(ok ? 'success' : 'error', ok ? success : failure);
+    };
+    const sections = toContextSections(specs, MESSAGE_MENU_ICONS, {
+      'copy-message': {
+        restoreFocusOnSelect: true,
+        onSelect: () => copyWithToast(messageText, 'Message copied.', 'Could not copy the message.'),
+      },
+      'copy-selection': {
+        restoreFocusOnSelect: true,
+        onSelect: () =>
+          copyWithToast(selectionText, 'Selection copied.', 'Could not copy the selection.'),
+      },
+      'copy-code': {
+        restoreFocusOnSelect: true,
+        onSelect: () => copyWithToast(codeText, 'Code copied.', 'Could not copy the code.'),
+      },
+      'select-all': {
+        onSelect: () => {
+          const scope =
+            (isRequest ? target.closest('.turn-bubble') : target.closest('.turn-feed')) ??
+            event.currentTarget;
+          selectElementText(scope);
+        },
+      },
+    });
+    showContextMenu({
+      x: Math.round(event.clientX),
+      y: Math.round(event.clientY),
+      label: isRequest ? 'User message actions' : 'Assistant message actions',
+      menuId: 'message-context-menu',
+      testId: 'context-menu-message',
+      width: 224,
+      estimatedHeight: 184,
+      anchor: event.currentTarget,
+      fallbackFocus: composerFallback(),
+      sections,
+    });
+  }
+
   const copyLabel =
     copyState === 'copied'
       ? 'Response copied to clipboard'
@@ -105,7 +179,11 @@ function TurnCardImpl({
     copyState === 'copied' ? 'Copied' : copyState === 'failed' ? 'Copy failed' : 'Copy response';
 
   return (
-    <article className={`turn${streaming ? ' is-streaming' : ''}`} data-turn-id={turn.id}>
+    <article
+      className={`turn${streaming ? ' is-streaming' : ''}`}
+      data-turn-id={turn.id}
+      onContextMenu={handleTurnContextMenu}
+    >
       {turn.request && (
         <div className="turn-request-row">
           <div className="turn-bubble">{turn.request.text}</div>

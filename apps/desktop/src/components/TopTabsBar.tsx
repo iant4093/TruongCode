@@ -19,6 +19,8 @@ import {
 import type { AppView } from '../lib/view';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
 import type { TabView } from '../lib/tabs';
+import type { ContextMenuPoint } from '../lib/contextMenu';
+import { pointFromElement } from '../lib/fieldEdit';
 
 export function TopTabsBar({
   tabs,
@@ -36,6 +38,7 @@ export function TopTabsBar({
   onReopenTab,
   onCloseOthers,
   onCloseAll,
+  onOpenTabMenu,
 }: {
   tabs: readonly TabView[];
   view: AppView;
@@ -52,6 +55,8 @@ export function TopTabsBar({
   onReopenTab: () => void;
   onCloseOthers: () => void;
   onCloseAll: () => void;
+  /** T27: open the tab context menu at the pointer (or from the keyboard). */
+  onOpenTabMenu?: (tabId: string, anchor: HTMLElement, point: ContextMenuPoint) => void;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement>(null);
@@ -143,10 +148,25 @@ export function TopTabsBar({
                     onCloseTab(tab.id);
                   }
                 }}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onOpenTabMenu?.(tab.id, event.currentTarget, {
+                    x: event.clientX,
+                    y: event.clientY,
+                  });
+                }}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter' || event.key === ' ') {
                     event.preventDefault();
                     onSelectTab(tab.id);
+                  } else if (
+                    event.key === 'ContextMenu' ||
+                    (event.shiftKey && event.key === 'F10')
+                  ) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    onOpenTabMenu?.(tab.id, event.currentTarget, pointFromElement(event.currentTarget));
                   }
                 }}
               >

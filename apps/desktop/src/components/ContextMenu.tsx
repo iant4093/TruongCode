@@ -1,0 +1,888 @@
+// T27 right-click context menus: one reusable, portal-rendered menu + a tiny
+// external store so every surface (session rows via the existing SessionMenu,
+// tabs, transcript messages, editable fields, links, project rows, generic
+// text) shares a single global menu at a time. The menu is positioned at the
+// pointer with viewport clamping/flipping (lib/contextMenu.ts), supports
+// Escape/Tab/ArrowUp/Down/Home/End/Enter/Space with roving focus, closes on
+// click-away/scroll/resize/blur, and restores focus to its trigger.
+//
+// `ContextMenuHost` also owns the document-level fallback for editable fields
+// (Cut/Copy/Paste/Select all), external links (Copy link / Open link) and
+// generic selected text (Copy / Select all). Components with richer context
+// (session rows, tabs, messages, project rows) handle their own `contextmenu`
+// first and call `event.preventDefault()`, so the fallback skips them.
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import type {
+  ComponentType,
+  CSSProperties,
+  KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
+import { createPortal } from 'react-dom';
+import {
+  ClipboardPaste,
+  Copy,
+  ExternalLink,
+  Link as LinkIcon,
+  Scissors,
+  TextSelect,
+} from 'lucide-react';
+import {
+  clampTextRange,
+  editMenuSections,
+  estimateContextMenuHeight,
+  genericMenuSections,
+  isMacPlatform,
+  linkMenuSections,
+  placeContextMenu,
+  type ContextMenuPoint,
+  type MenuItemSpec,
+  type MenuSectionSpec,
+} from '../lib/contextMenu';
+import {
+  composerFallback,
+  copyFieldSelection,
+  cutFieldSelection,
+  fieldLabel,
+  findExternalLink,
+  isOwnMenuSurface,
+  isTerminalTarget,
+  isTextField,
+  pasteIntoField,
+  pointFromElement,
+  readClipboardText,
+  readFieldSelection,
+  selectAllField,
+  selectPageText,
+  type EditableField,
+} from '../lib/fieldEdit';
+import { copyToClipboard } from '../lib/clipboard';
+import { openExternalUrl } from '../lib/tauri';
+import { emitToast } from '../lib/toastBus';
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+export type ContextMenuIcon = ComponentType<{
+  size?: number;
+  strokeWidth?: number;
+  'aria-hidden'?: boolean | 'true' | 'false';
+}>;
+
+export interface ContextMenuItem {
+  id: string;
+  label: string;
+  description?: string;
+  /** Shortcut hint rendered on the right (e.g. ⌘C / Ctrl+C). */
+  shortcut?: string;
+  icon?: ContextMenuIcon;
+  enabled?: boolean;
+  danger?: boolean;
+  /** Restore focus to the trigger after the action (Copy/Select), not for modals. */
+  restoreFocusOnSelect?: boolean;
+  onSelect: () => void | Promise<void>;
+}
+
+export interface ContextMenuSection {
+  id: string;
+  label?: string;
+  items: ContextMenuItem[];
+}
+
+export interface ContextMenuHeader {
+  title: string;
+  meta?: string;
+  badges?: string[];
+}
+
+export interface ContextMenuRequest {
+  id: number;
+  x: number;
+  y: number;
+  /** Accessible name of the menu (e.g. "Session actions for …"). */
+  label: string;
+  sections: ContextMenuSection[];
+  header?: ContextMenuHeader;
+  width?: number;
+  minWidth?: number;
+  maxWidth?: number;
+  maxHeight?: number;
+  estimatedHeight?: number;
+  /** Element that opened the menu; focus returns here when focusable. */
+  anchor?: HTMLElement | null;
+  /** Fallback focus target (composer) when the anchor is not focusable. */
+  fallbackFocus?: HTMLElement | null;
+  /** Custom focus restore (editable fields restore their selection range). */
+  restoreFocus?: () => void;
+  /** Extra data attribute for QA (`data-context-menu`). */
+  testId?: string;
+  /** DOM id for aria-controls / tests. */
+  menuId?: string;
+  className?: string;
+  /** Captured at open time (internal). */
+  previousFocus?: HTMLElement | null;
+}
+
+/** Convert pure spec sections (lib/contextMenu) into rich component items. */
+export function toContextSections(
+  specs: readonly MenuSectionSpec[],
+  icons: Record<string, ContextMenuIcon | undefined>,
+  handlers: Record<
+    string,
+    {
+      onSelect: () => void | Promise<void>;
+      restoreFocusOnSelect?: boolean;
+      danger?: boolean;
+    }
+  >,
+): ContextMenuSection[] {
+  return specs.map((entry) => ({
+    id: entry.id,
+    ...(entry.label ? { label: entry.label } : {}),
+    items: entry.items.map((item: MenuItemSpec) => ({
+      id: item.id,
+      label: item.label,
+      ...(item.description ? { description: item.description } : {}),
+      ...(item.shortcut ? { shortcut: item.shortcut } : {}),
+      icon: icons[item.id],
+      enabled: item.enabled,
+      ...(item.danger ? { danger: true } : {}),
+      restoreFocusOnSelect: handlers[item.id]?.restoreFocusOnSelect,
+      onSelect: handlers[item.id]?.onSelect ?? (() => undefined),
+    })),
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// Single global menu store (one menu at a time)
+// ---------------------------------------------------------------------------
+
+let currentRequest: ContextMenuRequest | null = null;
+let nextRequestId = 0;
+const listeners = new Set<() => void>();
+
+function emitChange(): void {
+  for (const listener of [...listeners]) listener();
+}
+
+/** Open the global context menu (replacing any menu already open). */
+export function showContextMenu(request: Omit<ContextMenuRequest, 'id'>): number {
+  const id = (nextRequestId += 1);
+  const previousFocus =
+    typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+  currentRequest = { ...request, id, previousFocus };
+  emitChange();
+  return id;
+}
+
+/** Close the global context menu if one is open. */
+export function hideContextMenu(): void {
+  if (currentRequest === null) return;
+  currentRequest = null;
+  emitChange();
+}
+
+/** Patch the open menu (used when the clipboard read resolves after opening). */
+export function updateContextMenu(
+  id: number,
+  update: (request: ContextMenuRequest) => ContextMenuRequest,
+): void {
+  if (currentRequest === null || currentRequest.id !== id) return;
+  currentRequest = update(currentRequest);
+  emitChange();
+}
+
+export function getContextMenuRequest(): ContextMenuRequest | null {
+  return currentRequest;
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function useActiveContextMenu(): ContextMenuRequest | null {
+  return useSyncExternalStore(subscribe, getContextMenuRequest, () => null);
+}
+
+// ---------------------------------------------------------------------------
+// Menu chrome
+// ---------------------------------------------------------------------------
+
+function sameStyle(left: CSSProperties, right: CSSProperties): boolean {
+  return (
+    left.left === right.left &&
+    left.top === right.top &&
+    left.width === right.width &&
+    left.maxHeight === right.maxHeight &&
+    left.visibility === right.visibility
+  );
+}
+
+/** The visual menu: portal, pointer placement, roving focus + dismissals. */
+export function ContextMenu({
+  request,
+  onDismiss,
+}: {
+  request: ContextMenuRequest;
+  onDismiss: () => void;
+}) {
+  const menuRef = useRef<HTMLDivElement>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const callbacksRef = useRef({ onDismiss, restoreFocus: () => undefined as void });
+  const [position, setPosition] = useState<CSSProperties>(() => ({
+    left: 8,
+    top: 8,
+    width: request.width ?? 236,
+    maxHeight: request.maxHeight ?? 420,
+    visibility: 'hidden',
+  }));
+
+  const enabledItems = useCallback(
+    (): HTMLButtonElement[] =>
+      itemRefs.current.filter(
+        (item): item is HTMLButtonElement => item !== null && !item.disabled,
+      ),
+    [],
+  );
+
+  const computeStyle = useCallback((): CSSProperties => {
+    const measured = menuRef.current?.getBoundingClientRect().height ?? 0;
+    const estimatedHeight =
+      measured > 0
+        ? measured
+        : (request.estimatedHeight ??
+          estimateContextMenuHeight(request.sections, { header: Boolean(request.header) }));
+    const placement = placeContextMenu(
+      { x: request.x, y: request.y },
+      { width: window.innerWidth, height: window.innerHeight },
+      {
+        width: request.width ?? 236,
+        minWidth: request.minWidth,
+        maxWidth: request.maxWidth,
+        maxHeight: request.maxHeight ?? 420,
+        estimatedHeight,
+      },
+    );
+    return {
+      left: placement.left,
+      top: placement.top,
+      width: placement.width,
+      maxHeight: placement.maxHeight,
+    };
+  }, [request]);
+
+  // Layout effect measures the real height and places the menu before the
+  // first paint (the initial style is hidden to avoid any flicker at 8,8).
+  useLayoutEffect(() => {
+    const next = computeStyle();
+    setPosition((prev) => (sameStyle(prev, next) ? prev : next));
+  }, [computeStyle]);
+
+  // Keep focus inside the menu when items change (Paste disables after the
+  // async clipboard read) and when the menu first mounts.
+  useEffect(() => {
+    const menu = menuRef.current;
+    if (!menu) return;
+    const active = document.activeElement;
+    const activeDisabled =
+      active instanceof HTMLButtonElement && active.disabled && menu.contains(active);
+    if (menu.contains(active) && !activeDisabled) return;
+    const first = enabledItems()[0];
+    if (first) first.focus({ preventScroll: true });
+    else menu.focus({ preventScroll: true });
+  }, [request, enabledItems]);
+
+  const restoreFocus = useCallback(() => {
+    const anchor = request.anchor;
+    if (anchor && anchor.isConnected) {
+      anchor.focus({ preventScroll: true });
+      if (document.activeElement === anchor) return;
+    }
+    const fallback = request.fallbackFocus;
+    if (fallback && fallback.isConnected) {
+      fallback.focus({ preventScroll: true });
+      return;
+    }
+    const previous = request.previousFocus;
+    if (previous && previous.isConnected && previous !== document.body) {
+      previous.focus({ preventScroll: true });
+    }
+  }, [request]);
+
+  callbacksRef.current = {
+    onDismiss,
+    restoreFocus: request.restoreFocus
+      ? () => {
+          request.restoreFocus?.();
+        }
+      : restoreFocus,
+  };
+
+  const dismiss = useCallback((restore: boolean) => {
+    callbacksRef.current.onDismiss();
+    // Restore synchronously: a pending animation frame could otherwise fire
+    // after the user already opened the next menu and yank focus away from it
+    // (the new menu's focus-out listener would then dismiss it).
+    if (restore) callbacksRef.current.restoreFocus();
+  }, []);
+
+  // Dismissals: click-away, focus-out, Escape, scroll (outside the menu),
+  // window resize and window blur. The menu owns only its own listeners while
+  // mounted, so there is never a duplicate listener across re-opens.
+  useEffect(() => {
+    const isInside = (target: EventTarget | null): boolean =>
+      target instanceof Node && Boolean(menuRef.current?.contains(target));
+    const onPointerDown = (event: PointerEvent) => {
+      if (!isInside(event.target)) dismiss(false);
+    };
+    const onFocusIn = (event: FocusEvent) => {
+      if (!isInside(event.target)) dismiss(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented) {
+        event.preventDefault();
+        event.stopPropagation();
+        dismiss(true);
+        return;
+      }
+      // Any shell shortcut (⌘/Ctrl/Alt combo) dismisses the menu first and is
+      // allowed to continue to the app's global keydown handler.
+      if (event.metaKey || event.ctrlKey || event.altKey) {
+        dismiss(false);
+      }
+    };
+    const onResize = () => dismiss(false);
+    const onScroll = (event: Event) => {
+      if (!isInside(event.target)) dismiss(false);
+    };
+    const onBlur = () => dismiss(false);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('focusin', onFocusIn, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [dismiss, request.id]);
+
+  async function activate(item: ContextMenuItem) {
+    if (item.enabled === false) return;
+    dismiss(false);
+    if (item.restoreFocusOnSelect) {
+      // Keep a reference to the restore callback before the menu unmounts.
+      const restore = callbacksRef.current.restoreFocus;
+      try {
+        await item.onSelect();
+      } finally {
+        restore();
+      }
+      return;
+    }
+    try {
+      await item.onSelect();
+    } catch {
+      // Handlers report their own failures (toast); never leave an unhandled
+      // rejection from a context-menu action.
+    }
+  }
+
+  function handleMenuKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.defaultPrevented) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      dismiss(true);
+      return;
+    }
+    if (event.key === 'Tab') {
+      event.preventDefault();
+      event.stopPropagation();
+      dismiss(true);
+      return;
+    }
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      event.stopPropagation();
+      dismiss(true);
+      return;
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      event.stopPropagation();
+      const items = enabledItems();
+      if (items.length === 0) return;
+      const active =
+        document.activeElement instanceof HTMLButtonElement
+          ? items.indexOf(document.activeElement)
+          : -1;
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      const next = active < 0 ? (step === 1 ? 0 : items.length - 1) : (active + step + items.length) % items.length;
+      items[next]?.focus();
+      return;
+    }
+    if (event.key === 'Home' || event.key === 'End') {
+      event.preventDefault();
+      event.stopPropagation();
+      const items = enabledItems();
+      if (items.length === 0) return;
+      (event.key === 'Home' ? items[0] : items[items.length - 1])?.focus();
+    }
+  }
+
+  let flatIndex = 0;
+  return createPortal(
+    <div
+      ref={menuRef}
+      id={request.menuId}
+      className={`project-menu context-menu${request.className ? ` ${request.className}` : ''}`}
+      role="menu"
+      aria-label={request.label}
+      tabIndex={-1}
+      style={position}
+      data-context-menu={request.testId ?? 'context-menu'}
+      onKeyDown={handleMenuKeyDown}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
+    >
+      {request.header && (
+        <div className="context-menu-head" role="presentation">
+          <span className="context-menu-title-row">
+            <span className="context-menu-title">{request.header.title}</span>
+            {request.header.badges?.map((badge) => (
+              <span key={badge} className="context-menu-badge">
+                {badge}
+              </span>
+            ))}
+          </span>
+          {request.header.meta && (
+            <span className="context-menu-meta">{request.header.meta}</span>
+          )}
+        </div>
+      )}
+      {request.sections.map((section, sectionIndex) => (
+        <Fragment key={section.id}>
+          {sectionIndex > 0 && <div className="project-menu-separator" role="separator" />}
+          {section.label && (
+            <div className="project-menu-label context-menu-label" role="presentation">
+              {section.label}
+            </div>
+          )}
+          {section.items.map((item) => {
+            const index = flatIndex;
+            flatIndex += 1;
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.id}
+                ref={(node) => {
+                  itemRefs.current[index] = node;
+                }}
+                type="button"
+                role="menuitem"
+                className={`project-menu-item context-menu-item${
+                  item.danger ? ' is-danger' : ''
+                }`}
+                data-menu-item={item.id}
+                title={item.description}
+                disabled={item.enabled === false}
+                tabIndex={-1}
+                onClick={() => void activate(item)}
+              >
+                {Icon ? (
+                  <span className="project-menu-item-icon" aria-hidden="true">
+                    <Icon size={15} strokeWidth={1.7} />
+                  </span>
+                ) : (
+                  <span className="context-menu-item-spacer" aria-hidden="true" />
+                )}
+                <span className="project-menu-name">{item.label}</span>
+                {item.shortcut && (
+                  <span className="context-menu-shortcut" aria-hidden="true">
+                    {item.shortcut}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </Fragment>
+      ))}
+    </div>,
+    document.body,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Host + document-level fallback menus
+// ---------------------------------------------------------------------------
+
+const EDIT_ICONS: Record<string, ContextMenuIcon> = {
+  cut: Scissors,
+  copy: Copy,
+  paste: ClipboardPaste,
+  'select-all': TextSelect,
+};
+
+const LINK_ICONS: Record<string, ContextMenuIcon> = {
+  'copy-link': LinkIcon,
+  'open-link': ExternalLink,
+};
+
+const GENERIC_ICONS: Record<string, ContextMenuIcon> = {
+  'generic-copy': Copy,
+  'generic-select-all': TextSelect,
+};
+
+function buildEditRequest(
+  field: EditableField,
+  range: { start: number; end: number },
+  point: ContextMenuPoint,
+  cached: { text: string | null },
+): { requestId: number; restoreFocus: () => void } {
+  const isMac = isMacPlatform();
+  const readOnly = field.readOnly || field.disabled;
+  const sections = toContextSections(
+    editMenuSections({
+      hasSelection: range.end > range.start,
+      canEdit: !readOnly,
+      canPaste: !readOnly,
+      isMac,
+    }),
+    EDIT_ICONS,
+    {
+      cut: {
+        restoreFocusOnSelect: false,
+        onSelect: async () => {
+          const ok = await cutFieldSelection(field, range);
+          if (!ok) {
+            emitToast('error', 'Could not cut the selection.');
+            focusFieldRangeSafe(field, range);
+          }
+        },
+      },
+      copy: {
+        restoreFocusOnSelect: true,
+        onSelect: async () => {
+          const ok = await copyFieldSelection(field, range);
+          if (!ok) emitToast('error', 'Could not copy the selection.');
+        },
+      },
+      paste: {
+        restoreFocusOnSelect: false,
+        onSelect: async () => {
+          const outcome = await pasteIntoField(field, range, cached.text);
+          if (outcome === 'failed') {
+            emitToast('error', 'Could not paste from the clipboard.');
+            focusFieldRangeSafe(field, range);
+          } else if (outcome === 'empty') {
+            emitToast('info', 'Clipboard is empty.');
+            focusFieldRangeSafe(field, range);
+          }
+        },
+      },
+      'select-all': {
+        restoreFocusOnSelect: false,
+        onSelect: () => {
+          selectAllField(field);
+        },
+      },
+    },
+  );
+  const fallbackFocus = composerFallback();
+  const requestId = showContextMenu({
+    x: point.x,
+    y: point.y,
+    label: `${fieldLabel(field)} actions`,
+    menuId: 'edit-context-menu',
+    testId: 'context-menu-edit',
+    width: 228,
+    estimatedHeight: 150,
+    anchor: field,
+    fallbackFocus,
+    restoreFocus: () => focusFieldRangeSafe(field, range),
+    sections,
+  });
+  return {
+    requestId,
+    restoreFocus: () => focusFieldRangeSafe(field, range),
+  };
+}
+
+function focusFieldRangeSafe(field: EditableField, range: { start: number; end: number }): void {
+  if (!field.isConnected) return;
+  field.focus({ preventScroll: true });
+  const safe = clampTextRange(field.value, range.start, range.end);
+  try {
+    field.setSelectionRange(safe.start, safe.end);
+  } catch {
+    // ignore
+  }
+}
+
+/** Open the edit menu for a field (exported for tests / direct calls). */
+export function openEditContextMenu(
+  field: EditableField,
+  point: ContextMenuPoint,
+  remembered?: { start: number; end: number } | null,
+): void {
+  let selection = readFieldSelection(field);
+  if (remembered) {
+    // Preserve the selection the field had before the right-click: some
+    // WebViews move the caret when a context click lands inside a focused
+    // field. The host only records this when the field was focused before the
+    // right-click (a fresh right-click into an unfocused field keeps the caret
+    // where the browser placed it).
+    try {
+      field.setSelectionRange(remembered.start, remembered.end);
+    } catch {
+      // ignore
+    }
+    selection = readFieldSelection(field);
+  }
+  const range = { start: selection.start, end: selection.end };
+  const cached: { text: string | null } = { text: null };
+  const { requestId } = buildEditRequest(field, range, point, cached);
+  // Enabling Paste from the real clipboard state is best-effort: a denied or
+  // unavailable read leaves Paste enabled (the click retries + falls back).
+  void (async () => {
+    const text = await readClipboardText();
+    if (text === null) return;
+    cached.text = text;
+    updateContextMenu(requestId, (request) => ({
+      ...request,
+      sections: request.sections.map((entry) => ({
+        ...entry,
+        items: entry.items.map((item) =>
+          item.id === 'paste' ? { ...item, enabled: !field.readOnly && !field.disabled && text.length > 0 } : item,
+        ),
+      })),
+    }));
+  })();
+}
+
+/** Open the editable-field menu for the field under `target` (test helper). */
+export function openEditContextMenuForTarget(
+  target: EventTarget | null,
+  point: ContextMenuPoint,
+): boolean {
+  const el = target instanceof Element ? target.closest('input, textarea') : null;
+  if (!isTextField(el)) return false;
+  openEditContextMenu(el, point);
+  return true;
+}
+
+function openLinkContextMenu(
+  link: { href: string; anchor: HTMLAnchorElement },
+  point: ContextMenuPoint,
+): void {
+  const tauri =
+    typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  const sections = toContextSections(linkMenuSections({ url: link.href, tauri }), LINK_ICONS, {
+    'copy-link': {
+      restoreFocusOnSelect: true,
+      onSelect: async () => {
+        const ok = await copyToClipboard(link.href);
+        emitToast(ok ? 'success' : 'error', ok ? 'Link copied.' : 'Could not copy the link.');
+      },
+    },
+    'open-link': {
+      onSelect: async () => {
+        try {
+          // Same helper the rest of the app uses for external links (shell
+          // plugin inside Tauri, new tab in browser preview).
+          await openExternalUrl(link.href);
+        } catch {
+          emitToast('error', 'Could not open the link.');
+        }
+      },
+    },
+  });
+  showContextMenu({
+    x: point.x,
+    y: point.y,
+    label: 'Link actions',
+    menuId: 'link-context-menu',
+    testId: 'context-menu-link',
+    width: 200,
+    estimatedHeight: 88,
+    anchor: link.anchor,
+    fallbackFocus: composerFallback(),
+    sections,
+  });
+}
+
+function openGenericContextMenu(point: ContextMenuPoint, target: Element): void {
+  const selectionText = window.getSelection()?.toString() ?? '';
+  const specs = genericMenuSections({ selectionText });
+  const sections = toContextSections(specs, GENERIC_ICONS, {
+    'generic-copy': {
+      restoreFocusOnSelect: true,
+      onSelect: async () => {
+        const ok = await copyToClipboard(selectionText);
+        emitToast(ok ? 'success' : 'error', ok ? 'Copied.' : 'Could not copy the selection.');
+      },
+    },
+    'generic-select-all': {
+      onSelect: () => {
+        selectPageText();
+      },
+    },
+  });
+  const anchor = target instanceof HTMLElement ? target : null;
+  showContextMenu({
+    x: point.x,
+    y: point.y,
+    label: 'Page actions',
+    menuId: 'page-context-menu',
+    testId: 'context-menu-page',
+    width: 190,
+    estimatedHeight: 88,
+    anchor,
+    fallbackFocus: composerFallback(),
+    sections,
+  });
+}
+
+function pointFromEvent(event: MouseEvent, target: Element): ContextMenuPoint {
+  // Shift+F10 / the ContextMenu key dispatch a contextmenu event at (0, 0):
+  // anchor it to the target element instead of the viewport's top-left corner.
+  if (event.clientX === 0 && event.clientY === 0) {
+    const rect = target.getBoundingClientRect();
+    return { x: Math.round(rect.left + 16), y: Math.round(rect.bottom) };
+  }
+  return { x: Math.round(event.clientX), y: Math.round(event.clientY) };
+}
+
+/** Mount once near the app root: renders the single active context menu and
+ *  installs the document-level fallback for editables/links/generic text. */
+export function ContextMenuHost({ onOpen }: { onOpen?: () => void }) {
+  const request = useActiveContextMenu();
+  const lastOpenedId = useRef<number | null>(null);
+  const onOpenRef = useRef(onOpen);
+  onOpenRef.current = onOpen;
+
+  useEffect(() => {
+    if (request !== null && request.id !== lastOpenedId.current) {
+      lastOpenedId.current = request.id;
+      onOpenRef.current?.();
+    }
+    if (request === null) lastOpenedId.current = null;
+  }, [request]);
+
+  useEffect(() => {
+    let remembered: { el: EditableField; start: number; end: number } | null = null;
+
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.button !== 2) {
+        remembered = null;
+        return;
+      }
+      const target = event.target instanceof Element ? event.target : null;
+      const field = target?.closest('input, textarea');
+      if (isTextField(field) && document.activeElement === field) {
+        const selection = readFieldSelection(field);
+        remembered = { el: field, start: selection.start, end: selection.end };
+      } else {
+        remembered = null;
+      }
+    };
+
+    const onContextMenu = (event: MouseEvent) => {
+      if (event.defaultPrevented) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target) return;
+      if (!target.isConnected) {
+        event.preventDefault();
+        return;
+      }
+      // Terminal panel owns its right-click menu (T28).
+      if (isTerminalTarget(target)) return;
+      const point = pointFromEvent(event, target);
+
+      // 1. Editable fields: Cut / Copy / Paste / Select all.
+      const field = target.closest('input, textarea');
+      if (isTextField(field)) {
+        event.preventDefault();
+        event.stopPropagation();
+        openEditContextMenu(field, point, remembered);
+        remembered = null;
+        return;
+      }
+
+      // 2. External links: Copy link (+ Open link when allowed).
+      const link = findExternalLink(target);
+      if (link) {
+        event.preventDefault();
+        event.stopPropagation();
+        openLinkContextMenu(link, point);
+        remembered = null;
+        return;
+      }
+
+      // 3. Menus/popups own their surface: suppress the native menu but do
+      //    not stack a second context menu on top of an open menu.
+      if (isOwnMenuSurface(target)) {
+        event.preventDefault();
+        remembered = null;
+        return;
+      }
+
+      // 4. Generic fallback: Copy selection + Select all (never an empty
+      //    native WebView menu).
+      event.preventDefault();
+      event.stopPropagation();
+      openGenericContextMenu(point, target);
+      remembered = null;
+    };
+
+    // Keyboard-triggered edit menu: Shift+F10 / the ContextMenu key on a
+    // focused text field opens the same Cut/Copy/Paste/Select all menu.
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target || isTerminalTarget(target)) return;
+      const field = target.closest('input, textarea');
+      if (!isTextField(field)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      openEditContextMenu(field, pointFromElement(field), null);
+    };
+
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('contextmenu', onContextMenu);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('contextmenu', onContextMenu);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, []);
+
+  if (request === null) return null;
+  return createPortal(
+    <ContextMenu key={request.id} request={request} onDismiss={() => hideContextMenu()} />,
+    document.body,
+  );
+}

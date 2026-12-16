@@ -9,6 +9,8 @@ import { useMemo, useState } from 'react';
 import { providerBlurb } from '../lib/onboarding';
 import { ExternalLink, Folder, KeyRound, Plus, RefreshCw, Search, X } from 'lucide-react';
 import type { HomeOverview, ModelDto, SetupInfo, SetupProvider } from '../contract';
+import type { ContextMenuPoint } from '../lib/contextMenu';
+import { pointFromElement } from '../lib/fieldEdit';
 import type { WorkbenchState } from '../lib/workbench';
 import type { ShellPhase } from './Sidebar';
 import { Badge, SectionTitle, SegmentedControl, Spinner } from './ui';
@@ -651,6 +653,7 @@ export function ProjectsPanel({
   onOpenProject,
   onAddProject,
   onRetry,
+  onProjectMenu,
 }: {
   overview: HomeOverview | null;
   loading: boolean;
@@ -662,6 +665,12 @@ export function ProjectsPanel({
   onOpenProject: (path: string) => void;
   onAddProject: () => void;
   onRetry: () => void;
+  /** T27: right-click a project row for Open project + Copy path. */
+  onProjectMenu?: (
+    project: { name: string; path: string },
+    anchor: HTMLElement,
+    point: ContextMenuPoint,
+  ) => void;
 }) {
   const [query, setQuery] = useState('');
   const projects = overview?.projects ?? [];
@@ -764,6 +773,34 @@ export function ProjectsPanel({
                     type="button"
                     className={`settings-project-row${isCurrent ? ' is-current' : ''}`}
                     onClick={() => onOpenProject(project.path)}
+                    onContextMenu={
+                      onProjectMenu
+                        ? (event) => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            onProjectMenu(
+                              { name: project.name, path: project.path },
+                              event.currentTarget,
+                              { x: event.clientX, y: event.clientY },
+                            );
+                          }
+                        : undefined
+                    }
+                    onKeyDown={(event) => {
+                      if (
+                        onProjectMenu &&
+                        (event.key === 'ContextMenu' ||
+                          (event.shiftKey && event.key === 'F10'))
+                      ) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        onProjectMenu(
+                          { name: project.name, path: project.path },
+                          event.currentTarget,
+                          pointFromElement(event.currentTarget),
+                        );
+                      }
+                    }}
                     disabled={disabled || adding}
                     title={`${project.path} · ${project.session_count} session${
                       project.session_count === 1 ? '' : 's'
