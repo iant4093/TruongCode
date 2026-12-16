@@ -18,6 +18,8 @@ import {
   FileMinus,
   FilePen,
   FilePlus,
+  Maximize2,
+  Minimize2,
   Quote as QuoteIcon,
   RefreshCw,
   X,
@@ -85,6 +87,9 @@ export function ReviewPanel({
   const [review, setReview] = useState<SessionReview | null>(null);
   const [error, setError] = useState('');
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  // T61: the drawer can temporarily take the full workspace width so long
+  // paths and wide diffs are readable; closing or switching sessions resets it.
+  const [expanded, setExpanded] = useState(false);
   const [selectionQuote, setSelectionQuote] = useState<ReviewSelectionQuote | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const requestRef = useRef(0);
@@ -133,11 +138,15 @@ export function ReviewPanel({
   // A different session starts from its own first changed file.
   useEffect(() => {
     setSelectedPath(null);
+    setExpanded(false);
   }, [sessionId]);
 
   // Reopening the drawer starts fresh; closing drops the old selection.
   useEffect(() => {
-    if (!open) setSelectedPath(null);
+    if (!open) {
+      setSelectedPath(null);
+      setExpanded(false);
+    }
   }, [open]);
 
   // T49: track a live selection inside the diff body so the header Quote
@@ -231,6 +240,11 @@ export function ReviewPanel({
     if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
       event.preventDefault();
       event.stopPropagation();
+      // T61: Esc leaves the full-width state first, then a second Esc closes.
+      if (expanded) {
+        setExpanded(false);
+        return;
+      }
       onClose();
       return;
     }
@@ -268,7 +282,12 @@ export function ReviewPanel({
   const loading = phase === 'loading';
 
   return (
-    <div className={`review-slot${open ? ' is-open' : ''}`} inert={!open} aria-hidden={!open}>
+    <div
+      className={`review-slot${open ? ' is-open' : ''}${expanded ? ' is-expanded' : ''}`}
+      inert={!open}
+      aria-hidden={!open}
+      data-review-expanded={expanded ? 'true' : 'false'}
+    >
       <aside
         ref={panelRef}
         className="review-drawer"
@@ -318,6 +337,21 @@ export function ReviewPanel({
                 className={loading ? 'spin' : undefined}
                 aria-hidden="true"
               />
+            </button>
+            <button
+              type="button"
+              className="icon-button review-action review-expand-action"
+              aria-label={expanded ? 'Restore review' : 'Expand review'}
+              aria-pressed={expanded}
+              title={expanded ? 'Restore review to a drawer' : 'Expand review to the full workspace'}
+              data-testid="review-expand-action"
+              onClick={() => setExpanded((value) => !value)}
+            >
+              {expanded ? (
+                <Minimize2 size={14} aria-hidden="true" />
+              ) : (
+                <Maximize2 size={14} aria-hidden="true" />
+              )}
             </button>
             <button
               type="button"

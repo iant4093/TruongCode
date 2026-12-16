@@ -601,7 +601,7 @@
 /* -------------------------------------------------------------- workbench -- */
 .workspace-body {
   --drawer-width: 340px;
-  --review-drawer-width: 480px;
+  --review-drawer-width: 560px;
 }
 
 .workbench-viewport {
@@ -12728,28 +12728,6 @@ html[data-resolved-scheme='light'] .mcp-import-check {
   background: #2c2c2c;
 }
 
-/* Composer toolbar terminal button ------------------------------------------ */
-.composer-terminal {
-  flex: none;
-  width: 28px;
-  height: 28px;
-  min-height: 28px;
-  padding: 0;
-  border-radius: 7px;
-  color: var(--text-secondary);
-}
-
-.composer-terminal:hover:not(:disabled),
-.composer-terminal.is-active {
-  background: rgba(255, 255, 255, 0.08);
-  color: var(--text-primary);
-}
-
-.composer-terminal:focus-visible {
-  outline: 2px solid #aaa;
-  outline-offset: 1px;
-}
-
 /* Light scheme --------------------------------------------------------------- */
 html[data-resolved-scheme='light'] .terminal-panel {
   background: #fbfaf7;
@@ -12880,16 +12858,6 @@ html[data-resolved-scheme='light'] .terminal-menu-shortcut {
 
 html[data-resolved-scheme='light'] .terminal-menu-separator {
   background: #e3dfd7;
-}
-
-html[data-resolved-scheme='light'] .composer-terminal {
-  color: var(--text-secondary);
-}
-
-html[data-resolved-scheme='light'] .composer-terminal:hover:not(:disabled),
-html[data-resolved-scheme='light'] .composer-terminal.is-active {
-  background: rgba(0, 0, 0, 0.07);
-  color: #1f1e1b;
 }
 
 /* ==========================================================================
@@ -13201,6 +13169,11 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
 .review-slot {
   position: absolute;
   inset: 0 0 0 auto;
+  /* T61: an explicit, viewport-contained width. Without it the shrink-to-fit
+     absolute slot grew past the workspace for long paths/diff lines and the
+     drawer's right edge was clipped off-screen. */
+  width: min(var(--review-drawer-width), 100%);
+  max-width: 100%;
   z-index: 11;
   box-shadow: -8px 0 24px #0005;
   overflow: hidden;
@@ -13215,6 +13188,15 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
   transition-delay: 0s;
 }
 
+/* T61: Expand fills the workspace body (still inside the rounded panel; the
+   sidebar and terminal panel stay where they are). Restore returns to the
+   contained 560px drawer above. */
+.review-slot.is-expanded {
+  width: 100%;
+  max-width: 100%;
+  box-shadow: none;
+}
+
 /* Slide the drawer itself (clipped by the slot) so the hidden pane never
    widens the workspace panel's scrollable area. */
 .review-drawer {
@@ -13227,12 +13209,21 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
 }
 
 .with-review .workbench-shell {
+  /* T61: restore the T30 space reservation that a merge conflict dropped —
+     at desktop widths the drawer is a real layout column beside the
+     transcript/composer (like the inspector and browser drawers), not an
+     overlay that hides the right half of the thread. <=1100px keeps the
+     full-width overlay below. */
+  margin-right: var(--review-drawer-width);
 }
 
 .review-drawer {
   display: flex;
   flex-direction: column;
+  width: 100%;
+  min-width: 0;
   height: 100%;
+  min-height: 0;
   overflow: hidden;
   border-left: 1px solid var(--border);
   background: var(--surface-inspector);
@@ -13245,6 +13236,7 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   min-height: 44px;
   padding: 8px 10px 8px 16px;
   border-bottom: 1px solid var(--border-titlebar);
@@ -13255,6 +13247,7 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
   display: flex;
   align-items: center;
   gap: 7px;
+  flex: 1 1 auto;
   min-width: 0;
   color: #bdbdbd;
 }
@@ -13302,6 +13295,8 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
 .review-body {
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
 }
@@ -13320,10 +13315,16 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
 
 .review-groups {
   flex: none;
+  min-width: 0;
   max-height: 42%;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 6px 6px 8px;
   border-bottom: 1px solid var(--border);
+}
+
+.review-group {
+  min-width: 0;
 }
 
 .review-group + .review-group {
@@ -13424,6 +13425,8 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
 .review-diff-pane {
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  max-width: 100%;
   overflow: auto;
   outline: none;
 }
@@ -13440,6 +13443,7 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   padding: 7px 12px;
   border-bottom: 1px solid var(--border-subtle);
   background: #1f1f1f;
@@ -13462,7 +13466,29 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
 }
 
 .review-diff {
+  width: 100%;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+/* T61: long unbroken diff/path lines scroll inside the diff pane instead of
+   widening the drawer or pushing the page past the viewport. */
+.review-diff .diff-view,
+.review-diff .diff-file,
+.review-diff .diff-hunk {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.review-diff .diff-lines,
+.review-diff .diff-hunk-head {
+  max-width: 100%;
+}
+
+.review-diff .diff-raw {
+  max-width: 100%;
+  overflow: auto;
 }
 
 .review-diff-truncated {
@@ -13556,6 +13582,12 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
     box-shadow: none;
   }
 
+  /* Already a full-width overlay at this size; an Expand toggle would be a
+     no-op, so keep the header focused on Quote / Refresh / Close. */
+  .review-heading-actions .review-expand-action {
+    display: none;
+  }
+
   .with-review .workbench-shell {
     margin-right: 0;
   }
@@ -13575,6 +13607,10 @@ html[data-resolved-scheme='light'] .review-heading {
 
 html[data-resolved-scheme='light'] .review-slot {
   box-shadow: -8px 0 24px rgba(40, 35, 25, 0.12);
+}
+
+html[data-resolved-scheme='light'] .review-slot.is-expanded {
+  box-shadow: none;
 }
 
 html[data-resolved-scheme='light'] .review-drawer,
