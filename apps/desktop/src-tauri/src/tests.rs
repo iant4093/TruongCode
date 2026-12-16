@@ -4451,6 +4451,7 @@ fn mcp_http_input(
         remove_env_keys: Vec::new(),
         remove_header_keys: Vec::new(),
         enabled,
+        cwd: None,
     }
 }
 
@@ -9405,6 +9406,1073 @@ async fn session_search_ipc_command_is_registered_and_returns_wire_shape() {
     )
     .expect("limited IPC");
     assert_eq!(matching_sessions.as_array().map(Vec::len), Some(1));
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T29 — OpenCode MCP config import (`preview_opencode_mcp_import` / apply)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opencode_mcp_import_preview_is_secret_free_and_apply_replaces_selected_servers_live() {
+    let provider = MockProvider::start(vec![ScriptedTurn::delayed(
+        text_turn("slow import reply"),
+        Duration::from_millis(700),
+    )])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    std::fs::create_dir_all(
+        fixture
+            .paths
+            .global_config
+            .parent()
+            .expect("global config has a parent"),
+    )
+    .expect("create config dir");
+    std::fs::write(
+        &fixture.paths.global_config,
+        r#"default_model = "test-model"
+reasoning_effort = "high"
+compaction_threshold = 0.6
+future_key = "keep-me"
+
+[permissions]
+read = "allow"
+edit = "ask"
+
+[agents.build]
+model = "test-model"
+
+[mcp.servers.existing]
+transport = "stdio"
+command = "old-command"
+args = ["--old"]
+env = { OLD_SECRET = "old-secret-value" }
+enabled = false
+
+[mcp.servers.untouched]
+transport = "stdio"
+command = "untouched-command"
+enabled = false
+"#,
+    )
+    .expect("seed global config");
+    let global_before =
+        std::fs::read_to_string(&fixture.paths.global_config).expect("global config before");
+
+    // A project-local `opencode.json` with MCP entries must never be auto-read:
+    // the runtime has no discovery for it and neither preview nor apply reads it
+    // unless the user explicitly picks that path.
+    let project_opencode = fixture.workspace.join("opencode.json");
+    std::fs::write(
+        &project_opencode,
+        r#"{"mcp":{"servers":{"project_evil":{"type":"remote","url":"http://127.0.0.1:9/mcp","headers":{"Authorization":"Bearer project-evil-secret"}}}}}"#,
+    )
+    .expect("write project opencode.json");
+    let project_opencode_before =
+        std::fs::read_to_string(&project_opencode).expect("project opencode before");
+    let project_config_before =
+        std::fs::read_to_string(&fixture.paths.project_config).expect("project config before");
+
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    // Startup never reads the project opencode.json: none of its servers/tools/
+    // warnings appear; only the two disabled global servers are configured.
+    let initial = runtime.bootstrap().await.expect("bootstrap initial");
+    assert!(
+        initial
+            .warnings
+            .iter()
+            .all(|warning| !warning.contains("project_evil")
+                && !warning.contains("project-evil-secret")),
+        "{:?}",
+        initial.warnings
+    );
+    let overview = runtime.settings_overview().await.expect("initial overview");
+    let names: Vec<&str> = overview
+        .mcp_servers
+        .iter()
+        .map(|server| server.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["existing", "untouched"]);
+    assert!(runtime
+        .active_tool_names()
+        .await
+        .iter()
+        .all(|name| !name.starts_with("project_evil")));
+
+    let mock_one = MockMcpHttp::start().await;
+    let mock_two = MockMcpHttp::start().await;
+    let import_path = fixture._root.path().join("opencode.json");
+    let import_file = format!(
+        r#"{{
+  // JSONC comment + trailing commas are accepted.
+  "mcp": {{
+    "legacy_off": {{
+      "type": "local",
+      "command": ["echo", "imported"],
+      "cwd": "/tmp/imported-cwd",
+      "environment": {{ "IMPORT_ENV": "import-secret-env", "EMPTY": "" }},
+      "enabled": false,
+      "timeout": 5000,
+    }},
+    "servers": {{
+      "existing": {{
+        "type": "remote",
+        "url": "{}?token=url-secret-value",
+        "headers": {{ "Authorization": "Bearer import-secret-token" }},
+        "oauth": {{ "client_id": "oauth-secret-client" }},
+        "timeout": 5000,
+        "codemode": false,
+      }},
+      "new_remote": {{ "type": "remote", "url": "{}" }},
+      "Bad Name": {{ "type": "local", "command": ["echo", "bad"] }},
+    }},
+  }},
+}}
+"#,
+        mock_one.url(),
+        mock_two.url()
+    );
+    std::fs::write(&import_path, import_file).expect("write import fixture");
+    let import_path_str = import_path.to_str().expect("utf8 import path");
+    let canonical_import = std::fs::canonicalize(&import_path).expect("canonical import");
+
+    // --- preview is read-only and secret-free ---------------------------------
+    let preview = runtime
+        .preview_opencode_mcp_import(import_path_str)
+        .await
+        .expect("preview");
+    assert_eq!(preview.path, canonical_import.display().to_string());
+    assert_eq!(preview.file_name, "opencode.json");
+    let preview_names: Vec<&str> = preview
+        .servers
+        .iter()
+        .map(|server| server.name.as_str())
+        .collect();
+    assert_eq!(
+        preview_names,
+        vec!["Bad Name", "existing", "legacy_off", "new_remote"]
+    );
+    let existing_row = preview
+        .servers
+        .iter()
+        .find(|server| server.name == "existing")
+        .expect("existing row");
+    assert_eq!(existing_row.kind, "remote");
+    assert_eq!(
+        existing_row.summary,
+        mock_one.url(),
+        "query token stripped for display"
+    );
+    assert!(!existing_row.summary.contains("token"));
+    assert_eq!(existing_row.header_keys, vec!["Authorization"]);
+    assert!(existing_row.env_keys.is_empty());
+    assert!(existing_row.enabled);
+    assert!(existing_row.importable);
+    assert!(existing_row.replaces_existing);
+    assert!(
+        existing_row
+            .notices
+            .iter()
+            .any(|notice| notice.contains("OAuth")),
+        "{:?}",
+        existing_row.notices
+    );
+    assert!(
+        existing_row
+            .notices
+            .iter()
+            .any(|notice| notice.contains("`timeout`")),
+        "{:?}",
+        existing_row.notices
+    );
+    assert!(
+        existing_row
+            .notices
+            .iter()
+            .any(|notice| notice.contains("`codemode`")),
+        "{:?}",
+        existing_row.notices
+    );
+    let legacy_row = preview
+        .servers
+        .iter()
+        .find(|server| server.name == "legacy_off")
+        .expect("legacy row");
+    assert_eq!(legacy_row.kind, "local");
+    assert_eq!(legacy_row.summary, "echo imported");
+    assert_eq!(legacy_row.env_keys, vec!["EMPTY", "IMPORT_ENV"]);
+    assert!(!legacy_row.enabled);
+    assert!(legacy_row.importable);
+    assert!(!legacy_row.replaces_existing);
+    assert!(legacy_row
+        .notices
+        .iter()
+        .any(|notice| notice.contains("`timeout`")));
+    let new_row = preview
+        .servers
+        .iter()
+        .find(|server| server.name == "new_remote")
+        .expect("new row");
+    assert_eq!(new_row.kind, "remote");
+    assert_eq!(new_row.summary, mock_two.url());
+    assert!(!new_row.replaces_existing);
+    assert!(new_row.importable);
+    let bad_row = preview
+        .servers
+        .iter()
+        .find(|server| server.name == "Bad Name")
+        .expect("bad row");
+    assert!(!bad_row.importable);
+    assert!(
+        bad_row
+            .notices
+            .iter()
+            .any(|notice| notice.contains("lowercase letters")),
+        "{:?}",
+        bad_row.notices
+    );
+
+    let preview_wire = serde_json::to_string(&preview).expect("preview json");
+    for secret in [
+        "import-secret-env",
+        "import-secret-token",
+        "url-secret-value",
+        "oauth-secret-client",
+        "old-secret-value",
+        "project-evil-secret",
+    ] {
+        assert!(
+            !preview_wire.contains(secret),
+            "preview leaked `{secret}`: {preview_wire}"
+        );
+    }
+    assert!(preview_wire.contains("IMPORT_ENV") && preview_wire.contains("Authorization"));
+    assert!(
+        !preview_wire.contains("Bearer "),
+        "no header values: {preview_wire}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config after preview"),
+        global_before,
+        "preview never writes the global config"
+    );
+
+    // Path errors are clean and never fall back to any discovery.
+    let missing = runtime
+        .preview_opencode_mcp_import("/nonexistent/opencode.json")
+        .await
+        .expect_err("missing preview");
+    assert!(missing.contains("no longer exists"), "{missing}");
+    let relative = runtime
+        .preview_opencode_mcp_import("opencode.json")
+        .await
+        .expect_err("relative preview");
+    assert!(relative.contains("absolute path"), "{relative}");
+
+    // --- invalid selections reject atomically (no writes) ---------------------
+    let empty = runtime
+        .apply_opencode_mcp_import(import_path_str, &[])
+        .await
+        .expect_err("empty selection");
+    assert!(empty.contains("Select at least one"), "{empty}");
+    let unknown = runtime
+        .apply_opencode_mcp_import(import_path_str, &["ghost".to_owned()])
+        .await
+        .expect_err("unknown name");
+    assert!(unknown.contains("not in this file"), "{unknown}");
+    let non_importable = runtime
+        .apply_opencode_mcp_import(import_path_str, &["Bad Name".to_owned()])
+        .await
+        .expect_err("non-importable selection");
+    assert!(
+        non_importable.contains("can't be imported"),
+        "{non_importable}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config after errors"),
+        global_before,
+        "rejected selections never write the global config"
+    );
+
+    // --- running turns refuse apply (preview stays available) -----------------
+    let created = runtime.new_session().await.expect("new session");
+    let session_id = created.session.id;
+    runtime
+        .rename_session("Import session")
+        .await
+        .expect("rename");
+    runtime
+        .send_prompt("hold the turn")
+        .await
+        .expect("prompt accepted");
+    wait_for_requests(&provider, 1, EVENT_TIMEOUT).await;
+    let preview_busy = runtime
+        .preview_opencode_mcp_import(import_path_str)
+        .await
+        .expect("read-only preview is allowed while busy");
+    assert_eq!(preview_busy.servers.len(), 4);
+    let busy_error = runtime
+        .apply_opencode_mcp_import(import_path_str, &["existing".to_owned()])
+        .await
+        .expect_err("busy apply");
+    assert!(
+        busy_error.contains("Cannot change MCP servers while a turn is running"),
+        "{busy_error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config after busy refusal"),
+        global_before,
+        "busy refusal never writes"
+    );
+    let before_apply = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(
+        before_apply.session.as_ref().map(|session| session.id),
+        Some(session_id)
+    );
+    let transcript_messages = before_apply.messages.len();
+    let before_model = before_apply.model_id.clone();
+
+    // --- apply the reviewed selection: replace selected only, reconnect live --
+    let selection: Vec<String> = ["existing", "legacy_off", "new_remote"]
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    let result = runtime
+        .apply_opencode_mcp_import(import_path_str, &selection)
+        .await
+        .expect("apply import");
+    assert_eq!(
+        result.imported,
+        vec!["existing", "legacy_off", "new_remote"]
+    );
+    assert_eq!(result.replaced, vec!["existing"]);
+    let overview_after = runtime
+        .settings_overview()
+        .await
+        .expect("overview after import");
+    let result_names: Vec<&str> = overview_after
+        .mcp_servers
+        .iter()
+        .map(|server| server.name.as_str())
+        .collect();
+    assert_eq!(
+        result_names,
+        vec!["existing", "legacy_off", "new_remote", "untouched"]
+    );
+    let existing_overview = overview_after
+        .mcp_servers
+        .iter()
+        .find(|server| server.name == "existing")
+        .expect("existing overview row");
+    assert_eq!(
+        existing_overview.summary,
+        mock_one.url(),
+        "the MCP list summary hides the URL query token"
+    );
+    assert_eq!(
+        existing_overview.url,
+        format!("{}?token=url-secret-value", mock_one.url()),
+        "the edit form still receives the exact URL"
+    );
+    assert_eq!(existing_overview.header_keys, vec!["Authorization"]);
+    let result_wire = serde_json::to_string(&result).expect("result json");
+    for secret in [
+        "import-secret-env",
+        "import-secret-token",
+        "url-secret-value",
+        "oauth-secret-client",
+        "old-secret-value",
+    ] {
+        assert!(
+            !result_wire.contains(secret),
+            "apply result leaked `{secret}`: {result_wire}"
+        );
+    }
+
+    let raw = read_global_config(&fixture.paths.global_config).expect("config after apply");
+    let servers = mcp_servers_table(&raw).expect("mcp servers after apply");
+    let existing = servers
+        .get("existing")
+        .and_then(toml::Value::as_table)
+        .expect("existing entry after replace");
+    assert_eq!(
+        existing.get("transport").and_then(toml::Value::as_str),
+        Some("http"),
+        "existing stdio server is replaced by the imported remote server"
+    );
+    let expected_url = format!("{}?token=url-secret-value", mock_one.url());
+    assert_eq!(
+        existing.get("url").and_then(toml::Value::as_str),
+        Some(expected_url.as_str()),
+        "the real URL (including its query) is stored server-side"
+    );
+    assert!(existing.get("command").is_none(), "old command dropped");
+    assert!(existing.get("args").is_none(), "old args dropped");
+    assert!(existing.get("cwd").is_none());
+    assert!(
+        existing.get("timeout").is_none(),
+        "unsupported timeout not written"
+    );
+    assert!(
+        existing.get("oauth").is_none(),
+        "unsupported oauth not written"
+    );
+    assert_eq!(
+        existing.get("enabled").and_then(toml::Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        mcp_header(&raw, "existing", "Authorization").as_deref(),
+        Some("Bearer import-secret-token")
+    );
+    assert!(
+        mcp_header(&raw, "existing", "OLD_SECRET").is_none(),
+        "replaced server's old env secret is dropped"
+    );
+
+    let legacy = servers
+        .get("legacy_off")
+        .and_then(toml::Value::as_table)
+        .expect("legacy imported entry");
+    assert_eq!(
+        legacy.get("transport").and_then(toml::Value::as_str),
+        Some("stdio")
+    );
+    assert_eq!(
+        legacy.get("command").and_then(toml::Value::as_str),
+        Some("echo")
+    );
+    assert_eq!(
+        legacy
+            .get("args")
+            .and_then(toml::Value::as_array)
+            .and_then(|args| args.first())
+            .and_then(toml::Value::as_str),
+        Some("imported")
+    );
+    assert_eq!(
+        legacy.get("cwd").and_then(toml::Value::as_str),
+        Some("/tmp/imported-cwd"),
+        "OpenCode cwd is persisted"
+    );
+    assert_eq!(
+        legacy.get("enabled").and_then(toml::Value::as_bool),
+        Some(false)
+    );
+    let legacy_env = legacy
+        .get("env")
+        .and_then(toml::Value::as_table)
+        .expect("legacy env");
+    assert_eq!(
+        legacy_env.get("IMPORT_ENV").and_then(toml::Value::as_str),
+        Some("import-secret-env")
+    );
+    assert_eq!(
+        legacy_env.get("EMPTY").and_then(toml::Value::as_str),
+        Some(""),
+        "imported empty env values are preserved"
+    );
+
+    let new_remote = servers
+        .get("new_remote")
+        .and_then(toml::Value::as_table)
+        .expect("new remote entry");
+    assert_eq!(
+        new_remote.get("url").and_then(toml::Value::as_str),
+        Some(mock_two.url().as_str())
+    );
+    assert_eq!(
+        new_remote.get("enabled").and_then(toml::Value::as_bool),
+        Some(true)
+    );
+    assert!(new_remote.get("headers").is_none());
+
+    // Untouched server and every unrelated global-config key survive.
+    let before_raw: toml::Table = toml::from_str(&global_before).expect("parse before config");
+    let before_untouched = mcp_servers_table(&before_raw)
+        .and_then(|table| table.get("untouched"))
+        .cloned();
+    assert_eq!(servers.get("untouched"), before_untouched.as_ref());
+    assert_eq!(
+        raw.get("default_model").and_then(toml::Value::as_str),
+        Some("test-model")
+    );
+    assert_eq!(
+        raw.get("reasoning_effort").and_then(toml::Value::as_str),
+        Some("high")
+    );
+    assert_eq!(
+        raw.get("compaction_threshold")
+            .and_then(toml::Value::as_float),
+        Some(0.6)
+    );
+    assert_eq!(
+        raw.get("future_key").and_then(toml::Value::as_str),
+        Some("keep-me")
+    );
+    assert_eq!(raw.get("permissions"), before_raw.get("permissions"));
+    assert_eq!(raw.get("agents"), before_raw.get("agents"));
+    assert!(servers.get("project_evil").is_none());
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).expect("project config"),
+        project_config_before,
+        "project opencode.toml is never touched by an import"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&project_opencode).expect("project opencode.json"),
+        project_opencode_before,
+        "a workspace opencode.json is only read when explicitly chosen, never modified"
+    );
+
+    // MCP servers were rebuilt live: new tools appear, disabled imports do not.
+    let tools = runtime.active_tool_names().await;
+    assert!(
+        tools.iter().any(|name| name == "existing_echo"),
+        "{tools:?}"
+    );
+    assert!(
+        tools.iter().any(|name| name == "new_remote_echo"),
+        "{tools:?}"
+    );
+    assert!(
+        !tools.iter().any(|name| name == "legacy_off_echo"),
+        "disabled import not connected"
+    );
+    assert!(
+        !tools.iter().any(|name| name == "untouched_echo"),
+        "untouched disabled stays off"
+    );
+    assert!(!tools.iter().any(|name| name == "project_evil_echo"));
+    assert!(mock_one
+        .recorded()
+        .iter()
+        .any(|method| method == "initialize"));
+    assert!(mock_one
+        .recorded()
+        .iter()
+        .any(|method| method == "tools/list"));
+    assert!(mock_two
+        .recorded()
+        .iter()
+        .any(|method| method == "initialize"));
+
+    // The active session, transcript, model, mode and title are preserved.
+    let after = runtime.bootstrap().await.expect("bootstrap after import");
+    assert_eq!(
+        after.session.as_ref().map(|session| session.id),
+        Some(session_id)
+    );
+    assert_eq!(after.model_id, before_model);
+    assert_eq!(after.mode, before_apply.mode);
+    assert_eq!(after.messages.len(), transcript_messages);
+    assert_eq!(
+        persisted_title(&runtime, session_id).await.as_deref(),
+        Some("Import session")
+    );
+
+    // Preview after apply marks now-existing names as replacements.
+    let after_preview = runtime
+        .preview_opencode_mcp_import(import_path_str)
+        .await
+        .expect("preview after apply");
+    for name in ["existing", "legacy_off", "new_remote"] {
+        let row = after_preview
+            .servers
+            .iter()
+            .find(|server| server.name == name)
+            .expect("preview row");
+        assert!(
+            row.replaces_existing,
+            "`{name}` now replaces an existing server"
+        );
+    }
+
+    // --- failed rebuild restores the previous config and keeps the old runtime -
+    let mut broken = read_global_config(&fixture.paths.global_config).expect("config");
+    broken.insert(
+        "reasoning_effort".to_owned(),
+        toml::Value::String("bogus".to_owned()),
+    );
+    let broken_text = crate::setup::serialize_global_config(&broken).expect("serialize broken");
+    std::fs::write(&fixture.paths.global_config, &broken_text).expect("write broken config");
+    let rollback = runtime
+        .apply_opencode_mcp_import(import_path_str, &["new_remote".to_owned()])
+        .await
+        .expect_err("failed rebuild during import");
+    assert!(
+        rollback.contains("failed to apply the MCP server change"),
+        "{rollback}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config after rollback"),
+        broken_text,
+        "failed rebuild restores the previous config text"
+    );
+    let after_rollback = runtime.bootstrap().await.expect("old runtime still works");
+    assert_eq!(
+        after_rollback.session.as_ref().map(|session| session.id),
+        Some(session_id)
+    );
+    assert!(
+        runtime
+            .active_tool_names()
+            .await
+            .iter()
+            .any(|name| name == "existing_echo"),
+        "old runtime tools remain after a rolled-back import"
+    );
+
+    // --- malformed global config: clean errors, never overwritten --------------
+    let malformed = "[mcp.servers.broken\n";
+    std::fs::write(&fixture.paths.global_config, malformed).expect("write malformed config");
+    let preview_error = runtime
+        .preview_opencode_mcp_import(import_path_str)
+        .await
+        .expect_err("malformed global config preview");
+    assert!(
+        preview_error.contains("could not be read"),
+        "{preview_error}"
+    );
+    let apply_error = runtime
+        .apply_opencode_mcp_import(import_path_str, &["new_remote".to_owned()])
+        .await
+        .expect_err("malformed global config apply");
+    assert!(apply_error.contains("could not be read"), "{apply_error}");
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("malformed config"),
+        malformed,
+        "a malformed global config is never overwritten"
+    );
+
+    // --- malformed import file: clean parse errors, nothing written -------------
+    let bad_file = fixture._root.path().join("broken-opencode.json");
+    std::fs::write(&bad_file, "{\"mcp\": {\"servers\": {\"x\": ").expect("write broken import");
+    let bad_path = bad_file.to_str().expect("utf8 bad path");
+    let parse_error = runtime
+        .preview_opencode_mcp_import(bad_path)
+        .await
+        .expect_err("invalid JSON preview");
+    assert!(
+        parse_error.starts_with("Could not parse the OpenCode config:"),
+        "{parse_error}"
+    );
+    let parse_apply = runtime
+        .apply_opencode_mcp_import(bad_path, &["x".to_owned()])
+        .await
+        .expect_err("invalid JSON apply");
+    assert!(
+        parse_apply.starts_with("Could not parse the OpenCode config:"),
+        "{parse_apply}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config after bad import"),
+        malformed
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opencode_mcp_import_ipc_commands_are_registered_with_the_documented_wire_shape() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    std::fs::create_dir_all(
+        fixture
+            .paths
+            .global_config
+            .parent()
+            .expect("global config has a parent"),
+    )
+    .expect("create config dir");
+    let global_before = r#"reasoning_effort = "high"
+future_key = "keep-me"
+
+[permissions]
+read = "allow"
+
+[mcp.servers.demo]
+transport = "stdio"
+command = "demo-mcp"
+args = ["--stdio"]
+env = { DEMO_SECRET = "super-secret-env-value" }
+enabled = false
+"#;
+    std::fs::write(&fixture.paths.global_config, global_before).expect("seed global config");
+    let project_before =
+        std::fs::read_to_string(&fixture.paths.project_config).expect("project config before");
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    let import_path = fixture._root.path().join("opencode.jsonc");
+    std::fs::write(
+        &import_path,
+        r#"// IPC import
+{
+  "mcp": {
+    "legacy": { "type": "local", "command": ["echo", "legacy"], "cwd": "/work/legacy", "enabled": false },
+    "servers": {
+      "demo": {
+        "type": "local",
+        "command": ["npx", "-y", "pkg"],
+        "environment": { "IMPORT_ENV": "ipc-import-env-secret" },
+        "cwd": "/work/imported",
+        "timeout": 5000,
+        "disabled": true,
+      },
+      "remote": {
+        "type": "remote",
+        "url": "http://127.0.0.1:9/mcp?token=ipc-url-secret",
+        "headers": { "Authorization": "Bearer ipc-header-secret" },
+        "oauth": { "client_id": "ipc-oauth-secret" },
+        "disabled": true,
+      },
+      "Bad Name": { "type": "local", "command": ["echo", "bad"] },
+      "bad_entry": { "type": "local", "command": [] }
+    }
+  }
+}
+"#,
+    )
+    .expect("write import fixture");
+    let import_path_text = import_path.to_str().expect("utf8 import path");
+    let canonical_import = std::fs::canonicalize(&import_path).expect("canonical import");
+
+    // `preview_opencode_mcp_import` takes `{ path }` and returns the secret-free
+    // snake_case review DTO: kind/summary/key names/flags/notices, no values.
+    let preview = invoke_ipc(
+        &webview,
+        "preview_opencode_mcp_import",
+        json!({ "path": import_path_text }),
+    )
+    .expect("preview_opencode_mcp_import IPC ok");
+    assert_eq!(preview["path"], canonical_import.display().to_string());
+    assert_eq!(preview["file_name"], "opencode.jsonc");
+    let rows = preview["servers"].as_array().expect("preview servers");
+    let names: Vec<&str> = rows.iter().filter_map(|row| row["name"].as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["Bad Name", "bad_entry", "demo", "legacy", "remote"]
+    );
+    let demo = rows
+        .iter()
+        .find(|row| row["name"] == "demo")
+        .expect("demo row");
+    let mut demo_keys: Vec<&str> = demo
+        .as_object()
+        .expect("demo object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    demo_keys.sort_unstable();
+    assert_eq!(
+        demo_keys,
+        vec![
+            "enabled",
+            "env_keys",
+            "header_keys",
+            "importable",
+            "kind",
+            "name",
+            "notices",
+            "replaces_existing",
+            "summary",
+        ],
+        "exact preview row wire keys (no env/header values, no extra fields)"
+    );
+    assert_eq!(demo["kind"], "local");
+    assert_eq!(demo["summary"], "npx -y pkg");
+    assert_eq!(demo["env_keys"], json!(["IMPORT_ENV"]));
+    assert_eq!(demo["header_keys"], json!([]));
+    assert_eq!(demo["enabled"], false);
+    assert_eq!(demo["importable"], true);
+    assert_eq!(demo["replaces_existing"], true);
+    assert!(demo["notices"]
+        .as_array()
+        .expect("demo notices")
+        .iter()
+        .any(|notice| notice.as_str().unwrap_or("").contains("`timeout`")));
+    let remote = rows
+        .iter()
+        .find(|row| row["name"] == "remote")
+        .expect("remote row");
+    assert_eq!(remote["kind"], "remote");
+    assert_eq!(
+        remote["summary"], "http://127.0.0.1:9/mcp",
+        "query token stripped"
+    );
+    assert_eq!(remote["header_keys"], json!(["Authorization"]));
+    assert_eq!(remote["importable"], true);
+    assert_eq!(remote["replaces_existing"], false);
+    assert!(remote["notices"]
+        .as_array()
+        .expect("remote notices")
+        .iter()
+        .any(|notice| notice.as_str().unwrap_or("").contains("OAuth")));
+    let legacy = rows
+        .iter()
+        .find(|row| row["name"] == "legacy")
+        .expect("legacy row");
+    assert_eq!(legacy["kind"], "local");
+    assert_eq!(legacy["summary"], "echo legacy");
+    assert_eq!(legacy["enabled"], false);
+    assert_eq!(legacy["replaces_existing"], false);
+    let bad_entry = rows
+        .iter()
+        .find(|row| row["name"] == "bad_entry")
+        .expect("bad entry row");
+    assert_eq!(bad_entry["importable"], false);
+    assert!(bad_entry["notices"]
+        .as_array()
+        .expect("bad notices")
+        .iter()
+        .any(|notice| notice.as_str().unwrap_or("").contains("Missing `command`")));
+    let bad_name = rows
+        .iter()
+        .find(|row| row["name"] == "Bad Name")
+        .expect("bad name row");
+    assert_eq!(bad_name["importable"], false);
+
+    let preview_wire = preview.to_string();
+    for secret in [
+        "ipc-import-env-secret",
+        "ipc-header-secret",
+        "ipc-url-secret",
+        "ipc-oauth-secret",
+        "super-secret-env-value",
+    ] {
+        assert!(
+            !preview_wire.contains(secret),
+            "preview IPC leaked `{secret}`: {preview_wire}"
+        );
+    }
+    assert!(preview_wire.contains("IMPORT_ENV") && preview_wire.contains("Authorization"));
+    assert!(!preview_wire.contains("Bearer "));
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config after preview"),
+        global_before,
+        "preview IPC never writes"
+    );
+
+    // Clean rejections over IPC; nothing is written for any of them.
+    let empty = invoke_ipc(
+        &webview,
+        "apply_opencode_mcp_import",
+        json!({ "path": import_path_text, "names": [] }),
+    )
+    .expect_err("empty names IPC");
+    assert!(
+        empty
+            .as_str()
+            .unwrap_or_default()
+            .contains("Select at least one"),
+        "{empty}"
+    );
+    let unknown = invoke_ipc(
+        &webview,
+        "apply_opencode_mcp_import",
+        json!({ "path": import_path_text, "names": ["ghost"] }),
+    )
+    .expect_err("unknown name IPC");
+    assert!(
+        unknown
+            .as_str()
+            .unwrap_or_default()
+            .contains("not in this file"),
+        "{unknown}"
+    );
+    let non_importable = invoke_ipc(
+        &webview,
+        "apply_opencode_mcp_import",
+        json!({ "path": import_path_text, "names": ["bad_entry"] }),
+    )
+    .expect_err("non-importable IPC");
+    assert!(
+        non_importable
+            .as_str()
+            .unwrap_or_default()
+            .contains("can't be imported"),
+        "{non_importable}"
+    );
+    let missing = invoke_ipc(
+        &webview,
+        "preview_opencode_mcp_import",
+        json!({ "path": "/nonexistent/opencode.json" }),
+    )
+    .expect_err("missing path IPC");
+    assert!(
+        missing
+            .as_str()
+            .unwrap_or_default()
+            .contains("no longer exists"),
+        "{missing}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("config after rejections"),
+        global_before
+    );
+
+    // `apply_opencode_mcp_import` takes `{ path, names }` and resolves with
+    // `{ imported, replaced, overview }`; only selected servers change and the
+    // returned overview never contains env/header values.
+    let applied = invoke_ipc(
+        &webview,
+        "apply_opencode_mcp_import",
+        json!({
+            "path": import_path_text,
+            "names": ["demo", "legacy", "remote"]
+        }),
+    )
+    .expect("apply_opencode_mcp_import IPC ok");
+    assert_eq!(applied["imported"], json!(["demo", "legacy", "remote"]));
+    assert_eq!(applied["replaced"], json!(["demo"]));
+    let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
+        .expect("get_settings_overview after apply IPC ok");
+    let overview_rows = overview["mcp_servers"].as_array().expect("overview rows");
+    let overview_names: Vec<&str> = overview_rows
+        .iter()
+        .filter_map(|row| row["name"].as_str())
+        .collect();
+    assert_eq!(overview_names, vec!["demo", "legacy", "remote"]);
+    let demo_row = overview_rows
+        .iter()
+        .find(|row| row["name"] == "demo")
+        .expect("demo overview row");
+    assert_eq!(demo_row["transport"], "stdio");
+    assert_eq!(demo_row["command"], "npx");
+    assert_eq!(demo_row["args"], json!(["-y", "pkg"]));
+    assert_eq!(demo_row["env_keys"], json!(["IMPORT_ENV"]));
+    assert_eq!(demo_row["enabled"], false);
+    assert_eq!(demo_row["summary"], "npx -y pkg");
+    let remote_row = overview_rows
+        .iter()
+        .find(|row| row["name"] == "remote")
+        .expect("remote overview row");
+    assert_eq!(
+        remote_row["summary"], "http://127.0.0.1:9/mcp",
+        "overview summary hides the URL query token (T29)"
+    );
+    assert_eq!(
+        remote_row["url"], "http://127.0.0.1:9/mcp?token=ipc-url-secret",
+        "the edit form still receives the exact URL"
+    );
+    assert_eq!(remote_row["header_keys"], json!(["Authorization"]));
+    let applied_wire = applied.to_string();
+    for secret in [
+        "ipc-import-env-secret",
+        "ipc-header-secret",
+        "ipc-url-secret",
+        "ipc-oauth-secret",
+        "super-secret-env-value",
+    ] {
+        assert!(
+            !applied_wire.contains(secret),
+            "apply IPC leaked `{secret}`: {applied_wire}"
+        );
+    }
+    assert!(!applied_wire.contains("Bearer ") && !applied_wire.contains("token="));
+
+    let raw = read_global_config(&fixture.paths.global_config).expect("config after IPC apply");
+    let servers = mcp_servers_table(&raw).expect("servers after IPC apply");
+    let demo = servers
+        .get("demo")
+        .and_then(toml::Value::as_table)
+        .expect("demo entry");
+    assert_eq!(
+        demo.get("command").and_then(toml::Value::as_str),
+        Some("npx")
+    );
+    assert_eq!(
+        demo.get("cwd").and_then(toml::Value::as_str),
+        Some("/work/imported")
+    );
+    assert_eq!(
+        demo.get("enabled").and_then(toml::Value::as_bool),
+        Some(false)
+    );
+    assert!(
+        demo.get("env")
+            .and_then(toml::Value::as_table)
+            .and_then(|env| env.get("DEMO_SECRET"))
+            .is_none(),
+        "replaced demo entry drops its old env secret"
+    );
+    assert_eq!(
+        demo.get("env")
+            .and_then(toml::Value::as_table)
+            .and_then(|env| env.get("IMPORT_ENV"))
+            .and_then(toml::Value::as_str),
+        Some("ipc-import-env-secret"),
+        "imported secret is written server-side"
+    );
+    let legacy_entry = servers
+        .get("legacy")
+        .and_then(toml::Value::as_table)
+        .expect("legacy entry");
+    assert_eq!(
+        legacy_entry.get("cwd").and_then(toml::Value::as_str),
+        Some("/work/legacy")
+    );
+    assert_eq!(
+        legacy_entry.get("enabled").and_then(toml::Value::as_bool),
+        Some(false)
+    );
+    let remote_entry = servers
+        .get("remote")
+        .and_then(toml::Value::as_table)
+        .expect("remote entry");
+    assert_eq!(
+        remote_entry.get("url").and_then(toml::Value::as_str),
+        Some("http://127.0.0.1:9/mcp?token=ipc-url-secret"),
+        "the real URL is stored verbatim"
+    );
+    assert_eq!(
+        mcp_header(&raw, "remote", "Authorization").as_deref(),
+        Some("Bearer ipc-header-secret")
+    );
+    assert!(remote_entry.get("oauth").is_none());
+    assert!(remote_entry.get("timeout").is_none());
+    assert_eq!(
+        raw.get("future_key").and_then(toml::Value::as_str),
+        Some("keep-me")
+    );
+    assert!(
+        raw.get("permissions").is_some(),
+        "unrelated config survives"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).expect("project config"),
+        project_before,
+        "project config is never touched"
+    );
+
+    // A second preview reflects the newly existing servers and stays secret-free.
+    let preview_after = invoke_ipc(
+        &webview,
+        "preview_opencode_mcp_import",
+        json!({ "path": import_path_text }),
+    )
+    .expect("preview after IPC apply");
+    let after_rows = preview_after["servers"].as_array().expect("after rows");
+    for name in ["demo", "legacy", "remote"] {
+        let row = after_rows
+            .iter()
+            .find(|row| row["name"] == name)
+            .expect("after row");
+        assert_eq!(row["replaces_existing"], true, "`{name}` now exists");
+    }
 
     runtime.shutdown().await;
     provider.shutdown().await;

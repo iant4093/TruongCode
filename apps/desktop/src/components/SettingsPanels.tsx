@@ -5,15 +5,30 @@
 // language.
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Check, ChevronDown, Copy, Keyboard, Pencil, Plug, Plus, RefreshCw, Trash2, X } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  Copy,
+  FileJson,
+  Keyboard,
+  Pencil,
+  Plug,
+  Plus,
+  RefreshCw,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type {
+  McpImportPreview,
   McpServerInput,
   McpServerSetting,
   PermissionEffect,
   PermissionPatternRule,
   SettingsOverview,
 } from '../contract';
+import { pickOpencodeMcpFile, previewOpencodeMcpImport } from '../contract';
 import { copyToClipboard } from '../lib/clipboard';
+import { describeError } from '../lib/format';
 import {
   PERMISSION_ACTION_META,
   PERMISSION_EFFECT_META,
@@ -26,6 +41,7 @@ import {
   validatePermissionPattern,
 } from '../lib/settings';
 import type { ShellPhase } from './Sidebar';
+import { McpImportFailureModal, McpImportModal } from './McpImportModal';
 import { McpDeleteModal, McpServerModal } from './McpServerModal';
 import { ToggleSwitch } from './SettingsPages';
 import { Badge, SectionTitle, Spinner } from './ui';
@@ -463,6 +479,7 @@ export function McpPanel({
   onUpsertServer,
   onDeleteServer,
   onSetServerEnabled,
+  onApplyImport,
 }: {
   phase: ShellPhase;
   /** True while a turn is running; MCP changes are refused then. */
@@ -476,6 +493,8 @@ export function McpPanel({
   onUpsertServer: (input: McpServerInput) => Promise<string | null>;
   onDeleteServer: (name: string) => Promise<string | null>;
   onSetServerEnabled: (name: string, enabled: boolean) => Promise<string | null>;
+  /** Apply a reviewed OpenCode import selection; resolves with the host error or null. */
+  onApplyImport: (path: string, names: string[]) => Promise<string | null>;
 }) {
   const servers: McpServerSetting[] = overview?.mcp_servers ?? [];
   const [editing, setEditing] = useState<{ mode: 'add' } | { mode: 'edit'; name: string } | null>(
@@ -486,10 +505,23 @@ export function McpPanel({
   const [actionError, setActionError] = useState<string | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [importPreview, setImportPreview] = useState<McpImportPreview | null>(null);
+  const [importFailure, setImportFailure] = useState<{
+    fileLabel: string;
+    message: string;
+  } | null>(null);
+  const [importPicking, setImportPicking] = useState(false);
+  const importButtonRef = useRef<HTMLButtonElement>(null);
 
+  const importOpen = importPreview !== null || importFailure !== null;
   const mutationBlocked = busy || locked;
   const rowControlsDisabled =
-    mutationBlocked || pendingToggle !== null || editing !== null || deleting !== null;
+    mutationBlocked ||
+    pendingToggle !== null ||
+    editing !== null ||
+    deleting !== null ||
+    importPicking ||
+    importOpen;
   const editingRow =
     editing?.mode === 'edit'
       ? servers.find((server) => server.name === editing.name) ?? null
@@ -553,6 +585,50 @@ export function McpPanel({
     setDeleting(null);
   }
 
+  function closeImport() {
+    setImportPreview(null);
+    setImportFailure(null);
+    queueMicrotask(() => importButtonRef.current?.focus());
+  }
+
+  async function openImport() {
+    if (rowControlsDisabled) return;
+    setActionError(null);
+    setImportPicking(true);
+    let picked: string | null;
+    try {
+      picked = await pickOpencodeMcpFile();
+    } catch (reason) {
+      setImportPicking(false);
+      setImportFailure({
+        fileLabel: 'File picker',
+        message: `Could not open the file picker: ${describeError(reason)}`,
+      });
+      return;
+    }
+    if (picked === null) {
+      setImportPicking(false);
+      return;
+    }
+    const fileLabel = picked.split(/[\\/]/).filter(Boolean).pop() ?? picked;
+    try {
+      const preview = await previewOpencodeMcpImport(picked);
+      setImportPicking(false);
+      setImportPreview(preview);
+    } catch (reason) {
+      setImportPicking(false);
+      setImportFailure({ fileLabel, message: describeError(reason) });
+    }
+  }
+
+  async function applyImport(names: string[]): Promise<string | null> {
+    const target = importPreview;
+    if (target === null) return 'Choose an OpenCode config file to import.';
+    const message = await onApplyImport(target.path, names);
+    if (message === null) closeImport();
+    return message;
+  }
+
   return (
     <section aria-labelledby="settings-mcp-title">
       <SectionTitle>
@@ -586,16 +662,37 @@ export function McpPanel({
               </span>
               <span className="muted">· apply live</span>
             </div>
-            <button
-              type="button"
-              className="button button-primary mcp-add-server"
-              onClick={openAdd}
-              disabled={rowControlsDisabled}
-              title={busy ? 'Stop the running turn first' : 'Add an MCP server'}
-            >
-              <Plus size={14} aria-hidden="true" />
-              Add server
-            </button>
+            <div className="mcp-toolbar-actions">
+              <button
+                ref={importButtonRef}
+                type="button"
+                className="button mcp-import-server"
+                onClick={() => void openImport()}
+                disabled={rowControlsDisabled}
+                title={
+                  busy
+                    ? 'Stop the running turn first'
+                    : 'Import servers from an opencode.json or opencode.jsonc file'
+                }
+              >
+                {importPicking ? (
+                  <Spinner size={14} />
+                ) : (
+                  <FileJson size={14} aria-hidden="true" />
+                )}
+                {importPicking ? 'Opening…' : 'Import opencode.json…'}
+              </button>
+              <button
+                type="button"
+                className="button button-primary mcp-add-server"
+                onClick={openAdd}
+                disabled={rowControlsDisabled}
+                title={busy ? 'Stop the running turn first' : 'Add an MCP server'}
+              >
+                <Plus size={14} aria-hidden="true" />
+                Add server
+              </button>
+            </div>
           </div>
           {busy && (
             <p className="settings-busy-note" role="status">
@@ -634,6 +731,19 @@ export function McpPanel({
                   >
                     <Plus size={14} aria-hidden="true" />
                     Add server
+                  </button>
+                  <button
+                    type="button"
+                    className="button mcp-empty-add mcp-import-server"
+                    onClick={() => void openImport()}
+                    disabled={rowControlsDisabled}
+                  >
+                    {importPicking ? (
+                      <Spinner size={14} />
+                    ) : (
+                      <FileJson size={14} aria-hidden="true" />
+                    )}
+                    {importPicking ? 'Opening…' : 'Import opencode.json…'}
                   </button>
                 </div>
               </div>
@@ -750,6 +860,22 @@ export function McpPanel({
                 }
               }}
               onConfirm={() => void confirmDelete()}
+            />
+          )}
+          {importPreview !== null && (
+            <McpImportModal
+              key={importPreview.path}
+              preview={importPreview}
+              disabled={mutationBlocked}
+              onCancel={closeImport}
+              onImport={applyImport}
+            />
+          )}
+          {importFailure !== null && (
+            <McpImportFailureModal
+              fileLabel={importFailure.fileLabel}
+              message={importFailure.message}
+              onClose={closeImport}
             />
           )}
         </>

@@ -17,8 +17,8 @@ use tauri::State;
 
 use crate::app::AppRuntime;
 use crate::dto::{
-    ComposerMenu, HomeOverview, ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto,
-    SettingsOverview, UndoResult, WorkspaceSnapshot,
+    ComposerMenu, HomeOverview, McpImportApplyResult, McpImportPreview, ModelDto, ProjectDto,
+    SendPromptResult, SessionDetail, SessionDto, SettingsOverview, UndoResult, WorkspaceSnapshot,
 };
 use crate::session_search::SessionSearchHit;
 use crate::settings::McpServerInput;
@@ -172,6 +172,32 @@ pub async fn set_mcp_server_enabled(
     enabled: bool,
 ) -> Result<SettingsOverview, String> {
     state.inner().set_mcp_server_enabled(&name, enabled).await
+}
+
+/// Preview an explicit OpenCode `opencode.json`/`.jsonc` MCP import (T29):
+/// maps `mcp.servers` + legacy V1 entries to TruongCode configs and returns a
+/// secret-free review DTO (env/header key names only, sanitized remote URL).
+/// Read-only; only the explicitly chosen path is read.
+#[tauri::command]
+pub async fn preview_opencode_mcp_import(
+    state: State<'_, Arc<AppRuntime>>,
+    path: String,
+) -> Result<McpImportPreview, String> {
+    state.inner().preview_opencode_mcp_import(&path).await
+}
+
+/// Apply the reviewed selection from an OpenCode config file: re-reads and
+/// re-validates the file, replaces only the selected servers in the global
+/// config, reconnects MCP servers live (busy turns refused) and resolves with
+/// the imported/replaced names (callers refresh the overview separately).
+/// All-or-nothing: any invalid selection rejects with nothing written.
+#[tauri::command]
+pub async fn apply_opencode_mcp_import(
+    state: State<'_, Arc<AppRuntime>>,
+    path: String,
+    names: Vec<String>,
+) -> Result<McpImportApplyResult, String> {
+    state.inner().apply_opencode_mcp_import(&path, &names).await
 }
 
 /// Fork a session in the current workspace (optionally a specific session id);

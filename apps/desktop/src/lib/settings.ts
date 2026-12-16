@@ -5,6 +5,8 @@
 // Providers pages. Only real features are listed; no fake pages or shortcuts.
 
 import type {
+  McpImportPreview,
+  McpImportServerPreview,
   McpKeyValueInput,
   McpServerInput,
   McpServerSetting,
@@ -664,6 +666,85 @@ export function mcpServerInputFromForm(form: McpServerFormState): McpServerInput
     removeHeaderKeys: stdio ? [] : [...form.removedHeaderKeys],
     enabled: form.enabled,
   };
+}
+
+// ---------------------------------------------------------------------------
+// OpenCode MCP import helpers (T29)
+// ---------------------------------------------------------------------------
+
+/** Human kind label for one review row. */
+export function mcpImportKindLabel(kind: McpImportServerPreview['kind']): string {
+  return kind === 'remote' ? 'Remote' : 'Local';
+}
+
+/**
+ * Count label for the secret-free config summary of one review row: `N env`
+ * for local servers, `N header(s)` for remote servers, or `null` when no
+ * env/header keys are configured. Only key counts ever reach the frontend.
+ */
+export function mcpImportKeyCountLabel(server: McpImportServerPreview): string | null {
+  if (server.kind === 'local') {
+    const count = server.env_keys.length;
+    return count > 0 ? `${count} env` : null;
+  }
+  const count = server.header_keys.length;
+  return count > 0 ? `${count} ${count === 1 ? 'header' : 'headers'}` : null;
+}
+
+/** Names selected by default in the review: every importable server. */
+export function mcpImportInitialSelection(preview: McpImportPreview): string[] {
+  return preview.servers.filter((server) => server.importable).map((server) => server.name);
+}
+
+/** Toggle one importable server in the selection; non-importable names are ignored. */
+export function mcpImportToggleSelection(
+  selected: readonly string[],
+  name: string,
+  preview: McpImportPreview,
+): string[] {
+  const server = preview.servers.find((entry) => entry.name === name);
+  if (!server || !server.importable) return [...selected];
+  return selected.includes(name)
+    ? selected.filter((entry) => entry !== name)
+    : [...selected, name];
+}
+
+/** Selected names in preview order (never includes non-importable or unknown names). */
+export function mcpImportOrderedSelection(
+  selected: readonly string[],
+  preview: McpImportPreview,
+): string[] {
+  const chosen = new Set(selected);
+  return preview.servers
+    .filter((server) => server.importable && chosen.has(server.name))
+    .map((server) => server.name);
+}
+
+/** Confirm-button label: `Import N servers` / `Import 1 server` / `Import`. */
+export function mcpImportConfirmLabel(count: number): string {
+  if (count <= 0) return 'Import';
+  return `Import ${count} ${count === 1 ? 'server' : 'servers'}`;
+}
+
+/** Review count summary: `3 servers found` / `1 of 2 servers can be imported`. */
+export function mcpImportCountLabel(preview: McpImportPreview): string {
+  const total = preview.servers.length;
+  const importable = preview.servers.filter((server) => server.importable).length;
+  if (total === 0) return 'No servers';
+  if (importable === 0) return `0 of ${total} ${total === 1 ? 'server' : 'servers'} can be imported`;
+  if (importable === total) return `${total} ${total === 1 ? 'server' : 'servers'} found`;
+  return `${importable} of ${total} servers can be imported`;
+}
+
+/** How many currently selected servers would replace an existing global server. */
+export function mcpImportReplacementCount(
+  selected: readonly string[],
+  preview: McpImportPreview,
+): number {
+  const chosen = new Set(selected);
+  return preview.servers.filter(
+    (server) => server.importable && chosen.has(server.name) && server.replaces_existing,
+  ).length;
 }
 
 export interface ShortcutRow {
