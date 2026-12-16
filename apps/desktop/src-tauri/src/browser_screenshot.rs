@@ -1,11 +1,14 @@
-//! T80 — pure planning and validation for the `browser_screenshot` modes.
+//! T80/T106 — pure planning and validation for the `browser_screenshot` modes.
 //!
 //! `browser_screenshot` keeps its T75 viewport capture as the default and adds
 //! three explicitly selected modes:
 //!
 //! * **full page** (`full_page: true`) — the whole scrollable document,
 //!   captured by temporarily resizing the tab's native webview to the measured
-//!   content height (bounded) and taking one native snapshot;
+//!   content height (bounded) and taking one native snapshot. T106: pages
+//!   taller than 6000 CSS px are captured as overlapping tiles (one resized
+//!   webview per tile, scrolled to the tile's document offset) and stitched at
+//!   pixel boundaries; short pages keep the T80 single-snapshot path;
 //! * **element** (`selector` CSS selector or `ref` = `@eN` from
 //!   `browser_snapshot`) — the element is scrolled into view and its exact
 //!   bounding box is captured with `WKSnapshotConfiguration.rect`;
@@ -14,16 +17,21 @@
 //!
 //! Modes are mutually exclusive and every argument-shape / numeric check runs
 //! **before** the browser permission prompt and before any page script. This
-//! module is pure (no Tauri, no page, no snapshot) so the geometry, caps and
-//! error copy are unit-testable; `browser_tools.rs` supplies the page scripts
-//! and the native capture calls live in `browser.rs` / `browser_snapshot.rs`.
+//! module is pure (no Tauri, no page, no snapshot) so the geometry, caps, tile
+//! spans, stitch pixel rows and error copy are unit-testable;
+//! `browser_tools.rs` supplies the page scripts and the native capture calls
+//! live in `browser.rs` / `browser_snapshot.rs`.
 //!
 //! Caps (deliberately small and explicit — a screenshot is an LLM-bound
 //! tool-result image capped at 4 MiB by `opencode_core::image`):
 //!
-//! * full-page content height: [`MAX_FULL_PAGE_HEIGHT_CSS`] CSS pixels;
-//! * estimated output raster: [`MAX_SCREENSHOT_PIXELS`] pixels (width after
-//!   the 1024 pt snapshot-width cap × device pixel ratio × height);
+//! * full-page content height: [`MAX_FULL_PAGE_HEIGHT_CSS`] CSS pixels (T106:
+//!   20,000; T80 was 6000) — taller pages get the exact clean "too tall" error;
+//! * full-page estimated output raster: [`MAX_FULL_PAGE_PIXELS`] pixels (T106:
+//!   40 MP; T80 was 12 MP), estimated as snapshot width after the 1024 pt cap ×
+//!   DPR (clamped 1–2) × height;
+//! * element/region estimated output raster: [`MAX_SCREENSHOT_PIXELS`] pixels
+//!   (unchanged 12 MP);
 //! * element captures must fit inside the current viewport (a clean error
 //!   suggests `region` / `full_page` for larger elements);
 //! * region coordinates must lie inside the viewport in CSS pixels.
@@ -32,9 +40,33 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// Maximum document `scrollHeight` (CSS pixels) for `full_page: true`.
-pub const MAX_FULL_PAGE_HEIGHT_CSS: f64 = 6000.0;
-/// Maximum estimated output raster area (pixels) for any screenshot mode.
+///
+/// T106 raised this from T80's 6000 to 20,000; content above this returns
+/// [`FULL_PAGE_TOO_TALL_ERROR`].
+pub const MAX_FULL_PAGE_HEIGHT_CSS: f64 = 20_000.0;
+/// Maximum estimated output raster area (pixels) for element/region clips.
 pub const MAX_SCREENSHOT_PIXELS: u64 = 12_000_000;
+/// Maximum estimated output raster area (pixels) for a full-page capture.
+///
+/// T106: long pages are tiled, so the whole stitched image may use up to
+/// 40 megapixels (the 12 MP clip cap above is unchanged for element/region).
+pub const MAX_FULL_PAGE_PIXELS: u64 = 40_000_000;
+/// Pages at or below this CSS height keep T80's single-snapshot full-page
+/// capture (pixel-identical behaviour for short pages).
+pub const FULL_PAGE_SINGLE_SHOT_MAX_HEIGHT_CSS: f64 = 6_000.0;
+/// CSS height of one tiled capture viewport. A full tile also captures
+/// [`FULL_PAGE_TILE_OVERLAP_CSS`] extra CSS rows below it so the stitched
+/// pixel boundaries always have spare rows to crop from.
+pub const FULL_PAGE_TILE_HEIGHT_CSS: f64 = 3_000.0;
+/// CSS overlap captured at the bottom of each non-final tile and cropped away
+/// when stitching (the next tile's first row is the seam).
+pub const FULL_PAGE_TILE_OVERLAP_CSS: f64 = 2.0;
+/// If the final tile would be shorter than this, it is shifted up to capture a
+/// full [`FULL_PAGE_TILE_HEIGHT_CSS`] viewport instead of a tiny one.
+pub const FULL_PAGE_MIN_LAST_TILE_CSS: f64 = 1_000.0;
+/// Hard cap on the number of tiles in one full-page capture (defense in depth;
+/// 20,000 CSS px at 3000 px per tile needs at most 8).
+pub const MAX_FULL_PAGE_TILES: usize = 12;
 /// Maximum length of a `selector` / `ref` argument.
 pub const MAX_SELECTOR_CHARS: usize = 512;
 /// Largest accepted region edge (CSS pixels), a sanity bound before the
@@ -42,17 +74,25 @@ pub const MAX_SELECTOR_CHARS: usize = 512;
 pub const MAX_REGION_EDGE_CSS: f64 = 100_000.0;
 /// Snapshot width cap in points (matches `browser_snapshot::MAX_SNAPSHOT_WIDTH_POINTS`).
 pub const MAX_SNAPSHOT_WIDTH_POINTS: f64 = 1024.0;
-/// Native full-page view height cap in points: 6000 CSS px at 100% zoom.
-pub const MAX_FULL_PAGE_HEIGHT_POINTS: f64 = 12_000.0;
+/// Native full-page view height cap in points: 20,000 CSS px at the largest
+/// accepted zoom scale (8 view points per CSS px). Defense in depth for the
+/// native resize; the planner enforces the CSS-pixel and raster caps first.
+pub const MAX_FULL_PAGE_HEIGHT_POINTS: f64 = MAX_FULL_PAGE_HEIGHT_CSS * 8.0;
 
 /// Exact clean error for a full page taller than [`MAX_FULL_PAGE_HEIGHT_CSS`].
 pub const FULL_PAGE_TOO_TALL_ERROR: &str =
-    "Page is too tall for a full-page screenshot (max 6000 px); capture a region or element instead.";
+    "Page is too tall for a full-page screenshot (max 20000 px); capture a region or element instead.";
 
 /// Clean error for a full page whose estimated raster exceeds
-/// [`MAX_SCREENSHOT_PIXELS`].
+/// [`MAX_FULL_PAGE_PIXELS`].
 pub const FULL_PAGE_TOO_LARGE_ERROR: &str =
-    "Page is too large for a full-page screenshot (over 12 megapixels at this width); capture a region or element instead.";
+    "Page is too large for a full-page screenshot (over 40 megapixels at this width); capture a region or element instead.";
+
+/// Clean error when the browser hands the stitcher tiles that do not line up
+/// (empty, mismatched widths/heights, a short tile or a gap between spans).
+/// The page may have changed layout mid-capture; the view is still restored.
+pub const TILE_STITCH_ERROR: &str =
+    "The browser returned screenshot tiles that could not be stitched into a full-page screenshot; the page may have changed while capturing. Try again or capture a region or element instead.";
 
 /// Clean error for a region/element whose estimated raster exceeds
 /// [`MAX_SCREENSHOT_PIXELS`].
@@ -279,21 +319,264 @@ pub struct ClipPlan {
     pub estimated_pixels: (u32, u32),
 }
 
-/// Plan for a full-page capture (temporarily resized webview snapshot).
+/// T106 — one tile's CSS-document geometry. `top_css` is where the temporary
+/// webview is scrolled to (and therefore which document row becomes row 0 of
+/// the tile image); `view_height_css` is the CSS height the native view is
+/// resized to for the snapshot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TileSpan {
+    pub top_css: f64,
+    pub view_height_css: f64,
+}
+
+/// T106 — native request for a tiled full-page capture: the planned tile spans
+/// plus the view-point width, vertical CSS→view-point scale, optional snapshot
+/// width cap and the original page scroll offset to restore afterwards.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TiledFullPageRequest {
+    pub tiles: Vec<TileSpan>,
+    pub width_points: f64,
+    pub view_scale_y: f64,
+    pub snapshot_width_points: Option<f64>,
+    pub restore_scroll: (f64, f64),
+}
+
+/// Plan for a full-page capture: either T80's one resized snapshot (short
+/// pages) or T106's overlapping tiles that are cropped and stitched (longer
+/// pages).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FullPagePlan {
     /// Webview width kept as-is (view points).
     pub width_points: f64,
-    /// Temporary webview height = content height converted to view points.
+    /// Single-snapshot path: temporary webview height = content height in view
+    /// points. Tiled path: viewport height of a full tile (`tile_height +
+    /// overlap` CSS px converted to view points).
     pub height_points: f64,
     /// `snapshotWidth` when the view is wider than the 1024 pt cap.
     pub snapshot_width_points: Option<f64>,
-    /// Estimated output raster in device pixels.
+    /// Estimated output raster in device pixels (whole stitched image).
     pub estimated_pixels: (u32, u32),
     /// `scrollHeight` reported by the page (CSS pixels).
     pub content_height_css: f64,
     /// Viewport width reported by the page (CSS pixels).
     pub viewport_width_css: f64,
+    /// T106: view points per CSS pixel vertically (`bounds_h / vh`) — converts
+    /// each tile's `view_height_css` to the temporary native view height.
+    pub view_scale_y: f64,
+    /// T106: `false` = T80 single snapshot; `true` = capture [`Self::tiles`]
+    /// and stitch them natively.
+    pub tiled: bool,
+    /// T106: ordered tile spans in CSS document coordinates. Empty on the
+    /// single-snapshot path.
+    pub tiles: Vec<TileSpan>,
+}
+
+/// T106 — pure tile layout: split `content_height_css` into capture viewports.
+///
+/// * Tiles start at `0`, `tile_height`, `2·tile_height`, …; every non-final
+///   tile captures `tile_height + overlap` CSS px so the stitcher always has
+///   spare rows below the seam. The next tile's first row is the seam (the
+///   overlap is cropped away).
+/// * The final tile covers exactly the remainder (to the bottom of the
+///   document) unless that remainder is tiny (`< min_last_tile`), in which
+///   case the final tile is shifted up to capture a full `tile_height` and
+///   overlaps the previous tile by more than `overlap` (the stitcher crops on
+///   the CSS positions, so a larger overlap is harmless).
+/// * The document height is rounded up to a whole CSS pixel so every scroll
+///   offset handed to `window.scrollTo` is an integer.
+pub fn plan_full_page_tiles(
+    content_height_css: f64,
+    tile_height_css: f64,
+    overlap_css: f64,
+    min_last_tile_css: f64,
+) -> Vec<TileSpan> {
+    if !content_height_css.is_finite() || content_height_css <= 0.0 {
+        return Vec::new();
+    }
+    let tile = if tile_height_css.is_finite() && tile_height_css > 0.0 {
+        tile_height_css
+    } else {
+        content_height_css
+    };
+    let overlap = if overlap_css.is_finite() {
+        overlap_css.clamp(0.0, tile)
+    } else {
+        0.0
+    };
+    let min_last = if min_last_tile_css.is_finite() {
+        min_last_tile_css.clamp(0.0, tile)
+    } else {
+        0.0
+    };
+    let total = content_height_css.ceil();
+    let mut spans: Vec<TileSpan> = Vec::new();
+    let mut top = 0.0;
+    while top < total {
+        let remaining = total - top;
+        let view_height_css = remaining.min(tile + overlap);
+        spans.push(TileSpan {
+            top_css: top,
+            view_height_css,
+        });
+        if remaining <= tile + overlap {
+            break;
+        }
+        top += tile;
+    }
+    // Avoid a tiny final snapshot: shift the last tile back so it captures a
+    // full tile_height window. The previous tile already captured `overlap`
+    // past its own bottom, and here the overlap grows to `last_view` CSS px,
+    // so the previous tile still covers the shifted seam.
+    if spans.len() >= 2 {
+        let last_index = spans.len() - 1;
+        let last_view = spans[last_index].view_height_css;
+        if last_view < min_last && total > tile {
+            let shifted_top = total - tile;
+            let previous_top = spans[last_index - 1].top_css;
+            if shifted_top > previous_top + overlap {
+                spans[last_index] = TileSpan {
+                    top_css: shifted_top,
+                    view_height_css: tile,
+                };
+            }
+        }
+    }
+    spans
+}
+
+/// T106 — one tile's source rows and where they land in the stitched canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileCopy {
+    /// Index into the tile list / pixel-size list.
+    pub tile: usize,
+    /// First source pixel row copied from that tile (0 today; explicit so the
+    /// copy loop cannot silently drift from the seam maths).
+    pub source_row: u32,
+    /// First output pixel row.
+    pub output_row: u32,
+    /// Number of rows copied.
+    pub rows: u32,
+}
+
+/// T106 — stitched canvas size + per-tile copy instructions produced by
+/// [`plan_stitch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StitchPlan {
+    pub width_px: u32,
+    pub height_px: u32,
+    pub copies: Vec<TileCopy>,
+}
+
+fn stitch_error() -> String {
+    TILE_STITCH_ERROR.to_owned()
+}
+
+/// T106 — pure stitch geometry. Given the CSS spans from the planner and the
+/// **actual** pixel dimensions WebKit returned for each tile, compute the
+/// stitched canvas size and which source rows of each tile land where.
+///
+/// The scale is derived from the first (full) tile: `h0 / view_height_css` px
+/// per CSS px. The native caller feeds the **measured** CSS view height of
+/// each tile (sub-pixel `visualViewport.height`, or `innerHeight`) rather than
+/// the planned height, because browser zoom can round the rendered viewport
+/// (planned 3002 CSS px may render as 3004). Full tiles must all have the same
+/// CSS height and actual pixel height (otherwise the page reflowed mid-capture
+/// and the image would not line up). Tile `i` starts at output row
+/// `round(top_css · scale)`; its rows are copied until the next tile's start
+/// (or the image bottom for the final tile). Because every non-final tile
+/// captured `overlap` extra CSS rows and the seam is rounded in the same pixel
+/// space, the result has no gaps and no duplicated rows.
+pub fn plan_stitch(tiles: &[TileSpan], pixels: &[(u32, u32)]) -> Result<StitchPlan, String> {
+    if tiles.is_empty() || tiles.len() != pixels.len() {
+        return Err(stitch_error());
+    }
+    let width = pixels[0].0;
+    if width == 0 || pixels[0].1 == 0 {
+        return Err(stitch_error());
+    }
+    for (tile_width, tile_height) in pixels {
+        if *tile_width != width || *tile_height == 0 {
+            return Err(stitch_error());
+        }
+    }
+    let first = tiles[0];
+    if first.top_css != 0.0 || !first.view_height_css.is_finite() || first.view_height_css <= 0.0 {
+        return Err(stitch_error());
+    }
+    let scale = f64::from(pixels[0].1) / first.view_height_css;
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(stitch_error());
+    }
+    // Every non-final tile is a full capture: same CSS view height and same
+    // actual pixel height as the first tile, so one pixel scale applies to
+    // the whole canvas.
+    for index in 1..tiles.len().saturating_sub(1) {
+        let span = tiles[index];
+        if (span.view_height_css - first.view_height_css).abs() > 1e-6
+            || pixels[index].1 != pixels[0].1
+        {
+            return Err(stitch_error());
+        }
+    }
+    // Spans must be ordered and each tile must cover up to the next seam.
+    for index in 1..tiles.len() {
+        let previous = tiles[index - 1];
+        let current = tiles[index];
+        if current.top_css <= previous.top_css
+            || current.view_height_css <= 0.0
+            || previous.top_css + previous.view_height_css + 1e-6 < current.top_css
+        {
+            return Err(stitch_error());
+        }
+    }
+    let mut starts: Vec<u32> = Vec::with_capacity(tiles.len());
+    for span in tiles {
+        let start = if starts.is_empty() {
+            0
+        } else {
+            let raw = span.top_css * scale;
+            if !raw.is_finite() || raw < 0.0 || raw > f64::from(u32::MAX) {
+                return Err(stitch_error());
+            }
+            raw.round() as u32
+        };
+        if let Some(previous) = starts.last() {
+            if start <= *previous {
+                return Err(stitch_error());
+            }
+        }
+        starts.push(start);
+    }
+    let last = tiles.len() - 1;
+    let height = starts[last]
+        .checked_add(pixels[last].1)
+        .ok_or_else(stitch_error)?;
+    let mut copies: Vec<TileCopy> = Vec::with_capacity(tiles.len());
+    for (index, start) in starts.iter().enumerate() {
+        let rows = if index == last {
+            pixels[last].1
+        } else {
+            let next = starts[index + 1];
+            let rows = next.checked_sub(*start).ok_or_else(stitch_error)?;
+            if rows == 0 || rows > pixels[index].1 {
+                // The tile is shorter than the seam needs: its captured rows
+                // cannot fill the canvas up to the next tile without a gap.
+                return Err(stitch_error());
+            }
+            rows
+        };
+        copies.push(TileCopy {
+            tile: index,
+            source_row: 0,
+            output_row: *start,
+            rows,
+        });
+    }
+    Ok(StitchPlan {
+        width_px: width,
+        height_px: height,
+        copies,
+    })
 }
 
 /// View points per CSS pixel on each axis. At 100% browser zoom this is 1.0;
@@ -377,8 +660,48 @@ pub fn format_css(value: f64) -> String {
     }
 }
 
+/// T80/T106 — the mode-specific explanation appended to the
+/// `browser_screenshot` tool output for `full_page: true`.
+///
+/// Pages captured as one snapshot keep T80's exact wording; tiled captures
+/// name the tile count, tile height and overlap so the model (and a human
+/// reading the transcript) knows the image was stitched and that fixed/sticky
+/// elements may repeat at tile tops.
+pub fn full_page_detail(plan: &FullPagePlan, metrics: &ViewMetrics) -> String {
+    if plan.tiled {
+        format!(
+            "Full-page capture of the {}×{} CSS px page (viewport {}×{} CSS px) in {} stitched tiles of up to {} CSS px with a {} CSS px overlap cropped at the tile seams; each tile was scrolled into view and settled before its native snapshot. The capture includes offscreen content; fixed/sticky elements may repeat at each tile top and viewport-height units use the tile height. Original view bounds and scroll position restored (native WKWebView snapshot, PNG).",
+            format_css(plan.viewport_width_css),
+            format_css(plan.content_height_css),
+            format_css(metrics.vw),
+            format_css(metrics.vh),
+            plan.tiles.len(),
+            format_css(FULL_PAGE_TILE_HEIGHT_CSS),
+            format_css(FULL_PAGE_TILE_OVERLAP_CSS),
+        )
+    } else {
+        format!(
+            "Full-page capture of the {}×{} CSS px page (viewport {}×{} CSS px) via a temporarily resized native view; the capture includes offscreen content, fixed/sticky elements render once at the top and viewport-height units use the capture height. Original view bounds and scroll position restored (native WKWebView snapshot, PNG).",
+            format_css(plan.viewport_width_css),
+            format_css(plan.content_height_css),
+            format_css(metrics.vw),
+            format_css(metrics.vh)
+        )
+    }
+}
+
 /// Plan a full-page capture: keep the viewport width, temporarily resize the
-/// webview to the document height, one native snapshot.
+/// webview and take native snapshots.
+///
+/// * `content_height ≤ FULL_PAGE_SINGLE_SHOT_MAX_HEIGHT_CSS` (6000 px): the
+///   unchanged T80 single-snapshot plan (`tiled: false`, `tiles` empty).
+/// * taller: a T106 tiled plan (`tiled: true`, `tiles` non-empty) where each
+///   tile is a temporary webview of `tile_height + overlap` CSS px scrolled to
+///   its document offset and the native stitcher crops/joins them.
+///
+/// Both paths are bounded by the 20,000 CSS px height cap and the 40 MP
+/// full-page raster cap; element/region clips keep the 12 MP
+/// [`MAX_SCREENSHOT_PIXELS`] cap.
 pub fn plan_full_page(
     metrics: &ViewMetrics,
     bounds_width: f64,
@@ -394,23 +717,49 @@ pub fn plan_full_page(
     if content_height > MAX_FULL_PAGE_HEIGHT_CSS + 0.5 {
         return Err(FULL_PAGE_TOO_TALL_ERROR.to_owned());
     }
-    let height_points = content_height * sy;
-    if !height_points.is_finite()
-        || height_points <= 0.0
-        || height_points > MAX_FULL_PAGE_HEIGHT_POINTS
-    {
+    let snapshot_width_points = clip_snapshot_width(bounds_width);
+    // Estimate the whole stitched image (independent of how it is captured).
+    let total_height_points = content_height * sy;
+    if !total_height_points.is_finite() || total_height_points <= 0.0 {
         return Err(FULL_PAGE_TOO_TALL_ERROR.to_owned());
     }
-    let snapshot_width_points = clip_snapshot_width(bounds_width);
     let estimated_pixels = estimate_pixels(
         bounds_width,
-        height_points,
+        total_height_points,
         snapshot_width_points,
         metrics.dpr,
     );
-    if raster_area(estimated_pixels) > MAX_SCREENSHOT_PIXELS {
+    if raster_area(estimated_pixels) > MAX_FULL_PAGE_PIXELS {
         return Err(FULL_PAGE_TOO_LARGE_ERROR.to_owned());
     }
+    let tiled = content_height > FULL_PAGE_SINGLE_SHOT_MAX_HEIGHT_CSS + 0.5;
+    let (height_points, tiles) = if tiled {
+        let tiles = plan_full_page_tiles(
+            content_height,
+            FULL_PAGE_TILE_HEIGHT_CSS,
+            FULL_PAGE_TILE_OVERLAP_CSS,
+            FULL_PAGE_MIN_LAST_TILE_CSS,
+        );
+        if tiles.is_empty() || tiles.len() > MAX_FULL_PAGE_TILES {
+            return Err(FULL_PAGE_TOO_TALL_ERROR.to_owned());
+        }
+        let tile_height = (FULL_PAGE_TILE_HEIGHT_CSS + FULL_PAGE_TILE_OVERLAP_CSS) * sy;
+        if !tile_height.is_finite()
+            || tile_height <= 0.0
+            || tile_height > MAX_FULL_PAGE_HEIGHT_POINTS
+        {
+            return Err(FULL_PAGE_TOO_TALL_ERROR.to_owned());
+        }
+        (tile_height, tiles)
+    } else {
+        if !total_height_points.is_finite()
+            || total_height_points <= 0.0
+            || total_height_points > MAX_FULL_PAGE_HEIGHT_POINTS
+        {
+            return Err(FULL_PAGE_TOO_TALL_ERROR.to_owned());
+        }
+        (total_height_points, Vec::new())
+    };
     Ok(FullPagePlan {
         width_points: bounds_width,
         height_points,
@@ -418,6 +767,9 @@ pub fn plan_full_page(
         estimated_pixels,
         content_height_css: content_height,
         viewport_width_css: metrics.vw,
+        view_scale_y: sy,
+        tiled,
+        tiles,
     })
 }
 
@@ -779,7 +1131,10 @@ mod tests {
         assert_eq!(plan.snapshot_width_points, None);
         assert_eq!(plan.estimated_pixels, (1038, 5200));
         assert_eq!(plan.content_height_css, 2600.0);
-        assert!(raster_area(plan.estimated_pixels) <= MAX_SCREENSHOT_PIXELS);
+        assert!(!plan.tiled, "short pages keep the T80 single snapshot");
+        assert!(plan.tiles.is_empty());
+        assert_eq!(plan.view_scale_y, 1.0);
+        assert!(raster_area(plan.estimated_pixels) <= MAX_FULL_PAGE_PIXELS);
     }
 
     #[test]
@@ -792,27 +1147,130 @@ mod tests {
         assert_eq!(plan.snapshot_width_points, Some(1024.0));
         // 1024pt snapshot × DPR 2 = 2048 px wide; height scales by 1024/1280.
         assert_eq!(plan.estimated_pixels, (2048, 4000));
+        assert!(!plan.tiled);
+        assert!(plan.tiles.is_empty());
     }
 
     #[test]
-    fn full_page_height_cap_uses_the_exact_clean_error() {
-        let m = metrics(519.0, 588.0, 519.0, 6001.0);
+    fn full_page_height_cap_is_20000_and_uses_the_exact_clean_error() {
+        let m = metrics(519.0, 588.0, 519.0, 20_001.0);
         let error = plan_full_page(&m, 519.0, 588.0).expect_err("too tall");
         assert_eq!(error, FULL_PAGE_TOO_TALL_ERROR);
         assert_eq!(
             error,
-            "Page is too tall for a full-page screenshot (max 6000 px); capture a region or element instead."
+            "Page is too tall for a full-page screenshot (max 20000 px); capture a region or element instead."
         );
-        // Exactly 6000 CSS px at this small width is allowed (area 1038×12000 ≈
-        // 12.46M > 12M) → the raster cap catches it with the area message.
-        let m = metrics(519.0, 588.0, 519.0, 6000.0);
+        // 519 CSS px wide at DPR 2: 20,000 CSS px = 1038×40,000 ≈ 41.52 MP >
+        // 40 MP, so the raster cap (not the height cap) rejects exactly 20,000.
+        let m = metrics(519.0, 588.0, 519.0, 20_000.0);
         let error = plan_full_page(&m, 519.0, 588.0).expect_err("area cap");
         assert_eq!(error, FULL_PAGE_TOO_LARGE_ERROR);
-        // A 500-CSS-px-wide viewport at 6000 px stays under the 12 MP cap.
-        let narrow = metrics(500.0, 588.0, 500.0, 6000.0);
-        let plan = plan_full_page(&narrow, 500.0, 588.0).expect("6000 fits narrow");
+        assert_eq!(
+            error,
+            "Page is too large for a full-page screenshot (over 40 megapixels at this width); capture a region or element instead."
+        );
+        // A 500-CSS-px-wide viewport at 20,000 px is exactly 40 MP and fits:
+        // 1000×40,000 px, stitched from 7 tiles.
+        let narrow = metrics(500.0, 588.0, 500.0, 20_000.0);
+        let plan = plan_full_page(&narrow, 500.0, 588.0).expect("20000 fits narrow");
+        assert_eq!(plan.estimated_pixels, (1000, 40_000));
+        assert!(plan.tiled);
+        assert_eq!(plan.tiles.len(), 7);
+        assert_eq!(
+            plan.tiles[0],
+            TileSpan {
+                top_css: 0.0,
+                view_height_css: 3002.0
+            }
+        );
+        assert_eq!(
+            plan.tiles[6],
+            TileSpan {
+                top_css: 18_000.0,
+                view_height_css: 2000.0
+            }
+        );
+        assert_eq!(
+            plan.height_points, 3002.0,
+            "full tile view height in points"
+        );
+        assert_eq!(raster_area(plan.estimated_pixels), MAX_FULL_PAGE_PIXELS);
+        // 20,001 px is rejected by height before any tile planning.
+        let m = metrics(500.0, 588.0, 500.0, 20_001.0);
+        assert_eq!(
+            plan_full_page(&m, 500.0, 588.0).expect_err("too tall"),
+            FULL_PAGE_TOO_TALL_ERROR
+        );
+    }
+
+    #[test]
+    fn full_page_tiling_starts_above_6000_css_and_keeps_short_pages_single_shot() {
+        // Exactly 6000 CSS px at 519 wide is ~12.46 MP: T80 rejected it at the
+        // 12 MP cap, T106's 40 MP full-page cap allows it as one snapshot.
+        let m = metrics(519.0, 588.0, 519.0, 6000.0);
+        let plan = plan_full_page(&m, 519.0, 588.0).expect("6000 single shot");
+        assert!(!plan.tiled);
         assert_eq!(plan.height_points, 6000.0);
-        assert_eq!(plan.estimated_pixels, (1000, 12000));
+        assert_eq!(plan.estimated_pixels, (1038, 12_000));
+        assert!(plan.tiles.is_empty());
+        // 6001 CSS px crosses into tiled capture: 0..3002, 3000..6001.
+        let m = metrics(519.0, 588.0, 519.0, 6001.0);
+        let plan = plan_full_page(&m, 519.0, 588.0).expect("6001 tiled");
+        assert!(plan.tiled);
+        assert_eq!(
+            plan.tiles,
+            vec![
+                TileSpan {
+                    top_css: 0.0,
+                    view_height_css: 3002.0
+                },
+                TileSpan {
+                    top_css: 3000.0,
+                    view_height_css: 3001.0
+                },
+            ]
+        );
+        assert_eq!(plan.height_points, 3002.0);
+        assert_eq!(plan.estimated_pixels, (1038, 12_002));
+        assert_eq!(plan.view_scale_y, 1.0);
+        assert_eq!(plan.content_height_css, 6001.0);
+        assert_eq!(plan.viewport_width_css, 519.0);
+    }
+
+    #[test]
+    fn full_page_tiled_plan_respects_zoom_and_the_1024pt_snapshot_cap() {
+        // 125% browser zoom: 500×600 logical points show 400×480 CSS px.
+        let m = metrics(400.0, 480.0, 400.0, 12_000.0);
+        let plan = plan_full_page(&m, 500.0, 600.0).expect("zoomed tiled plan");
+        assert!(plan.tiled);
+        assert_eq!(plan.view_scale_y, 1.25);
+        assert_eq!(plan.width_points, 500.0);
+        assert_eq!(plan.height_points, 3002.0 * 1.25);
+        assert_eq!(plan.estimated_pixels, (1000, 30_000));
+        // 1280 logical points at 125% zoom (1024 CSS px): the 1024 pt snapshot
+        // width cap scales the output; 9000 CSS px is 2048×18,000 ≈ 36.9 MP.
+        let m = metrics(1024.0, 600.0, 1024.0, 9000.0);
+        let plan = plan_full_page(&m, 1280.0, 750.0).expect("wide tiled plan");
+        assert!(plan.tiled);
+        assert_eq!(plan.snapshot_width_points, Some(1024.0));
+        assert_eq!(plan.view_scale_y, 1.25);
+        assert_eq!(plan.height_points, 3002.0 * 1.25);
+        assert_eq!(plan.estimated_pixels, (2048, 18_000));
+        assert_eq!(plan.tiles.len(), 3);
+        assert_eq!(
+            plan.tiles[2],
+            TileSpan {
+                top_css: 6000.0,
+                view_height_css: 3000.0
+            }
+        );
+        // At 12,000 CSS px the same wide viewport would be 2048×24,000 =
+        // 49.15 MP > 40 MP → clean raster error.
+        let m = metrics(1024.0, 600.0, 1024.0, 12_000.0);
+        assert_eq!(
+            plan_full_page(&m, 1280.0, 750.0).expect_err("too many megapixels"),
+            FULL_PAGE_TOO_LARGE_ERROR
+        );
     }
 
     #[test]
@@ -822,6 +1280,523 @@ mod tests {
         assert!(error.contains("not been laid out yet"), "{error}");
         let error = plan_full_page(&m, 519.0, 1.0).expect_err("unlaid height");
         assert!(error.contains("not been laid out yet"), "{error}");
+    }
+
+    #[test]
+    fn full_page_detail_keeps_short_copy_and_names_tiles_for_long_pages() {
+        let m = metrics(519.0, 588.0, 519.0, 2600.0);
+        let plan = plan_full_page(&m, 519.0, 588.0).expect("short plan");
+        let short = full_page_detail(&plan, &m);
+        assert!(
+            short.starts_with(
+                "Full-page capture of the 519×2600 CSS px page (viewport 519×588 CSS px) via a temporarily resized native view;"
+            ),
+            "{short}"
+        );
+        assert!(short.contains("fixed/sticky elements render once at the top"));
+        assert!(!short.contains("stitched tiles"));
+        let m = metrics(519.0, 588.0, 519.0, 12_000.0);
+        let plan = plan_full_page(&m, 519.0, 588.0).expect("long plan");
+        let long = full_page_detail(&plan, &m);
+        assert!(
+            long.contains("519×12000 CSS px page (viewport 519×588 CSS px)"),
+            "{long}"
+        );
+        assert!(
+            long.contains("in 4 stitched tiles of up to 3000 CSS px with a 2 CSS px overlap cropped at the tile seams"),
+            "{long}"
+        );
+        assert!(long.contains("fixed/sticky elements may repeat at each tile top"));
+        assert!(long.contains("viewport-height units use the tile height"));
+        assert!(long.contains("Original view bounds and scroll position restored"));
+    }
+
+    #[test]
+    fn tile_spans_cover_the_page_with_overlap_and_crop_at_the_next_tile_start() {
+        let spans = plan_full_page_tiles(
+            12_000.0,
+            FULL_PAGE_TILE_HEIGHT_CSS,
+            FULL_PAGE_TILE_OVERLAP_CSS,
+            FULL_PAGE_MIN_LAST_TILE_CSS,
+        );
+        assert_eq!(
+            spans,
+            vec![
+                TileSpan {
+                    top_css: 0.0,
+                    view_height_css: 3002.0
+                },
+                TileSpan {
+                    top_css: 3000.0,
+                    view_height_css: 3002.0
+                },
+                TileSpan {
+                    top_css: 6000.0,
+                    view_height_css: 3002.0
+                },
+                TileSpan {
+                    top_css: 9000.0,
+                    view_height_css: 3000.0
+                },
+            ]
+        );
+        // Every non-final tile captures 2 CSS px past the next tile's top (the
+        // crop margin); the final tile ends exactly at the document bottom.
+        for pair in spans.windows(2) {
+            assert_eq!(pair[1].top_css, pair[0].top_css + 3000.0);
+            assert!(pair[0].top_css + pair[0].view_height_css >= pair[1].top_css + 2.0);
+        }
+        let last = spans.last().expect("last span");
+        assert_eq!(last.top_css + last.view_height_css, 12_000.0);
+    }
+
+    #[test]
+    fn tile_spans_handle_exact_multiples_and_tiny_last_tiles() {
+        let plan = |h: f64| {
+            plan_full_page_tiles(
+                h,
+                FULL_PAGE_TILE_HEIGHT_CSS,
+                FULL_PAGE_TILE_OVERLAP_CSS,
+                FULL_PAGE_MIN_LAST_TILE_CSS,
+            )
+        };
+        // 9,000 (exact multiple): the last tile is a full 3,000 px window.
+        assert_eq!(
+            plan(9000.0),
+            vec![
+                TileSpan {
+                    top_css: 0.0,
+                    view_height_css: 3002.0
+                },
+                TileSpan {
+                    top_css: 3000.0,
+                    view_height_css: 3002.0
+                },
+                TileSpan {
+                    top_css: 6000.0,
+                    view_height_css: 3000.0
+                },
+            ]
+        );
+        // 6,003: a 3 px final viewport would be useless, so the last tile is
+        // shifted up to 3003 and captures a full 3,000 px window. The previous
+        // tile (3,000..6,002) still covers the 3,003 seam.
+        let shifted = plan(6003.0);
+        assert_eq!(
+            shifted,
+            vec![
+                TileSpan {
+                    top_css: 0.0,
+                    view_height_css: 3002.0
+                },
+                TileSpan {
+                    top_css: 3000.0,
+                    view_height_css: 3002.0
+                },
+                TileSpan {
+                    top_css: 3003.0,
+                    view_height_css: 3000.0
+                },
+            ]
+        );
+        assert_eq!(shifted[1].top_css + shifted[1].view_height_css, 6002.0);
+        assert!(shifted[1].top_css + shifted[1].view_height_css > shifted[2].top_css);
+        // 9,001: the last tile is 3,001 px (not tiny) and covers the bottom.
+        let tail = plan(9001.0);
+        assert_eq!(tail.len(), 3);
+        assert_eq!(
+            tail[2],
+            TileSpan {
+                top_css: 6000.0,
+                view_height_css: 3001.0
+            }
+        );
+        // 6,001: two tiles, last 3,001 px.
+        assert_eq!(
+            plan(6001.0),
+            vec![
+                TileSpan {
+                    top_css: 0.0,
+                    view_height_css: 3002.0
+                },
+                TileSpan {
+                    top_css: 3000.0,
+                    view_height_css: 3001.0
+                },
+            ]
+        );
+        // 20,000 (the height cap): 7 tiles, last 2,000 px.
+        let max = plan(20_000.0);
+        assert_eq!(max.len(), 7);
+        assert_eq!(
+            max[6],
+            TileSpan {
+                top_css: 18_000.0,
+                view_height_css: 2000.0
+            }
+        );
+        assert!(max.len() <= MAX_FULL_PAGE_TILES);
+        // Degenerate inputs never panic.
+        assert!(plan(0.0).is_empty());
+        assert!(plan(f64::NAN).is_empty());
+        assert_eq!(
+            plan(500.0),
+            vec![TileSpan {
+                top_css: 0.0,
+                view_height_css: 500.0
+            }]
+        );
+    }
+
+    fn full_tile_pixels(spans: &[TileSpan], px_per_css: f64) -> Vec<(u32, u32)> {
+        spans
+            .iter()
+            .map(|span| {
+                (
+                    (600.0 * px_per_css).round() as u32,
+                    (span.view_height_css * px_per_css).round() as u32,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stitch_plan_joins_dpr2_tiles_at_exact_pixel_seams() {
+        // The live fixture: 12,000 CSS px at 519 CSS wide / DPR 2. Tiles are
+        // 1038×6004 (3002 CSS px) and the final tile is 1038×6000.
+        let spans = plan_full_page_tiles(
+            12_000.0,
+            FULL_PAGE_TILE_HEIGHT_CSS,
+            FULL_PAGE_TILE_OVERLAP_CSS,
+            FULL_PAGE_MIN_LAST_TILE_CSS,
+        );
+        let pixels = vec![(1038, 6004), (1038, 6004), (1038, 6004), (1038, 6000)];
+        let plan = plan_stitch(&spans, &pixels).expect("stitch plan");
+        assert_eq!(plan.width_px, 1038);
+        assert_eq!(plan.height_px, 24_000);
+        assert_eq!(
+            plan.copies,
+            vec![
+                TileCopy {
+                    tile: 0,
+                    source_row: 0,
+                    output_row: 0,
+                    rows: 6000
+                },
+                TileCopy {
+                    tile: 1,
+                    source_row: 0,
+                    output_row: 6000,
+                    rows: 6000
+                },
+                TileCopy {
+                    tile: 2,
+                    source_row: 0,
+                    output_row: 12_000,
+                    rows: 6000
+                },
+                TileCopy {
+                    tile: 3,
+                    source_row: 0,
+                    output_row: 18_000,
+                    rows: 6000
+                },
+            ]
+        );
+        // Rows are contiguous (no gap, no duplicated output row): each copy
+        // starts where the previous one ended, and the sum fills the canvas.
+        let mut next_row = 0u32;
+        let mut total_rows = 0u32;
+        for copy in &plan.copies {
+            assert_eq!(copy.output_row, next_row);
+            assert!(copy.rows > 0);
+            assert!(copy.source_row + copy.rows <= pixels[copy.tile].1);
+            assert!(copy.source_row == 0, "crops from the top of each tile");
+            next_row += copy.rows;
+            total_rows += copy.rows;
+        }
+        assert_eq!(next_row, plan.height_px);
+        assert_eq!(total_rows, plan.height_px);
+        // The 2 CSS px overlap in every tile is cropped away: only 6,000 of
+        // the 6,004 captured rows are used per full tile.
+        assert_eq!(plan.copies[0].rows, 6000);
+    }
+
+    #[test]
+    fn stitch_plan_crops_a_shifted_last_tile_cleanly() {
+        // 6,003 CSS px: spans (0,3002), (3000,3002), (3003,3000). At DPR 2 the
+        // shifts are 6,000 / 6,006; the middle tile contributes only 6 rows.
+        let spans = plan_full_page_tiles(
+            6003.0,
+            FULL_PAGE_TILE_HEIGHT_CSS,
+            FULL_PAGE_TILE_OVERLAP_CSS,
+            FULL_PAGE_MIN_LAST_TILE_CSS,
+        );
+        let pixels = vec![(1038, 6004), (1038, 6004), (1038, 6000)];
+        let plan = plan_stitch(&spans, &pixels).expect("stitch plan");
+        assert_eq!(plan.height_px, 12_006);
+        assert_eq!(
+            plan.copies,
+            vec![
+                TileCopy {
+                    tile: 0,
+                    source_row: 0,
+                    output_row: 0,
+                    rows: 6000
+                },
+                TileCopy {
+                    tile: 1,
+                    source_row: 0,
+                    output_row: 6000,
+                    rows: 6
+                },
+                TileCopy {
+                    tile: 2,
+                    source_row: 0,
+                    output_row: 6006,
+                    rows: 6000
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn stitch_plan_handles_fractional_zoom_scales_and_odd_dpr() {
+        let spans = plan_full_page_tiles(
+            12_000.0,
+            FULL_PAGE_TILE_HEIGHT_CSS,
+            FULL_PAGE_TILE_OVERLAP_CSS,
+            FULL_PAGE_MIN_LAST_TILE_CSS,
+        );
+        // 125% zoom at DPR 2 → 2.5 output px per CSS px. Every seam is exact.
+        let plan = plan_stitch(&spans, &full_tile_pixels(&spans, 2.5)).expect("2.5x plan");
+        assert_eq!(plan.height_px, 30_000);
+        assert_eq!(
+            plan.copies.iter().map(|c| c.output_row).collect::<Vec<_>>(),
+            vec![0, 7500, 15_000, 22_500]
+        );
+        assert!(plan.copies.iter().all(|c| c.rows == 7500));
+        // 1.35 pixel ratio (odd DPR/zoom): heights round per tile; the plan
+        // stays contiguous and within one pixel per tile of the ideal height.
+        let pixels = full_tile_pixels(&spans, 1.35);
+        let plan = plan_stitch(&spans, &pixels).expect("1.35x plan");
+        let ideal = (12_000.0f64 * 1.35).round() as u32;
+        assert!(
+            plan.height_px.abs_diff(ideal) <= spans.len() as u32,
+            "{} vs {ideal}",
+            plan.height_px
+        );
+        let mut next = 0u32;
+        for copy in &plan.copies {
+            assert_eq!(copy.output_row, next);
+            assert!(copy.rows <= pixels[copy.tile].1);
+            next += copy.rows;
+        }
+        assert_eq!(next, plan.height_px);
+        // DPR 1 (non-retina): 9,001 CSS px = 9,001 px tall, 3 tiles.
+        let spans = plan_full_page_tiles(
+            9001.0,
+            FULL_PAGE_TILE_HEIGHT_CSS,
+            FULL_PAGE_TILE_OVERLAP_CSS,
+            FULL_PAGE_MIN_LAST_TILE_CSS,
+        );
+        let pixels = vec![(519, 3002), (519, 3002), (519, 3001)];
+        let plan = plan_stitch(&spans, &pixels).expect("dpr1 plan");
+        assert_eq!(plan.height_px, 9001);
+        assert_eq!(
+            plan.copies.iter().map(|c| c.rows).collect::<Vec<_>>(),
+            vec![3000, 3000, 3001]
+        );
+    }
+
+    #[test]
+    fn stitch_plan_rejects_misaligned_or_hostile_tile_geometry() {
+        let spans = plan_full_page_tiles(
+            12_000.0,
+            FULL_PAGE_TILE_HEIGHT_CSS,
+            FULL_PAGE_TILE_OVERLAP_CSS,
+            FULL_PAGE_MIN_LAST_TILE_CSS,
+        );
+        let good = [(1038, 6004), (1038, 6004), (1038, 6004), (1038, 6000)];
+        // A tile shorter than the seam step (page shrank mid-capture) → error.
+        let short = vec![(1038, 6004), (1038, 5900), (1038, 6004), (1038, 6000)];
+        assert_eq!(
+            plan_stitch(&spans, &short).expect_err("short"),
+            TILE_STITCH_ERROR
+        );
+        // A non-final tile whose actual height differs from the first tile's
+        // (page reflowed) breaks the single pixel scale → error.
+        let inconsistent = vec![(1038, 6004), (1038, 6008), (1038, 6004), (1038, 6000)];
+        assert_eq!(
+            plan_stitch(&spans, &inconsistent).expect_err("inconsistent"),
+            TILE_STITCH_ERROR
+        );
+        // Different widths cannot be joined row-for-row.
+        let widths = vec![(1038, 6004), (1000, 6004), (1038, 6004), (1038, 6000)];
+        assert_eq!(
+            plan_stitch(&spans, &widths).expect_err("width"),
+            TILE_STITCH_ERROR
+        );
+        // Missing / empty / zero-size tiles.
+        assert_eq!(
+            plan_stitch(&spans, &good[..3]).expect_err("count"),
+            TILE_STITCH_ERROR
+        );
+        assert_eq!(plan_stitch(&[], &[]).expect_err("empty"), TILE_STITCH_ERROR);
+        assert_eq!(
+            plan_stitch(
+                &spans,
+                &[(0, 6004), (1038, 6004), (1038, 6004), (1038, 6000)]
+            )
+            .expect_err("zero width"),
+            TILE_STITCH_ERROR
+        );
+        assert_eq!(
+            plan_stitch(
+                &spans,
+                &[(1038, 0), (1038, 6004), (1038, 6004), (1038, 6000)]
+            )
+            .expect_err("zero height"),
+            TILE_STITCH_ERROR
+        );
+        // Spans with a gap between tile coverage cannot be stitched without a
+        // missing band of rows.
+        let gap_spans = vec![
+            TileSpan {
+                top_css: 0.0,
+                view_height_css: 1000.0,
+            },
+            TileSpan {
+                top_css: 2000.0,
+                view_height_css: 1000.0,
+            },
+        ];
+        assert_eq!(
+            plan_stitch(&gap_spans, &[(100, 1000), (100, 1000)]).expect_err("gap"),
+            TILE_STITCH_ERROR
+        );
+        // Spans must start at 0 and move forward.
+        let not_from_zero = vec![
+            TileSpan {
+                top_css: 10.0,
+                view_height_css: 1000.0,
+            },
+            TileSpan {
+                top_css: 900.0,
+                view_height_css: 1000.0,
+            },
+        ];
+        assert_eq!(
+            plan_stitch(&not_from_zero, &[(100, 1000), (100, 1000)]).expect_err("origin"),
+            TILE_STITCH_ERROR
+        );
+    }
+
+    #[test]
+    fn stitch_plan_uses_measured_css_heights_for_zoomed_seams() {
+        // 125% zoom: the 3000+2 CSS plan renders as a 3004.8 CSS viewport
+        // (innerHeight rounds to 3004) and a 7512 px snapshot at 2.5 px/CSS.
+        // Using the measured CSS height gives the exact 2.5 scale, so the
+        // seams land at 7500 and 15000 px instead of drifting.
+        let planned = plan_full_page_tiles(
+            7000.0,
+            FULL_PAGE_TILE_HEIGHT_CSS,
+            FULL_PAGE_TILE_OVERLAP_CSS,
+            FULL_PAGE_MIN_LAST_TILE_CSS,
+        );
+        assert_eq!(planned.len(), 3);
+        let measured = [
+            TileSpan {
+                top_css: 0.0,
+                view_height_css: 3004.8,
+            },
+            TileSpan {
+                top_css: 3000.0,
+                view_height_css: 3004.8,
+            },
+            TileSpan {
+                top_css: 6000.0,
+                view_height_css: 1000.8,
+            },
+        ];
+        let pixels = [(1038, 7512), (1038, 7512), (1038, 2502)];
+        let plan = plan_stitch(&measured, &pixels).expect("measured zoom plan");
+        assert_eq!(plan.height_px, 17_502);
+        assert_eq!(
+            plan.copies,
+            vec![
+                TileCopy {
+                    tile: 0,
+                    source_row: 0,
+                    output_row: 0,
+                    rows: 7500
+                },
+                TileCopy {
+                    tile: 1,
+                    source_row: 0,
+                    output_row: 7500,
+                    rows: 7500
+                },
+                TileCopy {
+                    tile: 2,
+                    source_row: 0,
+                    output_row: 15_000,
+                    rows: 2502
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn stitch_plan_is_contiguous_for_every_height_and_common_scale() {
+        // Property sweep over the whole tiled range and representative DPR /
+        // zoom pixel scales: no gaps, no duplicated output rows, the output
+        // height is within one pixel per tile of round(content · scale), and
+        // every copied row fits inside its tile's captured pixel rows.
+        for scale in [1.0f64, 1.35, 2.0, 2.5, 2.7, 3.0, 4.0] {
+            for height in [
+                6001u32, 6002, 6003, 6004, 6005, 8999, 9000, 9001, 9003, 9004, 11_999, 12_000,
+                12_003, 15_001, 19_999, 20_000,
+            ] {
+                let spans = plan_full_page_tiles(
+                    f64::from(height),
+                    FULL_PAGE_TILE_HEIGHT_CSS,
+                    FULL_PAGE_TILE_OVERLAP_CSS,
+                    FULL_PAGE_MIN_LAST_TILE_CSS,
+                );
+                assert!(!spans.is_empty(), "height {height}");
+                assert!(spans.len() <= MAX_FULL_PAGE_TILES, "height {height}");
+                let pixels = full_tile_pixels(&spans, scale);
+                let plan = plan_stitch(&spans, &pixels)
+                    .unwrap_or_else(|error| panic!("height {height} scale {scale}: {error}"));
+                let ideal = (f64::from(height) * scale).round() as u32;
+                assert!(
+                    plan.height_px.abs_diff(ideal) <= spans.len() as u32,
+                    "height {height} scale {scale}: {} vs {ideal}",
+                    plan.height_px
+                );
+                let mut next = 0u32;
+                let mut total = 0u32;
+                for copy in &plan.copies {
+                    assert_eq!(copy.output_row, next, "height {height} scale {scale}");
+                    assert!(copy.rows > 0, "height {height} scale {scale}");
+                    assert!(
+                        copy.source_row + copy.rows <= pixels[copy.tile].1,
+                        "height {height} scale {scale}"
+                    );
+                    next += copy.rows;
+                    total += copy.rows;
+                }
+                assert_eq!(next, plan.height_px);
+                assert_eq!(total, plan.height_px);
+                // The last output row corresponds to the bottom of the page.
+                let last = spans.last().expect("last");
+                assert!(
+                    (last.top_css + last.view_height_css - f64::from(height)).abs() <= 1.0,
+                    "height {height} scale {scale}"
+                );
+            }
+        }
     }
 
     #[test]

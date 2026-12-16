@@ -112,7 +112,9 @@ qrcode = { version = "=0.15.0", features = ["svg"] }
 # T75: macOS native WKWebView screenshot (already pinned transitively by Tauri/wry)
 objc2 = "=0.6.5"
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSData", "NSDictionary", "NSObject"] }
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSImage", "NSBitmapImageRep", "NSImageRep"] }
+# T106: NSGraphics enables NSBitmapImageRep's raw-bitmap initializer and
+# NSDeviceRGBColorSpace for stitching tile snapshots into one PNG.
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSImage", "NSBitmapImageRep", "NSImageRep", "NSGraphics"] }
 objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "WKWebView", "WKSnapshotConfiguration", "block2"] }
 block2 = "=0.6.2"
 

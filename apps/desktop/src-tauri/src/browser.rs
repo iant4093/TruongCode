@@ -2980,7 +2980,8 @@ impl BrowserManager {
     /// WebKit lays the document out at the taller viewport and the native
     /// snapshot includes every offscreen section. `height_points` is bounded by
     /// [`crate::browser_screenshot::MAX_FULL_PAGE_HEIGHT_POINTS`] (defense in
-    /// depth; the planner enforces the 6000 CSS-px cap first). Restoration runs
+    /// depth; the planner only routes pages ≤ 6000 CSS px here — taller pages
+    /// use [`Self::screenshot_tiled_full_page_in`]). Restoration runs
     /// even when the snapshot errors or times out; `sync_webviews` re-applies the
     /// manager's frame afterwards.
     pub async fn screenshot_full_page_in(
@@ -3031,7 +3032,8 @@ impl BrowserManager {
             let saved_width = f64::from(bounds.w);
             // Grow the native view downward (same width/position): WebKit reflows
             // the document at the full content height so one snapshot includes
-            // every offscreen section. Bounded by the planner's 6000 CSS-px cap.
+            // every offscreen section. Only planned for pages ≤ 6000 CSS px
+            // (taller pages use the tiled path); bounded by the planner.
             if let Err(error) = webview.set_size(LogicalSize::new(saved_width, height_points)) {
                 return Err(BrowserToolError::Unavailable(format!(
                     "Could not resize the browser view for a full-page screenshot: {error}"
@@ -3091,6 +3093,299 @@ impl BrowserManager {
             capture
         }
     }
+
+    /// T106 — tiled full-page capture for pages taller than 6000 CSS px.
+    ///
+    /// Each [`crate::browser_screenshot::TileSpan`] is captured by resizing
+    /// the target tab's native webview to `(width_points, view_height_css ×
+    /// view_scale_y)` points, scrolling it to the tile's CSS document offset
+    /// (horizontal scroll reset to 0 so a horizontally scrolled page still
+    /// captures from the document's left edge), waiting a short settle plus a
+    /// bounded wait for images that are loading in the tile, and taking one
+    /// native snapshot. The tile PNGs are stitched on the main thread by
+    /// [`crate::browser_snapshot::stitch_full_page_tiles`] using the pure
+    /// [`crate::browser_screenshot::plan_stitch`] seam plan.
+    ///
+    /// A [`FullPageCaptureGuard`] suspends frame sync for the tab and restores
+    /// the latest stored bounds/position, the original scroll offset and
+    /// `sync_webviews` on **every** exit path (success, error, timeout,
+    /// cancellation). `capture` serializes overlapping screenshot calls.
+    pub async fn screenshot_tiled_full_page_in(
+        &self,
+        tab_id: Option<&str>,
+        request: crate::browser_screenshot::TiledFullPageRequest,
+        timeout: Duration,
+    ) -> Result<crate::browser_snapshot::BrowserScreenshot, BrowserToolError> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (tab_id, request, timeout);
+            Err(BrowserToolError::Unavailable(
+                crate::browser_snapshot::MACOS_ONLY_MESSAGE.to_owned(),
+            ))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use crate::browser_screenshot::{
+                format_css, FULL_PAGE_TOO_TALL_ERROR, MAX_FULL_PAGE_HEIGHT_CSS,
+                MAX_FULL_PAGE_HEIGHT_POINTS, MAX_FULL_PAGE_TILES,
+            };
+            let crate::browser_screenshot::TiledFullPageRequest {
+                tiles,
+                width_points,
+                view_scale_y,
+                snapshot_width_points,
+                restore_scroll,
+            } = request;
+            let _capture_guard = self.capture.lock().await;
+            // Validate the tile request before touching the native view.
+            if tiles.is_empty()
+                || tiles.len() > MAX_FULL_PAGE_TILES
+                || !width_points.is_finite()
+                || width_points < 1.0
+                || !view_scale_y.is_finite()
+                || !(0.05..=8.0).contains(&view_scale_y)
+            {
+                return Err(BrowserToolError::InvalidInput(
+                    "The full-page tile request is invalid.".to_owned(),
+                ));
+            }
+            for tile in &tiles {
+                if !tile.top_css.is_finite()
+                    || tile.top_css < 0.0
+                    || !tile.view_height_css.is_finite()
+                    || tile.view_height_css <= 0.0
+                    || tile.view_height_css > MAX_FULL_PAGE_HEIGHT_POINTS
+                    || tile.top_css + tile.view_height_css > MAX_FULL_PAGE_HEIGHT_CSS + 2.0
+                {
+                    return Err(BrowserToolError::InvalidInput(
+                        FULL_PAGE_TOO_TALL_ERROR.to_owned(),
+                    ));
+                }
+            }
+            let (webview, bounds) = self.ready_screenshot_target(tab_id, timeout).await?;
+            let resolved_tab = self.tab_id_for(tab_id);
+            // Suspend frame sync before the first resize; the guard restores
+            // the view and clears the suspension on every exit path.
+            if let Some(id) = &resolved_tab {
+                lock_inner(&self.inner).sync_suspended_tab = Some(id.clone());
+            }
+            let _restore = FullPageCaptureGuard {
+                manager: self,
+                inner: Arc::clone(&self.inner),
+                webview: webview.clone(),
+                resolved_tab,
+                fallback_bounds: bounds,
+                restore_scroll,
+            };
+            let deadline = tokio::time::Instant::now() + TILED_FULL_PAGE_TIMEOUT;
+            let mut captured = Vec::with_capacity(tiles.len());
+            let mut measured_view_heights: Vec<f64> = Vec::with_capacity(tiles.len());
+            let mut measured_tops: Vec<f64> = Vec::with_capacity(tiles.len());
+            for (index, tile) in tiles.iter().enumerate() {
+                let view_height_points = tile.view_height_css * view_scale_y;
+                if !view_height_points.is_finite()
+                    || view_height_points <= 0.0
+                    || view_height_points > MAX_FULL_PAGE_HEIGHT_POINTS + 0.5
+                {
+                    return Err(BrowserToolError::InvalidInput(
+                        FULL_PAGE_TOO_TALL_ERROR.to_owned(),
+                    ));
+                }
+                webview
+                    .set_size(LogicalSize::new(width_points, view_height_points))
+                    .map_err(|error| {
+                        BrowserToolError::Unavailable(format!(
+                            "Could not resize the browser view for a full-page screenshot: {error}"
+                        ))
+                    })?;
+                // Scroll to the tile's document offset and verify the page
+                // really is at the expected scroll position / viewport height
+                // before spending a snapshot on it.
+                let scroll_probe = self
+                    .tiled_probe(tab_id, &tile_scroll_script(tile.top_css), deadline)
+                    .await?;
+                let is_last = index + 1 == tiles.len();
+                verify_tile_probe(&scroll_probe, tile, index, is_last)
+                    .map_err(BrowserToolError::Unavailable)?;
+                let mut last_probe = scroll_probe;
+                tokio::time::sleep(FULL_PAGE_TILE_SETTLE).await;
+                // Lazy images that just entered this tile's viewport started
+                // loading on the scroll: wait briefly (bounded) for them.
+                for attempt in 0..FULL_PAGE_IMAGE_WAIT_POLLS {
+                    let probe = self
+                        .tiled_probe(tab_id, JS_TILE_SETTLE_PROBE, deadline)
+                        .await?;
+                    verify_tile_probe(&probe, tile, index, is_last)
+                        .map_err(BrowserToolError::Unavailable)?;
+                    let pending = probe.get("pending").and_then(Value::as_u64).unwrap_or(0);
+                    last_probe = probe;
+                    if pending == 0 || attempt + 1 >= FULL_PAGE_IMAGE_WAIT_POLLS {
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(BrowserToolError::Timeout);
+                    }
+                    tokio::time::sleep(FULL_PAGE_IMAGE_WAIT_STEP).await;
+                }
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(BrowserToolError::Timeout);
+                }
+                let shot = self
+                    .native_snapshot(
+                        &webview,
+                        snapshot_width_points,
+                        None,
+                        timeout.min(deadline.saturating_duration_since(now)),
+                    )
+                    .await?;
+                // Seam maths use the CSS viewport height that was actually
+                // rendered (sub-pixel visualViewport height when available):
+                // browser zoom rounds `innerHeight`, so the planned 3002 CSS
+                // px may be rendered as 3004 CSS px.
+                let measured_view_height =
+                    probe_view_height_css(&last_probe).unwrap_or(tile.view_height_css);
+                // The last tile may be clamped slightly below its planned top
+                // when browser zoom rounds the temporary viewport taller than
+                // the remaining CSS height; its real top is the measured
+                // scrollY and the stitcher uses it as the seam coordinate.
+                let measured_top = last_probe
+                    .get("sy")
+                    .and_then(Value::as_f64)
+                    .filter(|value| value.is_finite() && *value >= 0.0)
+                    .unwrap_or(tile.top_css);
+                debug_log(&format!(
+                    "full-page tile {}/{} top={} measured_top={} view_height={} measured_css_height={} captured={}x{} probe={last_probe}",
+                    index + 1,
+                    tiles.len(),
+                    format_css(tile.top_css),
+                    format_css(measured_top),
+                    format_css(tile.view_height_css),
+                    format_css(measured_view_height),
+                    shot.width,
+                    shot.height
+                ));
+                captured.push(shot);
+                measured_view_heights.push(measured_view_height);
+                measured_tops.push(measured_top);
+            }
+            // Stitch on the main thread (AppKit bitmap/PNG encoding). The
+            // actual tile sizes and measured CSS view heights are re-validated
+            // by `plan_stitch`; a mismatch is a clean error and the guard
+            // still restores the view.
+            let (sender, receiver) = tokio::sync::oneshot::channel::<
+                Result<crate::browser_snapshot::BrowserScreenshot, String>,
+            >();
+            let spans: Vec<crate::browser_screenshot::TileSpan> = tiles
+                .iter()
+                .zip(measured_tops.iter().zip(measured_view_heights.iter()))
+                .map(
+                    |(tile, (top, measured))| crate::browser_screenshot::TileSpan {
+                        top_css: if tile.top_css == 0.0 { 0.0 } else { *top },
+                        view_height_css: *measured,
+                    },
+                )
+                .collect();
+            webview
+                .with_webview(move |_platform| {
+                    let outcome =
+                        crate::browser_snapshot::stitch_full_page_tiles(captured, &spans);
+                    let _ = sender.send(outcome);
+                })
+                .map_err(|error| {
+                    BrowserToolError::Unavailable(format!(
+                        "Could not access the browser view to stitch the full-page screenshot: {error}"
+                    ))
+                })?;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(BrowserToolError::Timeout);
+            }
+            match tokio::time::timeout(remaining, receiver).await {
+                Ok(Ok(Ok(shot))) => Ok(shot),
+                Ok(Ok(Err(message))) => Err(BrowserToolError::Unavailable(message)),
+                Ok(Err(_)) => Err(BrowserToolError::Unavailable(
+                    "The full-page stitch was cancelled before it finished.".to_owned(),
+                )),
+                Err(_) => Err(BrowserToolError::Timeout),
+            }
+        }
+    }
+
+    /// T106 — run one tile probe script, bounded by the tiled-capture deadline.
+    async fn tiled_probe(
+        &self,
+        tab_id: Option<&str>,
+        script: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value, BrowserToolError> {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(BrowserToolError::Timeout);
+        }
+        match tokio::time::timeout(remaining, self.eval_json_in(tab_id, script)).await {
+            Ok(result) => result,
+            Err(_) => Err(BrowserToolError::Timeout),
+        }
+    }
+}
+
+/// T106 — how long a tile's temporary webview is allowed to lay out and paint
+/// after the resize + scroll before the snapshot (T80 used 120 ms for its
+/// single full-height resize; each tile is a fresh scroll position).
+pub(crate) const FULL_PAGE_TILE_SETTLE: Duration = Duration::from_millis(150);
+/// T106 — extra wait step for images that are still loading inside a tile.
+pub(crate) const FULL_PAGE_IMAGE_WAIT_STEP: Duration = Duration::from_millis(100);
+/// T106 — maximum number of settle probes per tile (150 ms + 5×100 ms max).
+pub(crate) const FULL_PAGE_IMAGE_WAIT_POLLS: u32 = 5;
+/// T106 — overall budget for a tiled full-page capture (all tile snapshots +
+/// stitching). Each tile's snapshot is additionally capped by the caller's
+/// per-snapshot timeout (`SNAPSHOT_TIMEOUT`, 5 s).
+pub(crate) const TILED_FULL_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// T106 — RAII guard for a tiled full-page capture. Owns the tab's frame from
+/// the first tile resize until the stitched result is ready: on Drop (normal
+/// return, error, timeout or a dropped/cancelled future) it clears the
+/// sync suspension, restores the latest stored bounds/position, restores the
+/// original scroll offset and re-applies `sync_webviews`.
+struct FullPageCaptureGuard<'a> {
+    manager: &'a BrowserManager,
+    inner: Arc<Mutex<BrowserInner>>,
+    webview: Webview,
+    resolved_tab: Option<String>,
+    fallback_bounds: BrowserBounds,
+    restore_scroll: (f64, f64),
+}
+
+impl Drop for FullPageCaptureGuard<'_> {
+    fn drop(&mut self) {
+        let restore_bounds = {
+            let mut inner = lock_inner(&self.inner);
+            inner.sync_suspended_tab = None;
+            self.resolved_tab
+                .as_deref()
+                .and_then(|id| inner.tab_index(id).map(|_| inner.bounds))
+                .unwrap_or(self.fallback_bounds)
+        };
+        let restored_size = self.webview.set_size(LogicalSize::new(
+            f64::from(restore_bounds.w),
+            f64::from(restore_bounds.h),
+        ));
+        let restored_position = self.webview.set_position(LogicalPosition::new(
+            f64::from(restore_bounds.x),
+            f64::from(restore_bounds.y),
+        ));
+        let _ = self.webview.eval(scroll_restore_script(
+            self.restore_scroll.0,
+            self.restore_scroll.1,
+        ));
+        self.manager.sync_webviews();
+        debug_log(&format!(
+            "full-page tiled restore size_ok={} pos_ok={}",
+            restored_size.is_ok(),
+            restored_position.is_ok()
+        ));
+    }
 }
 
 /// T80 — RAII guard that clears [`BrowserInner::sync_suspended_tab`] on every
@@ -3118,6 +3413,151 @@ pub(crate) fn scroll_restore_script(x: f64, y: f64) -> String {
     format!(
         "(() => {{ try {{ window.scrollTo({{ left: {left}, top: {top}, behavior: \"instant\" }}); }} catch (_) {{ window.scrollTo({left}, {top}); }} return true; }})()"
     )
+}
+
+/// T106 — template for the per-tile scroll probe. `__TOP__` is replaced with a
+/// JSON number (never raw code). It scrolls to the tile's document offset with
+/// horizontal scroll reset to 0, then reports `scrollY/scrollX/innerHeight/
+/// innerWidth/scrollHeight` (all numbers) and `pending` — how many images that
+/// intersect the new viewport are still loading (lazy images below the fold
+/// start loading when their tile is scrolled into view).
+const TILE_SCROLL_SCRIPT: &str = r#"(() => {
+  const top = __TOP__;
+  try { window.scrollTo({ left: 0, top: top, behavior: "instant" }); } catch (_) { window.scrollTo(0, top); }
+  const d = document.documentElement || {};
+  const b = document.body;
+  const ih = Number(window.innerHeight || 0);
+  let pending = 0;
+  try {
+    for (const img of Array.from(document.images || [])) {
+      if (img.complete) continue;
+      const r = img.getBoundingClientRect();
+      if (r.bottom > 0 && r.top < ih && r.width > 0 && r.height > 0) pending += 1;
+    }
+  } catch (_) {}
+  return JSON.stringify({
+    sy: Number(window.scrollY || 0), sx: Number(window.scrollX || 0),
+    ih: ih, iw: Number(window.innerWidth || 0),
+    vvh: window.visualViewport ? Number(window.visualViewport.height || 0) : 0,
+    vvw: window.visualViewport ? Number(window.visualViewport.width || 0) : 0,
+    sh: Math.max(d.scrollHeight || 0, b ? b.scrollHeight || 0 : 0, ih),
+    pending: pending
+  });
+})()"#;
+
+/// T106 — settle probe run after the initial tile settle and between image
+/// wait steps: same state shape as [`TILE_SCROLL_SCRIPT`] without scrolling.
+const JS_TILE_SETTLE_PROBE: &str = r#"(() => {
+  const d = document.documentElement || {};
+  const b = document.body;
+  const ih = Number(window.innerHeight || 0);
+  let pending = 0;
+  try {
+    for (const img of Array.from(document.images || [])) {
+      if (img.complete) continue;
+      const r = img.getBoundingClientRect();
+      if (r.bottom > 0 && r.top < ih && r.width > 0 && r.height > 0) pending += 1;
+    }
+  } catch (_) {}
+  return JSON.stringify({
+    sy: Number(window.scrollY || 0), sx: Number(window.scrollX || 0),
+    ih: ih, iw: Number(window.innerWidth || 0),
+    vvh: window.visualViewport ? Number(window.visualViewport.height || 0) : 0,
+    vvw: window.visualViewport ? Number(window.visualViewport.width || 0) : 0,
+    sh: Math.max(d.scrollHeight || 0, b ? b.scrollHeight || 0 : 0, ih),
+    pending: pending
+  });
+})()"#;
+
+/// T106 — JS that scrolls to one tile's top offset.
+pub(crate) fn tile_scroll_script(top_css: f64) -> String {
+    let top = if top_css.is_finite() {
+        top_css.max(0.0)
+    } else {
+        0.0
+    };
+    let top_json = serde_json::to_string(&top).unwrap_or_else(|_| "0".to_owned());
+    TILE_SCROLL_SCRIPT.replace("__TOP__", &top_json)
+}
+
+/// T106 — validate the probe returned after resizing/scrolling a tile: the
+/// page must really be scrolled to the tile's document offset and the native
+/// view must have taken the tile height.
+///
+/// Non-final tiles must be at `scrollY == top_css` (±1 CSS px). The final tile
+/// may be clamped up to 8 CSS px below its planned top: browser zoom can round
+/// the temporary viewport slightly taller than the remaining CSS height (e.g.
+/// 1000.8 CSS instead of 1000), so `scrollTo(total - tile)` clamps at
+/// `content − actualView`; the stitcher then uses the measured `scrollY` as
+/// the seam coordinate. The height check tolerates 8 CSS px for the same zoom
+/// rounding (`innerHeight` 3004 vs planned 3002); the stitcher uses the
+/// measured `visualViewport.height` so the pixel scale stays exact. A larger
+/// mismatch means the layout changed mid-capture (scroll clamped, `vh`-driven
+/// height, window-clamped view) — fail cleanly instead of stitching misaligned
+/// bands. The guard restores the view.
+pub(crate) fn verify_tile_probe(
+    probe: &Value,
+    tile: &crate::browser_screenshot::TileSpan,
+    index: usize,
+    is_last: bool,
+) -> Result<(), String> {
+    use crate::browser_screenshot::format_css;
+    let sy = probe.get("sy").and_then(Value::as_f64);
+    let scroll_ok = sy
+        .map(|value| {
+            value.is_finite()
+                && if is_last {
+                    value >= tile.top_css - 8.0 && value <= tile.top_css + 1.0
+                } else {
+                    (value - tile.top_css).abs() <= 1.0
+                }
+        })
+        .unwrap_or(false);
+    if !scroll_ok {
+        let got = sy
+            .filter(|value| value.is_finite())
+            .map(format_css)
+            .unwrap_or_else(|| "?".to_owned());
+        return Err(format!(
+            "Could not scroll the page to full-page tile {} at y={} (got y={}); the page may have changed while capturing. Try again or capture a region instead.",
+            index + 1,
+            format_css(tile.top_css),
+            got
+        ));
+    }
+    let ih = probe.get("ih").and_then(Value::as_f64);
+    let height_ok = ih
+        .map(|value| value.is_finite() && (value - tile.view_height_css).abs() <= 8.0)
+        .unwrap_or(false);
+    if !height_ok {
+        let got = ih
+            .filter(|value| value.is_finite())
+            .map(format_css)
+            .unwrap_or_else(|| "?".to_owned());
+        return Err(format!(
+            "The browser view did not resize to full-page tile {} height ({} CSS px) — got {} CSS px; the page may have changed while capturing. Try again or capture a region instead.",
+            index + 1,
+            format_css(tile.view_height_css),
+            got
+        ));
+    }
+    Ok(())
+}
+
+/// T106 — the CSS viewport height actually used for a tile snapshot, in CSS
+/// pixels with sub-pixel precision when `visualViewport` is available (falling
+/// back to `innerHeight`). Browser zoom makes the planned CSS height round to
+/// a different integer `innerHeight`; the stitcher must use the measured CSS
+/// height so `h_px / css_height` is the exact pixel scale.
+pub(crate) fn probe_view_height_css(probe: &Value) -> Option<f64> {
+    for key in ["vvh", "ih"] {
+        if let Some(value) = probe.get(key).and_then(Value::as_f64) {
+            if value.is_finite() && value > 0.0 {
+                return Some(value);
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -4044,6 +4484,181 @@ mod tests {
         } else {
             assert!(error.to_string().contains("only available on macOS"));
         }
+    }
+
+    #[test]
+    fn tile_scripts_embed_json_and_probe_validation_rejects_misaligned_tiles() {
+        let script = tile_scroll_script(3000.0);
+        assert!(script.contains("const top = 3000.0;"), "{script}");
+        assert!(script.contains("window.scrollTo"), "{script}");
+        assert!(script.contains("left: 0"), "{script}");
+        assert!(script.contains("behavior: \"instant\""), "{script}");
+        assert!(script.contains("pending"), "{script}");
+        assert!(script.contains("getBoundingClientRect"), "{script}");
+        assert!(!script.contains("__TOP__"));
+        // Non-finite offsets are sanitised to 0 and never embedded raw.
+        let nan = tile_scroll_script(f64::NAN);
+        assert!(nan.contains("const top = 0.0;"), "{nan}");
+        assert!(!nan.contains("NaN"));
+        assert!(JS_TILE_SETTLE_PROBE.contains("JSON.stringify"));
+        assert!(JS_TILE_SETTLE_PROBE.contains("window.scrollY"));
+        assert!(JS_TILE_SETTLE_PROBE.contains("pending"));
+        assert!(JS_TILE_SETTLE_PROBE.trim_end().ends_with("})()"));
+
+        let tile = crate::browser_screenshot::TileSpan {
+            top_css: 3000.0,
+            view_height_css: 3002.0,
+        };
+        let good =
+            serde_json::json!({"sy": 3000.0, "ih": 3002.0, "sx": 0.0, "iw": 519.0, "pending": 0});
+        assert!(verify_tile_probe(&good, &tile, 1, false).is_ok());
+        // Sub-pixel rounding at the scroll offset / view height is tolerated.
+        let tolerant = serde_json::json!({"sy": 3000.8, "ih": 3001.0});
+        assert!(verify_tile_probe(&tolerant, &tile, 1, false).is_ok());
+        // 125% zoom rounds the CSS viewport: 3002 planned CSS renders as 3004
+        // innerHeight; accepted (the stitcher uses the measured height).
+        let zoomed = serde_json::json!({"sy": 3000.0, "ih": 3004.0, "vvh": 3004.8});
+        assert!(verify_tile_probe(&zoomed, &tile, 1, false).is_ok());
+        // Measured CSS view height prefers the sub-pixel visualViewport value.
+        assert_eq!(
+            probe_view_height_css(&serde_json::json!({"ih": 3004.0, "vvh": 3004.8})),
+            Some(3004.8)
+        );
+        assert_eq!(
+            probe_view_height_css(&serde_json::json!({"ih": 3004.0, "vvh": 0.0})),
+            Some(3004.0)
+        );
+        assert_eq!(probe_view_height_css(&serde_json::json!({})), None);
+        // Scroll clamped (page shrank) → clean error naming tile + offsets.
+        let bad_scroll = verify_tile_probe(
+            &serde_json::json!({"sy": 2500.0, "ih": 3002.0}),
+            &tile,
+            1,
+            false,
+        )
+        .expect_err("clamped scroll");
+        assert!(
+            bad_scroll
+                .contains("Could not scroll the page to full-page tile 2 at y=3000 (got y=2500)"),
+            "{bad_scroll}"
+        );
+        // View stayed at the original viewport height → clean error.
+        let bad_height = verify_tile_probe(
+            &serde_json::json!({"sy": 3000.0, "ih": 588.0}),
+            &tile,
+            1,
+            false,
+        )
+        .expect_err("height");
+        assert!(
+            bad_height.contains("did not resize to full-page tile 2 height (3002 CSS px)"),
+            "{bad_height}"
+        );
+        let missing =
+            verify_tile_probe(&serde_json::json!({}), &tile, 0, false).expect_err("missing");
+        assert!(missing.contains("got y=?"), "{missing}");
+        // The final tile may clamp slightly below its planned top when zoom
+        // rounds the viewport taller than the remaining CSS height; a
+        // non-final tile at the same offset is rejected.
+        let last_tile = crate::browser_screenshot::TileSpan {
+            top_css: 6000.0,
+            view_height_css: 1000.0,
+        };
+        let clamped = serde_json::json!({"sy": 5994.0, "ih": 1000.0});
+        assert!(verify_tile_probe(&clamped, &last_tile, 2, true).is_ok());
+        assert!(verify_tile_probe(&clamped, &last_tile, 2, false).is_err());
+        assert!(verify_tile_probe(
+            &serde_json::json!({"sy": 5980.0, "ih": 1000.0}),
+            &last_tile,
+            2,
+            true
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn tiled_full_page_capture_validates_tiles_before_touching_the_view() {
+        use crate::browser_screenshot::{TileSpan, MAX_FULL_PAGE_TILES};
+        let manager = BrowserManager::detached();
+        let span = TileSpan {
+            top_css: 0.0,
+            view_height_css: 3002.0,
+        };
+        let too_many = vec![span; MAX_FULL_PAGE_TILES + 1];
+        let bad_cases: Vec<(Vec<TileSpan>, f64, f64)> = vec![
+            (Vec::new(), 519.0, 1.0),
+            (too_many, 519.0, 1.0),
+            (vec![span], 0.0, 1.0),
+            (vec![span], f64::NAN, 1.0),
+            (vec![span], 519.0, 0.0),
+            (
+                vec![TileSpan {
+                    top_css: -1.0,
+                    view_height_css: 3002.0,
+                }],
+                519.0,
+                1.0,
+            ),
+            (
+                vec![TileSpan {
+                    top_css: 0.0,
+                    view_height_css: 0.0,
+                }],
+                519.0,
+                1.0,
+            ),
+            (
+                vec![TileSpan {
+                    top_css: 20_000.0,
+                    view_height_css: 3002.0,
+                }],
+                519.0,
+                1.0,
+            ),
+        ];
+        for (tiles, width, scale) in bad_cases {
+            let error = manager
+                .screenshot_tiled_full_page_in(
+                    None,
+                    crate::browser_screenshot::TiledFullPageRequest {
+                        tiles,
+                        width_points: width,
+                        view_scale_y: scale,
+                        snapshot_width_points: None,
+                        restore_scroll: (0.0, 0.0),
+                    },
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect_err("invalid tile request");
+            assert!(
+                matches!(error, BrowserToolError::InvalidInput(_)),
+                "width {width} scale {scale}: {error:?}"
+            );
+        }
+        // A valid tile request with no page still fails cleanly with NoPage.
+        let error = manager
+            .screenshot_tiled_full_page_in(
+                None,
+                crate::browser_screenshot::TiledFullPageRequest {
+                    tiles: vec![
+                        span,
+                        TileSpan {
+                            top_css: 3000.0,
+                            view_height_css: 3001.0,
+                        },
+                    ],
+                    width_points: 519.0,
+                    view_scale_y: 1.0,
+                    snapshot_width_points: None,
+                    restore_scroll: (0.0, 0.0),
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("no page");
+        assert!(matches!(error, BrowserToolError::NoPage), "{error:?}");
     }
 
     // ---- T95 managed downloads (manager-level) -----------------------------
