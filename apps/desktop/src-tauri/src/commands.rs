@@ -20,6 +20,7 @@ use crate::dto::{
     ComposerMenu, HomeOverview, ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto,
     SettingsOverview, UndoResult, WorkspaceSnapshot,
 };
+use crate::session_search::SessionSearchHit;
 use crate::settings::McpServerInput;
 use crate::setup::CustomProviderInput;
 use crate::setup::SetupInfo;
@@ -354,6 +355,21 @@ pub async fn complete_setup(
             custom_provider,
         )
         .await
+}
+
+/// T24 full-text session search: search titles and stored transcripts across
+/// every visible project. Empty/one-character queries return `[]`; `limit`
+/// defaults to 50 and clamps to 1..=100. Hits carry session metadata, match
+/// counts and up to two sanitized plain-text snippets with UTF-16 highlight
+/// offsets. Archived sessions are included; the frontend applies its own
+/// archive/pin overlay.
+#[tauri::command]
+pub async fn search_sessions(
+    state: State<'_, Arc<AppRuntime>>,
+    query: String,
+    limit: Option<u32>,
+) -> Result<Vec<SessionSearchHit>, String> {
+    state.inner().search_sessions(&query, limit).await
 }
 
 /// T17 Quick Open: search workspace files (bounded, `.gitignore`-aware).

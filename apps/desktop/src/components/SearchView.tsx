@@ -1,16 +1,44 @@
-// Dedicated global Search sessions view: a large autofocused input that filters
-// top-level sessions across every project by title (case-insensitive), with a
-// result count, clear button, no-results state and cross-workspace opening.
-// When the query is empty it shows every recent session (newest first, pinned
-// first). T20: archived sessions are hidden by default; a "Show archived (N)"
-// toggle includes them with an Archived badge and an Unarchive action.
+// Dedicated global Search sessions view (T5.1, T20, T24): a large autofocused
+// input that searches top-level sessions across every project.
+//
+// * Empty query: every recent session (newest first, pinned first), as before.
+// * One character: terse "Type at least 2 characters." hint, no backend call.
+// * Two or more characters: debounced (180 ms) full-text search through the
+//   host `search_sessions` command (titles + stored transcript text/tool
+//   content across all visible projects), with stale-response suppression,
+//   a loading state, and an inline error + Retry. Results are ranked by the
+//   host (title matches first, then match count, then recency); pinned
+//   sessions sort first (T20) and archived sessions are hidden unless
+//   "Show archived (N)" is pressed, which includes them with an Archived badge
+//   and an Unarchive action. Hits render match count + plain-text snippets
+//   with safe highlighted segments.
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, Search, X } from 'lucide-react';
-import type { HomeSession } from '../contract';
+import type { HomeSession, SessionSearchHit } from '../contract';
+import { searchSessionTranscripts } from '../contract';
+import { describeError } from '../lib/format';
 import { searchHomeSessions } from '../lib/home';
+import {
+  SEARCH_DEBOUNCE_MS,
+  SEARCH_QUERY_MAX_CHARS,
+  SEARCH_RESULT_LIMIT,
+  archivedSearchHitCount,
+  searchQueryState,
+  sessionCountLabel,
+  visibleSearchHits,
+} from '../lib/search';
 import { excludeArchived } from '../lib/sessionState';
 import { SessionResultRow } from './SessionResultRow';
 import { Spinner } from './ui';
+
+type SearchOutcome =
+  | { status: 'loading'; query: string }
+  | { status: 'ready'; query: string; hits: SessionSearchHit[] }
+  | { status: 'error'; query: string; message: string };
+
+type SearchState = { status: 'idle' } | SearchOutcome;
+
+const NO_HITS: SessionSearchHit[] = [];
 
 export function SearchView({
   sessions,
@@ -46,8 +74,12 @@ export function SearchView({
   const [query, setQuery] = useState(initialQuery);
   const [showArchived, setShowArchived] = useState(false);
   const [now] = useState(() => Date.now());
+  const [search, setSearch] = useState<SearchState>({ status: 'idle' });
+  const [retryNonce, setRetryNonce] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const appliedSignal = useRef<number | null>(null);
+  // Monotonic request id: only the response for the latest request may land.
+  const searchSeq = useRef(0);
 
   // Focus the input and apply the incoming query on entry and on every
   // mod+shift+f / Home-search signal bump (select-all so typing starts fresh).
@@ -63,23 +95,117 @@ export function SearchView({
     });
   }, [focusSignal, initialQuery]);
 
-  const filtering = query.trim().length > 0;
+  const trimmed = query.trim();
+  const queryState = searchQueryState(query);
+  const filtering = queryState !== 'empty';
+  const searching = queryState === 'ready';
+
+  // Debounced full-text search with stale-response suppression. A new query
+  // (or Retry) invalidates every in-flight request; responses for anything but
+  // the newest request id are dropped, so stale results can never render.
+  useEffect(() => {
+    if (!searching) {
+      searchSeq.current += 1;
+      setSearch({ status: 'idle' });
+      return;
+    }
+    const seq = (searchSeq.current += 1);
+    const pendingQuery = trimmed;
+    setSearch({ status: 'loading', query: pendingQuery });
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const hits = await searchSessionTranscripts(pendingQuery, SEARCH_RESULT_LIMIT);
+          if (searchSeq.current !== seq) return;
+          setSearch({ status: 'ready', query: pendingQuery, hits });
+        } catch (reason) {
+          if (searchSeq.current !== seq) return;
+          setSearch({
+            status: 'error',
+            query: pendingQuery,
+            message: describeError(reason),
+          });
+        }
+      })();
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [searching, trimmed, retryNonce]);
+
+  // Drop any response that resolves after the view unmounts.
+  useEffect(
+    () => () => {
+      searchSeq.current += 1;
+    },
+    [],
+  );
+
   const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
-  const archivedCount = useMemo(
+  const overviewArchivedCount = useMemo(
     () => sessions.filter((session) => archivedSet.has(session.id)).length,
     [sessions, archivedSet],
   );
+  const outcome: SearchOutcome | null =
+    searching && search.status !== 'idle' && search.query === trimmed ? search : null;
+  const searchLoading = searching && outcome === null;
+  const searchError = outcome?.status === 'error' ? outcome : null;
+  const searchReady = outcome?.status === 'ready' ? outcome : null;
+  const rawHits = searchReady?.hits ?? NO_HITS;
+  const hitsArchivedCount = useMemo(
+    () => archivedSearchHitCount(rawHits, archivedIds),
+    [rawHits, archivedIds],
+  );
+  // During loading/empty/min-length the toggle shows the archived sessions in
+  // the Home overview; once a search settles it shows archived matching hits.
+  const archivedCount = searchReady !== null ? hitsArchivedCount : overviewArchivedCount;
+
   const candidates = useMemo(
     () => (showArchived ? [...sessions] : excludeArchived(sessions, archivedIds)),
     [sessions, archivedIds, showArchived],
   );
-  const results = useMemo(
-    () => searchHomeSessions(candidates, query, pinnedIds),
-    [candidates, query, pinnedIds],
+  const recents = useMemo(
+    () => searchHomeSessions(candidates, '', pinnedIds),
+    [candidates, pinnedIds],
   );
-  const initialLoading = loading && sessions.length === 0;
-  const trimmed = query.trim();
-  const allArchivedHidden = !showArchived && archivedCount > 0 && candidates.length === 0;
+  const visibleHits = useMemo(
+    () =>
+      visibleSearchHits(rawHits, {
+        archivedIds,
+        pinnedIds,
+        showArchived,
+      }),
+    [rawHits, archivedIds, pinnedIds, showArchived],
+  );
+  const initialLoading = loading && sessions.length === 0 && queryState === 'empty';
+  const allArchivedHidden =
+    !showArchived && overviewArchivedCount > 0 && candidates.length === 0;
+  const allSearchMatchesArchived =
+    !showArchived && hitsArchivedCount > 0 && visibleHits.length === 0;
+
+  let summary = '';
+  if (queryState === 'empty') {
+    summary = `${sessionCountLabel(recents.length)}${
+      showArchived && overviewArchivedCount > 0 ? ' · incl. archived' : ''
+    }`;
+  } else if (searchReady !== null) {
+    summary =
+      visibleHits.length === 0 ? 'No matches' : sessionCountLabel(visibleHits.length);
+  } else if (searchLoading) {
+    summary = 'Searching…';
+  }
+
+  const archivedToggle = (
+    <button
+      type="button"
+      className="search-archived-toggle"
+      aria-pressed={showArchived}
+      title="Include archived sessions"
+      onClick={() => setShowArchived((current) => !current)}
+    >
+      <Archive size={12} aria-hidden="true" />
+      <span>Show archived</span>
+      <span className="search-archived-count">({archivedCount})</span>
+    </button>
+  );
 
   return (
     <div className="content-viewport search-viewport">
@@ -97,6 +223,7 @@ export function SearchView({
             placeholder="Search sessions…"
             aria-label="Search sessions"
             value={query}
+            maxLength={SEARCH_QUERY_MAX_CHARS}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === 'Escape' && query.length > 0) {
@@ -130,7 +257,7 @@ export function SearchView({
           )}
         </div>
 
-        {error !== null && (
+        {error !== null && queryState !== 'ready' && (
           <div className="search-error error-banner" role="alert">
             <span>Could not load sessions: {error}</span>
             <button type="button" className="button button-quiet home-retry" onClick={onRetry}>
@@ -139,71 +266,123 @@ export function SearchView({
           </div>
         )}
 
-        {initialLoading ? (
-          <div className="search-loading" role="status">
-            <Spinner size={15} />
-            <span>Loading…</span>
-          </div>
-        ) : sessions.length === 0 ? (
-          <p className="search-empty">No sessions yet.</p>
+        {queryState === 'empty' ? (
+          initialLoading ? (
+            <div className="search-loading" role="status">
+              <Spinner size={15} />
+              <span>Loading…</span>
+            </div>
+          ) : sessions.length === 0 ? (
+            <p className="search-empty">No sessions yet.</p>
+          ) : (
+            <>
+              <div className="search-tools">
+                <div className="search-summary" role="status" aria-live="polite">
+                  {summary}
+                </div>
+                {archivedToggle}
+              </div>
+              {recents.length === 0 ? (
+                allArchivedHidden ? (
+                  <div className="search-no-results">
+                    <p className="search-no-results-title">All sessions archived</p>
+                    <p className="search-no-results-hint">Turn on “Show archived” to restore one.</p>
+                  </div>
+                ) : (
+                  <p className="search-empty">No sessions yet.</p>
+                )
+              ) : (
+                <div className="search-results" role="list" aria-label="Recent sessions">
+                  {recents.map((session) => (
+                    <div role="listitem" key={session.id}>
+                      <SessionResultRow
+                        session={session}
+                        now={now}
+                        loading={pendingSessionId === session.id}
+                        archived={archivedSet.has(session.id)}
+                        pinned={pinnedIds.includes(session.id)}
+                        onOpen={onOpenSession}
+                        onUnarchive={onUnarchive}
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          )
+        ) : queryState === 'too-short' ? (
+          <>
+            <div className="search-tools">
+              <div className="search-summary" role="status" aria-live="polite" />
+              {archivedToggle}
+            </div>
+            <p className="search-hint" role="status">
+              Type at least 2 characters.
+            </p>
+          </>
+        ) : searchError !== null ? (
+          <>
+            <div className="search-error error-banner" role="alert">
+              <span>Could not search sessions: {searchError.message}</span>
+              <button
+                type="button"
+                className="button button-quiet home-retry"
+                onClick={() => setRetryNonce((current) => current + 1)}
+              >
+                Retry
+              </button>
+            </div>
+            <div className="search-tools">
+              <div className="search-summary" role="status" aria-live="polite" />
+              {archivedToggle}
+            </div>
+          </>
         ) : (
           <>
             <div className="search-tools">
               <div className="search-summary" role="status" aria-live="polite">
-                {filtering
-                  ? results.length === 0
-                    ? 'No matches'
-                    : `${results.length} ${results.length === 1 ? 'session' : 'sessions'}`
-                  : `${results.length} ${results.length === 1 ? 'session' : 'sessions'}${
-                      showArchived && archivedCount > 0 ? ' · incl. archived' : ''
-                    }`}
+                {summary}
               </div>
-              <button
-                type="button"
-                className="search-archived-toggle"
-                aria-pressed={showArchived}
-                title="Include archived sessions"
-                onClick={() => setShowArchived((current) => !current)}
-              >
-                <Archive size={12} aria-hidden="true" />
-                <span>Show archived</span>
-                <span className="search-archived-count">({archivedCount})</span>
-              </button>
+              {archivedToggle}
             </div>
-            {results.length === 0 ? (
-              allArchivedHidden ? (
+            {searchLoading || searchReady === null ? (
+              <div className="search-loading" role="status">
+                <Spinner size={15} />
+                <span>Searching…</span>
+              </div>
+            ) : visibleHits.length === 0 ? (
+              allSearchMatchesArchived ? (
                 <div className="search-no-results">
-                  <p className="search-no-results-title">All sessions archived</p>
+                  <p className="search-no-results-title">All matches archived</p>
                   <p className="search-no-results-hint">Turn on “Show archived” to restore one.</p>
                 </div>
               ) : (
                 <div className="search-no-results">
                   <p className="search-no-results-title">No sessions match “{trimmed}”</p>
-                  <p className="search-no-results-hint">
-                    Try another word or clear search.
-                    {archivedCount > 0 && !showArchived
-                      ? ` ${archivedCount} archived hidden.`
-                      : ''}
-                  </p>
-                  <button type="button" className="button" onClick={() => setQuery('')}>
+                  <p className="search-no-results-hint">Try another word or clear search.</p>
+                  <button
+                    type="button"
+                    className="button"
+                    onClick={() => {
+                      setQuery('');
+                      inputRef.current?.focus();
+                    }}
+                  >
                     Clear search
                   </button>
                 </div>
               )
             ) : (
-              <div
-                className="search-results"
-                role="list"
-                aria-label={filtering ? 'Search results' : 'Recent sessions'}
-              >
-                {results.map((session) => (
-                  <div role="listitem" key={session.id}>
+              <div className="search-results" role="list" aria-label="Search results">
+                {visibleHits.map((hit) => (
+                  <div role="listitem" key={hit.id}>
                     <SessionResultRow
-                      session={session}
+                      session={hit}
                       now={now}
-                      loading={pendingSessionId === session.id}
-                      archived={archivedSet.has(session.id)}
-                      pinned={pinnedIds.includes(session.id)}
+                      loading={pendingSessionId === hit.id}
+                      archived={archivedSet.has(hit.id)}
+                      pinned={pinnedIds.includes(hit.id)}
+                      search={hit}
                       onOpen={onOpenSession}
                       onUnarchive={onUnarchive}
                     />

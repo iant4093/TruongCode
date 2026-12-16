@@ -10096,3 +10096,131 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
 .new-thread-stage {
   position: relative;
 }
+
+/* ------------------------------------------------- T24 full-text search -- */
+/* Search hits add a match count + snippet lines under the shared row's title
+   line. The title/project/time line keeps its T5.1/T20 layout inside
+   `.session-result-line`, so Home recents are visually unchanged. */
+.session-result-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.session-result-line {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  width: 100%;
+}
+
+.session-result-row.has-search {
+  align-items: flex-start;
+  padding: 8px 8px;
+}
+
+.session-result-row.has-search .session-result-icon {
+  padding-top: 2px;
+}
+
+.session-result-row.has-search .session-result-title {
+  line-height: 1.35;
+}
+
+.session-result-wrap.has-snippets {
+  align-items: flex-start;
+}
+
+.session-result-wrap.has-snippets .session-result-unarchive {
+  margin-top: 6px;
+}
+
+.session-result-count {
+  flex: none;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.session-result-snippets {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.session-result-snippet {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.session-result-source {
+  flex: none;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--text-muted);
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  line-height: 1.55;
+  white-space: nowrap;
+}
+
+.session-result-snippet-text {
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.search-snippet-hit {
+  border-radius: 2px;
+  background: rgba(255, 196, 84, 0.2);
+  color: var(--text-primary);
+  padding: 0 1px;
+}
+
+.search-hint {
+  margin: 20px 4px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+/* Keep the results region from collapsing while a debounced search runs. */
+.search-results {
+  min-height: 96px;
+}
+
+.search-loading {
+  min-height: 96px;
+  align-items: flex-start;
+}
+
+@media (max-width: 1080px) {
+  .session-result-count {
+    font-size: 10px;
+  }
+}
+
+html[data-resolved-scheme='light'] .search-snippet-hit {
+  background: #f3e3ba;
+  color: #1b1a17;
+}
+
+html[data-resolved-scheme='light'] .session-result-row:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.045);
+}
+
+html[data-resolved-scheme='light'] .session-result-source {
+  border-color: #d1ccc2;
+  color: #6a665d;
+}

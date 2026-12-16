@@ -9108,3 +9108,304 @@ async fn workspace_file_ipc_commands_search_and_read_are_registered_and_guarded(
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+// ===========================================================================
+// T24 — full-text session search (runtime + IPC wire)
+// ===========================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_sessions_covers_titles_and_transcripts_across_visible_workspaces() {
+    use opencode_storage::repository::{NewSession, SqliteRepository};
+
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let a_key = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap A")
+        .workspace_path;
+    let db_path = fixture
+        .paths
+        .data_dir
+        .join(opencode_tui::runtime::DB_FILENAME);
+    let repository = SqliteRepository::open(&db_path).expect("open repo");
+    let created = 1_700_000_000_000i64;
+
+    // Workspace A: one title-only match and one message-only match.
+    let a_title = repository
+        .create_session(
+            &NewSession::new(a_key.as_str(), TEST_MODEL).with_title("Composer rollout checklist"),
+        )
+        .expect("A title session");
+    let a_message = repository
+        .create_session(&NewSession::new(a_key.as_str(), TEST_MODEL).with_title("Deploy notes"))
+        .expect("A message session");
+    repository
+        .append_message(&Message::new(
+            a_message.id,
+            Role::User,
+            vec![MessagePart::text(
+                "The composer toolbar overflows at 940px.",
+            )],
+            created,
+        ))
+        .expect("append A message");
+
+    // A subagent child in A (title + transcript match) must stay out of hits.
+    let child = repository
+        .create_session(
+            &NewSession::new(a_key.as_str(), TEST_MODEL)
+                .with_title("Composer child delegation")
+                .with_parent_id(a_title.id),
+        )
+        .expect("child session");
+    repository
+        .append_message(&Message::new(
+            child.id,
+            Role::User,
+            vec![MessagePart::text("composer child transcript only")],
+            created,
+        ))
+        .expect("append child message");
+
+    // Workspace B: title + transcript match → two matches, top of the ranking.
+    let workspace_b = fixture.add_workspace("workspace-b");
+    let b_key = runtime
+        .open_workspace(&workspace_b.to_string_lossy())
+        .await
+        .expect("open B")
+        .workspace_path;
+    let b_session = repository
+        .create_session(
+            &NewSession::new(b_key.as_str(), TEST_MODEL).with_title("Composer notes in B"),
+        )
+        .expect("B session");
+    repository
+        .append_message(&Message::new(
+            b_session.id,
+            Role::Assistant,
+            vec![MessagePart::text(
+                "The composer settings panel is now live.",
+            )],
+            created,
+        ))
+        .expect("append B message");
+
+    // Stale workspace: directory removed after the session was stored, so it
+    // is not an openable project and must not be returned (matches Home).
+    let workspace_stale = fixture.add_workspace("workspace-search-stale");
+    let stale_key = opencode_core::normalize_path(
+        &opencode_tui::runtime::canonicalize_workspace(&workspace_stale)
+            .expect("canonicalize stale"),
+    );
+    let stale = repository
+        .create_session(
+            &NewSession::new(stale_key.as_str(), TEST_MODEL).with_title("Composer stale thread"),
+        )
+        .expect("stale session");
+    repository
+        .append_message(&Message::new(
+            stale.id,
+            Role::User,
+            vec![MessagePart::text("composer in a removed workspace")],
+            created,
+        ))
+        .expect("append stale message");
+    std::fs::remove_dir_all(&workspace_stale).expect("remove stale workspace");
+    drop(repository);
+
+    let hits = runtime
+        .search_sessions("  COMPOSER  ", None)
+        .await
+        .expect("full-text search");
+    let ids: Vec<Uuid> = hits.iter().map(|hit| hit.session.id).collect();
+    assert_eq!(
+        ids,
+        vec![b_session.id, a_title.id, a_message.id],
+        "title tier first (more matches first), then message-only; child and stale excluded"
+    );
+    assert_eq!(hits[0].session.workspace_path, b_key);
+    assert_eq!(hits[0].title_matches, 1);
+    assert_eq!(hits[0].message_matches, 1);
+    assert_eq!(hits[0].match_count, 2);
+    assert_eq!(hits[0].snippets.len(), 2);
+    assert_eq!(
+        hits[0].snippets[0].source,
+        crate::session_search::SearchSource::Title
+    );
+    assert_eq!(
+        hits[0].snippets[1].source,
+        crate::session_search::SearchSource::Message
+    );
+    assert_eq!(hits[1].session.workspace_path, a_key);
+    assert_eq!(hits[1].match_count, 1);
+    assert!(hits.iter().all(|hit| hit.session.id != child.id));
+    assert!(hits.iter().all(|hit| hit.session.parent_id.is_none()));
+    assert!(hits
+        .iter()
+        .all(|hit| hit.session.workspace_path != stale_key));
+    assert!(hits.windows(2).all(|pair| pair[0].score >= pair[1].score));
+
+    // Substring matching is case-insensitive across message text too.
+    let text_hits = runtime
+        .search_sessions("TOOLBAR OVERFLOWS", None)
+        .await
+        .expect("text search");
+    assert_eq!(text_hits.len(), 1);
+    assert_eq!(text_hits[0].session.id, a_message.id);
+    assert_eq!(text_hits[0].title_matches, 0);
+    assert_eq!(text_hits[0].message_matches, 1);
+    assert!(text_hits[0].snippets[0]
+        .text
+        .contains("composer toolbar overflows"));
+
+    // Title-only query reaches a title across projects.
+    let title_hits = runtime
+        .search_sessions("rollout", None)
+        .await
+        .expect("title search");
+    assert_eq!(title_hits.len(), 1);
+    assert_eq!(title_hits[0].session.id, a_title.id);
+    assert_eq!(title_hits[0].title_matches, 1);
+
+    // Short/empty queries return no hits; limit is honoured.
+    assert!(runtime
+        .search_sessions("", None)
+        .await
+        .expect("empty")
+        .is_empty());
+    assert!(runtime
+        .search_sessions("c", None)
+        .await
+        .expect("short")
+        .is_empty());
+    let limited = runtime
+        .search_sessions("composer", Some(1))
+        .await
+        .expect("limited search");
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].session.id, b_session.id);
+
+    // Archive state is a frontend overlay: the backend has no archive filter
+    // and still returns the session if a client marks it archived.
+    let archived_candidate = runtime
+        .search_sessions("notes in B", None)
+        .await
+        .expect("search");
+    assert_eq!(archived_candidate.len(), 1);
+    assert_eq!(archived_candidate[0].session.id, b_session.id);
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_search_ipc_command_is_registered_and_returns_wire_shape() {
+    use opencode_storage::repository::{NewSession, SqliteRepository};
+
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    let key = runtime.bootstrap().await.expect("bootstrap").workspace_path;
+    let db_path = fixture
+        .paths
+        .data_dir
+        .join(opencode_tui::runtime::DB_FILENAME);
+    let repository = SqliteRepository::open(&db_path).expect("open repo");
+    let session = repository
+        .create_session(&NewSession::new(key.as_str(), TEST_MODEL).with_title("Search wire thread"))
+        .expect("create session");
+    repository
+        .append_message(&Message::new(
+            session.id,
+            Role::User,
+            vec![MessagePart::text("Needle in the **wire** transcript.")],
+            1_700_000_000_000,
+        ))
+        .expect("append message");
+    // A second session matches the title only; used to verify limit/order.
+    let other = repository
+        .create_session(
+            &NewSession::new(key.as_str(), TEST_MODEL).with_title("Another needle title"),
+        )
+        .expect("create second session");
+    drop(repository);
+
+    // `search_sessions` is registered, takes `query` + optional camelCase
+    // `limit`, and returns flat snake_case hit fields + snippet highlight
+    // offsets in UTF-16 units.
+    let hits = invoke_ipc(
+        &webview,
+        "search_sessions",
+        json!({"query": "needle", "limit": 5}),
+    )
+    .expect("search_sessions IPC");
+    let rows = hits.as_array().expect("hits array");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0]["id"],
+        other.id.to_string(),
+        "title match ranks first"
+    );
+    assert_eq!(rows[0]["title_matches"], 1);
+    assert_eq!(rows[0]["snippets"][0]["source"], "title");
+    assert_eq!(rows[0]["snippets"][0]["text"], "Another needle title");
+    assert_eq!(rows[0]["snippets"][0]["highlights"][0]["start"], 8);
+    assert_eq!(rows[0]["snippets"][0]["highlights"][0]["end"], 14);
+    assert_eq!(
+        rows[1]["id"],
+        session.id.to_string(),
+        "message match body row"
+    );
+    assert_eq!(rows[1]["title"], "Search wire thread");
+    assert_eq!(rows[1]["workspace_path"], key);
+    assert_eq!(rows[1]["parent_id"], Value::Null);
+    assert_eq!(rows[1]["mode"], "build");
+    assert_eq!(rows[1]["model_id"], TEST_MODEL);
+    assert_eq!(rows[1]["title_matches"], 0);
+    assert_eq!(rows[1]["message_matches"], 1);
+    assert_eq!(rows[1]["tool_matches"], 0);
+    assert_eq!(rows[1]["match_count"], 1);
+    assert!(rows[1]["score"].as_u64().is_some());
+    assert!(rows[1]["updated_at"].as_i64().is_some());
+    let snippet = &rows[1]["snippets"][0];
+    assert_eq!(snippet["source"], "message");
+    assert_eq!(snippet["text"], "Needle in the wire transcript.");
+    assert_eq!(snippet["highlights"][0]["start"], 0);
+    assert_eq!(snippet["highlights"][0]["end"], 6);
+
+    // Missing/`null` limit uses the default; a short query returns [] cleanly.
+    let without_limit = invoke_ipc(&webview, "search_sessions", json!({"query": "wire"}))
+        .expect("search without limit");
+    assert_eq!(without_limit.as_array().map(Vec::len), Some(1));
+    let null_limit = invoke_ipc(
+        &webview,
+        "search_sessions",
+        json!({"query": "wire", "limit": null}),
+    )
+    .expect("search with null limit");
+    assert_eq!(null_limit.as_array().map(Vec::len), Some(1));
+    let short =
+        invoke_ipc(&webview, "search_sessions", json!({"query": "n"})).expect("short query IPC");
+    assert_eq!(short, json!([]));
+    let matching_sessions = invoke_ipc(
+        &webview,
+        "search_sessions",
+        json!({"query": "needle", "limit": 1}),
+    )
+    .expect("limited IPC");
+    assert_eq!(matching_sessions.as_array().map(Vec::len), Some(1));
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

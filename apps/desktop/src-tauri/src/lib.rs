@@ -30,6 +30,7 @@ pub mod commands;
 pub mod dto;
 pub mod export_file;
 pub mod remote;
+pub mod session_search;
 pub mod settings;
 pub mod setup;
 pub mod updater;
@@ -45,9 +46,10 @@ pub use commands::{
     delete_session, export_session_json, fork_session, get_composer_menu, get_home_overview,
     get_settings_overview, get_setup_info, list_models, list_projects, list_sessions, load_session,
     new_session, open_session_anywhere, open_workspace, read_workspace_file,
-    remove_permission_rule, rename_session, reply_permission, search_workspace_files, send_prompt,
-    set_mcp_server_enabled, set_model, set_permission, set_reasoning_effort, set_title_model,
-    switch_mode, undo_snapshot, upsert_mcp_server, workspace_relative_path, write_session_export,
+    remove_permission_rule, rename_session, reply_permission, search_sessions,
+    search_workspace_files, send_prompt, set_mcp_server_enabled, set_model, set_permission,
+    set_reasoning_effort, set_title_model, switch_mode, undo_snapshot, upsert_mcp_server,
+    workspace_relative_path, write_session_export,
 };
 pub use dto::{
     ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto, McpServerSettingDto, MessageDto,
@@ -60,6 +62,7 @@ pub use remote::{
     remote_tailscale_disable, remote_tailscale_enable, remote_tailscale_refresh, RemoteAuth,
     RemoteBackend, RemoteContext, RemoteControl, RemoteStatus,
 };
+pub use session_search::{SearchHighlight, SearchSource, SessionSearchHit, SessionSearchSnippet};
 pub use settings::{McpKeyValueInput, McpServerInput};
 pub use setup::CustomProviderInput;
 pub use setup::{KeySource, SetupInfo, SetupModel, SetupProvider};
@@ -199,6 +202,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             compact_now,
             check_update_feed,
             install_native_update,
+            search_sessions,
             search_workspace_files,
             read_workspace_file,
             remote_status,

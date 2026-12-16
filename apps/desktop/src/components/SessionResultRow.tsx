@@ -4,10 +4,42 @@
 // T20 adds a small pin marker and, for Search's "Show archived" rows, an
 // "Archived" badge plus a separate Unarchive action (a wrapper div keeps the
 // two buttons from nesting).
+// T24: Search full-text hits add a match count and up to two plain-text
+// snippets with safe query highlights (host UTF-16 offsets split into React
+// text segments — never HTML).
 import { Archive, ArchiveRestore, Loader2, MessageSquare, Pin } from 'lucide-react';
-import type { HomeSession } from '../contract';
+import type { HomeSession, SessionSearchHit } from '../contract';
 import { formatRelativeTime } from '../lib/format';
 import { homeSessionMeta, homeSessionProject, homeSessionTitle } from '../lib/home';
+import {
+  highlightSegments,
+  matchCountLabel,
+  sourceLabel,
+  type HighlightSegment,
+} from '../lib/search';
+
+function SnippetText({
+  text,
+  highlights,
+}: {
+  text: string;
+  highlights: SessionSearchHit['snippets'][number]['highlights'];
+}) {
+  const segments: HighlightSegment[] = highlightSegments(text, highlights);
+  return (
+    <>
+      {segments.map((segment, index) =>
+        segment.match ? (
+          <mark className="search-snippet-hit" key={index}>
+            {segment.text}
+          </mark>
+        ) : (
+          <span key={index}>{segment.text}</span>
+        ),
+      )}
+    </>
+  );
+}
 
 export function SessionResultRow({
   session,
@@ -15,6 +47,7 @@ export function SessionResultRow({
   loading = false,
   archived = false,
   pinned = false,
+  search,
   onOpen,
   onUnarchive,
 }: {
@@ -23,6 +56,8 @@ export function SessionResultRow({
   loading?: boolean;
   archived?: boolean;
   pinned?: boolean;
+  /** T24 full-text hit: match count + snippets rendered under the title line. */
+  search?: Pick<SessionSearchHit, 'match_count' | 'snippets'>;
   onOpen: (sessionId: string) => void;
   /** Present on Search rows when the session is archived (Unarchive button). */
   onUnarchive?: (sessionId: string) => void;
@@ -30,17 +65,24 @@ export function SessionResultRow({
   const title = homeSessionTitle(session);
   const project = homeSessionProject(session);
   const meta = homeSessionMeta(session, now);
+  const matchLabel = search ? matchCountLabel(search.match_count) : '';
+  const snippets = search?.snippets ?? [];
+  const hasSnippets = snippets.length > 0;
   return (
-    <div className={`session-result-wrap${archived ? ' is-archived' : ''}`}>
+    <div
+      className={`session-result-wrap${archived ? ' is-archived' : ''}${hasSnippets ? ' has-snippets' : ''}`}
+    >
       <button
         type="button"
-        className={`session-result-row${archived ? ' is-archived' : ''}`}
+        className={`session-result-row${archived ? ' is-archived' : ''}${hasSnippets ? ' has-search' : ''}`}
         onClick={() => onOpen(session.id)}
         disabled={loading}
         title={`${title} — ${session.workspace_path} · ${formatRelativeTime(session.updated_at, now)}${
           archived ? ' · Archived' : ''
+        }${search ? ` · ${matchLabel}` : ''}`}
+        aria-label={`${title} — ${meta}${archived ? ' — Archived' : ''}${
+          search ? ` — ${matchLabel}` : ''
         }`}
-        aria-label={`${title} — ${meta}${archived ? ' — Archived' : ''}`}
       >
         <span className="session-result-icon" aria-hidden="true">
           {loading ? (
@@ -51,17 +93,40 @@ export function SessionResultRow({
             <MessageSquare size={14} />
           )}
         </span>
-        <span className="session-result-title">{title}</span>
-        {pinned && (
-          <span className="session-result-pin" aria-hidden="true" title="Pinned">
-            <Pin size={11} strokeWidth={1.8} />
+        <span className="session-result-content">
+          <span className="session-result-line">
+            <span className="session-result-title">{title}</span>
+            {pinned && (
+              <span className="session-result-pin" aria-hidden="true" title="Pinned">
+                <Pin size={11} strokeWidth={1.8} />
+              </span>
+            )}
+            {archived && <span className="session-result-badge">Archived</span>}
+            {search && <span className="session-result-count">{matchLabel}</span>}
+            <span className="session-result-project" title={session.workspace_path}>
+              {loading ? 'Opening…' : project}
+            </span>
+            <span className="session-result-time">
+              {loading ? '' : formatRelativeTime(session.updated_at, now)}
+            </span>
           </span>
-        )}
-        {archived && <span className="session-result-badge">Archived</span>}
-        <span className="session-result-project" title={session.workspace_path}>
-          {loading ? 'Opening…' : project}
+          {hasSnippets && (
+            <span className="session-result-snippets">
+              {snippets.map((snippet, index) => (
+                <span
+                  className="session-result-snippet"
+                  key={`${snippet.source}-${index}`}
+                  data-source={snippet.source}
+                >
+                  <span className="session-result-source">{sourceLabel(snippet.source)}</span>
+                  <span className="session-result-snippet-text">
+                    <SnippetText text={snippet.text} highlights={snippet.highlights} />
+                  </span>
+                </span>
+              ))}
+            </span>
+          )}
         </span>
-        <span className="session-result-time">{loading ? '' : formatRelativeTime(session.updated_at, now)}</span>
       </button>
       {archived && onUnarchive && (
         <button
