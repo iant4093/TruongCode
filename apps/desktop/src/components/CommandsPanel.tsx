@@ -1,4 +1,4 @@
-// Settings → Commands (T79): manage custom slash commands loaded from
+// Settings → Commands (T79/T91): manage custom slash commands loaded from
 // `.opencode/commands/*.md` (Project) and the global `commands/` folder.
 //
 // The list shows every project/global file row (including a global command
@@ -6,24 +6,37 @@
 // template preview, scope badge and preserved-frontmatter hint. New/Edit uses
 // an accessible dialog with the same validation as the Rust host (slug name,
 // reserved built-in names, description ≤200 chars, hint ≤120 chars, template
-// ≤16 KiB), focus trap, Escape cancel and Cmd/Ctrl+Enter save. Delete asks for
-// confirmation and names the exact file it removes. Saving/deleting is allowed
-// while a turn runs: the slash menu is read live and the turn is untouched.
+// ≤16 KiB), focus trap, Escape cancel and Cmd/Ctrl+Enter save. T91 adds the
+// Agent select (Default/Build/Plan/custom agents, plus Explore/General for
+// subtasks), the provider-grouped Model select (Session model + catalog) and
+// the Run as subtask checkbox; rows show agent/model/subtask badges and flag
+// values that are no longer available. Delete asks for confirmation and names
+// the exact file it removes. Saving/deleting is allowed while a turn runs:
+// the slash menu is read live and the turn is untouched.
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { AlertTriangle, Command, Pencil, Plus, Trash2, X } from 'lucide-react';
 import type {
+  CustomAgentSetting,
   CustomCommandInput,
   CustomCommandScope,
   CustomCommandSetting,
+  ModelDto,
   SettingsOverview,
 } from '../contract';
 import {
   COMMAND_ARGUMENT_HINT_MAX_CHARS,
+  COMMAND_AGENT_MAX_CHARS,
   COMMAND_BODY_MAX_BYTES,
   COMMAND_DESCRIPTION_MAX_CHARS,
+  COMMAND_MODEL_MAX_CHARS,
   COMMAND_NAME_MAX_CHARS,
   commandBodyByteLength,
+  commandAgentIssue,
+  commandAgentOptions,
+  commandModelGroups,
+  commandModelIssue,
+  commandModelLabel,
   commandNameFormatError,
   customCommandDescription,
   customCommandFormFromSetting,
@@ -35,6 +48,7 @@ import {
   customCommandFormHasErrors,
   isReservedCommandName,
   validateCustomCommandForm,
+  type CustomCommandValidationContext,
   type CustomCommandFormErrors,
   type CustomCommandFormState,
 } from '../lib/commands';
@@ -69,12 +83,18 @@ function RetryRow({ error, onRetry }: { error: string; onRetry: () => void }) {
  */
 export function CustomCommandModal({
   setting,
+  models,
+  agents,
   disabled = false,
   onCancel,
   onSave,
 }: {
   /** The row being edited, or null to create a new command. */
   setting: CustomCommandSetting | null;
+  /** T91: catalog models for the grouped Model select + validation. */
+  models?: readonly ModelDto[];
+  /** T91: loaded custom agents for the Agent select + validation. */
+  agents?: readonly CustomAgentSetting[];
   /** True while an update is installing (dialog read-only). */
   disabled?: boolean;
   onCancel: () => void;
@@ -92,6 +112,8 @@ export function CustomCommandModal({
   const nameRef = useRef<HTMLInputElement>(null);
   const descriptionRef = useRef<HTMLInputElement>(null);
   const hintRef = useRef<HTMLInputElement>(null);
+  const agentRef = useRef<HTMLSelectElement>(null);
+  const modelRef = useRef<HTMLSelectElement>(null);
   const bodyRef = useRef<HTMLTextAreaElement>(null);
   const savingRef = useRef(false);
   const blockedRef = useRef(false);
@@ -108,6 +130,13 @@ export function CustomCommandModal({
     else nameRef.current?.focus();
   }, [editing]);
 
+  const customAgents = agents ?? [];
+  const catalogModels = models ?? [];
+  const validationContext: CustomCommandValidationContext = {
+    agents: customAgents,
+    ...(models !== undefined ? { models } : {}),
+  };
+
   function patch(next: Partial<CustomCommandFormState>) {
     setForm((previous) => ({ ...previous, ...next }));
     setErrors(null);
@@ -116,13 +145,15 @@ export function CustomCommandModal({
 
   async function save() {
     if (savingRef.current || disabled) return;
-    const nextErrors = validateCustomCommandForm(form);
+    const nextErrors = validateCustomCommandForm(form, validationContext);
     if (customCommandFormHasErrors(nextErrors)) {
       setErrors(nextErrors);
       setServerError(null);
       if (nextErrors.name !== undefined) nameRef.current?.focus();
       else if (nextErrors.description !== undefined) descriptionRef.current?.focus();
       else if (nextErrors.argumentHint !== undefined) hintRef.current?.focus();
+      else if (nextErrors.agent !== undefined) agentRef.current?.focus();
+      else if (nextErrors.model !== undefined) modelRef.current?.focus();
       else bodyRef.current?.focus();
       return;
     }
@@ -158,6 +189,14 @@ export function CustomCommandModal({
   const bodyBytes = commandBodyByteLength(form.body.trim());
   const bodyOver = bodyBytes > COMMAND_BODY_MAX_BYTES;
   const usesArguments = customCommandTemplateUsesArguments(form.body);
+  // T91: Agent select choices depend on Run as subtask (subagent-only agents
+  // are offered only for subtasks). A saved value that is no longer available
+  // stays visible in the list and is rejected by validation on save.
+  const agentOptions = commandAgentOptions(customAgents, form.subtask, form.agent);
+  const modelGroups = commandModelGroups(catalogModels);
+  const modelValue = form.model.trim();
+  const modelKnown =
+    modelValue.length === 0 || catalogModels.some((model) => model.id === modelValue);
 
   function scopeOption(scope: CustomCommandScope) {
     const selected = form.scope === scope;
@@ -216,8 +255,8 @@ export function CustomCommandModal({
             </h3>
             <p id="command-dialog-desc" className="muted">
               {editing
-                ? 'Saves the Markdown file in place. Other frontmatter keys are preserved.'
-                : 'Create a reusable prompt for /name. It appears in the / menu as soon as you save.'}
+                ? 'Saves the Markdown file in place. Agent, Model and Run as subtask write frontmatter; other keys are preserved.'
+                : 'Create a reusable prompt for /name. Agent, Model and Run as subtask are optional; the command appears in the / menu as soon as you save.'}
             </p>
           </div>
           <button
@@ -327,6 +366,101 @@ export function CustomCommandModal({
               Shown after /{form.name.trim().length > 0 ? form.name.trim() : 'name'} in the menu. Leave blank for none.
             </span>
             <FieldError id="command-hint-error" message={errors?.argumentHint} />
+          </label>
+
+          <div className="commands-exec-grid">
+            <label className="settings-field commands-field" htmlFor="command-agent">
+              <span className="commands-label-row">
+                <span>Agent</span>
+                <span className="muted commands-count">
+                  optional · {COMMAND_AGENT_MAX_CHARS} max
+                </span>
+              </span>
+              <select
+                ref={agentRef}
+                id="command-agent"
+                className="text-input commands-select"
+                value={form.agent}
+                onChange={(event) => patch({ agent: event.target.value })}
+                disabled={saving || disabled}
+                aria-invalid={errors?.agent ? 'true' : undefined}
+                aria-describedby="command-agent-help command-agent-error"
+              >
+                {agentOptions.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+              <span id="command-agent-help" className="muted commands-hint">
+                Run this command with a specific agent. Default uses the chat&apos;s current agent;
+                Explore and General are subagents and require Run as subtask.
+              </span>
+              <FieldError id="command-agent-error" message={errors?.agent} />
+            </label>
+
+            <label className="settings-field commands-field" htmlFor="command-model">
+              <span className="commands-label-row">
+                <span>Model</span>
+                <span className="muted commands-count">
+                  optional · {COMMAND_MODEL_MAX_CHARS} max
+                </span>
+              </span>
+              <select
+                ref={modelRef}
+                id="command-model"
+                className="text-input commands-select"
+                value={form.model}
+                onChange={(event) => patch({ model: event.target.value })}
+                disabled={saving || disabled}
+                aria-invalid={errors?.model ? 'true' : undefined}
+                aria-describedby="command-model-help command-model-error"
+              >
+                <option value="">Session model — use the chat&apos;s current model</option>
+                {modelGroups.map((group) => (
+                  <optgroup key={group.providerId} label={group.providerLabel}>
+                    {group.models.map((model) => (
+                      <option key={model.id} value={model.id}>
+                        {model.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+                {!modelKnown && (
+                  <option value={form.model}>
+                    {form.model} — not in the current catalog
+                  </option>
+                )}
+              </select>
+              <span id="command-model-help" className="muted commands-hint">
+                Run this command&apos;s turn on a catalog model. Session model keeps the chat&apos;s
+                current model (or the selected agent&apos;s own model override).
+                {modelValue.length > 0 && modelKnown && (
+                  <> Current: {commandModelLabel(catalogModels, modelValue)}.</>
+                )}
+              </span>
+              <FieldError id="command-model-error" message={errors?.model} />
+            </label>
+          </div>
+
+          <label className="commands-checkbox-row" htmlFor="command-subtask">
+            <input
+              id="command-subtask"
+              type="checkbox"
+              checked={form.subtask}
+              onChange={(event) => patch({ subtask: event.target.checked })}
+              disabled={saving || disabled}
+              aria-describedby="command-subtask-help"
+            />
+            <span className="commands-checkbox-copy">
+              <span className="commands-checkbox-title">Run as subtask</span>
+              <span id="command-subtask-help" className="muted commands-hint">
+                Runs the expanded prompt as a child task in its own session instead of a main turn.
+                The child gets the selected agent&apos;s prompt, model, tools and permissions; when
+                it finishes its result is appended here as a subtask entry, and this chat&apos;s
+                agent, model and context stay unchanged.
+              </span>
+            </span>
           </label>
 
           <div className="settings-field commands-field">
@@ -546,6 +680,7 @@ export function CommandsPanel({
   phase,
   locked,
   overview,
+  models,
   loading,
   error,
   onRetry,
@@ -556,6 +691,8 @@ export function CommandsPanel({
   /** True while an app update is installing. */
   locked: boolean;
   overview: SettingsOverview | null;
+  /** T91: catalog models for row validation + the editor's grouped Model select. */
+  models?: readonly ModelDto[];
   loading: boolean;
   error: string | null;
   onRetry: () => void;
@@ -571,6 +708,8 @@ export function CommandsPanel({
 
   const rows = overview?.custom_commands ?? [];
   const notices = overview?.custom_command_notices ?? [];
+  const customAgents = overview?.custom_agents ?? [];
+  const catalogModels = models ?? [];
   const effectiveCount = rows.filter((row) => !row.shadowed).length;
   const projectCount = rows.filter((row) => row.scope === 'project').length;
   const globalCount = rows.filter((row) => row.scope === 'global').length;
@@ -722,6 +861,19 @@ export function CommandsPanel({
                 const editable = customCommandEditable(row);
                 const reserved = isReservedCommandName(row.name);
                 const formatError = commandNameFormatError(row.name);
+                // T91: flag agent/model values that are no longer available
+                // in the current workspace config (row stays editable; the
+                // editor validation requires a fix or a clear before saving).
+                const agentValue = (row.agent ?? '').trim();
+                const modelValue = (row.model ?? '').trim();
+                const agentIssue =
+                  agentValue.length > 0
+                    ? commandAgentIssue(agentValue, row.subtask === true, customAgents)
+                    : null;
+                const modelIssue =
+                  modelValue.length > 0 && models !== undefined
+                    ? commandModelIssue(modelValue, models)
+                    : null;
                 const title = reserved
                   ? `/${row.name} is a built-in command name; this pre-existing file can be deleted but not edited here.`
                   : formatError !== null
@@ -748,6 +900,48 @@ export function CommandsPanel({
                         {row.shadowed && (
                           <Badge tone="muted" title="Hidden in the slash menu by a same-named project command; the file still exists.">
                             Shadowed by project
+                          </Badge>
+                        )}
+                        {agentValue.length > 0 && (
+                          <Badge
+                            tone={agentIssue !== null ? 'danger' : 'info'}
+                            title={
+                              agentIssue !== null
+                                ? agentIssue
+                                : `Runs this command with agent ${agentValue}.`
+                            }
+                          >
+                            agent: {agentValue}
+                          </Badge>
+                        )}
+                        {agentIssue !== null && (
+                          <Badge tone="danger" title={agentIssue}>
+                            Invalid agent
+                          </Badge>
+                        )}
+                        {modelValue.length > 0 && (
+                          <Badge
+                            tone={modelIssue !== null ? 'danger' : 'info'}
+                            title={
+                              modelIssue !== null
+                                ? modelIssue
+                                : `Runs this command on ${commandModelLabel(catalogModels, modelValue)}.`
+                            }
+                          >
+                            model: {modelValue}
+                          </Badge>
+                        )}
+                        {modelIssue !== null && (
+                          <Badge tone="danger" title={modelIssue}>
+                            Invalid model
+                          </Badge>
+                        )}
+                        {row.subtask === true && (
+                          <Badge
+                            tone="warn"
+                            title="Runs as a child task in its own session; the result is appended to this chat as a subtask entry."
+                          >
+                            subtask
                           </Badge>
                         )}
                         {reserved && (
@@ -819,8 +1013,9 @@ export function CommandsPanel({
           )}
           <p className="muted settings-footnote commands-footnote">
             Saving updates the <code>/</code> menu immediately without restarting. Commands are
-            plain Markdown templates: they run no shell code and cannot restrict tools. Agent/model/
-            subtask frontmatter is preserved when present but not editable here.
+            plain Markdown templates: they run no shell code and cannot restrict tools. Agent,
+            model and subtask frontmatter is interpreted when the typed command is sent, queued or
+            steered into the next turn; other frontmatter keys are preserved.
           </p>
         </>
       )}
@@ -828,6 +1023,8 @@ export function CommandsPanel({
       {editor !== null && (
         <CustomCommandModal
           setting={editor === 'new' ? null : editor}
+          models={models}
+          agents={customAgents}
           disabled={locked}
           onCancel={() => setEditor(null)}
           onSave={async (input) => {

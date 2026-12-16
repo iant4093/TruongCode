@@ -212,11 +212,12 @@ pub use auth::{
 };
 pub use commands::{
     delete_custom_command, load_commands, load_custom_commands, save_custom_command,
-    validate_argument_hint, validate_command_body, validate_command_name,
-    validate_command_name_format, validate_description, CommandDefinition, CommandFileEntry,
-    CommandStoreError, CustomCommandInput, LoadedCustomCommands, COMMAND_ARGUMENT_HINT_MAX_CHARS,
-    COMMAND_BODY_MAX_BYTES, COMMAND_DESCRIPTION_MAX_CHARS, COMMAND_NAME_MAX_CHARS,
-    RESERVED_COMMAND_NAMES,
+    validate_argument_hint, validate_command_agent, validate_command_body, validate_command_model,
+    validate_command_name, validate_command_name_format, validate_description, CommandDefinition,
+    CommandFileEntry, CommandStoreError, CustomCommandInput, LoadedCustomCommands,
+    BUILTIN_AGENT_NAMES, COMMAND_AGENT_MAX_CHARS, COMMAND_ARGUMENT_HINT_MAX_CHARS,
+    COMMAND_BODY_MAX_BYTES, COMMAND_DESCRIPTION_MAX_CHARS, COMMAND_MODEL_MAX_CHARS,
+    COMMAND_NAME_MAX_CHARS, RESERVED_COMMAND_NAMES,
 };
 pub use error::{ConfigError, MissingApiKey};
 pub use instructions::{

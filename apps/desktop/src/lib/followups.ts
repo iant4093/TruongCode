@@ -17,7 +17,14 @@
 //   Cmd/Ctrl+Enter queue too instead of dropping the prompt; Shift+Enter keeps
 //   its newline meaning.
 //
+// T91: a queued item may carry the per-invocation overrides expanded from a
+// typed custom command (`agent`, `model`, `subtask`, `title`); they are
+// validated on load/save and re-sent with the prompt when the item drains.
+//
 // No React/DOM/Tauri here so the logic is unit-testable in isolation.
+
+import type { CommandOverrides } from '../contract';
+import { cleanCommandOverrides } from './commands';
 
 export interface FollowUpStorage {
   getItem: (key: string) => string | null;
@@ -29,6 +36,11 @@ export interface QueuedPrompt {
   id: string;
   text: string;
   createdAt: number;
+  /**
+   * T91: per-invocation overrides expanded from a typed custom command.
+   * Absent for ordinary prompts and for commands without execution frontmatter.
+   */
+  overrides?: CommandOverrides;
 }
 
 /** Bucket key (`new` or `session:<id>`) → ordered prompts, oldest first. */
@@ -58,6 +70,8 @@ export interface EnqueueOptions {
   id?: string;
   /** Injectable clock for deterministic createdAt values. */
   now?: number;
+  /** T91: per-invocation overrides to carry with the queued prompt. */
+  overrides?: CommandOverrides | null;
 }
 
 export type EnqueueResult =
@@ -118,7 +132,8 @@ function cleanItem(value: unknown, seen: Set<string>): QueuedPrompt | null {
     value.createdAt >= 0
       ? Math.trunc(value.createdAt)
       : 0;
-  return { id: rawId, text: rawText, createdAt };
+  const overrides = cleanCommandOverrides(value.overrides);
+  return { id: rawId, text: rawText, createdAt, ...(overrides !== null ? { overrides } : {}) };
 }
 
 function cleanItems(source: unknown): QueuedPrompt[] {
@@ -260,10 +275,12 @@ export function enqueuePrompt(
     typeof options.now === 'number' && Number.isFinite(options.now)
       ? Math.trunc(options.now)
       : Date.now();
+  const overrides = cleanCommandOverrides(options.overrides);
   const item: QueuedPrompt = {
     id: uniqueQueueId(current, now, options.id),
     text,
     createdAt: now,
+    ...(overrides !== null ? { overrides } : {}),
   };
   return { ok: true, store: setBucket(store, key, [...current, item]), item };
 }

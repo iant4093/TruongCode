@@ -117,6 +117,7 @@ import {
   upsertMcpServer,
   writeSessionExport,
   type AgentEvent,
+  type CommandOverrides,
   type ComposerCommand,
   type ComposerMenu,
   type ComposerSkill,
@@ -257,7 +258,12 @@ import {
   matchMcpPromptDraft,
   mcpPromptUsage,
 } from './lib/composer';
-import { expandCustomCommandTemplate, matchCustomCommandDraft } from './lib/commands';
+import {
+  commandOverridesForMatch,
+  expandCustomCommandTemplate,
+  hasCommandOverrides,
+  matchCustomCommandDraft,
+} from './lib/commands';
 import { sameProjectPath, shellBreadcrumb } from './lib/projects';
 import {
   closeWorkspaceDock,
@@ -1746,7 +1752,10 @@ export function App() {
         const item = queueForSession(queuesRef.current, sessionId)[0];
         if (item === undefined) return;
         try {
-          const result = await sendPromptToSession(sessionId, item.text);
+          // T91: carry the queued custom-command overrides (agent/model/
+          // subtask) through the hidden-session send as well.
+          const queuedOverrides = item.overrides ?? null;
+          const result = await sendPromptToSession(sessionId, item.text, queuedOverrides);
           commitQueues(removeQueuedPrompt(queuesRef.current, sessionId, item.id));
           const nextHistory = recordPrompt(promptHistoryRef.current, item.text);
           promptHistoryRef.current = nextHistory;
@@ -1754,7 +1763,12 @@ export function App() {
           lastResyncAtRef.current = Date.now();
           update((s) => ({
             ...s,
-            board: markSessionRunning(s.board, result.session_id),
+            // A subtask command runs in a child session; the hidden parent is
+            // not busy, so it must not be marked as a running main turn.
+            board:
+              queuedOverrides?.subtask === true
+                ? s.board
+                : markSessionRunning(s.board, result.session_id),
           }));
           return;
         } catch (reason) {
@@ -1832,6 +1846,48 @@ export function App() {
       if (before.board.activeSessionId !== null) {
         hiddenRunningRef.current.delete(before.board.activeSessionId);
       }
+      // T91: a queued subtask command drains as a real child task, not a main
+      // optimistic turn. The parent stays idle; the result appears as a
+      // `subtask` tool entry when the child finishes (resync on its
+      // `turn_finished`). A failure restores the item at the head of the queue.
+      const queuedOverrides = current.overrides ?? null;
+      if (queuedOverrides?.subtask === true) {
+        update((s) => ({
+          ...s,
+          historyCursor: null,
+          historyDraft: '',
+          followLatest: true,
+          showJump: false,
+          ...(options.focus ? { focusSignal: s.focusSignal + 1 } : null),
+        }));
+        try {
+          const result = await sendPrompt(current.text, undefined, queuedOverrides);
+          const nextHistory = recordPrompt(promptHistoryRef.current, current.text);
+          promptHistoryRef.current = nextHistory;
+          savePromptHistory(nextHistory);
+          const wasNewThread = targetSessionId === null;
+          update((s) => ({ ...s, board: adoptSentSession(s.board, result.session_id) }));
+          const migrated = wasNewThread ? migrateNewThreadData(result.session_id) : 0;
+          lastResyncAtRef.current = Date.now();
+          afterSessionAdopted(result.session_id, migrated);
+          pushToast(
+            'info',
+            'Subtask started — its result will appear in this chat when it finishes.',
+          );
+          void resync();
+        } catch (reason) {
+          const message = describeError(reason);
+          commitQueues(restoreQueuedPrompt(queuesRef.current, targetSessionId, current));
+          pendingDrainRef.current = null;
+          clearDrainTimer();
+          pushToast(
+            'error',
+            `Couldn’t send the queued subtask: ${message} It’s still queued.`,
+          );
+          void resync();
+        }
+        return;
+      }
       const optimistic = beginOptimisticTurn(before.board, current.text, Date.now());
       const turnId = optimistic.turns[optimistic.turns.length - 1]?.id ?? null;
       update((s) => ({
@@ -1844,7 +1900,7 @@ export function App() {
         ...(options.focus ? { focusSignal: s.focusSignal + 1 } : null),
       }));
       try {
-        const result = await sendPrompt(current.text);
+        const result = await sendPrompt(current.text, undefined, queuedOverrides);
         // Prompt history records prompts when they are actually sent, never
         // when they are merely queued.
         const nextHistory = recordPrompt(promptHistoryRef.current, current.text);
@@ -1947,8 +2003,12 @@ export function App() {
     // once. Cards are cleared only after a successful enqueue; a rejected
     // enqueue (full / too long) leaves the draft, quotes and queue untouched.
     const composed = composePromptWithQuotes(expanded?.text ?? cur.draft, cur.quotes);
+    // T91: a typed custom command keeps its per-invocation overrides with the
+    // queued item (agent/model/subtask/title); ordinary prompts pass null.
+    const overrides = expanded?.overrides ?? null;
     const result = enqueuePrompt(queuesRef.current, sessionId, composed, {
       now: Date.now(),
+      overrides,
     });
     if (!result.ok) {
       if (result.reason === 'full') {
@@ -2013,6 +2073,20 @@ export function App() {
     if (expanded !== null && 'busy' in expanded) return;
     if (expanded !== null && 'error' in expanded) {
       pushToast('error', expanded.error);
+      return;
+    }
+    // T91: a steered turn cannot change its agent/model mid-flight, and a
+    // subtask command must run as its own child task. Commands carrying any
+    // execution override are queued as a follow-up instead (the queue stores
+    // the overrides and drains them with the normal send path once idle), so
+    // the same agent/model/subtask rules apply without losing text.
+    const steerOverrides = expanded?.overrides ?? null;
+    if (hasCommandOverrides(steerOverrides)) {
+      pushToast(
+        'info',
+        'This command sets an agent/model or runs as a subtask — queued for the next turn.',
+      );
+      await handleQueueDraft();
       return;
     }
     const composed = composePromptWithQuotes(expanded?.text ?? cur.draft, cur.quotes);
@@ -2177,15 +2251,29 @@ export function App() {
   // positional arguments (appended after a blank line when no placeholder is
   // present). Built-ins, MCP prompts (`server:prompt`) and unknown names still
   // fall through unchanged.
+  //
+  // T91: the matched command's `agent` / `model` / `subtask` frontmatter is
+  // returned as per-invocation overrides. Commands without those fields return
+  // `overrides: null`, keeping every pre-T91 payload unchanged. An invalid
+  // agent/model is rejected by the host at the send boundary (clean error, no
+  // turn, draft restored) — never sent as a half-expanded prompt.
   async function expandCommandDraft(
     rawDraft: string,
-  ): Promise<{ text: string } | { error: string } | { busy: true } | null> {
+  ): Promise<
+    | { text: string; overrides: CommandOverrides | null }
+    | { error: string }
+    | { busy: true }
+    | null
+  > {
     const customMatch = matchCustomCommandDraft(
       rawDraft,
       ref.current.composerMenu?.commands ?? [],
     );
     if (customMatch !== null) {
-      return { text: expandCustomCommandTemplate(customMatch.template, customMatch.argsText) };
+      return {
+        text: expandCustomCommandTemplate(customMatch.template, customMatch.argsText),
+        overrides: commandOverridesForMatch(customMatch),
+      };
     }
     const match = matchMcpPromptDraft(rawDraft, ref.current.composerMenu?.mcp_prompts ?? []);
     if (match === null) return null;
@@ -2207,7 +2295,7 @@ export function App() {
         match.prompt.name,
         validated.arguments,
       );
-      return { text: result.text };
+      return { text: result.text, overrides: null };
     } catch (reason) {
       return { error: describeError(reason) };
     } finally {
@@ -4254,6 +4342,18 @@ export function App() {
       } else {
         void resync();
       }
+      // T91: a `subtask: true` command's child session finishes just before
+      // its result is appended to the parent transcript as a `subtask` tool
+      // entry. Refresh once more shortly after a non-active child finish so
+      // the entry appears even when the first resync raced the append.
+      if (event.session_id !== cur.board.activeSessionId) {
+        const known = cur.board.sessions.find((session) => session.id === event.session_id);
+        if (known === undefined || known.parent_id !== null) {
+          window.setTimeout(() => {
+            if (ref.current.phase === 'ready') void resync();
+          }, 350);
+        }
+      }
     }
 
     // Fatal error events can arrive without a follow-up turn_finished; notify
@@ -4407,6 +4507,17 @@ export function App() {
     // created session while `send_prompt` is still in flight, so the board's
     // active id at resolution time is not a reliable "was new thread" signal.
     const startingSessionId = cur.board.activeSessionId;
+    // T91: per-invocation overrides from the typed custom command's
+    // frontmatter (`null` for every other draft, keeping old payloads intact).
+    const overrides = expanded?.overrides ?? null;
+    if (overrides?.subtask === true && images.length > 0) {
+      pushToast(
+        'error',
+        'Subtask commands are text-only — remove the staged images or turn off Run as subtask.',
+      );
+      sendInFlightRef.current = false;
+      return;
+    }
     // A direct send supersedes any pending auto-drain for this thread; the
     // queue itself stays untouched and (after a successful natural turn) its
     // head auto-sends next. Held-queue flags are cleared on success below.
@@ -4423,6 +4534,55 @@ export function App() {
     // other background sessions keep their live caches.
     if (cur.board.activeSessionId !== null) {
       hiddenRunningRef.current.delete(cur.board.activeSessionId);
+    }
+    // T91: `subtask: true` starts a real child task instead of a main turn.
+    // There is no optimistic main bubble; the parent stays idle and resyncs
+    // when the child finishes so the `subtask` tool entry appears. A rejected
+    // send restores the raw draft and shows a clean error (nothing is sent).
+    if (overrides?.subtask === true) {
+      persistDraftForSession(cur.board.activeSessionId, '');
+      update((s) => ({
+        ...s,
+        draft: '',
+        quotes: [],
+        historyCursor: null,
+        historyDraft: '',
+        focusSignal: s.focusSignal + 1,
+      }));
+      try {
+        const result = await sendPrompt(prompt, undefined, overrides);
+        const nextHistory = recordPrompt(promptHistoryRef.current, prompt);
+        promptHistoryRef.current = nextHistory;
+        savePromptHistory(nextHistory);
+        const wasNewThread = startingSessionId === null;
+        update((s) => ({ ...s, board: adoptSentSession(s.board, result.session_id) }));
+        const migrated = wasNewThread ? migrateNewThreadData(result.session_id) : 0;
+        heldQueuesRef.current.delete(queueStorageKey(startingSessionId));
+        afterSessionAdopted(result.session_id, migrated);
+        lastResyncAtRef.current = Date.now();
+        pushToast(
+          'info',
+          'Subtask started — its result will appear in this chat when it finishes.',
+        );
+        void resync();
+      } catch (reason) {
+        const message = describeError(reason);
+        if (ref.current.draft.length === 0) {
+          persistDraftForSession(ref.current.board.activeSessionId, rawDraft);
+        }
+        update((s) => ({
+          ...s,
+          board: commandFailed(s.board, message),
+          draft: s.draft.length === 0 ? rawDraft : s.draft,
+          quotes: s.quotes.length === 0 ? quotes : s.quotes,
+          historyCursor: null,
+          historyDraft: '',
+        }));
+        pushToast('error', message);
+      } finally {
+        sendInFlightRef.current = false;
+      }
+      return;
     }
     // Sending clears the current session's saved draft immediately (the host
     // now owns the prompt). History is only recorded after a successful send.
@@ -4452,8 +4612,8 @@ export function App() {
       // sends keep the exact historical `sendPrompt(prompt)` payload.
       const result =
         images.length > 0
-          ? await sendPrompt(prompt, attachmentInputs(images))
-          : await sendPrompt(prompt);
+          ? await sendPrompt(prompt, attachmentInputs(images), overrides)
+          : await sendPrompt(prompt, undefined, overrides);
       // Remember real prompts (trimmed, newest first, consecutive duplicates
       // collapsed). Slash commands never reach handleSend.
       const nextHistory = recordPrompt(promptHistoryRef.current, prompt);

@@ -2,13 +2,32 @@
 // host, list formatting, slash-draft matching (`/name args`) and template
 // expansion (`$ARGUMENTS`, `$1..$N`, append fallback, single-pass).
 import { describe, expect, it } from 'vitest';
-import type { ComposerCommand, ComposerMenu, CustomCommandSetting } from '../contract';
+import type {
+  ComposerCommand,
+  ComposerMenu,
+  CustomAgentSetting,
+  CustomCommandSetting,
+  ModelDto,
+} from '../contract';
 import {
+  COMMAND_AGENT_MAX_CHARS,
   COMMAND_ARGUMENT_HINT_MAX_CHARS,
   COMMAND_BODY_MAX_BYTES,
   COMMAND_DESCRIPTION_MAX_CHARS,
+  COMMAND_MODEL_MAX_CHARS,
   COMMAND_NAME_MAX_CHARS,
   RESERVED_COMMAND_NAMES,
+  cleanCommandOverrides,
+  commandAgentFormatError,
+  commandAgentIssue,
+  commandAgentOptions,
+  commandModelFormatError,
+  commandModelGroups,
+  commandModelIssue,
+  commandModelLabel,
+  commandOverridesForMatch,
+  commandOverrideSummary,
+  hasCommandOverrides,
   commandBodyByteLength,
   commandNameFormatError,
   customCommandDescription,
@@ -28,6 +47,7 @@ import {
   validateCommandDescription,
   validateCommandName,
   validateCustomCommandForm,
+  type CustomCommandFormState,
 } from '../lib/commands';
 import { buildDesktopCommands } from '../lib/composer';
 
@@ -55,6 +75,10 @@ function composerCommand(overrides: Partial<ComposerCommand> = {}): ComposerComm
     builtin: false,
     ...overrides,
   };
+}
+
+function commandForm(overrides: Partial<CustomCommandFormState> = {}): CustomCommandFormState {
+  return { ...emptyCustomCommandForm(), ...overrides };
 }
 
 describe('custom command validation (T79)', () => {
@@ -177,18 +201,21 @@ describe('custom command validation (T79)', () => {
     expect(errors.body).toContain('prompt template');
     expect(errors.argumentHint).toBeUndefined();
 
-    const valid = {
+    const valid = commandForm({
       name: '  review2 ',
       description: '  Review it  ',
       argumentHint: '  <focus>  ',
       body: '  Review $ARGUMENTS  ',
       scope: 'global' as const,
-    };
+    });
     expect(customCommandFormHasErrors(validateCustomCommandForm(valid))).toBe(false);
     expect(customCommandInputFromForm(valid)).toEqual({
       name: 'review2',
       description: 'Review it',
       argument_hint: '<focus>',
+      agent: null,
+      model: null,
+      subtask: false,
       body: 'Review $ARGUMENTS',
       scope: 'global',
     });
@@ -213,6 +240,9 @@ describe('custom command list helpers (T79)', () => {
       name: '',
       description: '',
       argumentHint: '',
+      agent: '',
+      model: '',
+      subtask: false,
       body: '',
       scope: 'project',
     });
@@ -224,6 +254,9 @@ describe('custom command list helpers (T79)', () => {
       name: 'review2',
       description: '',
       argumentHint: '',
+      agent: '',
+      model: '',
+      subtask: false,
       body: 'Body',
       scope: 'global',
     });
@@ -312,11 +345,19 @@ describe('custom command template expansion (T79)', () => {
       name: 'review2',
       template: 'Review this carefully: $ARGUMENTS',
       argsText: '',
+      agent: null,
+      model: null,
+      subtask: false,
+      title: 'Review with the checklist',
     });
     expect(matchCustomCommandDraft('/review2   hello world  ', commands)).toEqual({
       name: 'review2',
       template: 'Review this carefully: $ARGUMENTS',
       argsText: 'hello world',
+      agent: null,
+      model: null,
+      subtask: false,
+      title: 'Review with the checklist',
     });
     expect(matchCustomCommandDraft('/review2 line one\nline two', commands)?.argsText).toBe(
       'line one\nline two',
@@ -383,5 +424,320 @@ describe('custom command template expansion (T79)', () => {
     expect(expandCustomCommandTemplate(standup?.template ?? '', standup?.argsText ?? '')).toBe(
       'Summarize today.\n\nextra notes',
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T91 — `agent`, `model` and `subtask` command execution fields
+// ---------------------------------------------------------------------------
+
+function modelDto(id: string, provider: string): ModelDto {
+  return {
+    id,
+    provider,
+    context_window: 200_000,
+    max_output: 16_384,
+    supports_thinking: false,
+    supports_caching: false,
+    reasoning_variants: [],
+    input_cost_per_mtok: 0,
+    output_cost_per_mtok: 0,
+  };
+}
+
+const t91Models: ModelDto[] = [
+  modelDto('muse-ember-1.1', 'muse'),
+  modelDto('test-model', 'anthropic'),
+  modelDto('cheap-model', 'anthropic'),
+];
+
+const t91Agents: Pick<CustomAgentSetting, 'name' | 'mode' | 'description' | 'scope'>[] = [
+  { name: 'coach', mode: 'primary', description: 'Coach agent', scope: 'project' },
+  { name: 'helper', mode: 'subagent', description: 'Helper', scope: 'global' },
+  { name: 'reviewer', mode: 'all', description: 'Reviewer', scope: 'project' },
+];
+
+describe('custom command execution validation (T91)', () => {
+  it('validates agent and model formats and caps like the host', () => {
+    expect(commandAgentFormatError('')).toBeNull();
+    expect(commandAgentFormatError('reviewer2')).toBeNull();
+    expect(commandAgentFormatError('build')).toBeNull();
+    expect(commandAgentFormatError('Not A Slug')).toContain('not a valid agent name');
+    expect(commandAgentFormatError('Upper')).toContain('not a valid agent name');
+    expect(commandAgentFormatError('a'.repeat(COMMAND_AGENT_MAX_CHARS + 1))).toContain(
+      'at most 32 characters',
+    );
+    expect(commandModelFormatError('')).toBeNull();
+    expect(commandModelFormatError('muse-ember-1.1')).toBeNull();
+    expect(commandModelFormatError('nvidia/nemotron:free')).toBeNull();
+    expect(commandModelFormatError('~z-ai/glm-latest:free')).toBeNull();
+    expect(commandModelFormatError('two words')).toContain('cannot contain spaces');
+    expect(commandModelFormatError('line\nbreak')).toContain('cannot contain spaces');
+    expect(commandModelFormatError('m'.repeat(COMMAND_MODEL_MAX_CHARS + 1))).toContain(
+      '128 characters or fewer',
+    );
+  });
+
+  it('resolves agent names against built-ins, loaded agents and the subtask flag', () => {
+    // Empty = Default / session agent.
+    expect(commandAgentIssue('', false, t91Agents)).toBeNull();
+    expect(commandAgentIssue(null, true, t91Agents)).toBeNull();
+    // Built-in main-turn agents.
+    expect(commandAgentIssue('build', false, t91Agents)).toBeNull();
+    expect(commandAgentIssue('plan', false, t91Agents)).toBeNull();
+    // Subagent-only built-ins only with subtask.
+    expect(commandAgentIssue('explore', false, t91Agents)).toContain('subagent-only');
+    expect(commandAgentIssue('general', false, t91Agents)).toContain('subagent-only');
+    expect(commandAgentIssue('explore', true, t91Agents)).toBeNull();
+    expect(commandAgentIssue('general', true, t91Agents)).toBeNull();
+    // plan cannot run as a subtask.
+    expect(commandAgentIssue('plan', true, t91Agents)).toContain('cannot run as a subtask');
+    // Custom agents: primary + all for main turns; subagent-only only for subtasks.
+    expect(commandAgentIssue('coach', false, t91Agents)).toBeNull();
+    expect(commandAgentIssue('reviewer', false, t91Agents)).toBeNull();
+    expect(commandAgentIssue('helper', false, t91Agents)).toContain('subagent-only');
+    expect(commandAgentIssue('helper', true, t91Agents)).toBeNull();
+    expect(commandAgentIssue('coach', true, t91Agents)).toBeNull();
+    // Unknown / invalid.
+    expect(commandAgentIssue('ghost', false, t91Agents)).toContain('not loaded');
+    expect(commandAgentIssue('Bad Name', false, t91Agents)).toContain('not a valid agent');
+    expect(commandModelIssue('muse-ember-1.1', t91Models)).toBeNull();
+    expect(commandModelIssue('', t91Models)).toBeNull();
+    expect(commandModelIssue('ghost-model', t91Models)).toContain('not in the current catalog');
+    expect(commandModelIssue('two words', t91Models)).toContain('cannot contain spaces');
+  });
+
+  it('validateCustomCommandForm rejects stale agent/model and allows valid execution fields', () => {
+    const base = commandForm({
+      name: 't91cmd',
+      description: 'Run it',
+      agent: 'coach',
+      model: 'muse-ember-1.1',
+      body: 'Review $ARGUMENTS',
+    });
+    const context = {
+      agents: t91Agents,
+      models: t91Models.map((model) => ({ id: model.id })),
+    };
+    expect(validateCustomCommandForm(base, context)).toEqual({});
+    // Without context only the format/caps are validated (legacy callers).
+    expect(validateCustomCommandForm(base)).toEqual({});
+    // Subtask + custom subagent/explore/general are valid.
+    for (const agent of ['coach', 'helper', 'explore', 'general']) {
+      expect(
+        validateCustomCommandForm({ ...base, agent, subtask: true }, context),
+        agent,
+      ).toEqual({});
+    }
+    // Stale values are field errors keyed to their own fields.
+    const stale = validateCustomCommandForm(
+      { ...base, agent: 'ghost', model: 'ghost-model' },
+      context,
+    );
+    expect(stale.agent).toContain('not loaded');
+    expect(stale.model).toContain('not in the current catalog');
+    // Subagent-only without subtask and plan with subtask.
+    expect(validateCustomCommandForm({ ...base, agent: 'helper' }, context).agent).toContain(
+      'subagent-only',
+    );
+    expect(
+      validateCustomCommandForm({ ...base, agent: 'plan', subtask: true }, context).agent,
+    ).toContain('cannot run as a subtask');
+    // Invalid format without context.
+    expect(validateCustomCommandForm({ ...base, agent: 'Not A Slug' }).agent).toContain(
+      'not a valid agent name',
+    );
+    expect(validateCustomCommandForm({ ...base, model: 'two words' }).model).toContain(
+      'cannot contain spaces',
+    );
+  });
+
+  it('prefills and saves the execution fields through the form conversion', () => {
+    const form = customCommandFormFromSetting(
+      setting({
+        agent: 'coach',
+        model: 'muse-ember-1.1',
+        subtask: true,
+        extra_fields: ['color'],
+      }),
+    );
+    expect(form.agent).toBe('coach');
+    expect(form.model).toBe('muse-ember-1.1');
+    expect(form.subtask).toBe(true);
+    expect(customCommandInputFromForm(form)).toEqual({
+      name: 'review2',
+      description: 'Review with the checklist',
+      argument_hint: '<focus>',
+      agent: 'coach',
+      model: 'muse-ember-1.1',
+      subtask: true,
+      body: 'Review this carefully: $ARGUMENTS',
+      scope: 'project',
+    });
+    // Blank execution fields are saved as null / false (no frontmatter keys).
+    const blank = customCommandInputFromForm(
+      commandForm({
+        name: 'plain',
+        description: 'Plain',
+        agent: '   ',
+        model: '',
+        body: 'Body',
+      }),
+    );
+    expect(blank.agent).toBeNull();
+    expect(blank.model).toBeNull();
+    expect(blank.subtask).toBe(false);
+    // Defaults for a brand-new form.
+    expect(emptyCustomCommandForm()).toMatchObject({ agent: '', model: '', subtask: false });
+  });
+});
+
+describe('custom command execution matching (T91)', () => {
+  it('carries agent/model/subtask/title from the live menu and builds overrides only when set', () => {
+    const commands: ComposerCommand[] = [
+      composerCommand({ name: 'plain' }),
+      composerCommand({
+        name: 'coachcmd',
+        description: 'Coach review',
+        agent: 'coach',
+        model: 'muse-ember-1.1',
+        subtask: false,
+        template: 'Coach $ARGUMENTS',
+      }),
+      composerCommand({
+        name: 'subcmd',
+        description: 'Subtask review',
+        agent: 'helper',
+        model: null,
+        subtask: true,
+        template: 'Do the subtask: $ARGUMENTS',
+      }),
+      composerCommand({
+        name: 'planonly',
+        description: 'Plan it',
+        agent: 'plan',
+        model: 'test-model',
+        subtask: false,
+        template: 'Plan $ARGUMENTS',
+      }),
+    ];
+    const plain = matchCustomCommandDraft('/plain args', commands);
+    expect(plain).not.toBeNull();
+    expect(commandOverridesForMatch(plain!)).toBeNull();
+    expect(hasCommandOverrides(null)).toBe(false);
+
+    const coach = matchCustomCommandDraft('/coachcmd focus', commands)!;
+    expect(coach).toMatchObject({
+      name: 'coachcmd',
+      argsText: 'focus',
+      agent: 'coach',
+      model: 'muse-ember-1.1',
+      subtask: false,
+      title: 'Coach review',
+    });
+    expect(commandOverridesForMatch(coach)).toEqual({
+      agent: 'coach',
+      model: 'muse-ember-1.1',
+      subtask: false,
+    });
+    expect(hasCommandOverrides(commandOverridesForMatch(coach))).toBe(true);
+
+    const sub = matchCustomCommandDraft('/subcmd the thing', commands)!;
+    expect(sub).toMatchObject({ agent: 'helper', model: null, subtask: true });
+    expect(commandOverridesForMatch(sub)).toEqual({
+      agent: 'helper',
+      model: null,
+      subtask: true,
+      title: 'Subtask review',
+    });
+
+    // Only one execution field set still yields a minimal overrides payload.
+    const plan = matchCustomCommandDraft('/planonly $1', commands)!;
+    expect(commandOverridesForMatch(plan)).toEqual({
+      agent: 'plan',
+      model: 'test-model',
+      subtask: false,
+    });
+    // Commands without execution frontmatter keep the pre-T91 null override.
+    const plainOnly = composerCommand({ name: 'legacy', description: 'Legacy', template: 'Old $ARGUMENTS' });
+    expect(commandOverridesForMatch(matchCustomCommandDraft('/legacy x', [plainOnly])!)).toBeNull();
+    expect(commandOverridesForMatch(matchCustomCommandDraft('/legacy x', [plainOnly])!)).toBeNull();
+  });
+
+  it('cleans persisted overrides defensively (corrupt values never change routing)', () => {
+    expect(cleanCommandOverrides(null)).toBeNull();
+    expect(cleanCommandOverrides('coach')).toBeNull();
+    expect(cleanCommandOverrides({})).toBeNull();
+    expect(cleanCommandOverrides({ agent: '', model: '', subtask: false })).toBeNull();
+    expect(cleanCommandOverrides({ agent: '  coach ', model: ' muse-ember-1.1 ', subtask: false })).toEqual({
+      agent: 'coach',
+      model: 'muse-ember-1.1',
+      subtask: false,
+    });
+    expect(cleanCommandOverrides({ agent: null, model: null, subtask: true, title: ' Child ' })).toEqual({
+      agent: null,
+      model: null,
+      subtask: true,
+      title: 'Child',
+    });
+    // Invalid shapes are dropped entirely (never partially applied).
+    expect(cleanCommandOverrides({ agent: 'Not A Slug', subtask: true })).toBeNull();
+    expect(cleanCommandOverrides({ model: 'two words', subtask: true })).toBeNull();
+    // Non-subtask items do not keep a title.
+    expect(cleanCommandOverrides({ agent: 'coach', title: 'ignored' })).toEqual({
+      agent: 'coach',
+      model: null,
+      subtask: false,
+    });
+    // The queue strip summary shows the effective routing.
+    expect(commandOverrideSummary(null)).toBeNull();
+    expect(commandOverrideSummary({ agent: null, model: null, subtask: false })).toBeNull();
+    expect(commandOverrideSummary({ agent: 'coach', model: null, subtask: false })).toBe('agent: coach');
+    expect(commandOverrideSummary({ agent: 'coach', model: 'muse-ember-1.1', subtask: true })).toBe(
+      'agent: coach · model: muse-ember-1.1 · subtask',
+    );
+    expect(commandOverrideSummary({ agent: null, model: null, subtask: true, title: 'Child' })).toBe('subtask');
+  });
+
+  it('offers Default/build/plan/custom primaries for main turns and Explore/General/subagents for subtasks', () => {
+    const main = commandAgentOptions(t91Agents, false, '');
+    expect(main.map((option) => option.value)).toEqual(['', 'build', 'plan', 'coach', 'reviewer']);
+    expect(main[0]?.label).toContain('Default');
+    expect(main.map((option) => option.value)).not.toContain('explore');
+    expect(main.map((option) => option.value)).not.toContain('helper');
+
+    const subtask = commandAgentOptions(t91Agents, true, '');
+    expect(subtask.map((option) => option.value)).toEqual([
+      '',
+      'build',
+      'explore',
+      'general',
+      'coach',
+      'helper',
+      'reviewer',
+    ]);
+    expect(subtask.map((option) => option.value)).not.toContain('plan');
+
+    // A stale saved value stays visible so the user can see/fix it.
+    const stale = commandAgentOptions(t91Agents, false, 'ghost');
+    expect(stale.map((option) => option.value)).toContain('ghost');
+    expect(stale[stale.length - 1]?.label).toContain('not available');
+    // A currently subagent-only selection stays visible after unticking subtask.
+    const stalePlan = commandAgentOptions(t91Agents, false, 'plan');
+    expect(stalePlan.map((option) => option.value)).toContain('plan');
+    const staleExplore = commandAgentOptions(t91Agents, false, 'explore');
+    expect(staleExplore.map((option) => option.value)).toContain('explore');
+    expect(staleExplore[staleExplore.length - 1]?.label).toContain('not available');
+  });
+
+  it('groups catalog models by provider and labels a saved model', () => {
+    const groups = commandModelGroups(t91Models);
+    expect(groups.map((group) => group.providerId)).toEqual(['muse', 'anthropic']);
+    expect(groups.map((group) => group.providerLabel)).toEqual(['Muse', 'Anthropic']);
+    expect(groups[1]?.models.map((model) => model.id)).toEqual(['test-model', 'cheap-model']);
+    expect(groups[1]?.models[0]?.label).toContain('Test Model');
+    expect(commandModelLabel(t91Models, 'muse-ember-1.1')).toContain('Muse /');
+    expect(commandModelLabel(t91Models, 'ghost-model')).toBe('ghost-model');
+    expect(commandModelLabel(t91Models, null)).toBe('');
   });
 });

@@ -507,6 +507,7 @@ export function SettingsView({
               phase={phase}
               locked={inFlight}
               overview={overview}
+              models={board.models}
               loading={overviewLoading}
               error={overviewError}
               onRetry={onRefreshOverview}

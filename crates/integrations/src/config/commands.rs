@@ -3,11 +3,12 @@
 //!
 //! Each direct `*.md` child of a commands directory is one slash command: the
 //! name is the filename stem, the optional simple frontmatter may set
-//! `description` and `argument-hint` (or `argument_hint`), and the Markdown
-//! body is the prompt template. Project commands override global commands with
-//! the same name. Missing command directories are fine; non-`.md` files,
-//! subdirectories and nested files are ignored; malformed frontmatter is a
-//! typed [`ConfigError::Parse`] error carrying the file path.
+//! `description`, `argument-hint` (or `argument_hint`), `agent`, `model` and
+//! `subtask`, and the Markdown body is the prompt template. Project commands
+//! override global commands with the same name. Missing command directories
+//! are fine; non-`.md` files, subdirectories and nested files are ignored;
+//! malformed frontmatter (including an invalid `agent`, `model` or `subtask`
+//! value) is a typed [`ConfigError::Parse`] error carrying the file path.
 //!
 //! T79 adds a safe management layer on top of the read-only loader:
 //!
@@ -17,11 +18,14 @@
 //! * [`save_custom_command`] creates or edits one Markdown file. Names are
 //!   validated (`[a-z0-9][a-z0-9_-]{0,31}`) and built-in command names are
 //!   rejected. The description (≤200 characters), optional argument hint
-//!   (≤120 characters) and prompt body (≤16 KiB, non-empty) are validated;
-//!   unknown frontmatter keys such as `agent`, `model` or `subtask` are
-//!   preserved verbatim. Writes are atomic (same-directory temp file + rename),
-//!   only touch the one target file, and refuse symlinked directories or
-//!   targets. A malformed existing file is never overwritten.
+//!   (≤120 characters) and prompt body (≤16 KiB, non-empty) are validated.
+//!   T91: `agent` (optional primary/subagent name), `model` (optional catalog
+//!   model id) and `subtask` (bool, default `false`) are managed and validated
+//!   for format here — the desktop host additionally resolves names against
+//!   the live custom agents and the model catalog. Unknown frontmatter keys
+//!   are still preserved verbatim. Writes are atomic (same-directory temp
+//!   file + rename), only touch the one target file, and refuse symlinked
+//!   directories or targets. A malformed existing file is never overwritten.
 //! * [`delete_custom_command`] removes one project/global command file and
 //!   refuses symlinks and path-like names.
 
@@ -46,6 +50,16 @@ pub const COMMAND_NAME_MAX_CHARS: usize = 32;
 pub const COMMAND_DESCRIPTION_MAX_CHARS: usize = 200;
 /// Largest accepted one-line argument hint (characters).
 pub const COMMAND_ARGUMENT_HINT_MAX_CHARS: usize = 120;
+/// Largest accepted `agent` frontmatter value (characters); matches the
+/// custom-agent name cap (`[a-z0-9][a-z0-9_-]{0,31}` or a built-in agent).
+pub const COMMAND_AGENT_MAX_CHARS: usize = 32;
+/// Largest accepted `model` frontmatter value (characters); mirrors the
+/// custom-agent `model` cap.
+pub const COMMAND_MODEL_MAX_CHARS: usize = 128;
+/// Built-in agent names a command `agent` may name. `build` and `plan` run as
+/// a main turn; `explore` and `general` are subagent-only and require
+/// `subtask: true`.
+pub const BUILTIN_AGENT_NAMES: [&str; 4] = ["build", "plan", "explore", "general"];
 /// Built-in slash-command names that a custom command may not take (T79).
 ///
 /// This is the union of the terminal UI's eight built-ins (`plan`, `build`,
@@ -67,6 +81,15 @@ pub struct CommandDefinition {
     pub description: Option<String>,
     /// Optional `argument-hint` (or `argument_hint`) frontmatter value.
     pub argument_hint: Option<String>,
+    /// T91: optional `agent` frontmatter value (custom primary/subagent name or
+    /// a built-in name). `None` = the session's current/default agent.
+    pub agent: Option<String>,
+    /// T91: optional `model` frontmatter value (catalog model id). `None` = the
+    /// session's current model (or the selected agent's own model override).
+    pub model: Option<String>,
+    /// T91: `subtask` frontmatter boolean (default `false`): run the expanded
+    /// template as a child task instead of a main turn.
+    pub subtask: bool,
     /// Markdown body after the optional frontmatter, with surrounding
     /// whitespace trimmed; used as the prompt template.
     pub body: String,
@@ -185,10 +208,19 @@ fn command_from_source(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
+    let agent = parse_optional_scalar(&document, "agent")?;
+    if let Some(agent) = &agent {
+        validate_command_agent(agent)?;
+    }
+    let model = parse_optional_scalar(&document, "model")?;
+    if let Some(model) = &model {
+        validate_command_model(model)?;
+    }
+    let subtask = parse_subtask(&document)?;
 
     let mut extra_fields: Vec<String> = Vec::new();
     let mut record_extra = |key: &str| {
-        if matches!(key, "description" | "argument-hint" | "argument_hint") {
+        if MANAGED_COMMAND_FRONTMATTER_KEYS.contains(&key) {
             return;
         }
         if !extra_fields.iter().any(|existing| existing == key) {
@@ -207,12 +239,112 @@ fn command_from_source(
             name: name.to_owned(),
             description,
             argument_hint,
+            agent,
+            model,
+            subtask,
             body: document.body,
             path: path.to_path_buf(),
             scope,
         },
         extra_fields,
     ))
+}
+
+/// Parse one optional scalar frontmatter key (`agent` / `model`). A map block
+/// under the key is rejected; a blank or missing value means "not set".
+fn parse_optional_scalar(
+    document: &frontmatter::Document,
+    key: &str,
+) -> Result<Option<String>, String> {
+    if document.get_map(key).is_some() {
+        return Err(format!(
+            "frontmatter `{key}`: expected a single value, not a map"
+        ));
+    }
+    Ok(document
+        .get(key)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned))
+}
+
+/// Parse the `subtask` boolean: absent/blank = `false`; only the lowercase
+/// literals `true` and `false` are accepted (maps and other values are parse
+/// errors, so a hand-written typo can never silently run as a main turn).
+fn parse_subtask(document: &frontmatter::Document) -> Result<bool, String> {
+    if document.get_map("subtask").is_some() {
+        return Err("frontmatter `subtask`: expected `true` or `false`, not a map".to_owned());
+    }
+    match document.get("subtask").map(str::trim) {
+        None => Ok(false),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some("") => Err(
+            "frontmatter `subtask`: expected `true` or `false`, found an empty value".to_owned(),
+        ),
+        Some(other) => Err(format!(
+            "frontmatter `subtask`: expected `true` or `false`, found `{other}`"
+        )),
+    }
+}
+
+/// Validate an `agent` frontmatter value (format only): blank = automatic, a
+/// built-in name, or a slug-shaped custom agent name (`[a-z0-9][a-z0-9_-]`,
+/// at most [`COMMAND_AGENT_MAX_CHARS`] characters). Whether the named agent is
+/// loaded and allowed for this command is resolved by the desktop host against
+/// the live custom agents.
+pub fn validate_command_agent(agent: &str) -> Result<(), String> {
+    let agent = agent.trim();
+    if agent.is_empty() {
+        return Ok(());
+    }
+    let count = agent.chars().count();
+    if count > COMMAND_AGENT_MAX_CHARS {
+        return Err(format!(
+            "Agent names can be at most {COMMAND_AGENT_MAX_CHARS} characters."
+        ));
+    }
+    let valid_slug = agent
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && agent.chars().all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || character == '-'
+                || character == '_'
+        });
+    if !valid_slug {
+        return Err(format!(
+            "`{agent}` is not a valid agent name: use lowercase letters, numbers, `-` or `_` (max {COMMAND_AGENT_MAX_CHARS}), or a built-in name (`build`, `plan`, `explore`, `general`)."
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a `model` frontmatter value (format only): blank = automatic, or
+/// a catalog-style model id of at most [`COMMAND_MODEL_MAX_CHARS`] characters
+/// with no whitespace or control characters. The desktop host resolves it
+/// against the live model catalog at save and at send time.
+pub fn validate_command_model(model: &str) -> Result<(), String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return Ok(());
+    }
+    if model.chars().count() > COMMAND_MODEL_MAX_CHARS {
+        return Err(format!(
+            "Model ids must be {COMMAND_MODEL_MAX_CHARS} characters or fewer."
+        ));
+    }
+    if model
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(
+            "Model ids cannot contain spaces, control characters or line breaks.".to_owned(),
+        );
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -233,8 +365,9 @@ pub struct CommandFileEntry {
     pub shadowed: bool,
     /// True for a project file that overrides a same-named global command.
     pub overrides_global: bool,
-    /// Names of unknown frontmatter keys (for example `agent`, `model`,
-    /// `subtask`) that the manager preserves verbatim when editing.
+    /// Names of unknown frontmatter keys (for example `color` or `permission`)
+    /// that the manager preserves verbatim when editing. `agent`, `model` and
+    /// `subtask` are managed since T91 and never appear here.
     pub extra_fields: Vec<String>,
 }
 
@@ -426,6 +559,14 @@ pub struct CustomCommandInput {
     pub description: String,
     /// Optional one-line `argument-hint` (≤ [`COMMAND_ARGUMENT_HINT_MAX_CHARS`]).
     pub argument_hint: Option<String>,
+    /// T91: optional `agent` (custom primary/subagent name or built-in name);
+    /// blank/`None` = the session's current agent.
+    pub agent: Option<String>,
+    /// T91: optional `model` (catalog model id); blank/`None` = the session's
+    /// current model (or the agent's own model override).
+    pub model: Option<String>,
+    /// T91: run the expanded template as a child task (`subtask: true`).
+    pub subtask: bool,
     /// Required prompt template body (≤ [`COMMAND_BODY_MAX_BYTES`] bytes).
     pub body: String,
     /// Project (`.opencode/commands`) or global (`commands/`) layer.
@@ -605,6 +746,9 @@ struct NormalizedCommand {
     name: String,
     description: String,
     argument_hint: Option<String>,
+    agent: Option<String>,
+    model: Option<String>,
+    subtask: bool,
     body: String,
 }
 
@@ -625,6 +769,25 @@ fn normalize_input(input: &CustomCommandInput) -> Result<NormalizedCommand, Comm
         validate_argument_hint(hint).map_err(CommandStoreError::Invalid)?;
     }
 
+    let agent = input
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(agent) = &agent {
+        validate_command_agent(agent).map_err(CommandStoreError::Invalid)?;
+    }
+    let model = input
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(model) = &model {
+        validate_command_model(model).map_err(CommandStoreError::Invalid)?;
+    }
+
     let body = input.body.trim().to_owned();
     validate_command_body(&body).map_err(CommandStoreError::Invalid)?;
 
@@ -632,6 +795,9 @@ fn normalize_input(input: &CustomCommandInput) -> Result<NormalizedCommand, Comm
         name,
         description,
         argument_hint: hint,
+        agent,
+        model,
+        subtask: input.subtask,
         body,
     })
 }
@@ -764,7 +930,16 @@ fn quote_frontmatter(value: &str) -> String {
     output
 }
 
-const MANAGED_FRONTMATTER_KEYS: [&str; 3] = ["description", "argument-hint", "argument_hint"];
+/// Frontmatter keys the T79/T91 manager owns and rewrites on save. Every other
+/// key (comments, maps and unknown scalar keys) is preserved verbatim.
+const MANAGED_COMMAND_FRONTMATTER_KEYS: [&str; 6] = [
+    "description",
+    "argument-hint",
+    "argument_hint",
+    "agent",
+    "model",
+    "subtask",
+];
 
 fn render_new_command(command: &NormalizedCommand) -> String {
     let mut output = String::from("---\n");
@@ -775,17 +950,34 @@ fn render_new_command(command: &NormalizedCommand) -> String {
     if let Some(hint) = &command.argument_hint {
         output.push_str(&format!("argument-hint: {}\n", quote_frontmatter(hint)));
     }
+    append_optional_frontmatter(&mut output, command);
     output.push_str("---\n\n");
     output.push_str(&command.body);
     output.push('\n');
     output
 }
 
-/// Rewrite an existing command file: `description` and `argument-hint` are
-/// replaced (legacy `argument_hint` is dropped), the body is replaced, and
-/// every other frontmatter line (unknown keys, comments, maps, ordering) is
-/// kept verbatim. Returns a validation error when the existing frontmatter is
-/// malformed so the manager never clobbers a file it cannot parse.
+/// Append the T91 optional frontmatter keys that are set. Absent `agent` /
+/// `model` and `subtask: false` write no lines (existing files stay unchanged
+/// when those fields are not used).
+fn append_optional_frontmatter(output: &mut String, command: &NormalizedCommand) {
+    if let Some(agent) = &command.agent {
+        output.push_str(&format!("agent: {}\n", quote_frontmatter(agent)));
+    }
+    if let Some(model) = &command.model {
+        output.push_str(&format!("model: {}\n", quote_frontmatter(model)));
+    }
+    if command.subtask {
+        output.push_str("subtask: true\n");
+    }
+}
+
+/// Rewrite an existing command file: `description`, `argument-hint` (legacy
+/// `argument_hint` is dropped) and the T91 `agent` / `model` / `subtask` keys
+/// are replaced or removed, the body is replaced, and every other frontmatter
+/// line (unknown keys, comments, maps, ordering) is kept verbatim. Returns a
+/// validation error when the existing frontmatter is malformed so the manager
+/// never clobbers a file it cannot parse.
 fn render_existing_command(
     source: &str,
     target: &Path,
@@ -831,7 +1023,7 @@ fn render_existing_command(
                 .split_once(':')
                 .map(|(key, _)| key.trim())
                 .unwrap_or_default();
-            if MANAGED_FRONTMATTER_KEYS.contains(&key) {
+            if MANAGED_COMMAND_FRONTMATTER_KEYS.contains(&key) {
                 skipping_managed = true;
                 continue;
             }
@@ -853,6 +1045,7 @@ fn render_existing_command(
     if let Some(hint) = &command.argument_hint {
         output.push_str(&format!("argument-hint: {}\n", quote_frontmatter(hint)));
     }
+    append_optional_frontmatter(&mut output, command);
     output.push_str("---\n\n");
     output.push_str(&command.body);
     output.push('\n');
@@ -1004,6 +1197,9 @@ mod tests {
             name: name.to_owned(),
             description: "Review a change with the team checklist".to_owned(),
             argument_hint: Some("<path>".to_owned()),
+            agent: None,
+            model: None,
+            subtask: false,
             body: "Review the following carefully: $ARGUMENTS".to_owned(),
             scope,
         }
@@ -1179,13 +1375,19 @@ mod tests {
         let mut edit = input("review2", ConfigScope::Project);
         edit.description = "New description: \"quoted\"".to_owned();
         edit.argument_hint = Some("<file> [focus]".to_owned());
+        // T91: agent/model/subtask are managed now; the editor sends the
+        // values it wants to keep.
+        edit.agent = Some("plan".to_owned());
+        edit.model = Some("muse-ember-1.1".to_owned());
+        edit.subtask = true;
         edit.body = "New body line 1\n\nNew body line 2: $ARGUMENTS".to_owned();
         save_custom_command(&fixture.paths, &edit).expect("edit existing command");
 
         let text = fs::read_to_string(&path).expect("read edited command");
-        // Unknown frontmatter, comment and map are preserved verbatim.
-        assert!(text.contains("agent: plan\n"), "text: {text}");
-        assert!(text.contains("model: muse-ember-1.1\n"), "text: {text}");
+        // T91-managed keys are rewritten at the end; the comment, the unknown
+        // map and every other unknown key are preserved verbatim.
+        assert!(text.contains("agent: \"plan\"\n"), "text: {text}");
+        assert!(text.contains("model: \"muse-ember-1.1\"\n"), "text: {text}");
         assert!(text.contains("subtask: true\n"), "text: {text}");
         assert!(text.contains("# keep this comment\n"), "text: {text}");
         assert!(text.contains("permission:\n  edit: deny\n"), "text: {text}");
@@ -1219,21 +1421,16 @@ mod tests {
             command.body,
             "New body line 1\n\nNew body line 2: $ARGUMENTS"
         );
+        assert_eq!(command.agent.as_deref(), Some("plan"));
+        assert_eq!(command.model.as_deref(), Some("muse-ember-1.1"));
+        assert!(command.subtask);
         let listed = load_custom_commands(&fixture.paths).expect("list");
         let entry = listed
             .entries
             .iter()
             .find(|entry| entry.definition.name == "review2")
             .expect("review2 row");
-        assert_eq!(
-            entry.extra_fields,
-            vec![
-                "agent".to_owned(),
-                "model".to_owned(),
-                "subtask".to_owned(),
-                "permission".to_owned()
-            ]
-        );
+        assert_eq!(entry.extra_fields, vec!["permission".to_owned()]);
 
         // Other files in both layers are byte-for-byte untouched.
         assert_eq!(
@@ -1706,7 +1903,7 @@ mod tests {
         let path = fixture.project_path("quoted");
         write_file(
             &path,
-            "---\ndescription: \"Old\"\nname: \"quoted: value # not a comment\"\nmodel: 'single''quote'\n---\nOld body\n",
+            "---\ndescription: \"Old\"\nname: \"quoted: value # not a comment\"\ncolor: 'single''quote'\n---\nOld body\n",
         );
         let mut edit = input("quoted", ConfigScope::Project);
         edit.description = "New".to_owned();
@@ -1718,7 +1915,7 @@ mod tests {
             text.contains("name: \"quoted: value # not a comment\"\n"),
             "text: {text}"
         );
-        assert!(text.contains("model: 'single''quote'\n"), "text: {text}");
+        assert!(text.contains("color: 'single''quote'\n"), "text: {text}");
         let reloaded = load_commands(&fixture.paths).expect("reload after edit");
         let command = &reloaded["quoted"];
         assert_eq!(command.description.as_deref(), Some("New"));
@@ -1727,5 +1924,259 @@ mod tests {
         // Saving a second time (now with generated quoted managed values) stays stable.
         save_custom_command(&fixture.paths, &edit).expect("second edit");
         assert_eq!(fs::read_to_string(&path).expect("read second"), text);
+    }
+
+    // -----------------------------------------------------------------------
+    // T91 — `agent`, `model` and `subtask` execution frontmatter
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn t91_parse_reads_agent_model_subtask_and_keeps_other_keys_as_extra() {
+        let fixture = Fixture::new();
+        let path = fixture.project_path("review2");
+        write_file(
+            &path,
+            "---\ndescription: Review\nargument-hint: <x>\nagent: reviewer2\nmodel: muse-ember-1.1\nsubtask: true\ncolor: blue\n---\nBody $ARGUMENTS\n",
+        );
+        let loaded = load_commands(&fixture.paths).expect("strict load");
+        let command = &loaded["review2"];
+        assert_eq!(command.agent.as_deref(), Some("reviewer2"));
+        assert_eq!(command.model.as_deref(), Some("muse-ember-1.1"));
+        assert!(command.subtask);
+        assert_eq!(command.body, "Body $ARGUMENTS");
+
+        let manager = load_custom_commands(&fixture.paths).expect("manager load");
+        assert!(manager.notices.is_empty(), "notices: {:?}", manager.notices);
+        assert_eq!(manager.entries.len(), 1);
+        let entry = &manager.entries[0];
+        // T91 keys are surfaced on the definition and removed from extras.
+        assert_eq!(entry.extra_fields, vec!["color".to_owned()]);
+        assert_eq!(entry.definition.agent.as_deref(), Some("reviewer2"));
+        assert_eq!(entry.definition.model.as_deref(), Some("muse-ember-1.1"));
+        assert!(entry.definition.subtask);
+    }
+
+    #[test]
+    fn t91_absent_fields_default_to_none_and_false_and_write_no_keys() {
+        let fixture = Fixture::new();
+        save_custom_command(&fixture.paths, &input("plain", ConfigScope::Project))
+            .expect("save plain");
+        let text = fs::read_to_string(fixture.project_path("plain")).expect("read");
+        assert!(!text.contains("agent:"), "text: {text}");
+        assert!(!text.contains("model:"), "text: {text}");
+        assert!(!text.contains("subtask:"), "text: {text}");
+        let loaded = load_commands(&fixture.paths).expect("load");
+        let command = &loaded["plain"];
+        assert_eq!(command.agent, None);
+        assert_eq!(command.model, None);
+        assert!(!command.subtask);
+    }
+
+    #[test]
+    fn t91_save_round_trips_agent_model_subtask_and_empty_means_automatic() {
+        let fixture = Fixture::new();
+        let mut command = input("review2", ConfigScope::Project);
+        command.agent = Some("  reviewer2  ".to_owned());
+        command.model = Some(" muse-ember-1.1 ".to_owned());
+        command.subtask = true;
+        save_custom_command(&fixture.paths, &command).expect("save");
+        let text = fs::read_to_string(fixture.project_path("review2")).expect("read");
+        assert!(
+            text.contains("description: \"Review a change with the team checklist\"\n"),
+            "text: {text}"
+        );
+        assert!(text.contains("agent: \"reviewer2\"\n"), "text: {text}");
+        assert!(text.contains("model: \"muse-ember-1.1\"\n"), "text: {text}");
+        assert!(text.contains("subtask: true\n"), "text: {text}");
+        let loaded = load_commands(&fixture.paths).expect("load");
+        let parsed = &loaded["review2"];
+        assert_eq!(parsed.agent.as_deref(), Some("reviewer2"));
+        assert_eq!(parsed.model.as_deref(), Some("muse-ember-1.1"));
+        assert!(parsed.subtask);
+
+        // Clearing a managed field removes the key; a legacy hand-written
+        // `argument_hint` is still folded into `argument-hint`.
+        let mut cleared = input("review2", ConfigScope::Project);
+        cleared.agent = Some("  ".to_owned());
+        cleared.model = None;
+        cleared.subtask = false;
+        save_custom_command(&fixture.paths, &cleared).expect("clear");
+        let after = fs::read_to_string(fixture.project_path("review2")).expect("read after");
+        assert!(!after.contains("agent:"), "after: {after}");
+        assert!(!after.contains("model:"), "after: {after}");
+        assert!(!after.contains("subtask:"), "after: {after}");
+        let loaded = load_commands(&fixture.paths).expect("load after");
+        assert_eq!(loaded["review2"].agent, None);
+        assert_eq!(loaded["review2"].model, None);
+        assert!(!loaded["review2"].subtask);
+    }
+
+    #[test]
+    fn t91_edit_rewrites_managed_fields_and_preserves_unknown_keys_in_place() {
+        let fixture = Fixture::new();
+        let path = fixture.project_path("review2");
+        write_file(
+            &path,
+            "---\ndescription: Old\nagent: oldagent\nmodel: old-model\nsubtask: true\ncolor: blue\n# a comment\n---\nOld body\n",
+        );
+        let mut edit = input("review2", ConfigScope::Project);
+        edit.agent = Some("build".to_owned());
+        edit.model = Some("muse-ember-1.1".to_owned());
+        edit.subtask = false;
+        save_custom_command(&fixture.paths, &edit).expect("edit");
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("oldagent"), "text: {text}");
+        assert!(!text.contains("old-model"), "text: {text}");
+        assert!(!text.contains("subtask:"), "text: {text}");
+        assert!(text.contains("color: blue\n"), "text: {text}");
+        assert!(text.contains("# a comment\n"), "text: {text}");
+        assert!(text.contains("agent: \"build\"\n"), "text: {text}");
+        assert!(text.contains("model: \"muse-ember-1.1\"\n"), "text: {text}");
+        let loaded = load_commands(&fixture.paths).expect("load");
+        assert_eq!(loaded["review2"].agent.as_deref(), Some("build"));
+        assert_eq!(loaded["review2"].model.as_deref(), Some("muse-ember-1.1"));
+        assert!(!loaded["review2"].subtask);
+        let listed = load_custom_commands(&fixture.paths).expect("list");
+        assert_eq!(listed.entries[0].extra_fields, vec!["color".to_owned()]);
+
+        // The same edit through the tolerant manager preserves the aliases:
+        // `subtask: false` round-trips as absent, `agent`/`model` stay quoted.
+        let mut again = edit.clone();
+        again.agent = None;
+        again.model = None;
+        save_custom_command(&fixture.paths, &again).expect("edit again");
+        let text = fs::read_to_string(&path).expect("read again");
+        assert!(!text.contains("agent:"), "text: {text}");
+        assert!(!text.contains("model:"), "text: {text}");
+        assert!(text.contains("color: blue\n"), "text: {text}");
+    }
+
+    #[test]
+    fn t91_invalid_agent_model_and_subtask_are_parse_errors_in_strict_loader() {
+        let fixture = Fixture::new();
+        let cases = [
+            ("bad-agent", "---\ndescription: Bad\nagent: Not A Slug\n---\nbody\n"),
+            (
+                "long-agent",
+                "---\ndescription: Bad\nagent: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n---\nbody\n",
+            ),
+            (
+                "bad-model-space",
+                "---\ndescription: Bad\nmodel: muse ember\n---\nbody\n",
+            ),
+            (
+                "long-model",
+                "---\ndescription: Bad\nmodel: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n---\nbody\n",
+            ),
+            (
+                "bad-subtask",
+                "---\ndescription: Bad\nsubtask: yes\n---\nbody\n",
+            ),
+            (
+                "subtask-map",
+                "---\ndescription: Bad\nsubtask:\n  nested: true\n---\nbody\n",
+            ),
+            (
+                "agent-map",
+                "---\ndescription: Bad\nagent:\n  name: reviewer\n---\nbody\n",
+            ),
+        ];
+        for (name, source) in cases {
+            write_file(&fixture.project_path(name), source);
+            let loaded = load_commands(&fixture.paths);
+            assert!(
+                loaded.is_err(),
+                "`{name}` must be rejected by the strict loader, got {loaded:?}"
+            );
+        }
+        // The tolerant manager skips each bad file with a notice and keeps
+        // listing nothing for them (never silently loads a typo).
+        let manager = load_custom_commands(&fixture.paths).expect("tolerant load");
+        assert!(manager.commands.is_empty());
+        assert!(manager.entries.is_empty());
+        assert_eq!(manager.notices.len(), cases.len());
+        assert!(manager
+            .notices
+            .iter()
+            .any(|notice| notice.contains("expected `true` or `false`")));
+    }
+
+    #[test]
+    fn t91_save_validates_agent_and_model_format_and_caps() {
+        let fixture = Fixture::new();
+        let mut bad = input("review2", ConfigScope::Project);
+        bad.agent = Some("Not A Slug".to_owned());
+        let message =
+            invalid_message(save_custom_command(&fixture.paths, &bad).expect_err("bad agent"));
+        assert!(
+            message.contains("not a valid agent name"),
+            "message: {message}"
+        );
+        assert!(!fixture.project_path("review2").exists());
+
+        let mut bad = input("review2", ConfigScope::Project);
+        bad.agent = Some("a".repeat(COMMAND_AGENT_MAX_CHARS + 1));
+        let message =
+            invalid_message(save_custom_command(&fixture.paths, &bad).expect_err("long agent"));
+        assert!(
+            message.contains("at most 32 characters"),
+            "message: {message}"
+        );
+
+        let mut bad = input("review2", ConfigScope::Project);
+        bad.model = Some("two words".to_owned());
+        let message =
+            invalid_message(save_custom_command(&fixture.paths, &bad).expect_err("bad model"));
+        assert!(
+            message.contains("cannot contain spaces"),
+            "message: {message}"
+        );
+
+        let mut bad = input("review2", ConfigScope::Project);
+        bad.model = Some("m".repeat(COMMAND_MODEL_MAX_CHARS + 1));
+        let message =
+            invalid_message(save_custom_command(&fixture.paths, &bad).expect_err("long model"));
+        assert!(
+            message.contains("128 characters or fewer"),
+            "message: {message}"
+        );
+
+        // Boundary values are accepted: 32-char agent, 128-char model and the
+        // real catalog shapes (`provider/model:free`, `~alias`).
+        let mut good = input("review2", ConfigScope::Project);
+        good.agent = Some("a".repeat(COMMAND_AGENT_MAX_CHARS));
+        good.model = Some(format!("{}:free", "m".repeat(COMMAND_MODEL_MAX_CHARS - 5)));
+        save_custom_command(&fixture.paths, &good).expect("boundary save");
+        let loaded = load_commands(&fixture.paths).expect("load");
+        assert_eq!(
+            loaded["review2"].agent.as_deref().map(str::len),
+            Some(COMMAND_AGENT_MAX_CHARS)
+        );
+        assert_eq!(
+            loaded["review2"].model.as_deref().map(str::len),
+            Some(COMMAND_MODEL_MAX_CHARS)
+        );
+    }
+
+    #[test]
+    fn t91_parse_accepts_builtin_names_and_all_catalog_id_shapes() {
+        for agent in BUILTIN_AGENT_NAMES {
+            assert!(validate_command_agent(agent).is_ok(), "agent {agent}");
+        }
+        for model in [
+            "muse-ember-1.1",
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+            "~z-ai/glm-latest:free",
+            "claude-sonnet-4-5",
+        ] {
+            assert!(validate_command_model(model).is_ok(), "model {model}");
+        }
+        assert!(validate_command_agent("").is_ok());
+        assert!(validate_command_model("   ").is_ok());
+        assert!(validate_command_agent("reviewer2").is_ok());
+        assert!(validate_command_model("muse:ember@v1").is_ok());
+        assert!(validate_command_model("muse\tember").is_err());
+        assert!(validate_command_agent("Upper").is_err());
+        assert!(validate_command_agent("a b").is_err());
     }
 }

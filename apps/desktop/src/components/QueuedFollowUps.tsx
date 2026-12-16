@@ -21,6 +21,7 @@ import {
   type QueuedPrompt,
   type QueueDirection,
 } from '../lib/followups';
+import { commandOverrideSummary } from '../lib/commands';
 
 const EDIT_TOO_LONG = 'Prompt is too long to queue.';
 const EDIT_EMPTY = 'Prompt cannot be empty.';
@@ -251,6 +252,15 @@ export function QueuedFollowUps({
                 data-queue-text={queuePreview(item.text)}
               >
                 {queuePreview(item.text)}
+                {commandOverrideSummary(item.overrides) !== null && (
+                  <span
+                    className="followup-queue-override"
+                    title={`Runs with: ${commandOverrideSummary(item.overrides)}`}
+                  >
+                    {' · '}
+                    {commandOverrideSummary(item.overrides)}
+                  </span>
+                )}
               </span>
               <div className="followup-queue-row-actions">
                 <button

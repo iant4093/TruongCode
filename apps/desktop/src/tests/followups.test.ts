@@ -735,3 +735,68 @@ describe('drafts and prompt-history interactions', () => {
     expect(loadQueueStore(storage)).toEqual(store);
   });
 });
+
+describe('queued custom-command overrides (T91)', () => {
+  it('stores per-invocation overrides with the item and re-sends them after reload/edit', () => {
+    const overrides = {
+      agent: 'coach',
+      model: 'muse-ember-1.1',
+      subtask: true,
+      title: 'Coach review',
+    };
+    const enqueued = enqueuePrompt({}, 's1', 'expanded command prompt', {
+      id: 'q1',
+      now: 1,
+      overrides,
+    });
+    expect(enqueued.ok).toBe(true);
+    if (!enqueued.ok) return;
+    expect(enqueued.item.overrides).toEqual(overrides);
+    // Persisted stores keep the overrides across a JSON round-trip.
+    const storage = memoryStorage();
+    expect(saveQueueStore(enqueued.store, storage)).toBe(true);
+    const reloaded = loadQueueStore(storage);
+    expect(queueForSession(reloaded, 's1')[0]?.overrides).toEqual(overrides);
+    // Editing the queued text keeps the overrides; moving/restoring too.
+    const edited = updateQueuedPrompt(reloaded, 's1', 'q1', 'edited prompt');
+    expect(edited.ok).toBe(true);
+    expect(queueForSession(edited.store, 's1')[0]?.overrides).toEqual(overrides);
+    const restored = restoreQueuedPrompt({}, 's1', queueForSession(edited.store, 's1')[0] as QueuedPrompt);
+    expect(queueForSession(restored, 's1')[0]?.overrides).toEqual(overrides);
+  });
+
+  it('ordinary prompts carry no overrides; corrupt persisted overrides are dropped, not applied', () => {
+    const plain = enqueuePrompt({}, 's1', 'plain prompt', { id: 'q1', now: 1 });
+    expect(plain.ok).toBe(true);
+    if (!plain.ok) return;
+    expect(plain.item.overrides).toBeUndefined();
+    expect(Object.keys(plain.item).sort()).toEqual(['createdAt', 'id', 'text']);
+
+    const parsed = parseQueueStore({
+      version: 1,
+      queues: {
+        'session:s1': [
+          { id: 'ok', text: 'coach', createdAt: 1, overrides: { agent: 'coach', model: null, subtask: false } },
+          { id: 'sub', text: 'subtask', createdAt: 2, overrides: { agent: 'helper', model: null, subtask: true, title: 'Child' } },
+          { id: 'bad', text: 'bad agent', createdAt: 3, overrides: { agent: 'Not A Slug', subtask: true } },
+          { id: 'badmodel', text: 'bad model', createdAt: 4, overrides: { model: 'two words', subtask: true } },
+          { id: 'junk', text: 'junk', createdAt: 5, overrides: 'coach' },
+        ],
+      },
+    });
+    const items = queueForSession(parsed, 's1');
+    expect(items.map((entry) => entry.id)).toEqual(['ok', 'sub', 'bad', 'badmodel', 'junk']);
+    expect(items[0]?.overrides).toEqual({ agent: 'coach', model: null, subtask: false });
+    expect(items[1]?.overrides).toEqual({
+      agent: 'helper',
+      model: null,
+      subtask: true,
+      title: 'Child',
+    });
+    // Invalid override shapes are dropped (the prompt still queues as a plain
+    // prompt, never with partial/unsafe routing).
+    expect(items[2]?.overrides).toBeUndefined();
+    expect(items[3]?.overrides).toBeUndefined();
+    expect(items[4]?.overrides).toBeUndefined();
+  });
+});

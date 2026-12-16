@@ -8,7 +8,13 @@ import type { ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CommandsPanel } from '../components/CommandsPanel';
-import type { CustomCommandInput, CustomCommandSetting, SettingsOverview } from '../contract';
+import type {
+  CustomAgentSetting,
+  CustomCommandInput,
+  CustomCommandSetting,
+  ModelDto,
+  SettingsOverview,
+} from '../contract';
 import { setFieldValue } from '../lib/fieldEdit';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -28,13 +34,17 @@ function command(overrides: Partial<CustomCommandSetting> = {}): CustomCommandSe
   };
 }
 
-function overview(commands: CustomCommandSetting[], notices: string[] = []): SettingsOverview {
+function overview(
+  commands: CustomCommandSetting[],
+  notices: string[] = [],
+  customAgents: CustomAgentSetting[] = [],
+): SettingsOverview {
   return {
     config_path: '/home/tester/.config/opencode-rs/config.toml',
     title_model: null,
     subagent_model: null,
     general_model: null,
-    custom_agents: [],
+    custom_agents: customAgents,
     custom_agent_notices: [],
     custom_agent_rows: [],
     custom_commands: commands,
@@ -43,6 +53,32 @@ function overview(commands: CustomCommandSetting[], notices: string[] = []): Set
     custom_skill_notices: [],
     permissions: [],
     mcp_servers: [],
+  };
+}
+
+function model(id: string, provider = 'muse'): ModelDto {
+  return {
+    id,
+    provider,
+    context_window: 200_000,
+    max_output: 16_384,
+    supports_thinking: false,
+    supports_caching: false,
+    reasoning_variants: [],
+    input_cost_per_mtok: 0,
+    output_cost_per_mtok: 0,
+  };
+}
+
+function agentSetting(overrides: Partial<CustomAgentSetting> = {}): CustomAgentSetting {
+  return {
+    name: 'coach',
+    description: 'Coach agent',
+    scope: 'project',
+    mode: 'primary',
+    model: null,
+    tools: 'All tools',
+    ...overrides,
   };
 }
 
@@ -105,7 +141,7 @@ describe('CommandsPanel — custom commands list (T79)', () => {
   it('lists project/global rows with scope badges, shadowing, previews, preserved fields and counts', () => {
     renderPanel({
       overview: overview([
-        command({ overrides_global: true, extra_fields: ['agent', 'model'] }),
+        command({ overrides_global: true, extra_fields: ['color'] }),
         command({
           name: 'review2',
           scope: 'global',
@@ -144,7 +180,7 @@ describe('CommandsPanel — custom commands list (T79)', () => {
     expect(projectRow.textContent).toContain('/review2');
     expect(projectRow.textContent).toContain('Project');
     expect(projectRow.textContent).toContain('Overrides global');
-    expect(projectRow.textContent).toContain('Preserves: agent, model');
+    expect(projectRow.textContent).toContain('Preserves: color');
     expect(projectRow.textContent).toContain('Review with the team checklist');
     expect(projectRow.textContent).toContain('Review the diff carefully: $ARGUMENTS');
     expect(projectRow.textContent).toContain('hint <focus>');
@@ -389,6 +425,9 @@ describe('CommandsPanel — custom commands list (T79)', () => {
       name: 'review2',
       description: 'Shadow the built-in',
       argument_hint: '<focus>',
+      agent: null,
+      model: null,
+      subtask: false,
       body: 'Review this carefully: $ARGUMENTS',
       scope: 'global',
     });
@@ -486,6 +525,9 @@ describe('CommandsPanel — custom commands list (T79)', () => {
       name: 'review2',
       description: 'Edited description',
       argument_hint: '<focus>',
+      agent: null,
+      model: null,
+      subtask: false,
       body: 'Edited template: $ARGUMENTS',
       scope: 'project',
     });
@@ -551,5 +593,293 @@ describe('CommandsPanel — custom commands list (T79)', () => {
     });
     expect(container.querySelector('[role="alertdialog"]')).toBeNull();
     expect(onDelete).toHaveBeenCalledTimes(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T91 — command execution fields (Agent / Model / Run as subtask)
+// ---------------------------------------------------------------------------
+
+function selectField(scope: ParentNode, id: string): HTMLSelectElement {
+  const element = scope.querySelector<HTMLSelectElement>(`#${id}`);
+  expect(element, `#${id} should exist`).not.toBeNull();
+  return element as HTMLSelectElement;
+}
+
+function choose(select: HTMLSelectElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+  setter?.call(select, value);
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+function optionValues(select: HTMLSelectElement): string[] {
+  return Array.from(select.options).map((option) => option.value);
+}
+
+describe('CommandsPanel — command execution fields (T91)', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  const models = [model('muse-ember-1.1', 'muse'), model('test-model', 'anthropic')];
+  const agents = [agentSetting({ name: 'coach' }), agentSetting({ name: 'helper', mode: 'subagent' })];
+
+  function renderPanel(overrides: Partial<ComponentProps<typeof CommandsPanel>> = {}) {
+    const onSave = vi.fn(async (_input: CustomCommandInput) => null as string | null);
+    const onDelete = vi.fn(async (_name: string, _scope: 'project' | 'global') => null as string | null);
+    const props: ComponentProps<typeof CommandsPanel> = {
+      phase: 'ready',
+      locked: false,
+      overview: overview([], [], agents),
+      models,
+      loading: false,
+      error: null,
+      onRetry: vi.fn(),
+      onSave,
+      onDelete,
+      ...overrides,
+    };
+    act(() => {
+      root.render(createElement(CommandsPanel, props));
+    });
+    return { onSave, onDelete, props };
+  }
+
+  async function fillRequired() {
+    await act(async () => {
+      setFieldValue(input(container, 'command-name'), 't91cmd', 6);
+      setFieldValue(input(container, 'command-description'), 'Run with overrides', 19);
+      setFieldValue(textarea(container, 'command-template'), 'Review $ARGUMENTS', 18);
+    });
+  }
+
+  it('shows agent/model/subtask badges and flags stale values as invalid', () => {
+    renderPanel({
+      overview: overview(
+        [
+          command({
+            name: 'review2',
+            agent: 'coach',
+            model: 'muse-ember-1.1',
+            subtask: true,
+            extra_fields: ['color'],
+          }),
+          command({ name: 'stale', agent: 'ghost', model: 'ghost-model', subtask: false }),
+          command({ name: 'subonly', agent: 'helper', subtask: false }),
+        ],
+        [],
+        agents,
+      ),
+    });
+    const rows = Array.from(container.querySelectorAll<HTMLLIElement>('li.commands-row'));
+    const valid = rows.find((row) => row.dataset.commandName === 'review2') as HTMLLIElement;
+    expect(valid.textContent).toContain('agent: coach');
+    expect(valid.textContent).toContain('model: muse-ember-1.1');
+    expect(valid.textContent).toContain('subtask');
+    expect(valid.textContent).toContain('Preserves: color');
+    expect(valid.textContent).not.toContain('Preserves: agent');
+    expect(valid.textContent).not.toContain('Invalid agent');
+    expect(valid.textContent).not.toContain('Invalid model');
+
+    const stale = rows.find((row) => row.dataset.commandName === 'stale') as HTMLLIElement;
+    expect(stale.textContent).toContain('agent: ghost');
+    expect(stale.textContent).toContain('model: ghost-model');
+    expect(stale.textContent).toContain('Invalid agent');
+    expect(stale.textContent).toContain('Invalid model');
+    expect(
+      Array.from(stale.querySelectorAll('[title]'))
+        .map((element) => element.getAttribute('title') ?? '')
+        .join(' | '),
+    ).toContain('not loaded');
+
+    // A subagent-only custom agent without Run as subtask is invalid.
+    const subonly = rows.find((row) => row.dataset.commandName === 'subonly') as HTMLLIElement;
+    expect(subonly.textContent).toContain('agent: helper');
+    expect(subonly.textContent).toContain('Invalid agent');
+    expect(
+      Array.from(subonly.querySelectorAll('[title]'))
+        .map((element) => element.getAttribute('title') ?? '')
+        .join(' | '),
+    ).toContain('subagent-only');
+  });
+
+  it('creates a command with Agent, provider-grouped Model and save payload; subtask toggles agent options', async () => {
+    const { onSave } = renderPanel();
+    await act(async () => {
+      button(container, 'New command')?.click();
+    });
+    await fillRequired();
+
+    const agentSelect = selectField(container, 'command-agent');
+    const modelSelect = selectField(container, 'command-model');
+    // Default + Build + Plan + loaded primary agents; subagent-only excluded.
+    expect(optionValues(agentSelect)).toEqual(['', 'build', 'plan', 'coach']);
+    expect(container.textContent).toContain('Run this command with a specific agent.');
+    // Session model + grouped catalog models.
+    expect(optionValues(modelSelect)).toEqual(['', 'muse-ember-1.1', 'test-model']);
+    const groups = Array.from(modelSelect.querySelectorAll('optgroup')).map(
+      (group) => group.getAttribute('label'),
+    );
+    expect(groups).toEqual(['Muse', 'Anthropic']);
+    expect(modelSelect.options[0]?.textContent).toContain('Session model');
+
+    await act(async () => {
+      choose(agentSelect, 'coach');
+      choose(modelSelect, 'muse-ember-1.1');
+    });
+    const form = container.querySelector('form.commands-form') as HTMLFormElement;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave).toHaveBeenCalledWith({
+      name: 't91cmd',
+      description: 'Run with overrides',
+      argument_hint: null,
+      agent: 'coach',
+      model: 'muse-ember-1.1',
+      subtask: false,
+      body: 'Review $ARGUMENTS',
+      scope: 'project',
+    });
+
+    // New dialog: checking Run as subtask swaps Plan for Explore/General and
+    // exposes subagent-only custom agents; saving carries agent + subtask.
+    await act(async () => {
+      button(container, 'New command')?.click();
+    });
+    await fillRequired();
+    await act(async () => {
+      input(container, 'command-subtask').click();
+    });
+    const subtaskAgent = selectField(container, 'command-agent');
+    expect(optionValues(subtaskAgent)).toEqual(['', 'build', 'explore', 'general', 'coach', 'helper']);
+    await act(async () => {
+      choose(subtaskAgent, 'explore');
+    });
+    const subtaskForm = container.querySelector('form.commands-form') as HTMLFormElement;
+    await act(async () => {
+      subtaskForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onSave).toHaveBeenLastCalledWith({
+      name: 't91cmd',
+      description: 'Run with overrides',
+      argument_hint: null,
+      agent: 'explore',
+      model: null,
+      subtask: true,
+      body: 'Review $ARGUMENTS',
+      scope: 'project',
+    });
+  });
+
+  it('prefills the execution fields on edit, keeps unknown preserve notes and validates stale values', async () => {
+    const { onSave } = renderPanel({
+      overview: overview(
+        [
+          command({
+            name: 'review2',
+            agent: 'coach',
+            model: 'muse-ember-1.1',
+            subtask: true,
+            extra_fields: ['color'],
+          }),
+        ],
+        [],
+        agents,
+      ),
+    });
+    await act(async () => {
+      button(container, 'Edit')?.click();
+    });
+    expect(selectField(container, 'command-agent').value).toBe('coach');
+    expect(selectField(container, 'command-model').value).toBe('muse-ember-1.1');
+    expect(input(container, 'command-subtask').checked).toBe(true);
+    const extraNote = container.querySelector('#command-extra-note')?.textContent ?? '';
+    expect(extraNote).toContain('Preserved frontmatter');
+    expect(extraNote).toContain('color');
+    expect(extraNote).not.toContain('agent');
+    expect(extraNote).not.toContain('model');
+    expect(extraNote).not.toContain('subtask');
+    // Saving unchanged keeps every execution field (and only the unknown key
+    // stays preserved).
+    await act(async () => {
+      button(container, 'Save changes')?.click();
+    });
+    expect(onSave).toHaveBeenCalledWith({
+      name: 'review2',
+      description: 'Review with the team checklist',
+      argument_hint: '<focus>',
+      agent: 'coach',
+      model: 'muse-ember-1.1',
+      subtask: true,
+      body: 'Review the diff carefully: $ARGUMENTS',
+      scope: 'project',
+    });
+  });
+
+  it('blocks saving stale agent/model and plan+subtask inline; clearing fixes the save', async () => {
+    const { onSave } = renderPanel({
+      overview: overview(
+        [command({ name: 'stale', agent: 'ghost', model: 'ghost-model', subtask: false })],
+        [],
+        agents,
+      ),
+    });
+    await act(async () => {
+      button(container, 'Edit')?.click();
+    });
+    const agentSelect = selectField(container, 'command-agent');
+    const modelSelect = selectField(container, 'command-model');
+    expect(agentSelect.value).toBe('ghost');
+    expect(modelSelect.value).toBe('ghost-model');
+    expect(container.textContent).toContain('not available in the current configuration');
+    expect(container.textContent).toContain('not in the current catalog');
+    await act(async () => {
+      button(container, 'Save changes')?.click();
+    });
+    expect(onSave).not.toHaveBeenCalled();
+    expect(container.querySelector('#command-agent-error')?.textContent).toContain('not loaded');
+    expect(container.querySelector('#command-model-error')?.textContent).toContain('not in the current catalog');
+
+    // Plan + subtask is rejected inline.
+    await act(async () => {
+      choose(modelSelect, '');
+      choose(agentSelect, 'plan');
+      input(container, 'command-subtask').click();
+    });
+    await act(async () => {
+      button(container, 'Save changes')?.click();
+    });
+    expect(onSave).not.toHaveBeenCalled();
+    expect(container.querySelector('#command-agent-error')?.textContent).toContain('cannot run as a subtask');
+    expect(container.querySelector('#command-model-error')).toBeNull();
+
+    // Unchecking subtask makes Plan valid again and saves the cleared model.
+    await act(async () => {
+      input(container, 'command-subtask').click();
+      button(container, 'Save changes')?.click();
+    });
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave).toHaveBeenCalledWith({
+      name: 'stale',
+      description: 'Review with the team checklist',
+      argument_hint: '<focus>',
+      agent: 'plan',
+      model: null,
+      subtask: false,
+      body: 'Review the diff carefully: $ARGUMENTS',
+      scope: 'project',
+    });
   });
 });

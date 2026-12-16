@@ -814,7 +814,7 @@ async fn agents_and_commands_list_builtins_custom_scopes_templates_and_notices()
     .expect("write global release-notes");
     std::fs::write(
         global_commands.join("ship.md"),
-        "---\ndescription: Ship it\n---\nShip template body\n",
+        "---\ndescription: Ship it\nagent: reviewer2\nmodel: muse-ember-1.1\nsubtask: true\n---\nShip template body\n",
     )
     .expect("write global ship");
 
@@ -843,6 +843,10 @@ async fn agents_and_commands_list_builtins_custom_scopes_templates_and_notices()
     assert_eq!(release_rows[0]["shadowed"], json!(false));
     assert_eq!(release_rows[0]["hint"], json!("<version>"));
     assert_eq!(release_rows[0]["description"], json!("Draft release notes"));
+    // T91: commands without execution fields omit the optional keys.
+    assert_eq!(release_rows[0]["agent"], Value::Null);
+    assert_eq!(release_rows[0]["model"], Value::Null);
+    assert_eq!(release_rows[0]["subtask"], Value::Null);
     assert_eq!(
         release_rows[0]["template"],
         json!("Project template for $ARGUMENTS")
@@ -858,6 +862,10 @@ async fn agents_and_commands_list_builtins_custom_scopes_templates_and_notices()
     assert_eq!(ship["scope"], json!("global"));
     assert_eq!(ship["built_in"], json!(false));
     assert_eq!(ship["template"], json!("Ship template body"));
+    // T91: execution frontmatter is reported by `commands list --json`.
+    assert_eq!(ship["agent"], json!("reviewer2"));
+    assert_eq!(ship["model"], json!("muse-ember-1.1"));
+    assert_eq!(ship["subtask"], json!(true));
     assert!(
         commands["notices"].to_string().contains("broken"),
         "malformed command must be reported in notices: {}",
