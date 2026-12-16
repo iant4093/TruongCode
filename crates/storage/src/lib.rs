@@ -5,8 +5,10 @@
 //! * `snapshots` — hidden-directory Git snapshot manager (T1.C2)
 //! * `snapshot_history` — bounded per-session undo/redo over snapshots (T58)
 //! * `review` — bounded read-only session review (T30)
+//! * `git_review` — read-only Git uncommitted/branch review sources (T68)
 //! * `history` — message-boundary fork prefix + rewind planning (T36)
 
+pub mod git_review;
 pub mod history;
 pub mod migrations;
 pub mod repository;

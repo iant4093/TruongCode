@@ -6,15 +6,17 @@
 import type {
   ReviewFile,
   ReviewFileStatus,
+  ReviewSource,
   ReviewTotals,
   SessionReview,
 } from '../contract';
 
-/** Fixed display order of the review groups (Modified first, Deleted last). */
+/** Fixed display order of the review groups (Modified first, Renamed last). */
 export const REVIEW_GROUP_ORDER: readonly ReviewFileStatus[] = [
   'modified',
   'added',
   'deleted',
+  'renamed',
 ];
 
 /** Human group headings. */
@@ -22,6 +24,7 @@ export const REVIEW_GROUP_LABELS: Record<ReviewFileStatus, string> = {
   modified: 'Modified',
   added: 'Added',
   deleted: 'Deleted',
+  renamed: 'Renamed',
 };
 
 /** One-letter status marks shown in each row. */
@@ -29,6 +32,7 @@ export const REVIEW_STATUS_LETTERS: Record<ReviewFileStatus, string> = {
   modified: 'M',
   added: 'A',
   deleted: 'D',
+  renamed: 'R',
 };
 
 /** One rendered group: heading, status and its changed files. */
@@ -142,4 +146,128 @@ export function describeReviewError(reason: unknown): string {
   if (typeof reason === 'string' && reason.trim().length > 0) return reason.trim();
   if (reason instanceof Error && reason.message.trim().length > 0) return reason.message.trim();
   return 'Could not load changes.';
+}
+
+// ---------------------------------------------------------------------------
+// T68 — review sources (Session / Uncommitted / Branch)
+// ---------------------------------------------------------------------------
+
+/** Source tabs in display order. */
+export const REVIEW_SOURCES: readonly ReviewSource[] = ['session', 'uncommitted', 'branch'];
+
+/** Short labels on the source selector. */
+export const REVIEW_SOURCE_LABELS: Record<ReviewSource, string> = {
+  session: 'Session',
+  uncommitted: 'Uncommitted',
+  branch: 'Branch',
+};
+
+/** Tooltips describing each source. */
+export const REVIEW_SOURCE_TITLES: Record<ReviewSource, string> = {
+  session: 'Changes since this session started',
+  uncommitted: 'Working tree changes vs HEAD',
+  branch: 'Branch changes against a base ref',
+};
+
+/** The review's source, defaulting to `session` for pre-T68 payloads/mocks. */
+export function reviewSourceOf(review: SessionReview | null): ReviewSource {
+  return review?.source ?? 'session';
+}
+
+/** Normalize an untrusted source string (e.g. from storage) to a known source. */
+export function normalizeReviewSource(value: unknown): ReviewSource {
+  return value === 'uncommitted' || value === 'branch' || value === 'session' ? value : 'session';
+}
+
+/** `vs main` — the Branch scope label for a base ref (`''` when absent). */
+export function reviewBaseLabel(base: string | null | undefined): string {
+  const trimmed = base?.trim() ?? '';
+  return trimmed.length > 0 ? `vs ${trimmed}` : '';
+}
+
+/** Empty-state copy for each source. */
+export function reviewEmptyMessage(source: ReviewSource, base?: string | null): string {
+  if (source === 'uncommitted') return 'Working tree is clean.';
+  if (source === 'branch') {
+    const trimmed = base?.trim() ?? '';
+    return trimmed.length > 0
+      ? `No changes against ${trimmed}.`
+      : 'No changes against the base branch.';
+  }
+  return 'No session changes yet.';
+}
+
+/** Availability of the Git-backed sources for the current review metadata. */
+export interface ReviewSourceAvailability {
+  /** `Uncommitted` can be selected. */
+  uncommitted: boolean;
+  /** `Branch` can be selected (a Git repo with at least one base ref). */
+  branch: boolean;
+  /** Candidate base refs from the latest review response. */
+  bases: string[];
+  /** Short muted note shown beside the tabs (non-Git / no base). */
+  note: string | null;
+}
+
+/**
+ * Derive selector availability from the latest review's additive metadata.
+ *
+ * A pre-T68 payload (or a mock) without `is_git` leaves every source enabled —
+ * the host gives the clean error when a Git source is actually requested. Once
+ * metadata is known, non-Git workspaces disable both Git sources, and a Git
+ * repo with no candidate base disables only Branch.
+ */
+export function reviewSourceAvailability(review: SessionReview | null): ReviewSourceAvailability {
+  const bases = (review?.bases ?? []).filter((base) => base.trim().length > 0);
+  if (review?.is_git === undefined) {
+    return { uncommitted: true, branch: true, bases, note: null };
+  }
+  if (!review.is_git) {
+    return {
+      uncommitted: false,
+      branch: false,
+      bases: [],
+      note: 'Not a git repository.',
+    };
+  }
+  return {
+    uncommitted: true,
+    branch: bases.length > 0,
+    bases,
+    note: bases.length === 0 ? 'No base branch available.' : null,
+  };
+}
+
+/**
+ * Base options for the Branch selector: the currently returned base first, then
+ * the requested base, then every candidate from Git metadata — deduped.
+ */
+export function reviewBaseOptions(
+  review: SessionReview | null,
+  selectedBase?: string | null,
+): string[] {
+  const options: string[] = [];
+  const push = (value: string | null | undefined) => {
+    const trimmed = value?.trim() ?? '';
+    if (trimmed.length > 0 && !options.includes(trimmed)) options.push(trimmed);
+  };
+  push(review?.base);
+  push(selectedBase);
+  for (const base of review?.bases ?? []) push(base);
+  return options;
+}
+
+/**
+ * Value shown in the base `<select>`: the user's explicit choice, else the base
+ * the host resolved, else the auto base (first candidate), else `''`.
+ */
+export function selectedReviewBase(
+  review: SessionReview | null,
+  explicitBase: string | null,
+): string {
+  const chosen = explicitBase?.trim() ?? '';
+  if (chosen.length > 0) return chosen;
+  const resolved = review?.base?.trim() ?? '';
+  if (resolved.length > 0) return resolved;
+  return review?.bases?.[0]?.trim() ?? '';
 }

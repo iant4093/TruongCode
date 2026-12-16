@@ -59,7 +59,7 @@ use opencode_integrations::config::{
 use opencode_integrations::mcp::{McpManager, McpPromptRole, McpServerOutcome};
 use opencode_storage::history::HistoryError;
 use opencode_storage::repository::{NewSession, SessionRecord};
-use opencode_storage::review::SessionReview;
+use opencode_storage::review::{ReviewSource, SessionReview};
 use opencode_tui::runtime::{
     canonicalize_workspace, config_paths, Runtime, RuntimeError, RuntimeOptions,
 };
@@ -3638,6 +3638,86 @@ impl AppRuntime {
             .review_session(target)
             .await
             .map_err(|error| format!("failed to review session changes: {error}"))
+    }
+
+    /// T68: source-aware review — session snapshots (default), the Git working
+    /// tree ("uncommitted"), or the current branch since a base ref ("branch").
+    ///
+    /// * `session` delegates to [`Self::review_session`] unchanged (same
+    ///   guards, same snapshot baseline semantics).
+    /// * `uncommitted` / `branch` run read-only Git commands against the
+    ///   reviewed session's workspace (or the active runtime's workspace when
+    ///   no session is active). `base` is only used by `branch`; an invalid
+    ///   source, malformed/unknown session id, missing Git or non-repository
+    ///   workspace are clean `String` errors. No command mutates the checkout
+    ///   or index (see `opencode_storage::git_review`).
+    pub async fn review_changes(
+        &self,
+        source: &str,
+        base: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<SessionReview, String> {
+        let parsed_source = match source.trim() {
+            "session" => ReviewSource::Session,
+            "uncommitted" => ReviewSource::Uncommitted,
+            "branch" => ReviewSource::Branch,
+            other => {
+                return Err(format!(
+                    "invalid review source `{other}` (expected session, uncommitted or branch)"
+                ))
+            }
+        };
+        if parsed_source == ReviewSource::Session {
+            return self.review_session(session_id).await;
+        }
+        let requested = match session_id {
+            Some(raw) => Some(
+                Uuid::parse_str(raw.trim())
+                    .map_err(|error| format!("invalid session id `{raw}`: {error}"))?,
+            ),
+            None => None,
+        };
+        let (runtime, target) = {
+            let state = self.inner.lock().await;
+            if state.retired {
+                return Err("the TruongCode runtime has been shut down".to_owned());
+            }
+            let runtime = match &state.runtime {
+                Some(runtime) => Arc::clone(runtime),
+                None => return Err(state.unavailable_error()),
+            };
+            let target = requested.or_else(|| state.session.as_ref().map(|session| session.id));
+            (runtime, target)
+        };
+        // Git sources may review a session viewed from another workspace; the
+        // read-only Git commands run against that session's own workspace.
+        let workspace_root = match target {
+            Some(target) => {
+                let session = runtime
+                    .repository
+                    .get_session(target)
+                    .map_err(|error| format!("failed to load session `{target}`: {error}"))?
+                    .ok_or_else(|| format!("session `{target}` was not found"))?;
+                PathBuf::from(&session.workspace_path)
+            }
+            None => runtime.workspace_root.clone(),
+        };
+        let review_session_id = target.unwrap_or_else(Uuid::nil);
+        let base = base.map(str::to_owned);
+        let joined = tokio::task::spawn_blocking(move || {
+            opencode_storage::git_review::review_git_changes(
+                &workspace_root,
+                review_session_id,
+                parsed_source,
+                base.as_deref(),
+            )
+        })
+        .await
+        .map_err(|error| format!("failed to review changes: {error}"))?;
+        joined.map_err(|error| match error {
+            opencode_core::snapshot::SnapshotError::Other(message) => message,
+            other => format!("failed to review changes: {other}"),
+        })
     }
 
     /// Best-effort cancellation and cleanup for app shutdown.

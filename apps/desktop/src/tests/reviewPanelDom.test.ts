@@ -4,6 +4,11 @@
 // closing and session switches reset expanded, and T49 diff quote selection
 // keeps working in the expanded state. Layout containment itself (no off-screen
 // clipping, internal diff scroll) is covered by the Playwright QA pass.
+//
+// T68 adds source switching tests: Session default, Uncommitted/Branch fetch
+// arguments, base selection, per-source empty/error copy, non-Git disabled
+// states, Retry on the selected source, stale-response dropping and reset on
+// close/reopen/session change.
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,9 +18,9 @@ import { normalizeQuoteDetail, type QuoteDraft } from '../lib/messageQuotes';
 
 vi.mock('../contract', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../contract')>();
-  return { ...actual, reviewSession: vi.fn() };
+  return { ...actual, reviewSession: vi.fn(), reviewChanges: vi.fn() };
 });
-import { reviewSession } from '../contract';
+import { reviewChanges } from '../contract';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -154,8 +159,8 @@ function selectTextNode(node: Node): void {
 }
 
 beforeEach(() => {
-  vi.mocked(reviewSession).mockReset();
-  vi.mocked(reviewSession).mockResolvedValue(REVIEW);
+  vi.mocked(reviewChanges).mockReset();
+  vi.mocked(reviewChanges).mockResolvedValue(REVIEW);
   onClose = vi.fn();
   onQuote = vi.fn();
   container = document.createElement('div');
@@ -173,7 +178,7 @@ afterEach(() => {
 describe('ReviewPanel — contained drawer + Expand / Restore (T61)', () => {
   it('renders long paths and a long diff line with every header action available', async () => {
     await renderPanel();
-    expect(reviewSession).toHaveBeenCalledWith(SESSION_ID);
+    expect(reviewChanges).toHaveBeenCalledWith('session', null, SESSION_ID);
     expect(container.querySelectorAll('.review-row')).toHaveLength(FILES.length);
     expect(container.querySelector('.review-groups')).toBeTruthy();
     expect(container.querySelector('.review-diff-pane')).toBeTruthy();
@@ -283,5 +288,365 @@ describe('ReviewPanel — contained drawer + Expand / Restore (T61)', () => {
     act(() => expandButton().click());
     act(() => action('Close review').click());
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T68 — review sources: Session default + Uncommitted / Branch switching
+// ---------------------------------------------------------------------------
+
+const RENAMED_FILE: ReviewFile = {
+  path: 'src/new-name.ts',
+  status: 'renamed',
+  old_path: 'src/old-name.ts',
+  additions: 2,
+  deletions: 1,
+  diff: [
+    'diff --git a/src/old-name.ts b/src/new-name.ts',
+    'rename from src/old-name.ts',
+    'rename to src/new-name.ts',
+    '@@ -1,2 +1,3 @@',
+    '-old',
+    '+new',
+    '+extra',
+    '',
+  ].join('\n'),
+  binary: false,
+  truncated: false,
+};
+
+const EMPTY_TOTALS = { files: 0, additions: 0, deletions: 0, truncated: false };
+
+function gitReview(overrides: Partial<SessionReview> = {}): SessionReview {
+  const files = overrides.files ?? [FILES[0], RENAMED_FILE];
+  return {
+    ...REVIEW,
+    baseline: null,
+    source: 'uncommitted',
+    base: null,
+    label: 'Working tree',
+    current_branch: 'feature',
+    bases: ['main', 'release'],
+    is_git: true,
+    files,
+    totals: {
+      files: files.length,
+      additions: files.reduce((sum, file) => sum + file.additions, 0),
+      deletions: files.reduce((sum, file) => sum + file.deletions, 0),
+      truncated: false,
+    },
+    ...overrides,
+  };
+}
+
+function sourceTab(source: 'session' | 'uncommitted' | 'branch'): HTMLButtonElement {
+  const node = container.querySelector<HTMLButtonElement>(`[data-review-source="${source}"]`);
+  if (node === null) throw new Error(`Missing review source tab ${source}`);
+  return node;
+}
+
+function baseSelect(): HTMLSelectElement {
+  const node = container.querySelector<HTMLSelectElement>('[data-testid="review-base-select"]');
+  if (node === null) throw new Error('Missing review base select');
+  return node;
+}
+
+function chooseBase(value: string): void {
+  act(() => {
+    const select = baseSelect();
+    select.value = value;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+
+function clickRetry(): void {
+  const retry = Array.from(container.querySelectorAll('button')).find(
+    (button) => button.textContent === 'Retry',
+  );
+  if (retry === undefined) throw new Error('Missing Retry button');
+  act(() => retry.click());
+}
+
+describe('ReviewPanel — review sources (T68)', () => {
+  it('defaults to Session, switches to Uncommitted and Branch, and refreshes the selected source', async () => {
+    vi.mocked(reviewChanges).mockImplementation((source = 'session', base = null) => {
+      if (source === 'uncommitted') return Promise.resolve(gitReview());
+      if (source === 'branch') {
+        const resolved = base ?? 'main';
+        return Promise.resolve(
+          gitReview({
+            source: 'branch',
+            base: resolved,
+            label: `vs ${resolved}`,
+            files: [FILES[0]],
+          }),
+        );
+      }
+      return Promise.resolve(REVIEW);
+    });
+    await renderPanel();
+
+    // Default: Session source, all options enabled (legacy payload metadata).
+    expect(reviewChanges).toHaveBeenLastCalledWith('session', null, SESSION_ID);
+    expect(sourceTab('session').getAttribute('aria-pressed')).toBe('true');
+    expect(sourceTab('uncommitted').disabled).toBe(false);
+    expect(sourceTab('branch').disabled).toBe(false);
+    expect(container.querySelector('[data-testid="review-base-select"]')).toBeNull();
+
+    // Uncommitted: git review, rename group/mark/old→new header.
+    act(() => sourceTab('uncommitted').click());
+    await settle();
+    expect(reviewChanges).toHaveBeenLastCalledWith('uncommitted', null, SESSION_ID);
+    expect(sourceTab('uncommitted').getAttribute('aria-pressed')).toBe('true');
+    expect(sourceTab('session').getAttribute('aria-pressed')).toBe('false');
+    const renamedRow = container.querySelector<HTMLElement>(
+      '.review-row[data-review-path="src/new-name.ts"]',
+    );
+    if (renamedRow === null) throw new Error('Missing renamed row');
+    expect(renamedRow.querySelector('.review-mark')?.textContent).toBe('R');
+    expect(renamedRow.getAttribute('title')).toBe('src/old-name.ts → src/new-name.ts');
+    const groupTitles = Array.from(container.querySelectorAll('.review-group-title')).map(
+      (node) => node.textContent,
+    );
+    expect(groupTitles).toEqual(['Modified', 'Renamed']);
+    act(() => renamedRow.click());
+    await settle();
+    expect(container.querySelector('.review-diff-path')?.textContent).toBe(
+      'src/old-name.ts → src/new-name.ts',
+    );
+    expect(container.querySelector('[data-testid="review-base-select"]')).toBeNull();
+
+    // Refresh refetches the selected source (Uncommitted), not Session.
+    const callsBeforeRefresh = vi.mocked(reviewChanges).mock.calls.length;
+    act(() => action('Refresh changes').click());
+    await settle();
+    expect(vi.mocked(reviewChanges).mock.calls.length).toBe(callsBeforeRefresh + 1);
+    expect(reviewChanges).toHaveBeenLastCalledWith('uncommitted', null, SESSION_ID);
+
+    // Branch: auto base shown in the picker; totals update.
+    act(() => sourceTab('branch').click());
+    await settle();
+    expect(reviewChanges).toHaveBeenLastCalledWith('branch', null, SESSION_ID);
+    expect(sourceTab('branch').getAttribute('aria-pressed')).toBe('true');
+    expect(baseSelect().value).toBe('main');
+    expect(Array.from(baseSelect().options).map((option) => option.value)).toEqual(['main', 'release']);
+    expect(container.querySelector('.review-summary')?.textContent).toBe('1 file · +1 −1');
+    expect(container.querySelector('[data-review-source-note]')).toBeNull();
+
+    // Choosing a different base refetches Branch with that explicit base.
+    chooseBase('release');
+    await settle();
+    expect(reviewChanges).toHaveBeenLastCalledWith('branch', 'release', SESSION_ID);
+    expect(baseSelect().value).toBe('release');
+    expect(container.querySelector('.review-diff-path')?.textContent).toBe(LONG_PATH);
+  });
+
+  it('shows per-source empty copy and resets source/base on close, reopen and session change', async () => {
+    const emptyReview = (
+      source: 'session' | 'uncommitted' | 'branch',
+      base: string | null,
+      label: string,
+    ): SessionReview => ({
+      session_id: SESSION_ID,
+      baseline: null,
+      source,
+      base,
+      label,
+      current_branch: 'feature',
+      bases: ['main', 'release'],
+      is_git: true,
+      files: [],
+      totals: EMPTY_TOTALS,
+    });
+    vi.mocked(reviewChanges).mockImplementation((source = 'session', base = null) => {
+      if (source === 'uncommitted') {
+        return Promise.resolve(emptyReview('uncommitted', null, 'Working tree'));
+      }
+      if (source === 'branch') {
+        const resolved = base ?? 'main';
+        return Promise.resolve(emptyReview('branch', resolved, `vs ${resolved}`));
+      }
+      return Promise.resolve(emptyReview('session', null, 'Session'));
+    });
+    await renderPanel();
+    expect(container.querySelector('.review-empty-title')?.textContent).toBe(
+      'No session changes yet.',
+    );
+
+    act(() => sourceTab('uncommitted').click());
+    await settle();
+    expect(container.querySelector('.review-empty-title')?.textContent).toBe(
+      'Working tree is clean.',
+    );
+    expect(container.querySelector('[data-review-empty]')?.getAttribute('data-review-empty')).toBe(
+      'uncommitted',
+    );
+
+    act(() => sourceTab('branch').click());
+    await settle();
+    expect(container.querySelector('.review-empty-title')?.textContent).toBe(
+      'No changes against main.',
+    );
+    chooseBase('release');
+    await settle();
+    expect(container.querySelector('.review-empty-title')?.textContent).toBe(
+      'No changes against release.',
+    );
+
+    // Closing resets source + base; reopening starts at Session again.
+    await rerender({ open: false });
+    await rerender({ open: true });
+    expect(sourceTab('session').getAttribute('aria-pressed')).toBe('true');
+    expect(container.querySelector('[data-testid="review-base-select"]')).toBeNull();
+    expect(reviewChanges).toHaveBeenLastCalledWith('session', null, SESSION_ID);
+
+    // A session switch also resets to Session / automatic base.
+    act(() => sourceTab('branch').click());
+    await settle();
+    chooseBase('release');
+    await settle();
+    expect(baseSelect().value).toBe('release');
+    const nextSession = '22222222-2222-4222-8222-222222222222';
+    await rerender({ sessionId: nextSession });
+    expect(sourceTab('session').getAttribute('aria-pressed')).toBe('true');
+    expect(container.querySelector('[data-testid="review-base-select"]')).toBeNull();
+    expect(reviewChanges).toHaveBeenLastCalledWith('session', null, nextSession);
+  });
+
+  it('disables Git sources on non-Git workspaces and Branch when there is no base', async () => {
+    vi.mocked(reviewChanges).mockResolvedValueOnce({
+      ...REVIEW,
+      is_git: false,
+      bases: [],
+      current_branch: null,
+    });
+    await renderPanel();
+    expect(sourceTab('uncommitted').disabled).toBe(true);
+    expect(sourceTab('branch').disabled).toBe(true);
+    expect(container.querySelector('[data-review-source-note]')?.textContent).toBe(
+      'Not a git repository.',
+    );
+    act(() => sourceTab('uncommitted').click());
+    await settle();
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+    expect(sourceTab('session').getAttribute('aria-pressed')).toBe('true');
+
+    // A Git repo with no candidate base: Uncommitted works, Branch is disabled.
+    const nextSession = '22222222-2222-4222-8222-222222222222';
+    vi.mocked(reviewChanges).mockResolvedValueOnce({
+      ...REVIEW,
+      session_id: nextSession,
+      is_git: true,
+      bases: [],
+      current_branch: 'main',
+      files: [],
+      totals: EMPTY_TOTALS,
+    });
+    await rerender({ sessionId: nextSession });
+    expect(sourceTab('uncommitted').disabled).toBe(false);
+    expect(sourceTab('branch').disabled).toBe(true);
+    expect(container.querySelector('[data-review-source-note]')?.textContent).toBe(
+      'No base branch available.',
+    );
+    act(() => sourceTab('branch').click());
+    await settle();
+    expect(reviewChanges).toHaveBeenLastCalledWith('session', null, nextSession);
+    act(() => sourceTab('uncommitted').click());
+    await settle();
+    expect(reviewChanges).toHaveBeenLastCalledWith('uncommitted', null, nextSession);
+  });
+
+  it('shows an error for the selected source and Retry refetches that source', async () => {
+    let failOnce = true;
+    vi.mocked(reviewChanges).mockImplementation((source = 'session') => {
+      if (source === 'uncommitted') {
+        if (failOnce) {
+          failOnce = false;
+          return Promise.reject(new Error('Git is not available.'));
+        }
+        return Promise.resolve(gitReview());
+      }
+      return Promise.resolve(REVIEW);
+    });
+    await renderPanel();
+    act(() => sourceTab('uncommitted').click());
+    await settle();
+    expect(container.querySelector('.review-state-error')?.textContent).toContain(
+      'Git is not available.',
+    );
+    // The selector stays available so the user can switch back or retry.
+    expect(sourceTab('uncommitted').getAttribute('aria-pressed')).toBe('true');
+    clickRetry();
+    await settle();
+    expect(reviewChanges).toHaveBeenLastCalledWith('uncommitted', null, SESSION_ID);
+    expect(container.querySelectorAll('.review-row')).toHaveLength(2);
+    expect(container.querySelector('.review-state-error')).toBeNull();
+  });
+
+  it('drops stale responses from earlier source switches', async () => {
+    let resolveUncommitted: (value: SessionReview) => void = () => undefined;
+    const pendingUncommitted = new Promise<SessionReview>((resolve) => {
+      resolveUncommitted = resolve;
+    });
+    vi.mocked(reviewChanges).mockImplementation((source = 'session') => {
+      if (source === 'uncommitted') return pendingUncommitted;
+      if (source === 'branch') {
+        return Promise.resolve(
+          gitReview({
+            source: 'branch',
+            base: 'main',
+            label: 'vs main',
+            files: [FILES[0]],
+          }),
+        );
+      }
+      return Promise.resolve(REVIEW);
+    });
+    await renderPanel();
+    act(() => sourceTab('uncommitted').click());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    act(() => sourceTab('branch').click());
+    await settle();
+    expect(sourceTab('branch').getAttribute('aria-pressed')).toBe('true');
+    expect(container.querySelector('.review-summary')?.textContent).toBe('1 file · +1 −1');
+    expect(container.querySelectorAll('.review-row')).toHaveLength(1);
+
+    // The late Uncommitted response must not overwrite the Branch review.
+    await act(async () => {
+      resolveUncommitted(gitReview());
+      await pendingUncommitted;
+      await Promise.resolve();
+    });
+    await settle();
+    expect(sourceTab('branch').getAttribute('aria-pressed')).toBe('true');
+    expect(container.querySelectorAll('.review-row')).toHaveLength(1);
+    expect(container.querySelector('.review-summary')?.textContent).toBe('1 file · +1 −1');
+  });
+
+  it('keeps T49 quote selection working inside a Git source diff', async () => {
+    vi.mocked(reviewChanges).mockImplementation((source = 'session') => {
+      if (source === 'uncommitted') return Promise.resolve(gitReview({ files: [FILES[0]] }));
+      return Promise.resolve(REVIEW);
+    });
+    await renderPanel();
+    act(() => sourceTab('uncommitted').click());
+    await settle();
+    const line = Array.from(container.querySelectorAll('.review-diff .diff-text')).find(
+      (node) => node.textContent === LONG_LINE,
+    );
+    if (line?.firstChild == null) throw new Error('Missing diff text node');
+    selectTextNode(line.firstChild);
+    expect(action('Quote selection').disabled).toBe(false);
+    act(() => action('Quote selection').click());
+    expect(onQuote).toHaveBeenCalledTimes(1);
+    expect(onQuote).toHaveBeenCalledWith({
+      role: 'review',
+      text: LONG_LINE,
+      turnId: '',
+      messageId: null,
+      detail: normalizeQuoteDetail(LONG_PATH),
+    });
   });
 });
