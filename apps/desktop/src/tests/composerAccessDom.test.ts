@@ -248,7 +248,8 @@ describe('Composer — per-chat access control (T60)', () => {
     expect(texts.some((text) => text.includes('/compact'))).toBe(true);
     expect(texts.some((text) => /\/plan\b/.test(text))).toBe(false);
     expect(texts.some((text) => /\/build\b/.test(text))).toBe(false);
-    // 13 desktop built-ins remain, none of them /plan or /build.
+    // 16 desktop built-ins remain (T69 adds /terminal, /mcp, /reload), none
+    // of them /plan or /build.
     expect(COMMANDS.map((command) => command.name)).toEqual([
       'compact',
       'undo',
@@ -263,6 +264,9 @@ describe('Composer — per-chat access control (T60)', () => {
       'import',
       'open',
       'fork',
+      'terminal',
+      'mcp',
+      'reload',
     ]);
   });
 });

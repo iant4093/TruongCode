@@ -338,6 +338,9 @@ describe('desktop command list', () => {
       'import',
       'open',
       'fork',
+      'terminal',
+      'mcp',
+      'reload',
       'explain',
       'review',
     ]);
@@ -378,6 +381,9 @@ describe('desktop command list', () => {
       'import',
       'open',
       'fork',
+      'terminal',
+      'mcp',
+      'reload',
     ]);
     expect(commands.every((entry) => entry.builtin && entry.template === null)).toBe(true);
     for (const entry of commands) {
@@ -390,7 +396,7 @@ describe('desktop command list', () => {
     ).toEqual(commands.map((entry) => entry.name));
   });
 
-  it('keeps every built-in slash command visible for the bare `/` query (including /fork)', () => {
+  it('keeps every built-in slash command visible for the bare `/` query (including T69 extras)', () => {
     const commands = buildDesktopCommands(null);
     const visible = filterCommands(commands, '');
     expect(visible.map((entry) => entry.name)).toEqual([
@@ -407,11 +413,28 @@ describe('desktop command list', () => {
       'import',
       'open',
       'fork',
+      'terminal',
+      'mcp',
+      'reload',
     ]);
-    expect(visible).toHaveLength(13);
+    expect(visible).toHaveLength(16);
     expect(visible.some((entry) => entry.name === 'plan' || entry.name === 'build')).toBe(false);
     expect(MAX_SLASH_ITEMS).toBeGreaterThanOrEqual(visible.length);
-    expect(visible[visible.length - 1]?.name).toBe('fork');
+    expect(visible[visible.length - 1]?.name).toBe('reload');
+    // T69: /terminal, /mcp and /reload are real desktop built-ins with
+    // concise descriptions, and keep their literal names for filtering.
+    expect(visible.find((entry) => entry.name === 'terminal')?.description).toBe(
+      'Show or hide the terminal panel',
+    );
+    expect(visible.find((entry) => entry.name === 'mcp')?.description).toBe(
+      'Open MCP servers in Settings',
+    );
+    expect(visible.find((entry) => entry.name === 'reload')?.description).toBe(
+      'Refresh workspace state from the host',
+    );
+    expect(filterCommands(commands, 'terminal').map((entry) => entry.name)).toEqual(['terminal']);
+    expect(filterCommands(commands, 'mcp').map((entry) => entry.name)).toEqual(['mcp']);
+    expect(filterCommands(commands, 'reload').map((entry) => entry.name)).toEqual(['reload']);
     // The workspace-file mention cap stays at ten rows.
     expect(MAX_COMPOSER_ITEMS).toBe(10);
     expect(filterCommands(commands, 're').map((entry) => entry.name)).toContain('rename');

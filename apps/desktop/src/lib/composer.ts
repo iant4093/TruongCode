@@ -28,8 +28,8 @@ export const MAX_COMPOSER_ITEMS = 10;
 
 /**
  * Maximum number of slash-command rows rendered in the composer popup. The
- * thirteen built-in desktop commands (ending with `/fork`) plus custom commands
- * and a few connected MCP prompts (T57) fit without truncation; the popup
+ * sixteen built-in desktop commands (ending with `/reload`, T69) plus custom
+ * commands and a few connected MCP prompts (T57) fit without truncation; the popup
  * itself is height-capped and scrolls when the composer sits low in a short
  * viewport (e.g. 940×640 empty state). Typing filters the full command list.
  */
@@ -608,6 +608,28 @@ const DESKTOP_COMMANDS: Record<string, ComposerCommand> = {
     template: null,
     builtin: true,
   },
+  // T69: OpenCode-style slash extras backed by existing real shell actions.
+  terminal: {
+    name: 'terminal',
+    description: 'Show or hide the terminal panel',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
+  mcp: {
+    name: 'mcp',
+    description: 'Open MCP servers in Settings',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
+  reload: {
+    name: 'reload',
+    description: 'Refresh workspace state from the host',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
 };
 
 /** Display order of the desktop command menu. */
@@ -625,6 +647,9 @@ const DESKTOP_ORDER = [
   'import',
   'open',
   'fork',
+  'terminal',
+  'mcp',
+  'reload',
 ] as const;
 
 /**

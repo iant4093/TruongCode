@@ -16,6 +16,8 @@ import {
   modelVisibilityCounts,
   parsePreferences,
   providerVisibilitySummary,
+  questionSubmitKeyNote,
+  questionSubmitKeyOptions,
   reduceMotionDescription,
   savePreferences,
   toggleFavouriteModel,
@@ -56,6 +58,7 @@ describe('UI preference defaults', () => {
       spellcheck: true,
       autoAcceptPermissions: false,
       followUpBehavior: 'steer',
+      questionSubmitKey: 'enter',
       colorScheme: 'dark',
       themePreset: 'default',
       zoom: 100,
@@ -64,9 +67,11 @@ describe('UI preference defaults', () => {
       codeFont: 'system',
       notifyAgent: true,
       notifyPermissions: true,
+      notifyQuestions: true,
       notifyErrors: false,
       soundAgent: true,
       soundPermissions: true,
+      soundQuestions: true,
       soundErrors: false,
       soundInterface: false,
       soundPack: 'default',
@@ -170,6 +175,54 @@ describe('preference validation', () => {
     expect(FOLLOW_UP_BEHAVIOR_OPTIONS.map(([value]) => value)).toEqual(['steer', 'queue']);
     expect(FOLLOW_UP_BEHAVIOR_NOTE).toContain('Alt+Enter');
   });
+
+  it('T69 validates questionSubmitKey: Enter is the default, ModEnter round-trips, corrupt falls back to Enter', () => {
+    expect(DEFAULT_PREFERENCES.questionSubmitKey).toBe('enter');
+    expect(parsePreferences({}).questionSubmitKey).toBe('enter');
+    expect(parsePreferences({ questionSubmitKey: 'enter' }).questionSubmitKey).toBe('enter');
+    expect(parsePreferences({ questionSubmitKey: 'modEnter' }).questionSubmitKey).toBe('modEnter');
+    // Backward compatible: a stored T68-era object without the field loads Enter.
+    expect(parsePreferences({ spellcheck: false }).questionSubmitKey).toBe('enter');
+    // Corrupt/unknown values fall back to the OpenCode default (Enter).
+    expect(parsePreferences({ questionSubmitKey: 'mod+enter' }).questionSubmitKey).toBe('enter');
+    expect(parsePreferences({ questionSubmitKey: 'shiftEnter' }).questionSubmitKey).toBe('enter');
+    expect(parsePreferences({ questionSubmitKey: 1 }).questionSubmitKey).toBe('enter');
+    expect(parsePreferences({ questionSubmitKey: null }).questionSubmitKey).toBe('enter');
+    // Platform labels + concise hint (OpenCode copy: the other Enter selects / newlines).
+    expect(questionSubmitKeyOptions(true)).toEqual([
+      ['enter', 'Enter'],
+      ['modEnter', '⌘Enter'],
+    ]);
+    expect(questionSubmitKeyOptions(false)).toEqual([
+      ['enter', 'Enter'],
+      ['modEnter', 'Ctrl+Enter'],
+    ]);
+    expect(questionSubmitKeyNote('enter', true)).toBe(
+      'Enter submits. Shift+Enter adds a newline.',
+    );
+    expect(questionSubmitKeyNote('modEnter', true)).toBe(
+      '⌘Enter submits. Enter selects a choice or adds a newline.',
+    );
+    expect(questionSubmitKeyNote('modEnter', false)).toBe(
+      'Ctrl+Enter submits. Enter selects a choice or adds a newline.',
+    );
+  });
+
+  it('T69 validates the Questions notify/sound toggles (default on, explicit off round-trips)', () => {
+    expect(DEFAULT_PREFERENCES.notifyQuestions).toBe(true);
+    expect(DEFAULT_PREFERENCES.soundQuestions).toBe(true);
+    expect(parsePreferences({}).notifyQuestions).toBe(true);
+    expect(parsePreferences({}).soundQuestions).toBe(true);
+    expect(parsePreferences({ notifyQuestions: false, soundQuestions: false })).toMatchObject({
+      notifyQuestions: false,
+      soundQuestions: false,
+    });
+    // Corrupt/non-boolean values fall back to the default (on), not to "off".
+    expect(parsePreferences({ notifyQuestions: 'no', soundQuestions: 0 })).toMatchObject({
+      notifyQuestions: true,
+      soundQuestions: true,
+    });
+  });
 });
 
 describe('localStorage persistence', () => {
@@ -191,6 +244,9 @@ describe('localStorage persistence', () => {
       themePreset: 'warm',
       soundPack: 'soft',
       soundVolume: 40,
+      questionSubmitKey: 'modEnter',
+      notifyQuestions: false,
+      soundQuestions: false,
       hiddenModels: ['claude-fable-5-2', 'gpt-4.1'],
       favouriteModels: ['big-pickle', 'openrouter/free'],
     };

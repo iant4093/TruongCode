@@ -1,0 +1,428 @@
+// @vitest-environment jsdom
+// T69 DOM tests for the command palette's workspace-file search: debounce →
+// `search_workspace_files`, bounded Files section, grouping order, subtle
+// loading/error rows, stale-response guard, mixed keyboard navigation and
+// Enter/click opening the file viewer handler (never running a command).
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CommandPalette } from '../components/CommandPalette';
+import type { HomeSession, WorkspaceFileMatch } from '../contract';
+import {
+  PALETTE_FILE_DEBOUNCE_MS,
+  PALETTE_FILE_LIMIT,
+  paletteCommands,
+  type PaletteCommand,
+  type PaletteCommandId,
+} from '../lib/palette';
+import { shortcutHints } from '../lib/view';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+function file(path: string): WorkspaceFileMatch {
+  const slash = path.lastIndexOf('/');
+  return {
+    path,
+    name: slash >= 0 ? path.slice(slash + 1) : path,
+    dir: slash >= 0 ? path.slice(0, slash) : '',
+  };
+}
+
+const SESSION: HomeSession = {
+  id: 'session-1',
+  parent_id: null,
+  title: 'Session notes',
+  mode: 'build',
+  model_id: 'test-model',
+  workspace_path: '/work/demo',
+  created_at: 1_800_000_000_000,
+  updated_at: 1_800_000_000_000,
+};
+
+const COMMANDS: PaletteCommand[] = [
+  {
+    id: 'settings',
+    label: 'Settings',
+    description: 'Providers, models and updates',
+    keywords: ['preferences'],
+  },
+  {
+    id: 'new-session',
+    label: 'New session',
+    description: 'Start a fresh thread',
+    keywords: ['new', 'thread'],
+  },
+];
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+interface Harness {
+  container: HTMLDivElement;
+  root: Root;
+  onCommand: ReturnType<typeof vi.fn>;
+  onOpenSession: ReturnType<typeof vi.fn>;
+  onOpenFile: ReturnType<typeof vi.fn>;
+  onDismiss: ReturnType<typeof vi.fn>;
+  searchFiles: ReturnType<typeof vi.fn>;
+  input: () => HTMLInputElement;
+  type: (value: string) => void;
+  key: (key: string) => void;
+  advance: (ms?: number) => Promise<void>;
+  settle: () => Promise<void>;
+}
+
+const harnesses: Harness[] = [];
+
+function renderPalette(
+  overrides: {
+    commands?: PaletteCommand[];
+    sessions?: HomeSession[];
+    searchFiles?: (query: string, limit: number) => Promise<WorkspaceFileMatch[]>;
+  } = {},
+): Harness {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const onCommand = vi.fn();
+  const onOpenSession = vi.fn();
+  const onOpenFile = vi.fn();
+  const onDismiss = vi.fn();
+  const searchFiles = vi.fn(
+    overrides.searchFiles ?? (async () => [] as WorkspaceFileMatch[]),
+  );
+  act(() => {
+    root.render(
+      createElement(CommandPalette, {
+        commands: overrides.commands ?? COMMANDS,
+        sessions: overrides.sessions ?? [SESSION],
+        pinnedIds: [],
+        onDismiss,
+        onCommand,
+        onOpenSession,
+        onOpenFile,
+        searchFiles,
+      }),
+    );
+  });
+  const input = () => {
+    const element = container.querySelector<HTMLInputElement>('.palette-search-input');
+    if (!element) throw new Error('palette search input not found');
+    return element;
+  };
+  const settle = async () => {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+  const harness: Harness = {
+    container,
+    root,
+    onCommand,
+    onOpenSession,
+    onOpenFile,
+    onDismiss,
+    searchFiles,
+    input,
+    settle,
+    type: (value: string) => {
+      const target = input();
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      act(() => {
+        setter?.call(target, value);
+        target.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    },
+    key: (key: string) => {
+      act(() => {
+        input().dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      });
+    },
+    advance: async (ms = PALETTE_FILE_DEBOUNCE_MS) => {
+      await act(async () => {
+        vi.advanceTimersByTime(ms);
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    },
+  };
+  harnesses.push(harness);
+  return harness;
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  Element.prototype.scrollIntoView = vi.fn();
+  document.body.innerHTML = '';
+});
+
+afterEach(() => {
+  for (const harness of harnesses.splice(0)) {
+    act(() => harness.root.unmount());
+    harness.container.remove();
+  }
+  document.body.innerHTML = '';
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+function headings(container: HTMLElement): string[] {
+  return Array.from(container.querySelectorAll('.palette-section-heading')).map(
+    (node) => node.textContent?.trim() ?? '',
+  );
+}
+
+function fileRows(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>('.palette-file-row'));
+}
+
+function activeRow(container: HTMLElement): HTMLElement | null {
+  return container.querySelector<HTMLElement>('.palette-row.is-active');
+}
+
+describe('CommandPalette — T69 Files section', () => {
+  it('hides Files for an empty query and never calls the workspace search', async () => {
+    const harness = renderPalette({
+      searchFiles: async () => [file('src/App.tsx')],
+    });
+    expect(headings(harness.container)).toEqual(['Commands', 'Recent sessions']);
+    await harness.advance(1000);
+    expect(harness.searchFiles).not.toHaveBeenCalled();
+    expect(harness.container.querySelector('.palette-files')).toBeNull();
+    // Whitespace-only queries also stay in the empty-query state.
+    harness.type('   ');
+    await harness.advance(1000);
+    expect(harness.searchFiles).not.toHaveBeenCalled();
+    expect(harness.container.querySelector('.palette-files')).toBeNull();
+  });
+
+  it('debounces the query, shows a subtle loading row, then Commands → Files → Recent sessions', async () => {
+    const pending = deferred<WorkspaceFileMatch[]>();
+    const harness = renderPalette({
+      sessions: [SESSION],
+      searchFiles: () => pending.promise,
+    });
+    harness.type('session');
+    // Debounced: no host call before the timer fires.
+    expect(harness.searchFiles).not.toHaveBeenCalled();
+    await harness.advance(PALETTE_FILE_DEBOUNCE_MS - 1);
+    expect(harness.searchFiles).not.toHaveBeenCalled();
+    await harness.advance(1);
+    expect(harness.searchFiles).toHaveBeenCalledTimes(1);
+    expect(harness.searchFiles).toHaveBeenCalledWith('session', PALETTE_FILE_LIMIT);
+    // While the first search is in flight the Files section shows a quiet status.
+    expect(harness.container.querySelector('.palette-files-status')?.textContent).toBe(
+      'Searching files…',
+    );
+    await act(async () => {
+      pending.resolve([file('src/session.ts'), file('src/sessionStore.ts')]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(headings(harness.container)).toEqual(['Commands', 'Files', 'Recent sessions']);
+    expect(fileRows(harness.container).map((row) => row.getAttribute('data-path'))).toEqual([
+      'src/session.ts',
+      'src/sessionStore.ts',
+    ]);
+    // Name on the left, right-aligned directory on the right; full path in the title/label.
+    const first = fileRows(harness.container)[0]!;
+    expect(first.querySelector('.palette-row-label')?.textContent).toBe('session.ts');
+    expect(first.querySelector('.palette-file-dir')?.textContent).toBe('src');
+    expect(first.getAttribute('aria-label')).toBe('src/session.ts');
+    expect(first.getAttribute('title')).toBe('src/session.ts');
+    // Trailing-space-only edits do not re-run the search (trimmed query).
+    harness.type('session  ');
+    await harness.advance(1000);
+    expect(harness.searchFiles).toHaveBeenCalledTimes(1);
+  });
+
+  it('caps the Files section at 8 and never renders more than the bounded result set', async () => {
+    const many = Array.from({ length: 20 }, (_, index) => file(`src/file-${index}.ts`));
+    const harness = renderPalette({ searchFiles: async () => many });
+    harness.type('file');
+    await harness.advance();
+    await harness.settle();
+    expect(fileRows(harness.container)).toHaveLength(8);
+    expect(harness.searchFiles).toHaveBeenCalledWith('file', 8);
+  });
+
+  it('navigates commands → files → sessions with the keyboard and opens the active file (not a command)', async () => {
+    const harness = renderPalette({
+      searchFiles: async () => [file('src/session.ts'), file('src/sessionStore.ts')],
+    });
+    harness.type('session');
+    await harness.advance();
+    await harness.settle();
+    // Matching: New session (command), 2 files, Session notes (recent session).
+    const rows = Array.from(harness.container.querySelectorAll<HTMLElement>('.palette-row'));
+    expect(rows.map((row) => row.getAttribute('aria-label') ?? row.textContent?.trim())).toHaveLength(4);
+    expect(activeRow(harness.container)?.getAttribute('aria-label')).toBe('New session');
+    harness.key('ArrowDown');
+    expect(activeRow(harness.container)?.getAttribute('data-path')).toBe('src/session.ts');
+    harness.key('ArrowDown');
+    expect(activeRow(harness.container)?.getAttribute('data-path')).toBe('src/sessionStore.ts');
+    harness.key('ArrowUp');
+    expect(activeRow(harness.container)?.getAttribute('data-path')).toBe('src/session.ts');
+    // Enter on a file opens it through onOpenFile and runs no command/session.
+    harness.key('Enter');
+    expect(harness.onOpenFile).toHaveBeenCalledTimes(1);
+    expect(harness.onOpenFile).toHaveBeenCalledWith('src/session.ts');
+    expect(harness.onCommand).not.toHaveBeenCalled();
+    expect(harness.onOpenSession).not.toHaveBeenCalled();
+    // Moving past the last file lands on the recent session.
+    harness.key('ArrowDown');
+    harness.key('ArrowDown');
+    expect(activeRow(harness.container)?.getAttribute('aria-label')).toBeNull();
+    expect(activeRow(harness.container)?.textContent).toContain('Session notes');
+    harness.key('Enter');
+    expect(harness.onOpenSession).toHaveBeenCalledWith('session-1');
+    expect(harness.onOpenFile).toHaveBeenCalledTimes(1);
+    // Mouse click on a file row opens the viewer too.
+    act(() => {
+      fileRows(harness.container)[1]?.click();
+    });
+    expect(harness.onOpenFile).toHaveBeenCalledWith('src/sessionStore.ts');
+  });
+
+  it('Enter on the first file works when only Files match (no command or session rows)', async () => {
+    const harness = renderPalette({
+      sessions: [SESSION],
+      searchFiles: async () => [file('src/App.tsx')],
+    });
+    harness.type('App');
+    await harness.advance();
+    await harness.settle();
+    expect(headings(harness.container)).toEqual(['Files']);
+    expect(activeRow(harness.container)?.getAttribute('data-path')).toBe('src/App.tsx');
+    harness.key('Enter');
+    expect(harness.onOpenFile).toHaveBeenCalledWith('src/App.tsx');
+    expect(harness.onCommand).not.toHaveBeenCalled();
+  });
+
+  it('ignores a stale response that resolves after the query changed', async () => {
+    const first = deferred<WorkspaceFileMatch[]>();
+    const second = deferred<WorkspaceFileMatch[]>();
+    const calls: Array<{ query: string; pending: typeof first }> = [];
+    const harness = renderPalette({
+      searchFiles: (query) => {
+        const pending = query === 'app' ? first : second;
+        calls.push({ query, pending });
+        return pending.promise;
+      },
+    });
+    harness.type('app');
+    await harness.advance();
+    expect(calls.map((call) => call.query)).toEqual(['app']);
+    harness.type('src');
+    await harness.advance();
+    expect(calls.map((call) => call.query)).toEqual(['app', 'src']);
+    // The newer query resolves first…
+    await act(async () => {
+      second.resolve([file('src/index.ts')]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fileRows(harness.container).map((row) => row.getAttribute('data-path'))).toEqual([
+      'src/index.ts',
+    ]);
+    // …then the older in-flight response arrives late and must be dropped.
+    await act(async () => {
+      first.resolve([file('src/App.tsx')]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fileRows(harness.container).map((row) => row.getAttribute('data-path'))).toEqual([
+      'src/index.ts',
+    ]);
+    expect(harness.searchFiles).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows a quiet error row (and a failed-search empty hint) without breaking commands or sessions', async () => {
+    const harness = renderPalette({
+      searchFiles: async () => {
+        throw new Error('workspace files unavailable');
+      },
+    });
+    harness.type('session');
+    await harness.advance();
+    await harness.settle();
+    // Commands + recent session still render; Files shows a single quiet status.
+    expect(headings(harness.container)).toEqual(['Commands', 'Files', 'Recent sessions']);
+    const status = harness.container.querySelector('.palette-files-status.is-error');
+    expect(status?.textContent).toBe("Couldn't search workspace files.");
+    expect(status?.getAttribute('title')).toBe('workspace files unavailable');
+    expect(fileRows(harness.container)).toHaveLength(0);
+    expect(harness.container.querySelectorAll('.palette-command-row').length).toBeGreaterThan(0);
+
+    // With nothing else matching, the empty state explains that file search failed.
+    const empty = renderPalette({
+      sessions: [],
+      searchFiles: async () => {
+        throw 'offline';
+      },
+    });
+    empty.type('zzz');
+    await empty.advance();
+    await empty.settle();
+    expect(empty.container.querySelector('.palette-empty-title')?.textContent).toBe('No matches');
+    expect(empty.container.querySelector('.palette-empty-hint')?.textContent).toBe(
+      'File search failed. Try a command or session title.',
+    );
+  });
+
+  it('clears file results when the query is emptied or Escape dismisses the dialog', async () => {
+    const harness = renderPalette({
+      sessions: [],
+      searchFiles: async () => [file('src/App.tsx')],
+    });
+    harness.type('App');
+    await harness.advance();
+    await harness.settle();
+    expect(fileRows(harness.container)).toHaveLength(1);
+    harness.type('');
+    await harness.settle();
+    expect(harness.container.querySelector('.palette-files')).toBeNull();
+    expect(fileRows(harness.container)).toHaveLength(0);
+    // Sessions were not provided in this harness, so only Commands remains.
+    expect(headings(harness.container)).toEqual(['Commands']);
+    harness.key('Escape');
+    expect(harness.onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the empty-state copy pointing at commands, files and sessions', async () => {
+    const harness = renderPalette({ sessions: [], searchFiles: async () => [] });
+    harness.type('zzz-nothing');
+    await harness.advance();
+    await harness.settle();
+    expect(harness.container.querySelector('.palette-empty-title')?.textContent).toBe('No matches');
+    expect(harness.container.querySelector('.palette-empty-hint')?.textContent).toBe(
+      'Try a command, file or session title.',
+    );
+    expect(harness.container.querySelector('.palette-files')).toBeNull();
+  });
+
+  it('uses the same command list/shortcut input as before (no fake Files command)', () => {
+    const ids = paletteCommands({
+      hints: shortcutHints(true),
+      hasSession: true,
+      busy: false,
+      inspectorOpen: false,
+      canPrevious: true,
+      canNext: true,
+      canCycleVariant: true,
+    }).map((command) => command.id);
+    expect(ids).not.toContain('files-search');
+    expect(ids).not.toContain('search-files');
+    expect(ids as PaletteCommandId[]).toContain('open-file');
+  });
+});

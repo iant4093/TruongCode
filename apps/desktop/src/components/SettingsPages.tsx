@@ -33,6 +33,8 @@ import {
   FOLLOW_UP_BEHAVIOR_NOTE,
   FOLLOW_UP_BEHAVIOR_OPTIONS,
   INTERFACE_LAYOUT_OPTIONS,
+  questionSubmitKeyNote,
+  questionSubmitKeyOptions,
   COLOR_SCHEME_OPTIONS,
   REDUCE_MOTION_OPTIONS,
   UI_FONT_OPTIONS,
@@ -43,6 +45,7 @@ import {
   type CodeFontId,
   type FollowUpBehavior,
   type InterfaceLayout,
+  type QuestionSubmitKey,
   type UiFontId,
   type UiPreferences,
   type ZoomPercent,
@@ -171,6 +174,10 @@ export function PreferencesPanel({
   const provider = activeModel === null ? null : providerLabel(activeModel.provider);
   const modelLabel = board.modelId ? modelDisplayLabel(board.models, board.modelId) : null;
   const inFlight = locked;
+  // T69: the OpenCode option label is the chord (`⌘Enter` on macOS, `Ctrl+Enter`
+  // elsewhere); resolved per render so platform-specific tests can mock the UA.
+  const isMac =
+    typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent || '');
   return (
     <section aria-labelledby="settings-preferences-title">
       <div className="settings-page-head">
@@ -217,6 +224,19 @@ export function PreferencesPanel({
             options={FOLLOW_UP_BEHAVIOR_OPTIONS}
             onChange={(next) =>
               onChangePreferences({ followUpBehavior: next as FollowUpBehavior })
+            }
+          />
+        </Row>
+        <Row
+          title="Submit question answers with"
+          description={questionSubmitKeyNote(preferences.questionSubmitKey, isMac)}
+        >
+          <SegmentedControl
+            label="Submit question answers with"
+            value={preferences.questionSubmitKey}
+            options={questionSubmitKeyOptions(isMac)}
+            onChange={(next) =>
+              onChangePreferences({ questionSubmitKey: next as QuestionSubmitKey })
             }
           />
         </Row>
@@ -1341,7 +1361,7 @@ export function ProvidersPanel({
 // ---------------------------------------------------------------------------
 
 const NOTIFICATION_ROWS: ReadonlyArray<{
-  key: 'notifyAgent' | 'notifyPermissions' | 'notifyErrors';
+  key: 'notifyAgent' | 'notifyPermissions' | 'notifyQuestions' | 'notifyErrors';
   label: string;
   description: string;
 }> = [
@@ -1354,6 +1374,11 @@ const NOTIFICATION_ROWS: ReadonlyArray<{
     key: 'notifyPermissions',
     label: 'Permissions',
     description: 'When permission is required.',
+  },
+  {
+    key: 'notifyQuestions',
+    label: 'Questions',
+    description: 'When the agent asks a question.',
   },
   {
     key: 'notifyErrors',

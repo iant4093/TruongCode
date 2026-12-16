@@ -8,7 +8,7 @@
 
 import type { UiPreferences } from './preferences';
 
-export type DesktopNotificationKind = 'agent' | 'permissions' | 'errors';
+export type DesktopNotificationKind = 'agent' | 'permissions' | 'questions' | 'errors';
 
 export const NOTIFICATION_APP_NAME = 'TruongCode';
 
@@ -24,7 +24,10 @@ export interface NotificationContent {
   body: string;
 }
 
-type NotifyPrefs = Pick<UiPreferences, 'notifyAgent' | 'notifyPermissions' | 'notifyErrors'>;
+type NotifyPrefs = Pick<
+  UiPreferences,
+  'notifyAgent' | 'notifyPermissions' | 'notifyQuestions' | 'notifyErrors'
+>;
 
 /** The preference key backing each notification kind. */
 export function notificationToggle(prefs: NotifyPrefs, kind: DesktopNotificationKind): boolean {
@@ -33,6 +36,8 @@ export function notificationToggle(prefs: NotifyPrefs, kind: DesktopNotification
       return prefs.notifyAgent;
     case 'permissions':
       return prefs.notifyPermissions;
+    case 'questions':
+      return prefs.notifyQuestions;
     case 'errors':
       return prefs.notifyErrors;
   }
@@ -92,8 +97,10 @@ export function sanitizeNotificationText(
  * Short OS-notification content per event:
  *   agent       → `Turn complete — <session title>`
  *   permissions → `Permission required — <tool label>`
+ *   questions   → `The agent has a question.`
  *   errors      → `Turn failed — <session title>`
- * Always titled `TruongCode`; never includes prompt text, arguments or paths.
+ * Always titled `TruongCode`; never includes prompt text, question text,
+ * arguments or paths.
  */
 export function formatNotification(
   kind: DesktopNotificationKind,
@@ -106,6 +113,10 @@ export function formatNotification(
       return { title: NOTIFICATION_APP_NAME, body: `Turn complete — ${title}` };
     case 'permissions':
       return { title: NOTIFICATION_APP_NAME, body: `Permission required — ${tool}` };
+    case 'questions':
+      // Deliberately generic: question prompts/options/custom answers can hold
+      // private project detail, so the OS notification never includes them.
+      return { title: NOTIFICATION_APP_NAME, body: 'The agent has a question.' };
     case 'errors':
       return { title: NOTIFICATION_APP_NAME, body: `Turn failed — ${title}` };
   }

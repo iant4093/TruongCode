@@ -238,6 +238,7 @@ import { paletteCommands, type PaletteCommandId } from './lib/palette';
 import {
   applyQuestionResolved,
   initialQuestionsState,
+  isNewQuestionArrival,
   isPendingQuestionPayload,
   isQuestionResolvedPayload,
   reconcileQuestions,
@@ -2065,6 +2066,7 @@ export function App() {
     const enablingDesktopNotification =
       (patch.notifyAgent === true && !prev.notifyAgent) ||
       (patch.notifyPermissions === true && !prev.notifyPermissions) ||
+      (patch.notifyQuestions === true && !prev.notifyQuestions) ||
       (patch.notifyErrors === true && !prev.notifyErrors);
     savePreferences(next);
     applyPreferencesToDocument(next);
@@ -2989,6 +2991,10 @@ export function App() {
   function handleQuestionAsked(payload: PendingQuestion) {
     if (!isPendingQuestionPayload(payload)) return;
     if (ref.current.phase !== 'ready') return;
+    // T69: a duplicate `question-asked` event (or one racing the pending-queue
+    // reload) must not chime or notify a second time — only a newly queued
+    // question does.
+    const isNewArrival = isNewQuestionArrival(ref.current.questions, payload.id);
     const cur = ref.current;
     const closeWorkspace = cur.workspaceOpen && !cur.workspaceBusy;
     paletteReturnFocusRef.current = null;
@@ -3010,6 +3016,12 @@ export function App() {
       sessionMenu: null,
       view: 'workbench',
     }));
+    if (isNewArrival) {
+      // Focused: in-app chime only. Away: the same chime plus a short OS
+      // notification (never the question text — see formatNotification).
+      maybePlaySound('questions', payload.session_id);
+      maybeNotifyDesktop('questions', {}, payload.session_id);
+    }
   }
 
   /** `question-resolved` event: clear the dock for that id (answered, skipped
@@ -6028,6 +6040,20 @@ export function App() {
     void loadFileViewer(match.path);
   }
 
+  /**
+   * T69: pick a palette Files result — close the palette, bring the workbench
+   * forward (the palette is app-wide, the viewer lives in the main panel) and
+   * open the same read-only FileViewer Quick Open uses.
+   */
+  function handlePaletteOpenFile(path: string) {
+    const anchor = paletteReturnFocusRef.current;
+    paletteReturnFocusRef.current = null;
+    fileViewerReturnFocusRef.current = anchor;
+    closePalette(false);
+    update((s) => ({ ...s, view: 'workbench', setupReconfigure: false }));
+    void loadFileViewer(path);
+  }
+
   function retryFileViewer() {
     if (ref.current.fileViewerPath.length > 0) void loadFileViewer(ref.current.fileViewerPath);
   }
@@ -7116,6 +7142,19 @@ export function App() {
       case 'settings':
         handleOpenSettings();
         return;
+      case 'terminal':
+        // T69: same toggle handler as the top-right button, ⌘J and the palette.
+        toggleTerminalPanel();
+        return;
+      case 'mcp':
+        // T69: real deep link into Settings → MCP servers.
+        openSettingsView('mcp');
+        return;
+      case 'reload':
+        // T69: real workspace refresh through the existing bootstrap/resync
+        // path (not a host config/process reload — see README honest limits).
+        void handleReloadWorkspace();
+        return;
       case 'model':
         if (cur.switchingModel || cur.resyncing) {
           pushToast('info', 'The model is busy switching; try again in a moment.');
@@ -7335,6 +7374,46 @@ export function App() {
       return;
     }
     update((s) => ({ ...s, terminalOpen: !s.terminalOpen }));
+  }
+
+  /**
+   * T69 `/reload`: refresh workspace state from the host through the existing
+   * `bootstrap`/`resync` path (sessions, transcript, models, permissions) and
+   * re-read pending questions, projects and the composer menu. Refused while a
+   * turn runs so optimistic streaming/steer state is never clobbered. This is
+   * a state refresh, not a host config/process reload.
+   */
+  async function handleReloadWorkspace() {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    if (cur.board.busy) {
+      pushToast('warning', 'Wait for the running turn to finish before reloading workspace state.');
+      return;
+    }
+    if (
+      cur.resyncing ||
+      cur.workspaceBusy ||
+      cur.pendingSessionId !== null ||
+      cur.switchingModel ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      pushToast('info', 'Another workspace update is in progress; try again in a moment.');
+      return;
+    }
+    const alertsBefore = new Set(ref.current.board.alerts.map((alert) => alert.id));
+    await resync();
+    if (ref.current.phase !== 'ready') return;
+    // `resync` reports failures as an inline error alert; leave that visible
+    // instead of adding a contradictory success toast.
+    const failed = ref.current.board.alerts.some(
+      (alert) => alert.kind === 'error' && !alertsBefore.has(alert.id),
+    );
+    if (failed) return;
+    await refreshPendingQuestions();
+    void refreshComposerMenu(true);
+    void refreshProjects(true);
+    void refreshHomeOverview(true);
+    pushToast('success', 'Workspace state refreshed.');
   }
 
   /** T32: close the Files drawer and return focus to its header toggle. */
@@ -9158,6 +9237,8 @@ export function App() {
             pendingCount={state.questions.pending.length}
             busy={state.questions.busyId === activeQuestion.id}
             error={state.questions.error}
+            submitKey={state.preferences.questionSubmitKey}
+            isMac={IS_MAC_PLATFORM}
             onSubmit={(answers) => void handleQuestionSubmit(answers)}
             onSkip={() => void handleQuestionSkip()}
             onClearError={clearQuestionError}
@@ -9799,6 +9880,7 @@ export function App() {
           pinnedIds={state.sessionUi.pinned}
           onDismiss={() => closePalette(true)}
           onCommand={runPaletteCommand}
+          onOpenFile={handlePaletteOpenFile}
           onOpenSession={(sessionId) => {
             closePalette(false);
             void handleOpenSession(sessionId);

@@ -15,18 +15,29 @@
 // the explicit Skip button is the only way to decline (Stop still cancels).
 // The dock is not modal: the terminal, permission modal, find bar, model
 // picker and other shell surfaces keep their own keyboard ownership.
-import { useEffect, useId, useRef, useState } from 'react';
+//
+// T69: the custom answer is a textarea (so a newline is possible) and Enter
+// follows the persisted `questionSubmitKey` preference, mirroring OpenCode's
+// `questionEnter`: Enter mode submits on Enter (Shift+Enter newline/select);
+// ModEnter mode submits on ⌘Enter/Ctrl+Enter while plain Enter selects a
+// focused option or adds a newline in the custom answer. Buttons keep their
+// native Enter activation (Submit submits, Skip skips) and Mod+Enter always
+// submits. The hint next to the actions names the configured key.
+import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { CircleHelp, Loader2 } from 'lucide-react';
 import type { PendingQuestion, QuestionAnswerInput, QuestionPrompt } from '../contract';
+import { questionSubmitKeyNote, type QuestionSubmitKey } from '../lib/preferences';
 import {
   buildQuestionAnswers,
   emptyDrafts,
+  questionEnterAction,
   questionProgress,
   questionTitle,
   selectOption,
   setCustomText,
   toggleOther,
   validateQuestionDraft,
+  type QuestionEnterTarget,
   type QuestionDraft,
 } from '../lib/questions';
 
@@ -42,10 +53,23 @@ export interface QuestionDockProps {
   onSkip: () => void;
   /** Clear the backend error as soon as the user edits an answer. */
   onClearError?: () => void;
+  /** T69: Enter mode (default) or Mod+Enter mode for submitting the form. */
+  submitKey?: QuestionSubmitKey;
+  /** T69: platform label for hints (`⌘` on macOS, `Ctrl` elsewhere); defaults from the UA. */
+  isMac?: boolean;
 }
 
 function errorIdFor(questionIndex: number): string {
   return `question-${questionIndex}-error`;
+}
+
+/** Platform probe for the submit-key hint; App passes `isMac` explicitly. */
+function detectMacPlatform(): boolean {
+  try {
+    return typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent || '');
+  } catch {
+    return false;
+  }
 }
 
 export function QuestionDock({
@@ -56,6 +80,8 @@ export function QuestionDock({
   onSubmit,
   onSkip,
   onClearError,
+  submitKey = 'enter',
+  isMac = detectMacPlatform(),
 }: QuestionDockProps) {
   const [drafts, setDrafts] = useState<QuestionDraft[]>(() => emptyDrafts(pending));
   const [fieldErrors, setFieldErrors] = useState<Record<number, string>>({});
@@ -108,7 +134,7 @@ export function QuestionDock({
       `[data-question-index="${index}"] input[type="radio"], [data-question-index="${index}"] input[type="checkbox"]`,
     );
     const textTarget = root.querySelector<HTMLElement>(
-      `[data-question-index="${index}"] input[type="text"]`,
+      `[data-question-index="${index}"] input[type="text"], [data-question-index="${index}"] textarea`,
     );
     const target =
       question !== undefined && question.options.length === 0
@@ -117,8 +143,7 @@ export function QuestionDock({
     target?.focus();
   }
 
-  function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  function submitDock() {
     if (busy) return;
     // Validate every question so all missing answers are visible at once;
     // focus the first invalid one.
@@ -147,6 +172,52 @@ export function QuestionDock({
     }
     setFieldErrors({});
     onSubmit(result.answers);
+  }
+
+  function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    submitDock();
+  }
+
+  /**
+   * T69: Enter handling for the whole form. `questionEnterAction` holds the
+   * mode rules; this only maps the DOM target and performs the action.
+   */
+  function handleFormKeyDown(event: ReactKeyboardEvent<HTMLFormElement>) {
+    if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+    const target = event.target instanceof HTMLElement ? event.target : null;
+    if (target === null) return;
+    let kind: QuestionEnterTarget = 'other';
+    if (target instanceof HTMLTextAreaElement) kind = 'textarea';
+    else if (
+      target instanceof HTMLInputElement &&
+      (target.type === 'radio' || target.type === 'checkbox')
+    ) {
+      kind = 'option';
+    } else if (target.closest('button') !== null) {
+      kind = 'button';
+    }
+    const action = questionEnterAction({
+      key: event.key,
+      metaKey: event.metaKey,
+      ctrlKey: event.ctrlKey,
+      shiftKey: event.shiftKey,
+      altKey: event.altKey,
+      submitKey,
+      target: kind,
+    });
+    if (action === 'submit') {
+      event.preventDefault();
+      if (!event.repeat) submitDock();
+      return;
+    }
+    if (action === 'select') {
+      // Plain/Shift+Enter on a focused radio or checkbox selects it without
+      // submitting; a native click runs the same React change handler as a
+      // pointer click (single-select replaces, multi-select toggles).
+      event.preventDefault();
+      if (!event.repeat && target instanceof HTMLInputElement) target.click();
+    }
   }
 
   function handleSkip() {
@@ -180,7 +251,12 @@ export function QuestionDock({
         </p>
       </header>
 
-      <form className="question-dock-form" onSubmit={handleSubmit} noValidate>
+      <form
+        className="question-dock-form"
+        onSubmit={handleSubmit}
+        onKeyDown={handleFormKeyDown}
+        noValidate
+      >
         {pending.questions.map((prompt, index) => (
           <QuestionField
             key={`${pending.id}:${index}`}
@@ -220,6 +296,9 @@ export function QuestionDock({
           >
             Skip
           </button>
+          <span className="question-keys-hint" data-question-keys-hint>
+            {questionSubmitKeyNote(submitKey, isMac)}
+          </span>
           <span className="question-actions-hint">
             Skip tells the agent to continue without these answers — the turn is not cancelled.
           </span>
@@ -316,10 +395,10 @@ function QuestionField({
                 <span className="question-option-label">Other…</span>
               </span>
             </label>
-            <input
+            <textarea
               id={customInputId}
-              type="text"
               className="question-other-input"
+              rows={2}
               aria-label={`Other answer for: ${prompt.question}`}
               placeholder="Type your own answer…"
               value={draft.custom}

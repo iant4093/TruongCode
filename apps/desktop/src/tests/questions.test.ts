@@ -11,8 +11,10 @@ import {
   emptyDrafts,
   hasPendingQuestion,
   initialQuestionsState,
+  isNewQuestionArrival,
   isPendingQuestionPayload,
   isQuestionResolvedPayload,
+  questionEnterAction,
   questionProgress,
   questionTitle,
   reconcileQuestions,
@@ -22,6 +24,7 @@ import {
   upsertPendingQuestion,
   validateQuestionDraft,
   type QuestionDraft,
+  type QuestionEnterInput,
   type QuestionsState,
 } from '../lib/questions';
 
@@ -387,5 +390,75 @@ describe('copy helpers', () => {
     const pending = multiQuestion();
     expect(questionTitle(pending)).toBe('Questions');
     expect(questionTitle({ ...pending, questions: [single()] })).toBe('Question');
+  });
+});
+
+describe('T69 question-arrival + Enter-key policy', () => {
+  function stateWith(ids: string[]): QuestionsState {
+    return {
+      pending: ids.map((id) => ({ ...multiQuestion(), id })),
+      busyId: null,
+      error: null,
+    };
+  }
+
+  it('treats only a not-yet-pending question-asked id as a new arrival (dedupe + reload race)', () => {
+    const state = stateWith(['q-1']);
+    expect(isNewQuestionArrival(state, 'q-1')).toBe(false);
+    expect(isNewQuestionArrival(state, 'q-2')).toBe(true);
+    expect(isNewQuestionArrival(initialQuestionsState(), 'q-1')).toBe(true);
+    // A reconciled/reloaded pending queue already contains the id, so the
+    // later duplicate event is not announced a second time.
+    const reconciled = reconcileQuestions(initialQuestionsState(), [
+      { ...multiQuestion(), id: 'q-reload' },
+    ]);
+    expect(isNewQuestionArrival(reconciled, 'q-reload')).toBe(false);
+    expect(isNewQuestionArrival(reconciled, 'q-new')).toBe(true);
+  });
+
+  function action(overrides: Partial<QuestionEnterInput>): string {
+    return questionEnterAction({
+      key: 'Enter',
+      submitKey: 'enter',
+      target: 'other',
+      ...overrides,
+    });
+  }
+
+  it('Enter mode: Enter submits from options/text/other; buttons stay native; Shift+Enter selects or newlines', () => {
+    for (const target of ['option', 'textarea', 'other'] as const) {
+      expect(action({ target })).toBe('submit');
+    }
+    // Native button activation: Submit submits through the form, Skip skips.
+    expect(action({ target: 'button' })).toBe('native');
+    // OpenCode's other Enter: Shift+Enter selects an option or inserts a newline.
+    expect(action({ target: 'option', shiftKey: true })).toBe('select');
+    expect(action({ target: 'textarea', shiftKey: true })).toBe('native');
+    expect(action({ target: 'other', shiftKey: true })).toBe('none');
+  });
+
+  it('ModEnter mode: plain Enter selects/newlines; ⌘/Ctrl+Enter always submits; buttons still submit', () => {
+    expect(action({ submitKey: 'modEnter', target: 'option' })).toBe('select');
+    expect(action({ submitKey: 'modEnter', target: 'textarea' })).toBe('native');
+    expect(action({ submitKey: 'modEnter', target: 'other' })).toBe('none');
+    expect(action({ submitKey: 'modEnter', target: 'button' })).toBe('native');
+    for (const target of ['option', 'textarea', 'button', 'other'] as const) {
+      expect(action({ submitKey: 'modEnter', target, metaKey: true })).toBe('submit');
+      expect(action({ submitKey: 'modEnter', target, ctrlKey: true })).toBe('submit');
+    }
+    // Mod+Enter submits in Enter mode too (the preference only changes plain Enter).
+    for (const target of ['option', 'textarea', 'button', 'other'] as const) {
+      expect(action({ submitKey: 'enter', target, metaKey: true })).toBe('submit');
+      expect(action({ submitKey: 'enter', target, ctrlKey: true, shiftKey: true })).toBe('submit');
+    }
+  });
+
+  it('ignores non-Enter keys and Alt+Enter (never steals those chords)', () => {
+    expect(action({ key: 'a' })).toBe('none');
+    expect(action({ key: 'Tab' })).toBe('none');
+    expect(action({ key: 'Escape' })).toBe('none');
+    expect(action({ key: 'Enter', altKey: true, target: 'textarea' })).toBe('none');
+    expect(action({ key: 'Enter', altKey: true, target: 'option' })).toBe('none');
+    expect(action({ key: 'Enter', altKey: true, metaKey: true })).toBe('none');
   });
 });

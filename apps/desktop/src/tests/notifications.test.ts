@@ -36,15 +36,19 @@ import {
 const toggles = {
   notifyAgent: true,
   notifyPermissions: true,
+  notifyQuestions: true,
   notifyErrors: false,
 };
 
 describe('desktop notification gating', () => {
-  it('uses the per-event toggles (Agent/Permissions on, Errors off by default)', () => {
+  it('uses the per-event toggles (Agent/Permissions/Questions on, Errors off by default)', () => {
     expect(notificationToggle(toggles, 'agent')).toBe(true);
     expect(notificationToggle(toggles, 'permissions')).toBe(true);
+    // T69: OpenCode's notification categories include Questions (default on).
+    expect(notificationToggle(toggles, 'questions')).toBe(true);
     expect(notificationToggle(toggles, 'errors')).toBe(false);
     expect(notificationToggle({ ...toggles, notifyErrors: true }, 'errors')).toBe(true);
+    expect(notificationToggle({ ...toggles, notifyQuestions: false }, 'questions')).toBe(false);
   });
 
   it('only sends while unfocused or hidden and when the kind is enabled', () => {
@@ -52,19 +56,22 @@ describe('desktop notification gating', () => {
     // Focused + visible: suppressed even when enabled.
     expect(shouldSendDesktopNotification({ ...base, kind: 'agent', windowFocused: true, documentHidden: false })).toBe(false);
     expect(shouldSendDesktopNotification({ ...base, kind: 'permissions', windowFocused: true, documentHidden: false })).toBe(false);
+    expect(shouldSendDesktopNotification({ ...base, kind: 'questions', windowFocused: true, documentHidden: false })).toBe(false);
     // Unfocused: enabled kinds fire, disabled Errors stay silent.
     expect(shouldSendDesktopNotification({ ...base, kind: 'agent', windowFocused: false, documentHidden: false })).toBe(true);
     expect(shouldSendDesktopNotification({ ...base, kind: 'permissions', windowFocused: false, documentHidden: false })).toBe(true);
+    expect(shouldSendDesktopNotification({ ...base, kind: 'questions', windowFocused: false, documentHidden: false })).toBe(true);
     expect(shouldSendDesktopNotification({ ...base, kind: 'errors', windowFocused: false, documentHidden: false })).toBe(false);
     expect(shouldSendDesktopNotification({ ...base, prefs: { ...toggles, notifyErrors: true }, kind: 'errors', windowFocused: false, documentHidden: false })).toBe(true);
     // Hidden always counts as away, even if focus reporting is stale.
     expect(shouldSendDesktopNotification({ ...base, kind: 'agent', windowFocused: true, documentHidden: true })).toBe(true);
     // Disabling a kind suppresses it everywhere.
     expect(shouldSendDesktopNotification({ prefs: { ...toggles, notifyAgent: false }, kind: 'agent', windowFocused: false, documentHidden: true })).toBe(false);
+    expect(shouldSendDesktopNotification({ prefs: { ...toggles, notifyQuestions: false }, kind: 'questions', windowFocused: false, documentHidden: true })).toBe(false);
   });
 
   it('suppresses every kind for a muted session, even when unfocused and hidden (T31)', () => {
-    for (const kind of ['agent', 'permissions', 'errors'] as const) {
+    for (const kind of ['agent', 'permissions', 'questions', 'errors'] as const) {
       const enabled = { ...toggles, notifyErrors: true };
       // Muted wins over the kind toggle, unfocused and hidden state.
       expect(
@@ -91,7 +98,7 @@ describe('desktop notification gating', () => {
 });
 
 describe('notification content', () => {
-  it('formats short, app-titled bodies for Agent / Permissions / Errors', () => {
+  it('formats short, app-titled bodies for Agent / Permissions / Questions / Errors', () => {
     expect(formatNotification('agent', { sessionTitle: 'Harden the AgentRunner stream' })).toEqual({
       title: NOTIFICATION_APP_NAME,
       body: 'Turn complete — Harden the AgentRunner stream',
@@ -99,6 +106,11 @@ describe('notification content', () => {
     expect(formatNotification('permissions', { toolLabel: 'Edit files' })).toEqual({
       title: 'TruongCode',
       body: 'Permission required — Edit files',
+    });
+    // T69: Questions body is deliberately generic — never the question text.
+    expect(formatNotification('questions')).toEqual({
+      title: 'TruongCode',
+      body: 'The agent has a question.',
     });
     expect(formatNotification('errors', { sessionTitle: 'Tune model labels' })).toEqual({
       title: 'TruongCode',
@@ -123,6 +135,15 @@ describe('notification content', () => {
     expect(formatted.body).toContain('[redacted]');
     // Only the event type + short labels ever reach the OS notification.
     expect(JSON.stringify(formatNotification('agent', { sessionTitle: 'Refactor' }))).not.toContain('prompt');
+    // T69: even if a caller passes question-ish context, the Questions body
+    // never echoes it (question prompts/options/custom answers stay in-app).
+    const questionBody = formatNotification('questions', {
+      sessionTitle: 'Secret project — sk-questionsecret1234',
+      toolLabel: 'Which database should we drop?',
+    });
+    expect(questionBody).toEqual({ title: 'TruongCode', body: 'The agent has a question.' });
+    expect(JSON.stringify(questionBody)).not.toContain('database');
+    expect(JSON.stringify(questionBody)).not.toContain('sk-questionsecret1234');
   });
 });
 
@@ -151,22 +172,28 @@ describe('sound effects (T10)', () => {
   const sounds = {
     soundAgent: true,
     soundPermissions: true,
+    soundQuestions: true,
     soundErrors: false,
     soundInterface: false,
   };
 
-  it('maps sound toggles and defaults (Agent/Permissions on, Errors/Interface off)', () => {
-    expect(SOUND_TOGGLES.map((entry) => entry.kind)).toEqual(['agent', 'permissions', 'errors', 'interface']);
+  it('maps sound toggles and defaults (Agent/Permissions/Questions on, Errors/Interface off)', () => {
+    // T69: Questions sits between Permissions and Errors, matching OpenCode's order.
+    expect(SOUND_TOGGLES.map((entry) => entry.kind)).toEqual(['agent', 'permissions', 'questions', 'errors', 'interface']);
     expect(soundEnabled(sounds, 'agent')).toBe(true);
     expect(soundEnabled(sounds, 'permissions')).toBe(true);
+    expect(soundEnabled(sounds, 'questions')).toBe(true);
     expect(soundEnabled(sounds, 'errors')).toBe(false);
     expect(soundEnabled(sounds, 'interface')).toBe(false);
     expect(soundEnabled({ ...sounds, soundErrors: true, soundInterface: true }, 'errors')).toBe(true);
     expect(soundEnabled({ ...sounds, soundInterface: true }, 'interface')).toBe(true);
+    expect(soundEnabled({ ...sounds, soundQuestions: false }, 'questions')).toBe(false);
+    expect(SOUND_TOGGLES.find((entry) => entry.kind === 'questions')?.label).toBe('Questions');
+    expect(SOUND_TOGGLES.find((entry) => entry.kind === 'questions')?.key).toBe('soundQuestions');
   });
 
   it('uses short, quiet synthesized tone sequences (no assets, no alarms)', () => {
-    for (const kind of ['agent', 'permissions', 'errors', 'interface'] as const) {
+    for (const kind of ['agent', 'permissions', 'questions', 'errors', 'interface'] as const) {
       const tones = soundTones(kind);
       expect(tones.length).toBeGreaterThan(0);
       expect(tones.every((tone) => tone.frequency > 100 && tone.gain <= 0.06 && tone.duration <= 0.25)).toBe(true);
@@ -247,9 +274,9 @@ describe('sound packs + volume (T40)', () => {
     expect(soundPackFor('crisp').label).toBe('Crisp');
     expect(soundPackFor('nope').id).toBe('default');
 
-    // Every pack has a real, bounded chime for all four kinds.
+    // Every pack has a real, bounded chime for all five kinds.
     for (const pack of SOUND_PACKS) {
-      for (const kind of ['agent', 'permissions', 'errors', 'interface'] as const) {
+      for (const kind of ['agent', 'permissions', 'questions', 'errors', 'interface'] as const) {
         const tones = soundTones(kind, pack.id);
         expect(tones.length).toBeGreaterThan(0);
         expect(tones.every((tone) => tone.frequency > 100 && tone.gain > 0 && tone.gain <= 0.06)).toBe(true);
@@ -259,7 +286,7 @@ describe('sound packs + volume (T40)', () => {
       }
     }
     // Soft/Crisp are genuinely different patterns from Default (not just gain).
-    for (const kind of ['agent', 'permissions', 'errors', 'interface'] as const) {
+    for (const kind of ['agent', 'permissions', 'questions', 'errors', 'interface'] as const) {
       const base = soundTones(kind);
       const soft = soundTones(kind, 'soft');
       const crisp = soundTones(kind, 'crisp');
@@ -271,6 +298,11 @@ describe('sound packs + volume (T40)', () => {
     // Default pack is the original T10 frequency set, unchanged.
     expect(soundTones('agent').map((tone) => tone.frequency)).toEqual([660, 880]);
     expect(soundTones('permissions').map((tone) => tone.frequency)).toEqual([520, 660]);
+    // T69: Questions has its own soft rising motif, distinct from Agent/Permissions.
+    expect(soundTones('questions').map((tone) => tone.frequency)).toEqual([587.33, 739.99]);
+    expect(soundTones('questions').map((tone) => tone.frequency)).not.toEqual(
+      soundTones('agent').map((tone) => tone.frequency),
+    );
     expect(soundTones('errors').map((tone) => tone.frequency)).toEqual([300, 220]);
     expect(soundTones('interface').map((tone) => tone.frequency)).toEqual([440]);
     // Returned tones are copies (registry cannot be mutated through callers).

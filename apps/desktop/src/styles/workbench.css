@@ -4815,6 +4815,26 @@ html[data-resolved-scheme='light'] .md-body th {
   font-variant-numeric: tabular-nums;
 }
 
+/* T69: workspace-file rows — name on the left, right-aligned directory path. */
+.palette-row-meta.palette-file-dir {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: none;
+  text-align: right;
+}
+
+.palette-files-status {
+  padding: 6px 9px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.palette-files-status.is-error {
+  color: var(--text-muted);
+  opacity: 0.85;
+}
+
 .palette-section + .palette-section {
   margin-top: 6px;
   padding-top: 6px;
@@ -9312,6 +9332,7 @@ html[data-resolved-scheme='light'] .palette-kbd,
 html[data-resolved-scheme='light'] .palette-row-shortcut { color: #6b675e; }
 html[data-resolved-scheme='light'] .palette-row-icon { color: #6b675e; }
 html[data-resolved-scheme='light'] .palette-section-heading { color: #7a766d; }
+html[data-resolved-scheme='light'] .palette-files-status { color: #6b675e; }
 html[data-resolved-scheme='light'] .permission-detail { background: #f5f2ed; border-color: #ddd8cf; }
 html[data-resolved-scheme='light'] .permission-label { color: #726f66; }
 html[data-resolved-scheme='light'] .permission-target { background: #ffffff; border: 1px solid #d8d4cb; border-radius: 5px; padding: 2px 6px; }
@@ -16835,6 +16856,8 @@ html[data-resolved-scheme='light'] .browser-tab-close:hover {
 .question-other-input {
   box-sizing: border-box;
   width: 100%;
+  min-height: 34px;
+  max-height: 132px;
   margin: 0 0 2px;
   padding: 7px 10px;
   border: 1px solid var(--border);
@@ -16843,6 +16866,8 @@ html[data-resolved-scheme='light'] .browser-tab-close:hover {
   color: var(--text-primary);
   font: inherit;
   font-size: 13px;
+  line-height: 1.45;
+  resize: vertical;
 }
 
 .question-other-input:focus {
@@ -16875,14 +16900,33 @@ html[data-resolved-scheme='light'] .browser-tab-close:hover {
 }
 
 .question-actions {
+  /* T69: the dock scrolls (52vh/48vh caps) when questions + the now-taller
+     custom textarea don't fit, so keep Submit/Skip/hints pinned to the
+     bottom of the card instead of below the fold at 940×640. */
+  position: sticky;
+  bottom: -12px;
+  z-index: 1;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+  margin: 0 -16px -12px;
+  padding: 8px 16px 12px;
+  border-top: 1px solid var(--border-subtle);
+  border-radius: 0 0 11px 11px;
+  background: var(--surface-card);
 }
 
 .question-submit {
   min-width: 86px;
+}
+
+.question-keys-hint {
+  flex: none;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
 }
 
 .question-actions-hint {
@@ -16955,6 +16999,11 @@ html[data-resolved-scheme='light'] .question-dock {
   background: #fbfaf7;
   border-color: #cdc8be;
   box-shadow: 0 6px 20px rgba(40, 35, 25, 0.08);
+}
+
+html[data-resolved-scheme='light'] .question-actions {
+  background: #fbfaf7;
+  border-top-color: #e3ded4;
 }
 
 html[data-resolved-scheme='light'] .question-dock-sub,

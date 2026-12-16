@@ -11,11 +11,12 @@
 
 import type { UiPreferences } from './preferences';
 
-export type UiSoundKind = 'agent' | 'permissions' | 'errors' | 'interface';
+export type UiSoundKind = 'agent' | 'permissions' | 'questions' | 'errors' | 'interface';
 
 export type SoundToggleKey =
   | 'soundAgent'
   | 'soundPermissions'
+  | 'soundQuestions'
   | 'soundErrors'
   | 'soundInterface';
 
@@ -36,6 +37,12 @@ export const SOUND_TOGGLES: ReadonlyArray<{
     key: 'soundPermissions',
     label: 'Permissions',
     description: 'Chime when permission is required.',
+  },
+  {
+    kind: 'questions',
+    key: 'soundQuestions',
+    label: 'Questions',
+    description: 'Chime when the agent asks a question.',
   },
   {
     kind: 'errors',
@@ -151,6 +158,10 @@ export const SOUND_PACK_TONES: Record<SoundPackId, Record<UiSoundKind, readonly 
       { frequency: 520, start: 0, duration: 0.13, type: 'triangle', gain: 0.04 },
       { frequency: 660, start: 0.13, duration: 0.16, type: 'triangle', gain: 0.035 },
     ],
+    questions: [
+      { frequency: 587.33, start: 0, duration: 0.1, type: 'sine', gain: 0.042 },
+      { frequency: 739.99, start: 0.1, duration: 0.17, type: 'sine', gain: 0.038 },
+    ],
     errors: [
       { frequency: 300, start: 0, duration: 0.16, type: 'sine', gain: 0.045 },
       { frequency: 220, start: 0.15, duration: 0.22, type: 'sine', gain: 0.04 },
@@ -165,6 +176,10 @@ export const SOUND_PACK_TONES: Record<SoundPackId, Record<UiSoundKind, readonly 
     permissions: [
       { frequency: 392, start: 0, duration: 0.16, type: 'sine', gain: 0.03 },
       { frequency: 493.88, start: 0.16, duration: 0.2, type: 'sine', gain: 0.026 },
+    ],
+    questions: [
+      { frequency: 440, start: 0, duration: 0.14, type: 'sine', gain: 0.03 },
+      { frequency: 554.37, start: 0.14, duration: 0.2, type: 'sine', gain: 0.026 },
     ],
     errors: [
       { frequency: 246.94, start: 0, duration: 0.2, type: 'sine', gain: 0.034 },
@@ -181,6 +196,11 @@ export const SOUND_PACK_TONES: Record<SoundPackId, Record<UiSoundKind, readonly 
       { frequency: 739.99, start: 0, duration: 0.08, type: 'triangle', gain: 0.04 },
       { frequency: 987.77, start: 0.09, duration: 0.1, type: 'triangle', gain: 0.034 },
       { frequency: 1174.66, start: 0.19, duration: 0.12, type: 'triangle', gain: 0.03 },
+    ],
+    questions: [
+      { frequency: 659.25, start: 0, duration: 0.06, type: 'triangle', gain: 0.036 },
+      { frequency: 830.61, start: 0.07, duration: 0.08, type: 'triangle', gain: 0.032 },
+      { frequency: 987.77, start: 0.16, duration: 0.1, type: 'triangle', gain: 0.028 },
     ],
     errors: [
       { frequency: 392, start: 0, duration: 0.09, type: 'triangle', gain: 0.042 },

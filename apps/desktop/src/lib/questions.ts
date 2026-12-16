@@ -19,6 +19,7 @@ import type {
   QuestionPrompt,
   QuestionResolvedEvent,
 } from '../contract';
+import type { QuestionSubmitKey } from './preferences';
 
 /** Maximum characters of a free-form "Other…" answer (mirrors the backend). */
 export const QUESTION_CUSTOM_MAX_CHARS = 500;
@@ -48,6 +49,77 @@ export function initialQuestionsState(): QuestionsState {
 
 export function hasPendingQuestion(state: QuestionsState): boolean {
   return state.pending.length > 0;
+}
+
+/**
+ * T69: true when a `question-asked` payload is a genuinely new arrival (not a
+ * duplicate event and not one already recovered from `pending_questions` on
+ * reload). Only new arrivals chime / raise an OS notification.
+ */
+export function isNewQuestionArrival(state: QuestionsState, id: string): boolean {
+  return !state.pending.some((entry) => entry.id === id);
+}
+
+/** T69: which element owns an Enter keydown inside the question dock. */
+export type QuestionEnterTarget = 'option' | 'textarea' | 'button' | 'other';
+
+/** T69: what the dock should do with an Enter keydown. */
+export type QuestionEnterAction =
+  /** Submit/advance the whole form (validates every question first). */
+  | 'submit'
+  /** Toggle/select the focused option rather than submitting. */
+  | 'select'
+  /** Leave the browser default in place (newline in the textarea, button activation). */
+  | 'native'
+  /** Not an Enter we handle; let the event through untouched. */
+  | 'none';
+
+export interface QuestionEnterInput {
+  key: string;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  submitKey: QuestionSubmitKey;
+  target: QuestionEnterTarget;
+}
+
+/**
+ * T69: mirror OpenCode's `questionEnter` (`question-keys.ts`) for a stacked
+ * dock:
+ *   - Mod+Enter (⌘Enter / Ctrl+Enter) always submits; Alt+Enter is never ours.
+ *   - `enter` (default): plain Enter submits from anywhere except buttons
+ *     (native activation: Submit submits, Skip skips); Shift+Enter selects a
+ *     focused choice or adds a newline in the custom answer.
+ *   - `modEnter`: plain Enter selects a focused choice or adds a newline in
+ *     the custom answer; buttons keep native activation; only Mod+Enter
+ *     submits.
+ */
+export function questionEnterAction(input: QuestionEnterInput): QuestionEnterAction {
+  const {
+    key,
+    metaKey = false,
+    ctrlKey = false,
+    shiftKey = false,
+    altKey = false,
+    submitKey,
+    target,
+  } = input;
+  if (key !== 'Enter' || altKey) return 'none';
+  if (metaKey || ctrlKey) return 'submit';
+  if (target === 'button') return 'native';
+  if (target === 'textarea') {
+    if (shiftKey) return 'native';
+    return submitKey === 'enter' ? 'submit' : 'native';
+  }
+  if (target === 'option') {
+    if (shiftKey || submitKey === 'modEnter') return 'select';
+    return 'submit';
+  }
+  // Focus is on the form/section rather than a control: only the configured
+  // submit key submits.
+  if (shiftKey) return 'none';
+  return submitKey === 'enter' ? 'submit' : 'none';
 }
 
 /** True when `value` looks like a `PendingQuestion` Tauri payload. */
