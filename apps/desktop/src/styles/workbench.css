@@ -13799,30 +13799,9 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
   color: var(--text-secondary);
 }
 
-/* Header trigger: icon + `Review` label on wide windows; icon-only under 1180px
-   so the 940x640 header stays on one line. */
-.session-panel-header .review-trigger {
-  width: auto;
-  gap: 5px;
-  padding: 0 7px;
-}
-
-.topbar-action-label {
-  font-size: 11.5px;
-  font-weight: 500;
-  line-height: 1;
-}
-
-@media (max-width: 1180px) {
-  .session-panel-header .review-trigger {
-    width: 27px;
-    padding: 0;
-  }
-
-  .topbar-action-label {
-    display: none;
-  }
-}
+/* T72: the Review trigger is now an icon-only dock tab trigger like Files /
+   Browser / Inspector (see the `.dock-trigger-group` rules at the end of this
+   file); the old icon+label sizing rules are gone. */
 
 /* At narrow widths the drawer becomes a full-width overlay over the workbench
    (header and composer stay mounted underneath; no layout squeeze). */
@@ -18343,3 +18322,633 @@ html[data-resolved-scheme='light'] .composer-agent-menu { background: #ffffff; b
 html[data-resolved-scheme='light'] .composer-agent-option:hover,
 html[data-resolved-scheme='light'] .composer-agent-option:focus-visible { background: rgba(0, 0, 0, 0.055); }
 html[data-resolved-scheme='light'] .composer-agent-option.is-active { background: rgba(0, 0, 0, 0.04); }
+
+/* ==========================================================================
+   T72 — unified right-hand Workspace dock
+   ==========================================================================
+   One clean side panel replaces the four independent right-side drawers and
+   the old left Files slot: a single right margin driven by
+   `--workspace-dock-width`, one 42px header with the Files · Review · Browser ·
+   Inspector tab strip + close, one resizable left edge and one body. All four
+   tab panels stay mounted and are hidden with the `hidden` attribute, so the
+   BRIDGE/state effects keep running (Browser) and each panel keeps its own
+   reset-on-close behavior. The legacy `.files-slot` / `.review-slot` /
+   `.browser-slot` / `.inspector-slot` rules above are no longer emitted. */
+
+.workspace-body {
+  --workspace-dock-width: 520px;
+}
+
+.with-dock .workbench-shell {
+  margin-right: var(--workspace-dock-width, 520px);
+}
+
+.with-dock-expanded .workbench-shell {
+  margin-right: 0;
+}
+
+/* No margin easing while the separator is being dragged (zero-lag resize). */
+.workspace-body.is-dock-resizing .workbench-shell {
+  transition: none;
+}
+
+.workspace-dock {
+  position: absolute;
+  inset: 0 0 0 auto;
+  z-index: 20;
+  display: flex;
+  width: min(var(--workspace-dock-width, 520px), 100%);
+  max-width: 100%;
+  overflow: visible;
+  visibility: hidden;
+  opacity: 0;
+  transform: translateX(10px);
+  pointer-events: none;
+  transition:
+    opacity 150ms ease-out,
+    transform 180ms ease-out,
+    visibility 0s 180ms;
+}
+
+.workspace-dock.is-open {
+  visibility: visible;
+  opacity: 1;
+  transform: translateX(0);
+  pointer-events: auto;
+  transition-delay: 0s;
+}
+
+/* T61: Review expanded — the dock fills the whole workbench body (sidebar and
+   terminal stay put), covering the transcript; Restore returns to the
+   contained width above. Tabs stay available; switching resets expansion. */
+.workspace-dock.is-expanded {
+  inset: 0;
+  width: 100%;
+  max-width: 100%;
+  z-index: 21;
+  transform: none;
+}
+
+.workspace-dock-frame {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+  border-left: 1px solid var(--border);
+  background: var(--surface-inspector);
+}
+
+.workspace-dock.is-expanded .workspace-dock-frame {
+  border-left-color: transparent;
+}
+
+/* Resizable left edge: a 9px invisible hit area over the hairline with a quiet
+   grip on hover/focus/drag. Hidden while expanded or in the ≤1100 overlay. */
+.workspace-dock-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 9px;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+}
+
+.workspace-dock-resizer::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 1px;
+  background: transparent;
+  transition: background 120ms ease;
+}
+
+.workspace-dock-resizer-grip {
+  width: 3px;
+  height: 34px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.workspace-dock-resizer:hover .workspace-dock-resizer-grip,
+.workspace-dock-resizer:focus-visible .workspace-dock-resizer-grip,
+.workspace-body.is-dock-resizing .workspace-dock-resizer-grip {
+  opacity: 1;
+}
+
+.workspace-dock-resizer:hover::before,
+.workspace-dock-resizer:focus-visible::before,
+.workspace-body.is-dock-resizing .workspace-dock-resizer::before {
+  background: var(--text-muted);
+}
+
+.workspace-dock-resizer:focus-visible {
+  box-shadow: inset 2px 0 0 var(--text-secondary);
+}
+
+.workspace-dock.is-expanded .workspace-dock-resizer {
+  display: none;
+}
+
+/* Header: tab strip (Files · Review · Browser · Inspector) + one close X. */
+.workspace-dock-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 42px;
+  padding: 7px 8px 7px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-inspector);
+}
+
+.workspace-dock-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.dock-tab {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    color 120ms ease;
+}
+
+.dock-tab > svg {
+  flex: none;
+  color: var(--text-muted);
+  transition: color 120ms ease;
+}
+
+.dock-tab-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dock-tab:hover:not(.is-active) {
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text-primary);
+}
+
+.dock-tab.is-active {
+  background: rgba(255, 255, 255, 0.085);
+  color: var(--text-primary);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.055) inset;
+}
+
+.dock-tab.is-active > svg {
+  color: var(--text-primary);
+}
+
+.dock-tab:focus-visible {
+  outline: 1px solid var(--border-strong);
+  outline-offset: -1px;
+}
+
+.dock-tab-count {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.dock-tab.is-active .dock-tab-count {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--text-primary);
+}
+
+.dock-tab-dot {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  margin-left: 1px;
+  border-radius: 50%;
+  background: var(--text-secondary);
+}
+
+.workspace-dock-head-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.workspace-dock-head .dock-close {
+  width: 27px;
+  height: 27px;
+  min-height: 27px;
+  color: var(--text-muted);
+}
+
+.workspace-dock-head .dock-close:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-primary);
+}
+
+.workspace-dock-body {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Every tab body is a real tabpanel; inactive panels are `hidden` (+ inert). */
+.dock-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.dock-panel[hidden] {
+  display: none !important;
+}
+
+/* --- Files tab ---------------------------------------------------------- */
+.files-toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  padding: 5px 8px 5px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-inspector);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.files-toolbar-path {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.files-toolbar-path > svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.files-toolbar-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.files-toolbar-count {
+  flex: none;
+  font-size: 11px;
+}
+
+/* --- Review tab --------------------------------------------------------- */
+/* `.review-sources` (above) supplies the row chrome; this wrapper adds wrap +
+   the summary/actions at the right so no heading is duplicated under the dock
+   tab strip. */
+.review-toolbar {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.review-toolbar .review-sources-note {
+  margin-left: 0;
+}
+
+.review-toolbar-end {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-left: auto;
+}
+
+.review-toolbar-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.review-toolbar .review-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* --- Browser tab -------------------------------------------------------- */
+.browser-meta-tools {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.browser-external-action {
+  width: 22px;
+  height: 22px;
+  min-height: 22px;
+}
+
+/* --- Inspector tab ------------------------------------------------------ */
+.inspector-panel {
+  display: block;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.inspector-panel .inspector-body {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* --- Top-right dock controls ------------------------------------------- */
+/* One pill group: [dock toggle] [Files] [Review] [Browser] [Inspector], then a
+   hairline, then Undo/Redo and the terminal toggle (unchanged component). */
+.dock-trigger-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border: 1px solid rgba(255, 255, 255, 0.055);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.dock-trigger-group .topbar-action {
+  width: 26px;
+  height: 26px;
+  min-height: 26px;
+  border-radius: 6px;
+}
+
+.dock-trigger-group .topbar-action.is-active {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--text-primary);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06) inset;
+}
+
+.dock-trigger-group .topbar-action:hover:not(:disabled):not(.is-active) {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+}
+
+.dock-trigger-group .dock-toggle {
+  color: var(--text-secondary);
+}
+
+.dock-trigger-group .dock-toggle.is-active {
+  background: rgba(255, 255, 255, 0.085);
+}
+
+.dock-trigger-group .topbar-action-dot {
+  top: 4px;
+  right: 4px;
+}
+
+.topbar-action-sep {
+  flex: none;
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: var(--border-subtle);
+}
+
+.history-action-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+
+/* The header reflows when the transcript column gets narrow (wide dock or
+   small desktop window): less-important metadata hides first, and the control
+   groups may wrap rather than clip. `.workbench-shell` is the query container
+   (see below). */
+.session-panel-header {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.session-panel-controls {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  row-gap: 4px;
+}
+
+.session-header-actions-group {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  row-gap: 2px;
+}
+
+.workbench-shell {
+  container-type: inline-size;
+  container-name: workbench-shell;
+}
+
+@container workbench-shell (max-width: 660px) {
+  .session-usage {
+    display: none;
+  }
+}
+
+@container workbench-shell (max-width: 560px) {
+  /* A wide dock leaves a narrow transcript column: the project crumb (still in
+     the sidebar) yields, the crumb gets a zero flex basis so the controls do
+     not wrap the whole header to a second row, and the session title simply
+     ellipsizes. Badges that no longer fit still wrap inside the controls. */
+  .session-panel-header {
+    flex-wrap: nowrap;
+  }
+
+  .session-panel-crumb {
+    flex: 1 1 0;
+  }
+
+  .session-crumb-project,
+  .session-panel-crumb .workspace-crumb-separator {
+    display: none;
+  }
+}
+
+@container workbench-shell (max-width: 540px) {
+  .session-status {
+    display: none;
+  }
+}
+
+/* Light scheme surfaces + contrast for the new chrome. */
+html[data-resolved-scheme='light'] .workspace-dock-frame {
+  border-left-color: #e5e1d9;
+}
+
+html[data-resolved-scheme='light'] .workspace-dock-head,
+html[data-resolved-scheme='light'] .files-toolbar {
+  border-bottom-color: #e5e1d9;
+}
+
+html[data-resolved-scheme='light'] .dock-tab {
+  color: #625e55;
+}
+
+html[data-resolved-scheme='light'] .dock-tab > svg {
+  color: #8a857a;
+}
+
+html[data-resolved-scheme='light'] .dock-tab:hover:not(.is-active) {
+  background: rgba(0, 0, 0, 0.045);
+  color: #1a1916;
+}
+
+html[data-resolved-scheme='light'] .dock-tab.is-active {
+  background: #ffffff;
+  color: #1a1916;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08) inset;
+}
+
+html[data-resolved-scheme='light'] .dock-tab.is-active > svg {
+  color: #1a1916;
+}
+
+html[data-resolved-scheme='light'] .dock-tab-count {
+  background: rgba(0, 0, 0, 0.06);
+  color: #514e46;
+}
+
+html[data-resolved-scheme='light'] .dock-tab.is-active .dock-tab-count {
+  background: rgba(0, 0, 0, 0.075);
+  color: #1a1916;
+}
+
+html[data-resolved-scheme='light'] .workspace-dock-head .dock-close:hover {
+  background: rgba(0, 0, 0, 0.055);
+  color: #1a1916;
+}
+
+html[data-resolved-scheme='light'] .workspace-dock-resizer-grip {
+  background: #a9a397;
+}
+
+html[data-resolved-scheme='light'] .dock-trigger-group {
+  border-color: rgba(0, 0, 0, 0.07);
+  background: rgba(0, 0, 0, 0.035);
+}
+
+html[data-resolved-scheme='light'] .dock-trigger-group .topbar-action.is-active {
+  background: #ffffff;
+  color: #1a1916;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08) inset;
+}
+
+html[data-resolved-scheme='light'] .dock-trigger-group .topbar-action:hover:not(:disabled):not(.is-active) {
+  background: rgba(0, 0, 0, 0.05);
+  color: #1a1916;
+}
+
+html[data-resolved-scheme='light'] .topbar-action-sep {
+  background: #e3ded4;
+}
+
+/* ≤1100px: the dock is a full-workbench overlay/sheet with a clear close X
+   (no squeezed transcript, no cut-off). The separator and Expand are no-ops
+   there, so both hide; the dock itself keeps its real width preference. */
+@media (max-width: 1100px) {
+  .with-dock .workbench-shell,
+  .with-dock-expanded .workbench-shell {
+    margin-right: 0;
+  }
+
+  .workspace-dock,
+  .workspace-dock.is-expanded {
+    inset: 0;
+    width: 100%;
+    max-width: 100%;
+    transform: none;
+  }
+
+  .workspace-dock-resizer {
+    display: none;
+  }
+
+  .workspace-dock-frame {
+    border-left: 0;
+  }
+
+  .workspace-dock-head {
+    padding-left: 14px;
+  }
+
+  .review-toolbar .review-expand-action {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workspace-dock {
+    transition: none;
+  }
+
+  .dock-tab,
+  .dock-tab > svg,
+  .workspace-dock-resizer-grip,
+  .workspace-dock-resizer::before,
+  .workbench-shell {
+    transition: none !important;
+  }
+}
