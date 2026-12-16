@@ -2998,6 +2998,7 @@ async fn browser_ipc_validates_policy_bounds_and_clean_errors_before_a_page_exis
             "can_go_back": false,
             "can_go_forward": false,
             "error": null,
+            "zoom": 1.0,
             "tabs": [],
             "active_tab_id": null
         })
@@ -3116,6 +3117,9 @@ async fn browser_tab_ipc_opens_focuses_closes_tabs_and_enforces_the_limit() {
     assert_eq!(state["tabs"][0]["active"], true);
     assert_eq!(state["page_open"], false);
     assert_eq!(state["url"], "");
+    // T53: every tab reports its zoom; new tabs / an empty browser start at 100%.
+    assert_eq!(state["zoom"], json!(1.0));
+    assert_eq!(state["tabs"][0]["zoom"], json!(1.0));
 
     // Invalid URL: rejected before creating a tab or changing the active one.
     let error = invoke_ipc(
@@ -3221,6 +3225,98 @@ async fn browser_tab_ipc_opens_focuses_closes_tabs_and_enforces_the_limit() {
     // Idempotent.
     let state = invoke_ipc(&webview, "browser_close_all", json!({})).expect("close all again");
     assert_eq!(state["tabs"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_find_zoom_selection_ipc_validates_inputs_and_fails_cleanly_without_a_page() {
+    let app = crate::with_commands(mock_builder())
+        .manage(Arc::new(crate::browser::BrowserManager::detached()))
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // Input validation happens before any page lookup, so these errors are the
+    // same with or without a tab and never require a native webview.
+    let empty = invoke_ipc(&webview, "browser_find", json!({"query": "   "})).expect_err("empty");
+    assert_eq!(empty, json!("Enter text to find."));
+    let long = invoke_ipc(&webview, "browser_find", json!({"query": "x".repeat(201)}))
+        .expect_err("long query");
+    assert!(
+        long.as_str()
+            .unwrap_or_default()
+            .contains("Search text is too long"),
+        "{long}"
+    );
+    let bad_step = invoke_ipc(
+        &webview,
+        "browser_find",
+        json!({"query": "hello", "step": "sideways"}),
+    )
+    .expect_err("bad step");
+    assert!(
+        bad_step
+            .as_str()
+            .unwrap_or_default()
+            .contains("Unknown find step"),
+        "{bad_step}"
+    );
+    let bad_zoom =
+        invoke_ipc(&webview, "browser_zoom", json!({"action": "sideways"})).expect_err("bad zoom");
+    assert!(
+        bad_zoom
+            .as_str()
+            .unwrap_or_default()
+            .contains("Unknown zoom action"),
+        "{bad_zoom}"
+    );
+
+    // No tab / no page: find, zoom and selection are clean NO_PAGE errors.
+    for (command, args) in [
+        ("browser_find", json!({"query": "hello", "step": "new"})),
+        ("browser_find", json!({"query": "hello"})),
+        ("browser_zoom", json!({"action": "in"})),
+        ("browser_zoom", json!({"action": "out"})),
+        ("browser_zoom", json!({"action": "reset"})),
+        ("browser_selection", json!({})),
+    ] {
+        let error = invoke_ipc(&webview, command, args).expect_err("no page");
+        assert_eq!(
+            error,
+            json!(crate::browser::NO_PAGE_ERROR),
+            "{command}: {error}"
+        );
+    }
+    // Clearing is an idempotent no-op without a page.
+    invoke_ipc(&webview, "browser_find_clear", json!({})).expect("clear find no page");
+    invoke_ipc(&webview, "browser_clear_selection", json!({})).expect("clear selection no page");
+
+    // A blank tab has no native page: same clean errors, tab state untouched.
+    let state = invoke_ipc(&webview, "browser_tabs_open", json!({})).expect("open blank");
+    assert_eq!(state["zoom"], json!(1.0));
+    assert_eq!(state["tabs"][0]["zoom"], json!(1.0));
+    let error = invoke_ipc(
+        &webview,
+        "browser_find",
+        json!({"query": "hello", "step": "next"}),
+    )
+    .expect_err("blank tab find");
+    assert_eq!(error, json!(crate::browser::NO_PAGE_ERROR));
+    let error =
+        invoke_ipc(&webview, "browser_zoom", json!({"action": "in"})).expect_err("blank zoom");
+    assert_eq!(error, json!(crate::browser::NO_PAGE_ERROR));
+    let error = invoke_ipc(&webview, "browser_selection", json!({})).expect_err("blank selection");
+    assert_eq!(error, json!(crate::browser::NO_PAGE_ERROR));
+    let state = invoke_ipc(&webview, "browser_state", json!({})).expect("state");
+    assert_eq!(state["zoom"], json!(1.0));
+    assert_eq!(state["page_open"], false);
+    invoke_ipc(&webview, "browser_find_clear", json!({})).expect("clear find blank");
+    invoke_ipc(&webview, "browser_clear_selection", json!({})).expect("clear selection blank");
+
+    let state = invoke_ipc(&webview, "browser_close_all", json!({})).expect("close all");
+    assert_eq!(state["tabs"], json!([]));
+    assert_eq!(state["zoom"], json!(1.0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

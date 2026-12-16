@@ -16477,3 +16477,193 @@ html[data-resolved-scheme='light'] .question-banner {
   border-color: #cdc8be;
   box-shadow: 0 12px 32px rgba(40, 35, 25, 0.16);
 }
+
+/* ==========================================================================
+   T53 — In-page find, page zoom and page-selection quoting (Browser M2a)
+   ========================================================================== */
+
+.browser-tools {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 0 10px 8px;
+}
+
+.browser-tools-spacer {
+  flex: 1 1 auto;
+}
+
+.browser-tool-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.browser-tool-button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+}
+
+.browser-tool-button.is-active {
+  background: var(--surface-input);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+.browser-tool-button:focus-visible,
+.browser-tool-icon:focus-visible,
+.browser-zoom-value:focus-visible,
+.browser-find-action:focus-visible {
+  outline: 1px solid var(--border-strong);
+  outline-offset: 1px;
+}
+
+.browser-tool-button:disabled,
+.browser-tool-icon:disabled,
+.browser-zoom-value:disabled {
+  opacity: 0.38;
+}
+
+.browser-zoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 0 2px;
+}
+
+.browser-tool-icon,
+.browser-zoom-value {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  cursor: default;
+}
+
+.browser-tool-icon {
+  width: 24px;
+  padding: 0;
+}
+
+.browser-tool-icon:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+}
+
+.browser-zoom-value {
+  min-width: 42px;
+  padding: 0 4px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.browser-zoom-value:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+}
+
+.browser-find {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  margin: 0 10px 8px;
+  padding: 3px 4px 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-input);
+}
+
+.browser-find-icon {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.browser-find-input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 2px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+}
+
+.browser-find-input::placeholder {
+  color: var(--text-muted);
+}
+
+.browser-find-count {
+  flex: none;
+  min-width: 52px;
+  padding: 0 4px;
+  text-align: right;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.browser-find-count.is-empty {
+  color: var(--text-muted);
+}
+
+.browser-find-action {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+}
+
+.browser-find-action:disabled {
+  opacity: 0.35;
+}
+
+.browser-notice {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 12px 8px;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface-input);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.browser-notice svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+html[data-resolved-scheme='light'] .browser-tool-button:hover:not(:disabled),
+html[data-resolved-scheme='light'] .browser-tool-icon:hover:not(:disabled),
+html[data-resolved-scheme='light'] .browser-zoom-value:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.05);
+}
+
+html[data-resolved-scheme='light'] .browser-tool-button.is-active {
+  background: #fff;
+}

@@ -11,6 +11,8 @@
 // immediate inline error without a round trip; a disagreement can never widen
 // what the browser actually loads.
 
+import type { QuoteDraft } from './messageQuotes';
+
 export const BROWSER_MAX_URL_LENGTH = 8192;
 
 /** Minimum measured content rectangle before the native view is shown. */
@@ -360,3 +362,76 @@ export function describeBrowserError(reason: unknown): string {
   if (reason instanceof Error && reason.message.trim().length > 0) return reason.message.trim();
   return 'The in-app browser request failed.';
 }
+
+// ---------------------------------------------------------------------------
+// T53 — page zoom, in-page find label and browser-selection quotes
+// ---------------------------------------------------------------------------
+
+/** Native page-zoom stops (mirrors `BROWSER_ZOOM_STEPS` in browser.rs). */
+export const BROWSER_ZOOM_STEPS = [
+  0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2,
+] as const;
+export const BROWSER_MIN_ZOOM = 0.5;
+export const BROWSER_MAX_ZOOM = 2;
+
+/** Clamp a zoom scale to 50–200%; non-finite input means 100%. */
+export function clampBrowserZoom(zoom: number): number {
+  if (!Number.isFinite(zoom)) return 1;
+  return Math.min(BROWSER_MAX_ZOOM, Math.max(BROWSER_MIN_ZOOM, zoom));
+}
+
+/** `1` → `100%`, `0.67` → `67%`, `1.25` → `125%` (rounded, clamped 50–200%). */
+export function formatBrowserZoom(zoom: number): string {
+  return `${Math.round(clampBrowserZoom(zoom) * 100)}%`;
+}
+
+/** Whether zoom-in / zoom-out can still move from the current scale. */
+export function canZoomBrowser(zoom: number, direction: 'in' | 'out'): boolean {
+  const current = clampBrowserZoom(zoom);
+  return direction === 'in'
+    ? current < BROWSER_MAX_ZOOM - 1e-6
+    : current > BROWSER_MIN_ZOOM + 1e-6;
+}
+
+/** Find-bar match label: `2 of 7`; `No matches` for a non-empty query with 0 hits. */
+export function browserFindCountLabel(query: string, count: number, index: number): string {
+  if (query.trim().length === 0) return '';
+  if (count <= 0) return 'No matches';
+  const current = Math.min(Math.max(1, Math.trunc(index)), Math.trunc(count));
+  return `${current} of ${count}`;
+}
+
+/** Host shown as the quote detail (`Browser · example.com`); `page` fallback. */
+export function browserQuoteHost(url: string): string {
+  try {
+    const parsed = new URL(url.trim());
+    const host = parsed.hostname.replace(/^www\./, '');
+    return host.length > 0 ? host : 'page';
+  } catch {
+    return 'page';
+  }
+}
+
+/**
+ * Build the composer quote draft for a selected page passage: role `browser`,
+ * detail = page host, no turn/message anchor. Blank selections return null
+ * (the caller shows `Select text in the page first.`); the T46 quote model
+ * normalizes whitespace and caps the text at 1200 characters.
+ */
+export function browserSelectionQuote(selection: {
+  text: string;
+  url: string;
+  title: string;
+}): QuoteDraft | null {
+  if (selection.text.trim().length === 0) return null;
+  return {
+    role: 'browser',
+    text: selection.text,
+    turnId: '',
+    messageId: null,
+    detail: browserQuoteHost(selection.url),
+  };
+}
+
+/** Short inline notice shown when Quote is pressed with no page selection. */
+export const BROWSER_EMPTY_SELECTION_NOTICE = 'Select text in the page first.';

@@ -1907,6 +1907,8 @@ export interface BrowserTabInfo {
   /** True once this tab has a native child webview (a page was opened). */
   page_open: boolean;
   active: boolean;
+  /** T53: this tab's page zoom scale (1.0 = 100%, 0.5..=2.0). */
+  zoom: number;
 }
 
 /** Maximum open browser tabs (mirrors `MAX_BROWSER_TABS` in browser.rs). */
@@ -1929,6 +1931,8 @@ export interface BrowserState {
   can_go_forward: boolean;
   /** Active tab's last blocked navigation / pop-up / download / load error. */
   error: string | null;
+  /** T53: active tab's page zoom scale (1.0 = 100%, 0.5..=2.0). */
+  zoom: number;
   /** All open tabs in creation order (in-memory only; max 8). */
   tabs: BrowserTabInfo[];
   /** Active tab id; `null` only when no tab exists (fresh manager). */
@@ -1944,6 +1948,7 @@ export const EMPTY_BROWSER_STATE: BrowserState = {
   can_go_back: false,
   can_go_forward: false,
   error: null,
+  zoom: 1,
   tabs: [],
   active_tab_id: null,
 };
@@ -2024,6 +2029,59 @@ export function closeBrowserTab(tabId: string): Promise<BrowserState> {
 /** Destroy every browser tab/webview (leaving the workbench / workspace switch). */
 export function closeAllBrowserTabs(): Promise<BrowserState> {
   return invoke<BrowserState>('browser_close_all');
+}
+
+// ---------------------------------------------------------------------------
+// T53: in-page find, page zoom and selected-page-text quoting
+// ---------------------------------------------------------------------------
+
+/** T53: result of an in-page find pass (count + 1-based current index). */
+export interface BrowserFindResult {
+  count: number;
+  /** 1-based index of the highlighted match; 0 when `count === 0`. */
+  index: number;
+  url: string;
+  title: string;
+}
+
+/** T53: selection read from the active page (`window.getSelection`). */
+export interface BrowserSelection {
+  text: string;
+  url: string;
+  title: string;
+}
+
+export type BrowserFindStep = 'new' | 'next' | 'prev';
+export type BrowserZoomAction = 'in' | 'out' | 'reset';
+
+/**
+ * T53: search the active tab's visible page text. `step: 'new'` starts at the
+ * first match (and resets the cursor); `next`/`prev` move with wrap-around.
+ * The current match is highlighted with a native selection + scrolled into
+ * view; no DOM markup is added.
+ */
+export function browserFind(query: string, step: BrowserFindStep = 'new'): Promise<BrowserFindResult> {
+  return invoke<BrowserFindResult>('browser_find', { query, step });
+}
+
+/** T53: clear the in-page find highlight/selection and find cursor. */
+export function clearBrowserFind(): Promise<void> {
+  return invoke<void>('browser_find_clear');
+}
+
+/** T53: zoom the active tab's page natively (`in` / `out` / `reset`). */
+export function browserZoom(action: BrowserZoomAction): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_zoom', { action });
+}
+
+/** T53: read the active page's selected text (+ URL/title) for quoting. */
+export function readBrowserSelection(): Promise<BrowserSelection> {
+  return invoke<BrowserSelection>('browser_selection');
+}
+
+/** T53: clear the active page's text selection after a quote capture. */
+export function clearBrowserSelection(): Promise<void> {
+  return invoke<void>('browser_clear_selection');
 }
 
 /** Open the current page in the system default browser via the backend's
