@@ -1,0 +1,1102 @@
+// @vitest-environment jsdom
+// T77 DOM tests for inline review line comments inside the Review tab:
+// real-diff line anchors (add / context / old-side deletion), the line gutter
+// button, inline composer validation + keyboard shortcuts, inline thread
+// rendering, edit/delete confirmation, Send to chat quote drafts, hide/show
+// toggle, local persistence across reload + session/source switches, workspace
+// isolation, outdated (changed / moved / detached) detection after a diff
+// refresh, kept-comment empty state and T49 selection quoting.
+
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ReviewPanel, type ReviewPanelProps } from '../components/ReviewPanel';
+import type { ReviewFile, SessionReview } from '../contract';
+import {
+  loadReviewComments,
+  REVIEW_COMMENTS_STORAGE_KEY,
+  REVIEW_COMMENT_ERRORS,
+} from '../lib/reviewComments';
+import type { QuoteDraft } from '../lib/messageQuotes';
+
+vi.mock('../contract', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../contract')>();
+  return { ...actual, reviewSession: vi.fn(), reviewChanges: vi.fn() };
+});
+import { reviewChanges } from '../contract';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const SESSION_ID = '11111111-1111-4111-8111-111111111111';
+const SESSION_ID_2 = '22222222-2222-4222-8222-222222222222';
+const WORKSPACE_A = '/repo/alpha';
+const WORKSPACE_B = '/repo/beta';
+const PATH = 'src/app.ts';
+
+const APP_DIFF = [
+  '--- a/src/app.ts',
+  '+++ b/src/app.ts',
+  '@@ -1,4 +1,5 @@',
+  ' export function greet(name: string) {',
+  '-  return "hi " + name;',
+  '+  const prefix = "hello";',
+  '+  return `${prefix} ${name}`;',
+  ' }',
+  ' export const done = true;',
+  '',
+].join('\n');
+
+const GONE_DIFF = [
+  '--- a/src/gone.ts',
+  '+++ /dev/null',
+  '@@ -1,2 +0,0 @@',
+  '-const gone = 1;',
+  '-const goneToo = 2;',
+  '',
+].join('\n');
+
+const APP_FILE: ReviewFile = {
+  path: PATH,
+  status: 'modified',
+  additions: 2,
+  deletions: 1,
+  diff: APP_DIFF,
+  binary: false,
+  truncated: false,
+};
+
+const GONE_FILE: ReviewFile = {
+  path: 'src/gone.ts',
+  status: 'deleted',
+  additions: 0,
+  deletions: 2,
+  diff: GONE_DIFF,
+  binary: false,
+  truncated: false,
+};
+
+const OTHER_FILE: ReviewFile = {
+  path: 'src/other.ts',
+  status: 'added',
+  additions: 1,
+  deletions: 0,
+  diff: ['--- /dev/null', '+++ b/src/other.ts', '@@ -0,0 +1 @@', '+export const other = 1;', ''].join('\n'),
+  binary: false,
+  truncated: false,
+};
+
+function makeReview(
+  files: ReviewFile[] = [APP_FILE, GONE_FILE],
+  overrides: Partial<SessionReview> = {},
+): SessionReview {
+  return {
+    session_id: SESSION_ID,
+    baseline: { snapshot_id: 'snap-1', created_at: 1_700_000_000_000, snapshots: 3 },
+    files,
+    totals: {
+      files: files.length,
+      additions: files.reduce((sum, file) => sum + file.additions, 0),
+      deletions: files.reduce((sum, file) => sum + file.deletions, 0),
+      truncated: false,
+    },
+    ...overrides,
+  };
+}
+
+const REVIEW = makeReview();
+
+let container: HTMLDivElement;
+let root: Root;
+let props: ReviewPanelProps;
+let onClose: () => void;
+let onQuote: (draft: QuoteDraft) => void;
+
+async function settle(): Promise<void> {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+function baseProps(overrides: Partial<ReviewPanelProps> = {}): ReviewPanelProps {
+  return {
+    open: true,
+    sessionId: SESSION_ID,
+    workspacePath: WORKSPACE_A,
+    refreshKey: 0,
+    onClose,
+    onQuote,
+    ...overrides,
+  };
+}
+
+async function renderPanel(overrides: Partial<ReviewPanelProps> = {}): Promise<void> {
+  props = baseProps(overrides);
+  act(() => {
+    root.render(createElement(ReviewPanel, { ...props }));
+  });
+  await settle();
+}
+
+async function rerender(next: Partial<ReviewPanelProps>): Promise<void> {
+  Object.assign(props, next);
+  act(() => {
+    root.render(createElement(ReviewPanel, { ...props }));
+  });
+  await settle();
+}
+
+async function remount(overrides: Partial<ReviewPanelProps> = {}): Promise<void> {
+  act(() => root.unmount());
+  container.remove();
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await renderPanel(overrides);
+}
+
+function click(element: HTMLElement): void {
+  act(() => {
+    element.click();
+  });
+}
+
+function pressKey(
+  target: HTMLElement,
+  key: string,
+  init: KeyboardEventInit = {},
+): void {
+  act(() => {
+    target.dispatchEvent(
+      new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }),
+    );
+  });
+}
+
+function typeInto(input: HTMLTextAreaElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+  act(() => {
+    setter?.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+function lineButton(key: string): HTMLButtonElement {
+  const node = container.querySelector<HTMLButtonElement>(
+    `[data-review-comment-button="${key}"]`,
+  );
+  if (node === null) throw new Error(`Missing line comment button ${key}`);
+  return node;
+}
+
+function lineButtonKeys(): string[] {
+  return Array.from(container.querySelectorAll<HTMLButtonElement>('[data-review-comment-button]')).map(
+    (node) => node.getAttribute('data-review-comment-button') ?? '',
+  );
+}
+
+function thread(key: string): HTMLElement | null {
+  return container.querySelector<HTMLElement>(`[data-review-comment-thread="${key}"]`);
+}
+
+function articles(rootNode: ParentNode = container): HTMLElement[] {
+  return Array.from(rootNode.querySelectorAll<HTMLElement>('[data-review-comment-id]'));
+}
+
+function composerEl(): HTMLElement | null {
+  return container.querySelector<HTMLElement>('[data-review-composer]');
+}
+
+function textarea(): HTMLTextAreaElement {
+  const node = container.querySelector<HTMLTextAreaElement>('[data-review-comment-input]');
+  if (node === null) throw new Error('Missing review comment textarea');
+  return node;
+}
+
+function composerAction(action: string): HTMLButtonElement {
+  const node = container.querySelector<HTMLButtonElement>(
+    `[data-review-composer] [data-review-comment-action="${action}"]`,
+  );
+  if (node === null) throw new Error(`Missing composer action ${action}`);
+  return node;
+}
+
+function commentAction(commentId: string, action: string): HTMLButtonElement {
+  const node = container.querySelector<HTMLButtonElement>(
+    `[data-review-comment-id="${commentId}"] [data-review-comment-action="${action}"]`,
+  );
+  if (node === null) throw new Error(`Missing comment action ${action} for ${commentId}`);
+  return node;
+}
+
+function toggleButton(): HTMLButtonElement {
+  const node = container.querySelector<HTMLButtonElement>('[data-testid="review-comments-toggle"]');
+  if (node === null) throw new Error('Missing comments toggle');
+  return node;
+}
+
+function sourceTab(source: 'session' | 'uncommitted' | 'branch'): HTMLButtonElement {
+  const node = container.querySelector<HTMLButtonElement>(`[data-review-source="${source}"]`);
+  if (node === null) throw new Error(`Missing source tab ${source}`);
+  return node;
+}
+
+function row(path: string): HTMLButtonElement {
+  const node = container.querySelector<HTMLButtonElement>(`.review-row[data-review-path="${path}"]`);
+  if (node === null) throw new Error(`Missing review row ${path}`);
+  return node;
+}
+
+function selectTextNode(node: Node): void {
+  const range = document.createRange();
+  range.setStart(node, 0);
+  range.setEnd(node, (node.textContent ?? '').length);
+  const selection = window.getSelection();
+  if (selection === null) throw new Error('jsdom selection unavailable');
+  selection.removeAllRanges();
+  selection.addRange(range);
+  act(() => {
+    document.dispatchEvent(new Event('selectionchange'));
+  });
+}
+
+async function openComposer(key: string): Promise<void> {
+  click(lineButton(key));
+  await settle();
+}
+
+async function addComment(key: string, body: string): Promise<string> {
+  await openComposer(key);
+  typeInto(textarea(), body);
+  click(composerAction('save-comment'));
+  await settle();
+  // The newest persisted comment (appended last, stable order) is this one;
+  // fall back to the last rendered card when storage is unavailable.
+  const saved = stored();
+  if (saved.length > 0) return saved[saved.length - 1].id;
+  const list = articles();
+  const last = list[list.length - 1];
+  if (last === undefined) throw new Error('Comment was not rendered');
+  return last.getAttribute('data-review-comment-id') ?? '';
+}
+
+function stored(): ReturnType<typeof loadReviewComments> {
+  return loadReviewComments();
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  vi.mocked(reviewChanges).mockReset();
+  vi.mocked(reviewChanges).mockResolvedValue(REVIEW);
+  onClose = vi.fn();
+  onQuote = vi.fn();
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  localStorage.clear();
+  window.getSelection()?.removeAllRanges();
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
+});
+
+// ---------------------------------------------------------------------------
+// Anchors + gutter markers
+// ---------------------------------------------------------------------------
+
+describe('ReviewPanel — line comment anchors + gutter (T77)', () => {
+  it('renders a focusable comment button on every real diff line, anchored to the right side', async () => {
+    await renderPanel();
+    expect(lineButtonKeys()).toEqual(['new:1', 'old:2', 'new:2', 'new:3', 'new:4', 'new:5']);
+
+    // Add line (new:2), context line (new:4), deletion line (old:2).
+    expect(lineButton('new:2').getAttribute('aria-label')).toBe('Comment on line 2');
+    expect(lineButton('new:4').getAttribute('aria-label')).toBe('Comment on line 4');
+    expect(lineButton('old:2').getAttribute('aria-label')).toBe('Comment on line 2 (old)');
+    expect(lineButton('old:2').getAttribute('title')).toBe('Add a comment on line 2');
+    // Every gutter button is a native button in the tab order (no roving tabindex).
+    expect(lineButton('new:3').tagName).toBe('BUTTON');
+    expect(lineButton('new:3').tabIndex).toBe(0);
+    // No line has a comment marker yet.
+    expect(container.querySelectorAll('[data-review-comment-id]')).toHaveLength(0);
+    expect(container.querySelectorAll('[data-review-comment-count]')).toHaveLength(0);
+    const toggle = toggleButton();
+    expect(toggle.getAttribute('aria-label')).toBe('Hide comments');
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(toggle.getAttribute('data-review-comment-total')).toBe('0');
+    // T49 selection quote stays present and disabled without a selection.
+    expect(container.querySelector<HTMLButtonElement>('[data-testid="review-quote-action"]')?.disabled).toBe(true);
+  });
+
+  it('anchors old-side comments to removed lines (including a deleted file) and keeps sides separate', async () => {
+    await renderPanel();
+    await addComment('old:2', 'removed too soon');
+    const oldThread = thread('old:2');
+    expect(oldThread?.querySelector('[data-review-comment-status="current"]')).toBeTruthy();
+    expect(oldThread?.textContent).toContain('src/app.ts:2 (old)');
+    // Same line number on the new side stays untouched.
+    expect(thread('new:2')).toBeNull();
+    expect(lineButton('old:2').getAttribute('aria-label')).toContain('1 comment');
+    expect(lineButton('new:2').getAttribute('aria-label')).toBe('Comment on line 2');
+
+    // Deleted file: every line is old-side; add another comment there.
+    click(row('src/gone.ts'));
+    await settle();
+    expect(lineButtonKeys()).toEqual(['old:1', 'old:2']);
+    await addComment('old:1', 'deleted file note');
+    expect(thread('old:1')?.textContent).toContain('src/gone.ts:1 (old)');
+    expect(stored().map((comment) => [comment.path, comment.side, comment.line])).toEqual([
+      [PATH, 'old', 2],
+      ['src/gone.ts', 'old', 1],
+    ]);
+
+    // Back to the modified file: the old-side comment is still on old:2 only.
+    click(row(PATH));
+    await settle();
+    expect(thread('old:2')?.textContent).toContain('removed too soon');
+    expect(thread('new:2')).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Composer: open, focus, validation, save, markers
+// ---------------------------------------------------------------------------
+
+describe('ReviewPanel — inline comment composer (T77)', () => {
+  it('opens under the clicked line with focus, validates empty input and saves trimmed text inline', async () => {
+    await renderPanel();
+    await openComposer('new:2');
+    const box = composerEl();
+    expect(box?.getAttribute('data-review-composer')).toBe('new:2');
+    expect(box?.getAttribute('data-review-composer-mode')).toBe('new');
+    expect(box?.closest('[data-review-comment-thread="new:2"]')).toBeTruthy();
+    expect(thread('new:2')?.querySelector('[data-review-comment-input]')).toBe(textarea());
+    expect(textarea().getAttribute('aria-label')).toBe('Comment on src/app.ts:2');
+    expect(document.activeElement).toBe(textarea());
+    expect(box?.textContent).toContain('Add comment');
+    expect(box?.querySelector('.review-comment-length')?.textContent).toBe('0/4,000');
+
+    // Empty save: error, no comment, composer stays open and focused.
+    click(composerAction('save-comment'));
+    await settle();
+    expect(container.querySelector('[data-review-comment-error]')?.textContent).toContain(
+      REVIEW_COMMENT_ERRORS.empty,
+    );
+    expect(textarea().getAttribute('aria-invalid')).toBe('true');
+    expect(articles()).toHaveLength(0);
+    expect(stored()).toEqual([]);
+    expect(document.activeElement).toBe(textarea());
+
+    // Whitespace-only is still empty.
+    typeInto(textarea(), '   \n  ');
+    expect(container.querySelector('[data-review-comment-error]')).toBeNull();
+    click(composerAction('save-comment'));
+    await settle();
+    expect(container.querySelector('[data-review-comment-error]')?.textContent).toContain(
+      REVIEW_COMMENT_ERRORS.empty,
+    );
+    expect(articles()).toHaveLength(0);
+
+    // Save a real comment: composer closes, inline thread + gutter marker render.
+    typeInto(textarea(), '  Why this prefix?  ');
+    expect(composerEl()?.querySelector('.review-comment-length')?.textContent).toBe('16/4,000');
+    click(composerAction('save-comment'));
+    await settle();
+    expect(composerEl()).toBeNull();
+    const list = articles();
+    expect(list).toHaveLength(1);
+    const card = list[0];
+    expect(card.getAttribute('data-review-comment-status')).toBe('current');
+    expect(card.querySelector('.review-comment-author')?.textContent).toBe('You');
+    expect(card.querySelector('.review-comment-time')?.textContent).toBe('just now');
+    expect(card.querySelector('.review-comment-body')?.textContent).toBe('Why this prefix?');
+    expect(card.querySelector('.review-comment-loc')?.textContent).toBe('src/app.ts:2');
+    // Inline under the add line; no detached section.
+    expect(thread('new:2')?.contains(card)).toBe(true);
+    expect(container.querySelector('[data-review-comments-detached]')).toBeNull();
+
+    // Gutter marker + count, toolbar total, file-row badge.
+    expect(lineButton('new:2').querySelector('[data-review-comment-count]')?.textContent).toBe('1');
+    expect(lineButton('new:2').getAttribute('aria-label')).toBe(
+      'Comment on line 2 — 1 comment',
+    );
+    expect(toggleButton().getAttribute('data-review-comment-total')).toBe('1');
+    expect(toggleButton().textContent).toContain('1');
+    expect(
+      row(PATH).querySelector('[data-review-file-comment-count]')?.getAttribute('data-review-file-comment-count'),
+    ).toBe('1');
+    expect(
+      container.querySelector('[data-review-diff-comment-total]')?.getAttribute('data-review-diff-comment-total'),
+    ).toBe('1');
+    // Focus returns to the line's gutter button after saving.
+    expect(document.activeElement).toBe(lineButton('new:2'));
+
+    // Persisted: trimmed body, anchor from the real diff line, provenance scope.
+    const saved = stored();
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({
+      workspacePath: WORKSPACE_A,
+      sessionId: SESSION_ID,
+      source: 'session',
+      path: PATH,
+      oldPath: null,
+      side: 'new',
+      line: 2,
+      lineText: '  const prefix = "hello";',
+      hunkKey: '@@ -1,4 +1,5 @@',
+      body: 'Why this prefix?',
+      author: 'You',
+    });
+    expect(saved[0].updatedAt).toBe(saved[0].createdAt);
+  });
+
+  it('supports multiple comments per line, ordered chronologically, and context-line comments', async () => {
+    await renderPanel();
+    const first = await addComment('new:2', 'first note');
+    const second = await addComment('new:2', 'second note');
+    expect(first).not.toBe(second);
+    expect(articles().map((card) => card.querySelector('.review-comment-body')?.textContent)).toEqual([
+      'first note',
+      'second note',
+    ]);
+    expect(lineButton('new:2').querySelector('[data-review-comment-count]')?.textContent).toBe('2');
+    expect(lineButton('new:2').getAttribute('aria-label')).toBe('Comment on line 2 — 2 comments');
+    expect(toggleButton().getAttribute('data-review-comment-total')).toBe('2');
+    expect(articles().every((card) => card.getAttribute('data-review-comment-status') === 'current')).toBe(true);
+
+    // Context line is anchored on the new side (new:4) with its real text.
+    const contextId = await addComment('new:4', 'context note');
+    const contextCard = container.querySelector<HTMLElement>(
+      `[data-review-comment-id="${contextId}"]`,
+    );
+    expect(contextCard?.closest('[data-review-comment-thread="new:4"]')).toBeTruthy();
+    expect(contextCard?.querySelector('.review-comment-loc')?.textContent).toBe('src/app.ts:4');
+    const contextSaved = stored().find((comment) => comment.id === contextId);
+    expect(contextSaved).toMatchObject({
+      side: 'new',
+      line: 4,
+      lineText: '}',
+      hunkKey: '@@ -1,4 +1,5 @@',
+    });
+  });
+
+  it('keeps the composer open on an over-cap body with a live error and rejects saving', async () => {
+    await renderPanel();
+    await openComposer('new:2');
+    typeInto(textarea(), 'x'.repeat(4001));
+    expect(container.querySelector('.review-comment-length')?.textContent).toBe('4,001/4,000');
+    expect(container.querySelector('.review-comment-length')?.classList.contains('is-over')).toBe(true);
+    expect(container.querySelector('[data-review-comment-error]')?.textContent).toContain(
+      REVIEW_COMMENT_ERRORS.tooLong,
+    );
+    click(composerAction('save-comment'));
+    await settle();
+    expect(composerEl()).not.toBeNull();
+    expect(articles()).toHaveLength(0);
+    expect(stored()).toEqual([]);
+    // Trimming back under the cap clears the error and saves.
+    typeInto(textarea(), `  ${'x'.repeat(4000)}  `);
+    expect(container.querySelector('[data-review-comment-error]')).toBeNull();
+    click(composerAction('save-comment'));
+    await settle();
+    expect(composerEl()).toBeNull();
+    expect(articles()).toHaveLength(1);
+  });
+
+  it('saves with Cmd/Ctrl+Enter and cancels with Esc without closing the panel', async () => {
+    await renderPanel({ expanded: true });
+    await openComposer('new:3');
+    typeInto(textarea(), 'meta enter note');
+    pressKey(textarea(), 'Enter', { metaKey: true });
+    await settle();
+    expect(composerEl()).toBeNull();
+    expect(articles()).toHaveLength(1);
+    expect(articles()[0].querySelector('.review-comment-body')?.textContent).toBe('meta enter note');
+    expect(document.activeElement).toBe(lineButton('new:3'));
+
+    // Ctrl+Enter also saves (Windows/Linux chord).
+    await openComposer('old:2');
+    typeInto(textarea(), 'ctrl enter note');
+    pressKey(textarea(), 'Enter', { ctrlKey: true });
+    await settle();
+    expect(articles()).toHaveLength(2);
+    expect(stored()).toHaveLength(2);
+
+    // Esc cancels the draft: composer closes, no comment, panel stays expanded.
+    await openComposer('new:5');
+    typeInto(textarea(), 'discard me');
+    pressKey(textarea(), 'Escape');
+    await settle();
+    expect(composerEl()).toBeNull();
+    expect(articles()).toHaveLength(2);
+    expect(stored()).toHaveLength(2);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(
+      container.querySelector('.review-panel')?.getAttribute('data-review-expanded'),
+    ).toBe('true');
+    expect(document.activeElement).toBe(lineButton('new:5'));
+    // A bare Enter in the textarea does not save (newline only).
+    await openComposer('new:5');
+    typeInto(textarea(), 'line one');
+    pressKey(textarea(), 'Enter');
+    await settle();
+    expect(composerEl()).not.toBeNull();
+    expect(articles()).toHaveLength(2);
+    pressKey(textarea(), 'Escape');
+    await settle();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Edit + delete
+// ---------------------------------------------------------------------------
+
+describe('ReviewPanel — edit + delete comment (T77)', () => {
+  it('edits inline with a prefilled composer, keeps the id/anchor, and marks the comment edited', async () => {
+    await renderPanel();
+    const id = await addComment('new:2', 'original body');
+    const before = stored()[0];
+    click(commentAction(id, 'edit'));
+    await settle();
+    const box = composerEl();
+    expect(box?.getAttribute('data-review-composer-mode')).toBe('edit');
+    expect(box?.getAttribute('data-review-composer')).toBe('new:2');
+    expect(box?.textContent).toContain('Edit comment');
+    expect(box?.textContent).toContain('src/app.ts:2');
+    expect(textarea().value).toBe('original body');
+    expect(textarea().getAttribute('aria-label')).toBe('Edit comment on src/app.ts:2');
+    expect(document.activeElement).toBe(textarea());
+    // The card body is hidden while its edit composer is open; actions remain hidden.
+    expect(container.querySelector(`[data-review-comment-id="${id}"] .review-comment-body`)).toBeNull();
+    // Only one composer renders for the line.
+    expect(container.querySelectorAll('[data-review-composer]')).toHaveLength(1);
+
+    typeInto(textarea(), 'revised body');
+    click(composerAction('save-comment'));
+    await settle();
+    expect(composerEl()).toBeNull();
+    const card = container.querySelector<HTMLElement>(`[data-review-comment-id="${id}"]`);
+    expect(card?.querySelector('.review-comment-body')?.textContent).toBe('revised body');
+    expect(card?.querySelector('.review-comment-edited')?.textContent).toBe('edited');
+    expect(card?.getAttribute('data-review-comment-status')).toBe('current');
+    const after = stored()[0];
+    expect(after.id).toBe(id);
+    expect(after.body).toBe('revised body');
+    expect(after.createdAt).toBe(before.createdAt);
+    expect(after.updatedAt).toBeGreaterThanOrEqual(before.updatedAt);
+    expect(after.line).toBe(2);
+    expect(after.lineText).toBe(before.lineText);
+    expect(document.activeElement).toBe(lineButton('new:2'));
+
+    // Editing to blank is rejected without losing the saved comment.
+    click(commentAction(id, 'edit'));
+    await settle();
+    typeInto(textarea(), '   ');
+    click(composerAction('save-comment'));
+    await settle();
+    expect(container.querySelector('[data-review-comment-error]')?.textContent).toContain(
+      REVIEW_COMMENT_ERRORS.empty,
+    );
+    expect(textarea().value).toBe('   ');
+    expect(stored()[0].body).toBe('revised body');
+    // Cancel leaves the comment untouched and returns focus to its line.
+    click(composerAction('cancel-composer'));
+    await settle();
+    expect(composerEl()).toBeNull();
+    expect(container.querySelector(`[data-review-comment-id="${id}"] .review-comment-body`)?.textContent).toBe(
+      'revised body',
+    );
+    expect(document.activeElement).toBe(lineButton('new:2'));
+
+    // Cancel on an edit also restores without saving.
+    click(commentAction(id, 'edit'));
+    await settle();
+    typeInto(textarea(), 'never saved');
+    pressKey(textarea(), 'Escape');
+    await settle();
+    expect(composerEl()).toBeNull();
+    expect(stored()[0].body).toBe('revised body');
+  });
+
+  it('asks for inline confirmation before deleting and supports Cancel / Esc / confirm', async () => {
+    await renderPanel();
+    const id = await addComment('new:2', 'keep unless confirmed');
+    const article = () => container.querySelector<HTMLElement>(`[data-review-comment-id="${id}"]`);
+
+    click(commentAction(id, 'delete'));
+    await settle();
+    expect(article()?.querySelector('[data-review-comment-confirm]')).toBeTruthy();
+    expect(article()?.textContent).toContain('Delete this comment?');
+    // Destructive actions hide while confirming; Cancel receives focus.
+    expect(article()?.querySelector('[data-review-comment-action="delete"]')).toBeNull();
+    const cancel = article()?.querySelector<HTMLButtonElement>(
+      '[data-review-comment-action="cancel-delete"]',
+    );
+    expect(document.activeElement).toBe(cancel);
+    expect(articles()).toHaveLength(1);
+    expect(stored()).toHaveLength(1);
+
+    // Cancel keeps the comment and returns focus to its Delete action.
+    click(commentAction(id, 'cancel-delete'));
+    await settle();
+    expect(article()?.querySelector('[data-review-comment-confirm]')).toBeNull();
+    expect(article()?.querySelector('.review-comment-body')?.textContent).toBe('keep unless confirmed');
+    expect(document.activeElement).toBe(commentAction(id, 'delete'));
+
+    // Esc inside the confirmation is handled there: no deletion, no panel close.
+    click(commentAction(id, 'delete'));
+    await settle();
+    pressKey(commentAction(id, 'cancel-delete'), 'Escape');
+    await settle();
+    expect(article()?.querySelector('[data-review-comment-confirm]')).toBeNull();
+    expect(articles()).toHaveLength(1);
+    expect(stored()).toHaveLength(1);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Confirm deletes: card, marker, count and storage all drop it; focus → gutter.
+    click(commentAction(id, 'delete'));
+    await settle();
+    click(commentAction(id, 'confirm-delete'));
+    await settle();
+    expect(articles()).toHaveLength(0);
+    expect(thread('new:2')).toBeNull();
+    expect(lineButton('new:2').querySelector('[data-review-comment-count]')).toBeNull();
+    expect(lineButton('new:2').getAttribute('aria-label')).toBe('Comment on line 2');
+    expect(toggleButton().getAttribute('data-review-comment-total')).toBe('0');
+    expect(row(PATH).querySelector('[data-review-file-comment-count]')).toBeNull();
+    expect(stored()).toEqual([]);
+    expect(document.activeElement).toBe(lineButton('new:2'));
+  });
+
+  it('deleting another comment on the same line leaves the rest intact', async () => {
+    await renderPanel();
+    const a = await addComment('new:2', 'keep me');
+    const b = await addComment('new:2', 'delete me');
+    click(commentAction(b, 'delete'));
+    await settle();
+    click(commentAction(b, 'confirm-delete'));
+    await settle();
+    expect(articles().map((card) => card.getAttribute('data-review-comment-id'))).toEqual([a]);
+    expect(lineButton('new:2').querySelector('[data-review-comment-count]')?.textContent).toBe('1');
+    expect(stored().map((comment) => comment.body)).toEqual(['keep me']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Send to chat + T49 selection quoting
+// ---------------------------------------------------------------------------
+
+describe('ReviewPanel — Send to chat + T49 selection quoting (T77)', () => {
+  it('sends a comment to the chat pipeline as a Review comment · path:line quote', async () => {
+    await renderPanel();
+    const id = await addComment('new:2', 'Why this prefix?');
+    click(commentAction(id, 'quote'));
+    expect(onQuote).toHaveBeenCalledTimes(1);
+    expect(onQuote).toHaveBeenCalledWith({
+      role: 'review-comment',
+      text: '  const prefix = "hello";\nComment: Why this prefix?',
+      turnId: '',
+      messageId: null,
+      detail: 'src/app.ts:2',
+    });
+
+    // Old-side comment: line label carries `(old)` so the sent prompt is honest.
+    const oldId = await addComment('old:2', 'removed too soon');
+    click(commentAction(oldId, 'quote'));
+    expect(onQuote).toHaveBeenLastCalledWith({
+      role: 'review-comment',
+      text: '  return "hi " + name;\nComment: removed too soon',
+      turnId: '',
+      messageId: null,
+      detail: 'src/app.ts:2 (old)',
+    });
+    expect(onQuote).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps T49 diff-selection quoting working and never quotes the comment thread itself', async () => {
+    await renderPanel();
+    const id = await addComment('new:2', 'comment body is not a diff passage');
+    const quoteAction = (): HTMLButtonElement => {
+      const node = container.querySelector<HTMLButtonElement>('[data-testid="review-quote-action"]');
+      if (node === null) throw new Error('Missing quote action');
+      return node;
+    };
+    expect(quoteAction().disabled).toBe(true);
+
+    // Selecting the comment body text is not a quotable diff selection.
+    const commentBody = container.querySelector<HTMLElement>(
+      `[data-review-comment-id="${id}"] .review-comment-body`,
+    );
+    if (commentBody?.firstChild == null) throw new Error('Missing comment body text node');
+    selectTextNode(commentBody.firstChild);
+    expect(quoteAction().disabled).toBe(true);
+    window.getSelection()?.removeAllRanges();
+    act(() => {
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+
+    // Selecting real diff text still enables and emits the `Review · path` quote
+    // (`detail` = path only), untouched by the comment thread below the line.
+    const diffText = Array.from(container.querySelectorAll('.review-diff .diff-text')).find(
+      (node) => node.textContent === '  return `${prefix} ${name}`;',
+    );
+    if (diffText?.firstChild == null) throw new Error('Missing diff text node');
+    selectTextNode(diffText.firstChild);
+    expect(quoteAction().disabled).toBe(false);
+    click(quoteAction());
+    expect(onQuote).toHaveBeenCalledTimes(1);
+    expect(onQuote).toHaveBeenCalledWith({
+      role: 'review',
+      text: '  return `${prefix} ${name}`;',
+      turnId: '',
+      messageId: null,
+      detail: 'src/app.ts',
+    });
+    expect(quoteAction().disabled).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Toggle + persistence + scoping
+// ---------------------------------------------------------------------------
+
+describe('ReviewPanel — comments toggle, persistence, scoping (T77)', () => {
+  it('hides and shows inline threads while keeping gutter markers and counts', async () => {
+    await renderPanel();
+    await addComment('new:2', 'hide me');
+    const toggle = toggleButton();
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+
+    click(toggle);
+    await settle();
+    expect(toggleButton().getAttribute('aria-label')).toBe('Show comments');
+    expect(toggleButton().getAttribute('aria-pressed')).toBe('false');
+    expect(
+      container.querySelector('.review-panel')?.getAttribute('data-review-comments-shown'),
+    ).toBe('false');
+    expect(thread('new:2')).toBeNull();
+    expect(articles()).toHaveLength(0);
+    expect(lineButton('new:2').querySelector('[data-review-comment-count]')?.textContent).toBe('1');
+    expect(toggleButton().getAttribute('data-review-comment-total')).toBe('1');
+
+    // Clicking the gutter marker while hidden re-reveals comments and opens the composer.
+    click(lineButton('new:2'));
+    await settle();
+    expect(toggleButton().getAttribute('aria-label')).toBe('Hide comments');
+    expect(thread('new:2')).toBeTruthy();
+    expect(articles()).toHaveLength(1);
+    expect(composerEl()).not.toBeNull();
+    // Toggling off while composing cancels the draft and hides the thread.
+    typeInto(textarea(), 'unsaved draft');
+    click(toggleButton());
+    await settle();
+    expect(composerEl()).toBeNull();
+    expect(thread('new:2')).toBeNull();
+    click(toggleButton());
+    await settle();
+    expect(thread('new:2')?.textContent).toContain('hide me');
+  });
+
+  it('persists comments across a full reload (fresh root) and a close/reopen', async () => {
+    await renderPanel();
+    const id = await addComment('new:2', 'survives reload');
+    await addComment('old:2', 'old side survives');
+    expect(articles()).toHaveLength(2);
+
+    // Full reload: new root, new ReviewPanel state, same localStorage.
+    await remount();
+    const cards = articles();
+    // DOM order follows the diff: the old-side thread (old:2) renders before new:2.
+    expect(cards.map((card) => card.querySelector('.review-comment-body')?.textContent)).toEqual([
+      'old side survives',
+      'survives reload',
+    ]);
+    expect(cards[1].getAttribute('data-review-comment-id')).toBe(id);
+    expect(thread('new:2')?.querySelector('.review-comment-body')?.textContent).toBe('survives reload');
+    expect(lineButton('new:2').querySelector('[data-review-comment-count]')?.textContent).toBe('1');
+    expect(lineButton('old:2').querySelector('[data-review-comment-count]')?.textContent).toBe('1');
+
+    // Close + reopen keeps the in-memory + stored comments.
+    await rerender({ open: false });
+    await rerender({ open: true });
+    expect(articles()).toHaveLength(2);
+    expect(thread('new:2')?.textContent).toContain('survives reload');
+  });
+
+  it('survives session switches and source switches; workspaces stay isolated', async () => {
+    vi.mocked(reviewChanges).mockImplementation((source = 'session') => {
+      if (source === 'uncommitted' || source === 'branch') {
+        return Promise.resolve(
+          makeReview([APP_FILE, GONE_FILE], whereSource(source, source === 'branch' ? 'main' : null, source)),
+        );
+      }
+      return Promise.resolve(REVIEW);
+    });
+    await renderPanel();
+    const id = await addComment('new:2', 'shared line note');
+
+    // Session switch within the same workspace: the comment persists (workspace-scoped).
+    await rerender({ sessionId: SESSION_ID_2 });
+    expect(thread('new:2')?.textContent).toContain('shared line note');
+    expect(toggleButton().getAttribute('data-review-comment-total')).toBe('1');
+
+    // Source switch: Uncommitted shows the same real line → the comment still anchors.
+    click(sourceTab('uncommitted'));
+    await settle();
+    expect(thread('new:2')?.textContent).toContain('shared line note');
+    expect(
+      container.querySelector(`[data-review-comment-id="${id}"]`)?.getAttribute('data-review-comment-status'),
+    ).toBe('current');
+    // Provenance stays the source it was written under.
+    expect(stored()[0].source).toBe('session');
+    expect(stored()[0].sessionId).toBe(SESSION_ID);
+
+    // Branch source with the same diff → still anchored.
+    click(sourceTab('branch'));
+    await settle();
+    expect(thread('new:2')?.textContent).toContain('shared line note');
+
+    // Another workspace: the comment is filtered out (not shown, not counted).
+    await rerender({ workspacePath: WORKSPACE_B });
+    expect(thread('new:2')).toBeNull();
+    expect(articles()).toHaveLength(0);
+    expect(toggleButton().getAttribute('data-review-comment-total')).toBe('0');
+    // Storage still holds the alpha comment untouched.
+    expect(stored().map((comment) => comment.workspacePath)).toEqual([WORKSPACE_A]);
+
+    // Adding in workspace B creates a separate comment; switching back restores alpha's.
+    const betaId = await addComment('new:2', 'beta-only note');
+    expect(stored().map((comment) => [comment.workspacePath, comment.body])).toEqual([
+      [WORKSPACE_A, 'shared line note'],
+      [WORKSPACE_B, 'beta-only note'],
+    ]);
+    await rerender({ workspacePath: WORKSPACE_A });
+    expect(articles().map((card) => card.getAttribute('data-review-comment-id'))).toEqual([id]);
+    expect(thread('new:2')?.textContent).toContain('shared line note');
+    expect(thread('new:2')?.textContent).not.toContain('beta-only note');
+    expect(stored().some((comment) => comment.id === betaId && comment.workspacePath === WORKSPACE_B)).toBe(true);
+  });
+
+  it('keeps comments counted when no source line is in view and restores them with the file', async () => {
+    await renderPanel();
+    await addComment('new:2', 'kept across clean source');
+    // Uncommitted is clean: empty state names the saved comments.
+    vi.mocked(reviewChanges).mockImplementation((source = 'session') =>
+      Promise.resolve(
+        source === 'uncommitted'
+          ? makeReview([], { source: 'uncommitted', is_git: true, bases: ['main'], current_branch: 'feature' })
+          : REVIEW,
+      ),
+    );
+    click(sourceTab('uncommitted'));
+    await settle();
+    expect(container.querySelector('[data-review-empty="uncommitted"]')).toBeTruthy();
+    const kept = container.querySelector('[data-review-comments-kept]');
+    expect(kept?.textContent).toContain('1 comment saved locally for this workspace');
+    expect(toggleButton().getAttribute('data-review-comment-total')).toBe('1');
+    expect(stored()).toHaveLength(1);
+
+    // Back to Session: the comment is inline again.
+    click(sourceTab('session'));
+    await settle();
+    expect(thread('new:2')?.textContent).toContain('kept across clean source');
+
+    // A source listing a different file still counts the workspace comment;
+    // the unrelated file shows no inline comment and no detached section.
+    vi.mocked(reviewChanges).mockImplementation((source = 'session') =>
+      Promise.resolve(
+        source === 'uncommitted'
+          ? makeReview([OTHER_FILE], { source: 'uncommitted', is_git: true, bases: ['main'], current_branch: 'feature' })
+          : REVIEW,
+      ),
+    );
+    click(sourceTab('uncommitted'));
+    await settle();
+    expect(row('src/other.ts')).toBeTruthy();
+    expect(articles()).toHaveLength(0);
+    expect(container.querySelector('[data-review-comments-detached]')).toBeNull();
+    expect(toggleButton().getAttribute('data-review-comment-total')).toBe('1');
+    expect(row('src/other.ts').querySelector('[data-review-file-comment-count]')).toBeNull();
+  });
+
+  it('recovers from corrupt storage silently and overwrites it with a clean record on save', async () => {
+    localStorage.setItem(REVIEW_COMMENTS_STORAGE_KEY, '{broken json');
+    await renderPanel();
+    expect(articles()).toHaveLength(0);
+    expect(toggleButton().getAttribute('data-review-comment-total')).toBe('0');
+    await addComment('new:2', 'fresh after corruption');
+    expect(articles()).toHaveLength(1);
+    expect(stored()).toHaveLength(1);
+    expect(stored()[0].body).toBe('fresh after corruption');
+    const raw = JSON.parse(localStorage.getItem(REVIEW_COMMENTS_STORAGE_KEY) ?? 'null');
+    expect(raw.version).toBe(1);
+  });
+
+  it('shows a local-storage warning when a write fails but keeps the comment for the tab', async () => {
+    await renderPanel();
+    const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('quota exceeded');
+    });
+    const id = await addComment('new:2', 'not persisted');
+    spy.mockRestore();
+    expect(articles()).toHaveLength(1);
+    expect(articles()[0].getAttribute('data-review-comment-id')).toBe(id);
+    expect(container.querySelector('[data-review-storage-warning]')?.textContent).toContain(
+      REVIEW_COMMENT_ERRORS.storage,
+    );
+    expect(stored()).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Outdated / moved / detached after a diff refresh
+// ---------------------------------------------------------------------------
+
+describe('ReviewPanel — outdated comments after a diff change (T77)', () => {
+  it('flags a same-line text change as changed and keeps the comment on that row', async () => {
+    await renderPanel();
+    const id = await addComment('new:2', 'why hello?');
+    const changedDiff = APP_DIFF.replace('  const prefix = "hello";', '  const prefix = "howdy";');
+    vi.mocked(reviewChanges).mockResolvedValue(
+      makeReview([{ ...APP_FILE, diff: changedDiff }, GONE_FILE]),
+    );
+    click(container.querySelector<HTMLButtonElement>('button[aria-label="Refresh changes"]')!);
+    await settle();
+    const card = container.querySelector<HTMLElement>(`[data-review-comment-id="${id}"]`);
+    expect(card?.getAttribute('data-review-comment-status')).toBe('changed');
+    expect(card?.querySelector('[data-review-comment-outdated="changed"]')?.textContent).toContain(
+      'Line changed since this comment',
+    );
+    expect(card?.closest('[data-review-comment-thread="new:2"]')).toBeTruthy();
+    expect(thread('new:2')?.querySelector('.review-comment-body')?.textContent).toBe('why hello?');
+    // Still counted and persisted; editing keeps the original anchor data.
+    expect(toggleButton().getAttribute('data-review-comment-total')).toBe('1');
+    expect(stored()[0]).toMatchObject({ line: 2, lineText: '  const prefix = "hello";' });
+  });
+
+  it('relocates a moved line (same text elsewhere) and flags it with the old line number', async () => {
+    await renderPanel();
+    // Comment on the `done` context line (new:5) in the original diff.
+    const id = await addComment('new:5', 'note on done');
+    const movedDiff = [
+      '--- a/src/app.ts',
+      '+++ b/src/app.ts',
+      '@@ -1,3 +1,4 @@',
+      ' export function greet(name: string) {',
+      '-  return "hi " + name;',
+      '+  const prefix = "hello";',
+      '+  return `${prefix} ${name}`;',
+      ' export const done = true;',
+      '',
+    ].join('\n');
+    vi.mocked(reviewChanges).mockResolvedValue(
+      makeReview([{ ...APP_FILE, diff: movedDiff }, GONE_FILE]),
+    );
+    click(container.querySelector<HTMLButtonElement>('button[aria-label="Refresh changes"]')!);
+    await settle();
+    const card = container.querySelector<HTMLElement>(`[data-review-comment-id="${id}"]`);
+    expect(card?.getAttribute('data-review-comment-status')).toBe('moved');
+    expect(card?.closest('[data-review-comment-thread="new:4"]')).toBeTruthy();
+    expect(card?.querySelector('[data-review-comment-outdated="moved"]')?.textContent).toContain(
+      'Moved from line 5',
+    );
+    // Comment marker moved with the line.
+    expect(container.querySelector('[data-review-comment-button="new:5"]')).toBeNull();
+    expect(lineButton('new:4').querySelector('[data-review-comment-count]')?.textContent).toBe('1');
+    expect(stored()[0]).toMatchObject({ line: 5, lineText: 'export const done = true;' });
+  });
+
+  it('lists comments for a missing line as detached, with edit / delete / send still working', async () => {
+    await renderPanel();
+    const id = await addComment('new:5', 'note on done');
+    const droppedDiff = [
+      '--- a/src/app.ts',
+      '+++ b/src/app.ts',
+      '@@ -1,3 +1,4 @@',
+      ' export function greet(name: string) {',
+      '-  return "hi " + name;',
+      '+  const prefix = "hello";',
+      '+  return `${prefix} ${name}`;',
+      ' }',
+      '',
+    ].join('\n');
+    vi.mocked(reviewChanges).mockResolvedValue(
+      makeReview([{ ...APP_FILE, diff: droppedDiff }, GONE_FILE]),
+    );
+    click(container.querySelector<HTMLButtonElement>('button[aria-label="Refresh changes"]')!);
+    await settle();
+    // No inline thread for new:5 (that row is gone), no marker.
+    expect(thread('new:5')).toBeNull();
+    expect(container.querySelector('[data-review-comment-button="new:5"]')).toBeNull();
+    // Listed in the detached section instead.
+    const detached = container.querySelector<HTMLElement>('[data-review-comments-detached]');
+    expect(detached?.textContent).toContain('1 comment isn’t on a line in this diff');
+    const card = detached?.querySelector<HTMLElement>(`[data-review-comment-id="${id}"]`);
+    expect(card?.getAttribute('data-review-comment-status')).toBe('detached');
+    expect(card?.querySelector('[data-review-comment-outdated="detached"]')?.textContent).toContain(
+      'Not shown in this diff',
+    );
+    expect(card?.querySelector('.review-comment-body')?.textContent).toBe('note on done');
+    // Still counted on the toolbar + file row and in storage.
+    expect(toggleButton().getAttribute('data-review-comment-total')).toBe('1');
+    expect(toggleButton().textContent).toContain('1');
+    expect(
+      row(PATH).querySelector('[data-review-file-comment-count]')?.getAttribute('data-review-file-comment-count'),
+    ).toBe('1');
+    expect(stored()).toHaveLength(1);
+
+    // Editing a detached comment opens the composer inside its detached card.
+    click(commentAction(id, 'edit'));
+    await settle();
+    expect(composerEl()?.getAttribute('data-review-composer')).toBe(`detached:${id}`);
+    expect(composerEl()?.closest('[data-review-comments-detached]')).toBeTruthy();
+    expect(textarea().value).toBe('note on done');
+    typeInto(textarea(), 'note on done (edited detached)');
+    click(composerAction('save-comment'));
+    await settle();
+    expect(
+      container.querySelector(`[data-review-comments-detached] [data-review-comment-id="${id}"] .review-comment-body`)?.textContent,
+    ).toBe('note on done (edited detached)');
+    expect(stored()[0].body).toBe('note on done (edited detached)');
+
+    // Send to chat still carries the original path:line detail.
+    click(commentAction(id, 'quote'));
+    expect(onQuote).toHaveBeenLastCalledWith({
+      role: 'review-comment',
+      text: 'export const done = true;\nComment: note on done (edited detached)',
+      turnId: '',
+      messageId: null,
+      detail: 'src/app.ts:5',
+    });
+
+    // Delete from the detached section (confirm inline) removes it and the section.
+    click(commentAction(id, 'delete'));
+    await settle();
+    click(commentAction(id, 'confirm-delete'));
+    await settle();
+    expect(container.querySelector('[data-review-comments-detached]')).toBeNull();
+    expect(stored()).toEqual([]);
+    expect(toggleButton().getAttribute('data-review-comment-total')).toBe('0');
+  });
+});
+
+/** Build a source-flavoured review payload with a base label. */
+function whereSource(
+  source: 'session' | 'uncommitted' | 'branch',
+  base: string | null,
+  label: string,
+): Partial<SessionReview> {
+  return {
+    source,
+    base,
+    label,
+    is_git: true,
+    bases: ['main'],
+    current_branch: 'feature',
+  };
+}

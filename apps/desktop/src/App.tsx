@@ -7844,7 +7844,10 @@ export function App() {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return false;
     const fromSurface =
-      draft.role === 'terminal' || draft.role === 'review' || draft.role === 'browser';
+      draft.role === 'terminal' ||
+      draft.role === 'review' ||
+      draft.role === 'review-comment' ||
+      draft.role === 'browser';
     quoteSeqRef.current += 1;
     const result = addMessageQuote(cur.quotes, draft, { id: `quote-${quoteSeqRef.current}` });
     if (!result.added) {
@@ -11001,6 +11004,7 @@ export function App() {
         <ReviewPanel
           open={reviewDockActive}
           sessionId={board.activeSessionId}
+          workspacePath={board.workspacePath}
           refreshKey={state.reviewRefreshKey}
           expanded={state.workspaceDock.expanded && reviewDockActive}
           onExpandedChange={setReviewExpanded}

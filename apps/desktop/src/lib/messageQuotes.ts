@@ -5,6 +5,10 @@
 // after a `·` in the card label and the composed prompt marker.
 // T53 adds the `browser` source: selected in-app browser page text quotes as
 // `Browser · <host>` (the detail is the page host).
+// T77 adds the `review-comment` source: a saved inline Review line comment
+// quotes as `Review comment · <path>:<line>` with the commented code line and
+// the comment body. It shares the layout-preserving normalization of Review
+// passages and the same cap/dedupe/limit/send pipeline.
 //
 // A quote is a small in-memory record of a passage the user selected (or a
 // whole message they picked from the message context menu): its role, the
@@ -25,7 +29,13 @@ import type { TurnView } from './ledger';
  * `QuoteDraft` / `MessageQuote` for compatibility; `QuoteSource` is the clearer
  * alias.
  */
-export type QuoteRole = 'user' | 'assistant' | 'terminal' | 'review' | 'browser';
+export type QuoteRole =
+  | 'user'
+  | 'assistant'
+  | 'terminal'
+  | 'review'
+  | 'review-comment'
+  | 'browser';
 export type QuoteSource = QuoteRole;
 /** Transcript roles only: a message has an owning turn/message anchor. */
 export type TranscriptQuoteRole = 'user' | 'assistant';
@@ -137,7 +147,7 @@ export function normalizeQuotePassage(raw: string): string {
  * layout via `normalizeQuotePassage`. Unknown sources fall back to prose.
  */
 export function normalizeQuoteTextForSource(source: QuoteSource, raw: string): string {
-  return source === 'terminal' || source === 'review'
+  return source === 'terminal' || source === 'review' || source === 'review-comment'
     ? normalizeQuotePassage(raw)
     : normalizeQuoteText(raw);
 }
@@ -159,13 +169,14 @@ const QUOTE_SOURCE_NAMES: Record<string, string> = {
   assistant: 'Assistant',
   terminal: 'Terminal',
   review: 'Review',
+  'review-comment': 'Review comment',
   browser: 'Browser',
 };
 
 /**
  * Base display label for a quote's source (`User` / `Assistant` / `Terminal`
- * / `Review` / `Browser`). Unknown sources fall back to `Selection` rather
- * than mislabelling a passage as a transcript role.
+ * / `Review` / `Review comment` / `Browser`). Unknown sources fall back to
+ * `Selection` rather than mislabelling a passage as a transcript role.
  */
 export function quoteRoleLabel(role: QuoteRole): string {
   return QUOTE_SOURCE_NAMES[role] ?? 'Selection';
