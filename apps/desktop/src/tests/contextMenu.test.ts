@@ -349,6 +349,85 @@ describe('messageMenuSections', () => {
       messageMenuSections({ messageText: '', selectionText: '', codeText: '', hasContent: false }),
     ).toEqual([]);
   });
+
+  it('appends Fork from here and Rewind to here… for a persisted message', () => {
+    const sections = messageMenuSections({
+      messageText: 'Hello',
+      selectionText: '',
+      codeText: '',
+      hasContent: true,
+      history: { messageId: 'message-1' },
+    });
+    expect(ids(sections)).toEqual([
+      'copy-message',
+      'select-all',
+      'fork-message',
+      'rewind-message',
+    ]);
+    const fork = item(sections, 'fork-message');
+    expect(fork?.label).toBe('Fork from here');
+    expect(fork?.enabled).toBe(true);
+    expect(fork?.danger).toBeUndefined();
+    const rewind = item(sections, 'rewind-message');
+    expect(rewind?.label).toBe('Rewind to here…');
+    expect(rewind?.enabled).toBe(true);
+    expect(rewind?.danger).toBe(true);
+    // Copy actions are preserved alongside the history actions.
+    expect(item(sections, 'copy-message')?.enabled).toBe(true);
+    expect(item(sections, 'select-all')?.enabled).toBe(true);
+    expect(sections.find((entry) => entry.id === 'history')?.items.map((entry) => entry.id)).toEqual(
+      ['fork-message', 'rewind-message'],
+    );
+  });
+
+  it('disables the history actions for an unsaved optimistic turn with an honest reason', () => {
+    const sections = messageMenuSections({
+      messageText: 'Streaming prompt',
+      selectionText: '',
+      codeText: '',
+      hasContent: true,
+      history: { messageId: null },
+    });
+    const fork = item(sections, 'fork-message');
+    const rewind = item(sections, 'rewind-message');
+    expect(fork?.enabled).toBe(false);
+    expect(rewind?.enabled).toBe(false);
+    expect(fork?.description).toBe('Available once this message is saved');
+    expect(rewind?.description).toBe('Available once this message is saved');
+    // Copy stays available while a turn streams.
+    expect(item(sections, 'copy-message')?.enabled).toBe(true);
+  });
+
+  it('treats a blank history anchor as unavailable and keeps a history-only message actionable', () => {
+    const blank = messageMenuSections({
+      messageText: '',
+      selectionText: '',
+      codeText: '',
+      hasContent: false,
+      history: { messageId: '  ' },
+    });
+    expect(blank).toEqual([]);
+    const historyOnly = messageMenuSections({
+      messageText: '',
+      selectionText: '',
+      codeText: '',
+      hasContent: false,
+      history: { messageId: 'assistant-message' },
+    });
+    expect(ids(historyOnly)).toEqual(['fork-message', 'rewind-message']);
+    expect(flat(historyOnly).every((entry) => entry.enabled)).toBe(true);
+  });
+
+  it('keeps the copy-only menu unchanged when no history options are passed', () => {
+    const sections = messageMenuSections({
+      messageText: 'Plain answer',
+      selectionText: '',
+      codeText: '',
+      hasContent: true,
+    });
+    expect(item(sections, 'fork-message')).toBeUndefined();
+    expect(item(sections, 'rewind-message')).toBeUndefined();
+  });
 });
 
 describe('link menu + open allowlist', () => {

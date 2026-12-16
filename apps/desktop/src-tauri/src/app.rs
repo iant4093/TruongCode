@@ -51,11 +51,13 @@ use opencode_core::mode::AgentMode;
 use opencode_core::permission::engine::PermissionMode;
 use opencode_core::permission::{PermissionDecision, PermissionRequest};
 use opencode_core::provider::ReasoningEffort;
+use opencode_core::{FileTracker, SnapshotManager};
 use opencode_integrations::config::{
     catalog_for, load_config, load_model_catalog, load_opencode_mcp_import, ConfigError,
     ConfigPaths,
 };
 use opencode_integrations::mcp::McpServerOutcome;
+use opencode_storage::history::HistoryError;
 use opencode_storage::repository::{NewSession, SessionRecord};
 use opencode_storage::review::SessionReview;
 use opencode_tui::runtime::{
@@ -919,6 +921,178 @@ impl AppRuntime {
                 state.runner = Some(Arc::new(runner));
                 state.mode = fork.mode;
                 state.busy = false;
+            }
+            Ok(())
+        }
+        .await;
+        self.end_transition().await;
+        result?;
+        self.snapshot().await
+    }
+
+    /// T36: fork the transcript through the end of the turn that contains
+    /// `message_id` into a new top-level session and open it.
+    ///
+    /// `session_id` selects any session of the current workspace (unknown,
+    /// malformed and cross-workspace ids are clean errors); `message_id` must
+    /// belong to that session's transcript or the call fails cleanly without
+    /// creating anything. The selected message is resolved to its turn (a user
+    /// text message starts a turn; everything up to the next user text message
+    /// belongs to it), and the copy includes the whole turn, so picking the
+    /// user bubble or the assistant reply of the same turn yields the same
+    /// prefix. Messages get fresh UUIDs; parts, tool call/result pairs, stop
+    /// metadata, original timestamps and compaction pointers (remapped to the
+    /// copied ids) are preserved. The fork inherits the source's workspace,
+    /// model and mode, uses the existing `"{title} (fork)"` naming, starts
+    /// without snapshot/undo history or subagent children, and makes no
+    /// provider call. The source session is never modified.
+    ///
+    /// Refused while a turn is running (`Turn is running. Stop it first, then
+    /// fork.`) instead of cancelling it; a concurrent lifecycle transition is
+    /// refused like every other command. The new fork becomes the active
+    /// session and the returned snapshot is ready for the transcript, tabs,
+    /// sidebar and Review refresh.
+    pub async fn fork_session_from_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<WorkspaceSnapshot, String> {
+        let source_id = parse_session_id(session_id)?;
+        let target_message_id = parse_message_id(message_id)?;
+        self.begin_idle_transition("Turn is running. Stop it first, then fork.")
+            .await?;
+        let result: Result<(), String> = async {
+            let runtime = self.require_runtime().await?;
+            let source = runtime
+                .repository
+                .get_session(source_id)
+                .map_err(|error| format!("failed to load session `{source_id}`: {error}"))?
+                .ok_or_else(|| format!("session `{source_id}` was not found"))?;
+            if source.workspace_path != runtime.workspace_key {
+                return Err(format!(
+                    "session `{}` belongs to a different workspace (`{}`)",
+                    source.id, source.workspace_path
+                ));
+            }
+            let fork = runtime
+                .repository
+                .fork_session_from_message(source.id, target_message_id, fork_title(&source.title))
+                .map_err(|error| match error {
+                    HistoryError::MessageNotInSession { .. } => format!(
+                        "message `{target_message_id}` was not found in session `{}`",
+                        source.id
+                    ),
+                    other => format!("failed to fork the session: {other}"),
+                })?;
+            runtime.announce_session(&fork.session);
+            let runner = runtime.runner_for(&fork.session);
+            {
+                let mut state = self.inner.lock().await;
+                if state.retired {
+                    let _ = runtime.repository.delete_session(fork.session.id);
+                    return Err("the TruongCode runtime has been shut down".to_owned());
+                }
+                state.session = Some(fork.session.clone());
+                state.runner = Some(Arc::new(runner));
+                state.mode = fork.session.mode;
+                state.busy = false;
+            }
+            Ok(())
+        }
+        .await;
+        self.end_transition().await;
+        result?;
+        self.snapshot().await
+    }
+
+    /// T36: rewind the active session to the start of the turn that contains
+    /// `message_id`.
+    ///
+    /// Removes the selected message's turn and every later message, and
+    /// restores the workspace to the state at the start of that turn — the
+    /// earliest snapshot (in transcript order of its `message_id`) owned by a
+    /// removed message. Snapshot rows of the removed span are deleted so
+    /// Review and `/undo` only cover what remains; when the removed span has
+    /// no snapshot the workspace is left untouched. The file tracker is cleared
+    /// and the transcript rows are removed in one transaction *after* a
+    /// successful workspace restore, so a restore failure leaves the session
+    /// unchanged.
+    ///
+    /// The target must be the active session (otherwise the shared workspace
+    /// could be restored underneath a different thread). Refused while a turn
+    /// is running or cancelling with `Turn is running. Stop it first, then
+    /// rewind.` — the turn is never cancelled silently. Unknown, foreign and
+    /// malformed ids are clean errors. The title, mode, model and workspace are
+    /// kept; `updated_at` is bumped. Returns the ready snapshot with the
+    /// truncated transcript so the caller can refresh the board, tabs and
+    /// Review.
+    pub async fn rewind_session_to_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<WorkspaceSnapshot, String> {
+        let target_id = parse_session_id(session_id)?;
+        let target_message_id = parse_message_id(message_id)?;
+        self.begin_idle_transition("Turn is running. Stop it first, then rewind.")
+            .await?;
+        let result: Result<(), String> = async {
+            let runtime = self.require_runtime().await?;
+            let active = {
+                let state = self.inner.lock().await;
+                state
+                    .session
+                    .clone()
+                    .ok_or_else(|| "There is no active session to rewind.".to_owned())?
+            };
+            if active.id != target_id {
+                return Err(format!(
+                    "session `{target_id}` is not the active session; open it before rewinding"
+                ));
+            }
+            if active.workspace_path != runtime.workspace_key {
+                return Err(format!(
+                    "session `{}` belongs to a different workspace (`{}`)",
+                    active.id, active.workspace_path
+                ));
+            }
+            let plan = runtime
+                .repository
+                .plan_rewind_to_message(target_id, target_message_id)
+                .map_err(|error| match error {
+                    HistoryError::MessageNotInSession { .. } => format!(
+                        "message `{target_message_id}` was not found in the active session"
+                    ),
+                    other => format!("failed to prepare the rewind: {other}"),
+                })?;
+            if let Some(snapshot) = &plan.restore_snapshot {
+                runtime
+                    .snapshot_manager
+                    .restore(snapshot.id)
+                    .await
+                    .map_err(|error| {
+                        format!(
+                            "Could not restore the workspace snapshot; the transcript was not changed: {error}"
+                        )
+                    })?;
+            }
+            // The workspace may now match an older tree: drop file-freshness
+            // records and any live diagnostics derived from the newer files.
+            runtime.file_tracker.clear();
+            let outcome = runtime.repository.apply_rewind(&plan).map_err(|error| {
+                format!("the workspace was restored, but the transcript could not be rewound: {error}")
+            })?;
+            {
+                let mut state = self.inner.lock().await;
+                if state.retired {
+                    return Err("the TruongCode runtime has been shut down".to_owned());
+                }
+                if state
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == outcome.session.id)
+                {
+                    state.session = Some(outcome.session.clone());
+                }
             }
             Ok(())
         }
@@ -2520,6 +2694,38 @@ impl AppRuntime {
         }
     }
 
+    /// Enter a lifecycle transition without cancelling a running turn.
+    ///
+    /// T36 fork/rewind must never surprise-cancel the turn the user is
+    /// watching. Refuses with `busy_error` while a turn is running (or
+    /// cancelling, which keeps `busy` set until the turn task exits) and
+    /// refuses concurrent lifecycle transitions; otherwise marks the transition
+    /// and joins the already-finished turn task, mirroring
+    /// [`AppRuntime::begin_transition`].
+    async fn begin_idle_transition(&self, busy_error: &str) -> Result<(), String> {
+        let task = {
+            let mut state = self.inner.lock().await;
+            if state.retired {
+                return Err("the TruongCode runtime has been shut down".to_owned());
+            }
+            if state.transitioning {
+                return Err(
+                    "another workspace operation is in progress; try again in a moment".to_owned(),
+                );
+            }
+            if state.busy {
+                return Err(busy_error.to_owned());
+            }
+            state.transitioning = true;
+            state.turn_task.take()
+        };
+        if let Some(task) = task {
+            join_turn_task(task).await;
+        }
+        self.inner.lock().await.busy = false;
+        Ok(())
+    }
+
     /// Enter a lifecycle transition: cancel and join the active turn, and
     /// refuse concurrent lifecycle commands until [`AppRuntime::end_transition`].
     async fn begin_transition(&self) -> Result<(), String> {
@@ -2679,6 +2885,12 @@ fn workspace_sessions(runtime: &Runtime) -> Result<Vec<SessionDto>, String> {
 fn parse_session_id(session_id: &str) -> Result<Uuid, String> {
     Uuid::parse_str(session_id.trim())
         .map_err(|error| format!("invalid session id `{session_id}`: {error}"))
+}
+
+/// Parse a message id argument or return the clean, user-facing error.
+fn parse_message_id(message_id: &str) -> Result<Uuid, String> {
+    Uuid::parse_str(message_id.trim())
+        .map_err(|error| format!("invalid message id `{message_id}`: {error}"))
 }
 
 /// Fork title: `"{source} (fork)"`, truncating the source part so the whole

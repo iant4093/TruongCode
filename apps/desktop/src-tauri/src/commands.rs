@@ -212,6 +212,34 @@ pub async fn fork_session(
     state.inner().fork_session(session_id.as_deref()).await
 }
 
+/// T36: fork the transcript through the end of a selected message's turn into
+/// a new session and open it; resolves with the ready snapshot.
+#[tauri::command]
+pub async fn fork_session_from_message(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+    message_id: String,
+) -> Result<WorkspaceSnapshot, String> {
+    state
+        .inner()
+        .fork_session_from_message(&session_id, &message_id)
+        .await
+}
+
+/// T36: rewind the active session to the start of a selected message's turn
+/// (remove that turn and later messages, restore the matching snapshot).
+#[tauri::command]
+pub async fn rewind_session_to_message(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+    message_id: String,
+) -> Result<WorkspaceSnapshot, String> {
+    state
+        .inner()
+        .rewind_session_to_message(&session_id, &message_id)
+        .await
+}
+
 /// Delete a session in the current workspace; resolves with the refreshed
 /// snapshot (newest remaining thread is active, or the clean new-thread state).
 #[tauri::command]

@@ -4,7 +4,9 @@
 //! * `repository` — SQLite repository (T1.C1)
 //! * `snapshots` — hidden-directory Git snapshot manager (T1.C2)
 //! * `review` — bounded read-only session review (T30)
+//! * `history` — message-boundary fork prefix + rewind planning (T36)
 
+pub mod history;
 pub mod migrations;
 pub mod repository;
 pub mod review;

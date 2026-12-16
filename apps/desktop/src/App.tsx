@@ -43,6 +43,7 @@ import {
   deleteSession,
   exportSessionJson,
   forkSession,
+  forkSessionFromMessage,
   getAppVersion,
   getComposerMenu,
   getHomeOverview,
@@ -64,6 +65,7 @@ import {
   replyPermission,
   removePermissionRule,
   revealInFileManager,
+  rewindSessionToMessage,
   sendPrompt,
   setModel,
   setMcpServerEnabled,
@@ -129,6 +131,7 @@ import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
 import { QuickOpen } from './components/QuickOpen';
 import { QueuedFollowUps } from './components/QueuedFollowUps';
 import { RenameSessionModal } from './components/RenameSessionModal';
+import { RewindConfirmModal } from './components/RewindConfirmModal';
 import { ReviewPanel } from './components/ReviewPanel';
 import { SearchView } from './components/SearchView';
 import { SESSION_MENU_ID, SessionMenu } from './components/SessionMenu';
@@ -147,6 +150,14 @@ import {
 import { WorkspaceModal } from './components/WorkspaceModal';
 import { Badge } from './components/ui';
 import type { NoticeKind } from './lib/ledger';
+import {
+  FORKED_TOAST,
+  FORK_BUSY_MESSAGE,
+  REWIND_BUSY_MESSAGE,
+  REWOUND_TOAST,
+  forkFailureMessage,
+  rewindFailureMessage,
+} from './lib/messageHistory';
 import {
   countDiagnostics,
   currentPermission,
@@ -448,6 +459,12 @@ interface AppState {
   modePending: boolean;
   undoing: boolean;
   resyncing: boolean;
+  /** T36: message fork in flight (the selected message id), null when idle. */
+  forkingMessageId: string | null;
+  /** T36: turn waiting for the rewind confirmation modal (null when closed). */
+  rewindTarget: { sessionId: string; messageId: string } | null;
+  rewinding: boolean;
+  rewindError: string | null;
   toasts: Toast[];
   followLatest: boolean;
   showJump: boolean;
@@ -612,6 +629,10 @@ function initialAppState(): AppState {
     modePending: false,
     undoing: false,
     resyncing: false,
+    forkingMessageId: null,
+    rewindTarget: null,
+    rewinding: false,
+    rewindError: null,
     toasts: [],
     followLatest: true,
     showJump: false,
@@ -786,6 +807,8 @@ export function App() {
     handleWindowFocus,
     handleUpdateProgress,
     handleKeydown,
+    handleForkFromMessage,
+    handleRewindToMessage,
   });
 
   // T32: load installed editors once the runtime is ready. The system-default
@@ -3021,6 +3044,159 @@ export function App() {
     }
   }
 
+  // T36: fork the conversation through the end of the selected message's turn
+  // into a new session (opened as the active session + tab). The backend is
+  // read-only on the source and never cancels a running turn, so a busy turn
+  // is refused up front with the same wording the host uses.
+  async function handleForkFromMessage(messageId: string) {
+    flushPendingDeltas();
+    let cur = ref.current;
+    const sessionId = cur.board.activeSessionId;
+    if (sessionId === null) {
+      pushToast('info', 'Start a conversation before forking.');
+      return;
+    }
+    if (cur.board.busy || cur.board.cancelling) {
+      pushToast('info', FORK_BUSY_MESSAGE);
+      return;
+    }
+    if (
+      cur.phase !== 'ready' ||
+      cur.forkingMessageId !== null ||
+      cur.rewinding ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      cur.workspaceBusy ||
+      cur.renameOpen ||
+      cur.deleteTarget !== null ||
+      cur.rewindTarget !== null ||
+      cur.workspaceOpen ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    update((s) => ({
+      ...s,
+      pendingSessionId: sessionId,
+      forkingMessageId: messageId,
+    }));
+    try {
+      const snapshot = await forkSessionFromMessage(sessionId, messageId);
+      lastResyncAtRef.current = Date.now();
+      lastTurnCountRef.current = 0;
+      lastSessionKeyRef.current = null;
+      const nextDraft = draftForSession(snapshot.session?.id ?? null);
+      update((s) => ({
+        ...s,
+        board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+        draft: nextDraft,
+        historyCursor: null,
+        historyDraft: '',
+        forkingMessageId: null,
+        pendingSessionId: null,
+        view: 'workbench',
+        inspectorOpen: false,
+        followLatest: true,
+        showJump: false,
+        focusSignal: s.focusSignal + 1,
+      }));
+      void refreshProjects(true);
+      void refreshHomeOverview(true);
+      void refreshComposerMenu(true);
+      pushToast('success', FORKED_TOAST);
+    } catch (reason) {
+      update((s) => ({ ...s, forkingMessageId: null, pendingSessionId: null }));
+      pushToast('error', forkFailureMessage(describeError(reason)));
+    }
+  }
+
+  // T36: "Rewind to here…" opens the short destructive confirmation. A turn
+  // that is running/cancelling (or a pending permission/resync) keeps Confirm
+  // disabled with the refusal inline; the host refuses identically and never
+  // cancels the turn.
+  function handleRewindToMessage(messageId: string) {
+    const cur = ref.current;
+    const sessionId = cur.board.activeSessionId;
+    if (sessionId === null) return;
+    if (
+      cur.phase !== 'ready' ||
+      cur.rewinding ||
+      cur.forkingMessageId !== null ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      cur.renameOpen ||
+      cur.deleteTarget !== null ||
+      cur.rewindTarget !== null ||
+      cur.workspaceOpen ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    update((s) => ({
+      ...s,
+      rewindTarget: { sessionId, messageId },
+      rewindError: null,
+    }));
+  }
+
+  function closeRewindModal() {
+    const cur = ref.current;
+    if (cur.rewinding) return;
+    update((s) => ({ ...s, rewindTarget: null, rewindError: null }));
+  }
+
+  async function confirmRewind() {
+    const cur = ref.current;
+    const target = cur.rewindTarget;
+    if (target === null || cur.rewinding) return;
+    if (
+      cur.board.busy ||
+      cur.board.cancelling ||
+      cur.resyncing ||
+      cur.pendingSessionId !== null ||
+      currentPermission(cur.board.permissions) !== null
+    ) {
+      update((s) => ({ ...s, rewindError: REWIND_BUSY_MESSAGE }));
+      return;
+    }
+    flushPendingDeltas();
+    update((s) => ({ ...s, rewinding: true, rewindError: null }));
+    try {
+      const snapshot = await rewindSessionToMessage(target.sessionId, target.messageId);
+      lastResyncAtRef.current = Date.now();
+      lastTurnCountRef.current = 0;
+      lastSessionKeyRef.current = null;
+      // Queued follow-ups were composed for the conversation state that is
+      // being removed; drop them for the rewound session only (drafts stay).
+      const store = queuesRef.current;
+      const cleared = clearQueuedPrompts(store, target.sessionId);
+      if (cleared !== store) commitQueues(cleared);
+      update((s) => {
+        if (s.board.activeSessionId !== target.sessionId) {
+          return { ...s, rewinding: false, rewindTarget: null, rewindError: null };
+        }
+        return {
+          ...s,
+          board: { ...stateFromSnapshot(snapshot, s.board), diagnostics: {} },
+          rewinding: false,
+          rewindTarget: null,
+          rewindError: null,
+          historyCursor: null,
+          historyDraft: '',
+          followLatest: true,
+          showJump: false,
+          focusSignal: s.focusSignal + 1,
+          reviewRefreshKey: s.reviewOpen ? s.reviewRefreshKey + 1 : s.reviewRefreshKey,
+        };
+      });
+      pushToast('success', REWOUND_TOAST);
+    } catch (reason) {
+      const message = rewindFailureMessage(describeError(reason));
+      update((s) => ({ ...s, rewinding: false, rewindError: message }));
+      pushToast('error', message);
+    }
+  }
+
   async function handleOpenDelete(sessionId: string | null) {
     let cur = ref.current;
     if (
@@ -4789,6 +4965,15 @@ export function App() {
     }));
   }, [update]);
 
+  // T36: memoized TurnCards receive stable history-action callbacks; the latest
+  // closures are read through actionsRef (updated on every render).
+  const handleForkHere = useCallback((messageId: string) => {
+    actionsRef.current.handleForkFromMessage(messageId);
+  }, []);
+  const handleRewindHere = useCallback((messageId: string) => {
+    actionsRef.current.handleRewindToMessage(messageId);
+  }, []);
+
   const closeInspector = useCallback(() => {
     update((s) => (s.inspectorOpen ? { ...s, inspectorOpen: false } : s));
   }, [update]);
@@ -5335,8 +5520,8 @@ export function App() {
       }
     }
 
-    // Permission/workspace/rename/delete dialogs own their Escape/Tab handling.
-    if (cur.renameOpen || cur.deleteTarget !== null) return;
+    // Permission/workspace/rename/delete/rewind dialogs own their Escape/Tab handling.
+    if (cur.renameOpen || cur.deleteTarget !== null || cur.rewindTarget !== null) return;
 
     // T28: while focus is inside the terminal panel the terminal owns the
     // keyboard — Ctrl+C/D/R/L, Esc, arrows and plain letters go to the shell.
@@ -5810,6 +5995,15 @@ export function App() {
   // session exists). The strip renders only while non-empty.
   const activeQueue = queueForSession(queues, board.activeSessionId);
   const queueLocked = state.resyncing || state.pendingSessionId !== null;
+  // T36: a rewind is refused while a turn is running or cancelling, while a
+  // permission prompt is pending, during a resync/session switch or fork.
+  const rewindBlockedNow =
+    board.busy ||
+    board.cancelling ||
+    state.resyncing ||
+    state.pendingSessionId !== null ||
+    state.forkingMessageId !== null ||
+    currentPermission(board.permissions) !== null;
   // T31: the target tree stays optimistically hidden from every list while its
   // 8 s Undo window is open (never persisted: a reload shows the thread again).
   const pendingDeletedIds = state.pendingDelete?.hiddenIds ?? NO_SESSION_IDS;
@@ -5861,7 +6055,8 @@ export function App() {
     state.modelPickerOpen ||
     state.quickOpenOpen ||
     state.renameOpen ||
-    state.deleteTarget !== null;
+    state.deleteTarget !== null ||
+    state.rewindTarget !== null;
   const updateBusy = isUpdateInFlight(state.update.phase);
   const breadcrumb = shellBreadcrumb({
     view: state.view,
@@ -6173,6 +6368,8 @@ export function App() {
     handleWindowFocus,
     handleUpdateProgress,
     handleKeydown,
+    handleForkFromMessage,
+    handleRewindToMessage,
   };
 
   // --- Mount / listeners ---------------------------------------------------
@@ -6755,6 +6952,8 @@ export function App() {
                           turn={turn}
                           selectedCallId={turnSelectedCallId(turn, board.selectedToolCallId)}
                           onSelectTool={handleSelectTool}
+                          onForkHere={handleForkHere}
+                          onRewindHere={handleRewindHere}
                         />
                       ))}
                     </div>
@@ -7063,6 +7262,17 @@ export function App() {
           hidden={isSessionHidden(state.sessionUi, sessionMenuSession.id)}
           onClose={(restoreFocus) => closeSessionMenu(restoreFocus)}
           onAction={(action) => handleSessionAction(action)}
+        />
+      )}
+
+      {state.rewindTarget !== null && state.phase === 'ready' && (
+        <RewindConfirmModal
+          key={`${state.rewindTarget.sessionId}:${state.rewindTarget.messageId}`}
+          busy={state.rewinding}
+          blocked={rewindBlockedNow}
+          error={state.rewindError}
+          onCancel={closeRewindModal}
+          onConfirm={() => void confirmRewind()}
         />
       )}
 

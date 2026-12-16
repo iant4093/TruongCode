@@ -177,7 +177,7 @@ impl SqliteRepository {
         read_user_version(&connection)
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
+    pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
         self.connection
             .lock()
             .map_err(|_| StorageError::LockPoisoned)
@@ -541,69 +541,79 @@ impl SqliteRepository {
     /// [`StorageError::Json`] instead of being skipped silently.
     pub fn load_messages(&self, session_id: Uuid) -> Result<Vec<Message>, StorageError> {
         let connection = self.lock()?;
-        // One JOIN instead of one parts query per message (the old N+1 shape
-        // executed 2,001 statements for a 2,000-message session). `LEFT JOIN`
-        // keeps messages without parts as a single row with NULL part columns;
-        // `ORDER BY m.seq, p.seq` yields messages in display order with each
-        // message's parts in stored order. Rows are only buffered lazily by
-        // `query_map`, so the join does not materialise the full transcript
-        // twice.
-        let mut statement = connection.prepare(
-            "SELECT m.id, m.role, m.created_at, p.kind, p.payload_json \
-             FROM messages m LEFT JOIN message_parts p ON p.message_id = m.id \
-             WHERE m.session_id = ?1 ORDER BY m.seq ASC, p.seq ASC",
-        )?;
-        let rows = statement.query_map(params![session_id.to_string()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-            ))
-        })?;
-        let mut messages: Vec<Message> = Vec::new();
-        let mut current: Option<(String, String, i64, Vec<MessagePart>)> = None;
-        for row in rows {
-            let (raw_id, raw_role, created_at, kind, payload_json) = row?;
-            let starts_new_message = current
-                .as_ref()
-                .is_some_and(|(current_id, _, _, _)| *current_id != raw_id);
-            if starts_new_message {
-                if let Some((id, role, created_at, parts)) = current.take() {
-                    messages.push(finish_message(session_id, &id, &role, created_at, parts)?);
-                }
+        load_messages_on(&connection, session_id)
+    }
+}
+
+/// Load every message of `session_id` in display order on an existing
+/// connection (used by [`SqliteRepository::load_messages`] and T36 history
+/// planning/applying, which already hold the lock inside a transaction).
+pub(crate) fn load_messages_on(
+    connection: &Connection,
+    session_id: Uuid,
+) -> Result<Vec<Message>, StorageError> {
+    // One JOIN instead of one parts query per message (the old N+1 shape
+    // executed 2,001 statements for a 2,000-message session). `LEFT JOIN`
+    // keeps messages without parts as a single row with NULL part columns;
+    // `ORDER BY m.seq, p.seq` yields messages in display order with each
+    // message's parts in stored order. Rows are only buffered lazily by
+    // `query_map`, so the join does not materialise the full transcript
+    // twice.
+    let mut statement = connection.prepare(
+        "SELECT m.id, m.role, m.created_at, p.kind, p.payload_json \
+         FROM messages m LEFT JOIN message_parts p ON p.message_id = m.id \
+         WHERE m.session_id = ?1 ORDER BY m.seq ASC, p.seq ASC",
+    )?;
+    let rows = statement.query_map(params![session_id.to_string()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    })?;
+    let mut messages: Vec<Message> = Vec::new();
+    let mut current: Option<(String, String, i64, Vec<MessagePart>)> = None;
+    for row in rows {
+        let (raw_id, raw_role, created_at, kind, payload_json) = row?;
+        let starts_new_message = current
+            .as_ref()
+            .is_some_and(|(current_id, _, _, _)| *current_id != raw_id);
+        if starts_new_message {
+            if let Some((id, role, created_at, parts)) = current.take() {
+                messages.push(finish_message(session_id, &id, &role, created_at, parts)?);
             }
-            if current.is_none() {
-                current = Some((raw_id, raw_role, created_at, Vec::new()));
-            }
-            match (kind, payload_json) {
-                (Some(kind), Some(payload_json)) => {
-                    let part: MessagePart = serde_json::from_str(&payload_json)?;
-                    if part.kind() != kind {
-                        return Err(StorageError::InvalidData {
-                            column: "message_parts.kind",
-                            value: kind,
-                        });
-                    }
-                    if let Some((_, _, _, parts)) = current.as_mut() {
-                        parts.push(part);
-                    }
-                }
-                (None, None) => {}
-                (kind, _) => {
+        }
+        if current.is_none() {
+            current = Some((raw_id, raw_role, created_at, Vec::new()));
+        }
+        match (kind, payload_json) {
+            (Some(kind), Some(payload_json)) => {
+                let part: MessagePart = serde_json::from_str(&payload_json)?;
+                if part.kind() != kind {
                     return Err(StorageError::InvalidData {
                         column: "message_parts.kind",
-                        value: kind.unwrap_or_default(),
+                        value: kind,
                     });
                 }
+                if let Some((_, _, _, parts)) = current.as_mut() {
+                    parts.push(part);
+                }
+            }
+            (None, None) => {}
+            (kind, _) => {
+                return Err(StorageError::InvalidData {
+                    column: "message_parts.kind",
+                    value: kind.unwrap_or_default(),
+                });
             }
         }
-        if let Some((id, role, created_at, parts)) = current {
-            messages.push(finish_message(session_id, &id, &role, created_at, parts)?);
-        }
-        Ok(messages)
     }
+    if let Some((id, role, created_at, parts)) = current {
+        messages.push(finish_message(session_id, &id, &role, created_at, parts)?);
+    }
+    Ok(messages)
 }
 
 /// Finish one message assembled from JOIN rows.
@@ -652,7 +662,7 @@ fn next_message_seq(transaction: &Transaction<'_>, session_id: Uuid) -> Result<i
     Ok(seq)
 }
 
-fn insert_message_row(
+pub(crate) fn insert_message_row(
     transaction: &Transaction<'_>,
     message: &Message,
     seq: i64,
@@ -670,7 +680,7 @@ fn insert_message_row(
     replace_parts(transaction, message.id, &message.parts)
 }
 
-fn replace_parts(
+pub(crate) fn replace_parts(
     transaction: &Transaction<'_>,
     message_id: Uuid,
     parts: &[MessagePart],
@@ -1096,7 +1106,10 @@ fn apply_migrations(connection: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn ensure_session_exists(connection: &Connection, session_id: Uuid) -> Result<(), StorageError> {
+pub(crate) fn ensure_session_exists(
+    connection: &Connection,
+    session_id: Uuid,
+) -> Result<(), StorageError> {
     let exists: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
         params![session_id.to_string()],
@@ -1184,7 +1197,7 @@ impl RawSession {
     }
 }
 
-fn select_session(
+pub(crate) fn select_session(
     connection: &Connection,
     id: Uuid,
 ) -> Result<Option<SessionRecord>, StorageError> {
@@ -1274,6 +1287,24 @@ impl RawSnapshot {
             created_at: self.created_at,
         })
     }
+}
+
+/// Every snapshot row of `session_id`, oldest first (`created_at ASC, rowid ASC`).
+///
+/// T36 rewind planning needs the earliest snapshot of a removed span, ties
+/// broken by insertion order; [`RawSnapshot`] keeps that parsing in one place.
+pub(crate) fn load_snapshots_oldest_first_on(
+    connection: &Connection,
+    session_id: Uuid,
+) -> Result<Vec<SnapshotRecord>, StorageError> {
+    let mut statement = connection.prepare(
+        "SELECT id, session_id, message_id, git_tree_oid, files_json, created_at \
+         FROM snapshots WHERE session_id = ?1 ORDER BY created_at ASC, rowid ASC",
+    )?;
+    let rows = statement
+        .query_map(params![session_id.to_string()], raw_snapshot)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter().map(RawSnapshot::into_record).collect()
 }
 
 #[cfg(test)]
