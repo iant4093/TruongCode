@@ -751,6 +751,101 @@ fn blank_explore_model_is_an_invalid_config_value() {
 }
 
 #[test]
+fn general_subagent_model_parses_merges_per_field_and_project_overrides_global() {
+    let fixture = Fixture::new();
+    // No `[agents.general]`: General follows the selected chat model.
+    let defaulted = fixture.load();
+    assert_eq!(defaulted.config.agents.general, None);
+
+    fixture.write_global(
+        r#"
+default_model = "claude-sonnet-4-5"
+
+[agents.explore]
+model = "claude-haiku-4-5"
+
+[agents.general]
+model = "gpt-4.1"
+temperature = 0.2
+"#,
+    );
+    // Global `[agents.general] model` parses and resolves against the catalog;
+    // it does not disturb the Explore role or `model_id_for_mode`.
+    let global_only = fixture.load();
+    assert_eq!(
+        global_only.config.agents.general.as_deref(),
+        Some("gpt-4.1")
+    );
+    assert_eq!(
+        global_only.config.agents.explore.as_deref(),
+        Some("claude-haiku-4-5")
+    );
+    let resolved = global_only
+        .resolve_model("gpt-4.1")
+        .expect("resolve global general model");
+    assert_eq!(resolved.model.id, "gpt-4.1");
+    assert_eq!(resolved.provider.id, "openai");
+    assert_eq!(
+        global_only.config.model_id_for_mode(AgentMode::Build),
+        Some("claude-sonnet-4-5"),
+        "General is a subagent role, never the main Build mode model"
+    );
+
+    // A project general model overrides the global one per field while a
+    // project explore model keeps working independently.
+    fixture.write_project(
+        r#"
+[agents.build]
+model = "claude-sonnet-4-5"
+
+[agents.general]
+model = "claude-haiku-4-5"
+"#,
+    );
+    let overridden = fixture.load();
+    assert_eq!(
+        overridden.config.agents.general.as_deref(),
+        Some("claude-haiku-4-5")
+    );
+    assert_eq!(
+        overridden.config.agents.explore.as_deref(),
+        Some("claude-haiku-4-5"),
+        "the global explore override is preserved when only general is overridden"
+    );
+    assert_eq!(
+        overridden.config.agents.build.as_deref(),
+        Some("claude-sonnet-4-5")
+    );
+
+    // A project `[agents.general]` table without `model` keeps the global one.
+    fixture.write_project("[agents.general]\ntemperature = 0.1\n");
+    let fallback = fixture.load();
+    assert_eq!(fallback.config.agents.general.as_deref(), Some("gpt-4.1"));
+    assert_eq!(
+        fallback.config.agents.explore.as_deref(),
+        Some("claude-haiku-4-5")
+    );
+}
+
+#[test]
+fn blank_general_model_is_an_invalid_config_value() {
+    let fixture = Fixture::new();
+    fixture.write_global("[agents.general]\nmodel = \"   \"\n");
+    let error = fixture.load_result().expect_err("blank general model");
+    assert!(matches!(error, ConfigError::Invalid { .. }));
+    let message = error.to_string();
+    assert!(message.contains("[agents.general] model"), "{message}");
+    assert!(message.contains("must not be empty"), "{message}");
+    // The blank value is also rejected from the project layer.
+    let project_fixture = Fixture::new();
+    project_fixture.write_project("[agents.general]\nmodel = \"\"\n");
+    let project_error = project_fixture
+        .load_result()
+        .expect_err("blank project general model");
+    assert!(project_error.to_string().contains("[agents.general] model"));
+}
+
+#[test]
 fn sample_permission_maps_evaluate_as_documented_against_permission_engine() {
     let fixture = Fixture::new();
     fixture.write_global(

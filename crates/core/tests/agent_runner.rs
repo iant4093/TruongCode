@@ -859,6 +859,7 @@ fn harness(options: Options) -> Harness {
         title_timeout: DEFAULT_TITLE_TIMEOUT,
         title_model: None,
         subagent: None,
+        general_subagent: None,
     };
     let runner = AgentRunner::new(config);
 

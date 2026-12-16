@@ -927,6 +927,15 @@ export interface SettingsOverview {
    * the runtime falls back to Automatic when the model/provider is unavailable.
    */
   subagent_model: string | null;
+  /**
+   * General subagent model id (T47), read from the global
+   * `[agents.general] model`, or `null` for Automatic (the chat model). The
+   * write-capable General child of the `subagent` tool is the only consumer; a
+   * project `opencode.toml` general model can still override it at runtime and
+   * the runtime falls back to the chat model when the model/provider is
+   * unavailable.
+   */
+  general_model: string | null;
   permissions: PermissionSetting[];
   mcp_servers: McpServerSetting[];
 }
@@ -972,6 +981,17 @@ export function setTitleModel(model: string | null): Promise<SettingsOverview> {
  */
 export function setSubagentModel(model: string | null): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_subagent_model', { model });
+}
+
+/**
+ * Set the write-capable General subagent model (T47): a catalog model id, or
+ * `null` for Automatic (the chat model). Unknown model ids reject cleanly; the
+ * host persists the global `[agents.general] model`, rebuilds the runtime
+ * (busy turns are refused) and resolves with the refreshed overview. The main
+ * chat model, Explore, title generation and compaction are untouched.
+ */
+export function setGeneralModel(model: string | null): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('set_general_model', { model });
 }
 
 /**

@@ -33,8 +33,8 @@ use uuid::Uuid;
 use opencode_core::agent::{
     AgentError, AgentRunner, AgentRunnerConfig, AllowAllPermissionRequester, ImageAttachment,
     MessageStore, NoopFileTracker, NoopSnapshotManager, SessionInfo, SessionSpec, SubagentConfig,
-    TurnOutcome, DEFAULT_EXPLORE_SYSTEM_PROMPT, EXPLORE_AGENT, SUBAGENT_TOOL_NAME,
-    TITLE_FALLBACK_CHARS,
+    TurnOutcome, DEFAULT_EXPLORE_SYSTEM_PROMPT, DEFAULT_GENERAL_SYSTEM_PROMPT, EXPLORE_AGENT,
+    GENERAL_AGENT, SUBAGENT_TOOL_NAME, TITLE_FALLBACK_CHARS,
 };
 use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
 use opencode_core::message::{Message, MessagePart, Role, TokenUsage};
@@ -269,6 +269,19 @@ fn cheap_model() -> ModelSpec {
         supports_caching: false,
         input_cost_per_mtok: 0.5,
         output_cost_per_mtok: 1.5,
+    }
+}
+
+fn general_model() -> ModelSpec {
+    ModelSpec {
+        id: "general-write-model".to_owned(),
+        provider: "general-mock".to_owned(),
+        context_window: 16_000,
+        max_output: 2048,
+        supports_thinking: false,
+        supports_caching: false,
+        input_cost_per_mtok: 1.0,
+        output_cost_per_mtok: 4.0,
     }
 }
 
@@ -617,6 +630,98 @@ impl Tool for WriteToolRef {
     }
 }
 
+/// Real file-writing test tool (T47): enforces writable mode, asks the shared
+/// permission requester for `Edit` on the resolved path and writes the file
+/// into the workspace.
+struct FileWriteTool {
+    records: Arc<Mutex<Vec<FileWriteRecord>>>,
+}
+
+#[derive(Debug, Clone)]
+struct FileWriteRecord {
+    session_id: Uuid,
+    agent_mode: AgentMode,
+    path: PathBuf,
+}
+
+impl FileWriteTool {
+    fn new() -> Self {
+        Self {
+            records: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn tool(&self) -> Arc<dyn Tool> {
+        Arc::new(FileWriteToolRef {
+            records: Arc::clone(&self.records),
+        })
+    }
+
+    fn records(&self) -> Vec<FileWriteRecord> {
+        self.records.lock().expect("records lock").clone()
+    }
+}
+
+struct FileWriteToolRef {
+    records: Arc<Mutex<Vec<FileWriteRecord>>>,
+}
+
+#[async_trait]
+impl Tool for FileWriteToolRef {
+    fn name(&self) -> &str {
+        "write"
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            "write",
+            "write a file in the workspace",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"}
+                },
+                "required": ["path", "content"]
+            }),
+        )
+    }
+
+    fn permission_action(&self) -> Option<PermissionAction> {
+        Some(PermissionAction::Edit)
+    }
+
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::InvalidArguments("missing `path`".to_owned()))?;
+        let content = args
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::InvalidArguments("missing `content`".to_owned()))?;
+        ctx.ensure_writable()?;
+        let resolved = ctx.resolve_path(path);
+        ctx.check_permission(PermissionAction::Edit, resolved.display().to_string())
+            .await?;
+        std::fs::write(&resolved, content)
+            .map_err(|error| ToolError::Other(format!("write failed: {error}")))?;
+        self.records
+            .lock()
+            .expect("records lock")
+            .push(FileWriteRecord {
+                session_id: ctx.session_id,
+                agent_mode: ctx.agent_mode,
+                path: resolved,
+            });
+        Ok(ToolOutput::text(format!("wrote {}", path)))
+    }
+}
+
 /// Read-only tool that switches the runner's live mode from inside a step.
 struct SwitchModeTool {
     name: &'static str,
@@ -804,6 +909,7 @@ struct Options {
     store: Option<Arc<TestStore>>,
     session_id: Option<Uuid>,
     subagent: Option<SubagentConfig>,
+    general_subagent: Option<SubagentConfig>,
     title_model: Option<(Arc<dyn Provider>, ModelSpec)>,
     compaction_threshold: Option<f64>,
     title_timeout: Option<Duration>,
@@ -822,6 +928,7 @@ impl Options {
             store: None,
             session_id: None,
             subagent: None,
+            general_subagent: None,
             title_model: None,
             compaction_threshold: None,
             title_timeout: None,
@@ -865,6 +972,11 @@ impl Options {
 
     fn with_subagent(mut self, subagent: SubagentConfig) -> Self {
         self.subagent = Some(subagent);
+        self
+    }
+
+    fn with_general_subagent(mut self, general_subagent: SubagentConfig) -> Self {
+        self.general_subagent = Some(general_subagent);
         self
     }
 
@@ -974,6 +1086,7 @@ fn harness(options: Options) -> Harness {
         store,
         session_id,
         subagent,
+        general_subagent,
         title_model,
         compaction_threshold,
         title_timeout,
@@ -1012,6 +1125,9 @@ fn harness(options: Options) -> Harness {
     .with_tool_output_dir(Some(output_dir));
     if let Some(subagent) = subagent {
         builder = builder.with_subagent(subagent);
+    }
+    if let Some(general_subagent) = general_subagent {
+        builder = builder.with_general_subagent(general_subagent);
     }
     if let Some((provider, model)) = title_model {
         builder = builder.with_title_model(provider, model);
@@ -1726,6 +1842,25 @@ async fn subagent_tool_validates_arguments_and_guards_recursion() {
         Arc::new(AllowAllPermissionRequester),
     );
 
+    // The schema advertises both roles, with Explore as the default when the
+    // optional `agent` argument is omitted.
+    let definition = subagent.definition();
+    assert_eq!(
+        definition.parameters["properties"]["agent"]["enum"],
+        json!([EXPLORE_AGENT, GENERAL_AGENT])
+    );
+    assert!(
+        definition.description.contains("write-capable"),
+        "description must explain the General role: {}",
+        definition.description
+    );
+    assert!(
+        definition.description.contains("read-only"),
+        "description must explain the Explore role: {}",
+        definition.description
+    );
+    assert!(subagent.is_read_only());
+
     // Missing `prompt`.
     match subagent.execute(json!({}), &ctx).await {
         Err(ToolError::InvalidArguments(message)) => {
@@ -1815,11 +1950,11 @@ async fn subagent_permission_denial_never_creates_a_child_session() {
     assert_eq!(outcome.reason, TurnStopReason::Completed);
     assert_eq!(outcome.final_text.as_deref(), Some("parent continued"));
 
-    // Permission was requested for the subagent action on the prompt.
+    // Permission was requested for the subagent action on `"<agent>: <prompt>"`.
     let requests = requester.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].action, PermissionAction::Subagent);
-    assert_eq!(requests[0].target, "do not run this");
+    assert_eq!(requests[0].target, "explore: do not run this");
     assert_eq!(requests[0].session_id, h.session_id);
 
     // Denied: no child session, no child runner, no cheap provider call.
@@ -2035,6 +2170,459 @@ async fn explore_child_never_advertises_or_runs_subagent() {
     let parent_results = collect_tool_results(&h.messages(h.session_id));
     let subagent_result = find_tool_result(&parent_results, SUBAGENT_TOOL_NAME);
     assert_eq!(subagent_result.output, "child recovered and finished");
+}
+
+// ===========================================================================
+// 2b. Built-in `subagent` tool — General (T47)
+// ===========================================================================
+
+#[tokio::test]
+async fn subagent_tool_runs_general_child_that_writes_a_real_file_and_returns_only_its_summary() {
+    let probe = ProbeTool::new("probe");
+    let write = FileWriteTool::new();
+    let cheap = Arc::new(ScriptedProvider::new(vec![Script::ok(vec![
+        text("explore must not run"),
+        done(),
+    ])]));
+    let general = Arc::new(ScriptedProvider::new(vec![
+        // Child step 1: perform a real file edit through the full toolset.
+        Script::ok(vec![
+            text("Working. "),
+            call_start("child-write", "write"),
+            call_args(
+                "child-write",
+                r#"{"path":"general-output.txt","content":"written by the general child\n"}"#,
+            ),
+            done(),
+        ]),
+        // Child step 2: concise final summary.
+        Script::ok(vec![text("general final summary"), done()]),
+    ]));
+    let general_spec = general_model();
+    let prompt = "create the general output file";
+    let requester = Arc::new(RecordingRequester::new(PermissionDecision::Allow));
+
+    let mut h = harness(
+        Options::new(vec![
+            // Parent step 1: call the subagent tool with `agent: "general"`.
+            Script::ok(vec![
+                call_start("parent-general", "subagent"),
+                call_args(
+                    "parent-general",
+                    r#"{"prompt":"create the general output file","agent":"general"}"#,
+                ),
+                done(),
+            ]),
+            // Parent step 2: final answer.
+            Script::ok(vec![text("parent done"), done()]),
+        ])
+        .with_tools(vec![probe.tool(), write.tool()])
+        .with_subagent(SubagentConfig::new(
+            Arc::clone(&cheap) as Arc<dyn Provider>,
+            cheap_model(),
+        ))
+        .with_general_subagent(SubagentConfig::new(
+            Arc::clone(&general) as Arc<dyn Provider>,
+            general_spec.clone(),
+        ))
+        .with_permission_requester(Arc::clone(&requester) as Arc<dyn PermissionRequester>),
+    );
+    assert!(
+        h.runner.config().general_subagent.is_some(),
+        "the runner holds the general subagent wiring"
+    );
+    assert_eq!(
+        h.runner
+            .config()
+            .tools
+            .iter()
+            .filter(|tool| tool.name() == SUBAGENT_TOOL_NAME)
+            .count(),
+        1,
+        "both wirings register exactly one built-in subagent tool"
+    );
+
+    let outcome = h.run("please delegate").await.expect("parent turn");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.final_text.as_deref(), Some("parent done"));
+    assert_eq!(
+        tool_names(&h.requests()[0]),
+        vec!["probe", "write", "subagent"],
+        "parent advertises its tools plus the built-in subagent tool"
+    );
+
+    // A real child session was created: parent link, Build mode, general model,
+    // same workspace and a first-prompt task label.
+    let created = h.store.created_sessions();
+    assert_eq!(created.len(), 1, "exactly one general child session");
+    let child = &created[0];
+    assert_eq!(child.parent_id, Some(h.session_id));
+    assert_eq!(child.mode, AgentMode::Build, "General is write-capable");
+    assert_eq!(child.model_id, general_spec.id);
+    assert_eq!(child.workspace_path, normalize_path(&h.workspace));
+    assert_eq!(child.title, "create the general output file");
+
+    let created_events = session_created(h.events());
+    assert_eq!(created_events.len(), 1);
+    let created_event = &created_events[0];
+    assert_eq!(created_event.session_id, child.id);
+    assert_eq!(created_event.parent_id, Some(h.session_id));
+    assert_eq!(created_event.mode, AgentMode::Build);
+    assert_eq!(created_event.model_id, general_spec.id);
+    assert_eq!(created_event.title, "create the general output file");
+    assert_eq!(created_event.workspace_path, normalize_path(&h.workspace));
+    assert_eq!(created_event.created_at, child.created_at);
+
+    // The general provider ran the child: general model, full non-subagent
+    // toolset (mutating `write` included, `subagent` excluded), concise general
+    // prompt and a fresh child history.
+    let general_requests = general.requests();
+    assert_eq!(general_requests.len(), 2, "child ran two steps");
+    for request in &general_requests {
+        assert_eq!(request.model_id, general_spec.id);
+        assert_eq!(tool_names(request), vec!["probe", "write"]);
+        assert!(!request.tools.iter().any(|tool| tool.name == "subagent"));
+        assert_eq!(request.system_prompt, DEFAULT_GENERAL_SYSTEM_PROMPT);
+    }
+    assert_eq!(general_requests[0].messages.len(), 1);
+    assert!(general_requests[0]
+        .messages
+        .iter()
+        .any(|message| message.role == Role::User && text_of(message) == prompt));
+    assert!(
+        cheap.requests().is_empty(),
+        "the Explore/compaction provider never runs for a general call"
+    );
+    assert_eq!(
+        h.requests().len(),
+        2,
+        "the main provider only ran the parent"
+    );
+    assert!(h
+        .requests()
+        .iter()
+        .all(|request| request.model_id == default_model().id));
+    assert_eq!(h.requests()[0].system_prompt, "You are a test agent.");
+
+    // The child's write tool really modified the workspace file, saw Build mode
+    // and the child session id, and asked the shared permission requester.
+    assert_eq!(
+        std::fs::read_to_string(h.workspace.join("general-output.txt"))
+            .expect("general child wrote the file"),
+        "written by the general child\n"
+    );
+    let writes = write.records();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].session_id, child.id);
+    assert_eq!(writes[0].agent_mode, AgentMode::Build);
+    assert_eq!(writes[0].path, h.workspace.join("general-output.txt"));
+
+    // Permission prompts reach the parent's requester: the generic subagent
+    // action with `"general: <prompt>"` on the parent session, then the child's
+    // own Edit request on the child session.
+    let permission_requests = requester.requests();
+    assert_eq!(
+        permission_requests.len(),
+        2,
+        "subagent + child edit prompts"
+    );
+    assert_eq!(permission_requests[0].action, PermissionAction::Subagent);
+    assert_eq!(
+        permission_requests[0].target,
+        format!("general: {prompt}"),
+        "the permission target identifies the agent and its purpose"
+    );
+    assert_eq!(permission_requests[0].session_id, h.session_id);
+    assert_eq!(permission_requests[1].action, PermissionAction::Edit);
+    assert_eq!(permission_requests[1].session_id, child.id);
+    assert!(permission_requests[1]
+        .target
+        .ends_with("general-output.txt"));
+
+    // The parent tool result contains ONLY the child's final summary text.
+    let parent_results = collect_tool_results(&h.messages(h.session_id));
+    let subagent_result = find_tool_result(&parent_results, SUBAGENT_TOOL_NAME);
+    assert!(
+        !subagent_result.is_error,
+        "unexpected: {}",
+        subagent_result.output
+    );
+    assert_eq!(subagent_result.output, "general final summary");
+    assert!(!subagent_result.output.contains("Working."));
+    assert!(!subagent_result.output.contains("Working"));
+    // Parent history has no child transcript; child history is intact.
+    let parent_messages = h.messages(h.session_id);
+    assert_eq!(parent_messages.len(), 4);
+    assert!(!parent_messages
+        .iter()
+        .any(|message| message.session_id == child.id));
+    assert_eq!(h.messages(child.id).len(), 4);
+    // Child events carry the child session id and general model id.
+    let child_steps = step_finished_for(h.events(), child.id);
+    assert_eq!(child_steps.len(), 2);
+    assert_eq!(child_steps[0].1, general_spec.id);
+    assert_eq!(step_finished_for(h.events(), h.session_id).len(), 2);
+    let write_started = h.events().iter().any(|event| {
+        matches!(
+            event,
+            AgentEvent::ToolCallStarted { session_id, name, .. }
+                if *session_id == child.id && name == "write"
+        )
+    });
+    assert!(
+        write_started,
+        "the child write tool event carries the child session id"
+    );
+}
+
+#[tokio::test]
+async fn subagent_general_is_refused_from_plan_while_explore_stays_allowed() {
+    let probe = ProbeTool::new("probe");
+    let write = FileWriteTool::new();
+    let cheap = Arc::new(ScriptedProvider::new(vec![Script::ok(vec![
+        text("explore child summary"),
+        done(),
+    ])]));
+    let general = Arc::new(ScriptedProvider::new(Vec::new()));
+    let requester = Arc::new(RecordingRequester::new(PermissionDecision::Allow));
+
+    let mut h = harness(
+        Options::new(vec![
+            // Plan step 1: ask for a write-capable General child.
+            Script::ok(vec![
+                call_start("plan-general", "subagent"),
+                call_args(
+                    "plan-general",
+                    r#"{"prompt":"edit a file for me","agent":"general"}"#,
+                ),
+                done(),
+            ]),
+            Script::ok(vec![text("plan continued after refusal"), done()]),
+            // Plan step 2: the read-only Explore child stays available.
+            Script::ok(vec![
+                call_start("plan-explore", "subagent"),
+                call_args(
+                    "plan-explore",
+                    r#"{"prompt":"read the codebase","agent":"explore"}"#,
+                ),
+                done(),
+            ]),
+            Script::ok(vec![text("plan continued after explore"), done()]),
+        ])
+        .with_mode(AgentMode::Plan)
+        .with_tools(vec![probe.tool(), write.tool()])
+        .with_subagent(SubagentConfig::new(
+            Arc::clone(&cheap) as Arc<dyn Provider>,
+            cheap_model(),
+        ))
+        .with_general_subagent(SubagentConfig::new(
+            Arc::clone(&general) as Arc<dyn Provider>,
+            general_model(),
+        ))
+        .with_permission_requester(Arc::clone(&requester) as Arc<dyn PermissionRequester>),
+    );
+
+    let outcome = h.run("try a general child from plan").await.expect("turn");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(
+        tool_names(&h.requests()[0]),
+        vec!["probe", "subagent"],
+        "Plan keeps the read-only subagent tool advertised for Explore"
+    );
+    let results = collect_tool_results(&h.messages(h.session_id));
+    let refused = find_tool_result(&results, SUBAGENT_TOOL_NAME);
+    assert!(refused.is_error);
+    assert!(
+        refused.output.contains("write-capable") && refused.output.contains("plan mode"),
+        "unexpected refusal: {}",
+        refused.output
+    );
+    // Refused before any permission prompt, child session or provider call.
+    assert!(
+        requester.requests().is_empty(),
+        "a refused General call must not prompt for permission: {:?}",
+        requester.requests()
+    );
+    assert!(h.store.created_sessions().is_empty());
+    assert!(general.requests().is_empty());
+    assert!(cheap.requests().is_empty());
+
+    // Explore from the same Plan parent is still allowed.
+    let outcome = h.run("try an explore child from plan").await.expect("turn");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(
+        outcome.final_text.as_deref(),
+        Some("plan continued after explore")
+    );
+    let created = h.store.created_sessions();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].mode, AgentMode::Explore);
+    assert_eq!(created[0].parent_id, Some(h.session_id));
+    let requests = requester.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].action, PermissionAction::Subagent);
+    assert_eq!(requests[0].target, "explore: read the codebase");
+    assert_eq!(cheap.requests().len(), 1);
+    assert!(general.requests().is_empty());
+    let parent_results = collect_tool_results(&h.messages(h.session_id));
+    let explore_result = parent_results
+        .iter()
+        .rev()
+        .find(|result| result.name == SUBAGENT_TOOL_NAME)
+        .expect("explore subagent result");
+    assert_eq!(explore_result.output, "explore child summary");
+    assert!(!explore_result.is_error);
+}
+
+#[tokio::test]
+async fn general_child_cannot_recurse_into_subagent() {
+    let probe = ProbeTool::new("probe");
+    let cheap = Arc::new(ScriptedProvider::new(Vec::new()));
+    let general = Arc::new(ScriptedProvider::new(vec![
+        // Child step 1: attempt a recursive subagent call.
+        Script::ok(vec![
+            call_start("grand", "subagent"),
+            call_args(
+                "grand",
+                r#"{"prompt":"spawn a grandchild","agent":"explore"}"#,
+            ),
+            done(),
+        ]),
+        // Child step 2: recover and finish.
+        Script::ok(vec![text("general recovered and finished"), done()]),
+    ]));
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("sub", "subagent"),
+                call_args("sub", r#"{"prompt":"delegate the work","agent":"general"}"#),
+                done(),
+            ]),
+            Script::ok(vec![text("parent done"), done()]),
+        ])
+        .with_tools(vec![probe.tool()])
+        .with_subagent(SubagentConfig::new(
+            Arc::clone(&cheap) as Arc<dyn Provider>,
+            cheap_model(),
+        ))
+        .with_general_subagent(SubagentConfig::new(
+            Arc::clone(&general) as Arc<dyn Provider>,
+            general_model(),
+        )),
+    );
+
+    let outcome = h.run("start").await.expect("turn completes");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+
+    // The general child advertised the parent's probe but never `subagent`.
+    let general_requests = general.requests();
+    assert_eq!(general_requests.len(), 2);
+    for request in &general_requests {
+        assert_eq!(tool_names(request), vec!["probe"]);
+        assert!(!request.tools.iter().any(|tool| tool.name == "subagent"));
+    }
+
+    // Only the first-level child exists; the recursive call created no
+    // grandchild and never reached the Explore/compaction provider.
+    let created = h.store.created_sessions();
+    assert_eq!(created.len(), 1, "no grandchild session may be created");
+    let child_id = created[0].id;
+    assert_eq!(created[0].mode, AgentMode::Build);
+    let child_results = collect_tool_results(&h.messages(child_id));
+    let rejected = find_tool_result(&child_results, "subagent");
+    assert!(rejected.is_error);
+    assert!(
+        rejected.output.contains("Unknown tool: subagent"),
+        "unexpected: {}",
+        rejected.output
+    );
+    assert!(cheap.requests().is_empty());
+
+    // The child recovered and its summary reached the parent.
+    let parent_results = collect_tool_results(&h.messages(h.session_id));
+    let subagent_result = find_tool_result(&parent_results, SUBAGENT_TOOL_NAME);
+    assert!(
+        !subagent_result.is_error,
+        "unexpected: {}",
+        subagent_result.output
+    );
+    assert_eq!(subagent_result.output, "general recovered and finished");
+}
+
+#[tokio::test]
+async fn parent_cancellation_propagates_to_the_general_child() {
+    let cheap = Arc::new(ScriptedProvider::new(Vec::new()));
+    let general = Arc::new(GatedStallProvider::new());
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![
+            call_start("sub", "subagent"),
+            call_args(
+                "sub",
+                r#"{"prompt":"long running write task","agent":"general"}"#,
+            ),
+            done(),
+        ])])
+        .with_subagent(SubagentConfig::new(
+            Arc::clone(&cheap) as Arc<dyn Provider>,
+            cheap_model(),
+        ))
+        .with_general_subagent(SubagentConfig::new(
+            Arc::clone(&general) as Arc<dyn Provider>,
+            general_model(),
+        )),
+    );
+
+    let runner = h.runner.clone();
+    let task = tokio::spawn(async move { runner.run_turn("go").await });
+
+    tokio::time::timeout(Duration::from_secs(5), general.started.notified())
+        .await
+        .expect("general child provider stream started");
+    h.cancel.cancel();
+    let outcome = task
+        .await
+        .expect("join parent task")
+        .expect("parent turn result");
+    assert_eq!(outcome.reason, TurnStopReason::Cancelled);
+
+    let created = h.store.created_sessions();
+    assert_eq!(created.len(), 1);
+    let child_id = created[0].id;
+    assert_eq!(created[0].parent_id, Some(h.session_id));
+    assert_eq!(created[0].mode, AgentMode::Build);
+    assert_eq!(created[0].model_id, general_model().id);
+
+    // The child inherited the parent's cancellation token and finished its turn
+    // as Cancelled with its own session id.
+    h.wait_for(|event| {
+        matches!(
+            event,
+            AgentEvent::TurnFinished { session_id, reason: TurnStopReason::Cancelled, .. }
+                if *session_id == child_id
+        )
+    })
+    .await;
+    h.drain_events();
+    assert!(
+        h.events().iter().any(|event| matches!(
+            event,
+            AgentEvent::ToolCallCompleted { name, is_error: true, output, .. }
+                if name == SUBAGENT_TOOL_NAME && output == "Cancelled by user"
+        )),
+        "the parent subagent call completes with a synthetic cancelled result"
+    );
+    assert_eq!(
+        turn_finished_for(h.events(), h.session_id),
+        vec![(1, TurnStopReason::Cancelled)]
+    );
+    let parent_results = collect_tool_results(&h.messages(h.session_id));
+    let cancelled = find_tool_result(&parent_results, SUBAGENT_TOOL_NAME);
+    assert!(cancelled.is_error);
+    assert_eq!(cancelled.output, "Cancelled by user");
+    // The general child ran on its own provider only; the Explore/compaction
+    // provider was never touched.
+    assert_eq!(general.requests().len(), 1);
+    assert!(cheap.requests().is_empty());
 }
 
 // ===========================================================================

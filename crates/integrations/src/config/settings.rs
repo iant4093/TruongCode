@@ -12,11 +12,13 @@
 //!   global `[agents.explore] model` (and a project agent without `model` keeps
 //!   the global one). `[agents.explore] model` is the Explore subagent /
 //!   compaction / Automatic-title model; the desktop Settings → Models
-//!   **Subagent model** selector (T41) writes the global `[agents.explore]
-//!   model` here while a project value still wins at runtime. At startup the
-//!   runtime resolves it against the catalog; an unknown/unavailable model
-//!   warns and falls back to the selected chat model instead of blocking
-//!   startup;
+//!   **Explore subagent model** selector (T41) writes the global
+//!   `[agents.explore] model` here while a project value still wins at runtime.
+//!   `[agents.general] model` is the write-capable General subagent model
+//!   (T47; Settings → Models **General subagent model**); it has no
+//!   mode/compaction/titling side effects. At startup the runtime resolves both
+//!   against the catalog; an unknown/unavailable model warns and falls back to
+//!   the selected chat model instead of blocking startup;
 //! * `[mcp.servers.<name>]` are loaded from the **global** config only. Project
 //!   (`opencode.toml`) MCP entries are ignored entirely: an untrusted workspace
 //!   must never be able to spawn or override an MCP server (or any other
@@ -76,10 +78,13 @@ use super::fs_util::read_optional_text;
 use super::model::{resolve_model, ResolvedModel};
 use super::paths::ConfigPaths;
 
-/// Per-agent model overrides for the three built-in modes.
+/// Per-agent model overrides for the built-in modes and subagent roles.
 ///
 /// A mode without an explicit entry falls back to [`Config::default_model`]
-/// when resolving a model (see [`Config::model_id_for_mode`]).
+/// when resolving a model (see [`Config::model_id_for_mode`]). `explore` and
+/// `general` are subagent-role overrides: the runtime resolves each directly
+/// against the catalog (missing = Automatic = the selected chat model) and an
+/// unavailable model/provider/key warns and falls back to the chat model.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentModels {
     /// Model id for `build` mode (`[agents.build] model = "..."`).
@@ -87,11 +92,19 @@ pub struct AgentModels {
     /// Model id for `plan` mode (`[agents.plan] model = "..."`).
     pub plan: Option<String>,
     /// Model id for `explore` mode (`[agents.explore] model = "..."`), the cheap
-    /// subagent/compaction/titling model (T41 Settings → Models → Subagent
-    /// model; missing = Automatic = the selected chat model). The runtime
-    /// resolves it against the catalog and falls back to the selected chat
-    /// model when it or its provider/key is unavailable.
+    /// subagent/compaction/titling model (T41 Settings → Models → Explore
+    /// subagent model; missing = Automatic = the selected chat model). The
+    /// runtime resolves it against the catalog and falls back to the selected
+    /// chat model when it or its provider/key is unavailable.
     pub explore: Option<String>,
+    /// Model id for the write-capable General subagent (`[agents.general]
+    /// model = "..."`, T47 Settings → Models → General subagent model; missing =
+    /// Automatic = the selected chat model). Only the `subagent` tool's
+    /// `agent: "general"` child uses it; the runtime resolves it against the
+    /// catalog and falls back to the chat model when it or its provider/key is
+    /// unavailable. Never affects `build`/`plan`/`explore`, compaction or
+    /// titling.
+    pub general: Option<String>,
 }
 
 impl AgentModels {
@@ -133,7 +146,7 @@ pub struct Config {
     /// resolves it against the catalog and falls back to Automatic when the
     /// model or its provider/auth is unavailable.
     pub title_model: Option<String>,
-    /// Per-agent model overrides for `build`, `plan` and `explore`.
+    /// Per-agent model overrides for `build`, `plan`, `explore` and `general`.
     pub agents: AgentModels,
     /// Ordered permission rules: every global rule first, then every project
     /// rule. Within one action, less-specific globs precede more-specific ones
@@ -337,6 +350,12 @@ fn parse_layer(
                 agents.explore = agent
                     .model
                     .map(|value| validate_model_id(value, "[agents.explore] model", path))
+                    .transpose()?;
+            }
+            "general" => {
+                agents.general = agent
+                    .model
+                    .map(|value| validate_model_id(value, "[agents.general] model", path))
                     .transpose()?;
             }
             // Unknown agent names are ignored for forward compatibility.
@@ -543,6 +562,7 @@ fn merge_layers(
         build: project.agents.build.or(global.agents.build),
         plan: project.agents.plan.or(global.agents.plan),
         explore: project.agents.explore.or(global.agents.explore),
+        general: project.agents.general.or(global.agents.general),
     };
 
     // Project permission rules are narrowing-only: `Allow` from an untrusted

@@ -212,7 +212,8 @@ export const PERMISSION_ACTION_META: readonly PermissionActionMeta[] = [
   {
     action: 'subagent',
     label: 'Subagents',
-    description: 'Spawn read-only Explore subagents for research.',
+    description:
+      'Spawn read-only Explore subagents for research or write-capable General subagents for multi-step tasks.',
   },
   {
     action: 'mcp',
@@ -320,18 +321,26 @@ export function titleModelLabel(models: readonly ModelDto[], modelId: string | n
   return modelChoiceLabel(models, modelId);
 }
 
-/** Friendly label for the configured subagent (Explore) model (`null` = Automatic). */
+/** Friendly label for the configured Explore subagent model (`null` = Automatic). */
 export function subagentModelLabel(models: readonly ModelDto[], modelId: string | null): string {
+  return modelChoiceLabel(models, modelId);
+}
+
+/** Friendly label for the configured General subagent model (`null` = Automatic, T47). */
+export function generalModelLabel(models: readonly ModelDto[], modelId: string | null): string {
   return modelChoiceLabel(models, modelId);
 }
 
 /** Largest accepted subagent model id length; mirrors the Rust host. */
 export const SUBAGENT_MODEL_MAX_CHARS = 200;
 
+/** Largest accepted General subagent model id length; mirrors the Rust host. */
+export const GENERAL_MODEL_MAX_CHARS = 200;
+
 /**
- * Client-side validation for a subagent model id: trimmed, non-empty, bounded
- * and free of control characters. The host additionally resolves the id
- * against the live catalog and surfaces its error inline.
+ * Client-side validation for an Explore subagent model id: trimmed, non-empty,
+ * bounded and free of control characters. The host additionally resolves the
+ * id against the live catalog and surfaces its error inline.
  */
 export function validateSubagentModel(raw: string): string | null {
   const model = raw.trim();
@@ -343,6 +352,25 @@ export function validateSubagentModel(raw: string): string | null {
   }
   if (/[\u0000-\u001f\u007f]/.test(model)) {
     return 'Subagent model ids cannot contain control characters or line breaks.';
+  }
+  return null;
+}
+
+/**
+ * Client-side validation for a General subagent model id (T47): trimmed,
+ * non-empty, bounded and free of control characters. The host additionally
+ * resolves the id against the live catalog and surfaces its error inline.
+ */
+export function validateGeneralModel(raw: string): string | null {
+  const model = raw.trim();
+  if (model.length === 0) {
+    return 'Choose a general subagent model, or Automatic to follow the chat model.';
+  }
+  if ([...model].length > GENERAL_MODEL_MAX_CHARS) {
+    return `General subagent model ids must be ${GENERAL_MODEL_MAX_CHARS} characters or fewer.`;
+  }
+  if (/[\u0000-\u001f\u007f]/.test(model)) {
+    return 'General subagent model ids cannot contain control characters or line breaks.';
   }
   return null;
 }
