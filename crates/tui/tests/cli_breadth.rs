@@ -2510,7 +2510,7 @@ async fn mcp_list_reports_connected_disabled_and_failed_servers_without_secrets(
     assert!(!raw.contains("DEMO_SECRET_TOKEN"), "env key leaked: {raw}");
     assert!(!raw.contains("project"), "project MCP server leaked: {raw}");
 
-    // Human output: table + errors section + honest OAuth note.
+    // Human output: table + errors section + OAuth sign-in/out hint.
     let human = env.run(&["mcp", "list"], &[]).await;
     assert_success(&human, "mcp list human");
     let out = stdout_of(&human);
@@ -2531,7 +2531,8 @@ async fn mcp_list_reports_connected_disabled_and_failed_servers_without_secrets(
         "disabled",
         "failed",
         "Errors:",
-        "desktop-only",
+        "mcp auth",
+        "mcp logout",
     ] {
         assert!(
             out.contains(needle),

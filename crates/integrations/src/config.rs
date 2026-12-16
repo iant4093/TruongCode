@@ -207,8 +207,8 @@ pub use agents::{
     RESERVED_MANAGER_AGENT_NAMES, RESERVED_PRIMARY_AGENT_NAMES,
 };
 pub use auth::{
-    load_auth_file, resolve_api_key, resolve_api_key_with_env, save_api_key, AuthFile,
-    AuthProvider, AuthStore, KEYCHAIN_SERVICE,
+    load_auth_file, provider_key_env_aliases, resolve_api_key, resolve_api_key_with_env,
+    save_api_key, AuthFile, AuthProvider, AuthStore, KEYCHAIN_SERVICE,
 };
 pub use commands::{
     delete_custom_command, load_commands, load_custom_commands, save_custom_command,

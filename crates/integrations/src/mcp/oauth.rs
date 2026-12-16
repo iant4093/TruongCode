@@ -31,18 +31,20 @@
 //!   instead of failing fatally. A server with no stored token is probed
 //!   unauthenticated; a `401` becomes [`super::McpError::AuthRequired`], which
 //!   the manager reports as a skipped server plus a `needs_auth` status.
-//! * **Interactive flow** — [`McpOAuthFlow`] is desktop-only (the CLI/TUI never
-//!   opens a browser). It binds the loopback listener, runs discovery and
-//!   client registration, validates the authorization URL, opens the system
-//!   browser through an injectable opener, waits up to five minutes for the
-//!   callback, validates `state`, exchanges the code (the `code_verifier`
-//!   never leaves this process) and returns the tokens to store. The callback
-//!   page never contains a token; the code is not echoed.
+//! * **Interactive flow** — [`McpOAuthFlow`] is shared by the desktop sign-in
+//!   (T67) and the CLI `opencode-rs mcp auth <server>` command (T93); the TUI
+//!   does not open a browser. It binds the loopback listener, runs discovery
+//!   and client registration, validates the authorization URL, opens the
+//!   system browser through an injectable opener (the CLI's `--no-browser`
+//!   prints the URL instead), waits up to five minutes for the callback,
+//!   validates `state`, exchanges the code (the `code_verifier` never leaves
+//!   this process) and returns the tokens to store. The callback page never
+//!   contains a token; the code is not echoed.
 //!
 //! # Honest limits
 //!
-//! Desktop sign-in only (no device-code flow, no CLI login); no dynamic scope
-//! UI (set `scope` in config); the loopback redirect must be
+//! No device-code flow (browser/loopback or `--no-browser` URL copy only); no
+//! dynamic scope UI (set `scope` in config); the loopback redirect must be
 //! `http://127.0.0.1:<port>/…` / `localhost`; no RFC 8707 resource-indicator
 //! variant other than the MCP server URL; token refresh is serialized inside
 //! one process (the atomic file write keeps concurrent processes from
@@ -2747,13 +2749,15 @@ pub fn system_browser_opener() -> OAuthBrowserOpener {
 
 /// One interactive OAuth sign-in for a remote MCP server.
 ///
-/// Desktop-only: the CLI/TUI never construct this type. Bind the loopback
-/// listener, discover, register (DCR) or reuse/reconfigure the client, build
-/// the PKCE S256 authorization URL, hand it to the injected opener, wait for
-/// the validated callback (5-minute default timeout), exchange the code, and
-/// return the tokens to store. `run` does **not** persist; the caller writes
-/// the entry (the desktop app checks a generation counter so a sign-out racing
-/// the flow wins). [`McpOAuthFlow::run_and_store`] writes the `0600` token
+/// Used by the desktop sign-in (T67) and the CLI `mcp auth` command (T93); the
+/// TUI never constructs this type. Bind the loopback listener, discover,
+/// register (DCR) or reuse/reconfigure the client, build the PKCE S256
+/// authorization URL, hand it to the injected opener, wait for the validated
+/// callback (5-minute default timeout), exchange the code, and return the
+/// tokens to store. `run` does **not** persist; the caller writes the entry
+/// (the desktop app checks a generation counter so a sign-out racing the flow
+/// wins; the CLI writes it on success and Ctrl-C/timeout drop the flow without
+/// storing anything). [`McpOAuthFlow::run_and_store`] writes the `0600` token
 /// file directly (tests/CLI-style callers).
 pub struct McpOAuthFlow {
     server: String,

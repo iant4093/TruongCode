@@ -1,0 +1,742 @@
+//! T93 — `auth list` / `auth remove` and MCP OAuth CLI surface tests that do
+//! not need a live authorization server.
+//!
+//! Real `opencode-rs` child processes run against private temp XDG roots and a
+//! custom model catalog. Keys are only ever asserted to be *present* or absent
+//! from output; no output may contain a key value (or even a key prefix).
+//! The full `mcp auth` / `mcp logout` mock-OAuth end-to-end tests live in
+//! `cli_oauth.rs`.
+
+use std::path::PathBuf;
+use std::process::{Output, Stdio};
+use std::time::Duration;
+
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command as TokioCommand;
+
+use opencode_integrations::config::{load_auth_file, AuthStore};
+
+use opencode_tui::runtime::canonicalize_workspace;
+
+const ANTHROPIC_SECRET: &str = "sk-ant-cli-auth-stored-secret";
+const OPENAI_SECRET: &str = "sk-openai-cli-auth-stored-secret";
+const ENV_OPENAI_SECRET: &str = "sk-env-openai-cli-secret";
+const ENV_META_ALIAS_SECRET: &str = "sk-env-meta-alias-cli-secret";
+const LEGACY_SECRET: &str = "sk-legacy-stored-cli-secret";
+const ENV_ANTHROPIC_SECRET: &str = "sk-env-anthropic-cli-secret";
+const ENV_OPENAI_RESIDUAL_SECRET: &str = "sk-env-openai-residual-secret";
+
+// ---------------------------------------------------------------------------
+// Temp roots + child-process helpers
+// ---------------------------------------------------------------------------
+
+struct TestEnv {
+    _root: TempDir,
+    workspace: PathBuf,
+    config_home: PathBuf,
+    data_home: PathBuf,
+    state_home: PathBuf,
+    home: PathBuf,
+    models_path: PathBuf,
+}
+
+impl TestEnv {
+    fn new() -> Self {
+        let root = TempDir::new().expect("create temp root");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("create workspace dir");
+        let workspace = canonicalize_workspace(&workspace).expect("canonicalize workspace");
+        let config_home = root.path().join("config-home");
+        let data_home = root.path().join("data-home");
+        let state_home = root.path().join("state-home");
+        let home = root.path().join("home");
+        for dir in [&config_home, &data_home, &state_home, &home] {
+            std::fs::create_dir_all(dir).expect("create temp root subdirectory");
+        }
+        let models_path = root.path().join("models.toml");
+        Self {
+            _root: root,
+            workspace,
+            config_home,
+            data_home,
+            state_home,
+            home,
+            models_path,
+        }
+    }
+
+    /// Catalog with three providers: anthropic, openai and meta (which has a
+    /// T7 `META_MODEL_API_KEY` alias).
+    fn write_models(&self) {
+        let catalog = "\
+[[providers]]
+id = \"anthropic\"
+kind = \"anthropic\"
+base_url = \"http://127.0.0.1:9\"
+api_key_env = \"ANTHROPIC_API_KEY\"
+
+[[providers]]
+id = \"openai\"
+kind = \"openai_compat\"
+base_url = \"http://127.0.0.1:9/v1\"
+api_key_env = \"OPENAI_API_KEY\"
+
+[[providers]]
+id = \"meta\"
+kind = \"openai_compat\"
+base_url = \"http://127.0.0.1:9/v1\"
+api_key_env = \"META_API_KEY\"
+
+[[models]]
+id = \"test-model\"
+provider = \"anthropic\"
+context_window = 200000
+max_output = 16384
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 1.0
+output_cost_per_mtok = 2.0
+";
+        std::fs::write(&self.models_path, catalog).expect("write custom models.toml");
+    }
+
+    fn write_global_config(&self, content: &str) {
+        let dir = self.config_home.join("opencode-rs");
+        std::fs::create_dir_all(&dir).expect("create global config dir");
+        std::fs::write(dir.join("config.toml"), content).expect("write global config.toml");
+    }
+
+    fn auth_path(&self) -> PathBuf {
+        self.data_home.join("opencode-rs").join("auth.toml")
+    }
+
+    fn oauth_store_path(&self) -> PathBuf {
+        self.data_home.join("opencode-rs").join("mcp-oauth.json")
+    }
+
+    fn command(&self, args: &[&str]) -> TokioCommand {
+        let mut command = TokioCommand::new(env!("CARGO_BIN_EXE_opencode-rs"));
+        command
+            .args(args)
+            .current_dir(&self.workspace)
+            .env("XDG_CONFIG_HOME", &self.config_home)
+            .env("XDG_DATA_HOME", &self.data_home)
+            .env("XDG_STATE_HOME", &self.state_home)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("APPDATA", &self.config_home)
+            .env("LOCALAPPDATA", &self.data_home)
+            .env("OPENCODE_RS_MODELS", &self.models_path)
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("META_API_KEY")
+            .env_remove("META_MODEL_API_KEY")
+            .env_remove("GEMINI_API_KEY")
+            .env_remove("GOOGLE_API_KEY")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn run_cli(
+        &self,
+        args: &[&str],
+        stdin_data: Option<&str>,
+        envs: &[(&str, &str)],
+    ) -> Output {
+        let mut command = self.command(args);
+        for (name, value) in envs {
+            command.env(name, value);
+        }
+        run_child(command, &args.join(" "), stdin_data).await
+    }
+}
+
+async fn run_child(mut command: TokioCommand, label: &str, stdin_data: Option<&str>) -> Output {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin_data.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command
+        .spawn()
+        .unwrap_or_else(|error| panic!("spawn opencode-rs for `{label}`: {error}"));
+    if let Some(data) = stdin_data {
+        let mut stdin = child.stdin.take().expect("child stdin pipe");
+        match stdin.write_all(data.as_bytes()).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(error) => panic!("write stdin for `{label}`: {error}"),
+        }
+        let _ = stdin.shutdown().await;
+    }
+    match tokio::time::timeout(Duration::from_secs(30), child.wait()).await {
+        Ok(status) => {
+            let status =
+                status.unwrap_or_else(|error| panic!("wait for opencode-rs `{label}`: {error}"));
+            let stdout = read_stream(child.stdout.take(), Duration::from_secs(5)).await;
+            let stderr = read_stream(child.stderr.take(), Duration::from_secs(5)).await;
+            Output {
+                status,
+                stdout,
+                stderr,
+            }
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let stdout = read_stream(child.stdout.take(), Duration::from_secs(2)).await;
+            let stderr = read_stream(child.stderr.take(), Duration::from_secs(2)).await;
+            panic!(
+                "opencode-rs `{label}` did not finish within 30s\npartial stdout:\n{}\npartial stderr:\n{}",
+                String::from_utf8_lossy(&stdout),
+                String::from_utf8_lossy(&stderr)
+            );
+        }
+    }
+}
+
+async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
+    stream: Option<R>,
+    timeout: Duration,
+) -> Vec<u8> {
+    let Some(mut stream) = stream else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    let _ = tokio::time::timeout(timeout, stream.read_to_end(&mut bytes)).await;
+    bytes
+}
+
+fn stdout_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn assert_exit(output: &Output, expected: i32, context: &str) {
+    assert_eq!(
+        output.status.code(),
+        Some(expected),
+        "{context}: expected exit code {expected}, got {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        stdout_of(output),
+        stderr_of(output)
+    );
+}
+
+fn assert_no_secret(output: &Output, secrets: &[&str], context: &str) {
+    for stream in [stdout_of(output), stderr_of(output)] {
+        for secret in secrets {
+            assert!(
+                !stream.contains(secret),
+                "{context}: secret leaked in output: {stream}"
+            );
+        }
+        assert!(
+            !stream.contains("sk-"),
+            "{context}: output must not include key material or partial hints: {stream}"
+        );
+    }
+}
+
+fn auth_row<'a>(payload: &'a Value, provider: &str) -> &'a Value {
+    payload["providers"]
+        .as_array()
+        .expect("providers array")
+        .iter()
+        .find(|row| row["provider"] == provider)
+        .unwrap_or_else(|| panic!("provider `{provider}` missing from auth list: {payload}"))
+}
+
+#[cfg(unix)]
+fn assert_mode_0600(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)
+        .expect("auth file metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "{} must stay mode 0600", path.display());
+}
+
+// ---------------------------------------------------------------------------
+// 1. `auth list`: presence/source/aliases only, never key material
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_list_reports_presence_source_and_aliases_without_printing_keys() {
+    let env = TestEnv::new();
+    env.write_models();
+
+    // --- Nothing stored, nothing in env: every provider is unusable. --------
+    let empty = env.run_cli(&["auth", "list", "--json"], None, &[]).await;
+    assert_exit(&empty, 0, "auth list --json (empty)");
+    let payload: Value = serde_json::from_str(stdout_of(&empty).trim()).expect("auth list JSON");
+    assert_eq!(
+        payload["auth_path"],
+        Value::String(env.auth_path().display().to_string()),
+        "auth list reports the auth.toml path for context"
+    );
+    let rows = payload["providers"].as_array().expect("providers array");
+    let names: Vec<&str> = rows
+        .iter()
+        .map(|row| row["provider"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["anthropic", "openai", "meta"],
+        "catalog providers stay in catalog order"
+    );
+    for provider in ["anthropic", "openai", "meta"] {
+        let row = auth_row(&payload, provider);
+        assert_eq!(row["stored"], Value::Bool(false), "{provider} stored");
+        assert_eq!(row["env_set"], Value::Bool(false), "{provider} env_set");
+        assert_eq!(row["usable"], Value::Bool(false), "{provider} usable");
+        assert!(row["source"].is_null(), "{provider} source must be null");
+        assert!(
+            row["env_var"]
+                .as_str()
+                .is_some_and(|name| name.ends_with("_API_KEY")),
+            "{provider} must expose its env var *name*: {row}"
+        );
+    }
+    assert_eq!(
+        auth_row(&payload, "meta")["env_aliases"],
+        serde_json::json!(["META_MODEL_API_KEY"]),
+        "T7 env aliases are reported by name"
+    );
+    assert!(
+        stderr_of(&empty).is_empty(),
+        "auth list --json is quiet on stderr"
+    );
+
+    // --- Store two keys through `auth set` (stdin, never echoed). -----------
+    let saved = env
+        .run_cli(
+            &["auth", "set", "anthropic"],
+            Some(&format!("{ANTHROPIC_SECRET}\n")),
+            &[],
+        )
+        .await;
+    assert_exit(&saved, 0, "auth set anthropic");
+    assert_no_secret(&saved, &[ANTHROPIC_SECRET], "auth set anthropic");
+    let saved = env
+        .run_cli(
+            &["auth", "set", "openai"],
+            Some(&format!("{OPENAI_SECRET}\n")),
+            &[],
+        )
+        .await;
+    assert_exit(&saved, 0, "auth set openai");
+    assert_no_secret(&saved, &[OPENAI_SECRET], "auth set openai");
+
+    // anthropic: stored only; openai: stored + env (env wins); meta: env alias only.
+    let envs = [
+        ("OPENAI_API_KEY", ENV_OPENAI_SECRET),
+        ("META_MODEL_API_KEY", ENV_META_ALIAS_SECRET),
+    ];
+    let listed = env.run_cli(&["auth", "list", "--json"], None, &envs).await;
+    assert_exit(&listed, 0, "auth list --json");
+    assert_no_secret(
+        &listed,
+        &[
+            ANTHROPIC_SECRET,
+            OPENAI_SECRET,
+            ENV_OPENAI_SECRET,
+            ENV_META_ALIAS_SECRET,
+        ],
+        "auth list --json",
+    );
+    let payload: Value = serde_json::from_str(stdout_of(&listed).trim()).expect("auth list JSON");
+    assert!(
+        stderr_of(&listed).is_empty(),
+        "stderr: {}",
+        stderr_of(&listed)
+    );
+
+    let anthropic = auth_row(&payload, "anthropic");
+    assert_eq!(anthropic["env_var"], serde_json::json!("ANTHROPIC_API_KEY"));
+    assert_eq!(anthropic["env_aliases"], serde_json::json!([]));
+    assert_eq!(anthropic["stored"], Value::Bool(true));
+    assert_eq!(anthropic["env_set"], Value::Bool(false));
+    assert_eq!(anthropic["usable"], Value::Bool(true));
+    assert_eq!(anthropic["source"], serde_json::json!("auth.toml"));
+
+    let openai = auth_row(&payload, "openai");
+    assert_eq!(openai["env_var"], serde_json::json!("OPENAI_API_KEY"));
+    assert_eq!(openai["stored"], Value::Bool(true));
+    assert_eq!(openai["env_set"], Value::Bool(true));
+    assert_eq!(openai["usable"], Value::Bool(true));
+    assert_eq!(
+        openai["source"],
+        serde_json::json!("env"),
+        "the environment variable is the source resolution would use first"
+    );
+
+    let meta = auth_row(&payload, "meta");
+    assert_eq!(meta["env_var"], serde_json::json!("META_API_KEY"));
+    assert_eq!(
+        meta["env_aliases"],
+        serde_json::json!(["META_MODEL_API_KEY"])
+    );
+    assert_eq!(meta["stored"], Value::Bool(false));
+    assert_eq!(meta["env_set"], Value::Bool(true));
+    assert_eq!(meta["usable"], Value::Bool(true));
+    assert_eq!(meta["source"], serde_json::json!("env"));
+
+    // --- Human table: presence/source only, no key values or `sk-` hints. ---
+    let human = env.run_cli(&["auth", "list"], None, &envs).await;
+    assert_exit(&human, 0, "auth list human");
+    assert_no_secret(
+        &human,
+        &[
+            ANTHROPIC_SECRET,
+            OPENAI_SECRET,
+            ENV_OPENAI_SECRET,
+            ENV_META_ALIAS_SECRET,
+        ],
+        "auth list human",
+    );
+    let out = stdout_of(&human);
+    for needle in [
+        "PROVIDER",
+        "ENV VAR",
+        "STORED",
+        "ENV SET",
+        "USABLE",
+        "SOURCE",
+        "anthropic",
+        "ANTHROPIC_API_KEY",
+        "openai",
+        "OPENAI_API_KEY",
+        "meta",
+        "META_API_KEY",
+        "META_MODEL_API_KEY",
+        "auth.toml",
+        "env",
+        "Auth file:",
+        "Key values are never printed",
+    ] {
+        assert!(
+            out.contains(needle),
+            "auth list human output missing `{needle}`:\n{out}"
+        );
+    }
+    assert!(out.ends_with('\n'));
+    assert!(
+        stderr_of(&human).is_empty(),
+        "stderr: {}",
+        stderr_of(&human)
+    );
+
+    // --- A stored-only (not in catalog) entry stays visible and usable. -----
+    AuthStore::new(env.auth_path())
+        .save_api_key("legacy", LEGACY_SECRET)
+        .expect("seed legacy stored entry");
+    let listed = env.run_cli(&["auth", "list", "--json"], None, &envs).await;
+    assert_exit(&listed, 0, "auth list with stored-only provider");
+    assert_no_secret(&listed, &[LEGACY_SECRET], "auth list stored-only");
+    let payload: Value = serde_json::from_str(stdout_of(&listed).trim()).expect("auth list JSON");
+    let legacy = auth_row(&payload, "legacy");
+    assert!(
+        legacy["env_var"].is_null(),
+        "stored-only provider has no catalog env var"
+    );
+    assert_eq!(legacy["env_aliases"], serde_json::json!([]));
+    assert_eq!(legacy["stored"], Value::Bool(true));
+    assert_eq!(legacy["env_set"], Value::Bool(false));
+    assert_eq!(legacy["usable"], Value::Bool(true));
+    assert_eq!(legacy["source"], serde_json::json!("auth.toml"));
+}
+
+// ---------------------------------------------------------------------------
+// 2. `auth remove`: atomic, other entries + env untouched, clean not-found
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_remove_deletes_only_the_stored_key_atomically_and_reports_cleanly() {
+    let env = TestEnv::new();
+    env.write_models();
+
+    // Seed two stored entries.
+    let saved = env
+        .run_cli(
+            &["auth", "set", "anthropic"],
+            Some(&format!("{ANTHROPIC_SECRET}\n")),
+            &[],
+        )
+        .await;
+    assert_exit(&saved, 0, "auth set anthropic");
+    let saved = env
+        .run_cli(
+            &["auth", "set", "openai"],
+            Some(&format!("{OPENAI_SECRET}\n")),
+            &[],
+        )
+        .await;
+    assert_exit(&saved, 0, "auth set openai");
+    assert_mode_0600(&env.auth_path());
+
+    // --- Remove anthropic while its env var is set: stored key gone, env note.
+    let removed = env
+        .run_cli(
+            &["auth", "remove", "anthropic"],
+            None,
+            &[("ANTHROPIC_API_KEY", ENV_ANTHROPIC_SECRET)],
+        )
+        .await;
+    assert_exit(&removed, 0, "auth remove anthropic");
+    assert_no_secret(
+        &removed,
+        &[ANTHROPIC_SECRET, OPENAI_SECRET, ENV_ANTHROPIC_SECRET],
+        "auth remove anthropic",
+    );
+    let out = stdout_of(&removed);
+    assert!(
+        out.contains("Removed stored API key for provider `anthropic`"),
+        "stdout: {out}"
+    );
+    assert!(
+        out.contains(&env.auth_path().display().to_string()),
+        "stdout names auth.toml: {out}"
+    );
+    assert!(
+        out.contains("Environment variable ANTHROPIC_API_KEY is still set and was not changed"),
+        "env keys are unaffected and called out: {out}"
+    );
+    assert!(
+        stderr_of(&removed).is_empty(),
+        "stderr: {}",
+        stderr_of(&removed)
+    );
+    let auth = load_auth_file(&env.auth_path()).expect("load auth.toml");
+    assert!(
+        !auth.providers.contains_key("anthropic"),
+        "anthropic entry removed"
+    );
+    assert_eq!(
+        auth.providers
+            .get("openai")
+            .map(|entry| entry.api_key.as_str()),
+        Some(OPENAI_SECRET),
+        "the other stored entry is preserved"
+    );
+    assert_mode_0600(&env.auth_path());
+
+    // --- Remove the last stored entry: file stays valid, mode 0600 preserved.
+    let removed = env.run_cli(&["auth", "remove", "openai"], None, &[]).await;
+    assert_exit(&removed, 0, "auth remove openai");
+    assert_no_secret(&removed, &[OPENAI_SECRET], "auth remove openai");
+    let out = stdout_of(&removed);
+    assert!(
+        out.contains("Removed stored API key for provider `openai`"),
+        "stdout: {out}"
+    );
+    assert!(
+        !out.contains("still set and was not changed"),
+        "no env note when the env var is unset: {out}"
+    );
+    let auth = load_auth_file(&env.auth_path()).expect("load auth.toml");
+    assert!(auth.providers.is_empty(), "all stored keys removed");
+    assert_mode_0600(&env.auth_path());
+
+    // --- Not-found: clean error (exit 1), env var called out when set. ------
+    std::fs::remove_file(env.auth_path()).expect("remove the empty auth.toml");
+    let missing = env
+        .run_cli(
+            &["auth", "remove", "openai"],
+            None,
+            &[("OPENAI_API_KEY", ENV_OPENAI_RESIDUAL_SECRET)],
+        )
+        .await;
+    assert_exit(&missing, 1, "auth remove when nothing is stored");
+    assert!(
+        stdout_of(&missing).is_empty(),
+        "stdout must stay empty on error"
+    );
+    let err = stderr_of(&missing);
+    assert!(
+        err.contains("no stored API key for provider `openai`"),
+        "stderr: {err}"
+    );
+    assert!(
+        err.contains("nothing to remove"),
+        "stderr explains nothing was changed: {err}"
+    );
+    assert!(
+        err.contains("OPENAI_API_KEY is set and is not managed by auth.toml"),
+        "env var is called out but left alone: {err}"
+    );
+    assert_no_secret(
+        &missing,
+        &[ENV_OPENAI_RESIDUAL_SECRET],
+        "auth remove not-found",
+    );
+    assert!(
+        !env.auth_path().exists(),
+        "not-found must not create auth.toml"
+    );
+
+    // --- Unknown provider with no stored key: clean error. ------------------
+    let unknown = env
+        .run_cli(&["auth", "remove", "does-not-exist"], None, &[])
+        .await;
+    assert_exit(&unknown, 1, "auth remove unknown provider");
+    assert!(stdout_of(&unknown).is_empty());
+    let err = stderr_of(&unknown);
+    assert!(
+        err.contains("unknown provider `does-not-exist`"),
+        "stderr: {err}"
+    );
+    assert!(
+        err.contains("available:"),
+        "the error lists catalog providers: {err}"
+    );
+    assert!(
+        err.contains("anthropic"),
+        "available providers are named: {err}"
+    );
+
+    // --- Env-only provider is NOT removed: stored auth is untouched. --------
+    let env_only = env
+        .run_cli(
+            &["auth", "remove", "anthropic"],
+            None,
+            &[("ANTHROPIC_API_KEY", ENV_ANTHROPIC_SECRET)],
+        )
+        .await;
+    assert_exit(&env_only, 1, "auth remove env-only provider");
+    assert!(stdout_of(&env_only).is_empty());
+    let err = stderr_of(&env_only);
+    assert!(
+        err.contains("no stored API key for provider `anthropic`"),
+        "stderr: {err}"
+    );
+    assert!(
+        err.contains("ANTHROPIC_API_KEY is set and is not managed by auth.toml"),
+        "stderr: {err}"
+    );
+    assert_no_secret(&env_only, &[ENV_ANTHROPIC_SECRET], "auth remove env-only");
+    assert!(
+        !env.auth_path().exists(),
+        "env-only removal must not write auth.toml"
+    );
+
+    // --- A stored-only provider can still be removed by its stored id. ------
+    AuthStore::new(env.auth_path())
+        .save_api_key("legacy", LEGACY_SECRET)
+        .expect("seed legacy stored entry");
+    assert_mode_0600(&env.auth_path());
+    let removed = env.run_cli(&["auth", "remove", "legacy"], None, &[]).await;
+    assert_exit(&removed, 0, "auth remove stored-only provider");
+    assert_no_secret(&removed, &[LEGACY_SECRET], "auth remove stored-only");
+    assert!(
+        stdout_of(&removed).contains("Removed stored API key for provider `legacy`"),
+        "stdout: {}",
+        stdout_of(&removed)
+    );
+    assert!(load_auth_file(&env.auth_path())
+        .expect("load auth.toml")
+        .providers
+        .is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 3. `mcp auth` / `mcp logout` non-OAuth validation (no network, no browser)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_auth_and_logout_reject_non_oauth_or_unconfigured_servers_cleanly() {
+    let env = TestEnv::new();
+    env.write_models();
+    env.write_global_config(
+        "[mcp.servers.local]\n\
+         transport = \"stdio\"\n\
+         command = \"definitely-not-a-real-cli-auth-binary\"\n\n\
+         [mcp.servers.plain]\n\
+         transport = \"streamable_http\"\n\
+         url = \"http://127.0.0.1:9/mcp\"\n\
+         oauth = false\n\n\
+         [mcp.servers.disabled]\n\
+         transport = \"streamable_http\"\n\
+         url = \"http://127.0.0.1:9/mcp\"\n\
+         enabled = false\n\n\
+         [mcp.servers.protected]\n\
+         transport = \"streamable_http\"\n\
+         url = \"http://127.0.0.1:9/mcp\"\n\
+         oauth = true\n",
+    );
+
+    for (server, needle) in [
+        ("local", "is a stdio server"),
+        ("plain", "OAuth is disabled for MCP server `plain`"),
+        ("disabled", "MCP server `disabled` is disabled"),
+        ("missing", "was not found in the global config"),
+        ("", "choose an MCP server to sign in to"),
+    ] {
+        let out = env
+            .run_cli(&["mcp", "auth", server, "--no-browser"], None, &[])
+            .await;
+        assert_exit(&out, 1, "mcp auth rejects non-OAuth server");
+        assert!(stdout_of(&out).is_empty(), "stdout: {}", stdout_of(&out));
+        let err = stderr_of(&out);
+        assert!(err.contains(needle), "mcp auth `{server}` stderr: {err}");
+        assert!(!err.contains("panicked"), "stderr: {err}");
+    }
+
+    // --timeout 0 is rejected before any flow starts.
+    let zero_timeout = env
+        .run_cli(
+            &["mcp", "auth", "protected", "--no-browser", "--timeout", "0"],
+            None,
+            &[],
+        )
+        .await;
+    assert_exit(&zero_timeout, 1, "mcp auth --timeout 0");
+    assert!(stdout_of(&zero_timeout).is_empty());
+    assert!(
+        stderr_of(&zero_timeout).contains("--timeout must be at least 1 second"),
+        "stderr: {}",
+        stderr_of(&zero_timeout)
+    );
+
+    // Logout with no stored tokens: configured server vs unknown server.
+    let logout_configured = env
+        .run_cli(&["mcp", "logout", "protected"], None, &[])
+        .await;
+    assert_exit(&logout_configured, 1, "mcp logout with no stored tokens");
+    assert!(stdout_of(&logout_configured).is_empty());
+    let err = stderr_of(&logout_configured);
+    assert!(
+        err.contains("no stored OAuth tokens for MCP server `protected`"),
+        "stderr: {err}"
+    );
+    assert!(err.contains("nothing to sign out of"), "stderr: {err}");
+
+    let logout_unknown = env.run_cli(&["mcp", "logout", "missing"], None, &[]).await;
+    assert_exit(&logout_unknown, 1, "mcp logout for an unknown server");
+    assert!(stdout_of(&logout_unknown).is_empty());
+    let err = stderr_of(&logout_unknown);
+    assert!(
+        err.contains("MCP server `missing` was not found in the global config"),
+        "stderr: {err}"
+    );
+    assert!(err.contains("no stored OAuth tokens"), "stderr: {err}");
+
+    let logout_empty = env.run_cli(&["mcp", "logout", ""], None, &[]).await;
+    assert_exit(&logout_empty, 1, "mcp logout with an empty name");
+    assert!(
+        stderr_of(&logout_empty).contains("choose an MCP server to sign out of"),
+        "stderr: {}",
+        stderr_of(&logout_empty)
+    );
+
+    assert!(
+        !env.oauth_store_path().exists(),
+        "failed/rejected OAuth commands must never create the token store"
+    );
+}
