@@ -1770,3 +1770,82 @@ async fn state_and_session_records_round_trip_against_sqlite() {
     );
     runtime.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// T81: background shell tool results render through the transcript
+// ---------------------------------------------------------------------------
+
+#[test]
+fn background_shell_tool_results_render_as_tool_cards_in_the_transcript() {
+    let mut state = dashboard_state();
+    let session = state.session_id.expect("session");
+    let calls: [(&str, &str, serde_json::Value, &str); 4] = [
+        (
+            "bg-1",
+            "bash",
+            serde_json::json!({"command": "sleep 2; printf 'BGDONE\\n'", "background": true}),
+            "Background shell started; the command is running.\nShell ID: sh_1a2b3c4d\nPID: 4242\nStatus: running",
+        ),
+        (
+            "bg-2",
+            "bash_output",
+            serde_json::json!({"shell_id": "sh_1a2b3c4d"}),
+            "Shell: sh_1a2b3c4d\nStatus: running\nOutput: (no output yet)",
+        ),
+        (
+            "bg-3",
+            "bash_wait",
+            serde_json::json!({"shell_id": "sh_1a2b3c4d", "timeout_ms": 15000}),
+            "Wait result: the shell finished.\nShell: sh_1a2b3c4d\nStatus: exited\nExit code: 0\nOutput tail (7 bytes):\nBGDONE",
+        ),
+        (
+            "bg-4",
+            "bash_kill",
+            serde_json::json!({"shell_id": "sh_1a2b3c4d"}),
+            "Kill result: terminated.\nShell: sh_1a2b3c4d\nStatus: killed",
+        ),
+    ];
+    for (call_id, name, arguments, output) in calls {
+        state.apply_event(&AgentEvent::ToolCallStarted {
+            session_id: session,
+            message_id: Uuid::new_v4(),
+            call_id: call_id.to_owned(),
+            name: name.to_owned(),
+            arguments,
+        });
+        state.apply_event(&AgentEvent::ToolCallCompleted {
+            session_id: session,
+            message_id: Uuid::new_v4(),
+            call_id: call_id.to_owned(),
+            name: name.to_owned(),
+            output: output.to_owned(),
+            is_error: false,
+            truncated: false,
+            diff: None,
+            images: Vec::new(),
+        });
+    }
+    assert_eq!(state.tool_count(), 4);
+    for ordinal in 0..4 {
+        if state.tool_card(ordinal).is_some_and(|card| !card.expanded) {
+            assert!(
+                state.toggle_tool_card(ordinal),
+                "expand background card {ordinal}"
+            );
+        }
+    }
+    let text = buffer_text(&render_at(&state, 140, 72));
+    assert_contains(
+        &text,
+        &[
+            "bash_wait",
+            "bash_output",
+            "bash_kill",
+            "BGDONE",
+            "Exit code: 0",
+            "Status: killed",
+            "sh_1a2b3c4d",
+        ],
+        "background shell tool results in the TUI transcript",
+    );
+}

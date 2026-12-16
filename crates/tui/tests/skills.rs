@@ -21,6 +21,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use opencode_core::agent::{NoopFileTracker, NoopSnapshotManager};
+use opencode_core::background_shells::BACKGROUND_SHELLS_PROMPT;
 use opencode_core::event::EventBus;
 use opencode_core::permission::{
     PermissionAction, PermissionDecision, PermissionError, PermissionRequest, PermissionRequester,
@@ -268,16 +269,25 @@ fn tool<'a>(runtime: &'a Runtime, name: &str) -> &'a Arc<dyn Tool> {
 // Baseline: no skills -> unchanged prompt and tool list
 // ---------------------------------------------------------------------------
 
+/// T81: the runtime appends the background-shell guidance after skills and
+/// before MCP/AGENTS instructions; tests compose it the same way.
+fn with_background(prompt: String) -> String {
+    compose_system_prompt(&prompt, BACKGROUND_SHELLS_PROMPT)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_without_skills_keeps_prompt_and_tools_unchanged() {
     let env = SkillsEnv::new();
     let runtime = env.build(Some("claude-sonnet-4-5")).await;
 
     let instructions = runtime.loaded.instructions.text.clone();
-    let expected = compose_system_prompt(BUNDLED_SYSTEM_PROMPT, &instructions);
+    let expected = compose_system_prompt(
+        &with_background(BUNDLED_SYSTEM_PROMPT.to_owned()),
+        &instructions,
+    );
     assert_eq!(
         runtime.system_prompt, expected,
-        "with no skills the prompt is the pre-T33 composition byte-for-byte"
+        "with no skills the prompt is the pre-T33 composition plus the T81 background-shell guidance"
     );
     assert!(!runtime.system_prompt.contains("Available skills"));
     assert!(!runtime.system_prompt.contains("<available_skills>"));
@@ -293,6 +303,9 @@ async fn runtime_without_skills_keeps_prompt_and_tools_unchanged() {
             "grep",
             "list",
             "bash",
+            "bash_output",
+            "bash_wait",
+            "bash_kill",
             "webfetch",
             "todowrite",
         ],
@@ -300,9 +313,12 @@ async fn runtime_without_skills_keeps_prompt_and_tools_unchanged() {
     );
     assert!(runtime.loaded.skills.is_empty());
     assert_eq!(
-        compose_system_prompt_with_skills(
-            &optimize_system_prompt(BUNDLED_SYSTEM_PROMPT, "claude-sonnet-4-5"),
-            &runtime.loaded.skills,
+        compose_system_prompt(
+            &with_background(compose_system_prompt_with_skills(
+                &optimize_system_prompt(BUNDLED_SYSTEM_PROMPT, "claude-sonnet-4-5"),
+                &runtime.loaded.skills,
+                "",
+            )),
             &instructions,
         ),
         runtime.system_prompt
@@ -393,10 +409,11 @@ async fn runtime_lists_skills_in_prompt_without_bodies_and_registers_the_skill_t
     let ember = position(prompt, MUSE_EMBER_ADDENDUM.trim());
     let meta = position(prompt, META_ADDENDUM.trim());
     let skills = position(prompt, "## Available skills");
+    let background = position(prompt, "## Background shells");
     let agents = position(prompt, AGENTS_RULES);
     assert!(
-        ember < meta && meta < skills && skills < agents,
-        "order must be Ember addendum, Meta addendum, skills, AGENTS.md"
+        ember < meta && meta < skills && skills < background && background < agents,
+        "order must be Ember addendum, Meta addendum, skills, background shells, AGENTS.md"
     );
     assert!(
         prompt.ends_with(runtime.loaded.instructions.text.trim_end()),
@@ -410,12 +427,15 @@ async fn runtime_lists_skills_in_prompt_without_bodies_and_registers_the_skill_t
     let instructions = runtime.loaded.instructions.text.clone();
     assert_eq!(
         runtime.system_prompt,
-        compose_system_prompt_with_skills(
-            &optimize_system_prompt(BUNDLED_SYSTEM_PROMPT, "muse-ember-1.1"),
-            &runtime.loaded.skills,
+        compose_system_prompt(
+            &with_background(compose_system_prompt_with_skills(
+                &optimize_system_prompt(BUNDLED_SYSTEM_PROMPT, "muse-ember-1.1"),
+                &runtime.loaded.skills,
+                "",
+            )),
             &instructions,
         ),
-        "runtime prompt = optimize -> skills -> AGENTS"
+        "runtime prompt = optimize -> skills -> background shells -> AGENTS"
     );
 
     // --- tool registry: built-ins + skill (before any MCP tools) -----------
@@ -430,6 +450,9 @@ async fn runtime_lists_skills_in_prompt_without_bodies_and_registers_the_skill_t
             "grep",
             "list",
             "bash",
+            "bash_output",
+            "bash_wait",
+            "bash_kill",
             "webfetch",
             "todowrite",
             "skill",

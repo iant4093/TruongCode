@@ -1744,7 +1744,7 @@ impl AppRuntime {
 
     /// T71: delete abandoned empty sessions that are not in `keep_ids`.
     ///
-    /// Reuses [`empty_session_candidates`] (top-level, childless, default
+    /// Reuses `empty_session_candidates` (top-level, childless, default
     /// title, zero messages) and protects every id the WebView holds (pinned,
     /// archived, hidden, unread, muted, saved drafts) plus the active/running
     /// session. Refuses (returns an empty list) during a lifecycle transition
@@ -2595,6 +2595,31 @@ impl AppRuntime {
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
             let active_before = self.inner.lock().await.session.clone();
+            // T81: stop every background shell owned by the session(s) being
+            // deleted — including children removed by the parent cascade —
+            // before the rows disappear. Shells are session-scoped in memory,
+            // so an idle deleted session would otherwise keep its dev server
+            // running until the whole runtime shuts down.
+            let mut doomed = vec![id];
+            let all_sessions = runtime.repository.list_sessions().unwrap_or_default();
+            loop {
+                let before = doomed.len();
+                for session in &all_sessions {
+                    if session
+                        .parent_id
+                        .is_some_and(|parent| doomed.contains(&parent))
+                        && !doomed.contains(&session.id)
+                    {
+                        doomed.push(session.id);
+                    }
+                }
+                if doomed.len() == before {
+                    break;
+                }
+            }
+            let _ = opencode_core::background_shells::global()
+                .shutdown_sessions(&doomed, std::time::Duration::from_secs(3))
+                .await;
             let deleted = runtime
                 .repository
                 .delete_session(id)
@@ -5365,6 +5390,31 @@ impl AppRuntime {
         for task in retiring {
             join_turn_task(task).await;
         }
+        // T81: app exit is the ownership boundary for background shells. Kill
+        // and reap every background process group started in any workspace this
+        // app used (the displayed workspace, per-turn runtimes and workspaces
+        // recorded by sessions whose runtime was retired earlier), then clear
+        // their registry entries. Runtime instances shared a workspace, so
+        // each individual `runtime.shutdown()` intentionally does not do this.
+        let mut shell_workspaces: Vec<PathBuf> = Vec::new();
+        if let Some(runtime) = &display_runtime {
+            shell_workspaces.push(runtime.workspace_root.clone());
+            if let Ok(sessions) = runtime.repository.list_sessions() {
+                for session in sessions {
+                    shell_workspaces.push(PathBuf::from(&session.workspace_path));
+                }
+            }
+        }
+        for turn in &turns {
+            shell_workspaces.push(turn.runtime.workspace_root.clone());
+        }
+        shell_workspaces.sort();
+        shell_workspaces.dedup();
+        for workspace in &shell_workspaces {
+            let _ = opencode_core::background_shells::global()
+                .shutdown_workspace(workspace, opencode_core::background_shells::SHUTDOWN_GRACE)
+                .await;
+        }
         if let Some(runtime) = display_runtime {
             runtime.shutdown().await;
         }
@@ -5496,6 +5546,19 @@ impl AppRuntime {
             state.sync_running_summary();
             (old_runtime, old_bridge)
         };
+        // T81: leaving a workspace stops the background shells started in the
+        // old workspace, while same-workspace runtime rebuilds (model/config
+        // changes) keep them alive. `AppRuntime::shutdown` covers app exit.
+        if let Some(old) = &old_runtime {
+            if old.workspace_root != new_runtime.workspace_root {
+                let _ = opencode_core::background_shells::global()
+                    .shutdown_workspace(
+                        &old.workspace_root,
+                        opencode_core::background_shells::SHUTDOWN_GRACE,
+                    )
+                    .await;
+            }
+        }
         retire_runtime(old_bridge, old_runtime).await;
         Ok(())
     }

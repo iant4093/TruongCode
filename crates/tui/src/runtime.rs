@@ -98,6 +98,7 @@ use opencode_storage::repository::{
 use opencode_storage::snapshot_history::SnapshotHistory;
 use opencode_storage::snapshots::GitSnapshotManager;
 use opencode_tools::apply_patch::ApplyPatchTool;
+use opencode_tools::background::{BashKillTool, BashOutputTool, BashWaitTool};
 use opencode_tools::bash::BashTool;
 use opencode_tools::edit::EditTool;
 use opencode_tools::file_tracker::InMemoryFileTracker;
@@ -453,10 +454,11 @@ pub struct Runtime {
     /// last. With no skills and no MCP instructions the prompt is unchanged
     /// from pre-T33 composition.
     pub system_prompt: String,
-    /// Tool registry registered on every runner: all built-in tools followed
-    /// by the `skill` loader tool when skills are loaded (T33), then the
-    /// connected MCP tools and — when at least one MCP server connected — the
-    /// read-only `list_mcp_resources` / `read_mcp_resource` tools (T57).
+    /// Tool registry registered on every runner: all built-in tools (including
+    /// the T81 `bash_output` / `bash_wait` / `bash_kill` background-shell tools)
+    /// followed by the `skill` loader tool when skills are loaded (T33), then
+    /// the connected MCP tools and — when at least one MCP server connected —
+    /// the read-only `list_mcp_resources` / `read_mcp_resource` tools (T57).
     /// `AgentRunner::new` appends the built-in `subagent` tool because
     /// [`Runtime::runner_for`] wires [`SubagentConfig`].
     pub tools: Vec<Arc<dyn Tool>>,
@@ -639,17 +641,21 @@ impl Runtime {
             None => None,
         };
 
-        // --- system prompt: model-optimized prompt + skills ------------------
+        // --- system prompt: model-optimized prompt + skills + background shells
         // The model addendum is selected from the effective model chosen above
         // and applied to whichever base prompt was loaded (bundled or user
-        // override). The concise skill listing comes next. Connected MCP
-        // servers' `initialize` instructions (T57) are appended after the MCP
-        // connect below, and the layered AGENTS.md instructions always stay
-        // last. With no loaded skills and no MCP instructions the prompt is
-        // byte-for-byte the pre-T33 composition.
+        // override). The concise skill listing comes next, then the T81
+        // background-shell guidance (after the model addenda, before MCP and
+        // AGENTS.md). Connected MCP servers' `initialize` instructions (T57)
+        // are appended after the MCP connect below, and the layered AGENTS.md
+        // instructions always stay last.
         let optimized_prompt = optimize_system_prompt(&loaded.system_prompt.content, &model.id);
         let prompt_with_skills =
             compose_system_prompt_with_skills(&optimized_prompt, &loaded.skills, "");
+        let prompt_with_background = compose_system_prompt(
+            &prompt_with_skills,
+            opencode_core::background_shells::BACKGROUND_SHELLS_PROMPT,
+        );
 
         // --- persistence, snapshots, events -----------------------------------
         let db_path = database_path(&loaded.paths);
@@ -707,6 +713,12 @@ impl Runtime {
             Arc::new(GrepTool::new()),
             Arc::new(ListTool::new()),
             Arc::new(BashTool::new()),
+            // T81: real background shells — `bash { background: true }` returns
+            // a shell id; these three manage it. All three stay mutating (not
+            // read-only) so Plan/Explore never advertise them, like `bash`.
+            Arc::new(BashOutputTool::new()),
+            Arc::new(BashWaitTool::new()),
+            Arc::new(BashKillTool::new()),
             Arc::new(WebfetchTool::new()),
             Arc::new(TodoWriteTool::new()),
         ];
@@ -736,8 +748,8 @@ impl Runtime {
         // connected server supplied instructions.
         let mcp_section = render_instructions_section(&mcp.instructions());
         let prompt_with_mcp = match &mcp_section {
-            Some(section) => compose_system_prompt(&prompt_with_skills, section),
-            None => prompt_with_skills,
+            Some(section) => compose_system_prompt(&prompt_with_background, section),
+            None => prompt_with_background,
         };
         let system_prompt = compose_system_prompt(&prompt_with_mcp, &loaded.instructions.text);
 
@@ -1017,10 +1029,10 @@ impl Runtime {
     /// T65: compose the system prompt for a custom **primary** main-chat turn.
     ///
     /// Order (documented in the README): model-optimized base prompt + model
-    /// addenda → skills listing → MCP instructions section → custom agent
-    /// prompt body → layered `AGENTS.md` instructions. Project instructions
-    /// always stay last and nothing from the default composition (skills, MCP,
-    /// model addenda) is lost.
+    /// addenda → skills listing → background-shell guidance → MCP instructions
+    /// section → custom agent prompt body → layered `AGENTS.md` instructions.
+    /// Project instructions always stay last and nothing from the default
+    /// composition (skills, background shells, MCP, model addenda) is lost.
     fn primary_system_prompt(
         &self,
         primary: &ResolvedCustomAgent,
@@ -1029,9 +1041,13 @@ impl Runtime {
         let optimized =
             optimize_system_prompt(&self.loaded.system_prompt.content, &primary.model.id);
         let with_skills = compose_system_prompt_with_skills(&optimized, &self.loaded.skills, "");
+        let with_background = compose_system_prompt(
+            &with_skills,
+            opencode_core::background_shells::BACKGROUND_SHELLS_PROMPT,
+        );
         let with_mcp = match mcp_section {
-            Some(section) => compose_system_prompt(&with_skills, section),
-            None => with_skills,
+            Some(section) => compose_system_prompt(&with_background, section),
+            None => with_background,
         };
         let with_agent = compose_system_prompt(&with_mcp, &primary.definition.body);
         compose_system_prompt(&with_agent, &self.loaded.instructions.text)
@@ -1100,7 +1116,37 @@ impl Runtime {
             .collect()
     }
 
+    /// T81: stop every background shell registered for this runtime's
+    /// workspace (running shells are killed via SIGTERM → SIGKILL and their
+    /// process groups reaped, bounded by
+    /// [`opencode_core::background_shells::SHUTDOWN_GRACE`]), then clear the
+    /// workspace's registry entries. Returns the number of shells that were
+    /// running.
+    ///
+    /// This is deliberately **not** part of [`Runtime::shutdown`]: the desktop
+    /// host builds several runtimes over one workspace (display runtime,
+    /// per-turn runtimes, rebuilds) and retires them while background shells
+    /// must keep running across turns. Callers that end a process/app call
+    /// this explicitly — the CLI `run`, the TUI exit path and
+    /// `AppRuntime::shutdown` all do; embedders using `Runtime` directly own
+    /// the same cleanup.
+    pub async fn shutdown_background_shells(&self) -> usize {
+        let shells = opencode_core::background_shells::global()
+            .shutdown_workspace(
+                &self.workspace_root,
+                opencode_core::background_shells::SHUTDOWN_GRACE,
+            )
+            .await;
+        if shells > 0 {
+            tracing::debug!(shells, "stopped background shells on runtime exit");
+        }
+        shells
+    }
+
     /// Stop MCP connections and LSP servers. Idempotent; call before exit.
+    ///
+    /// Background shells are not stopped here because a retired runtime does
+    /// not own them (see [`Runtime::shutdown_background_shells`]).
     pub async fn shutdown(&self) {
         self.mcp.shutdown().await;
         self.lsp.shutdown().await;
@@ -1453,12 +1499,20 @@ fn filter_primary_tools(
         CustomAgentToolPolicy::Inherit => tools.to_vec(),
         CustomAgentToolPolicy::Allow(names) => tools
             .iter()
-            .filter(|tool| names.iter().any(|name| name == tool.name()))
+            .filter(|tool| {
+                names.iter().any(|name| {
+                    opencode_core::background_shells::policy_name_matches(name, tool.name())
+                })
+            })
             .cloned()
             .collect(),
         CustomAgentToolPolicy::Disable(names) => tools
             .iter()
-            .filter(|tool| !names.iter().any(|name| name == tool.name()))
+            .filter(|tool| {
+                !names.iter().any(|name| {
+                    opencode_core::background_shells::policy_name_matches(name, tool.name())
+                })
+            })
             .cloned()
             .collect(),
     }

@@ -233,6 +233,42 @@ fn bash_tool_turn(command: &str) -> Vec<String> {
     ]
 }
 
+/// T81: one assistant tool-use turn calling `bash { background: true }`.
+fn bash_background_tool_turn(command: &str) -> Vec<String> {
+    let arguments =
+        serde_json::to_string(&json!({"command": command, "background": true})).expect("bash args");
+    vec![
+        message_start(),
+        sse(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_desktop_bash_bg",
+                    "name": "bash",
+                    "input": {},
+                },
+            }),
+        ),
+        sse(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": arguments},
+            }),
+        ),
+        sse(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ),
+        message_delta("tool_use", 22),
+        message_stop(),
+    ]
+}
+
 /// One assistant tool-use turn calling the built-in `skill` loader tool (T33).
 fn skill_tool_turn(id: &str) -> Vec<String> {
     let arguments = serde_json::to_string(&json!({"id": id})).expect("skill args");
@@ -12997,6 +13033,12 @@ async fn general_subagent_child_edits_a_real_file_on_its_own_provider_and_automa
         "Explore stays read-only: {explore_tools:?}"
     );
     assert!(!explore_tools.iter().any(|name| name == "subagent"));
+    for excluded in ["bash", "bash_output", "bash_wait", "bash_kill"] {
+        assert!(
+            !explore_tools.iter().any(|name| name == excluded),
+            "Explore stays read-only: `{excluded}` must not be advertised: {explore_tools:?}"
+        );
+    }
     assert_eq!(
         non_title_requests(&general_provider).len(),
         2,
@@ -23478,8 +23520,13 @@ async fn custom_primary_agent_steps_and_temperature_limit_the_main_turn() {
     );
     assert_eq!(
         request_tool_names(body),
-        vec!["bash".to_owned()],
-        "only the allowlisted main tool is advertised"
+        vec![
+            "bash".to_owned(),
+            "bash_output".to_owned(),
+            "bash_wait".to_owned(),
+            "bash_kill".to_owned(),
+        ],
+        "the `bash` allowlist covers the T81 background-shell family"
     );
     assert!(request_system_text(body).contains("COACH_STEP_PROMPT"));
     runtime.shutdown().await;
@@ -27460,6 +27507,348 @@ async fn custom_agent_ipc_save_edit_delete_round_trip_and_overview_wire_shape() 
         "agent `reviewer2` was not found in the project scope"
     );
 
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T81: background shells through the real desktop runtime
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+fn test_process_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `kill(pid, 0)` only checks whether the process exists.
+    let result = unsafe { libc::kill(pid, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+async fn wait_until_test_process_dead(pid: u32) {
+    #[cfg(unix)]
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if !test_process_alive(pid) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background shell process {pid} outlived runtime shutdown"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_shell_survives_turn_end_and_runtime_shutdown_kills_it() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_background_tool_turn("sleep 30")),
+        ScriptedTurn::new(text_turn("started the background shell")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let started = Instant::now();
+    let accepted = runtime
+        .send_prompt("start a long-running shell in the background")
+        .await
+        .expect("prompt accepted");
+    let finished = wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+    assert!(
+        matches!(
+            finished,
+            AgentEvent::TurnFinished {
+                reason: TurnStopReason::Completed,
+                steps: 2,
+                ..
+            }
+        ),
+        "the background bash call returns immediately, then the model answers: {finished:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "a background `sleep 30` must not block the turn, took {:?}",
+        started.elapsed()
+    );
+
+    let events = sink.events();
+    let (shell_id, pid) = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolCallCompleted {
+                session_id,
+                name,
+                output,
+                is_error,
+                ..
+            } if *session_id == accepted.session_id && name == "bash" && !*is_error => {
+                let shell_id = output
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Shell ID: "))?
+                    .trim()
+                    .to_owned();
+                let pid = output
+                    .lines()
+                    .find_map(|line| line.strip_prefix("PID: "))?
+                    .trim()
+                    .parse::<u32>()
+                    .ok()?;
+                Some((shell_id, pid))
+            }
+            _ => None,
+        })
+        .expect("background bash tool completion with shell id and PID");
+    assert!(shell_id.starts_with("sh_"), "shell id: {shell_id}");
+
+    // The shell survives the end of the turn: it is still registered and alive.
+    let workspace = fixture
+        .workspace
+        .canonicalize()
+        .expect("canonicalize fixture workspace");
+    let entry = opencode_core::background_shells::BackgroundShells::global()
+        .find(accepted.session_id, &workspace, &shell_id)
+        .expect("background shell survives the turn that started it");
+    assert_eq!(
+        entry.status(),
+        opencode_core::background_shells::ShellStatus::Running
+    );
+    #[cfg(unix)]
+    assert!(
+        test_process_alive(pid),
+        "shell process should still be running"
+    );
+
+    // App exit / runtime shutdown kills the background process group and clears
+    // the registry entry, leaving no orphan for the workspace.
+    runtime.shutdown().await;
+    assert!(
+        opencode_core::background_shells::BackgroundShells::global()
+            .find(accepted.session_id, &workspace, &shell_id)
+            .is_none(),
+        "runtime shutdown removes the workspace's background shells"
+    );
+    wait_until_test_process_dead(pid).await;
+    provider.shutdown().await;
+}
+
+/// Extract the `(shell_id, pid)` from the first successful `bash` tool result
+/// in `events` for `session_id`.
+fn background_shell_from_events(events: &[AgentEvent], session_id: Uuid) -> (String, u32) {
+    events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolCallCompleted {
+                session_id: id,
+                name,
+                output,
+                is_error,
+                ..
+            } if *id == session_id && name == "bash" && !*is_error => {
+                let shell_id = output
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Shell ID: "))?
+                    .trim()
+                    .to_owned();
+                let pid = output
+                    .lines()
+                    .find_map(|line| line.strip_prefix("PID: "))?
+                    .trim()
+                    .parse::<u32>()
+                    .ok()?;
+                Some((shell_id, pid))
+            }
+            _ => None,
+        })
+        .expect("background bash tool completion with shell id and PID")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_notice_is_delivered_on_the_next_desktop_turn() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_background_tool_turn(
+            "sleep 1.5; printf 'BG_NOTICE_MARKER\\n'",
+        )),
+        ScriptedTurn::new(text_turn("started the background shell")),
+        ScriptedTurn::new(text_turn("the shell finished and printed BG_NOTICE_MARKER")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let accepted = runtime
+        .send_prompt("start a slow shell in the background")
+        .await
+        .expect("prompt accepted");
+    let finished = wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+    assert!(
+        matches!(
+            finished,
+            AgentEvent::TurnFinished {
+                reason: TurnStopReason::Completed,
+                steps: 2,
+                ..
+            }
+        ),
+        "turn 1 is bash-background + final answer: {finished:?}"
+    );
+    let workspace = fixture
+        .workspace
+        .canonicalize()
+        .expect("canonicalize fixture workspace");
+    let (shell_id, pid) = background_shell_from_events(&sink.events(), accepted.session_id);
+    let entry = opencode_core::background_shells::BackgroundShells::global()
+        .find(accepted.session_id, &workspace, &shell_id)
+        .expect("shell registered after turn 1");
+    // Let the shell exit while the session is idle; no turn is running.
+    let completion = tokio::time::timeout(Duration::from_secs(8), entry.wait_for_completion())
+        .await
+        .expect("background shell exits while idle");
+    assert_eq!(
+        completion.status,
+        opencode_core::background_shells::ShellStatus::Exited
+    );
+    assert_eq!(completion.exit_code, Some(0));
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(
+        opencode_core::background_shells::BackgroundShells::global()
+            .pending_notice_count(accepted.session_id),
+        1,
+        "the result is pending while the session is idle"
+    );
+    let mark = sink.events().len();
+
+    // The next user turn includes the pending notice in its first request.
+    let accepted_second = runtime
+        .send_prompt("what did the background shell print?")
+        .await
+        .expect("second prompt accepted");
+    assert_eq!(accepted_second.session_id, accepted.session_id);
+    let finished = wait_for_event_after(
+        &sink,
+        mark,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::TurnFinished { session_id: id, .. } if *id == accepted.session_id
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("turn 2 finished");
+    assert!(
+        matches!(
+            finished,
+            AgentEvent::TurnFinished {
+                reason: TurnStopReason::Completed,
+                steps: 1,
+                ..
+            }
+        ),
+        "the notice is delivered at the start of turn 2 without an extra step: {finished:?}"
+    );
+    let turn_requests: Vec<String> = provider
+        .requests()
+        .into_iter()
+        .filter(|body| !body.contains("You create short titles"))
+        .collect();
+    assert_eq!(turn_requests.len(), 3, "2 requests in turn 1 + 1 in turn 2");
+    let second_turn_request = &turn_requests[2];
+    assert!(
+        second_turn_request.contains("background-result"),
+        "the pending notice is in the turn 2 provider request"
+    );
+    assert!(
+        second_turn_request.contains("BG_NOTICE_MARKER"),
+        "the notice carries the bounded output tail"
+    );
+    assert!(
+        second_turn_request.contains(&shell_id),
+        "the notice names the shell id"
+    );
+    assert!(
+        second_turn_request.contains("what did the background shell print?"),
+        "the user prompt is still in the request"
+    );
+    let new_events = sink.events();
+    let injected = new_events[mark..]
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::SteerInjected {
+                session_id,
+                message_id,
+                text,
+            } if *session_id == accepted.session_id => Some((*message_id, text.clone())),
+            _ => None,
+        })
+        .expect("notice injection event after the mark");
+    assert_eq!(injected.0, entry.notification_id());
+    assert!(injected.1.contains("BG_NOTICE_MARKER"));
+    assert_eq!(
+        opencode_core::background_shells::BackgroundShells::global()
+            .pending_notice_count(accepted.session_id),
+        0,
+        "the pending notice was claimed exactly once"
+    );
+    #[cfg(unix)]
+    let _ = pid;
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_session_kills_its_background_shells() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_background_tool_turn("sleep 30")),
+        ScriptedTurn::new(text_turn("started the background shell")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let accepted = runtime
+        .send_prompt("start a background shell I can clean up")
+        .await
+        .expect("prompt accepted");
+    let finished = wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let workspace = fixture
+        .workspace
+        .canonicalize()
+        .expect("canonicalize fixture workspace");
+    let (shell_id, pid) = background_shell_from_events(&sink.events(), accepted.session_id);
+    assert!(opencode_core::background_shells::BackgroundShells::global()
+        .find(accepted.session_id, &workspace, &shell_id)
+        .is_some());
+    #[cfg(unix)]
+    assert!(test_process_alive(pid));
+
+    runtime
+        .delete_session(&accepted.session_id.to_string())
+        .await
+        .expect("delete session");
+    assert!(
+        opencode_core::background_shells::BackgroundShells::global()
+            .find(accepted.session_id, &workspace, &shell_id)
+            .is_none(),
+        "deleting the session removes its background shells"
+    );
+    wait_until_test_process_dead(pid).await;
     runtime.shutdown().await;
     provider.shutdown().await;
 }

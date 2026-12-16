@@ -25,6 +25,7 @@ use tokio::process::Command as TokioCommand;
 use uuid::Uuid;
 
 use opencode_core::agent::{CustomSubagentTools, TurnOutcome};
+use opencode_core::background_shells::BACKGROUND_SHELLS_PROMPT;
 use opencode_core::event::{AgentEvent, TurnStopReason};
 use opencode_core::message::{Message, MessagePart, Role};
 use opencode_core::mode::AgentMode;
@@ -70,7 +71,7 @@ const FINAL_TEXT: &str =
 const AGENTS_INSTRUCTIONS: &str =
     "CLI end-to-end instruction marker: always confirm before editing.";
 
-const BUILTIN_TOOL_NAMES: [&str; 10] = [
+const BUILTIN_TOOL_NAMES: [&str; 13] = [
     "read",
     "write",
     "edit",
@@ -79,6 +80,9 @@ const BUILTIN_TOOL_NAMES: [&str; 10] = [
     "grep",
     "list",
     "bash",
+    "bash_output",
+    "bash_wait",
+    "bash_kill",
     "webfetch",
     "todowrite",
 ];
@@ -1888,7 +1892,10 @@ async fn run_with_muse_ember_sends_the_optimized_system_prompt() {
         AGENTS_INSTRUCTIONS
     );
     let optimized_base = optimize_system_prompt(BUNDLED_SYSTEM_PROMPT, "muse-ember-1.1");
-    let expected_system = compose_system_prompt(&optimized_base, &expected_instructions);
+    let expected_system = compose_system_prompt(
+        &compose_system_prompt(&optimized_base, BACKGROUND_SHELLS_PROMPT),
+        &expected_instructions,
+    );
     let requests = server.recorded_requests();
     assert!(
         requests.len() >= 4,

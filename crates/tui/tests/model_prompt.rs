@@ -11,11 +11,18 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 
 use opencode_core::agent::DEFAULT_EXPLORE_SYSTEM_PROMPT;
+use opencode_core::background_shells::BACKGROUND_SHELLS_PROMPT;
 use opencode_integrations::config::{ConfigPaths, BUNDLED_SYSTEM_PROMPT};
 use opencode_tui::model_prompt::{optimize_system_prompt, META_ADDENDUM, MUSE_EMBER_ADDENDUM};
 use opencode_tui::runtime::{
     canonicalize_workspace, compose_system_prompt, Runtime, RuntimeOptions,
 };
+
+/// T81: the runtime appends the background-shell guidance after skills and
+/// before MCP/AGENTS instructions; tests compose it the same way.
+fn with_background(prompt: String) -> String {
+    compose_system_prompt(&prompt, BACKGROUND_SHELLS_PROMPT)
+}
 
 /// First line of the bundled `config/system_prompt.md`.
 const BASE_FIRST_LINE: &str =
@@ -170,10 +177,10 @@ async fn runtime_applies_muse_addenda_before_agents_instructions() {
         "the workspace AGENTS.md must be loaded: {instructions}"
     );
     let expected_optimized = optimize_system_prompt(BUNDLED_SYSTEM_PROMPT, "muse-ember-1.1");
-    let expected = compose_system_prompt(&expected_optimized, &instructions);
+    let expected = compose_system_prompt(&with_background(expected_optimized), &instructions);
     assert_eq!(
         ember.system_prompt, expected,
-        "runtime prompt must be optimize_system_prompt(base, model.id) then compose with AGENTS.md"
+        "runtime prompt must be optimize_system_prompt(base, model.id), then the T81 background-shell guidance, then AGENTS.md"
     );
     assert!(ember.system_prompt.starts_with(BASE_FIRST_LINE));
     let after_first_line = ember
@@ -238,19 +245,23 @@ async fn runtime_applies_muse_addenda_before_agents_instructions() {
     let spark = env.build(Some("muse-spark-1.3")).await;
     assert_eq!(spark.model.id, "muse-spark-1.3");
     let spark_expected = compose_system_prompt(
-        &optimize_system_prompt(BUNDLED_SYSTEM_PROMPT, "muse-spark-1.3"),
+        &with_background(optimize_system_prompt(
+            BUNDLED_SYSTEM_PROMPT,
+            "muse-spark-1.3",
+        )),
         &spark.loaded.instructions.text,
     );
     assert_eq!(spark.system_prompt, spark_expected);
     assert_eq!(
         spark.system_prompt,
         format!(
-            "{}\n\n{}\n\n{}",
+            "{}\n\n{}\n\n{}\n\n{}",
             BUNDLED_SYSTEM_PROMPT.trim_end(),
             META_ADDENDUM.trim(),
+            BACKGROUND_SHELLS_PROMPT.trim(),
             spark.loaded.instructions.text.trim_start()
         ),
-        "a non-Ember Muse prompt is the base prompt + Meta addendum + AGENTS.md instructions"
+        "a non-Ember Muse prompt is the base prompt + Meta addendum + background-shell guidance + AGENTS.md instructions"
     );
     assert!(!spark.system_prompt.contains(MUSE_EMBER_ADDENDUM.trim()));
     assert_contains_once(
@@ -277,11 +288,13 @@ async fn runtime_applies_muse_addenda_before_agents_instructions() {
     // --- Non-Muse models are byte-for-byte the old composition. ---
     let claude = env.build(Some("claude-sonnet-4-5")).await;
     assert_eq!(claude.model.id, "claude-sonnet-4-5");
-    let claude_expected =
-        compose_system_prompt(BUNDLED_SYSTEM_PROMPT, &claude.loaded.instructions.text);
+    let claude_expected = compose_system_prompt(
+        &with_background(BUNDLED_SYSTEM_PROMPT.to_owned()),
+        &claude.loaded.instructions.text,
+    );
     assert_eq!(
         claude.system_prompt, claude_expected,
-        "non-Muse prompt composition must be unchanged"
+        "non-Muse prompt composition keeps the base prompt and addenda unchanged (plus the T81 background-shell guidance)"
     );
     assert!(!claude.system_prompt.contains(MUSE_EMBER_ADDENDUM.trim()));
     assert!(!claude.system_prompt.contains(META_ADDENDUM.trim()));
@@ -314,10 +327,10 @@ async fn runtime_optimizes_a_custom_system_prompt_override() {
     assert_eq!(
         ember.system_prompt,
         compose_system_prompt(
-            &optimize_system_prompt(CUSTOM_PROMPT, "muse-ember-1.1"),
+            &with_background(optimize_system_prompt(CUSTOM_PROMPT, "muse-ember-1.1")),
             &ember.loaded.instructions.text,
         ),
-        "the addendum must apply to the loaded custom base prompt"
+        "the addendum must apply to the loaded custom base prompt (then the T81 background-shell guidance)"
     );
     assert!(
         !ember.system_prompt.contains(BASE_FIRST_LINE),
@@ -342,8 +355,11 @@ async fn runtime_optimizes_a_custom_system_prompt_override() {
     let claude = env.build(Some("claude-sonnet-4-5")).await;
     assert_eq!(
         claude.system_prompt,
-        compose_system_prompt(CUSTOM_PROMPT, &claude.loaded.instructions.text),
-        "a non-Muse custom prompt keeps the override unchanged before instructions"
+        compose_system_prompt(
+            &with_background(CUSTOM_PROMPT.to_owned()),
+            &claude.loaded.instructions.text,
+        ),
+        "a non-Muse custom prompt keeps the override unchanged before the T81 background-shell guidance and instructions"
     );
     assert!(!claude.system_prompt.contains("# Behavior - Scope"));
     assert!(!claude.system_prompt.contains("# Behavior - Truthfulness"));
