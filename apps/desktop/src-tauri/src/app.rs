@@ -83,6 +83,10 @@ use crate::export_file::write_session_export_file;
 use crate::mcp_import::{
     build_mcp_import_preview, imported_server_to_input, select_import_servers,
 };
+use crate::questions::{
+    parse_question_id, PendingQuestion, QuestionAnswerInput, QuestionBroker, QuestionError,
+    QuestionResolved,
+};
 use crate::settings::{
     add_permission_rule, apply_imported_mcp_server, apply_mcp_server, apply_permission,
     apply_subagent_model, apply_title_model, build_settings_overview, canonical_action,
@@ -141,6 +145,11 @@ pub struct DesktopOptions {
     /// register the browser agent tools against it. `None` in tests and
     /// embedders without a desktop window (the tools are simply absent).
     pub browser: Option<Arc<crate::browser::BrowserManager>>,
+    /// T43: the pending-question broker, attached so `build_runtime` can
+    /// register the desktop-only `question` tool against it. `AppRuntime::start`
+    /// always installs one (the caller may pass a broker with a Tauri/recording
+    /// event sink); `None` in a raw `build_runtime` call means no question tool.
+    pub questions: Option<Arc<QuestionBroker>>,
 }
 
 impl DesktopOptions {
@@ -180,6 +189,13 @@ impl DesktopOptions {
     /// browser agent tools (they operate on the live child webview).
     pub fn with_browser(mut self, browser: Arc<crate::browser::BrowserManager>) -> Self {
         self.browser = Some(browser);
+        self
+    }
+
+    /// T43: attach the pending-question broker so the runtime advertises the
+    /// desktop-only `question` tool and the host can answer pending questions.
+    pub fn with_questions(mut self, questions: Arc<QuestionBroker>) -> Self {
+        self.questions = Some(questions);
         self
     }
 }
@@ -235,6 +251,9 @@ pub struct AppRuntime {
     /// remains owned by the frontend; this host-side mirror is read-only except
     /// for the capture sink and is cleared by `PermissionResolved`.
     pending_permissions: PendingPermissions,
+    /// T43: pending-question broker shared with every runtime build (the
+    /// desktop `question` tool asks through it; commands answer/skip here).
+    questions: Arc<QuestionBroker>,
     /// One-at-a-time guard for [`AppRuntime::try_lock_update`]. A separate
     /// atomic so install coordination never takes the state mutex.
     update_in_progress: Arc<AtomicBool>,
@@ -247,7 +266,18 @@ impl AppRuntime {
     /// workspace: the failure is stored and returned by [`AppRuntime::bootstrap`]
     /// (and retried by it) so the application window can still open and show
     /// the actionable error.
-    pub async fn start(options: DesktopOptions, sink: Arc<dyn EventSink>) -> Self {
+    pub async fn start(mut options: DesktopOptions, sink: Arc<dyn EventSink>) -> Self {
+        // T43: every desktop runtime gets a question broker + `question` tool.
+        // Production passes a broker wired to the Tauri `main` webview; tests
+        // and embedders that do not pass one still get the tool, with a
+        // debug-only sink, and answer through `AppRuntime::answer_question`.
+        let questions = match options.questions.clone() {
+            Some(broker) => broker,
+            None => Arc::new(QuestionBroker::new(Arc::new(
+                crate::questions::NullQuestionSink,
+            ))),
+        };
+        options.questions = Some(Arc::clone(&questions));
         let workspace = startup_workspace(&options);
         let mode = options.mode;
         let mut inner = Inner::new(mode);
@@ -276,6 +306,7 @@ impl AppRuntime {
             sink,
             inner: Arc::new(Mutex::new(inner)),
             pending_permissions,
+            questions,
             update_in_progress: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -287,6 +318,54 @@ impl AppRuntime {
             Ok(pending) => pending.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
+    }
+
+    /// T43: questions currently awaiting a user answer, oldest first. This is
+    /// the source of truth for a frontend reload (events may have been
+    /// missed); empty on a fresh host or after every answer/skip/cancel.
+    pub fn pending_questions(&self) -> Vec<PendingQuestion> {
+        self.questions.pending()
+    }
+
+    /// T43: the shared pending-question broker (host-side mirror for tests and
+    /// embedders). Commands go through [`AppRuntime::answer_question`] and
+    /// [`AppRuntime::skip_question`] so the retired/validation checks apply.
+    pub fn question_broker(&self) -> Arc<QuestionBroker> {
+        Arc::clone(&self.questions)
+    }
+
+    /// T43: answer one pending question. `question_id` is the UUID string from
+    /// `pending_questions` / the `question-asked` event; `answers` must contain
+    /// exactly one entry per question (0-based option indices + optional custom
+    /// text) and is validated against the pending question. Invalid answers
+    /// leave the question pending (clean error); unknown/stale ids are a clean
+    /// "no longer pending" error. Returns the resolved event payload.
+    pub async fn answer_question(
+        &self,
+        question_id: &str,
+        answers: &[QuestionAnswerInput],
+    ) -> Result<QuestionResolved, String> {
+        let id = self.question_id(question_id).await?;
+        self.questions
+            .answer(id, answers)
+            .map_err(question_error_message)
+    }
+
+    /// T43: skip one pending question. The waiting tool receives a normal
+    /// "user declined" result and the turn continues (it is not an error).
+    pub async fn skip_question(&self, question_id: &str) -> Result<QuestionResolved, String> {
+        let id = self.question_id(question_id).await?;
+        self.questions.skip(id).map_err(question_error_message)
+    }
+
+    /// Parse a question id after checking the runtime is still live.
+    async fn question_id(&self, question_id: &str) -> Result<Uuid, String> {
+        let state = self.inner.lock().await;
+        if state.retired {
+            return Err("the TruongCode runtime has been shut down".to_owned());
+        }
+        drop(state);
+        parse_question_id(question_id).map_err(question_error_message)
     }
 
     /// Current workspace snapshot, or the stored clean startup error.
@@ -419,6 +498,10 @@ impl AppRuntime {
         match &state.runner {
             Some(runner) => {
                 runner.cancel();
+                // T43: a waiting `question` tool must clear its pending entry
+                // and the UI dock immediately (the runner's drop guard would
+                // also do it, this makes Stop deterministic).
+                self.questions.cancel_all();
                 Ok(true)
             }
             None => Ok(false),
@@ -2673,6 +2756,9 @@ impl AppRuntime {
             state.session = None;
             (task, state.bridge.take(), state.runtime.take())
         };
+        // T43: resolve/drop every pending question so no turn task or UI dock
+        // can stay blocked on shutdown.
+        self.questions.cancel_all();
         // Stop the bridge before joining the turn so cancellation events do not
         // try to reach a webview that is already tearing down.
         if let Some(bridge) = bridge {
@@ -2879,6 +2965,9 @@ impl AppRuntime {
             }
             (runner, task)
         };
+        // T43: lifecycle transitions cancel the active turn, so any pending
+        // question must be resolved (cancelled) before the runtime is rebuilt.
+        self.questions.cancel_all();
         drop(runner);
         if let Some(task) = task {
             join_turn_task(task).await;
@@ -2998,6 +3087,16 @@ async fn build_runtime(
             .tools
             .extend(crate::browser_tools::browser_tools(Arc::clone(browser)));
     }
+    // T43: the desktop-only `question` tool asks through the shared broker.
+    // Present on every AppRuntime build (including tests); never added by the
+    // CLI/TUI `Runtime::build`, which has no UI to answer it.
+    if let Some(questions) = &options.questions {
+        runtime
+            .tools
+            .push(Arc::new(crate::question_tools::QuestionTool::new(
+                Arc::clone(questions),
+            )));
+    }
     Ok(runtime)
 }
 
@@ -3037,6 +3136,11 @@ fn workspace_sessions(runtime: &Runtime) -> Result<Vec<SessionDto>, String> {
 fn parse_session_id(session_id: &str) -> Result<Uuid, String> {
     Uuid::parse_str(session_id.trim())
         .map_err(|error| format!("invalid session id `{session_id}`: {error}"))
+}
+
+/// Map a [`QuestionError`] to the clean string a Tauri command returns.
+fn question_error_message(error: QuestionError) -> String {
+    error.to_string()
 }
 
 /// Parse a message id argument or return the clean, user-facing error.

@@ -37,6 +37,10 @@ use crate::app::{AppRuntime, DesktopOptions};
 use crate::bridge::test_support::{wait_for_event, RecordingSink};
 use crate::bridge::{EventSink, TauriEventSink};
 use crate::dto::{PermissionPatternDto, WorkspaceSnapshot};
+use crate::questions::{
+    PendingQuestion, QuestionAnswerInput, QuestionBroker, QuestionEventSink, QuestionResolution,
+    QuestionResolved, TauriQuestionSink,
+};
 use crate::settings::{McpKeyValueInput, McpServerInput};
 use crate::setup::{read_global_config, KeySource};
 
@@ -296,6 +300,87 @@ fn subagent_tool_turn(prompt: &str) -> Vec<String> {
         ),
         message_delta("tool_use", 22),
         message_stop(),
+    ]
+}
+
+/// One assistant tool-use turn calling any named tool with JSON arguments
+/// (T43 question tests and generic tool-call scenarios).
+fn tool_use_turn(call_id: &str, name: &str, arguments: &Value) -> Vec<String> {
+    let arguments = serde_json::to_string(arguments).expect("tool args");
+    vec![
+        message_start(),
+        sse(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": call_id,
+                    "name": name,
+                    "input": {},
+                },
+            }),
+        ),
+        sse(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": arguments},
+            }),
+        ),
+        sse(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ),
+        message_delta("tool_use", 22),
+        message_stop(),
+    ]
+}
+
+/// One assistant tool-use turn calling the desktop-only `question` tool (T43).
+fn question_tool_turn(call_id: &str, arguments: &Value) -> Vec<String> {
+    tool_use_turn(call_id, "question", arguments)
+}
+
+/// The two-question T43 fixture used by the runtime and IPC tests: one
+/// single-select with descriptions, one multi-select.
+fn two_question_args() -> Value {
+    json!({
+        "questions": [
+            {
+                "question": "Which framework should we use?",
+                "header": "Framework",
+                "options": [
+                    {"label": "React", "description": "Component UI"},
+                    {"label": "Svelte", "description": "Compiler UI"}
+                ]
+            },
+            {
+                "question": "Which features do you want?",
+                "options": [
+                    {"label": "Auth"},
+                    {"label": "Billing"},
+                    {"label": "Search"}
+                ],
+                "multiple": true
+            }
+        ]
+    })
+}
+
+/// Valid answers for [`two_question_args`]: Svelte + Auth/Search + custom SSO.
+fn two_question_answers() -> Vec<QuestionAnswerInput> {
+    vec![
+        QuestionAnswerInput {
+            selected: vec![1],
+            custom: None,
+        },
+        QuestionAnswerInput {
+            selected: vec![0, 2],
+            custom: Some("SSO".to_owned()),
+        },
     ]
 }
 
@@ -7073,10 +7158,15 @@ async fn composer_menu_lists_loaded_skills_with_scope_and_project_override() {
         menu.files
     );
 
-    // The skill loader is the last built-in tool on the desktop runner.
+    // The skill loader is the last built-in tool before the desktop-only
+    // `question` tool (T43), which `build_runtime` appends on desktop runtimes.
     let tools = runtime.active_tool_names().await;
     assert_eq!(
-        tools.last().map(String::as_str),
+        tools
+            .iter()
+            .rev()
+            .find(|name| name.as_str() != "question")
+            .map(String::as_str),
         Some("skill"),
         "tools: {tools:?}"
     );
@@ -7084,6 +7174,14 @@ async fn composer_menu_lists_loaded_skills_with_scope_and_project_override() {
         tools.iter().filter(|name| name.as_str() == "skill").count(),
         1,
         "exactly one skill tool: {tools:?}"
+    );
+    assert_eq!(
+        tools
+            .iter()
+            .filter(|name| name.as_str() == "question")
+            .count(),
+        1,
+        "exactly one desktop question tool: {tools:?}"
     );
 
     runtime.shutdown().await;
@@ -14105,6 +14203,942 @@ async fn fork_from_message_and_rewind_ipc_commands_are_registered_with_the_docum
             .contains("invalid session id"),
         "{malformed_session}"
     );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T43 — structured questions: pending broker, answer/resume, skip/cancel, IPC
+// ---------------------------------------------------------------------------
+
+/// In-memory [`QuestionEventSink`] so the runtime tests can assert the exact
+/// `question-asked` / `question-resolved` lifecycle without a webview.
+#[derive(Default)]
+struct RecordingQuestionSink {
+    asked: Mutex<Vec<PendingQuestion>>,
+    resolved: Mutex<Vec<QuestionResolved>>,
+}
+
+impl RecordingQuestionSink {
+    fn asked(&self) -> Vec<PendingQuestion> {
+        match self.asked.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn resolved(&self) -> Vec<QuestionResolved> {
+        match self.resolved.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+}
+
+impl QuestionEventSink for RecordingQuestionSink {
+    fn asked(&self, pending: &PendingQuestion) {
+        if let Ok(mut guard) = self.asked.lock() {
+            guard.push(pending.clone());
+        }
+    }
+
+    fn resolved(&self, resolved: &QuestionResolved) {
+        if let Ok(mut guard) = self.resolved.lock() {
+            guard.push(resolved.clone());
+        }
+    }
+}
+
+async fn start_runtime_with_questions(
+    fixture: &WorkspaceFixture,
+    broker: Arc<QuestionBroker>,
+) -> (AppRuntime, Arc<RecordingSink>) {
+    let sink = Arc::new(RecordingSink::new());
+    let event_sink: Arc<dyn EventSink> = sink.clone();
+    let runtime = AppRuntime::start(
+        fixture.options().with_questions(Arc::clone(&broker)),
+        event_sink,
+    )
+    .await;
+    (runtime, sink)
+}
+
+async fn wait_for_pending_questions(
+    runtime: &AppRuntime,
+    count: usize,
+    timeout: Duration,
+) -> Vec<PendingQuestion> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let pending = runtime.pending_questions();
+        if pending.len() >= count {
+            return pending;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {count} pending question(s); have {}",
+            pending.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_question_asked(
+    sink: &RecordingQuestionSink,
+    count: usize,
+    timeout: Duration,
+) -> Vec<PendingQuestion> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let asked = sink.asked();
+        if asked.len() >= count {
+            return asked;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {count} question-asked event(s); have {}",
+            asked.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_question_resolved(
+    sink: &RecordingQuestionSink,
+    count: usize,
+    timeout: Duration,
+) -> Vec<QuestionResolved> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let resolved = sink.resolved();
+        if resolved.len() >= count {
+            return resolved;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {count} question-resolved event(s); have {}",
+            resolved.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The desktop runtime registers `question`, the turn blocks on it without
+/// requesting another provider step, the backend validates answers, and the
+/// resumed turn's next provider request carries the answer labels and custom
+/// text. Also covers the pending query and stale/unknown/malformed ids.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn question_tool_blocks_the_turn_and_the_model_receives_the_users_answers() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(question_tool_turn("toolu_q_answer", &two_question_args())),
+        ScriptedTurn::new(text_turn("Great - I will use Svelte with auth and search.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let question_sink = Arc::new(RecordingQuestionSink::default());
+    let broker = Arc::new(QuestionBroker::new(question_sink.clone()));
+    let (runtime, sink) = start_runtime_with_questions(&fixture, Arc::clone(&broker)).await;
+
+    let accepted = runtime
+        .send_prompt("Help me choose a stack")
+        .await
+        .expect("prompt accepted");
+    let session_id = accepted.session_id;
+
+    // The question tool announced a pending question and is waiting.
+    let pending = wait_for_pending_questions(&runtime, 1, EVENT_TIMEOUT).await;
+    let asked_events = wait_for_question_asked(&question_sink, 1, EVENT_TIMEOUT).await;
+    assert_eq!(asked_events[0].id, pending[0].id);
+    assert_eq!(asked_events[0].session_id, session_id);
+    assert_eq!(asked_events[0].call_id, "toolu_q_answer");
+    assert_eq!(asked_events[0].questions.len(), 2);
+    assert_eq!(
+        asked_events[0].questions[0].header.as_deref(),
+        Some("Framework")
+    );
+    assert!(!asked_events[0].questions[0].multiple);
+    assert!(asked_events[0].questions[0].custom);
+    assert!(asked_events[0].questions[1].multiple);
+    assert_eq!(asked_events[0].questions[1].options.len(), 3);
+
+    // Still busy, only the first provider request so far, no completed tool yet.
+    assert!(runtime.bootstrap().await.expect("snapshot").busy);
+    wait_for_requests(&provider, 1, EVENT_TIMEOUT).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        non_title_requests(&provider).len(),
+        1,
+        "the next provider step must wait for the user's answer"
+    );
+    let events = sink.events();
+    assert!(event_index(&events, |event| matches!(
+        event,
+        AgentEvent::ToolCallStarted { name, .. } if name == "question"
+    ))
+    .is_some());
+    assert!(
+        event_index(&events, |event| matches!(
+            event,
+            AgentEvent::ToolCallCompleted { name, .. } if name == "question"
+        ))
+        .is_none(),
+        "the question tool must not complete before it is answered"
+    );
+
+    let id = pending[0].id.to_string();
+
+    // Invalid answers are clean errors and leave the question pending.
+    let out_of_range = runtime
+        .answer_question(
+            &id,
+            &[
+                QuestionAnswerInput {
+                    selected: vec![5],
+                    custom: None,
+                },
+                QuestionAnswerInput {
+                    selected: vec![0],
+                    custom: None,
+                },
+            ],
+        )
+        .await
+        .expect_err("out-of-range option index");
+    assert!(out_of_range.contains("invalid answer"), "{out_of_range}");
+    assert!(out_of_range.contains("option index 5"), "{out_of_range}");
+    let count_error = runtime
+        .answer_question(
+            &id,
+            &[QuestionAnswerInput {
+                selected: vec![1],
+                custom: None,
+            }],
+        )
+        .await
+        .expect_err("one answer for two questions");
+    assert!(
+        count_error.contains("expected 2 answer(s)"),
+        "{count_error}"
+    );
+    let single_error = runtime
+        .answer_question(
+            &id,
+            &[
+                QuestionAnswerInput {
+                    selected: vec![0, 1],
+                    custom: Some("both".to_owned()),
+                },
+                QuestionAnswerInput {
+                    selected: vec![0],
+                    custom: None,
+                },
+            ],
+        )
+        .await
+        .expect_err("single-select ambiguity");
+    assert!(single_error.contains("single-select"), "{single_error}");
+    assert_eq!(
+        runtime.pending_questions().len(),
+        1,
+        "invalid answers must not clear the pending question"
+    );
+    assert!(question_sink.resolved().is_empty());
+
+    // Malformed and unknown ids are clean errors.
+    let malformed = runtime
+        .answer_question("not-a-uuid", &two_question_answers())
+        .await
+        .expect_err("malformed id");
+    assert!(malformed.contains("invalid question id"), "{malformed}");
+    let unknown = runtime
+        .answer_question(&Uuid::new_v4().to_string(), &two_question_answers())
+        .await
+        .expect_err("unknown id");
+    assert!(unknown.contains("no longer pending"), "{unknown}");
+    let unknown_skip = runtime
+        .skip_question(&Uuid::new_v4().to_string())
+        .await
+        .expect_err("unknown skip id");
+    assert!(unknown_skip.contains("no longer pending"), "{unknown_skip}");
+
+    // Submit the valid answer set: pending clears, tool resumes and the turn
+    // finishes with the model's follow-up.
+    let resolved = runtime
+        .answer_question(&id, &two_question_answers())
+        .await
+        .expect("valid answers accepted");
+    assert_eq!(resolved.id, pending[0].id);
+    assert_eq!(resolved.status, QuestionResolution::Answered);
+    assert!(runtime.pending_questions().is_empty());
+    let resolved_events = wait_for_question_resolved(&question_sink, 1, EVENT_TIMEOUT).await;
+    assert_eq!(resolved_events[0].id, pending[0].id);
+    assert_eq!(resolved_events[0].status, QuestionResolution::Answered);
+
+    let finished = wait_for_turn_finished(&sink, session_id, EVENT_TIMEOUT).await;
+    match finished {
+        AgentEvent::TurnFinished { steps, reason, .. } => {
+            assert_eq!(steps, 2, "question step + final answer step");
+            assert_eq!(reason, TurnStopReason::Completed);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(!snapshot.busy);
+    assert!(runtime.pending_questions().is_empty());
+    assert_eq!(
+        question_sink.resolved().len(),
+        1,
+        "exactly one resolution event"
+    );
+
+    // The second provider request carries the model-facing answer text with
+    // the selected labels and the custom "Other" answer.
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 2, "question step + final step");
+    let second = &requests[1];
+    assert!(
+        second.contains("User has answered your questions"),
+        "answer text missing from the resumed provider request: {second}"
+    );
+    assert!(
+        second.contains(r#"\"Which framework should we use?\"=\"Svelte\""#),
+        "single-select answer missing from the resumed provider request: {second}"
+    );
+    assert!(
+        second.contains(r#"\"Which features do you want?\"=\"Auth, Search, SSO\""#),
+        "multi-select + custom answer missing from the resumed provider request: {second}"
+    );
+    assert!(second.contains("You can now continue with the user's answers in mind."));
+
+    // Persisted transcript: one question tool call, a non-error result with the
+    // answers, and the model's final assistant text.
+    let tool_result = snapshot
+        .messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .find_map(|part| match part {
+            MessagePart::ToolResult {
+                name,
+                output,
+                is_error,
+                ..
+            } if name == "question" => Some((output.clone(), *is_error)),
+            _ => None,
+        })
+        .expect("question tool result persisted");
+    assert!(!tool_result.1, "answered question result is not an error");
+    assert!(tool_result
+        .0
+        .contains("\"Which framework should we use?\"=\"Svelte\""));
+    assert!(tool_result
+        .0
+        .contains("\"Which features do you want?\"=\"Auth, Search, SSO\""));
+    let assistant_text: String = snapshot
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::Assistant)
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            MessagePart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        assistant_text,
+        "Great - I will use Svelte with auth and search."
+    );
+    let tool_calls = snapshot
+        .messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .filter(|part| matches!(part, MessagePart::ToolCall { name, .. } if name == "question"))
+        .count();
+    assert_eq!(tool_calls, 1);
+
+    // ToolCallCompleted output is the model-facing answer text and not an error.
+    let events = sink.events();
+    let completed = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolCallCompleted {
+                name,
+                output,
+                is_error,
+                call_id,
+                ..
+            } if name == "question" => Some((call_id.clone(), output.clone(), *is_error)),
+            _ => None,
+        })
+        .expect("question tool_call_completed");
+    assert_eq!(completed.0, "toolu_q_answer");
+    assert!(!completed.2);
+    assert!(completed.1.contains("Svelte"));
+    assert!(completed.1.contains("SSO"));
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+/// Skipping resolves the tool with a clear, non-error "user declined" result;
+/// the turn continues and the model sees the decline instead of hanging.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skipped_question_resumes_the_turn_with_a_declined_result() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(question_tool_turn(
+            "toolu_q_skip",
+            &json!({"questions": [{
+                "question": "Proceed with the refactor?",
+                "header": "Confirm",
+                "options": [{"label": "Yes"}, {"label": "No"}]
+            }]}),
+        )),
+        ScriptedTurn::new(text_turn(
+            "Understood - I will proceed carefully on my own.",
+        )),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let question_sink = Arc::new(RecordingQuestionSink::default());
+    let broker = Arc::new(QuestionBroker::new(question_sink.clone()));
+    let (runtime, sink) = start_runtime_with_questions(&fixture, Arc::clone(&broker)).await;
+
+    let accepted = runtime
+        .send_prompt("refactor the module")
+        .await
+        .expect("prompt accepted");
+    let session_id = accepted.session_id;
+    let pending = wait_for_pending_questions(&runtime, 1, EVENT_TIMEOUT).await;
+    let id = pending[0].id.to_string();
+
+    let resolved = runtime.skip_question(&id).await.expect("skip accepted");
+    assert_eq!(resolved.status, QuestionResolution::Skipped);
+    assert!(runtime.pending_questions().is_empty());
+    let resolved_events = wait_for_question_resolved(&question_sink, 1, EVENT_TIMEOUT).await;
+    assert_eq!(resolved_events[0].status, QuestionResolution::Skipped);
+
+    // Duplicate skip is a clean stale error.
+    let duplicate = runtime
+        .skip_question(&id)
+        .await
+        .expect_err("skipping twice");
+    assert!(duplicate.contains("no longer pending"), "{duplicate}");
+
+    let finished = wait_for_turn_finished(&sink, session_id, EVENT_TIMEOUT).await;
+    match finished {
+        AgentEvent::TurnFinished { steps, reason, .. } => {
+            assert_eq!(steps, 2);
+            assert_eq!(reason, TurnStopReason::Completed);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(!snapshot.busy);
+
+    // The resumed provider request carries the clear decline text (not an
+    // "answered" message), so the model knows the user did not answer.
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 2);
+    let second = &requests[1];
+    assert!(
+        second.contains("The user declined to answer your questions"),
+        "declined text missing from the resumed request: {second}"
+    );
+    assert!(second.contains("Proceed with the refactor?"));
+    assert!(second.contains("Unanswered"));
+    assert!(!second.contains("User has answered your questions"));
+
+    let tool_result = snapshot
+        .messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .find_map(|part| match part {
+            MessagePart::ToolResult {
+                name,
+                output,
+                is_error,
+                ..
+            } if name == "question" => Some((output.clone(), *is_error)),
+            _ => None,
+        })
+        .expect("question tool result persisted");
+    assert!(
+        !tool_result.1,
+        "a skipped question is a normal non-error result"
+    );
+    assert!(tool_result
+        .0
+        .starts_with("The user declined to answer your questions"));
+    assert!(tool_result.0.contains("Continue with your best judgment"));
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+/// Stop/cancel clears the pending question synchronously, ends the turn as
+/// `Cancelled`, never hangs the UI/tool, and the next prompt still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_turn_clears_the_pending_question_and_the_next_prompt_still_runs() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(question_tool_turn("toolu_q_cancel", &two_question_args())),
+        ScriptedTurn::new(text_turn("Next turn works.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let question_sink = Arc::new(RecordingQuestionSink::default());
+    let broker = Arc::new(QuestionBroker::new(question_sink.clone()));
+    let (runtime, sink) = start_runtime_with_questions(&fixture, Arc::clone(&broker)).await;
+
+    let accepted = runtime
+        .send_prompt("ask me something")
+        .await
+        .expect("prompt accepted");
+    let session_id = accepted.session_id;
+    let pending = wait_for_pending_questions(&runtime, 1, EVENT_TIMEOUT).await;
+
+    assert!(runtime.cancel_turn().await.expect("cancel accepted"));
+    assert!(
+        runtime.pending_questions().is_empty(),
+        "Stop clears the pending question immediately"
+    );
+    let resolved_events = wait_for_question_resolved(&question_sink, 1, EVENT_TIMEOUT).await;
+    assert_eq!(resolved_events[0].id, pending[0].id);
+    assert_eq!(resolved_events[0].status, QuestionResolution::Cancelled);
+
+    let finished = wait_for_turn_finished(&sink, session_id, EVENT_TIMEOUT).await;
+    match finished {
+        AgentEvent::TurnFinished { reason, .. } => {
+            assert_eq!(reason, TurnStopReason::Cancelled);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    // The stale id can no longer be answered or skipped, and the tool result
+    // was not delivered as a successful answer.
+    let stale = runtime
+        .answer_question(&pending[0].id.to_string(), &two_question_answers())
+        .await
+        .expect_err("stale id after cancel");
+    assert!(stale.contains("no longer pending"), "{stale}");
+    assert!(!sink.events().iter().any(|event| matches!(
+        event,
+        AgentEvent::ToolCallCompleted { name, is_error: false, .. } if name == "question"
+    )));
+
+    // The cancelled runner is rebuilt for the next prompt; a normal turn runs.
+    let next = runtime
+        .send_prompt("hello again")
+        .await
+        .expect("next prompt accepted");
+    // The first (cancelled) turn_finished is already in the sink; wait for the
+    // completed turn of the rebuilt runner.
+    let finished = wait_for_event(
+        &sink,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::TurnFinished {
+                    session_id,
+                    steps: 1,
+                    reason: TurnStopReason::Completed,
+                } if *session_id == next.session_id
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("completed turn_finished for the next prompt");
+    assert!(matches!(finished, AgentEvent::TurnFinished { .. }));
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(!snapshot.busy);
+    assert!(runtime.pending_questions().is_empty());
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+/// Shutdown resolves/drops a pending question (no stuck tool task) and later
+/// answers are clean "shut down" errors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_clears_pending_questions_and_rejects_late_answers() {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(question_tool_turn(
+        "toolu_q_shutdown",
+        &two_question_args(),
+    ))])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let question_sink = Arc::new(RecordingQuestionSink::default());
+    let broker = Arc::new(QuestionBroker::new(question_sink.clone()));
+    let (runtime, _sink) = start_runtime_with_questions(&fixture, Arc::clone(&broker)).await;
+
+    let _accepted = runtime
+        .send_prompt("ask before shutdown")
+        .await
+        .expect("prompt accepted");
+    let pending = wait_for_pending_questions(&runtime, 1, EVENT_TIMEOUT).await;
+    runtime.shutdown().await;
+    assert!(runtime.pending_questions().is_empty());
+    let resolved_events = wait_for_question_resolved(&question_sink, 1, EVENT_TIMEOUT).await;
+    assert_eq!(resolved_events[0].id, pending[0].id);
+    assert_eq!(resolved_events[0].status, QuestionResolution::Cancelled);
+
+    let late = runtime
+        .answer_question(&pending[0].id.to_string(), &two_question_answers())
+        .await
+        .expect_err("late answer after shutdown");
+    assert!(late.contains("shut down"), "{late}");
+    let late_skip = runtime
+        .skip_question(&pending[0].id.to_string())
+        .await
+        .expect_err("late skip after shutdown");
+    assert!(late_skip.contains("shut down"), "{late_skip}");
+
+    provider.shutdown().await;
+}
+
+/// The `question` tool is read-only and therefore available in Plan mode too
+/// (asking has no side effects), while the shared CLI/TUI `Runtime::build`
+/// never registers it (no UI to answer).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn question_tool_is_available_in_plan_mode_but_not_on_the_cli_tui_runtime() {
+    // The CLI/TUI runtime built directly by `Runtime::build` has no broker and
+    // no `question` tool; the desktop runtime does.
+    let fixture = WorkspaceFixture::new("http://127.0.0.1:9");
+    let runtime_options = opencode_tui::runtime::RuntimeOptions::new(&fixture.workspace)
+        .with_paths(fixture.paths.clone())
+        .with_state_root(fixture.state_root.clone());
+    let shared = opencode_tui::runtime::Runtime::build(runtime_options)
+        .await
+        .expect("build shared CLI/TUI runtime");
+    let shared_names: Vec<&str> = shared.tools.iter().map(|tool| tool.name()).collect();
+    assert!(
+        !shared_names.contains(&"question"),
+        "CLI/TUI runtime must not expose the desktop-only question tool: {shared_names:?}"
+    );
+    assert!(shared_names.contains(&"read"));
+    shared.shutdown().await;
+
+    // Plan mode keeps the read-only question tool available end to end.
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(question_tool_turn(
+            "toolu_q_plan",
+            &json!({"questions": [{
+                "question": "Which area should the plan cover first?",
+                "options": [{"label": "Runtime"}, {"label": "UI"}]
+            }]}),
+        )),
+        ScriptedTurn::new(text_turn("The plan will cover the runtime first.")),
+    ])
+    .await;
+    let plan_fixture = WorkspaceFixture::new(&provider.base_url);
+    let question_sink = Arc::new(RecordingQuestionSink::default());
+    let broker = Arc::new(QuestionBroker::new(question_sink.clone()));
+    let (runtime, sink) = start_runtime_with_questions(&plan_fixture, Arc::clone(&broker)).await;
+    let mode = runtime
+        .switch_mode(AgentMode::Plan)
+        .await
+        .expect("switch to plan");
+    assert_eq!(mode, AgentMode::Plan);
+    let accepted = runtime
+        .send_prompt("plan the work")
+        .await
+        .expect("plan prompt accepted");
+    let pending = wait_for_pending_questions(&runtime, 1, EVENT_TIMEOUT).await;
+    let id = pending[0].id.to_string();
+    let answered = runtime
+        .answer_question(
+            &id,
+            &[QuestionAnswerInput {
+                selected: vec![0],
+                custom: None,
+            }],
+        )
+        .await
+        .expect("plan-mode answer accepted");
+    assert_eq!(answered.status, QuestionResolution::Answered);
+    let finished = wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].contains("User has answered your questions"));
+    assert!(
+        requests[1].contains(r#"\"Which area should the plan cover first?\"=\"Runtime\""#),
+        "plan-mode answer missing from the resumed request: {}",
+        requests[1]
+    );
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+/// Full JS → Tauri command → `AppRuntime` → `TauriQuestionSink` → Tauri event
+/// round trip with the mock Tauri runtime: `pending_questions` (camelCase
+/// `questionId` on `answer_question`), invalid-answer clean JS error keeping
+/// the question pending, answer, skip, stale errors, and the real
+/// `question-asked` / `question-resolved` payloads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn question_ipc_commands_and_events_round_trip_through_the_mock_tauri_runtime() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(question_tool_turn("toolu_q_ipc", &two_question_args())),
+        ScriptedTurn::new(text_turn("IPC answers received.")),
+        ScriptedTurn::new(question_tool_turn(
+            "toolu_q_ipc_skip",
+            &json!({"questions": [{
+                "question": "Continue with the next step?",
+                "header": "Continue",
+                "options": [{"label": "Yes"}, {"label": "No"}]
+            }]}),
+        )),
+        ScriptedTurn::new(text_turn("Skipped - moving on.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let question_sink: Arc<dyn QuestionEventSink> =
+        Arc::new(TauriQuestionSink::new(app.handle().clone()));
+    let broker = Arc::new(QuestionBroker::new(question_sink));
+    let sink = Arc::new(RecordingSink::new());
+    let event_sink: Arc<dyn EventSink> = sink.clone();
+    let runtime = Arc::new(
+        AppRuntime::start(
+            fixture.options().with_questions(Arc::clone(&broker)),
+            event_sink,
+        )
+        .await,
+    );
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+    // The frontend uses `@tauri-apps/api` `listen()`, which registers an
+    // `EventTarget::Any` listener; `listen_any` mirrors that and receives the
+    // `emit_to(webview("main"))` question events (an app-level `listen` only
+    // hears `EventTarget::App` events).
+    let captured_asked: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let asked_sink = Arc::clone(&captured_asked);
+    app.listen_any(crate::QUESTION_ASKED_EVENT, move |event| {
+        if let Ok(value) = serde_json::from_str::<Value>(event.payload()) {
+            match asked_sink.lock() {
+                Ok(mut guard) => guard.push(value),
+                Err(poisoned) => poisoned.into_inner().push(value),
+            }
+        }
+    });
+    let captured_resolved: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let resolved_sink = Arc::clone(&captured_resolved);
+    app.listen_any(crate::QUESTION_RESOLVED_EVENT, move |event| {
+        if let Ok(value) = serde_json::from_str::<Value>(event.payload()) {
+            match resolved_sink.lock() {
+                Ok(mut guard) => guard.push(value),
+                Err(poisoned) => poisoned.into_inner().push(value),
+            }
+        }
+    });
+
+    // No pending questions on a fresh host.
+    let empty =
+        invoke_ipc(&webview, "pending_questions", json!({})).expect("pending_questions IPC ok");
+    assert_eq!(empty, json!([]));
+
+    let sent = invoke_ipc(&webview, "send_prompt", json!({"prompt": "choose a stack"}))
+        .expect("send_prompt IPC ok");
+    let session_id = sent["session_id"].as_str().expect("session id").to_owned();
+
+    // `question-asked` reaches a real Tauri listener with the documented payload.
+    let asked = wait_for_captured_event(&captured_asked, |_| true, EVENT_TIMEOUT).await;
+    assert_eq!(asked["session_id"], session_id.as_str());
+    assert_eq!(asked["call_id"], "toolu_q_ipc");
+    assert!(asked["created_at"].is_i64());
+    assert!(asked["id"].is_string());
+    let id = asked["id"].as_str().expect("question id").to_owned();
+    assert_eq!(
+        asked["questions"][0]["question"],
+        "Which framework should we use?"
+    );
+    assert_eq!(asked["questions"][0]["header"], "Framework");
+    assert_eq!(asked["questions"][0]["multiple"], false);
+    assert_eq!(asked["questions"][0]["custom"], true);
+    assert_eq!(asked["questions"][0]["options"][0]["label"], "React");
+    assert_eq!(
+        asked["questions"][0]["options"][0]["description"],
+        "Component UI"
+    );
+    assert_eq!(asked["questions"][1]["multiple"], true);
+
+    // `pending_questions` returns the same payload for reload/reconnect.
+    let pending =
+        invoke_ipc(&webview, "pending_questions", json!({})).expect("pending_questions IPC ok");
+    assert_eq!(pending.as_array().map(Vec::len), Some(1));
+    assert_eq!(pending[0]["id"], id.as_str());
+    assert_eq!(
+        pending[0]["questions"][0]["question"],
+        "Which framework should we use?"
+    );
+    assert_eq!(
+        pending[0]["questions"][1]["options"]
+            .as_array()
+            .map(Vec::len),
+        Some(3)
+    );
+
+    // JS `questionId` maps to Rust `question_id`; invalid answers are a clean
+    // JS error and leave the question pending.
+    let bad = invoke_ipc(
+        &webview,
+        "answer_question",
+        json!({
+            "questionId": id,
+            "answers": [
+                {"selected": [9], "custom": null},
+                {"selected": [0], "custom": null}
+            ]
+        }),
+    )
+    .expect_err("invalid answer is a clean IPC error");
+    assert!(
+        bad.as_str().unwrap_or_default().contains("invalid answer"),
+        "{bad:?}"
+    );
+    let still =
+        invoke_ipc(&webview, "pending_questions", json!({})).expect("pending_questions IPC ok");
+    assert_eq!(still.as_array().map(Vec::len), Some(1));
+
+    // Submit the valid answer set through IPC.
+    let answered = invoke_ipc(
+        &webview,
+        "answer_question",
+        json!({
+            "questionId": id,
+            "answers": [
+                {"selected": [1], "custom": null},
+                {"selected": [0, 2], "custom": "SSO"}
+            ]
+        }),
+    )
+    .expect("answer_question IPC ok");
+    assert_eq!(answered["id"], id.as_str());
+    assert_eq!(answered["status"], "answered");
+    let resolved = wait_for_captured_event(
+        &captured_resolved,
+        |event| event["id"] == id.as_str(),
+        EVENT_TIMEOUT,
+    )
+    .await;
+    assert_eq!(resolved["status"], "answered");
+    let cleared =
+        invoke_ipc(&webview, "pending_questions", json!({})).expect("pending_questions IPC ok");
+    assert_eq!(cleared, json!([]));
+    // Stale and malformed ids are clean JS errors.
+    let stale = invoke_ipc(
+        &webview,
+        "answer_question",
+        json!({"questionId": id, "answers": [{"selected": [0]}, {"selected": [0]}]}),
+    )
+    .expect_err("stale id");
+    assert!(
+        stale
+            .as_str()
+            .unwrap_or_default()
+            .contains("no longer pending"),
+        "{stale:?}"
+    );
+    let malformed = invoke_ipc(
+        &webview,
+        "skip_question",
+        json!({"questionId": "not-a-uuid"}),
+    )
+    .expect_err("malformed id");
+    assert!(
+        malformed
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid question id"),
+        "{malformed:?}"
+    );
+
+    // Let the first turn finish, then start a second question turn and skip it
+    // through IPC (`skip_question` with `questionId`).
+    let first_finished = wait_for_event(
+        &sink,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::TurnFinished {
+                    reason: TurnStopReason::Completed,
+                    steps: 2,
+                    ..
+                }
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("first turn finished");
+    assert!(matches!(first_finished, AgentEvent::TurnFinished { .. }));
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    let second = invoke_ipc(&webview, "send_prompt", json!({"prompt": "continue"}))
+        .expect("second send_prompt IPC ok");
+    assert_eq!(second["session_id"], session_id.as_str());
+    let asked_two = wait_for_captured_event(
+        &captured_asked,
+        |event| event["call_id"] == "toolu_q_ipc_skip",
+        EVENT_TIMEOUT,
+    )
+    .await;
+    let second_id = asked_two["id"]
+        .as_str()
+        .expect("second question id")
+        .to_owned();
+    let skipped = invoke_ipc(&webview, "skip_question", json!({"questionId": second_id}))
+        .expect("skip_question IPC ok");
+    assert_eq!(skipped["id"], second_id.as_str());
+    assert_eq!(skipped["status"], "skipped");
+    let resolved_skip = wait_for_captured_event(
+        &captured_resolved,
+        |event| event["id"] == second_id.as_str(),
+        EVENT_TIMEOUT,
+    )
+    .await;
+    assert_eq!(resolved_skip["status"], "skipped");
+
+    let second_finished = wait_for_event(
+        &sink,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::TurnFinished {
+                    reason: TurnStopReason::Completed,
+                    steps: 2,
+                    ..
+                }
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("second turn finished");
+    assert!(matches!(second_finished, AgentEvent::TurnFinished { .. }));
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(!snapshot.busy);
+    assert!(runtime.pending_questions().is_empty());
+
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1].contains("User has answered your questions"));
+    assert!(requests[1].contains(r#"\"Which framework should we use?\"=\"Svelte\""#));
+    assert!(requests[3].contains("The user declined to answer your questions"));
+    assert!(requests[3].contains("Continue with the next step?"));
 
     runtime.shutdown().await;
     provider.shutdown().await;

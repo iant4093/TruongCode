@@ -1,6 +1,6 @@
 //! T38 — browser agent tools, bridged directly from the runtime to the
-//! desktop [`BrowserManager`](crate::browser::BrowserManager) (no HTTP, no
-//! second bus, no page IPC).
+//! desktop [`crate::browser::BrowserManager`] (no HTTP, no second bus, no page
+//! IPC).
 //!
 //! Twelve tools are registered on every desktop runtime that has a browser
 //! manager attached:

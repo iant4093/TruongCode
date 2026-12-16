@@ -35,6 +35,8 @@ pub mod dto;
 pub mod export_file;
 pub mod mcp_import;
 pub mod open_in;
+pub mod question_tools;
+pub mod questions;
 pub mod remote;
 pub mod session_search;
 pub mod settings;
@@ -56,18 +58,18 @@ pub use browser::{
     BrowserBounds, BrowserManager, BrowserState, BROWSER_STATE_EVENT, BROWSER_WEBVIEW_LABEL,
 };
 pub use commands::{
-    add_permission_rule, apply_opencode_mcp_import, bootstrap, cancel_turn, compact_now,
-    complete_setup, create_worktree, delete_mcp_server, delete_session, export_session_json,
-    fork_session, fork_session_from_message, get_composer_menu, get_home_overview,
-    get_settings_overview, get_setup_info, list_models, list_projects, list_sessions,
-    list_workspace_tree, list_worktrees, load_session, new_session, open_in_editor,
-    open_in_editors, open_session_anywhere, open_workspace, preview_opencode_mcp_import,
-    read_clipboard_text, read_image_attachment, read_workspace_file, remove_permission_rule,
-    remove_worktree, rename_session, reply_permission, reveal_in_file_manager, review_session,
-    rewind_session_to_message, search_sessions, search_workspace_files, send_prompt,
-    set_mcp_server_enabled, set_model, set_permission, set_reasoning_effort, set_subagent_model,
-    set_title_model, switch_mode, undo_snapshot, upsert_mcp_server, workspace_relative_path,
-    write_session_export,
+    add_permission_rule, answer_question, apply_opencode_mcp_import, bootstrap, cancel_turn,
+    compact_now, complete_setup, create_worktree, delete_mcp_server, delete_session,
+    export_session_json, fork_session, fork_session_from_message, get_composer_menu,
+    get_home_overview, get_settings_overview, get_setup_info, list_models, list_projects,
+    list_sessions, list_workspace_tree, list_worktrees, load_session, new_session, open_in_editor,
+    open_in_editors, open_session_anywhere, open_workspace, pending_questions,
+    preview_opencode_mcp_import, read_clipboard_text, read_image_attachment, read_workspace_file,
+    remove_permission_rule, remove_worktree, rename_session, reply_permission,
+    reveal_in_file_manager, review_session, rewind_session_to_message, search_sessions,
+    search_workspace_files, send_prompt, set_mcp_server_enabled, set_model, set_permission,
+    set_reasoning_effort, set_subagent_model, set_title_model, skip_question, switch_mode,
+    undo_snapshot, upsert_mcp_server, workspace_relative_path, write_session_export,
 };
 pub use dto::{
     ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto, McpImportApplyResult,
@@ -76,6 +78,13 @@ pub use dto::{
     SessionDetail, SessionDto, SessionExport, SettingsOverview, UndoResult, WorkspaceSnapshot,
 };
 pub use open_in::OpenInEditor;
+pub use question_tools::{QuestionTool, QUESTION_TOOL_NAME};
+pub use questions::{
+    AnswerValue, NullQuestionSink, PendingQuestion, QuestionAnswerInput, QuestionBroker,
+    QuestionError, QuestionEventSink, QuestionOption, QuestionOutcome, QuestionPrompt,
+    QuestionResolution, QuestionResolved, QuestionWait, TauriQuestionSink, QUESTION_ASKED_EVENT,
+    QUESTION_RESOLVED_EVENT,
+};
 pub use remote::{
     build_router, remote_regenerate_pin, remote_start, remote_status, remote_stop,
     remote_tailscale_disable, remote_tailscale_enable, remote_tailscale_refresh, RemoteAuth,
@@ -115,11 +124,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // the runtime can register the browser agent tools against it. No
             // native webview exists until the first navigation.
             let browser = Arc::new(browser::BrowserManager::new(handle.clone()));
+            // T43: pending-question broker shared by the AppRuntime and every
+            // runtime rebuild. The Tauri sink emits `question-asked` /
+            // `question-resolved` only to the `main` webview.
+            let question_sink: Arc<dyn questions::QuestionEventSink> =
+                Arc::new(questions::TauriQuestionSink::new(handle.clone()));
+            let questions = Arc::new(questions::QuestionBroker::new(question_sink));
             // Build the in-process runtime before the window is shown so the
             // event bridge is subscribed before any session can be created.
             // Missing config/auth is stored as a clean startup error.
             let runtime = tauri::async_runtime::block_on(AppRuntime::start(
-                DesktopOptions::default().with_browser(Arc::clone(&browser)),
+                DesktopOptions::default()
+                    .with_browser(Arc::clone(&browser))
+                    .with_questions(Arc::clone(&questions)),
                 sink,
             ));
             let runtime = Arc::new(runtime);
@@ -128,6 +145,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Arc::new(TauriTerminalSink::new(handle.clone()));
             let terminals = Arc::new(TerminalManager::new(terminal_sink));
             app.manage(runtime);
+            app.manage(questions);
             app.manage(remote);
             app.manage(terminals);
             app.manage(browser);
@@ -218,6 +236,9 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             read_image_attachment,
             cancel_turn,
             reply_permission,
+            pending_questions,
+            answer_question,
+            skip_question,
             switch_mode,
             list_sessions,
             list_projects,

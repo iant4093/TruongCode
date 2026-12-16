@@ -454,6 +454,10 @@ function ComposerImpl({
       queueMicrotask(() => {
         const textarea = textareaRef.current;
         if (!textarea) return;
+        // T43: the agent question dock owns focus while it is pending. A send's
+        // optimistic focus bump is queued before the question event renders the
+        // dock, so without this guard it would steal focus from the first option.
+        if (document.querySelector('[data-question-dock]') !== null) return;
         textarea.focus();
         const end = textarea.value.length;
         textarea.setSelectionRange(end, end);
