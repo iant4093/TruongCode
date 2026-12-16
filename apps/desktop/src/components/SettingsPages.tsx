@@ -22,6 +22,7 @@ import { openExternalUrl } from '../lib/tauri';
 import {
   CODE_FONT_OPTIONS,
   COLOR_SCHEME_NOTE,
+  INTERFACE_LAYOUT_OPTIONS,
   COLOR_SCHEME_OPTIONS,
   REDUCE_MOTION_OPTIONS,
   UI_FONT_OPTIONS,
@@ -30,6 +31,7 @@ import {
   providerVisibilitySummary,
   reduceMotionDescription,
   type CodeFontId,
+  type InterfaceLayout,
   type UiFontId,
   type UiPreferences,
   type ZoomPercent,
@@ -154,6 +156,29 @@ export function PreferencesPanel({
             Preferences
           </h3>
         </div>
+      </div>
+
+      <SectionTitle>Interface</SectionTitle>
+      <div className="card settings-pref-card" role="group" aria-label="Interface layout">
+        <Row title="Interface layout" description="Side tabs or top tabs.">
+          <SegmentedControl
+            label="Interface layout"
+            value={preferences.interfaceLayout}
+            options={INTERFACE_LAYOUT_OPTIONS}
+            onChange={(next) =>
+              onChangePreferences({ interfaceLayout: next as InterfaceLayout })
+            }
+          />
+        </Row>
+        {preferences.interfaceLayout === 'side' && (
+          <Row title="Sidebar" description="Toggle with ⇧⌘B.">
+            <ToggleSwitch
+              checked={preferences.sidebarVisible}
+              onChange={(next) => onChangePreferences({ sidebarVisible: next })}
+              label="Show sidebar"
+            />
+          </Row>
+        )}
       </div>
 
       <div className="card settings-pref-card" role="group" aria-label="Composer and permission preferences">
