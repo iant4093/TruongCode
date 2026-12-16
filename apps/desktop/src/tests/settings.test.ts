@@ -59,6 +59,7 @@ describe('settings tabs', () => {
       'models',
       'commands',
       'agents',
+      'skills',
       'projects',
       'worktrees',
       'about',
@@ -75,6 +76,7 @@ describe('settings tabs', () => {
       'Models',
       'Commands',
       'Agents',
+      'Skills',
       'Projects',
       'Worktrees',
       'About',
@@ -88,10 +90,12 @@ describe('settings tabs', () => {
     expect(ids.indexOf('server')).toBe(ids.indexOf('about') + 1);
     expect(ids.indexOf('worktrees')).toBe(ids.indexOf('projects') + 1);
     // T79: the Commands manager sits right after Models; T82 adds the Agents
-    // manager right after Commands (before Projects).
+    // manager right after Commands; T86 adds the Skills manager right after
+    // Agents (before Projects).
     expect(ids.indexOf('commands')).toBe(ids.indexOf('models') + 1);
     expect(ids.indexOf('agents')).toBe(ids.indexOf('commands') + 1);
-    expect(ids.indexOf('projects')).toBe(ids.indexOf('agents') + 1);
+    expect(ids.indexOf('skills')).toBe(ids.indexOf('agents') + 1);
+    expect(ids.indexOf('projects')).toBe(ids.indexOf('skills') + 1);
     for (const omitted of ['extensions', 'pairing', 'browser', 'experimental', 'questions']) {
       expect(ids).not.toContain(omitted);
     }

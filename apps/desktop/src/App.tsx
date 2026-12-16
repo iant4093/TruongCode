@@ -48,6 +48,7 @@ import {
   createWorktree,
   deleteCustomAgent,
   deleteCustomCommand,
+  deleteCustomSkill,
   deleteMcpServer,
   deleteSession,
   exportSessionJson,
@@ -91,6 +92,7 @@ import {
   redoSnapshot,
   saveCustomAgent,
   saveCustomCommand,
+  saveCustomSkill,
   sendPrompt,
   sendPromptToSession,
   setAgent,
@@ -119,6 +121,8 @@ import {
   type CustomAgentScope,
   type CustomCommandInput,
   type CustomCommandScope,
+  type CustomSkillInput,
+  type CustomSkillScope,
   type HomeOverview,
   type HomeSession,
   type McpAuthChangedEvent,
@@ -3201,6 +3205,86 @@ export function App() {
     } catch (reason) {
       const message = describeError(reason);
       pushToast('error', `Could not delete the agent: ${message}`);
+      return message;
+    }
+  }
+
+  // Custom skill management (T86). Each handler writes one
+  // `.opencode/skills/<id>/SKILL.md` (project) or `skills/<id>/SKILL.md`
+  // (global) file on the host, resolves with the refreshed overview, forces
+  // the composer menu to reload so `@Skills` includes the change immediately
+  // (the host also reads skills live for the menu), and triggers a bootstrap
+  // resync so the idle runtime's `skill` tool registry and prompt listing pick
+  // up the change. Saving/deleting while a turn runs is allowed: the turn
+  // keeps running and the next turn uses the saved skill; the host applies the
+  // deferred displayed-runtime refresh on the next idle snapshot. Returns the
+  // clean host error (or null on success) so the editor/delete dialogs can show
+  // it inline.
+  async function handleSaveCustomSkill(input: CustomSkillInput): Promise<string | null> {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) {
+      const message = 'Settings are read-only right now; try again in a moment.';
+      pushToast('error', message);
+      return message;
+    }
+    const wasBusy = cur.board.busy;
+    settingsSeqRef.current += 1;
+    try {
+      const overview = await saveCustomSkill(input);
+      update((s) => ({
+        ...s,
+        settingsOverview: overview,
+        settingsLoading: false,
+        settingsError: null,
+      }));
+      composerMenuAtRef.current = 0;
+      void refreshComposerMenu(true);
+      void resync();
+      const scopeLabel = input.scope === 'project' ? 'project' : 'global';
+      pushToast(
+        'success',
+        wasBusy
+          ? `Skill @${input.id.trim()} saved to ${scopeLabel} skills. @Skills updates now; the skill tool and prompt listing refresh when this turn finishes.`
+          : `Skill @${input.id.trim()} saved to ${scopeLabel} skills.`,
+      );
+      return null;
+    } catch (reason) {
+      const message = describeError(reason);
+      pushToast('error', `Could not save the skill: ${message}`);
+      return message;
+    }
+  }
+
+  async function handleDeleteCustomSkill(id: string, scope: CustomSkillScope): Promise<string | null> {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) {
+      const message = 'Settings are read-only right now; try again in a moment.';
+      pushToast('error', message);
+      return message;
+    }
+    const wasBusy = cur.board.busy;
+    settingsSeqRef.current += 1;
+    try {
+      const overview = await deleteCustomSkill(id, scope);
+      update((s) => ({
+        ...s,
+        settingsOverview: overview,
+        settingsLoading: false,
+        settingsError: null,
+      }));
+      composerMenuAtRef.current = 0;
+      void refreshComposerMenu(true);
+      void resync();
+      pushToast(
+        'success',
+        wasBusy
+          ? `Skill @${id} deleted from ${scope} skills. @Skills updates now; the skill tool and prompt listing refresh when this turn finishes.`
+          : `Skill @${id} deleted from ${scope} skills.`,
+      );
+      return null;
+    } catch (reason) {
+      const message = describeError(reason);
+      pushToast('error', `Could not delete the skill: ${message}`);
       return message;
     }
   }
@@ -10908,6 +10992,8 @@ export function App() {
         onDeleteCustomCommand={handleDeleteCustomCommand}
         onSaveCustomAgent={handleSaveCustomAgent}
         onDeleteCustomAgent={handleDeleteCustomAgent}
+        onSaveCustomSkill={handleSaveCustomSkill}
+        onDeleteCustomSkill={handleDeleteCustomSkill}
         setupInfo={state.settingsSetup}
         setupLoading={state.settingsSetupLoading}
         setupError={state.settingsSetupError}

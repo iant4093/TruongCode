@@ -62,6 +62,8 @@ function overview(mcpRules: PermissionPatternRule[]): SettingsOverview {
     custom_agent_rows: [],
     custom_commands: [],
     custom_command_notices: [],
+    custom_skill_rows: [],
+    custom_skill_notices: [],
     permissions,
     mcp_servers: [],
   };

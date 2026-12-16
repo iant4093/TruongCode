@@ -373,6 +373,14 @@ pub struct SettingsOverview {
     /// Non-fatal custom-command loader notices (skipped malformed/symlinked
     /// files or directories); secret-free.
     pub custom_command_notices: Vec<String>,
+    /// T86: every custom-skill file row for Settings → Skills (project and
+    /// global scopes, including shadowed rows), read live from disk.
+    /// Instructions bodies are user content shown only in their own Settings
+    /// editor.
+    pub custom_skill_rows: Vec<CustomSkillRowDto>,
+    /// Non-fatal custom-skill loader notices (skipped malformed/symlinked
+    /// files or folders); secret-free.
+    pub custom_skill_notices: Vec<String>,
 }
 
 /// One custom command file row for Settings → Commands (T79).
@@ -416,6 +424,51 @@ pub struct CustomCommandInputDto {
     #[serde(default)]
     pub argument_hint: Option<String>,
     /// Required prompt template body (≤16 KiB).
+    pub body: String,
+    /// `project` or `global`.
+    pub scope: String,
+}
+
+/// One custom skill file row for Settings → Skills (T86).
+///
+/// Lists every valid project/global `SKILL.md`: a global skill shadowed by a
+/// same-id project skill stays visible with `shadowed = true`. `id` is the
+/// folder name under `skills/`; `name` is the display `name` frontmatter
+/// (defaulting to the id); `body` is the Markdown body after the frontmatter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSkillRowDto {
+    /// Skill id (folder name, e.g. `release-notes`).
+    pub id: String,
+    /// Display name (`name` frontmatter, or the id when absent).
+    pub name: String,
+    /// One-line `description` frontmatter, or `None` when absent.
+    pub description: Option<String>,
+    /// Instructions body (Markdown after the frontmatter) for the editor.
+    pub body: String,
+    /// `project` (`.opencode/skills`) or `global` (`skills`) layer.
+    pub scope: String,
+    /// Source `SKILL.md` path, normalized to `/` separators (display only).
+    pub path: String,
+    /// True for a project row that overrides a same-id global skill.
+    pub overrides_global: bool,
+    /// True for a global row hidden by a same-id project skill.
+    pub shadowed: bool,
+    /// Names of unknown frontmatter keys preserved verbatim on edit.
+    pub extra_fields: Vec<String>,
+}
+
+/// Editor input for `save_custom_skill` (T86): the validated fields of one
+/// project or global `<id>/SKILL.md` file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSkillInputDto {
+    /// Skill id (`[a-z0-9][a-z0-9_-]{0,31}`); locked on edit.
+    pub id: String,
+    /// Optional display name (`name` frontmatter); blank/`null` = the id.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Required one-line description (≤240 characters).
+    pub description: String,
+    /// Required instructions body (≤32 KiB).
     pub body: String,
     /// `project` or `global`.
     pub scope: String,

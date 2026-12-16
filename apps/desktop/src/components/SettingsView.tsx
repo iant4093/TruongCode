@@ -25,12 +25,15 @@ import {
   Server,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
 } from 'lucide-react';
 import type {
   CustomAgentInput,
   CustomAgentScope,
   CustomCommandInput,
   CustomCommandScope,
+  CustomSkillInput,
+  CustomSkillScope,
   HomeOverview,
   McpServerInput,
   PermissionEffect,
@@ -51,6 +54,7 @@ import type { ContextMenuPoint } from '../lib/contextMenu';
 import type { ShellPhase } from './Sidebar';
 import { CommandsPanel } from './CommandsPanel';
 import { AgentsPanel } from './AgentsPanel';
+import { SkillsPanel } from './SkillsPanel';
 import { McpPanel, PermissionsPanel, ShortcutsPanel } from './SettingsPanels';
 import { WorktreesPanel } from './WorktreesPanel';
 import {
@@ -73,6 +77,7 @@ const SETTINGS_TAB_ICONS = {
   models: Boxes,
   commands: Command,
   agents: Bot,
+  skills: Sparkles,
   projects: Folder,
   worktrees: GitBranch,
   about: Info,
@@ -114,6 +119,8 @@ export function SettingsView({
   onDeleteCustomCommand,
   onSaveCustomAgent,
   onDeleteCustomAgent,
+  onSaveCustomSkill,
+  onDeleteCustomSkill,
   setupInfo,
   setupLoading,
   setupError,
@@ -220,6 +227,10 @@ export function SettingsView({
   onSaveCustomAgent: (input: CustomAgentInput) => Promise<string | null>;
   /** T82: delete one project/global custom agent; resolves with the host error or null. */
   onDeleteCustomAgent: (name: string, scope: CustomAgentScope) => Promise<string | null>;
+  /** T86: save (create/edit) one custom skill; resolves with the host error or null. */
+  onSaveCustomSkill: (input: CustomSkillInput) => Promise<string | null>;
+  /** T86: delete one project/global custom skill; resolves with the host error or null. */
+  onDeleteCustomSkill: (id: string, scope: CustomSkillScope) => Promise<string | null>;
   setupInfo: SetupInfo | null;
   setupLoading: boolean;
   setupError: string | null;
@@ -515,6 +526,19 @@ export function SettingsView({
               onRetry={onRefreshOverview}
               onSave={onSaveCustomAgent}
               onDelete={onDeleteCustomAgent}
+            />
+          )}
+
+          {activeTab === 'skills' && (
+            <SkillsPanel
+              phase={phase}
+              locked={inFlight}
+              overview={overview}
+              loading={overviewLoading}
+              error={overviewError}
+              onRetry={onRefreshOverview}
+              onSave={onSaveCustomSkill}
+              onDelete={onDeleteCustomSkill}
             />
           )}
 

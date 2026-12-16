@@ -106,13 +106,12 @@ use opencode_tools::glob::GlobTool;
 use opencode_tools::grep::GrepTool;
 use opencode_tools::list::ListTool;
 use opencode_tools::read::ReadTool;
-use opencode_tools::skill::SkillTool;
 use opencode_tools::todowrite::TodoWriteTool;
 use opencode_tools::webfetch::WebfetchTool;
 use opencode_tools::write::WriteTool;
 
 use crate::model_prompt::optimize_system_prompt;
-use crate::skills::{compose_system_prompt_with_skills, skill_infos};
+use crate::skills::{compose_system_prompt_with_skills, LiveSkillTool};
 
 /// Environment variable naming an alternate model catalog TOML file.
 ///
@@ -723,9 +722,14 @@ impl Runtime {
             Arc::new(TodoWriteTool::new()),
         ];
         // `skill` is registered only when skills exist, so a workspace with no
-        // skill files advertises the same tool list as before T33.
+        // skill files advertises the same tool list as before T33. T86: the
+        // tool re-reads the skill files at call time, so a long-lived TUI
+        // session picks up hand-edited/added/removed skills without a restart.
         if !loaded.skills.is_empty() {
-            tools.push(Arc::new(SkillTool::new(skill_infos(&loaded.skills))));
+            tools.push(Arc::new(LiveSkillTool::new(
+                loaded.paths.clone(),
+                &loaded.skills,
+            )));
         }
         let mcp = McpManager::new();
         let enabled_servers: Vec<McpServerConfig> =

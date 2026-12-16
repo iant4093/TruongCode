@@ -10812,12 +10812,13 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
         .build()
         .expect("create mock webview");
 
-    // `get_settings_overview` (no args): config path + 8 permissions + 2 global MCP
-    // servers + the T79 custom-command rows/notices.
+    // `get_settings_overview` (no args): config path + 3 model-role settings +
+    // custom agents/commands/skills rows/notices + 9 permissions + global MCP
+    // servers.
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 11, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 13, "exact overview keys: {object:?}");
     assert!(object.contains_key("config_path"));
     assert!(object.contains_key("title_model"));
     assert!(object.contains_key("subagent_model"));
@@ -10829,6 +10830,8 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     assert!(object.contains_key("mcp_servers"));
     assert!(object.contains_key("custom_commands"));
     assert!(object.contains_key("custom_command_notices"));
+    assert!(object.contains_key("custom_skill_rows"));
+    assert!(object.contains_key("custom_skill_notices"));
     assert_eq!(
         overview["custom_commands"],
         json!([]),
@@ -10838,6 +10841,16 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
         overview["custom_command_notices"],
         json!([]),
         "no skipped command files yields no notices"
+    );
+    assert_eq!(
+        overview["custom_skill_rows"],
+        json!([]),
+        "no skill files in this workspace yields an empty list"
+    );
+    assert_eq!(
+        overview["custom_skill_notices"],
+        json!([]),
+        "no skipped skill files yields no notices"
     );
     assert!(
         overview["title_model"].is_null(),
@@ -28015,6 +28028,790 @@ async fn deleting_a_session_kills_its_background_shells() {
         "deleting the session removes its background shells"
     );
     wait_until_test_process_dead(pid).await;
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T86 — custom skills manager
+// ---------------------------------------------------------------------------
+
+fn custom_skill_input(id: &str, scope: &str) -> crate::dto::CustomSkillInputDto {
+    crate::dto::CustomSkillInputDto {
+        id: id.to_owned(),
+        name: Some("Release Notes".to_owned()),
+        description: "Write user-facing release notes from the pending diff.".to_owned(),
+        body: "# Release notes workflow\n\nSKILL_V1_MARKER".to_owned(),
+        scope: scope.to_owned(),
+    }
+}
+
+fn custom_skill_row_ids(overview: &SettingsOverview) -> Vec<(&str, &str, bool, bool)> {
+    overview
+        .custom_skill_rows
+        .iter()
+        .map(|row| {
+            (
+                row.id.as_str(),
+                row.scope.as_str(),
+                row.shadowed,
+                row.overrides_global,
+            )
+        })
+        .collect()
+}
+
+fn skill_menu_ids(menu: &crate::dto::ComposerMenu) -> Vec<(&str, &str, &str)> {
+    menu.skills
+        .iter()
+        .map(|skill| (skill.id.as_str(), skill.scope.as_str(), skill.name.as_str()))
+        .collect()
+}
+
+/// Send one prompt whose scripted turn calls the `skill` tool, allow the
+/// `read` permission on `skill:<expected>`, and wait for the turn to finish.
+async fn drive_skill_turn(
+    runtime: &AppRuntime,
+    sink: &RecordingSink,
+    prompt: &str,
+    expected_skill: &str,
+) {
+    let from = sink.events().len();
+    let accepted = runtime
+        .send_prompt(prompt)
+        .await
+        .expect("send skill prompt");
+    let requested = wait_for_event_after(
+        sink,
+        from,
+        |event| matches!(event, AgentEvent::PermissionRequested { .. }),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("skill permission requested");
+    let request = match requested {
+        AgentEvent::PermissionRequested { request } => request,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    assert_eq!(request.action, PermissionAction::Read);
+    assert_eq!(request.target, format!("skill:{expected_skill}"));
+    let delivered = runtime
+        .reply_permission(&request.id.to_string(), PermissionDecision::Allow)
+        .await
+        .expect("reply accepted");
+    assert!(delivered, "decision delivered to the waiting skill call");
+    let finished = wait_for_event_after(
+        sink,
+        from,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::TurnFinished { session_id, .. } if *session_id == accepted.session_id
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("turn_finished event");
+    match finished {
+        AgentEvent::TurnFinished { steps, reason, .. } => {
+            assert_eq!(steps, 2, "skill tool step + final answer step");
+            assert_eq!(reason, TurnStopReason::Completed);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    wait_until_idle(runtime, EVENT_TIMEOUT).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custom_skills_crud_refreshes_overview_menu_and_skill_tool_runtime() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(skill_tool_turn("release-notes")),
+        ScriptedTurn::new(text_turn("First skill reply.")),
+        ScriptedTurn::new(skill_tool_turn("release-notes")),
+        ScriptedTurn::new(text_turn("Edited skill reply.")),
+        ScriptedTurn::new(skill_tool_turn("release-notes")),
+        ScriptedTurn::new(text_turn("Global skill reply.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    // Baseline: no skill rows/notices and no @Skills entries.
+    let overview = runtime
+        .settings_overview()
+        .await
+        .expect("baseline overview");
+    assert!(overview.custom_skill_rows.is_empty());
+    assert!(overview.custom_skill_notices.is_empty());
+    let menu = runtime.composer_menu().await.expect("baseline menu");
+    assert!(menu.skills.is_empty(), "{:?}", menu.skills);
+
+    // Saving the first project skill writes `.opencode/skills/<id>/SKILL.md`,
+    // lists it live in the overview + @Skills menu, and rebuilds the idle
+    // runtime so the system prompt listing and `skill` tool see it.
+    let overview = runtime
+        .save_custom_skill(custom_skill_input("release-notes", "project"))
+        .await
+        .expect("save release-notes skill");
+    assert_eq!(
+        custom_skill_row_ids(&overview),
+        [("release-notes", "project", false, false)]
+    );
+    let row = &overview.custom_skill_rows[0];
+    assert_eq!(row.name, "Release Notes");
+    assert_eq!(
+        row.description.as_deref(),
+        Some("Write user-facing release notes from the pending diff.")
+    );
+    assert!(row.body.contains("SKILL_V1_MARKER"));
+    assert!(!row.overrides_global && !row.shadowed);
+    assert!(
+        row.path
+            .ends_with("/.opencode/skills/release-notes/SKILL.md"),
+        "{}",
+        row.path
+    );
+    assert!(row.extra_fields.is_empty());
+    assert!(overview.custom_skill_notices.is_empty());
+    let saved_path = fixture
+        .workspace
+        .join(".opencode/skills/release-notes/SKILL.md");
+    let saved_text = std::fs::read_to_string(&saved_path).expect("read saved SKILL.md");
+    assert!(
+        saved_text.contains("name: \"Release Notes\"\n"),
+        "{saved_text}"
+    );
+    assert!(saved_text.ends_with("SKILL_V1_MARKER\n"), "{saved_text}");
+    assert_eq!(
+        std::fs::read_dir(fixture.workspace.join(".opencode/skills/release-notes"))
+            .expect("skill folder")
+            .count(),
+        1,
+        "only SKILL.md, no temp leftovers"
+    );
+
+    let menu = runtime.composer_menu().await.expect("menu after save");
+    assert_eq!(
+        skill_menu_ids(&menu),
+        [("release-notes", "project", "Release Notes")]
+    );
+
+    // Turn 1 (idle runtime was rebuilt): prompt lists the skill, the `skill`
+    // tool resolves it, and the body only arrives as the tool result.
+    drive_skill_turn(
+        &runtime,
+        &sink,
+        "@release-notes draft notes for this diff",
+        "release-notes",
+    )
+    .await;
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 2, "skill call step + final answer step");
+    let first_system = request_system_text(&requests[0]);
+    assert!(
+        first_system.contains("## Available skills"),
+        "{first_system}"
+    );
+    assert!(
+        first_system.contains("<id>release-notes</id>"),
+        "{first_system}"
+    );
+    assert!(first_system.contains("Release Notes"));
+    assert!(
+        !first_system.contains("SKILL_V1_MARKER"),
+        "body not auto-dumped"
+    );
+    assert!(requests[1].contains("<skill_content"), "tool result shape");
+    assert!(
+        requests[1].contains("SKILL_V1_MARKER"),
+        "the refreshed skill tool returns the saved body"
+    );
+
+    // Editing the same id in place updates the overview + @Skills immediately
+    // (live loaders) and rebuilds the idle runtime for the prompt + tool.
+    let mut edit = custom_skill_input("release-notes", "project");
+    edit.name = None;
+    edit.description = "Edited description.".to_owned();
+    edit.body = "SKILL_V2_MARKER".to_owned();
+    let overview = runtime
+        .save_custom_skill(edit)
+        .await
+        .expect("edit release-notes skill");
+    assert_eq!(
+        custom_skill_row_ids(&overview),
+        [("release-notes", "project", false, false)]
+    );
+    let row = &overview.custom_skill_rows[0];
+    assert_eq!(row.name, "release-notes", "blank name defaults to the id");
+    assert_eq!(row.description.as_deref(), Some("Edited description."));
+    assert_eq!(row.body, "SKILL_V2_MARKER");
+    let edited_text = std::fs::read_to_string(&saved_path).expect("read edited SKILL.md");
+    assert_eq!(
+        edited_text,
+        "---\ndescription: \"Edited description.\"\n---\n\nSKILL_V2_MARKER\n"
+    );
+    let menu = runtime.composer_menu().await.expect("menu after edit");
+    assert_eq!(
+        skill_menu_ids(&menu),
+        [("release-notes", "project", "release-notes")]
+    );
+
+    drive_skill_turn(&runtime, &sink, "@release-notes again", "release-notes").await;
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 4);
+    let second_system = request_system_text(&requests[2]);
+    assert!(
+        second_system.contains("Edited description."),
+        "{second_system}"
+    );
+    assert!(!second_system.contains("Write user-facing release notes"));
+    assert!(requests[3].contains("SKILL_V2_MARKER"));
+
+    // Saving the same id globally keeps both rows listed; the project row
+    // overrides global in the effective map / @Skills menu.
+    let mut global = custom_skill_input("release-notes", "global");
+    global.name = Some("Global Release Notes".to_owned());
+    global.description = "Global description.".to_owned();
+    global.body = "GLOBAL_V3_MARKER".to_owned();
+    let overview = runtime
+        .save_custom_skill(global)
+        .await
+        .expect("save global skill");
+    assert_eq!(
+        custom_skill_row_ids(&overview),
+        [
+            ("release-notes", "project", false, true),
+            ("release-notes", "global", true, false),
+        ]
+    );
+    let menu = runtime
+        .composer_menu()
+        .await
+        .expect("menu with both scopes");
+    assert_eq!(
+        skill_menu_ids(&menu),
+        [("release-notes", "project", "release-notes")]
+    );
+
+    // Deleting the project row un-shadows the global one and rebuilds the
+    // runtime: the next turn's prompt + skill tool now use the global body.
+    let overview = runtime
+        .delete_custom_skill("release-notes", "project")
+        .await
+        .expect("delete project skill");
+    assert_eq!(
+        custom_skill_row_ids(&overview),
+        [("release-notes", "global", false, false)]
+    );
+    assert!(!fixture
+        .workspace
+        .join(".opencode/skills/release-notes")
+        .exists());
+    let menu = runtime.composer_menu().await.expect("menu after un-shadow");
+    assert_eq!(
+        skill_menu_ids(&menu),
+        [("release-notes", "global", "Global Release Notes")]
+    );
+    drive_skill_turn(&runtime, &sink, "@release-notes global", "release-notes").await;
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 6);
+    let third_system = request_system_text(&requests[4]);
+    assert!(
+        third_system.contains("Global Release Notes"),
+        "{third_system}"
+    );
+    assert!(
+        third_system.contains("Global description."),
+        "{third_system}"
+    );
+    assert!(requests[5].contains("GLOBAL_V3_MARKER"));
+
+    // Deleting the global row removes it from both the overview and @Skills;
+    // the second delete is a clean not-found error.
+    let overview = runtime
+        .delete_custom_skill("release-notes", "global")
+        .await
+        .expect("delete global skill");
+    assert!(overview.custom_skill_rows.is_empty());
+    let menu = runtime.composer_menu().await.expect("menu after delete");
+    assert!(menu.skills.is_empty(), "{:?}", menu.skills);
+    let error = runtime
+        .delete_custom_skill("release-notes", "global")
+        .await
+        .expect_err("second delete");
+    assert_eq!(
+        error,
+        "skill `release-notes` was not found in the global scope"
+    );
+
+    // Malformed hand-written files are notices only (never rows, never
+    // overwritten); invalid/reserved ids are rejected before touching disk.
+    let broken_path = fixture.workspace.join(".opencode/skills/broken/SKILL.md");
+    std::fs::create_dir_all(broken_path.parent().expect("broken parent")).expect("broken dir");
+    let malformed = "---\ndescription: \"unterminated\n---\nBROKEN_BODY\n";
+    std::fs::write(&broken_path, malformed).expect("write malformed skill");
+    let overview = runtime
+        .settings_overview()
+        .await
+        .expect("overview with malformed skill");
+    assert!(overview.custom_skill_rows.is_empty());
+    assert_eq!(
+        overview.custom_skill_notices.len(),
+        1,
+        "{:?}",
+        overview.custom_skill_notices
+    );
+    assert!(overview.custom_skill_notices[0].contains("broken"));
+    assert!(overview.custom_skill_notices[0].contains("unterminated"));
+    let menu = runtime
+        .composer_menu()
+        .await
+        .expect("menu with malformed skill");
+    assert!(menu.skills.is_empty());
+
+    let error = runtime
+        .save_custom_skill(custom_skill_input("broken", "project"))
+        .await
+        .expect_err("must not overwrite malformed skill");
+    assert!(error.contains("malformed"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(&broken_path).expect("unchanged malformed skill"),
+        malformed
+    );
+    let error = runtime
+        .save_custom_skill(custom_skill_input("../escape", "project"))
+        .await
+        .expect_err("traversal id");
+    assert!(error.contains("not a valid skill id"), "{error}");
+    assert!(!fixture.workspace.join(".opencode/escape").exists());
+    let error = runtime
+        .save_custom_skill(custom_skill_input("skill", "project"))
+        .await
+        .expect_err("reserved id");
+    assert!(error.contains("reserved skill id"), "{error}");
+    let error = runtime
+        .save_custom_skill(custom_skill_input("valid-id", "elsewhere"))
+        .await
+        .expect_err("bad scope");
+    assert!(error.contains("unknown skill scope"), "{error}");
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custom_skills_save_while_turn_runs_keeps_menu_live_and_next_turn_sees_it() {
+    let mut turns = vec![ScriptedTurn::delayed(
+        text_turn("SLOW_REPLY"),
+        Duration::from_millis(1200),
+    )];
+    turns.push(ScriptedTurn::new(skill_tool_turn("late")));
+    turns.push(ScriptedTurn::new(text_turn("Late skill reply.")));
+    let provider = MockProvider::start(turns).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    runtime.new_session().await.expect("new session");
+    runtime
+        .send_prompt("slow turn")
+        .await
+        .expect("send slow turn");
+    let mut busy = false;
+    let deadline = Instant::now() + Duration::from_millis(1000);
+    while Instant::now() < deadline {
+        if runtime.snapshot().await.expect("snapshot").busy {
+            busy = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(busy, "the delayed turn should report busy");
+
+    // Saving a new skill while the displayed turn runs is allowed: the file
+    // exists, the overview and @Skills menu are live, and the turn is not
+    // cancelled. The `skill` tool refresh is deferred to the next idle snapshot
+    // (the next turn builds a fresh runtime from disk either way).
+    let mut late = custom_skill_input("late", "project");
+    late.name = Some("Late Skill".to_owned());
+    late.body = "LATE_SKILL_BODY".to_owned();
+    let overview = runtime
+        .save_custom_skill(late)
+        .await
+        .expect("save skill while busy");
+    assert_eq!(
+        custom_skill_row_ids(&overview),
+        [("late", "project", false, false)]
+    );
+    assert!(fixture
+        .workspace
+        .join(".opencode/skills/late/SKILL.md")
+        .is_file());
+    let menu = runtime.composer_menu().await.expect("menu while busy");
+    assert_eq!(skill_menu_ids(&menu), [("late", "project", "Late Skill")]);
+    let during = runtime.snapshot().await.expect("snapshot while busy");
+    assert!(
+        during.busy,
+        "saving a skill never cancels or blocks the running turn"
+    );
+
+    // The running turn finishes normally; the deferred runtime refresh lands on
+    // the first idle snapshot and the next turn can load the new skill.
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(!idle.busy);
+    drive_skill_turn(&runtime, &sink, "@late run it", "late").await;
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 3, "slow turn + skill call + final answer");
+    let skill_system = request_system_text(&requests[1]);
+    assert!(
+        skill_system.contains("## Available skills"),
+        "{skill_system}"
+    );
+    assert!(skill_system.contains("<id>late</id>"), "{skill_system}");
+    assert!(
+        requests[2].contains("LATE_SKILL_BODY"),
+        "the next turn's fresh runtime resolves the skill saved while busy"
+    );
+
+    // Switching workspace reloads project skills from the new workspace's
+    // `.opencode/skills/`; the previous workspace's skill is not shown.
+    let second = fixture.add_workspace("skills-two");
+    let second_skill = second.join(".opencode/skills/other");
+    std::fs::create_dir_all(&second_skill).expect("create second skill dir");
+    std::fs::write(
+        second_skill.join("SKILL.md"),
+        "---\ndescription: Other workspace skill\n---\nOTHER_BODY\n",
+    )
+    .expect("write other workspace skill");
+    runtime
+        .open_workspace(&second.to_string_lossy())
+        .await
+        .expect("switch to workspace two");
+    let menu = runtime
+        .composer_menu()
+        .await
+        .expect("menu in workspace two");
+    assert_eq!(skill_menu_ids(&menu), [("other", "project", "other")]);
+    let overview = runtime
+        .settings_overview()
+        .await
+        .expect("overview in workspace two");
+    assert_eq!(
+        custom_skill_row_ids(&overview),
+        [("other", "project", false, false)]
+    );
+
+    // A project save writes into the active workspace, never the previous one.
+    let mut second_input = custom_skill_input("second", "project");
+    second_input.name = None;
+    second_input.body = "SECOND_BODY".to_owned();
+    runtime
+        .save_custom_skill(second_input)
+        .await
+        .expect("save in workspace two");
+    assert!(second.join(".opencode/skills/second/SKILL.md").is_file());
+    assert!(!fixture.workspace.join(".opencode/skills/second").exists());
+    let menu = runtime
+        .composer_menu()
+        .await
+        .expect("menu after second save");
+    assert_eq!(
+        skill_menu_ids(&menu),
+        [
+            ("other", "project", "other"),
+            ("second", "project", "second"),
+        ]
+    );
+
+    // Switching back restores the first workspace's skills only.
+    runtime
+        .open_workspace(&fixture.workspace.to_string_lossy())
+        .await
+        .expect("switch back to workspace one");
+    let menu = runtime
+        .composer_menu()
+        .await
+        .expect("menu back in workspace one");
+    assert_eq!(skill_menu_ids(&menu), [("late", "project", "Late Skill")]);
+    let overview = runtime
+        .settings_overview()
+        .await
+        .expect("overview back in workspace one");
+    assert_eq!(
+        custom_skill_row_ids(&overview),
+        [("late", "project", false, false)]
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_skill_ipc_save_edit_delete_round_trip_and_overview_wire_shape() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // Baseline: additive `custom_skill_rows` / `custom_skill_notices` keys.
+    let overview =
+        invoke_ipc(&webview, "get_settings_overview", json!({})).expect("baseline overview IPC");
+    assert_eq!(overview["custom_skill_rows"], json!([]));
+    assert_eq!(overview["custom_skill_notices"], json!([]));
+    let menu = invoke_ipc(&webview, "get_composer_menu", json!({})).expect("baseline menu IPC");
+    assert_eq!(menu["skills"], json!([]));
+
+    // `save_custom_skill` takes `{ input: { ...snake_case fields } }` and
+    // resolves with the refreshed overview + the exact editor row keys.
+    let saved = invoke_ipc(
+        &webview,
+        "save_custom_skill",
+        json!({
+            "input": {
+                "id": "release-notes",
+                "name": "Release Notes",
+                "description": "Write user-facing release notes.",
+                "body": "IPC_SKILL_BODY\n\nStep one.",
+                "scope": "project"
+            }
+        }),
+    )
+    .expect("save_custom_skill IPC ok");
+    let rows = saved["custom_skill_rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1, "project row only");
+    let row = rows[0].as_object().expect("row object");
+    let mut row_keys: Vec<&str> = row.keys().map(String::as_str).collect();
+    row_keys.sort_unstable();
+    assert_eq!(
+        row_keys,
+        [
+            "body",
+            "description",
+            "extra_fields",
+            "id",
+            "name",
+            "overrides_global",
+            "path",
+            "scope",
+            "shadowed"
+        ],
+        "exact custom skill row keys"
+    );
+    assert_eq!(rows[0]["id"], "release-notes");
+    assert_eq!(rows[0]["name"], "Release Notes");
+    assert_eq!(rows[0]["description"], "Write user-facing release notes.");
+    assert_eq!(rows[0]["body"], "IPC_SKILL_BODY\n\nStep one.");
+    assert_eq!(rows[0]["scope"], "project");
+    assert_eq!(rows[0]["overrides_global"], false);
+    assert_eq!(rows[0]["shadowed"], false);
+    assert_eq!(rows[0]["extra_fields"], json!([]));
+    let path = rows[0]["path"].as_str().expect("row path");
+    assert!(
+        path.ends_with("/.opencode/skills/release-notes/SKILL.md"),
+        "normalized path: {path}"
+    );
+    assert!(std::path::Path::new(path).is_file(), "saved file at {path}");
+
+    // @Skills reads the files live, so the saved skill is in the menu at once.
+    let menu = invoke_ipc(&webview, "get_composer_menu", json!({})).expect("menu after save");
+    assert_eq!(
+        menu["skills"]
+            .as_array()
+            .expect("skills")
+            .iter()
+            .map(|skill| skill["id"].as_str().expect("id").to_owned())
+            .collect::<Vec<_>>(),
+        ["release-notes"]
+    );
+    assert_eq!(menu["skills"][0]["name"], "Release Notes");
+    assert_eq!(
+        menu["skills"][0]["description"],
+        "Write user-facing release notes."
+    );
+    assert_eq!(menu["skills"][0]["scope"], "project");
+
+    // Editing the same id keeps the path and updates description/body; a
+    // blank name falls back to the id.
+    let edited = invoke_ipc(
+        &webview,
+        "save_custom_skill",
+        json!({
+            "input": {
+                "id": "release-notes",
+                "description": "Edited over IPC.",
+                "body": "IPC_SKILL_BODY_V2",
+                "scope": "project"
+            }
+        }),
+    )
+    .expect("edit custom skill IPC ok");
+    let rows = edited["custom_skill_rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "release-notes");
+    assert_eq!(rows[0]["description"], "Edited over IPC.");
+    assert_eq!(rows[0]["body"], "IPC_SKILL_BODY_V2");
+
+    // Saving the same id globally keeps both rows; the project row wins.
+    let saved_global = invoke_ipc(
+        &webview,
+        "save_custom_skill",
+        json!({
+            "input": {
+                "id": "release-notes",
+                "name": "Global Notes",
+                "description": "Global variant.",
+                "body": "GLOBAL_IPC_BODY",
+                "scope": "global"
+            }
+        }),
+    )
+    .expect("save global skill IPC ok");
+    let rows = saved_global["custom_skill_rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 2, "both scopes stay listed");
+    assert_eq!(rows[0]["scope"], "project");
+    assert_eq!(rows[0]["overrides_global"], true);
+    assert_eq!(rows[0]["shadowed"], false);
+    assert_eq!(rows[1]["scope"], "global");
+    assert_eq!(rows[1]["overrides_global"], false);
+    assert_eq!(rows[1]["shadowed"], true);
+    assert_eq!(rows[1]["name"], "Global Notes");
+    assert_eq!(rows[1]["body"], "GLOBAL_IPC_BODY");
+    assert!(fixture
+        .paths
+        .global_skills_dir
+        .join("release-notes/SKILL.md")
+        .is_file());
+
+    // Deleting the project row over IPC un-shadows the global row and the
+    // @Skills menu switches to the global scope.
+    let after_delete = invoke_ipc(
+        &webview,
+        "delete_custom_skill",
+        json!({"id": "release-notes", "scope": "project"}),
+    )
+    .expect("delete project skill IPC ok");
+    let rows = after_delete["custom_skill_rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["scope"], "global");
+    assert_eq!(rows[0]["shadowed"], false);
+    let menu = invoke_ipc(&webview, "get_composer_menu", json!({})).expect("menu after delete");
+    assert_eq!(menu["skills"].as_array().expect("skills").len(), 1);
+    assert_eq!(menu["skills"][0]["scope"], "global");
+    assert_eq!(menu["skills"][0]["name"], "Global Notes");
+    let error = invoke_ipc(
+        &webview,
+        "delete_custom_skill",
+        json!({"id": "release-notes", "scope": "project"}),
+    )
+    .expect_err("second project delete");
+    assert_eq!(
+        error.as_str(),
+        Some("skill `release-notes` was not found in the project scope")
+    );
+
+    // A malformed file written outside the app is a notice only and is never
+    // overwritten through IPC.
+    let broken_path = fixture.workspace.join(".opencode/skills/broken/SKILL.md");
+    std::fs::create_dir_all(broken_path.parent().expect("broken parent")).expect("broken dir");
+    let malformed = "---\ndescription: \"unterminated\n---\nBroken body\n";
+    std::fs::write(&broken_path, malformed).expect("write malformed skill");
+    let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
+        .expect("overview with malformed skill");
+    assert_eq!(
+        overview["custom_skill_rows"]
+            .as_array()
+            .expect("rows")
+            .len(),
+        1,
+        "the malformed skill is not a row"
+    );
+    let notices = overview["custom_skill_notices"]
+        .as_array()
+        .expect("notices");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].as_str().expect("notice").contains("broken"));
+    let error = invoke_ipc(
+        &webview,
+        "save_custom_skill",
+        json!({
+            "input": {
+                "id": "broken",
+                "description": "Must not overwrite.",
+                "body": "BODY",
+                "scope": "project"
+            }
+        }),
+    )
+    .expect_err("malformed target must not be overwritten");
+    assert!(
+        error.as_str().expect("error").contains("malformed"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&broken_path).expect("unchanged malformed file"),
+        malformed
+    );
+
+    // Validation and scope errors come back as clean strings.
+    let error = invoke_ipc(
+        &webview,
+        "save_custom_skill",
+        json!({
+            "input": {
+                "id": "../escape",
+                "description": "Nope.",
+                "body": "BODY",
+                "scope": "project"
+            }
+        }),
+    )
+    .expect_err("traversal id over IPC");
+    assert!(
+        error
+            .as_str()
+            .expect("error")
+            .contains("not a valid skill id"),
+        "{error}"
+    );
+    let error = invoke_ipc(
+        &webview,
+        "save_custom_skill",
+        json!({
+            "input": {
+                "id": "valid-id",
+                "description": "Nope.",
+                "body": "BODY",
+                "scope": "elsewhere"
+            }
+        }),
+    )
+    .expect_err("bad scope over IPC");
+    assert!(
+        error
+            .as_str()
+            .expect("error")
+            .contains("unknown skill scope"),
+        "{error}"
+    );
+    let error = invoke_ipc(
+        &webview,
+        "delete_custom_skill",
+        json!({"id": "missing", "scope": "global"}),
+    )
+    .expect_err("missing skill delete over IPC");
+    assert_eq!(
+        error.as_str(),
+        Some("skill `missing` was not found in the global scope")
+    );
+
     runtime.shutdown().await;
     provider.shutdown().await;
 }
