@@ -25,6 +25,7 @@ use crate::dto::{
     WorkspaceSnapshot,
 };
 use crate::open_in::OpenInEditor;
+use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionResolved};
 use crate::session_search::SessionSearchHit;
 use crate::settings::McpServerInput;
 use crate::setup::CustomProviderInput;
@@ -81,6 +82,38 @@ pub async fn reply_permission(
     decision: PermissionDecision,
 ) -> Result<bool, String> {
     state.inner().reply_permission(&request_id, decision).await
+}
+
+/// T43: questions currently awaiting an answer, oldest first. The frontend
+/// calls this on mount so a pending question survives a reload even though the
+/// `question-asked` event was missed. The turn is still blocked in the tool.
+#[tauri::command]
+pub fn pending_questions(state: State<'_, Arc<AppRuntime>>) -> Vec<PendingQuestion> {
+    state.inner().pending_questions()
+}
+
+/// T43: submit answers for one pending question. `answers` carries exactly one
+/// entry per question with 0-based option indices and optional custom text;
+/// the backend validates the whole set against the pending question. Invalid
+/// answers leave it pending; unknown/stale ids are a clean error.
+#[tauri::command]
+pub async fn answer_question(
+    state: State<'_, Arc<AppRuntime>>,
+    question_id: String,
+    answers: Vec<QuestionAnswerInput>,
+) -> Result<QuestionResolved, String> {
+    state.inner().answer_question(&question_id, &answers).await
+}
+
+/// T43: skip one pending question (the turn resumes with a "user declined"
+/// tool result). `question_id` is the UUID from `pending_questions` or the
+/// `question-asked` event.
+#[tauri::command]
+pub async fn skip_question(
+    state: State<'_, Arc<AppRuntime>>,
+    question_id: String,
+) -> Result<QuestionResolved, String> {
+    state.inner().skip_question(&question_id).await
 }
 
 /// Switch the live agent mode (`build` / `plan`); persists and applies to the

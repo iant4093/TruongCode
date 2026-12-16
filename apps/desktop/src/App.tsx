@@ -35,6 +35,7 @@ import {
 } from 'lucide-react';
 import {
   addPermissionRule,
+  answerQuestion,
   applyOpencodeMcpImport,
   bootstrap,
   cancelTurn,
@@ -58,12 +59,14 @@ import {
   listWorktrees,
   listenAgentEvents,
   listenBrowserShowPanel,
+  listenQuestionEvents,
   listenUpdateProgress,
   loadSession,
   newSession,
   openInEditor,
   openSessionAnywhere,
   openWorkspace,
+  pendingQuestions,
   pickSessionExportPath,
   renameSession,
   pickWorkspaceDirectory,
@@ -79,6 +82,7 @@ import {
   setReasoningEffort,
   setSubagentModel,
   setTitleModel,
+  skipQuestion,
   switchMode,
   undoSnapshot,
   upsertMcpServer,
@@ -95,7 +99,10 @@ import {
   type PermissionDecision,
   type PermissionRequest,
   type PermissionEffect,
+  type PendingQuestion,
   type ProjectDto,
+  type QuestionAnswerInput,
+  type QuestionResolvedEvent,
   type ReasoningEffort,
   type SessionDto,
   type SettingsOverview,
@@ -139,6 +146,7 @@ import { NoticeBanner } from './components/Notice';
 import { PermissionModal } from './components/PermissionModal';
 import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
 import { QuickOpen } from './components/QuickOpen';
+import { QuestionBanner, QuestionDock } from './components/QuestionDock';
 import { QueuedFollowUps } from './components/QueuedFollowUps';
 import { QuoteSelectionPopover } from './components/QuoteSelectionPopover';
 import { RenameSessionModal } from './components/RenameSessionModal';
@@ -201,6 +209,15 @@ import { sameProjectPath, shellBreadcrumb } from './lib/projects';
 import { adjacentSessionId, fallbackSessionId, sessionSubtreeIds, sessionTitle } from './lib/sessions';
 import { buildSessionLinkIndex, selectMentionSessions } from './lib/sessionMentions';
 import { paletteCommands, type PaletteCommandId } from './lib/palette';
+import {
+  applyQuestionResolved,
+  initialQuestionsState,
+  isPendingQuestionPayload,
+  isQuestionResolvedPayload,
+  reconcileQuestions,
+  upsertPendingQuestion,
+  type QuestionsState,
+} from './lib/questions';
 import { stepFindIndex } from './lib/find';
 import { scanTranscriptFind, type FindOverlayRect } from './lib/findDom';
 import {
@@ -410,6 +427,8 @@ interface AppState {
   phase: Phase;
   view: AppView;
   board: WorkbenchState;
+  /** T43: pending agent questions + submit/skip status (drafts live in the dock). */
+  questions: QuestionsState;
   startupError: string;
   /** Re-opened onboarding from Settings while the runtime is already ready. */
   setupReconfigure: boolean;
@@ -647,6 +666,7 @@ function initialAppState(): AppState {
     phase: 'loading',
     view: 'workbench',
     board: initialState(),
+    questions: initialQuestionsState(),
     startupError: '',
     setupReconfigure: false,
     draft: '',
@@ -933,6 +953,8 @@ export function App() {
     loadInitial,
     refreshAppVersion,
     handleAgentEvent,
+    handleQuestionAsked,
+    handleQuestionResolved,
     handleWindowFocus,
     handleUpdateProgress,
     handleKeydown,
@@ -2325,6 +2347,146 @@ export function App() {
     deltaCoalescerRef.current?.flushNow();
   }
 
+  // --- T43: structured questions ------------------------------------------
+  /** Re-read the host's pending queue (mount/reload, stale answer, focus). */
+  async function refreshPendingQuestions() {
+    try {
+      const pending = (await pendingQuestions()).filter(isPendingQuestionPayload);
+      update((s) => {
+        const questions = reconcileQuestions(s.questions, pending);
+        return questions === s.questions ? s : { ...s, questions };
+      });
+      if (pending.length > 0 && ref.current.phase === 'ready') {
+        update((s) => (s.view === 'workbench' ? s : { ...s, view: 'workbench' }));
+      }
+    } catch {
+      // Best effort: the live event still delivers, and a reload retries.
+    }
+  }
+
+  /** `question-asked` event: queue it, bring the workbench forward and close
+   *  the overlays that would hide the dock (same precedence as a permission
+   *  prompt). Terminal/Files/Review/find stay open; the native browser view is
+   *  hidden through `browserObscured` while a question is pending. */
+  function handleQuestionAsked(payload: PendingQuestion) {
+    if (!isPendingQuestionPayload(payload)) return;
+    if (ref.current.phase !== 'ready') return;
+    const cur = ref.current;
+    const closeWorkspace = cur.workspaceOpen && !cur.workspaceBusy;
+    paletteReturnFocusRef.current = null;
+    modelPickerReturnFocusRef.current = null;
+    update((s) => ({
+      ...s,
+      questions: upsertPendingQuestion(s.questions, payload),
+      workspaceOpen: closeWorkspace ? false : s.workspaceOpen,
+      workspaceError: closeWorkspace ? null : s.workspaceError,
+      paletteOpen: false,
+      modelPickerOpen: false,
+      renameOpen: false,
+      renameBusy: false,
+      renameError: null,
+      projectMenuAnchor: null,
+      worktreeMenuAnchor: null,
+      worktreeCreateError: null,
+      worktreeActionError: null,
+      sessionMenu: null,
+      view: 'workbench',
+    }));
+  }
+
+  /** `question-resolved` event: clear the dock for that id (answered, skipped
+   *  or cancelled). The command return value is handled the same way. */
+  function handleQuestionResolved(payload: QuestionResolvedEvent) {
+    if (!isQuestionResolvedPayload(payload)) return;
+    update((s) => {
+      const questions = applyQuestionResolved(s.questions, payload);
+      return questions === s.questions ? s : { ...s, questions };
+    });
+  }
+
+  /** Submit the dock's validated answers through `answer_question`. */
+  async function handleQuestionSubmit(answers: QuestionAnswerInput[]) {
+    const cur = ref.current;
+    const pending = cur.questions.pending[0];
+    if (pending === undefined || cur.questions.busyId !== null) return;
+    const id = pending.id;
+    update((s) => ({ ...s, questions: { ...s.questions, busyId: id, error: null } }));
+    try {
+      const resolved = await answerQuestion(id, answers);
+      update((s) => {
+        const questions = applyQuestionResolved(s.questions, resolved);
+        return {
+          ...s,
+          questions: {
+            ...questions,
+            busyId: questions.busyId === id ? null : questions.busyId,
+            error: questions.pending.length === 0 ? null : questions.error,
+          },
+        };
+      });
+    } catch (reason) {
+      const message = describeError(reason);
+      pushToast('error', `Could not send answers: ${message}`);
+      update((s) => ({
+        ...s,
+        questions: {
+          ...s.questions,
+          busyId: s.questions.busyId === id ? null : s.questions.busyId,
+          error: s.questions.pending.some((entry) => entry.id === id)
+            ? message
+            : s.questions.error,
+        },
+      }));
+      // A stale answer means the question was already resolved/cancelled
+      // elsewhere: re-read the host queue so the dock does not linger.
+      void refreshPendingQuestions();
+    }
+  }
+
+  /** Skip the active question; the turn resumes with a "declined" result. */
+  async function handleQuestionSkip() {
+    const cur = ref.current;
+    const pending = cur.questions.pending[0];
+    if (pending === undefined || cur.questions.busyId !== null) return;
+    const id = pending.id;
+    update((s) => ({ ...s, questions: { ...s.questions, busyId: id, error: null } }));
+    try {
+      const resolved = await skipQuestion(id);
+      update((s) => {
+        const questions = applyQuestionResolved(s.questions, resolved);
+        return {
+          ...s,
+          questions: {
+            ...questions,
+            busyId: questions.busyId === id ? null : questions.busyId,
+            error: questions.pending.length === 0 ? null : questions.error,
+          },
+        };
+      });
+    } catch (reason) {
+      const message = describeError(reason);
+      pushToast('error', `Could not skip the question: ${message}`);
+      update((s) => ({
+        ...s,
+        questions: {
+          ...s.questions,
+          busyId: s.questions.busyId === id ? null : s.questions.busyId,
+          error: s.questions.pending.some((entry) => entry.id === id)
+            ? message
+            : s.questions.error,
+        },
+      }));
+      void refreshPendingQuestions();
+    }
+  }
+
+  /** Clear the inline backend error as soon as the user edits an answer. */
+  function clearQuestionError() {
+    update((s) =>
+      s.questions.error === null ? s : { ...s, questions: { ...s.questions, error: null } },
+    );
+  }
+
   // --- Agent event folding -------------------------------------------------
   function handleAgentEvent(event: AgentEvent) {
     if (ref.current.phase !== 'ready') return;
@@ -2442,6 +2604,15 @@ export function App() {
     }
 
     if (event.type === 'turn_finished') {
+      // T43: a finished turn cannot have a pending question left. The host
+      // resolves it before/with the turn end; clearing here is the final
+      // safety net so a dock can never outlive its turn.
+      if (ref.current.questions.pending.length > 0) {
+        update((s) => ({
+          ...s,
+          questions: { pending: [], busyId: null, error: null },
+        }));
+      }
       // T23: decide whether the next queued follow-up may auto-send after this
       // turn. The actual send waits for the follow-up resync to settle the
       // workspace (busy false / session confirmed); a cancelled turn or an
@@ -2553,6 +2724,9 @@ export function App() {
       }));
       void refreshProjects(true);
       void refreshHomeOverview(true);
+      // T43: a question may have been asked while the webview was reloading;
+      // the turn is still blocked in Rust, so recover it from the host.
+      void refreshPendingQuestions();
     } catch (reason) {
       update((s) => ({
         ...s,
@@ -2597,6 +2771,7 @@ export function App() {
     }));
     void refreshProjects(true);
     void refreshHomeOverview(true);
+    void refreshPendingQuestions();
     pushToast(
       'success',
       reconfigured ? 'Setup saved — your new model is active.' : "You're all set — start a thread.",
@@ -6304,6 +6479,10 @@ export function App() {
     // reaches here is left to its own handler.
     if (event.key === 'Escape' && !mod && !event.altKey && !event.shiftKey) {
       if (currentPermission(cur.board.permissions) !== null || cur.workspaceOpen) return;
+      // T43: while the agent is waiting for an answer, Escape must never stop
+      // the turn by accident. Skip is the explicit decline; Stop (button or
+      // Ctrl+G) still cancels the turn and clears the question.
+      if (cur.questions.pending.length > 0) return;
       if (cur.board.busy && !cur.board.cancelling) {
         event.preventDefault();
         void handleCancel();
@@ -6755,6 +6934,9 @@ export function App() {
   const diagnosticsCount = countDiagnostics(board.diagnostics);
   const permissionRequest = currentPermission(board.permissions);
   const permissionId = permissionRequest?.id ?? null;
+  // T43: the dock shows the oldest pending question; later ones surface as
+  // soon as it is answered/skipped (the backend keeps them in arrival order).
+  const activeQuestion = state.questions.pending[0] ?? null;
   const toolSelected = selectedTool(board);
   const activeTitle =
     board.activeSession === null ||
@@ -6789,6 +6971,7 @@ export function App() {
   // toasts) are probed by BrowserPanel's rAF loop instead.
   const browserObscured =
     modalOpen ||
+    state.questions.pending.length > 0 ||
     state.reviewOpen ||
     state.inspectorOpen ||
     state.filesOpen ||
@@ -7188,6 +7371,8 @@ export function App() {
     loadInitial,
     refreshAppVersion,
     handleAgentEvent,
+    handleQuestionAsked,
+    handleQuestionResolved,
     handleWindowFocus,
     handleUpdateProgress,
     handleKeydown,
@@ -7202,6 +7387,7 @@ export function App() {
     let unlisten: (() => void) | null = null;
     let unlistenUpdates: (() => void) | null = null;
     let unlistenBrowserPanel: (() => void) | null = null;
+    let unlistenQuestions: (() => void) | null = null;
 
     reducedMotionRef.current = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -7283,6 +7469,22 @@ export function App() {
       })
       .catch(() => undefined);
 
+    // T43: question lifecycle events. Registered before `loadInitial` so a
+    // question asked while the shell is booting is not lost; the pending
+    // query inside `loadInitial` covers anything emitted before listeners exist.
+    void listenQuestionEvents(
+      (payload) => actionsRef.current.handleQuestionAsked(payload),
+      (payload) => actionsRef.current.handleQuestionResolved(payload),
+    )
+      .then((stop) => {
+        if (disposed) {
+          stop();
+        } else {
+          unlistenQuestions = stop;
+        }
+      })
+      .catch(() => undefined);
+
     void (async () => {
       try {
         // Subscribe before the first command so no runtime event can be missed.
@@ -7314,6 +7516,7 @@ export function App() {
       unlisten?.();
       unlistenUpdates?.();
       unlistenBrowserPanel?.();
+      unlistenQuestions?.();
       // Deliver the last buffered deltas before the shell unmounts, then stop.
       deltaCoalescerRef.current?.dispose();
       deltaCoalescerRef.current = null;
@@ -7693,6 +7896,18 @@ export function App() {
   const composerDock = (
     <div className="composer-dock">
       <div className="view-content">
+        {activeQuestion !== null && (
+          <QuestionDock
+            key={activeQuestion.id}
+            pending={activeQuestion}
+            pendingCount={state.questions.pending.length}
+            busy={state.questions.busyId === activeQuestion.id}
+            error={state.questions.error}
+            onSubmit={(answers) => void handleQuestionSubmit(answers)}
+            onSkip={() => void handleQuestionSkip()}
+            onClearError={clearQuestionError}
+          />
+        )}
         {activeQueue.length > 0 && (
           <QueuedFollowUps
             items={activeQueue}
@@ -8125,6 +8340,26 @@ export function App() {
           )}
         </main>
       </div>
+
+      {activeQuestion !== null &&
+        state.phase === 'ready' &&
+        !state.setupReconfigure &&
+        state.view !== 'workbench' && (
+          <QuestionBanner
+            pending={activeQuestion}
+            busy={state.questions.busyId === activeQuestion.id}
+            onAnswer={() =>
+              update((s) => ({
+                ...s,
+                view: 'workbench',
+                paletteOpen: false,
+                modelPickerOpen: false,
+                reviewOpen: false,
+                inspectorOpen: false,
+              }))
+            }
+          />
+        )}
 
       {projectMenuOpen && state.projectMenuAnchor && state.phase === 'ready' && !state.setupReconfigure && (
         <ProjectMenu

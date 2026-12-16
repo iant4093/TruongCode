@@ -15847,3 +15847,358 @@ html[data-resolved-scheme='light'] .browser-tab-close:hover {
   background: rgba(0, 0, 0, 0.06);
   color: var(--text-primary);
 }
+
+/* ===== T43 question additions ===== */
+
+/* ------------------------------------------------- T43 question dock/banner -- */
+/* The agent question dock sits above the composer inside the workbench
+   content column. One scrollable card holds every question of the active
+   request; native radio/checkbox controls keep it keyboard-accessible. */
+.question-dock {
+  margin-bottom: 10px;
+  padding: 14px 16px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--surface-card);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+  max-height: min(52vh, 440px);
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+
+.question-dock-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 10px;
+}
+
+.question-dock-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.question-dock-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.question-dock-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.question-dock-queue {
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.question-dock-sub {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.question-dock-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.question-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.question-legend {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 0;
+  min-width: 0;
+}
+
+.question-progress {
+  color: var(--text-muted);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.question-header {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.question-text {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.question-hint {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.question-options {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.question-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.question-option:hover {
+  border-color: var(--border-strong);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.question-option:focus-within {
+  border-color: var(--border-strong);
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.08);
+}
+
+.question-option input {
+  width: 14px;
+  height: 14px;
+  margin: 2px 0 0;
+  flex: none;
+  accent-color: #dedede;
+}
+
+.question-option-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.question-option-label {
+  color: var(--text-primary);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.question-option-desc {
+  color: var(--text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.question-other {
+  padding-bottom: 4px;
+}
+
+.question-other-input {
+  box-sizing: border-box;
+  width: 100%;
+  margin: 0 0 2px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface-input);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13px;
+}
+
+.question-other-input:focus {
+  outline: none;
+  border-color: var(--border-strong);
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.08);
+}
+
+.question-other-input::placeholder {
+  color: var(--text-muted);
+}
+
+.question-error {
+  margin: 0;
+  color: #f0a8a8;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.question-dock-error {
+  padding: 8px 10px;
+  border: 1px solid #654040;
+  border-radius: 7px;
+  background: var(--danger-bg);
+  color: #e3b1b1;
+}
+
+.question-item.has-error .question-option {
+  border-color: #5c3b3b;
+}
+
+.question-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.question-submit {
+  min-width: 86px;
+}
+
+.question-actions-hint {
+  flex: 1 1 180px;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+/* Persistent pending-question banner for non-workbench views (Home/Search/
+   Settings). The event normally switches to the workbench; this appears if the
+   user navigates away while the agent is still waiting. */
+.question-banner {
+  position: fixed;
+  left: 50%;
+  bottom: 22px;
+  z-index: 1400;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(680px, calc(100vw - 32px));
+  padding: 10px 12px 10px 14px;
+  transform: translateX(-50%);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--surface-omnibar);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.question-banner-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.question-banner-copy {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.question-banner-copy strong {
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.question-banner-copy span {
+  overflow: hidden;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.question-banner-answer {
+  flex: none;
+}
+
+@media (max-width: 1259px) {
+  .question-dock {
+    max-height: min(48vh, 380px);
+  }
+}
+
+html[data-resolved-scheme='light'] .question-dock {
+  background: #fbfaf7;
+  border-color: #cdc8be;
+  box-shadow: 0 6px 20px rgba(40, 35, 25, 0.08);
+}
+
+html[data-resolved-scheme='light'] .question-dock-sub,
+html[data-resolved-scheme='light'] .question-progress,
+html[data-resolved-scheme='light'] .question-hint,
+html[data-resolved-scheme='light'] .question-option-desc,
+html[data-resolved-scheme='light'] .question-actions-hint {
+  color: #6d685e;
+}
+
+html[data-resolved-scheme='light'] .question-option {
+  background: #ffffff;
+  border-color: #d9d4ca;
+}
+
+html[data-resolved-scheme='light'] .question-option:hover {
+  background: #f6f3ed;
+  border-color: #bcb6aa;
+}
+
+html[data-resolved-scheme='light'] .question-option:focus-within {
+  border-color: #9c968b;
+  box-shadow: 0 0 0 2px rgba(40, 35, 25, 0.08);
+}
+
+html[data-resolved-scheme='light'] .question-option input {
+  accent-color: #26241f;
+}
+
+html[data-resolved-scheme='light'] .question-other-input {
+  background: #ffffff;
+  border-color: #cdc8be;
+  color: #26241f;
+}
+
+html[data-resolved-scheme='light'] .question-other-input:focus {
+  border-color: #9c968b;
+  box-shadow: 0 0 0 2px rgba(40, 35, 25, 0.08);
+}
+
+html[data-resolved-scheme='light'] .question-error {
+  color: #9b3d35;
+}
+
+html[data-resolved-scheme='light'] .question-dock-error {
+  background: #fbeeeb;
+  border-color: #e3bdb5;
+  color: #8a342c;
+}
+
+html[data-resolved-scheme='light'] .question-item.has-error .question-option {
+  border-color: #d9b1a9;
+}
+
+html[data-resolved-scheme='light'] .question-banner {
+  background: #fbfaf7;
+  border-color: #cdc8be;
+  box-shadow: 0 12px 32px rgba(40, 35, 25, 0.16);
+}

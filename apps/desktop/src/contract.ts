@@ -12,6 +12,11 @@ import { normalizeUpdateFeed, normalizeUpdateProgress } from './lib/update';
 /** Tauri event name carrying every `AgentEvent` emitted by the runtime event bus. */
 export const AGENT_EVENT_NAME = 'agent-event';
 
+/** T43: Tauri event emitted (main webview only) when the agent asks a question. */
+export const QUESTION_ASKED_EVENT_NAME = 'question-asked';
+/** T43: Tauri event emitted when a pending question is answered/skipped/cancelled. */
+export const QUESTION_RESOLVED_EVENT_NAME = 'question-resolved';
+
 /** Tauri event name carrying native updater download progress (T3.3). */
 export const UPDATE_PROGRESS_EVENT_NAME = 'desktop-update-progress';
 
@@ -646,6 +651,57 @@ export type AgentEvent =
       fatal: boolean;
     };
 
+
+// ---------------------------------------------------------------------------
+// T43 — structured agent questions (`question` tool → dock → answers)
+// ---------------------------------------------------------------------------
+
+/** One selectable option of a question. */
+export interface QuestionOption {
+  label: string;
+  description?: string;
+}
+
+/**
+ * One question the agent asked. Mirrors OpenCode's `Question.Prompt` shape
+ * (`question`, `header`, `options`, `multiple`) plus `custom`, which allows the
+ * free-form "Other…" answer (backend default `true`).
+ */
+export interface QuestionPrompt {
+  question: string;
+  header?: string;
+  options: QuestionOption[];
+  multiple: boolean;
+  custom: boolean;
+}
+
+/** One answer submitted for a question (0-based option indices + optional custom text). */
+export interface QuestionAnswerInput {
+  selected: number[];
+  custom?: string | null;
+}
+
+/** A pending question returned by `pending_questions` and the `question-asked` event. */
+export interface PendingQuestion {
+  id: string;
+  /** Session that asked (a child session id for an Explore subagent question). */
+  session_id: string;
+  /** Tool call id waiting for this answer. */
+  call_id: string;
+  questions: QuestionPrompt[];
+  /** Unix epoch milliseconds. */
+  created_at: number;
+}
+
+/** Why a pending question was cleared. */
+export type QuestionResolution = 'answered' | 'skipped' | 'cancelled';
+
+/** Payload of the `question-resolved` event / return value of the question commands. */
+export interface QuestionResolvedEvent {
+  id: string;
+  status: QuestionResolution;
+}
+
 // ---------------------------------------------------------------------------
 // Commands. Tauri renames snake_case Rust arguments to camelCase JS keys by
 // default: `session_id` → `sessionId`, `request_id` → `requestId`,
@@ -683,6 +739,36 @@ export function replyPermission(
   decision: PermissionDecision,
 ): Promise<boolean> {
   return invoke<boolean>('reply_permission', { requestId, decision });
+}
+
+/**
+ * T43: pending questions, oldest first. Called on mount/reload because a
+ * `question-asked` event may have been missed while the webview was loading;
+ * the turn is still blocked in the tool until answered/skipped/cancelled.
+ */
+export function pendingQuestions(): Promise<PendingQuestion[]> {
+  return invoke<PendingQuestion[]>('pending_questions');
+}
+
+/**
+ * T43: submit answers for one pending question. `answers` has exactly one entry
+ * per question (in order): 0-based option indices + optional custom text. The
+ * host validates the whole set against the pending question and returns the
+ * resolved event payload (`answered`); invalid/stale ids reject cleanly.
+ */
+export function answerQuestion(
+  questionId: string,
+  answers: readonly QuestionAnswerInput[],
+): Promise<QuestionResolvedEvent> {
+  return invoke<QuestionResolvedEvent>('answer_question', { questionId, answers });
+}
+
+/**
+ * T43: skip a pending question. The waiting tool resumes with a clear
+ * "user declined" result and the turn continues (it is not an error).
+ */
+export function skipQuestion(questionId: string): Promise<QuestionResolvedEvent> {
+  return invoke<QuestionResolvedEvent>('skip_question', { questionId });
 }
 
 /** Switch the active/live mode (UI exposes build and plan). Returns the effective mode. */
@@ -1367,6 +1453,35 @@ export function reviewSession(sessionId: string | null = null): Promise<SessionR
 /** Subscribe to every runtime `AgentEvent`; resolves to an unlisten function. */
 export function listenAgentEvents(handler: (event: AgentEvent) => void): Promise<UnlistenFn> {
   return listen<AgentEvent>(AGENT_EVENT_NAME, (event) => handler(event.payload));
+}
+
+/**
+ * T43: subscribe to both question lifecycle events (`question-asked` and
+ * `question-resolved`). Resolves to one unlisten function for both listeners.
+ * The host emits them with `emit_to(webview("main"))`; this `listen` registers
+ * an `Any` target, which receives them (the browser child page has no
+ * capability and never gets app events).
+ */
+export async function listenQuestionEvents(
+  onAsked: (pending: PendingQuestion) => void,
+  onResolved: (resolved: QuestionResolvedEvent) => void,
+): Promise<UnlistenFn> {
+  const unlistenAsked = await listen<PendingQuestion>(QUESTION_ASKED_EVENT_NAME, (event) =>
+    onAsked(event.payload),
+  );
+  try {
+    const unlistenResolved = await listen<QuestionResolvedEvent>(
+      QUESTION_RESOLVED_EVENT_NAME,
+      (event) => onResolved(event.payload),
+    );
+    return () => {
+      unlistenAsked();
+      unlistenResolved();
+    };
+  } catch (error) {
+    unlistenAsked();
+    throw error;
+  }
 }
 
 // ---------------------------------------------------------------------------
