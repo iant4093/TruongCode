@@ -17881,6 +17881,52 @@ html[data-resolved-scheme='light'] .tab-unread-dot {
   color: var(--info-text);
 }
 
+/* ===== T78 background Stop pending state ===== */
+
+/* A targeted Stop marks only that session "Stopping…" until `turn_finished`
+   or a resync drops it from the running set; the quiet amber tone matches the
+   waiting state and never pretends the turn already stopped. */
+.session-row-running.is-stopping {
+  width: auto;
+  gap: 4px;
+  color: var(--warn-text, #e5c07b);
+}
+
+.session-row-stopping-label {
+  font-size: 10px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.session-row.is-stopping .session-row-title {
+  font-weight: 500;
+}
+
+.inbox-row-running.is-stopping {
+  width: auto;
+  gap: 3px;
+  color: var(--warn-text, #e5c07b);
+}
+
+.inbox-row-status-stopping {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.top-tab-busy.is-stopping {
+  background: var(--warn-text, #e5c07b);
+  animation: none;
+}
+
+.session-tab-busy.is-stopping {
+  color: var(--warn-text, #e5c07b);
+}
+
+html[data-resolved-scheme='light'] .session-row-running.is-stopping,
+html[data-resolved-scheme='light'] .inbox-row-running.is-stopping {
+  color: #8a5a00;
+}
+
 .inbox-row-draft-tag {
   flex: none;
   padding: 0 4px;
@@ -18260,6 +18306,8 @@ html[data-resolved-scheme='light'] .composer-agent-option.is-active { background
 
 .session-tab-busy {
   flex: none;
+  display: inline-flex;
+  align-items: center;
   color: var(--ok, #6ee7a0);
 }
 

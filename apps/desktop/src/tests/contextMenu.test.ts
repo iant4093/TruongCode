@@ -292,6 +292,20 @@ describe('tabMenuSections', () => {
     expect(item(locked, 'tab-close-all')?.enabled).toBe(false);
     expect(item(locked, 'tab-session-actions')?.enabled).toBe(false);
   });
+
+  it('T78: adds Stop turn as the first section for a running tab and flips to Stopping…', () => {
+    const running = tabMenuSections({ ...base, tabRunning: true });
+    expect(running.map((section) => section.id)).toEqual(['stop', 'tab', 'close', 'session']);
+    expect(ids(running)[0]).toBe('tab-stop');
+    expect(item(running, 'tab-stop')?.label).toBe('Stop turn');
+    expect(item(running, 'tab-stop')?.enabled).toBe(true);
+    expect(item(running, 'tab-stop')?.description).toContain('Other sessions keep running');
+    const stopping = tabMenuSections({ ...base, tabRunning: true, tabStopping: true });
+    expect(item(stopping, 'tab-stop')?.label).toBe('Stopping…');
+    expect(item(stopping, 'tab-stop')?.enabled).toBe(true);
+    // Non-running tabs keep the old section shape/order exactly.
+    expect(tabMenuSections(base).map((section) => section.id)).toEqual(['tab', 'close', 'session']);
+  });
 });
 
 describe('messageMenuSections', () => {

@@ -257,3 +257,32 @@ describe('deleteConfirmCopy', () => {
     expect(copy.footnote).toBe('No other threads remain.');
   });
 });
+
+describe('sessionMenuSections — T78 background Stop', () => {
+  it('adds Stop turn at the top of a running row only', () => {
+    expect(flat().map((item) => item.id)).not.toContain('stop');
+    const running = flat({ ...TOP_LEVEL, running: true });
+    expect(running[0]).toMatchObject({
+      id: 'stop',
+      label: 'Stop turn',
+    });
+    expect(running[0]!.description).toContain('Other sessions keep running');
+    expect(running[0]!.danger).toBeUndefined();
+    expect(running.map((item) => item.id)).toContain('rename');
+  });
+
+  it('flips the Stop label while a targeted Stop is in flight', () => {
+    const stopping = flat({ ...TOP_LEVEL, running: true, stopping: true });
+    expect(stopping[0]).toMatchObject({ id: 'stop', label: 'Stopping…' });
+    expect(stopping[0]!.description).toContain('other sessions keep running');
+  });
+
+  it('offers Stop for running child rows and cross-project rows without project switching', () => {
+    const child = flat({ ...TOP_LEVEL, isChild: true, running: true });
+    expect(child[0]?.id).toBe('stop');
+    const cross = flat({ ...TOP_LEVEL, crossProject: true, running: true });
+    expect(cross.map((item) => item.id).slice(0, 2)).toEqual(['stop', 'open']);
+    // The cross-project note now explains that Stop works directly.
+    expect(CROSS_PROJECT_MENU_NOTE).toContain('Stop turn works directly');
+  });
+});

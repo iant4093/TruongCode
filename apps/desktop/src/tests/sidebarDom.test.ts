@@ -765,3 +765,34 @@ describe('Sidebar — new-thread draft row (T71)', () => {
     expect(draftRow()).toBeNull();
   });
 });
+
+describe('Sidebar — T78 background Stop pending state', () => {
+  it('marks only the targeted running row as Stopping… while other running rows stay Running', () => {
+    render({ runningSessionIds: ['a-1', 'b-1'], stoppingSessionIds: ['a-1'] });
+    const targeted = rowById('a-1')!;
+    expect(targeted.getAttribute('data-running')).toBe('true');
+    expect(targeted.getAttribute('data-stopping')).toBe('true');
+    expect(targeted.classList.contains('is-stopping')).toBe(true);
+    expect(targeted.querySelector('[data-testid="session-stopping-a-1"]')?.textContent).toBe(
+      'Stopping…',
+    );
+    expect(targeted.getAttribute('title')).toContain('Stopping…');
+    expect(targeted.querySelector('.session-row-running')?.getAttribute('title')).toBe(
+      'Stopping…',
+    );
+    const other = rowById('b-1')!;
+    expect(other.getAttribute('data-running')).toBe('true');
+    expect(other.getAttribute('data-stopping')).toBeNull();
+    expect(other.getAttribute('title')).toContain('Running');
+    expect(other.getAttribute('title')).not.toContain('Stopping');
+    expect(other.querySelector('[data-testid="session-stopping-b-1"]')).toBeNull();
+  });
+
+  it('ignores stale stopping ids for idle sessions', () => {
+    render({ runningSessionIds: ['a-1'], stoppingSessionIds: ['a-2'] });
+    const idle = rowById('a-2')!;
+    expect(idle.getAttribute('data-stopping')).toBeNull();
+    expect(idle.getAttribute('title')).not.toContain('Stopping');
+    expect(container.querySelector('[data-testid^="session-stopping-"]')).toBeNull();
+  });
+});

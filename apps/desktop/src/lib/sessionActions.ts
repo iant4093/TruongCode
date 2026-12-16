@@ -7,6 +7,7 @@ import { DELETE_UNDO_SECONDS } from './pendingDelete';
 
 export type SessionActionId =
   | 'open'
+  | 'stop'
   | 'rename'
   | 'fork'
   | 'pin'
@@ -63,11 +64,15 @@ export interface SessionMenuOptions {
    * the active workspace.
    */
   crossProject?: boolean;
+  /** T78: the session owns a running/starting turn, so the menu offers Stop. */
+  running?: boolean;
+  /** T78: a targeted Stop was requested and the turn is still winding down. */
+  stopping?: boolean;
 }
 
 /** Quiet hint shown at the top of a cross-project row's action menu (T62). */
 export const CROSS_PROJECT_MENU_NOTE =
-  'Rename, fork, export and delete open this session’s project first.';
+  'Rename, fork, export and delete open this session’s project first. Stop turn works directly.';
 
 /**
  * Build the session menu's grouped items in fixed display order. All actions
@@ -78,6 +83,20 @@ export const CROSS_PROJECT_MENU_NOTE =
  */
 export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSection[] {
   const manage: SessionActionItem[] = [
+    // T78: background Stop targets the row's running turn by session id — it
+    // never opens/switches the project and never cancels other sessions.
+    ...(options.running === true
+      ? [
+          {
+            id: 'stop' as const,
+            label: options.stopping === true ? 'Stopping…' : 'Stop turn',
+            description:
+              options.stopping === true
+                ? 'Waiting for this session’s turn to stop; other sessions keep running'
+                : 'Stop this session’s running turn. Other sessions keep running.',
+          },
+        ]
+      : []),
     ...(options.crossProject === true
       ? [
           {

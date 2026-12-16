@@ -44,6 +44,8 @@ export interface InboxListProps {
   activeSessionId: string | null;
   pendingSessionId: string | null;
   sessionMenuId: string | null;
+  /** T78: running sessions with a targeted Stop in flight (shows Stopping…). */
+  stoppingSessionIds?: readonly string[];
   /** Overview loading with at least one row already on screen. */
   overviewLoading: boolean;
   overviewError: string | null;
@@ -73,6 +75,7 @@ export function InboxList({
   activeSessionId,
   pendingSessionId,
   sessionMenuId,
+  stoppingSessionIds = [],
   overviewLoading,
   overviewError,
   overviewTruncated,
@@ -88,6 +91,7 @@ export function InboxList({
   const disabled = !ready || pending || locked;
   const recentRows = recentExpanded ? model.recent : model.recent.slice(0, INBOX_RECENT_LIMIT);
   const recentHidden = model.recent.length - recentRows.length;
+  const stoppingIdSet = new Set(stoppingSessionIds);
   // Collapsed Archived peeks the open archived thread (OpenCode #67280), so
   // opening an archived row never makes it vanish from the list.
   const archivedPeek =
@@ -102,6 +106,7 @@ export function InboxList({
     const active = view === 'workbench' && session.id === activeSessionId;
     const loading = session.id === pendingSessionId;
     const menuOpen = sessionMenuId === session.id;
+    const stopping = row.running && stoppingIdSet.has(session.id);
     const title = sessionTitle(session);
     const age = formatRelativeTime(session.updated_at);
     const waiting = waitingLabel(row.waiting);
@@ -109,7 +114,7 @@ export function InboxList({
       row.pinned ? 'Pinned' : '',
       row.unread ? 'Unread' : '',
       row.muted ? 'Muted' : '',
-      row.running ? 'Running' : '',
+      row.running ? (stopping ? 'Stopping…' : 'Running') : '',
       waiting ? `Waiting on ${waiting.toLowerCase()}` : '',
       row.archived ? 'Archived' : '',
     ].filter((flag) => flag.length > 0);
@@ -140,7 +145,9 @@ export function InboxList({
             loading ? ' is-loading' : ''
           }${row.unread ? ' is-unread' : ''}${row.muted ? ' is-muted' : ''}${
             row.running ? ' is-running' : ''
-          }${row.waiting !== null ? ' is-waiting' : ''}${row.archived ? ' is-archived' : ''}`}
+          }${stopping ? ' is-stopping' : ''}${
+            row.waiting !== null ? ' is-waiting' : ''
+          }${row.archived ? ' is-archived' : ''}`}
           aria-current={active ? 'true' : undefined}
           data-session-id={session.id}
           data-project-path={row.workspacePath}
@@ -149,6 +156,7 @@ export function InboxList({
           data-unread={row.unread ? 'true' : undefined}
           data-muted={row.muted ? 'true' : undefined}
           data-running={row.running ? 'true' : undefined}
+          data-stopping={stopping ? 'true' : undefined}
           data-waiting={row.waiting ?? undefined}
           data-pinned={row.pinned ? 'true' : undefined}
           data-archived={row.archived ? 'true' : undefined}
@@ -199,17 +207,26 @@ export function InboxList({
               )}
               {row.running && (
                 <span
-                  className="inbox-row-running"
+                  className={`inbox-row-running${stopping ? ' is-stopping' : ''}`}
                   data-testid={`inbox-running-${session.id}`}
-                  title="Turn running"
+                  data-stopping={stopping ? 'true' : undefined}
+                  title={stopping ? 'Stopping…' : 'Turn running'}
                 >
                   <Loader2 size={11} className="spin" aria-hidden="true" />
-                  <span className="sr-only">Running</span>
+                  <span className="sr-only">{stopping ? 'Stopping…' : 'Running'}</span>
                 </span>
               )}
             </span>
             <span className="inbox-row-meta">
               <span className="inbox-row-project">{row.projectName}</span>
+              {stopping && (
+                <span
+                  className="inbox-row-status inbox-row-status-stopping"
+                  data-testid={`inbox-stopping-${session.id}`}
+                >
+                  Stopping…
+                </span>
+              )}
               {waiting.length > 0 && (
                 <span
                   className={`inbox-row-status inbox-row-status-waiting${

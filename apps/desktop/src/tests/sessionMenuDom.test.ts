@@ -164,3 +164,37 @@ describe('SessionMenu — cross-project row policy (T62)', () => {
     expect(menu().querySelector('.session-menu-note')?.textContent).toBe(CROSS_PROJECT_MENU_NOTE);
   });
 });
+
+describe('SessionMenu — T78 background Stop', () => {
+  it('offers Stop turn first for a running row (including cross-project) and dispatches stop', () => {
+    const props = render({ running: true });
+    expect(actionIds()[0]).toBe('stop');
+    const stop = items()[0]!;
+    expect(stop.querySelector('.project-menu-name')?.textContent).toBe('Stop turn');
+    expect(stop.getAttribute('title')).toContain('Other sessions keep running');
+    expect(stop.disabled).toBe(false);
+    // Stop is a quiet action, not the destructive Delete treatment.
+    expect(stop.classList.contains('is-danger')).toBe(false);
+    expect(actionIds()[actionIds().length - 1]).toBe('delete');
+    // Cross-project running rows keep Open session right after Stop (the stop
+    // itself does not switch projects).
+    expect(actionIds()[1]).toBe('open');
+    act(() => stop.click());
+    expect(props.onAction).toHaveBeenCalledWith('stop');
+  });
+
+  it('flips the item to Stopping… and shows the pending header flag', () => {
+    render({ running: true, stopping: true });
+    const stop = items()[0]!;
+    expect(stop.querySelector('.project-menu-name')?.textContent).toBe('Stopping…');
+    expect(stop.getAttribute('title')).toContain('other sessions keep running');
+    expect(menu().querySelector('.session-menu-flag')?.textContent).toBe('Stopping…');
+  });
+
+  it('omits Stop turn for idle rows (existing menu shape unchanged)', () => {
+    render();
+    expect(actionIds()).not.toContain('stop');
+    expect(actionIds()[0]).toBe('open');
+    expect(menu().querySelector('.session-menu-flag')).toBeNull();
+  });
+});

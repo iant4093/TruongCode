@@ -66,6 +66,8 @@ export interface TabView {
   active: boolean;
   /** T56/T64/T70: this tab's session owns a running turn (active or hidden). */
   busy: boolean;
+  /** T78: a targeted Stop for this tab's running turn is still winding down. */
+  stopping?: boolean;
   /** T64: the session has an unread/needs-attention mark (hidden finish, T20/T31). */
   unread?: boolean;
   /** T73: the session is pinned (protected from LRU auto-eviction). */
@@ -177,10 +179,10 @@ export function runningSessionIdsForTabs(state: {
 
 /** Human title attribute for a tab: title plus its state marks. */
 export function tabTitleAttribute(
-  tab: Pick<TabView, 'title' | 'busy' | 'unread' | 'pinned'>,
+  tab: Pick<TabView, 'title' | 'busy' | 'unread' | 'pinned'> & { stopping?: boolean },
 ): string {
   const marks: string[] = [];
-  if (tab.busy) marks.push('Turn running');
+  if (tab.busy) marks.push(tab.stopping === true ? 'Stopping…' : 'Turn running');
   if (tab.pinned) marks.push('Pinned');
   if (tab.unread) marks.push('Unread');
   return marks.length > 0 ? `${tab.title} · ${marks.join(' · ')}` : tab.title;

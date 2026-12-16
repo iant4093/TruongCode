@@ -13,6 +13,7 @@ import { Spinner } from './ui';
 export function RewindConfirmModal({
   busy,
   blocked,
+  blockedMessage = REWIND_BUSY_MESSAGE,
   error,
   onCancel,
   onConfirm,
@@ -21,6 +22,8 @@ export function RewindConfirmModal({
   busy: boolean;
   /** True while a turn is running or another lifecycle operation blocks it. */
   blocked: boolean;
+  /** T78: exact refusal copy for the current block (displayed vs same-workspace turn). */
+  blockedMessage?: string;
   error: string | null;
   onCancel: () => void;
   onConfirm: () => void;
@@ -110,7 +113,7 @@ export function RewindConfirmModal({
         </p>
         {blocked && !busy && (
           <p className="muted workspace-busy rewind-busy" role="status">
-            {REWIND_BUSY_MESSAGE}
+            {blockedMessage}
           </p>
         )}
         {error !== null && (
@@ -141,7 +144,7 @@ export function RewindConfirmModal({
             disabled={confirmDisabled}
             title={
               blocked && !busy
-                ? REWIND_BUSY_MESSAGE
+                ? blockedMessage
                 : 'Remove this turn and later messages, restoring files'
             }
           >

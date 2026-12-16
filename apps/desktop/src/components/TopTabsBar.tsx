@@ -18,6 +18,7 @@ import {
   RotateCcw,
   Search,
   Settings as SettingsIcon,
+  Square,
   X,
 } from 'lucide-react';
 import {
@@ -50,6 +51,7 @@ export function TopTabsBar({
   onCloseOthers,
   onCloseAll,
   onOpenTabMenu,
+  onStopTabTurn,
 }: {
   /** T50: effective shortcut hints (follows user rebinds). */
   hints?: ShortcutHints;
@@ -72,6 +74,8 @@ export function TopTabsBar({
   onCloseAll: () => void;
   /** T27: open the tab context menu at the pointer (or from the keyboard). */
   onOpenTabMenu?: (tabId: string, anchor: HTMLElement, point: ContextMenuPoint) => void;
+  /** T78: Stop the active running tab's turn (targeted background Stop). */
+  onStopTabTurn?: (sessionId: string) => void;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement>(null);
@@ -158,6 +162,7 @@ export function TopTabsBar({
                 data-tab-id={tab.id}
                 data-session-id={tab.sessionId}
                 data-busy={tab.busy ? 'true' : undefined}
+                data-stopping={tab.stopping ? 'true' : undefined}
                 data-unread={tab.unread ? 'true' : undefined}
                 data-pinned={tab.pinned ? 'true' : undefined}
                 className={`top-tab${tab.active ? ' is-active' : ''}${tab.busy ? ' is-busy' : ''}${
@@ -192,7 +197,14 @@ export function TopTabsBar({
                   }
                 }}
               >
-                {tab.busy && <span className="top-tab-busy" aria-label="Turn running" />}
+                {tab.busy && (
+                  <span
+                    className={`top-tab-busy${tab.stopping ? ' is-stopping' : ''}`}
+                    aria-label={tab.stopping ? 'Stopping…' : 'Turn running'}
+                    title={tab.stopping ? 'Stopping…' : 'Turn running'}
+                    data-testid={`tab-busy-${tab.sessionId}`}
+                  />
+                )}
                 {tab.unread && !tab.busy && (
                   <span
                     className="tab-unread-dot top-tab-unread"
@@ -268,6 +280,18 @@ export function TopTabsBar({
               >
                 <Copy size={13} aria-hidden="true" /> Duplicate tab
               </button>
+              {activeTab?.busy === true && onStopTabTurn !== undefined && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="top-tabs-menu-item"
+                  data-testid="top-tabs-stop-turn"
+                  onClick={() => run(() => onStopTabTurn(activeTab.sessionId))}
+                >
+                  <Square size={13} aria-hidden="true" />{' '}
+                  {activeTab.stopping === true ? 'Stopping…' : 'Stop turn'}
+                </button>
+              )}
               <div className="top-tabs-menu-sep" role="separator" />
               <button
                 type="button"

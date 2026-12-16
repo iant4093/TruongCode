@@ -30,6 +30,7 @@ import {
   PanelRight,
   Redo2,
   RotateCcw,
+  Square,
   SquareX,
   Undo2,
   Wrench,
@@ -101,6 +102,7 @@ import {
   skipQuestion,
   startMcpOAuth,
   steerPrompt,
+  stopSessionTurn,
   switchMode,
   undoSnapshot,
   upsertMcpServer,
@@ -200,6 +202,7 @@ import {
   FORKED_TOAST,
   FORK_BUSY_MESSAGE,
   REWIND_BUSY_MESSAGE,
+  REWIND_WORKSPACE_BUSY_MESSAGE,
   REWOUND_TOAST,
   forkFailureMessage,
   rewindFailureMessage,
@@ -528,8 +531,17 @@ import {
   mergeLiveTurns,
   overlayLiveSessionExtras,
   runningSessionIdFor,
+  sameWorkspaceRunningIdsFor,
   sessionWorkspaceDiffersFrom,
 } from './lib/backgroundSessions';
+import {
+  STOP_ALREADY_FINISHED_ALERT,
+  isStopAlreadyFinished,
+  reconcileStoppingSessions,
+  stopTurnFailureMessage,
+  withStoppingSession,
+  withoutStoppingSession,
+} from './lib/sessionStop';
 import {
   DeltaCoalescer,
   applyDeltaBatch,
@@ -742,6 +754,8 @@ interface AppState {
   resyncing: boolean;
   /** T36: message fork in flight (the selected message id), null when idle. */
   forkingMessageId: string | null;
+  /** T78: sessions with a targeted background Stop in flight ("Stopping…"). */
+  stoppingSessionIds: string[];
   /** T36: turn waiting for the rewind confirmation modal (null when closed). */
   rewindTarget: { sessionId: string; messageId: string } | null;
   rewinding: boolean;
@@ -786,6 +800,7 @@ const TOAST_ICONS: Record<ToastKind, typeof Info> = {
 
 /** T27: icons for the tab and project right-click menus (existing lucide set). */
 const TAB_MENU_ICONS: Record<string, ContextMenuIcon> = {
+  'tab-stop': Square,
   'tab-open': AppWindow,
   'tab-duplicate': Copy,
   'tab-close': X,
@@ -1011,6 +1026,7 @@ function initialAppState(): AppState {
     importing: false,
     resyncing: false,
     forkingMessageId: null,
+    stoppingSessionIds: [],
     rewindTarget: null,
     rewinding: false,
     rewindError: null,
@@ -1496,9 +1512,15 @@ export function App() {
       const nextSessionId = snapshot.session?.id ?? null;
       update((s) => {
         const switched = s.board.activeSessionId !== nextSessionId;
+        const nextBoard = stateFromSnapshot(snapshot, s.board);
         return {
           ...s,
-          board: stateFromSnapshot(snapshot, s.board),
+          board: nextBoard,
+          // T78: drop "Stopping…" markers for sessions no longer running.
+          stoppingSessionIds: reconcileStoppingSessions(
+            s.stoppingSessionIds,
+            runningSessionIdsOf(nextBoard),
+          ),
           resyncing: false,
           ...(switched
             ? { draft: draftForSession(nextSessionId), historyCursor: null, historyDraft: '' }
@@ -3768,7 +3790,19 @@ export function App() {
       nextBoard = selectTool(nextBoard, event.call_id);
     }
 
-    update((s) => ({ ...s, board: nextBoard }));
+    update((s) => ({
+      ...s,
+      board: nextBoard,
+      // T78: a finished (or cancelled) turn is no longer "Stopping…".
+      ...(event.type === 'turn_finished'
+        ? {
+            stoppingSessionIds: withoutStoppingSession(
+              s.stoppingSessionIds,
+              event.session_id,
+            ),
+          }
+        : null),
+    }));
 
     // T60: a first prompt sent from the empty new-thread composer creates its
     // session via `session_created`. Move any access-mode choice made in that
@@ -4216,6 +4250,68 @@ export function App() {
       let next = setCancelling(ref.current.board, false);
       next = commandFailed(next, `Could not stop the turn: ${describeError(reason)}`);
       update((s) => ({ ...s, board: next }));
+    }
+  }
+
+  /**
+   * T78: Stop one specific session's running turn (background or displayed)
+   * from a session row, tab strip or Inbox menu. Targets the session id
+   * directly via `stop_session_turn`: the display never switches and other
+   * concurrent turns keep running. The session is optimistically marked
+   * "Stopping…" and the marker clears when `turn_finished`/resync removes it
+   * from the running set (or immediately if the host says the turn already
+   * finished / the call fails). For the displayed session this mirrors the
+   * composer Stop: the queue auto-drain is held and the cancelling state shows.
+   */
+  async function handleStopSessionTurn(sessionId: string) {
+    flushPendingDeltas();
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) return;
+    const running = runningSessionIdsOf(cur.board);
+    if (!running.includes(sessionId)) {
+      // Lost the race with a finish (or a stale menu): refresh quietly.
+      update((s) => ({ ...s, board: pushAlert(s.board, 'info', STOP_ALREADY_FINISHED_ALERT) }));
+      void resync();
+      return;
+    }
+    if (cur.stoppingSessionIds.includes(sessionId)) return;
+    const displayed = sessionId === cur.board.activeSessionId;
+    if (displayed) {
+      // Same explicit-Stop queue hold as handleCancel/composer Stop: queued
+      // follow-ups stay in the strip for manual resume instead of auto-draining.
+      heldQueuesRef.current.add(queueStorageKey(sessionId));
+      pendingDrainRef.current = null;
+      clearDrainTimer();
+    }
+    update((s) => ({
+      ...s,
+      stoppingSessionIds: withStoppingSession(s.stoppingSessionIds, sessionId),
+      ...(displayed && s.board.busy ? { board: setCancelling(s.board, true) } : null),
+    }));
+    try {
+      await stopSessionTurn(sessionId);
+      // Success: the running indicator/Stopping… marker clears when the
+      // `turn_finished` event (and its resync) reports this session idle.
+    } catch (reason) {
+      const message = describeError(reason);
+      if (isStopAlreadyFinished(message)) {
+        update((s) => ({
+          ...s,
+          board: pushAlert(
+            sessionId === s.board.activeSessionId ? setCancelling(s.board, false) : s.board,
+            'info',
+            STOP_ALREADY_FINISHED_ALERT,
+          ),
+          stoppingSessionIds: withoutStoppingSession(s.stoppingSessionIds, sessionId),
+        }));
+        void resync();
+        return;
+      }
+      update((s) => ({
+        ...s,
+        board: commandFailed(s.board, stopTurnFailureMessage(message)),
+        stoppingSessionIds: withoutStoppingSession(s.stoppingSessionIds, sessionId),
+      }));
     }
   }
 
@@ -4705,6 +4801,11 @@ export function App() {
       (board.activeSession?.id === sessionId ? board.activeSession : null);
     closeSessionMenu(false);
     switch (action) {
+      case 'stop':
+        // T78: targeted background Stop — does not switch the display/project
+        // and never cancels any other session's turn.
+        void handleStopSessionTurn(sessionId);
+        return;
       case 'open':
         // T62: cross-project rows (All-projects sidebar / Home / Search) open
         // their thread directly through `open_session_anywhere` without
@@ -5090,14 +5191,31 @@ export function App() {
     const cur = ref.current;
     const target = cur.rewindTarget;
     if (target === null || cur.rewinding) return;
+    const sameWorkspaceRunning = sameWorkspaceRunningIdsFor({
+      runningSessionIds: runningSessionIdsOf(cur.board),
+      workspacePath: cur.board.workspacePath,
+      boardSessionIds: cur.board.sessions.map((session) => session.id),
+      activeSessionId: cur.board.activeSessionId,
+      overviewSessions: cur.overview?.sessions,
+      hidden: hiddenRunningRef.current,
+    });
     if (
       cur.board.busy ||
       cur.board.cancelling ||
+      sameWorkspaceRunning.length > 0 ||
       cur.resyncing ||
       cur.pendingSessionId !== null ||
       currentPermission(cur.board.permissions) !== null
     ) {
-      update((s) => ({ ...s, rewindError: REWIND_BUSY_MESSAGE }));
+      update((s) => ({
+        ...s,
+        rewindError:
+          cur.board.busy || cur.board.cancelling
+            ? REWIND_BUSY_MESSAGE
+            : sameWorkspaceRunning.length > 0
+              ? REWIND_WORKSPACE_BUSY_MESSAGE
+              : REWIND_BUSY_MESSAGE,
+      }));
       return;
     }
     flushPendingDeltas();
@@ -6370,13 +6488,25 @@ export function App() {
     const session =
       cur.board.sessions.find((entry) => entry.id === tab.sessionId) ??
       (cur.board.activeSession?.id === tab.sessionId ? cur.board.activeSession : null);
+    // T78: a running tab's context menu gains Stop turn (targeted at the tab's
+    // session id; the active tab/display never changes, other turns keep going).
+    const tabRunning = runningSessionIdsForTabs(cur.board).has(tab.sessionId);
+    const tabStopping =
+      tabRunning && cur.stoppingSessionIds.includes(tab.sessionId);
     const specs = tabMenuSections({
       isActive: cur.preferences.activeTabId === tab.id,
       tabCount: cur.preferences.openTabs.length,
       canReopen: cur.closedTabs.length > 0,
       canOpenSession: session !== null,
+      tabRunning,
+      tabStopping,
     });
     const sections = toContextSections(specs, TAB_MENU_ICONS, {
+      'tab-stop': {
+        onSelect: () => {
+          void handleStopSessionTurn(tab.sessionId);
+        },
+      },
       'tab-open': {
         onSelect: () => {
           void activateTabRecord(tabId);
@@ -9274,13 +9404,32 @@ export function App() {
   const queueLocked = state.resyncing || state.pendingSessionId !== null;
   // T36: a rewind is refused while a turn is running or cancelling, while a
   // permission prompt is pending, during a resync/session switch or fork.
+  // T78: rewind restores files in the DISPLAYED workspace, so it is also
+  // blocked while any running turn shares that workspace — other workspaces'
+  // turns keep running and do not block it. Unknown running ids are treated
+  // conservatively as same-workspace (the host is authoritative).
+  const sameWorkspaceRunningIds = sameWorkspaceRunningIdsFor({
+    runningSessionIds: runningSessionIdsOf(board),
+    workspacePath: board.workspacePath,
+    boardSessionIds: board.sessions.map((session) => session.id),
+    activeSessionId: board.activeSessionId,
+    overviewSessions: state.overview?.sessions,
+    hidden: hiddenRunningRef.current,
+  });
   const rewindBlockedNow =
     board.busy ||
     board.cancelling ||
+    sameWorkspaceRunningIds.length > 0 ||
     state.resyncing ||
     state.pendingSessionId !== null ||
     state.forkingMessageId !== null ||
     currentPermission(board.permissions) !== null;
+  const rewindBlockedMessage =
+    board.busy || board.cancelling
+      ? REWIND_BUSY_MESSAGE
+      : sameWorkspaceRunningIds.length > 0
+        ? REWIND_WORKSPACE_BUSY_MESSAGE
+        : REWIND_BUSY_MESSAGE;
   // T31: the target tree stays optimistically hidden from every list while its
   // 8 s Undo window is open (never persisted: a reload shows the thread again).
   const pendingDeletedIds = state.pendingDelete?.hiddenIds ?? NO_SESSION_IDS;
@@ -9517,6 +9666,11 @@ export function App() {
   // stays as the legacy displayed/first id for older call sites.
   const runningSessionId = runningSessionIdFor(board);
   const runningSessionIds = runningSessionIdsOf(board);
+  // T78: only sessions still reported running keep a "Stopping…" marker.
+  const stoppingSessionIds = reconcileStoppingSessions(
+    state.stoppingSessionIds,
+    runningSessionIds,
+  );
   // T73: resolved tab views for the compact Side tab strip and the Top tabs
   // strip. T56/T64/T70: any running session's tab shows the busy spinner even
   // when hidden; pinned sessions carry a pin mark; hidden finishes stay unread.
@@ -9530,6 +9684,8 @@ export function App() {
       title: tabTitleFor(tab.sessionId),
       active,
       busy: runningTabIds.has(tab.sessionId),
+      stopping:
+        runningTabIds.has(tab.sessionId) && stoppingSessionIds.includes(tab.sessionId),
       pinned: state.sessionUi.pinned.includes(tab.sessionId),
       // T64: a hidden finish marks the session unread; its tab carries the same
       // dot as the sidebar/Home rows so a cross-workspace finished turn stays
@@ -9614,6 +9770,13 @@ export function App() {
   const sessionMenuCrossProject =
     state.sessionMenu?.workspacePath !== undefined &&
     !sameProjectPath(state.sessionMenu.workspacePath, board.workspacePath);
+  // T78: the row menu offers Stop turn for any running session (including
+  // hidden/cross-project rows) and flips to Stopping… while a targeted Stop is
+  // in flight.
+  const sessionMenuRunning =
+    sessionMenuSession !== null && runningSessionIds.includes(sessionMenuSession.id);
+  const sessionMenuStopping =
+    sessionMenuRunning && stoppingSessionIds.includes(sessionMenuSession.id);
   const deleteRemainingCount = state.deleteTarget
     ? board.sessions.filter(
         (session) =>
@@ -10748,6 +10911,7 @@ export function App() {
             onCloseOthers={closeOtherTabsAction}
             onCloseAll={closeAllTabsAction}
             onOpenTabMenu={openTabContextMenu}
+            onStopTabTurn={(sessionId) => void handleStopSessionTurn(sessionId)}
           />
         )}
         <div className={`workbench-shell${emptyThread ? ' is-empty' : ''}`}>
@@ -11041,6 +11205,7 @@ export function App() {
             onCloseOthers={closeOtherTabsAction}
             onCloseAll={closeAllTabsAction}
             onOpenTabMenu={openTabContextMenu}
+            onStopTabTurn={(sessionId) => void handleStopSessionTurn(sessionId)}
           />
         )}
         {showSidebar && (
@@ -11069,6 +11234,7 @@ export function App() {
             activeSessionId={board.activeSessionId}
             runningSessionId={runningSessionId}
             runningSessionIds={runningSessionIds}
+            stoppingSessionIds={stoppingSessionIds}
             workspacePath={board.workspacePath}
             pendingSessionId={state.pendingSessionId}
             resyncing={state.resyncing}
@@ -11244,6 +11410,8 @@ export function App() {
           muted={isSessionMuted(state.sessionUi, sessionMenuSession.id)}
           hidden={isSessionHidden(state.sessionUi, sessionMenuSession.id)}
           crossProject={sessionMenuCrossProject}
+          running={sessionMenuRunning}
+          stopping={sessionMenuStopping}
           onClose={(restoreFocus) => closeSessionMenu(restoreFocus)}
           onAction={(action) => handleSessionAction(action)}
         />
@@ -11254,6 +11422,7 @@ export function App() {
           key={`${state.rewindTarget.sessionId}:${state.rewindTarget.messageId}`}
           busy={state.rewinding}
           blocked={rewindBlockedNow}
+          blockedMessage={rewindBlockedMessage}
           error={state.rewindError}
           onCancel={closeRewindModal}
           onConfirm={() => void confirmRewind()}

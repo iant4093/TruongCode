@@ -29,6 +29,7 @@ import {
   Pencil,
   Pin,
   PinOff,
+  Square,
   Trash2,
   Type,
 } from 'lucide-react';
@@ -47,6 +48,7 @@ export const SESSION_MENU_ID = 'session-actions-menu';
 
 const ACTION_ICONS: Record<SessionActionId, typeof Pencil> = {
   open: ArrowUpRight,
+  stop: Square,
   rename: Pencil,
   fork: GitFork,
   pin: Pin,
@@ -91,6 +93,8 @@ export function SessionMenu({
   muted,
   hidden,
   crossProject = false,
+  running = false,
+  stopping = false,
   onClose,
   onAction,
 }: {
@@ -114,6 +118,10 @@ export function SessionMenu({
   /** T62: the row lives in another project (not the active workspace board);
    *  adds `Open session` first and the open-first note for backend actions. */
   crossProject?: boolean;
+  /** T78: the session owns a running/starting turn, so the menu offers Stop. */
+  running?: boolean;
+  /** T78: a targeted Stop is in flight; the Stop item reads `Stopping…`. */
+  stopping?: boolean;
   /** `restoreFocus` true for Esc/Tab (restore the anchor), false for click-away. */
   onClose: (restoreFocus: boolean) => void;
   onAction: (action: SessionActionId) => void;
@@ -132,6 +140,8 @@ export function SessionMenu({
     hidden,
     isChild: session.parent_id !== null,
     crossProject,
+    running,
+    stopping,
   });
   const toggleStates: ToggleStates = { pinned, archived, unread, muted, hidden };
   const flatItems = sections.flatMap((section) => section.items);
@@ -286,6 +296,7 @@ export function SessionMenu({
           {unread && <span className="session-menu-flag">Unread</span>}
           {muted && <span className="session-menu-flag">Muted</span>}
           {hidden && <span className="session-menu-flag">Hidden</span>}
+          {stopping && <span className="session-menu-flag">Stopping…</span>}
         </span>
         <span className="session-menu-meta">{sessionMeta(session)}</span>
       </div>
