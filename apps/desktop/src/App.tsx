@@ -67,7 +67,9 @@ import {
   listenQuestionEvents,
   listenUpdateProgress,
   loadSession,
-  newSession,
+  beginNewThread,
+  listEmptySessions,
+  pruneEmptySessions,
   openInEditor,
   openSessionAnywhere,
   openWorkspace,
@@ -287,6 +289,8 @@ import {
   ACCEPT_ALL_IN_CHAT_TOAST,
   NEW_CHAT_ACCESS_KEY,
   adoptNewChatAccessMode,
+  accessModeLabel,
+  defaultAccessMode,
   effectiveAccessMode,
   loadAccessModes,
   permissionAutoApproved,
@@ -342,6 +346,24 @@ import {
   unseenIdsOf,
   type InboxInput,
 } from './lib/inbox';
+import {
+  clearNewThreadDraftMeta,
+  isNewThreadStarted,
+  loadNewThreadDraftMeta,
+  newThreadBaselineModel,
+  newThreadChoiceFlags,
+  sameNewThreadDraftSelection,
+  saveNewThreadDraftMeta,
+  type NewThreadDraftInput,
+  type NewThreadDraftMeta,
+} from './lib/newThreadDraft';
+import {
+  draftSessionIdsFromDrafts,
+  filterHiddenEmptySessions,
+  hiddenEmptySessionIds,
+  pruneKeepIds,
+  withoutRemovedSessions,
+} from './lib/emptySessions';
 import {
   MAX_QUEUE_ITEMS,
   NEW_THREAD_QUEUE_KEY,
@@ -562,6 +584,19 @@ interface AppState {
   overviewError: string | null;
   /** T62: sidebar session scope choice (`auto` → All when >1 project, else current). */
   sessionScopeMode: SidebarScopeMode;
+  /**
+   * T71: ids of abandoned empty sessions reported by `list_empty_sessions`
+   * (top-level, childless, untitled, zero messages). Hidden from the rail /
+   * Home / Search / palette unless active, running, pinned or holding a draft.
+   */
+  emptySessionIds: string[];
+  /**
+   * T71: model the currently displayed ephemeral new-thread draft started
+   * from (null when a real session is displayed); drives the "model changed"
+   * draft-row rule. The persisted intent record carries its own baseline so a
+   * model-only draft survives a reload.
+   */
+  newThreadBaselineModelId: string | null;
   /** Settings → Permissions / MCP overview (T6.3). */
   settingsOverview: SettingsOverview | null;
   settingsLoading: boolean;
@@ -785,7 +820,11 @@ function inboxWaitingSignalsFor(
  * T66: one snapshot of the Inbox inputs, shared by the sidebar model, the
  * palette's unseen availability and the unseen key handler so all three agree.
  */
-function inboxInputForState(state: AppState, drafts: DraftMap): InboxInput {
+function inboxInputForState(
+  state: AppState,
+  drafts: DraftMap,
+  hiddenEmptyIds: readonly string[] = [],
+): InboxInput {
   return {
     sessions: state.board.sessions,
     overview: state.overview,
@@ -795,13 +834,31 @@ function inboxInputForState(state: AppState, drafts: DraftMap): InboxInput {
     archivedIds: state.sessionUi.archived,
     unreadIds: state.sessionUi.unread,
     mutedIds: state.sessionUi.muted,
-    hiddenIds: state.sessionUi.hidden,
+    hiddenIds:
+      hiddenEmptyIds.length === 0
+        ? state.sessionUi.hidden
+        : [...state.sessionUi.hidden, ...hiddenEmptyIds],
     pendingDeletedIds: state.pendingDelete?.hiddenIds ?? NO_SESSION_IDS,
     waiting: inboxWaitingSignalsFor(state),
     activeSessionId: state.board.activeSessionId,
     runningSessionId: runningSessionIdFor(state.board),
     drafts,
     newThreadDraft: state.board.activeSessionId === null ? drafts.new ?? null : null,
+  };
+}
+
+/** T71: everything that keeps an otherwise-empty session visible / unpruned. */
+function emptyKeepStateFor(state: AppState, drafts: DraftMap) {
+  const running = state.board.runningSessionId;
+  return {
+    activeSessionId: state.board.activeSessionId,
+    runningSessionIds: running === null ? [] : [running],
+    pinnedIds: state.sessionUi.pinned,
+    archivedIds: state.sessionUi.archived,
+    hiddenIds: state.sessionUi.hidden,
+    unreadIds: state.sessionUi.unread,
+    mutedIds: state.sessionUi.muted,
+    draftSessionIds: draftSessionIdsFromDrafts(drafts),
   };
 }
 
@@ -858,6 +915,8 @@ function initialAppState(): AppState {
     overviewLoading: false,
     overviewError: null,
     sessionScopeMode: 'auto',
+    emptySessionIds: [],
+    newThreadBaselineModelId: null,
     settingsOverview: null,
     settingsLoading: false,
     settingsError: null,
@@ -1102,6 +1161,27 @@ export function App() {
     return draftForSessionId(draftsRef.current, sessionId);
   }
 
+  // --- T71 lazy new-thread draft intent ------------------------------------
+  // The raw text lives in the T18 `new` draft bucket; this tiny record remembers
+  // the agent/model/access selection so a started draft row can be restored
+  // (also after a reload). Cleared when the draft is sent (T23/T60 migration)
+  // or when the active draft returns to a completely untouched state.
+  const [newThreadMeta, setNewThreadMeta] = useState<NewThreadDraftMeta | null>(() =>
+    loadNewThreadDraftMeta(),
+  );
+  const newThreadMetaRef = useRef<NewThreadDraftMeta | null>(newThreadMeta);
+  newThreadMetaRef.current = newThreadMeta;
+  const pruneDoneRef = useRef(false);
+  const emptySessionsSeqRef = useRef(0);
+
+  /** T71: clear the persisted new-thread intent record (send / empty draft). */
+  function clearNewThreadIntent(): void {
+    if (newThreadMetaRef.current === null) return;
+    newThreadMetaRef.current = null;
+    clearNewThreadDraftMeta();
+    setNewThreadMeta(null);
+  }
+
   // --- Queued follow-ups store (T23) ---------------------------------------
   // Per-session FIFO queues persist in localStorage (`new` + `session:<id>`
   // buckets; lib/followups validates every read/write). The ref mirrors state
@@ -1169,6 +1249,9 @@ export function App() {
       saveAccessModes(adoptedAccess.modes);
       update((s) => ({ ...s, accessModes: adoptedAccess.modes }));
     }
+    // T71: the draft is now a real session — its intent record is obsolete
+    // (the session row replaces the "New thread" draft row).
+    clearNewThreadIntent();
     return migrated.moved;
   }
 
@@ -2101,6 +2184,9 @@ export function App() {
           ? { ...s, overview, overviewLoading: false, overviewError: null }
           : s,
       );
+      // T71: keep the abandoned-empty-session candidate set in step with the
+      // overview/project refreshes (best-effort; a failure only loses hiding).
+      void refreshEmptySessions();
     } catch (reason) {
       if (seq !== overviewSeqRef.current) return;
       update((s) =>
@@ -2108,6 +2194,24 @@ export function App() {
           ? { ...s, overviewLoading: false, overviewError: describeError(reason) }
           : s,
       );
+    }
+  }
+
+  /**
+   * T71: refresh the ids of abandoned empty sessions (top-level, childless,
+   * untitled, zero messages) reported by the host. Stale responses are dropped;
+   * a failure keeps the previous set so the rail never flickers.
+   */
+  async function refreshEmptySessions(): Promise<void> {
+    if (ref.current.phase !== 'ready') return;
+    const seq = (emptySessionsSeqRef.current += 1);
+    try {
+      const ids = await listEmptySessions();
+      if (seq !== emptySessionsSeqRef.current) return;
+      update((s) => (s.phase === 'ready' ? { ...s, emptySessionIds: ids } : s));
+    } catch {
+      // Best effort: legacy empty rows stay visible only if the host cannot
+      // answer; hiding/pruning never blocks the rail or session switching.
     }
   }
 
@@ -3480,7 +3584,6 @@ export function App() {
     const runningAtEvent = runningSessionIdFor(cur.board);
     const hiddenFinish =
       event.type === 'turn_finished' &&
-      cur.board.activeSessionId !== null &&
       runningAtEvent === event.session_id &&
       event.session_id !== cur.board.activeSessionId;
 
@@ -3590,7 +3693,11 @@ export function App() {
       // explicit Stop leaves the queue untouched for manual resume.
       const finishedSessionId = event.session_id;
       const finishedBucket = queueStorageKey(finishedSessionId);
-      const awaitingAdoption = cur.board.activeSessionId === null;
+      // T71: only a first send from the ephemeral draft is "awaiting adoption";
+      // a background turn finishing while the new-thread draft is displayed
+      // reports `runningSessionId` (and is not this thread's turn).
+      const awaitingAdoption =
+        cur.board.activeSessionId === null && cur.board.runningSessionId === null;
       const sessionActive =
         cur.board.activeSessionId === finishedSessionId ||
         (awaitingAdoption && cur.board.busy);
@@ -3706,10 +3813,15 @@ export function App() {
         historyDraft: '',
         startupError: '',
         phase: 'ready',
+        // T71: bootstrap with no active session is already an ephemeral
+        // new-thread draft; pin its model baseline and fetch legacy empties.
+        newThreadBaselineModelId: snapshot.session === null ? snapshot.model_id : null,
+        emptySessionIds: [],
         focusSignal: s.focusSignal + 1,
       }));
       void refreshProjects(true);
       void refreshHomeOverview(true);
+      void refreshEmptySessions();
       // T43: a question may have been asked while the webview was reloading;
       // the turn is still blocked in Rust, so recover it from the host.
       void refreshPendingQuestions();
@@ -3750,6 +3862,8 @@ export function App() {
       setupReconfigure: false,
       view: 'workbench',
       inspectorOpen: false,
+      newThreadBaselineModelId: snapshot.session === null ? snapshot.model_id : null,
+      emptySessionIds: [],
       followLatest: true,
       showJump: false,
       composerMenu: null,
@@ -3757,6 +3871,7 @@ export function App() {
     }));
     void refreshProjects(true);
     void refreshHomeOverview(true);
+    void refreshEmptySessions();
     void refreshPendingQuestions();
     pushToast(
       'success',
@@ -4108,6 +4223,136 @@ export function App() {
     void handleSelectReasoningEffort(next.id === 'default' ? null : next.id);
   }
 
+  /**
+   * T71: restore a persisted new-thread draft's non-default choices when the
+   * draft row (or New session) reopens it. Access mode is already stored under
+   * the `new` bucket; a saved model is re-applied with `set_model` (which
+   * persists it as the global default and resets the agent) and a custom
+   * primary agent with `set_agent` (kept pending backend-side until the first
+   * send creates the session). Failures (model/agent removed) are quiet: the
+   * draft text is never lost and falls back to the current defaults.
+   */
+  async function restoreNewThreadSelection(meta: NewThreadDraftMeta): Promise<void> {
+    const cur = ref.current;
+    // Only re-apply a non-default access choice explicitly; the default is
+    // implicit (no `new` bucket entry), so restoring an `ask` draft must not
+    // leave a stray explicit `new: ask` entry behind.
+    const defaultAccess = defaultAccessMode(cur.preferences.autoAcceptPermissions);
+    if (
+      meta.accessMode !== defaultAccess &&
+      cur.accessModes[NEW_CHAT_ACCESS_KEY] !== meta.accessMode
+    ) {
+      const next = setChatAccessMode(cur.accessModes, null, meta.accessMode);
+      if (next !== cur.accessModes) {
+        saveAccessModes(next);
+        update((s) => ({ ...s, accessModes: next }));
+      }
+    }
+    if (
+      meta.modelId.length > 0 &&
+      meta.modelId !== ref.current.board.modelId &&
+      ref.current.board.models.some((model) => model.id === meta.modelId)
+    ) {
+      try {
+        const snapshot = await setModel(meta.modelId);
+        update((s) => ({
+          ...s,
+          board: stateFromSnapshot(snapshot, s.board, { fresh: true }),
+        }));
+      } catch {
+        // Saved model unavailable in this workspace/catalog: keep the current one.
+      }
+    }
+    if (
+      meta.agent !== 'build' &&
+      ref.current.board.agent !== meta.agent &&
+      ref.current.board.agents.some((agent) => agent.name === meta.agent)
+    ) {
+      try {
+        const snapshot = await setAgent(meta.agent);
+        update((s) => ({
+          ...s,
+          board: stateFromSnapshot(snapshot, s.board, { fresh: true }),
+        }));
+      } catch {
+        // Removed agent definition: fall back to Build.
+      }
+    }
+  }
+
+  /**
+   * T71: enter the ephemeral new-thread workbench (`activeSessionId === null`).
+   *
+   * No SQLite row is created: the host only clears its displayed session
+   * (`begin_new_thread`); the first `send_prompt` creates the session on demand
+   * and adopts it through the existing T65/T23/T60 path. A running turn is
+   * left untouched (T64): the host snapshot reports `session: null`, `busy:
+   * true` and `running_session_id`, the hidden live view is captured first so
+   * "Go to running session" keeps the in-flight streaming, and the composer
+   * shows the T64 running-elsewhere notice + lock.
+   *
+   * The single saved `new` draft + intent record are restored (text and
+   * non-default agent/model/access), so New session / the draft row never
+   * silently discard what the user already typed or picked.
+   */
+  async function enterNewThread(): Promise<void> {
+    flushPendingDeltas();
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    if (cur.board.activeSessionId === null) {
+      // Already on the single ephemeral draft: surface/focus it, keep its text.
+      update((s) => ({
+        ...s,
+        view: 'workbench',
+        inspectorOpen: false,
+        focusSignal: s.focusSignal + 1,
+      }));
+      return;
+    }
+    captureHiddenRunningView();
+    update((s) => ({ ...s, pendingSessionId: '__new__' }));
+    try {
+      const snapshot = await beginNewThread();
+      update((s) => ({
+        ...s,
+        board: stateFromSnapshot(snapshot, s.board, { fresh: true }),
+        draft: draftForSession(null),
+        historyCursor: null,
+        historyDraft: '',
+        newThreadBaselineModelId: snapshot.model_id,
+        pendingSessionId: null,
+        view: 'workbench',
+        inspectorOpen: false,
+        followLatest: true,
+        showJump: false,
+        focusSignal: s.focusSignal + 1,
+      }));
+      const meta = newThreadMetaRef.current;
+      if (meta !== null) await restoreNewThreadSelection(meta);
+      void refreshProjects(true);
+      void refreshHomeOverview(true);
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        board: commandFailed(s.board, `Could not start a new thread: ${describeError(reason)}`),
+        pendingSessionId: null,
+      }));
+    }
+  }
+
+  /**
+   * T71: New session is lazy. It never creates a DB row and an untouched new
+   * thread leaves no sidebar/Inbox row. While already on the single ephemeral
+   * new-thread draft, New session reuses it (focuses the composer) rather than
+   * discarding typed text, staged content or non-default choices.
+   */
   async function handleNewSession() {
     flushPendingDeltas();
     const cur = ref.current;
@@ -4119,38 +4364,26 @@ export function App() {
     ) {
       return;
     }
-    // T64: a new empty session can be created + displayed while a turn runs
-    // (the host creates it in the displayed workspace without cancelling the
-    // running turn). Capture the running session's live view first so
-    // returning mid-turn keeps the in-flight streaming; the running indicator,
-    // notice and Go to running stay active while the new session is shown.
-    captureHiddenRunningView();
-    update((s) => ({ ...s, pendingSessionId: '__new__' }));
-    try {
-      const detail = await newSession();
-      const nextDraft = draftForSession(detail.session.id);
+    await enterNewThread();
+  }
+
+  /** T71: the rail/Inbox "New thread" draft row was clicked. */
+  async function handleOpenNewThreadDraft() {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure || isUpdateInFlight(cur.update.phase)) {
+      return;
+    }
+    if (cur.board.activeSessionId === null) {
       update((s) => ({
         ...s,
-        board: stateFromSessionDetail(s.board, detail),
-        draft: nextDraft,
-        historyCursor: null,
-        historyDraft: '',
-        pendingSessionId: null,
         view: 'workbench',
+        setupReconfigure: false,
         inspectorOpen: false,
-        followLatest: true,
-        showJump: false,
         focusSignal: s.focusSignal + 1,
       }));
-      void refreshProjects(true);
-      void refreshHomeOverview(true);
-    } catch (reason) {
-      update((s) => ({
-        ...s,
-        board: commandFailed(s.board, `Could not create a session: ${describeError(reason)}`),
-        pendingSessionId: null,
-      }));
+      return;
     }
+    await enterNewThread();
   }
 
   // `focusComposer` is false for Alt+Up/Down session navigation so focus stays
@@ -8346,16 +8579,10 @@ export function App() {
     else void handleOpenSession(sessionId);
   }, []);
   const onOpenNewThreadDraftStable = useCallback(() => {
-    // T66: the bare new-thread draft row only shows while no session is open,
-    // so "opening" it brings the workbench forward and focuses the composer —
-    // the saved `new` draft is already the displayed draft there.
-    update((s) => ({
-      ...s,
-      view: 'workbench',
-      setupReconfigure: false,
-      focusSignal: s.focusSignal + 1,
-    }));
-  }, [update]);
+    // T71: the New thread draft row reopens the ephemeral draft from any view
+    // or session (restoring the saved text + agent/model/access choices).
+    void handleOpenNewThreadDraft();
+  }, []);
   const onOpenSettingsStable = useCallback(() => {
     handleOpenSettings();
   }, []);
@@ -8473,6 +8700,158 @@ export function App() {
   // T71 lazy drafts never get a tab until the first send creates a session.
   const tabPinnedKey = state.sessionUi.pinned.join('\u0000');
   const tabRunningKey = [...runningSessionIdsForTabs(state.board)].sort().join('\u0000');
+
+  // T71: the model baseline of the ephemeral new-thread draft. Pinned when a
+  // new thread is entered (or when a workspace/bootstrap snapshot shows no
+  // active session) and cleared as soon as a real session is displayed.
+  useEffect(() => {
+    if (state.phase !== 'ready') return;
+    if (state.board.activeSessionId !== null) {
+      if (state.newThreadBaselineModelId !== null) {
+        update((s) =>
+          s.newThreadBaselineModelId === null ? s : { ...s, newThreadBaselineModelId: null },
+        );
+      }
+      return;
+    }
+    // A restored draft keeps the model the thread originally started from
+    // (persisted in the intent record), so resetting back to that model still
+    // counts as "default" and clears the draft row when nothing else started it.
+    const persistedBaseline = newThreadMeta?.baselineModelId ?? '';
+    if (
+      persistedBaseline.length > 0 &&
+      state.newThreadBaselineModelId !== persistedBaseline &&
+      !state.resyncing
+    ) {
+      update((s) =>
+        s.newThreadBaselineModelId === persistedBaseline
+          ? s
+          : { ...s, newThreadBaselineModelId: persistedBaseline },
+      );
+      return;
+    }
+    if (
+      state.newThreadBaselineModelId === null &&
+      state.pendingSessionId === null &&
+      !state.resyncing &&
+      state.board.modelId.length > 0
+    ) {
+      update((s) =>
+        s.newThreadBaselineModelId === null
+          ? { ...s, newThreadBaselineModelId: s.board.modelId }
+          : s,
+      );
+    }
+  }, [
+    state.phase,
+    state.board.activeSessionId,
+    state.board.modelId,
+    state.newThreadBaselineModelId,
+    newThreadMeta,
+    state.pendingSessionId,
+    state.resyncing,
+    update,
+  ]);
+
+  // T71: persist the new-thread draft intent record while the draft is started
+  // (text/staged content OR non-default agent/model/access), and clear it when
+  // the draft returns to a completely untouched state. Sending clears it via
+  // `migrateNewThreadData`; switching away leaves the record for the draft row.
+  useEffect(() => {
+    if (state.phase !== 'ready') return;
+    if (state.board.activeSessionId !== null) return;
+    if (state.pendingSessionId !== null || state.resyncing) return;
+    const defaultAccess = defaultAccessMode(state.preferences.autoAcceptPermissions);
+    const accessMode = effectiveAccessMode(
+      state.accessModes,
+      null,
+      state.preferences.autoAcceptPermissions,
+    );
+    const baseline = newThreadBaselineModel(
+      newThreadMetaRef.current,
+      state.newThreadBaselineModelId,
+      state.board.modelId,
+    );
+    const input: NewThreadDraftInput = {
+      text: state.draft,
+      imageCount: state.pendingImages.length,
+      quoteCount: state.quotes.length,
+      agent: state.board.agent,
+      modelId: state.board.modelId,
+      accessMode,
+      baselineModelId: baseline,
+      defaultAccessMode: defaultAccess,
+    };
+    const existing = newThreadMetaRef.current;
+    if (isNewThreadStarted(input)) {
+      const next: NewThreadDraftMeta = {
+        agent: state.board.agent,
+        modelId: state.board.modelId,
+        baselineModelId: baseline,
+        accessMode,
+      };
+      if (!sameNewThreadDraftSelection(existing, next)) {
+        newThreadMetaRef.current = next;
+        saveNewThreadDraftMeta(next);
+        setNewThreadMeta(next);
+      }
+    } else if (existing !== null) {
+      newThreadMetaRef.current = null;
+      clearNewThreadDraftMeta();
+      setNewThreadMeta(null);
+    }
+  }, [
+    state.phase,
+    state.board.activeSessionId,
+    state.pendingSessionId,
+    state.resyncing,
+    state.draft,
+    state.pendingImages.length,
+    state.quotes.length,
+    state.board.agent,
+    state.board.modelId,
+    state.newThreadBaselineModelId,
+    state.accessModes,
+    state.preferences.autoAcceptPermissions,
+  ]);
+
+  // T71: prune abandoned empty sessions once on ready. Everything the user
+  // holds (pinned/archived/hidden/unread/muted ids, saved drafts, the
+  // active/running session) is passed as keep ids; the host independently
+  // refuses to touch content, children, renamed or active/running rows, and
+  // skips pruning while busy/transitioning.
+  useEffect(() => {
+    if (state.phase !== 'ready' || state.setupReconfigure || pruneDoneRef.current) return;
+    pruneDoneRef.current = true;
+    const keep = pruneKeepIds(emptyKeepStateFor(ref.current, draftsRef.current));
+    void (async () => {
+      try {
+        const removed = await pruneEmptySessions(keep);
+        if (removed.length === 0) return;
+        update((s) => ({
+          ...s,
+          emptySessionIds: s.emptySessionIds.filter((id) => !removed.includes(id)),
+          board:
+            s.board.sessions.length === 0
+              ? s.board
+              : { ...s.board, sessions: withoutRemovedSessions(s.board.sessions, removed) },
+          overview:
+            s.overview === null
+              ? null
+              : { ...s.overview, sessions: withoutRemovedSessions(s.overview.sessions, removed) },
+        }));
+        void refreshProjects(true);
+        void refreshHomeOverview(true);
+        void refreshEmptySessions();
+      } catch {
+        // Best effort: hiding already keeps legacy empty rows out of the lists.
+      }
+    })();
+  }, [state.phase, state.setupReconfigure]);
+
+  // T22: keep persisted tabs/active tab in step with the live backend session.
+  // Explicit tab actions set activeTabId first; this effect adds/reuses tabs
+  // for every other route (sidebar, Home, Search, new session, fork, delete).
   useEffect(() => {
     if (state.phase !== 'ready' || state.setupReconfigure) return;
     const cur = ref.current;
@@ -8571,15 +8950,131 @@ export function App() {
   // T31: the target tree stays optimistically hidden from every list while its
   // 8 s Undo window is open (never persisted: a reload shows the thread again).
   const pendingDeletedIds = state.pendingDelete?.hiddenIds ?? NO_SESSION_IDS;
+  // T71: abandoned-empty-session hiding. Candidate ids come from the host
+  // (`list_empty_sessions`); active/running/pinned/overlay-held/draft-bearing
+  // ids stay visible. `sidebarHiddenIds` merges them into the existing
+  // T20/T31 hidden overlay the Sidebar/Inbox already filter on.
+  const hiddenEmptyIds = useMemo(
+    () =>
+      hiddenEmptySessionIds(state.emptySessionIds, emptyKeepStateFor(state, draftsRef.current)),
+    [
+      state.emptySessionIds,
+      state.board.activeSessionId,
+      state.board.runningSessionId,
+      state.sessionUi,
+      draftsRevision,
+    ],
+  );
+  const sidebarHiddenIds = useMemo(
+    () => [...state.sessionUi.hidden, ...hiddenEmptyIds],
+    [state.sessionUi.hidden, hiddenEmptyIds],
+  );
+  const visibleOverview = useMemo(
+    () =>
+      state.overview === null
+        ? null
+        : {
+            ...state.overview,
+            sessions: filterHiddenEmptySessions(state.overview.sessions, hiddenEmptyIds),
+          },
+    [state.overview, hiddenEmptyIds],
+  );
+  // T71: the started ephemeral new-thread draft row (rail + Inbox). While on
+  // the draft it is computed live from the composer (text, staged images/quotes,
+  // non-default agent/model/access); while away, the saved `new` draft text and
+  // the persisted intent record keep the row visible so the draft can be resumed.
+  const newThreadDraftRow = useMemo(() => {
+    const active = board.activeSessionId === null;
+    const defaultAccess = defaultAccessMode(state.preferences.autoAcceptPermissions);
+    const access = effectiveAccessMode(
+      state.accessModes,
+      null,
+      state.preferences.autoAcceptPermissions,
+    );
+    const baseline = newThreadBaselineModel(
+      newThreadMeta,
+      state.newThreadBaselineModelId,
+      board.modelId,
+    );
+    const input: NewThreadDraftInput = {
+      text: state.draft,
+      imageCount: state.pendingImages.length,
+      quoteCount: state.quotes.length,
+      agent: board.agent,
+      modelId: board.modelId,
+      accessMode: access,
+      baselineModelId: baseline,
+      defaultAccessMode: defaultAccess,
+    };
+    const savedText = draftsRef.current.new ?? '';
+    const savedAccessChanged =
+      state.accessModes[NEW_CHAT_ACCESS_KEY] !== undefined && access !== defaultAccess;
+    const started = active
+      ? isNewThreadStarted(input)
+      : savedText.trim().length > 0 || newThreadMeta !== null || savedAccessChanged;
+    if (!started) return null;
+    const flags: string[] = [];
+    if (active) {
+      flags.push(
+        ...newThreadChoiceFlags(input, {
+          agent: `Agent: ${agentDisplayName(board.agent)}`,
+          model: `Model: ${modelDisplayName(board.modelId)}`,
+          access: accessModeLabel(access),
+        }),
+      );
+    } else if (newThreadMeta !== null) {
+      if (newThreadMeta.agent !== 'build') {
+        flags.push(`Agent: ${agentDisplayName(newThreadMeta.agent)}`);
+      }
+      if (
+        newThreadMeta.modelId.length > 0 &&
+        newThreadMeta.modelId !== newThreadMeta.baselineModelId
+      ) {
+        flags.push(`Model: ${modelDisplayName(newThreadMeta.modelId)}`);
+      }
+      if (newThreadMeta.accessMode !== defaultAccess) {
+        flags.push(accessModeLabel(newThreadMeta.accessMode));
+      }
+    } else if (savedAccessChanged) {
+      flags.push(accessModeLabel(access));
+    }
+    return {
+      text: active ? state.draft : savedText,
+      imageCount: active ? state.pendingImages.length : 0,
+      quoteCount: active ? state.quotes.length : 0,
+      flags: [...new Set(flags)],
+      active: active && state.view === 'workbench',
+      projectName: workspaceBasename(board.workspacePath),
+    };
+  }, [
+    board.activeSessionId,
+    board.agent,
+    board.modelId,
+    board.workspacePath,
+    state.draft,
+    state.pendingImages.length,
+    state.quotes.length,
+    state.view,
+    state.accessModes,
+    state.preferences.autoAcceptPermissions,
+    state.newThreadBaselineModelId,
+    newThreadMeta,
+    draftsRevision,
+  ]);
   // Sidebar-visible sessions (T20 + T31): archived/hidden threads (and children
   // of archived/hidden parents) are hidden, except the active one which stays
   // visible until the user switches away; pending-deleted threads are never
   // kept. Pinned threads sort first in the rail navigation too.
-  const visibleSessions = filterVisibleSessions(
-    board.sessions,
-    state.sessionUi,
-    board.activeSessionId,
-    pendingDeletedIds,
+  // T71: abandoned empty sessions are filtered out unless held (active,
+  // running, pinned, drafted, overlay-held) — see `hiddenEmptyIds`.
+  const visibleSessions = filterHiddenEmptySessions(
+    filterVisibleSessions(
+      board.sessions,
+      state.sessionUi,
+      board.activeSessionId,
+      pendingDeletedIds,
+    ),
+    hiddenEmptyIds,
   );
   // T62: hybrid project/session scope. `auto` shows All projects when more than
   // one project is known (a single project keeps the familiar flat list); an
@@ -8608,26 +9103,35 @@ export function App() {
   // T66: unseen targets mirror the sidebar's Inbox partition (drafts → needs →
   // working → pinned → recent → archived) for the palette's enabled state.
   const unseenIds = useMemo(
-    () => unseenIdsOf(buildInboxModel(inboxInputForState(state, draftsRef.current))),
-    [state, draftsRevision],
+    () =>
+      unseenIdsOf(buildInboxModel(inboxInputForState(state, draftsRef.current, hiddenEmptyIds))),
+    [state, draftsRevision, hiddenEmptyIds],
   );
   // Palette "Recent sessions": archived + hidden + pending-delete threads are
   // hidden; pinned sort first.
-  const paletteSessions = excludeSessionOverlay(
-    state.overview?.sessions ?? NO_SESSIONS,
-    state.sessionUi,
-    pendingDeletedIds,
+  const paletteSessions = filterHiddenEmptySessions(
+    excludeSessionOverlay(state.overview?.sessions ?? NO_SESSIONS, state.sessionUi, pendingDeletedIds),
+    hiddenEmptyIds,
   );
   // T44: `@` mention Sessions group — recent top-level sessions across every
   // visible project (the same bounded Home overview), with archived, hidden,
   // pending-delete and the active thread omitted.
   const mentionSessions = useMemo(
     () =>
-      selectMentionSessions(state.overview?.sessions ?? NO_SESSIONS, state.sessionUi, {
-        pendingDeletedIds,
-        activeSessionId: board.activeSessionId,
-      }),
-    [state.overview?.sessions, state.sessionUi, pendingDeletedIds, board.activeSessionId],
+      filterHiddenEmptySessions(
+        selectMentionSessions(state.overview?.sessions ?? NO_SESSIONS, state.sessionUi, {
+          pendingDeletedIds,
+          activeSessionId: board.activeSessionId,
+        }),
+        hiddenEmptyIds,
+      ),
+    [
+      state.overview?.sessions,
+      state.sessionUi,
+      pendingDeletedIds,
+      board.activeSessionId,
+      hiddenEmptyIds,
+    ],
   );
   // T44: id → title/workspace lookup for clickable `@session:` chips. The
   // cross-workspace overview covers other projects; board sessions and the
@@ -10080,7 +10584,7 @@ export function App() {
 
   const homeView = (
     <HomeView
-      overview={state.overview}
+      overview={visibleOverview}
       loading={state.overviewLoading}
       error={state.overviewError}
       currentWorkspacePath={board.workspacePath}
@@ -10116,7 +10620,7 @@ export function App() {
 
   const searchView = (
     <SearchView
-      sessions={state.overview?.sessions ?? NO_SESSIONS}
+      sessions={visibleOverview?.sessions ?? NO_SESSIONS}
       loading={state.overviewLoading}
       error={state.overviewError}
       initialQuery={state.searchInitialQuery}
@@ -10192,13 +10696,14 @@ export function App() {
             scope={inboxLayoutActive ? 'current' : sessionScope}
             projects={state.projects}
             drafts={draftsRef.current}
+            newThreadDraft={newThreadDraftRow}
             waitingSignals={inboxWaitingSignals}
             allSessions={board.sessions}
             pinnedIds={state.sessionUi.pinned}
             archivedIds={state.sessionUi.archived}
             unreadIds={state.sessionUi.unread}
             mutedIds={state.sessionUi.muted}
-            hiddenIds={state.sessionUi.hidden}
+            hiddenIds={sidebarHiddenIds}
             pendingDeletedIds={pendingDeletedIds}
             activeSessionId={board.activeSessionId}
             runningSessionId={runningSessionId}

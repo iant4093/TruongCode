@@ -180,6 +180,13 @@ function sessionMatches(state: WorkbenchState, sessionId: string): boolean {
   if (state.activeSessionId !== null) {
     return state.activeSessionId === sessionId;
   }
+  // T71: an ephemeral new-thread draft (no session yet) can be displayed while
+  // another session's turn keeps running in the background (T64). Its events —
+  // deltas, tools, errors, turn_finished — must never bleed into the empty
+  // draft board (`turn_finished` is handled by the background path below).
+  if (state.runningSessionId !== null) {
+    return false;
+  }
   return state.busy || state.streamingTurnId !== null || state.turns.length === 0;
 }
 
@@ -1051,12 +1058,13 @@ export function applyAgentEvent(
   }
 
   const sessionId = event.session_id;
-  // T56: a turn that finishes in the background (the running session is not
-  // the displayed one) settles the workspace's running state without touching
-  // the viewed transcript or jumping to another session.
+  // T56/T71: a turn that finishes in the background (the running session is
+  // not the displayed one — including the ephemeral new-thread draft where
+  // `activeSessionId === null` and `runningSessionId` names the background
+  // turn) settles the workspace's running state without touching the viewed
+  // transcript or jumping to another session.
   if (
     event.type === 'turn_finished' &&
-    state.activeSessionId !== null &&
     state.runningSessionId !== null &&
     state.runningSessionId === sessionId &&
     state.runningSessionId !== state.activeSessionId

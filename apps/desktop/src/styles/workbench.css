@@ -18516,3 +18516,234 @@ html[data-resolved-scheme='light'] .session-tabs-menu-sep,
 html[data-resolved-scheme='light'] .tabs-menu-note {
   border-color: #e3dfd7;
 }
+
+/* ===== T71 sidebar UX additions ===== */
+
+/* ==========================================================================
+   T71 — Sidebar UX: resizable rail, remembered DSH-like tree, lazy new-thread
+   draft row, compact tree indentation.
+   ========================================================================== */
+
+/* Persisted width (applied to <html> before first paint; 208px fallback). */
+:root {
+  --sidebar-width: 208px;
+}
+
+/* Side tabs & Inbox use the resizable column; Top tabs stays single-column and
+   the collapsed rail keeps its 52px column. */
+.studio-shell.layout-side:not(.sidebar-collapsed),
+.studio-shell.layout-inbox:not(.sidebar-collapsed) {
+  grid-template-columns: var(--sidebar-width, 208px) minmax(0, 1fr);
+}
+
+.app-sidebar {
+  position: relative;
+}
+
+/* While a drag is live: no text selection, resize cursor everywhere, and no
+   width/column transitions so the drag tracks the pointer 1:1. */
+body.sidebar-resizing {
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: col-resize;
+}
+
+body.sidebar-resizing .app-sidebar,
+body.sidebar-resizing .workspace.panel-shell {
+  transition: none;
+}
+
+body.sidebar-resizing * {
+  cursor: col-resize !important;
+}
+
+/* Real right-edge separator: 6px hit area overlaid on the sidebar's edge. */
+.sidebar-resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 4;
+  width: 6px;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+  background: transparent;
+}
+
+.sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 2px;
+  background: transparent;
+  transition: background-color 120ms ease;
+}
+
+.sidebar-resizer:hover::after,
+.sidebar-resizer.is-dragging::after {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.sidebar-resizer:focus-visible {
+  outline: 2px solid #aaa;
+  outline-offset: -2px;
+  border-radius: 3px;
+}
+
+.sidebar-resizer:focus-visible::after {
+  background: #aaa;
+}
+
+html[data-resolved-scheme='light'] .sidebar-resizer:hover::after,
+html[data-resolved-scheme='light'] .sidebar-resizer.is-dragging::after {
+  background: rgba(0, 0, 0, 0.24);
+}
+
+html[data-resolved-scheme='light'] .sidebar-resizer:focus-visible {
+  outline-color: #555;
+}
+
+html[data-resolved-scheme='light'] .sidebar-resizer:focus-visible::after {
+  background: #555;
+}
+
+/* Min-width resilience: nav labels truncate instead of pushing the rail. */
+.sidebar-primary-nav .nav-item > span:not(.nav-item-aside),
+.sidebar-settings-button > span:not(.nav-item-aside) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-brand-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---- DSH-like tree: compact project headers + subtle indentation guide ---- */
+.session-groups {
+  gap: 6px;
+}
+
+.session-group-head {
+  min-height: 26px;
+}
+
+.session-group-toggle {
+  min-height: 26px;
+  padding: 3px 7px 3px 5px;
+  gap: 5px;
+}
+
+/* Tree guide: rows sit one level in with a quiet vertical rule. */
+.session-group-rows {
+  margin-left: 10px;
+  padding-left: 4px;
+  border-left: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.session-group.is-collapsed .session-group-toggle {
+  color: var(--text-secondary);
+}
+
+/* Quiet dot on a collapsed group header whose active session is hidden inside
+   (collapsing the active group is allowed; the row returns on navigation or
+   expanding it again). */
+.session-group-active-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-left: 2px;
+  border-radius: 50%;
+  background: var(--info-text);
+  box-shadow: 0 0 0 2px rgba(156, 196, 240, 0.14);
+}
+
+html[data-resolved-scheme='light'] .session-group-rows {
+  border-left-color: rgba(0, 0, 0, 0.09);
+}
+
+/* ---- T71 new-thread draft row (rail) ---- */
+.new-thread-draft-row {
+  gap: 7px;
+}
+
+.new-thread-draft-row .session-row-title {
+  font-style: normal;
+}
+
+.new-thread-draft-row.is-active .session-row-title {
+  color: #f0f0f0;
+  font-weight: 500;
+}
+
+.session-row-draft-tag {
+  flex: none;
+  margin-left: 2px;
+  padding: 0 4px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 4px;
+  color: var(--text-muted);
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.new-thread-draft-row:disabled {
+  opacity: 0.6;
+}
+
+html[data-resolved-scheme='light'] .session-row-draft-tag {
+  border-color: rgba(0, 0, 0, 0.12);
+}
+
+/* ---- Inbox groups become remembered collapsible sections ---- */
+.inbox-group-head {
+  padding: 0 6px;
+}
+
+.inbox-group-toggle {
+  gap: 5px;
+  padding: 2px 7px 2px 4px;
+}
+
+.inbox-group-toggle .inbox-group-count {
+  margin-left: auto;
+  padding-left: 6px;
+}
+
+.inbox-group.is-collapsed .inbox-group-toggle {
+  color: var(--text-muted);
+}
+
+.inbox-group.is-collapsed .inbox-group-toggle:hover {
+  color: var(--text-primary);
+}
+
+/* Quiet non-default selection flags on a new-thread draft card. */
+.inbox-row-choice {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.inbox-row-wrap .inbox-row-draft.is-active {
+  background: rgba(255, 255, 255, 0.075);
+}
+
+html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
+  background: rgba(0, 0, 0, 0.055);
+}
+
+.inbox-row-draft .inbox-row-title {
+  font-style: normal;
+}

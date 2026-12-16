@@ -70,6 +70,10 @@ let container: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  // T71 collapse state + sidebar width persist in localStorage; every test
+  // starts from a clean profile (defaults: 3-group rail expanded, width 208).
+  window.localStorage.clear();
+  document.documentElement.style.removeProperty('--sidebar-width');
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -114,6 +118,7 @@ function baseProps(overrides: Partial<SidebarProps> = {}): SidebarProps {
     sessionMenuId: null,
     onOpenSessionMenu: vi.fn(),
     onRetryOverview: vi.fn(),
+    onOpenNewThreadDraft: vi.fn(),
     ...overrides,
   };
 }
@@ -245,7 +250,7 @@ describe('Sidebar — All projects grouped scope (T62)', () => {
     );
   });
 
-  it('collapses and expands a project group, while a group holding the active row stays open', () => {
+  it('collapses and expands any project group — including the active one — with a quiet active indicator', () => {
     render({ activeSessionId: 'a-1' });
     const toggle = (index: number) =>
       groups()[index]!.querySelector<HTMLButtonElement>('.session-group-toggle')!;
@@ -264,13 +269,22 @@ describe('Sidebar — All projects grouped scope (T62)', () => {
       toggle(1).click();
     });
     expect(groups()[1]!.querySelectorAll('.session-row')).toHaveLength(2);
-    // Collapsing the group that contains the active thread is ignored so the
-    // open session can never disappear from the rail.
+    // T71: the group holding the active thread can collapse too. The row hides
+    // (the user explicitly collapsed it) but the header keeps a quiet active
+    // dot, and expanding shows the active row again without touching state.
+    act(() => {
+      toggle(0).click();
+    });
+    expect(toggle(0).getAttribute('aria-expanded')).toBe('false');
+    expect(groups()[0]!.querySelectorAll('.session-row')).toHaveLength(0);
+    expect(groups()[0]!.querySelector('[data-testid="sidebar-group-active-indicator"]')).not.toBeNull();
+    expect(groups()[0]!.querySelector('.session-group-name')?.textContent).toBe('aurora');
     act(() => {
       toggle(0).click();
     });
     expect(toggle(0).getAttribute('aria-expanded')).toBe('true');
     expect(groups()[0]!.querySelectorAll('.session-row')).toHaveLength(3);
+    expect(groups()[0]!.querySelector('[data-testid="sidebar-group-active-indicator"]')).toBeNull();
   });
 
   it('labels the scope switcher All projects and keeps the active project in its accessible name', () => {
@@ -458,5 +472,296 @@ describe('Sidebar — no Open-tabs section (T73)', () => {
     expect(sidebar?.textContent).not.toContain('Open tabs');
     // Sessions still render normally.
     expect(container.querySelectorAll('.session-row').length).toBeGreaterThan(0);
+  });
+});
+
+describe('Sidebar — resizable separator (T71)', () => {
+  const resizer = () =>
+    container.querySelector<HTMLElement>('[data-testid="sidebar-resizer"]')!;
+  const dispatchKey = (key: string, init: KeyboardEventInit = {}) =>
+    act(() => {
+      resizer().dispatchEvent(
+        new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }),
+      );
+    });
+  const dispatchPointer = (type: string, clientX: number) =>
+    act(() => {
+      resizer().dispatchEvent(
+        new MouseEvent(type, { bubbles: true, cancelable: true, clientX, button: 0 }),
+      );
+    });
+  const storedWidth = () =>
+    JSON.parse(window.localStorage.getItem('truongcode.ui.sidebarWidth.v1') ?? 'null');
+
+  it('exposes an accessible vertical separator with ARIA values and default 208px', () => {
+    render({ scope: 'current' });
+    const handle = resizer();
+    expect(handle.getAttribute('role')).toBe('separator');
+    expect(handle.getAttribute('aria-orientation')).toBe('vertical');
+    expect(handle.getAttribute('aria-label')).toBe('Resize sidebar');
+    expect(handle.getAttribute('aria-valuemin')).toBe('180');
+    expect(handle.getAttribute('aria-valuemax')).toBe('420');
+    expect(handle.getAttribute('aria-valuenow')).toBe('208');
+    expect(handle.getAttribute('aria-valuetext')).toBe('208 pixels');
+    expect(handle.tabIndex).toBe(0);
+    expect(document.documentElement.style.getPropertyValue('--sidebar-width')).toBe('208px');
+    expect(window.localStorage.getItem('truongcode.ui.sidebarWidth.v1')).toBeNull();
+  });
+
+  it('resizes with ←/→ (Shift = 48px), Home/End, applies the CSS variable and persists', () => {
+    render({ scope: 'current' });
+    dispatchKey('ArrowRight');
+    expect(resizer().getAttribute('aria-valuenow')).toBe('224');
+    expect(document.documentElement.style.getPropertyValue('--sidebar-width')).toBe('224px');
+    expect(storedWidth()).toEqual({ version: 1, width: 224 });
+    dispatchKey('ArrowLeft');
+    expect(resizer().getAttribute('aria-valuenow')).toBe('208');
+    dispatchKey('ArrowRight', { shiftKey: true });
+    expect(resizer().getAttribute('aria-valuenow')).toBe('256');
+    // Clamp at the minimum and maximum (jsdom innerWidth 1024 → 420 max).
+    dispatchKey('Home');
+    expect(resizer().getAttribute('aria-valuenow')).toBe('180');
+    dispatchKey('ArrowLeft');
+    expect(resizer().getAttribute('aria-valuenow')).toBe('180');
+    dispatchKey('End');
+    expect(resizer().getAttribute('aria-valuenow')).toBe('420');
+    dispatchKey('ArrowRight');
+    expect(resizer().getAttribute('aria-valuenow')).toBe('420');
+    expect(storedWidth()).toEqual({ version: 1, width: 420 });
+    // Unrelated keys are ignored (no persistence change).
+    dispatchKey('Enter');
+    expect(storedWidth()).toEqual({ version: 1, width: 420 });
+  });
+
+  it('drags with pointer events, clamps to [180, 420], and double-click resets to 208', () => {
+    render({ scope: 'current' });
+    dispatchPointer('pointerdown', 208);
+    expect(document.body.classList.contains('sidebar-resizing')).toBe(true);
+    dispatchPointer('pointermove', 300);
+    expect(resizer().getAttribute('aria-valuenow')).toBe('300');
+    expect(document.documentElement.style.getPropertyValue('--sidebar-width')).toBe('300px');
+    // Not persisted until the drag ends.
+    expect(window.localStorage.getItem('truongcode.ui.sidebarWidth.v1')).toBeNull();
+    dispatchPointer('pointermove', 999);
+    expect(resizer().getAttribute('aria-valuenow')).toBe('420');
+    dispatchPointer('pointermove', 20);
+    expect(resizer().getAttribute('aria-valuenow')).toBe('180');
+    dispatchPointer('pointermove', 304);
+    dispatchPointer('pointerup', 304);
+    expect(document.body.classList.contains('sidebar-resizing')).toBe(false);
+    expect(storedWidth()).toEqual({ version: 1, width: 304 });
+    // A move after pointerup must not resize (drag ended).
+    dispatchPointer('pointermove', 380);
+    expect(resizer().getAttribute('aria-valuenow')).toBe('304');
+    // Double-click resets to the 208px default and persists it.
+    act(() => {
+      resizer().dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    });
+    expect(resizer().getAttribute('aria-valuenow')).toBe('208');
+    expect(document.documentElement.style.getPropertyValue('--sidebar-width')).toBe('208px');
+    expect(storedWidth()).toEqual({ version: 1, width: 208 });
+  });
+
+  it('restores a persisted (or legacy numeric) width on remount and applies it before interaction', () => {
+    window.localStorage.setItem(
+      'truongcode.ui.sidebarWidth.v1',
+      JSON.stringify({ version: 1, width: 296 }),
+    );
+    render({ scope: 'current' });
+    expect(resizer().getAttribute('aria-valuenow')).toBe('296');
+    expect(document.documentElement.style.getPropertyValue('--sidebar-width')).toBe('296px');
+    // Out-of-range persisted values clamp; corrupt values fall back to 208.
+    act(() => root.unmount());
+    root = createRoot(container);
+    window.localStorage.setItem('truongcode.ui.sidebarWidth.v1', '9999');
+    render({ scope: 'current' });
+    expect(resizer().getAttribute('aria-valuenow')).toBe('420');
+    act(() => root.unmount());
+    root = createRoot(container);
+    window.localStorage.setItem('truongcode.ui.sidebarWidth.v1', '{not json');
+    render({ scope: 'current' });
+    expect(resizer().getAttribute('aria-valuenow')).toBe('208');
+  });
+});
+
+describe('Sidebar — remembered DSH-like tree (T71)', () => {
+  const toggle = (index: number) =>
+    groups()[index]!.querySelector<HTMLButtonElement>('.session-group-toggle')!;
+
+  it('remembers a collapsed project group across remounts and auto-expands it on navigation', () => {
+    render({ activeSessionId: 'a-1' });
+    act(() => toggle(1).click());
+    expect(toggle(1).getAttribute('aria-expanded')).toBe('false');
+    expect(groups()[1]!.querySelectorAll('.session-row')).toHaveLength(0);
+    // The full effective state is persisted (Inbox default Archived remains).
+    expect(JSON.parse(window.localStorage.getItem('truongcode.ui.sidebarCollapsed.v1') ?? '{}')).toEqual({
+      version: 1,
+      projects: [BOREALIS],
+      inbox: ['archived'],
+    });
+
+    // Remount (reload): the collapsed group stays collapsed.
+    act(() => root.unmount());
+    root = createRoot(container);
+    render({ activeSessionId: 'a-1' });
+    expect(groups()[1]!.querySelector('.session-group-toggle')?.getAttribute('aria-expanded')).toBe(
+      'false',
+    );
+    expect(groups()[1]!.querySelectorAll('.session-row')).toHaveLength(0);
+
+    // Navigating to a session in the collapsed group reveals it and persists
+    // the expanded state (the row is visible + active).
+    const selected = vi.fn();
+    render({ activeSessionId: 'b-1', onSelectSession: selected });
+    expect(groups()[1]!.querySelector('.session-group-toggle')?.getAttribute('aria-expanded')).toBe(
+      'true',
+    );
+    expect(rowById('b-1')?.classList.contains('is-active')).toBe(true);
+    expect(JSON.parse(window.localStorage.getItem('truongcode.ui.sidebarCollapsed.v1') ?? '{}')).toEqual({
+      version: 1,
+      projects: [],
+      inbox: ['archived'],
+    });
+  });
+
+  it('allows collapsing the active group and keeps it collapsed across re-renders until navigation', () => {
+    const props = render({ activeSessionId: 'a-1' });
+    act(() => toggle(0).click());
+    expect(toggle(0).getAttribute('aria-expanded')).toBe('false');
+    expect(groups()[0]!.querySelectorAll('.session-row')).toHaveLength(0);
+    expect(groups()[0]!.querySelector('[data-testid="sidebar-group-active-indicator"]')).not.toBeNull();
+    // Re-rendering with the same active session does not auto-expand it.
+    render({ activeSessionId: 'a-1' });
+    expect(groups()[0]!.querySelector('.session-group-toggle')?.getAttribute('aria-expanded')).toBe(
+      'false',
+    );
+    expect(props.onSelectSession).not.toHaveBeenCalled();
+    // Navigating to another session re-reveals the group.
+    render({ activeSessionId: 'a-2' });
+    expect(groups()[0]!.querySelector('.session-group-toggle')?.getAttribute('aria-expanded')).toBe(
+      'true',
+    );
+    expect(rowById('a-2')?.classList.contains('is-active')).toBe(true);
+  });
+
+  it('defaults to all expanded on small rails and collapses non-current groups on a 4+ project rail', () => {
+    const delta = '/work/delta';
+    const extraProjects: ProjectDto[] = [
+      ...PROJECTS,
+      { path: delta, name: 'delta', session_count: 1, updated_at: NOW - 30 * MIN },
+    ];
+    const sessions = [
+      home(AURORA, { id: 'a-1', title: 'Aurora one' }),
+      home(BOREALIS, { id: 'b-1', title: 'Borealis one' }),
+      home(CINDER, { id: 'c-1', title: 'Cinder one' }),
+      home(delta, { id: 'd-1', title: 'Delta one' }),
+    ];
+    render({
+      projects: extraProjects,
+      overview: { workspace_path: AURORA, projects: extraProjects, sessions },
+      sessions: [session({ id: 'a-1', title: 'Aurora one' })],
+      activeSessionId: 'a-1',
+    });
+    const sections = groups();
+    expect(sections).toHaveLength(4);
+    expect(
+      sections.map((section) =>
+        section.querySelector('.session-group-toggle')?.getAttribute('aria-expanded'),
+      ),
+    ).toEqual(['true', 'false', 'false', 'false']);
+    expect(sections[0]!.querySelectorAll('.session-row')).toHaveLength(1);
+    expect(sections[1]!.querySelectorAll('.session-row')).toHaveLength(0);
+    // The current group is expanded; expanding a collapsed one persists the
+    // now-explicit state and keeps it across a remount.
+    act(() => sections[1]!.querySelector<HTMLButtonElement>('.session-group-toggle')!.click());
+    expect(groups()[1]!.querySelectorAll('.session-row')).toHaveLength(1);
+    act(() => root.unmount());
+    root = createRoot(container);
+    render({
+      projects: extraProjects,
+      overview: { workspace_path: AURORA, projects: extraProjects, sessions },
+      sessions: [session({ id: 'a-1', title: 'Aurora one' })],
+      activeSessionId: 'a-1',
+    });
+    expect(groups()[1]!.querySelector('.session-group-toggle')?.getAttribute('aria-expanded')).toBe(
+      'true',
+    );
+    expect(groups()[2]!.querySelector('.session-group-toggle')?.getAttribute('aria-expanded')).toBe(
+      'false',
+    );
+  });
+});
+
+describe('Sidebar — new-thread draft row (T71)', () => {
+  const draftRow = () =>
+    container.querySelector<HTMLButtonElement>('[data-testid="sidebar-new-thread-draft-row"]');
+  const draftText = (text: string, extra: Partial<NonNullable<SidebarProps['newThreadDraft']>> = {}) => ({
+    text,
+    imageCount: 0,
+    quoteCount: 0,
+    flags: [],
+    active: false,
+    projectName: 'aurora',
+    ...extra,
+  });
+
+  it('shows no row for an untouched new thread', () => {
+    render({ activeSessionId: null, newThreadDraft: null, scope: 'current' });
+    expect(draftRow()).toBeNull();
+    expect(container.querySelector('[data-testid="sidebar-new-thread-draft"]')).toBeNull();
+  });
+
+  it('renders one draft row with snippet + Draft tag and opens the draft on click', () => {
+    const props = render({
+      activeSessionId: 'a-1',
+      scope: 'all',
+      newThreadDraft: draftText('Fix the sidebar\nand collapse tree'),
+    });
+    const row = draftRow()!;
+    expect(row.querySelector('.session-row-title')?.textContent).toBe('Fix the sidebar');
+    expect(row.querySelector('.session-row-draft-tag')?.textContent).toBe('Draft');
+    expect(row.getAttribute('title')).toContain('New thread draft');
+    expect(row.getAttribute('title')).toContain('aurora');
+    expect(row.classList.contains('is-active')).toBe(false);
+    expect(container.querySelectorAll('[data-testid="sidebar-new-thread-draft"]')).toHaveLength(1);
+    act(() => row.click());
+    expect(props.onOpenNewThreadDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows the New thread draft fallback for a choice/image-only draft, active + flagged', () => {
+    render({
+      activeSessionId: null,
+      view: 'workbench',
+      newThreadDraft: draftText('', {
+        imageCount: 2,
+        quoteCount: 1,
+        flags: ['Accept edits', 'Agent: coach'],
+        active: true,
+      }),
+      scope: 'current',
+    });
+    const row = draftRow()!;
+    expect(row.querySelector('.session-row-title')?.textContent).toBe('New thread draft');
+    expect(row.classList.contains('is-active')).toBe(true);
+    expect(row.getAttribute('aria-current')).toBe('true');
+    expect(row.getAttribute('title')).toContain('2 images');
+    expect(row.getAttribute('title')).toContain('Accept edits');
+    expect(row.getAttribute('title')).toContain('Agent: coach');
+  });
+
+  it('keeps the T66 fallback: a saved `new` draft shows while no session is open', () => {
+    const props = render({
+      activeSessionId: null,
+      drafts: { new: 'typed while no session was open' },
+      newThreadDraft: undefined,
+    });
+    expect(draftRow()?.querySelector('.session-row-title')?.textContent).toBe(
+      'typed while no session was open',
+    );
+    act(() => draftRow()!.click());
+    expect(props.onOpenNewThreadDraft).toHaveBeenCalledTimes(1);
+    // With a session open the legacy fallback never invents a row.
+    render({ activeSessionId: 'a-1', drafts: { new: 'typed while no session was open' }, newThreadDraft: undefined });
+    expect(draftRow()).toBeNull();
   });
 });

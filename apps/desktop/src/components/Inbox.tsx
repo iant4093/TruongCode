@@ -10,9 +10,13 @@
 // workspace) or `open_session_anywhere` (other project / archived).
 //
 // Drafts are local (T18): session drafts open their session with the saved text
-// restored, and the bare new-thread draft only shows while no session is open.
-// Recent shows `INBOX_RECENT_LIMIT` rows until Show more; Archived starts
-// collapsed and peeks the open archived thread so it never disappears.
+// restored; T71 adds a started ephemeral new-thread draft row (text, staged
+// content or non-default agent/model/access choice) that reopens the draft.
+// Recent shows `INBOX_RECENT_LIMIT` rows until Show more. T71 groups are a
+// remembered collapsible tree: every section header is a real toggle (state
+// persisted by the parent Sidebar), Archived starts collapsed and peeks the
+// open archived thread so it never disappears, and navigation auto-reveals the
+// group holding the opened session.
 import { ChevronDown, ChevronRight, FileText, Loader2, MessageSquare, MoreHorizontal, Pin, BellOff } from 'lucide-react';
 import { useState } from 'react';
 import type { ContextMenuPoint } from '../lib/contextMenu';
@@ -27,6 +31,7 @@ import {
 import { sessionTitle } from '../lib/sessions';
 import type { AppView } from '../lib/view';
 import { pointFromElement } from '../lib/fieldEdit';
+import type { InboxGroupKey } from '../lib/sidebarCollapse';
 import { SESSION_MENU_ID } from './SessionMenu';
 
 export interface InboxListProps {
@@ -47,6 +52,10 @@ export interface InboxListProps {
   onOpenNewThreadDraft: () => void;
   onOpenSessionMenu: (sessionId: string, anchor: HTMLElement, point?: ContextMenuPoint) => void;
   onRetryOverview?: () => void;
+  /** T71: persisted Inbox group ids currently collapsed (parent-owned). */
+  collapsedGroups: readonly string[];
+  /** T71: toggle one Inbox group's collapsed state (parent persists it). */
+  onToggleGroup: (id: InboxGroupKey) => void;
 }
 
 function waitingLabel(kind: InboxSessionRow['waiting']): string {
@@ -71,9 +80,11 @@ export function InboxList({
   onOpenNewThreadDraft,
   onOpenSessionMenu,
   onRetryOverview,
+  collapsedGroups,
+  onToggleGroup,
 }: InboxListProps) {
   const [recentExpanded, setRecentExpanded] = useState(false);
-  const [archivedExpanded, setArchivedExpanded] = useState(false);
+  const archivedExpanded = !collapsedGroups.includes('archived');
   const disabled = !ready || pending || locked;
   const recentRows = recentExpanded ? model.recent : model.recent.slice(0, INBOX_RECENT_LIMIT);
   const recentHidden = model.recent.length - recentRows.length;
@@ -84,6 +95,7 @@ export function InboxList({
       ? model.archived.filter((row) => row.session.id === activeSessionId)
       : [];
   const archivedRows = archivedExpanded ? model.archived : archivedPeek;
+  const isCollapsed = (id: InboxGroupKey) => collapsedGroups.includes(id);
 
   function renderSessionRow(row: InboxSessionRow, section: 'needs' | 'working' | 'pinned' | 'recent' | 'archived') {
     const session = row.session;
@@ -236,17 +248,26 @@ export function InboxList({
     const sessionId = draft.sessionId;
     const loading = sessionId !== null && sessionId === pendingSessionId;
     const active =
-      sessionId !== null ? view === 'workbench' && sessionId === activeSessionId : false;
+      sessionId !== null
+        ? view === 'workbench' && sessionId === activeSessionId
+        : view === 'workbench' && activeSessionId === null;
     const menuOpen = sessionId !== null && sessionMenuId === sessionId;
     const waiting = waitingLabel(draft.waiting);
     const age = draft.updatedAt !== null ? formatRelativeTime(draft.updatedAt) : '';
+    const flagsText =
+      (draft.flags ?? []).length > 0 ? ` · ${(draft.flags ?? []).join(' · ')}` : '';
     const tooltip =
       sessionId === null
-        ? `${draft.snippet} — Draft in ${draft.projectName}`
+        ? `${draft.snippet}${flagsText} — Draft in ${draft.projectName}`
         : `${draft.snippet} — Draft · ${draft.projectName}${age.length > 0 ? ` · ${age}` : ''}`;
     const meta = (
       <>
         <span className="inbox-row-project">{draft.projectName}</span>
+        {(draft.flags ?? []).length > 0 && (
+          <span className="inbox-row-choice" data-testid="inbox-draft-flags">
+            {(draft.flags ?? []).join(' · ')}
+          </span>
+        )}
         {waiting.length > 0 && (
           <span
             className={`inbox-row-status inbox-row-status-waiting${
@@ -372,6 +393,33 @@ export function InboxList({
 
   const caughtUp = !model.empty && inboxIsCaughtUp(model);
 
+  /** T71: one collapsible section header (chevron + name + count). */
+  function groupHead(id: InboxGroupKey, label: string, count: number) {
+    const collapsed = isCollapsed(id);
+    return (
+      <div className="inbox-group-head" role="heading" aria-level={3}>
+        <button
+          type="button"
+          className="inbox-group-toggle"
+          data-inbox-group-toggle={id}
+          data-testid={id === 'archived' ? 'inbox-archived-toggle' : `inbox-toggle-${id}`}
+          aria-expanded={!collapsed}
+          aria-controls={collapsed ? undefined : `inbox-group-${id}-rows`}
+          title={`${collapsed ? 'Expand' : 'Collapse'} ${label} (${count})`}
+          onClick={() => onToggleGroup(id)}
+        >
+          {collapsed ? (
+            <ChevronRight size={12} aria-hidden="true" />
+          ) : (
+            <ChevronDown size={12} aria-hidden="true" />
+          )}
+          <span className="inbox-group-name">{label}</span>
+          <span className="inbox-group-count">{count}</span>
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div
       className="session-list inbox-list"
@@ -403,165 +451,152 @@ export function InboxList({
         <>
           {model.drafts.length > 0 && (
             <section
-              className="inbox-group inbox-group-drafts"
+              className={`inbox-group inbox-group-drafts${
+                isCollapsed('drafts') ? ' is-collapsed' : ''
+              }`}
               data-inbox-section="drafts"
               data-testid="inbox-section-drafts"
               aria-label={`Drafts, ${model.draftsTotal}`}
             >
-              <div className="inbox-group-head" role="heading" aria-level={3}>
-                <span className="inbox-group-name">Drafts</span>
-                <span className="inbox-group-count">{model.draftsTotal}</span>
-              </div>
-              <div className="inbox-group-rows">
-                {model.drafts.map((draft) => renderDraftRow(draft))}
-                {model.draftsTotal > model.drafts.length && (
-                  <p className="inbox-group-note">
-                    Showing the {model.drafts.length} most recent of {model.draftsTotal} drafts.
-                  </p>
-                )}
-              </div>
+              {groupHead('drafts', 'Drafts', model.draftsTotal)}
+              {!isCollapsed('drafts') && (
+                <div className="inbox-group-rows" id="inbox-group-drafts-rows">
+                  {model.drafts.map((draft) => renderDraftRow(draft))}
+                  {model.draftsTotal > model.drafts.length && (
+                    <p className="inbox-group-note">
+                      Showing the {model.drafts.length} most recent of {model.draftsTotal} drafts.
+                    </p>
+                  )}
+                </div>
+              )}
             </section>
           )}
 
           {model.needs.length > 0 && (
             <section
-              className="inbox-group inbox-group-needs"
+              className={`inbox-group inbox-group-needs${
+                isCollapsed('needs') ? ' is-collapsed' : ''
+              }`}
               data-inbox-section="needs"
               data-testid="inbox-section-needs"
               aria-label={`Needs attention, ${model.needs.length}`}
             >
-              <div className="inbox-group-head" role="heading" aria-level={3}>
-                <span className="inbox-group-name">Needs attention</span>
-                <span className="inbox-group-count">{model.needs.length}</span>
-              </div>
-              <div className="inbox-group-rows">
-                {model.needs.map((row) => renderSessionRow(row, 'needs'))}
-              </div>
+              {groupHead('needs', 'Needs attention', model.needs.length)}
+              {!isCollapsed('needs') && (
+                <div className="inbox-group-rows" id="inbox-group-needs-rows">
+                  {model.needs.map((row) => renderSessionRow(row, 'needs'))}
+                </div>
+              )}
             </section>
           )}
 
           {model.working.length > 0 && (
             <section
-              className="inbox-group inbox-group-working"
+              className={`inbox-group inbox-group-working${
+                isCollapsed('working') ? ' is-collapsed' : ''
+              }`}
               data-inbox-section="working"
               data-testid="inbox-section-working"
               aria-label={`Working, ${model.working.length}`}
             >
-              <div className="inbox-group-head" role="heading" aria-level={3}>
-                <span className="inbox-group-name">Working</span>
-                <span className="inbox-group-count">{model.working.length}</span>
-              </div>
-              <div className="inbox-group-rows">
-                {model.working.map((row) => renderSessionRow(row, 'working'))}
-              </div>
+              {groupHead('working', 'Working', model.working.length)}
+              {!isCollapsed('working') && (
+                <div className="inbox-group-rows" id="inbox-group-working-rows">
+                  {model.working.map((row) => renderSessionRow(row, 'working'))}
+                </div>
+              )}
             </section>
           )}
 
           {model.pinned.length > 0 && (
             <section
-              className="inbox-group inbox-group-pinned"
+              className={`inbox-group inbox-group-pinned${
+                isCollapsed('pinned') ? ' is-collapsed' : ''
+              }`}
               data-inbox-section="pinned"
               data-testid="inbox-section-pinned"
               aria-label={`Pinned, ${model.pinned.length}`}
             >
-              <div className="inbox-group-head" role="heading" aria-level={3}>
-                <span className="inbox-group-name">Pinned</span>
-                <span className="inbox-group-count">{model.pinned.length}</span>
-              </div>
-              <div className="inbox-group-rows">
-                {model.pinned.map((row) => renderSessionRow(row, 'pinned'))}
-              </div>
+              {groupHead('pinned', 'Pinned', model.pinned.length)}
+              {!isCollapsed('pinned') && (
+                <div className="inbox-group-rows" id="inbox-group-pinned-rows">
+                  {model.pinned.map((row) => renderSessionRow(row, 'pinned'))}
+                </div>
+              )}
             </section>
           )}
 
           {model.recent.length > 0 && (
             <section
-              className="inbox-group inbox-group-recent"
+              className={`inbox-group inbox-group-recent${
+                isCollapsed('recent') ? ' is-collapsed' : ''
+              }`}
               data-inbox-section="recent"
               data-testid="inbox-section-recent"
               aria-label={`Recent, ${model.recent.length}`}
             >
-              <div className="inbox-group-head" role="heading" aria-level={3}>
-                <span className="inbox-group-name">Recent</span>
-                <span className="inbox-group-count">{model.recent.length}</span>
-              </div>
-              <div className="inbox-group-rows" id="inbox-recent-rows">
-                {recentRows.map((row) => renderSessionRow(row, 'recent'))}
-                {model.recent.length > INBOX_RECENT_LIMIT && (
-                  <button
-                    type="button"
-                    className="inbox-show-more"
-                    data-testid="inbox-show-more"
-                    aria-expanded={recentExpanded}
-                    aria-controls="inbox-recent-rows"
-                    title={
-                      recentExpanded
-                        ? 'Show fewer recent sessions'
-                        : `Show all ${model.recent.length} recent sessions`
-                    }
-                    onClick={() => setRecentExpanded((value) => !value)}
-                  >
-                    <ChevronDown
-                      size={12}
-                      aria-hidden="true"
-                      className={recentExpanded ? 'inbox-chevron is-open' : 'inbox-chevron'}
-                    />
-                    <span>{recentExpanded ? 'Show less' : 'Show more'}</span>
-                    {!recentExpanded && recentHidden > 0 && (
-                      <span className="inbox-show-more-count">{recentHidden}</span>
-                    )}
-                  </button>
-                )}
-              </div>
+              {groupHead('recent', 'Recent', model.recent.length)}
+              {!isCollapsed('recent') && (
+                <div className="inbox-group-rows" id="inbox-group-recent-rows">
+                  {recentRows.map((row) => renderSessionRow(row, 'recent'))}
+                  {model.recent.length > INBOX_RECENT_LIMIT && (
+                    <button
+                      type="button"
+                      className="inbox-show-more"
+                      data-testid="inbox-show-more"
+                      aria-expanded={recentExpanded}
+                      aria-controls="inbox-group-recent-rows"
+                      title={
+                        recentExpanded
+                          ? 'Show fewer recent sessions'
+                          : `Show all ${model.recent.length} recent sessions`
+                      }
+                      onClick={() => setRecentExpanded((value) => !value)}
+                    >
+                      <ChevronDown
+                        size={12}
+                        aria-hidden="true"
+                        className={recentExpanded ? 'inbox-chevron is-open' : 'inbox-chevron'}
+                      />
+                      <span>{recentExpanded ? 'Show less' : 'Show more'}</span>
+                      {!recentExpanded && recentHidden > 0 && (
+                        <span className="inbox-show-more-count">{recentHidden}</span>
+                      )}
+                    </button>
+                  )}
+                </div>
+              )}
             </section>
           )}
 
           {model.archived.length > 0 && (
             <section
-              className="inbox-group inbox-group-archived"
+              className={`inbox-group inbox-group-archived${
+                !archivedExpanded ? ' is-collapsed' : ''
+              }`}
               data-inbox-section="archived"
               data-testid="inbox-section-archived"
               aria-label={`Archived, ${model.archivedTotal}`}
             >
-              <div className="inbox-group-head">
-                <button
-                  type="button"
-                  className="inbox-group-toggle"
-                  data-testid="inbox-archived-toggle"
-                  aria-expanded={archivedExpanded}
-                  aria-controls="inbox-archived-rows"
-                  title={
-                    archivedExpanded
-                      ? 'Collapse archived sessions'
-                      : `Show archived sessions (${model.archivedTotal})`
-                  }
-                  onClick={() => setArchivedExpanded((value) => !value)}
-                >
-                  {archivedExpanded ? (
-                    <ChevronDown size={12} aria-hidden="true" />
-                  ) : (
-                    <ChevronRight size={12} aria-hidden="true" />
-                  )}
-                  <span className="inbox-group-name">Archived</span>
-                  <span className="inbox-group-count">{model.archivedTotal}</span>
-                </button>
-              </div>
-              <div className="inbox-group-rows" id="inbox-archived-rows">
-                {archivedRows.map((row) => renderSessionRow(row, 'archived'))}
-                {archivedRows.length > 0 &&
-                  archivedExpanded &&
-                  model.archivedTotal > model.archived.length && (
+              {groupHead('archived', 'Archived', model.archivedTotal)}
+              {(archivedExpanded || archivedRows.length > 0) && (
+                <div className="inbox-group-rows" id="inbox-group-archived-rows">
+                  {archivedRows.map((row) => renderSessionRow(row, 'archived'))}
+                  {archivedRows.length > 0 &&
+                    archivedExpanded &&
+                    model.archivedTotal > model.archived.length && (
+                      <p className="inbox-group-note">
+                        Showing {model.archived.length} of {model.archivedTotal} archived sessions.
+                      </p>
+                    )}
+                  {archivedRows.length > 0 && !archivedExpanded && (
                     <p className="inbox-group-note">
-                      Showing {model.archived.length} of {model.archivedTotal} archived sessions.
+                      Showing the open archived session. Expand Archived to see all{' '}
+                      {model.archivedTotal}.
                     </p>
                   )}
-                {archivedRows.length > 0 && !archivedExpanded && (
-                  <p className="inbox-group-note">
-                    Showing the open archived session. Expand Archived to see all{' '}
-                    {model.archivedTotal}.
-                  </p>
-                )}
-              </div>
+                </div>
+              )}
             </section>
           )}
         </>

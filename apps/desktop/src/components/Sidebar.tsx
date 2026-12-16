@@ -17,13 +17,33 @@
 // Choosing one project in the menu switches/opens that workspace and scopes the
 // list to it; clicking a session in another project opens it directly through
 // the App's cross-project open path.
-import { memo, useMemo, useState } from 'react';
+//
+// T71 sidebar UX: the right edge is a real resizable separator (pointer drag
+// with capture, ←/→/Home/End, double-click reset, persisted width applied before
+// first paint via `--sidebar-width`). Project groups and Inbox groups are a
+// remembered DSH-like tree: any group (including the active one) can collapse,
+// state survives reloads, defaults collapse non-current groups only on a
+// many-project rail, and navigating to a session auto-reveals its group. An
+// in-progress ephemeral new-thread draft shows a single "New thread" draft row
+// (text/staged content/non-default choices) that reopens the draft; an untouched
+// New session leaves no row. Staged images/quotes stay in memory (T34/T46).
+import {
+  memo,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import {
   BellOff,
   ChevronDown,
   ChevronRight,
   ChevronsUpDown,
   CornerDownRight,
+  FileText,
   Folder,
   Folders,
   Home,
@@ -60,10 +80,58 @@ import { pointFromElement } from '../lib/fieldEdit';
 import { PROJECT_MENU_ID } from './ProjectMenu';
 import { SESSION_MENU_ID } from './SessionMenu';
 import { InboxList } from './Inbox';
-import { buildInboxModel, type InboxWaitingSignal } from '../lib/inbox';
+import {
+  buildInboxModel,
+  inboxGroupForSession,
+  type InboxWaitingSignal,
+} from '../lib/inbox';
 import type { InterfaceLayout } from '../lib/preferences';
+import {
+  SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+  clampSidebarWidth,
+  loadSidebarWidth,
+  maxSidebarWidthForViewport,
+  saveSidebarWidth,
+  sidebarWidthForKey,
+} from '../lib/sidebarLayout';
+import {
+  type CollapsedGroups,
+  type InboxGroupKey,
+  isGroupCollapsed,
+  loadCollapsedGroups,
+  resolveCollapsedGroups,
+  saveCollapsedGroups,
+  withGroupRevealed,
+  withGroupToggled,
+} from '../lib/sidebarCollapse';
+import { newThreadDraftPresentation } from '../lib/newThreadDraft';
 
 export type ShellPhase = 'loading' | 'setup' | 'ready';
+
+/** T71: the in-progress ephemeral new-thread draft shown as one tree row. */
+export interface SidebarNewThreadDraft {
+  /** Draft text (may be empty when only images/quotes/non-default choices started it). */
+  text: string;
+  imageCount: number;
+  quoteCount: number;
+  /** Non-default selection labels for the tooltip (e.g. `Accept edits`). */
+  flags: readonly string[];
+  /** The ephemeral new-thread composer is the displayed workbench thread. */
+  active: boolean;
+  projectName: string;
+}
+
+function viewportWidth(): number {
+  return typeof window === 'undefined' ? 0 : window.innerWidth;
+}
+
+/** Apply the resizable width to the document root (the CSS grid reads it). */
+function applySidebarWidthVar(width: number): void {
+  if (typeof document === 'undefined') return;
+  document.documentElement.style.setProperty('--sidebar-width', `${width}px`);
+}
+
 
 const nativeMacTitlebar = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
 const isMacPlatform = typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent);
@@ -89,6 +157,7 @@ function SidebarImpl({
   allSessions,
   /** T66: the bare new-thread draft row was clicked. */
   onOpenNewThreadDraft,
+  newThreadDraft = null,
   scope = 'current',
   projects = [],
   pinnedIds,
@@ -138,6 +207,11 @@ function SidebarImpl({
   allSessions?: readonly SessionDto[];
   /** T66: click on the bare new-thread draft row. */
   onOpenNewThreadDraft?: () => void;
+  /**
+   * T71: the started ephemeral new-thread draft, or null when the New session
+   * composer is untouched. Shown as one draft row in the rail and Inbox.
+   */
+  newThreadDraft?: SidebarNewThreadDraft | null;
   /** T62: `all` groups every visible project; `current` lists the active one. */
   scope?: SidebarScope;
   /** Fallback project list from `list_projects` (when overview is absent). */
@@ -192,7 +266,26 @@ function SidebarImpl({
   /** T27: open the project-switcher context menu at the pointer. */
   onProjectContextMenu?: (anchor: HTMLElement, point: ContextMenuPoint) => void;
 }) {
-  const [collapsedGroups, setCollapsedGroups] = useState<readonly string[]>([]);
+  // T71: remembered tree collapse (project groups + Inbox groups). `null`
+  // means "no preference stored yet" → deterministic defaults applied once;
+  // every toggle/reveal persists the full effective state.
+  const [storedCollapse, setStoredCollapse] = useState<CollapsedGroups | null>(() =>
+    loadCollapsedGroups(),
+  );
+  const asideRef = useRef<HTMLElement>(null);
+  const lastRevealRef = useRef<{ sessionId: string | null; view: AppView }>({
+    sessionId: null,
+    view: 'home',
+  });
+  // T71 resizable sidebar: `width` is the applied (viewport-clamped) value;
+  // `desiredWidthRef` keeps the user's persisted preference so a temporarily
+  // narrow window never overwrites it.
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() =>
+    loadSidebarWidth(undefined, viewportWidth()),
+  );
+  const desiredWidthRef = useRef(sidebarWidth);
+  const [resizing, setResizing] = useState(false);
+  const dragRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
   const model = useMemo(
     () =>
       buildSidebarModel({
@@ -222,6 +315,15 @@ function SidebarImpl({
   // (board list + any overview rows the board does not have yet). When there is
   // no workspace path at all, keep the legacy layout of whatever sessions exist.
   const currentGroup = model.groups.find((group) => group.isCurrent) ?? null;
+  const projectPaths = useMemo(() => model.groups.map((group) => group.path), [model.groups]);
+  const currentProjectPath = currentGroup?.path ?? '';
+  // T71: effective collapse lists — stored preference when present, else the
+  // deterministic defaults (active group expanded; non-current collapsed only
+  // on a 4+ group rail; Inbox Archived collapsed).
+  const effectiveCollapse = resolveCollapsedGroups(storedCollapse, {
+    projectPaths,
+    currentProjectPath,
+  });
   const rows: readonly SidebarSessionRow[] = useMemo(() => {
     if (currentGroup) return currentGroup.rows;
     if (workspacePath.trim().length === 0) {
@@ -234,6 +336,25 @@ function SidebarImpl({
     return [];
   }, [currentGroup, workspacePath, sessions, pinnedIds]);
   const inboxMode = layout === 'inbox';
+  const projectName = workspaceBasename(workspacePath);
+  // T71: the in-progress ephemeral new-thread draft row. Callers normally pass
+  // the App-computed `newThreadDraft`; a caller that only passes `drafts` gets
+  // the backwards-compatible T66 bare `new` draft while no session is open.
+  const resolvedNewThreadDraft: SidebarNewThreadDraft | null = useMemo(() => {
+    if (newThreadDraft !== null) return newThreadDraft;
+    const legacyText = drafts.new ?? '';
+    if (activeSessionId === null && legacyText.trim().length > 0) {
+      return {
+        text: legacyText,
+        imageCount: 0,
+        quoteCount: 0,
+        flags: [],
+        active: view === 'workbench',
+        projectName,
+      };
+    }
+    return null;
+  }, [newThreadDraft, drafts, activeSessionId, view, projectName]);
   // T66: the Inbox merges the raw active board (including archived rows the
   // rail hides) with the cross-project overview and partitions by status.
   const inboxModel = useMemo(
@@ -254,7 +375,11 @@ function SidebarImpl({
             activeSessionId,
             runningSessionId,
             drafts,
-            newThreadDraft: activeSessionId === null ? drafts.new ?? null : null,
+            // T71: the draft record is authoritative (text and/or non-default
+            // choices); fall back to the legacy text-only rule when absent.
+            newThreadDraft: resolvedNewThreadDraft?.text ?? (activeSessionId === null ? drafts.new ?? null : null),
+            newThreadStarted: resolvedNewThreadDraft !== null,
+            newThreadFlags: resolvedNewThreadDraft?.flags ?? [],
           })
         : null,
     [
@@ -274,12 +399,12 @@ function SidebarImpl({
       activeSessionId,
       runningSessionId,
       drafts,
+      resolvedNewThreadDraft,
     ],
   );
   const isAllScope = !inboxMode && scope === 'all';
   const pending = pendingSessionId !== null || resyncing;
   const ready = phase === 'ready';
-  const projectName = workspaceBasename(workspacePath);
   const scopeLabel = sidebarScopeLabel(scope, model.projects, workspacePath);
   const canSwitchProject =
     ready && !projectDisabled && (workspacePath.trim().length > 0 || isAllScope);
@@ -296,11 +421,157 @@ function SidebarImpl({
   const showOverviewLoading = isAllScope && overviewLoading && overview === null;
   const showOverviewError = isAllScope && overviewError !== null;
   const overviewTruncated = isAllScope && overviewMayBeTruncated(overview);
+  const resizerMax = maxSidebarWidthForViewport(viewportWidth());
 
-  function toggleGroup(path: string) {
-    setCollapsedGroups((current) =>
-      current.includes(path) ? current.filter((entry) => entry !== path) : [...current, path],
+  // --- T71 resizable sidebar ------------------------------------------------
+  useLayoutEffect(() => {
+    applySidebarWidthVar(sidebarWidth);
+  }, [sidebarWidth]);
+
+  useEffect(() => {
+    function handleWindowResize() {
+      // Clamp for the new window size without overwriting the persisted
+      // preference: growing the window again restores the user's width.
+      const next = clampSidebarWidth(desiredWidthRef.current, viewportWidth());
+      setSidebarWidth((current) => (current === next ? current : next));
+    }
+    window.addEventListener('resize', handleWindowResize);
+    return () => window.removeEventListener('resize', handleWindowResize);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (typeof document !== 'undefined') document.body.classList.remove('sidebar-resizing');
+    },
+    [],
+  );
+
+  function persistCollapse(next: CollapsedGroups): void {
+    setStoredCollapse(next);
+    saveCollapsedGroups(next);
+  }
+
+  function toggleProjectGroup(path: string): void {
+    persistCollapse(withGroupToggled(effectiveCollapse, 'projects', path));
+  }
+
+  function toggleInboxGroup(id: InboxGroupKey): void {
+    persistCollapse(withGroupToggled(effectiveCollapse, 'inbox', id));
+  }
+
+  // T71: remember navigation so a collapsed group auto-reveals only on an
+  // actual navigation (session change or entering the workbench) — collapsing
+  // the active group stays collapsed until the next navigation.
+  useEffect(() => {
+    const previous = lastRevealRef.current;
+    lastRevealRef.current = { sessionId: activeSessionId, view };
+    if (view !== 'workbench' || activeSessionId === null) return;
+    const navigated = previous.sessionId !== activeSessionId || previous.view !== 'workbench';
+    if (!navigated) return;
+    let next = effectiveCollapse;
+    if (inboxMode && inboxModel !== null) {
+      const group = inboxGroupForSession(inboxModel, activeSessionId);
+      if (group !== null && isGroupCollapsed(next, 'inbox', group)) {
+        next = withGroupRevealed(next, 'inbox', group);
+      }
+    }
+    const projectGroup = model.groups.find((group) =>
+      group.rows.some((row) => row.session.id === activeSessionId),
     );
+    if (projectGroup && isGroupCollapsed(next, 'projects', projectGroup.path)) {
+      next = withGroupRevealed(next, 'projects', projectGroup.path);
+    }
+    if (next !== effectiveCollapse) persistCollapse(next);
+    // `effectiveCollapse` is recomputed each render; only navigation changes
+    // (plus the resulting collapse state) should re-run this effect.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSessionId, view, inboxMode, inboxModel, model.groups]);
+
+  // T71: keep the selected row in view when navigation reveals/reflows a group.
+  const collapseKey = `${effectiveCollapse.projects.join('\u0000')}|${effectiveCollapse.inbox.join('\u0000')}`;
+  useEffect(() => {
+    if (view !== 'workbench' || activeSessionId === null) return;
+    const root = asideRef.current;
+    if (root === null) return;
+    const row = root.querySelector<HTMLElement>(
+      `.session-row[data-session-id="${activeSessionId}"], .inbox-row[data-session-id="${activeSessionId}"]`,
+    );
+    if (row && typeof row.scrollIntoView === 'function') {
+      row.scrollIntoView({ block: 'nearest' });
+    }
+  }, [activeSessionId, view, collapseKey]);
+
+  // T71: keep the New thread draft row in view when it appears or becomes the
+  // displayed thread (a long/scrolled rail would otherwise hide it at the top).
+  const draftRowShown = resolvedNewThreadDraft !== null;
+  const draftRowActive = resolvedNewThreadDraft?.active === true;
+  useEffect(() => {
+    if (!draftRowShown || view !== 'workbench') return;
+    const root = asideRef.current;
+    if (root === null) return;
+    const row = root.querySelector<HTMLElement>('[data-testid="sidebar-new-thread-draft-row"]');
+    if (row && typeof row.scrollIntoView === 'function') {
+      row.scrollIntoView({ block: 'nearest' });
+    }
+  }, [draftRowShown, draftRowActive, view, collapseKey]);
+
+  function handleResizePointerDown(event: ReactPointerEvent<HTMLDivElement>): void {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const pointerId = event.pointerId ?? 0;
+    dragRef.current = { pointerId, startX: event.clientX, startWidth: sidebarWidth };
+    try {
+      event.currentTarget.setPointerCapture?.(pointerId);
+    } catch {
+      // jsdom/older engines: pointer capture is an enhancement, not required.
+    }
+    setResizing(true);
+    if (typeof document !== 'undefined') document.body.classList.add('sidebar-resizing');
+  }
+
+  function handleResizePointerMove(event: ReactPointerEvent<HTMLDivElement>): void {
+    const drag = dragRef.current;
+    if (drag === null) return;
+    const left = asideRef.current?.getBoundingClientRect().left ?? 0;
+    const next = clampSidebarWidth(event.clientX - left, viewportWidth());
+    desiredWidthRef.current = next;
+    setSidebarWidth((current) => (current === next ? current : next));
+    applySidebarWidthVar(next);
+  }
+
+  function finishResize(event: ReactPointerEvent<HTMLDivElement>): void {
+    if (dragRef.current === null) return;
+    dragRef.current = null;
+    try {
+      event.currentTarget.releasePointerCapture?.(event.pointerId ?? 0);
+    } catch {
+      // no active capture — nothing to release.
+    }
+    setResizing(false);
+    if (typeof document !== 'undefined') document.body.classList.remove('sidebar-resizing');
+    saveSidebarWidth(desiredWidthRef.current);
+  }
+
+  function resetSidebarWidth(): void {
+    const next = clampSidebarWidth(SIDEBAR_DEFAULT_WIDTH, viewportWidth());
+    desiredWidthRef.current = next;
+    setSidebarWidth(next);
+    applySidebarWidthVar(next);
+    saveSidebarWidth(next);
+  }
+
+  function handleResizeKeyDown(event: ReactKeyboardEvent<HTMLDivElement>): void {
+    const next = sidebarWidthForKey(sidebarWidth, event.key, {
+      shiftKey: event.shiftKey,
+      viewportWidth: viewportWidth(),
+    });
+    if (next === null) return;
+    event.preventDefault();
+    event.stopPropagation();
+    desiredWidthRef.current = next;
+    setSidebarWidth(next);
+    applySidebarWidthVar(next);
+    saveSidebarWidth(next);
   }
 
   function renderRow(row: SidebarSessionRow) {
@@ -422,13 +693,63 @@ function SidebarImpl({
     );
   }
 
+  /** T71: one quiet "New thread" draft row (text / staged content / choices). */
+  function renderNewThreadDraftRow() {
+    if (resolvedNewThreadDraft === null) return null;
+    const presentation = newThreadDraftPresentation({
+      text: resolvedNewThreadDraft.text,
+      imageCount: resolvedNewThreadDraft.imageCount,
+      quoteCount: resolvedNewThreadDraft.quoteCount,
+      flags: resolvedNewThreadDraft.flags,
+    });
+    const flagsText =
+      resolvedNewThreadDraft.flags.length > 0
+        ? ` · ${resolvedNewThreadDraft.flags.join(' · ')}`
+        : '';
+    const detailText = presentation.detail.length > 0 ? ` · ${presentation.detail}` : '';
+    const projectText =
+      resolvedNewThreadDraft.projectName.length > 0 &&
+      resolvedNewThreadDraft.projectName !== 'No workspace'
+        ? ` · ${resolvedNewThreadDraft.projectName}`
+        : '';
+    return (
+      <div
+        className="session-row-wrap new-thread-draft-wrap"
+        data-testid="sidebar-new-thread-draft"
+        data-draft-key="new"
+      >
+        <button
+          type="button"
+          className={`nav-item session-row new-thread-draft-row${
+            resolvedNewThreadDraft.active ? ' is-active' : ''
+          }`}
+          aria-current={resolvedNewThreadDraft.active ? 'true' : undefined}
+          data-testid="sidebar-new-thread-draft-row"
+          data-draft-key="new"
+          title={`${presentation.title}${detailText}${flagsText} — New thread draft${projectText} · click to open the draft`}
+          disabled={!ready || pending || locked}
+          onClick={() => (onOpenNewThreadDraft ?? onNewSession)()}
+        >
+          <span className="session-row-icon" aria-hidden="true">
+            <FileText size={14} />
+          </span>
+          <span className="session-row-title">{presentation.title}</span>
+          <span className="session-row-draft-tag">Draft</span>
+        </button>
+      </div>
+    );
+  }
+
   return (
     <aside
+      ref={asideRef}
+      id="app-sidebar"
       className="app-sidebar"
       aria-label="Navigation, projects and sessions"
       data-project-scope={scope}
       data-layout={layout}
       data-inbox-layout={inboxMode ? 'true' : undefined}
+      data-resizing={resizing ? 'true' : undefined}
     >
       {isTauri() && nativeMacTitlebar && (
         <div className="sidebar-titlebar" data-tauri-drag-region />
@@ -568,6 +889,8 @@ function SidebarImpl({
             onOpenNewThreadDraft={onOpenNewThreadDraft ?? onNewSession}
             onOpenSessionMenu={onOpenSessionMenu}
             onRetryOverview={onRetryOverview}
+            collapsedGroups={effectiveCollapse.inbox}
+            onToggleGroup={toggleInboxGroup}
           />
         ) : (
         <div
@@ -575,6 +898,7 @@ function SidebarImpl({
           aria-label={isAllScope ? 'Sessions across all projects' : 'Current project sessions'}
           aria-busy={isAllScope && overviewLoading && overview !== null ? 'true' : undefined}
         >
+          {renderNewThreadDraftRow()}
           {isAllScope ? (
             <>
               {model.groups.length === 0 ? (
@@ -591,8 +915,12 @@ function SidebarImpl({
                 <div className="session-groups">
                   {model.groups.map((group, index) => {
                     const hasActive = group.rows.some((row) => row.session.id === activeSessionId);
-                    const collapsed = collapsedGroups.includes(group.path) && !hasActive;
+                    // T71: any group — including the one holding the active
+                    // session — can collapse; navigation auto-reveals it again
+                    // (the header then shows a quiet active indicator).
+                    const collapsed = effectiveCollapse.projects.includes(group.path);
                     const listId = `sidebar-group-list-${index}`;
+                    const activeHidden = collapsed && hasActive;
                     const countLabel = `${group.sessionCount} visible session${
                       group.sessionCount === 1 ? '' : 's'
                     }${
@@ -618,8 +946,11 @@ function SidebarImpl({
                             aria-controls={collapsed ? undefined : listId}
                             title={`${group.path} — ${
                               group.isCurrent ? 'Current project' : 'Project'
-                            } (${collapsed ? 'expand' : 'collapse'})`}
-                            onClick={() => toggleGroup(group.path)}
+                            } (${collapsed ? 'expand' : 'collapse'})${
+                              activeHidden ? ' · active session inside' : ''
+                            }`}
+                            data-testid={`sidebar-group-toggle-${group.path}`}
+                            onClick={() => toggleProjectGroup(group.path)}
                           >
                             {collapsed ? (
                               <ChevronRight size={12} aria-hidden="true" />
@@ -630,6 +961,14 @@ function SidebarImpl({
                             <span className="session-group-name">{group.name}</span>
                             {group.isCurrent && (
                               <span className="session-group-current">Current</span>
+                            )}
+                            {activeHidden && (
+                              <span
+                                className="session-group-active-dot"
+                                data-testid="sidebar-group-active-indicator"
+                                aria-hidden="true"
+                                title="Active session in this group"
+                              />
                             )}
                             <span className="session-group-count" title={countLabel}>
                               {group.sessionCount}
@@ -714,6 +1053,28 @@ function SidebarImpl({
           {hints.settings.length > 0 && <span className="nav-item-aside">{hints.settings}</span>}
         </button>
       </div>
+      {/* T71: real right-edge resize separator — pointer drag (capture), keyboard
+          ←/→ (±16px, Shift ±48px), Home/End, double-click resets to 208px. */}
+      <div
+        className={`sidebar-resizer${resizing ? ' is-dragging' : ''}`}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize sidebar"
+        aria-controls="app-sidebar"
+        aria-valuemin={SIDEBAR_MIN_WIDTH}
+        aria-valuemax={resizerMax}
+        aria-valuenow={sidebarWidth}
+        aria-valuetext={`${sidebarWidth} pixels`}
+        data-testid="sidebar-resizer"
+        tabIndex={0}
+        title="Drag to resize sidebar — double-click to reset (208px)"
+        onPointerDown={handleResizePointerDown}
+        onPointerMove={handleResizePointerMove}
+        onPointerUp={finishResize}
+        onPointerCancel={finishResize}
+        onDoubleClick={resetSidebarWidth}
+        onKeyDown={handleResizeKeyDown}
+      />
     </aside>
   );
 }
