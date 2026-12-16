@@ -7,10 +7,12 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   clearTranscriptSelection,
+  extractReviewDiffSelectionText,
   keyboardMessageMenuTrigger,
   quoteMessageZone,
   resolveQuoteAnchor,
   resolveQuoteSelection,
+  resolveReviewQuoteSelection,
 } from '../lib/messageQuotesDom';
 
 const FIXTURE = `
@@ -299,5 +301,254 @@ describe('T46 keyboard message-menu trigger (Shift+F10 / ContextMenu key)', () =
     expect(keyboardMessageMenuTrigger(el('p1'))?.target.closest('.turn-feed')).toBe(
       el('md-body').closest('.turn-feed'),
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T49 Review diff selection resolution
+// ---------------------------------------------------------------------------
+
+const REVIEW_FIXTURE = `
+<div class="review-slot is-open" id="review-slot">
+  <aside class="review-drawer">
+    <header class="review-heading">
+      <div class="review-heading-title">
+        <span class="review-title" id="review-title">Review</span>
+      </div>
+      <div class="review-heading-actions">
+        <button type="button" id="review-quote-action">Quote</button>
+      </div>
+    </header>
+    <div class="review-body">
+      <div class="review-groups">
+        <button type="button" class="review-row" id="review-row">
+          <span class="review-row-path" id="review-row-path">src/app.ts</span>
+        </button>
+      </div>
+      <div class="review-diff-pane" data-review-diff data-review-path="src/app.ts" id="review-pane" tabindex="0">
+        <div class="review-diff-head">
+          <span class="review-diff-path" id="review-diff-path">src/app.ts</span>
+        </div>
+        <div class="review-diff">
+          <div class="diff-view">
+            <section class="diff-file">
+              <div class="diff-hunk">
+                <div class="diff-hunk-head" id="hunk-head">@@ -1,4 +1,5 @@ function run()</div>
+                <div class="diff-lines" id="diff-lines">
+                  <div class="diff-line diff-line-context" id="line-1">
+                    <span class="diff-ln" id="ln-1">1</span><span class="diff-ln">1</span><span class="diff-sign" id="sign-1"> </span><span class="diff-text" id="dt1">  const total = 1;</span>
+                  </div>
+                  <div class="diff-line diff-line-remove" id="line-2">
+                    <span class="diff-ln">2</span><span class="diff-ln"></span><span class="diff-sign">-</span><span class="diff-text" id="dt2">  return total;</span>
+                  </div>
+                  <div class="diff-line diff-line-add" id="line-3">
+                    <span class="diff-ln"></span><span class="diff-ln">2</span><span class="diff-sign">+</span><span class="diff-text" id="dt3">  return total + 1;</span>
+                  </div>
+                  <div class="diff-line" id="line-empty">
+                    <span class="diff-ln">3</span><span class="diff-ln">3</span><span class="diff-sign"> </span><span class="diff-text" id="dt-empty">   </span>
+                  </div>
+                  <div class="diff-nonl" id="nonl">\\ No newline at end of file</div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </div>
+  </aside>
+</div>
+<div class="terminal-panel" id="review-terminal">
+  <div class="terminal-xterm" id="terminal-xterm">$ npm test
+PASS  src/app.test.ts</div>
+</div>
+`;
+
+function textLength(id: string): number {
+  return (el(id).textContent ?? '').length;
+}
+
+describe('T49 Review diff selection resolution', () => {
+  beforeEach(() => {
+    document.body.insertAdjacentHTML('beforeend', REVIEW_FIXTURE);
+  });
+
+  it('resolves a multi-line diff selection to Review + path, keeping indentation and joining lines', () => {
+    const selection = selectText(
+      el('dt1').firstChild!,
+      0,
+      el('dt2').firstChild!,
+      textLength('dt2'),
+    );
+    const quote = resolveReviewQuoteSelection(selection);
+    expect(quote).not.toBeNull();
+    expect(quote).toMatchObject({
+      role: 'review',
+      detail: 'src/app.ts',
+      turnId: '',
+      messageId: null,
+      text: '  const total = 1;\n  return total;',
+    });
+    // jsdom has no layout: the floating button simply won't place a rect.
+    expect(quote?.rect).toBeNull();
+  });
+
+  it('joins selected context/removed/added lines in order without line numbers or +/− gutter signs', () => {
+    const selection = selectText(
+      el('dt1').firstChild!,
+      0,
+      el('dt3').firstChild!,
+      textLength('dt3'),
+    );
+    const quote = resolveReviewQuoteSelection(selection);
+    expect(quote?.text).toBe(
+      '  const total = 1;\n  return total;\n  return total + 1;',
+    );
+    // Only the diff text (never "1 1", "-", "+" gutter columns) is quoted.
+    expect(quote?.text).not.toMatch(/^1/);
+    expect(quote?.text).not.toMatch(/\n-\s/);
+  });
+
+  it('supports partial single-line selections (the cloned range is a bare text node)', () => {
+    const single = selectText(el('dt3').firstChild!, 2, el('dt3').firstChild!, 14);
+    const quote = resolveReviewQuoteSelection(single);
+    expect(quote?.text).toBe('return total');
+    expect(quote?.detail).toBe('src/app.ts');
+    // Leading indentation survives a partial first-line selection.
+    const indented = selectText(el('dt1').firstChild!, 0, el('dt1').firstChild!, 10);
+    expect(resolveReviewQuoteSelection(indented)?.text).toBe('  const to');
+  });
+
+  it('includes hunk headers and the no-newline marker as their own lines when selected', () => {
+    const withHunk = selectText(
+      el('hunk-head').firstChild!,
+      0,
+      el('dt1').firstChild!,
+      textLength('dt1'),
+    );
+    expect(resolveReviewQuoteSelection(withHunk)?.text).toBe(
+      '@@ -1,4 +1,5 @@ function run()\n  const total = 1;',
+    );
+    const withNonl = selectText(
+      el('dt3').firstChild!,
+      0,
+      el('nonl').firstChild!,
+      textLength('nonl'),
+    );
+    // The selected range spans the blank diff line between them, so the quote
+    // keeps that blank line (every selected line stays represented).
+    expect(resolveReviewQuoteSelection(withNonl)?.text).toBe(
+      '  return total + 1;\n\n\\ No newline at end of file',
+    );
+  });
+
+  it('allows extracting the selected text directly from a diff range', () => {
+    const selection = selectText(
+      el('dt1').firstChild!,
+      0,
+      el('dt2').firstChild!,
+      textLength('dt2'),
+    );
+    expect(extractReviewDiffSelectionText(selection.getRangeAt(0))).toBe(
+      '  const total = 1;\n  return total;',
+    );
+  });
+
+  it('drops an empty file path detail (plain Review) and refuses blank selections', () => {
+    selectText(el('dt1').firstChild!, 0, el('dt2').firstChild!, textLength('dt2'));
+    el('review-pane').removeAttribute('data-review-path');
+    const quote = resolveReviewQuoteSelection();
+    expect(quote).toMatchObject({ role: 'review', text: '  const total = 1;\n  return total;' });
+    expect(quote?.detail).toBeUndefined();
+    expect('detail' in (quote ?? {})).toBe(false);
+
+    const blank = selectText(el('dt-empty').firstChild!, 0, el('dt-empty').firstChild!, 3);
+    expect(resolveReviewQuoteSelection(blank)).toBeNull();
+    window.getSelection()?.removeAllRanges();
+    expect(resolveReviewQuoteSelection()).toBeNull();
+    const collapsed = selectText(el('dt1').firstChild!, 2, el('dt1').firstChild!, 2);
+    expect(collapsed.isCollapsed).toBe(true);
+    expect(resolveReviewQuoteSelection(collapsed)).toBeNull();
+  });
+
+  it('refuses review chrome, transcript, composer and terminal selections', () => {
+    expect(resolveReviewQuoteSelection(selectAllOf('review-title'))).toBeNull();
+    expect(resolveReviewQuoteSelection(selectAllOf('review-row-path'))).toBeNull();
+    expect(resolveReviewQuoteSelection(selectAllOf('review-diff-path'))).toBeNull();
+    expect(resolveReviewQuoteSelection(selectAllOf('review-quote-action'))).toBeNull();
+    expect(resolveReviewQuoteSelection(selectAllOf('p1'))).toBeNull();
+    expect(resolveReviewQuoteSelection(selectAllOf('terminal-xterm'))).toBeNull();
+    // A selection crossing from diff text into the sticky path header is refused.
+    const crossing = selectText(
+      el('dt1').firstChild!,
+      0,
+      el('review-diff-path').firstChild!,
+      textLength('review-diff-path'),
+    );
+    expect(resolveReviewQuoteSelection(crossing)).toBeNull();
+    // Transcript resolver still refuses review diff + terminal selections.
+    expect(resolveQuoteSelection(selectAllOf('dt1'))).toBeNull();
+    expect(resolveQuoteSelection(selectAllOf('terminal-xterm'))).toBeNull();
+  });
+
+  it('refuses selections that only touch line-number / sign gutter spans', () => {
+    const number = selectText(el('ln-1').firstChild!, 0, el('ln-1').firstChild!, 1);
+    expect(number.toString()).toBe('1');
+    expect(resolveReviewQuoteSelection(number)).toBeNull();
+    const sign = selectText(el('sign-1').firstChild!, 0, el('sign-1').firstChild!, 1);
+    expect(resolveReviewQuoteSelection(sign)).toBeNull();
+  });
+
+  it('refuses a selection spanning two diff panes', () => {
+    const otherPane = document.createElement('div');
+    otherPane.className = 'review-diff-pane';
+    otherPane.setAttribute('data-review-diff', '');
+    otherPane.setAttribute('data-review-path', 'src/other.ts');
+    otherPane.innerHTML =
+      '<div class="review-diff"><div class="diff-view"><div class="diff-lines">' +
+      '<div class="diff-line diff-line-add"><span class="diff-ln"></span><span class="diff-ln">1</span>' +
+      '<span class="diff-sign">+</span><span class="diff-text" id="dt-other">const other = 2;</span></div>' +
+      '</div></div></div>';
+    el('review-pane').parentElement?.appendChild(otherPane);
+    const selection = selectText(
+      el('dt1').firstChild!,
+      0,
+      el('dt-other').firstChild!,
+      textLength('dt-other'),
+    );
+    expect(resolveReviewQuoteSelection(selection)).toBeNull();
+    // A standalone selection in the second pane resolves with its own path.
+    expect(resolveReviewQuoteSelection(selectAllOf('dt-other'))).toMatchObject({
+      role: 'review',
+      detail: 'src/other.ts',
+      text: 'const other = 2;',
+    });
+  });
+
+  it('drops a stale selection once its diff pane is unmounted (file switch)', () => {
+    const selection = selectText(
+      el('dt1').firstChild!,
+      0,
+      el('dt2').firstChild!,
+      textLength('dt2'),
+    );
+    expect(resolveReviewQuoteSelection(selection)).not.toBeNull();
+    el('review-pane').remove();
+    expect(resolveReviewQuoteSelection(selection)).toBeNull();
+  });
+
+  it('resolves a selection in a raw (unparsed) diff <pre> too', () => {
+    const rawPane = document.createElement('div');
+    rawPane.className = 'review-diff-pane';
+    rawPane.setAttribute('data-review-diff', '');
+    rawPane.setAttribute('data-review-path', 'notes.txt');
+    rawPane.innerHTML = '<pre class="diff-raw mono" id="raw-diff">first raw line\nsecond raw line</pre>';
+    el('review-pane').parentElement?.appendChild(rawPane);
+    const textNode = el('raw-diff').firstChild!;
+    const selection = selectText(textNode, 0, textNode, textLength('raw-diff'));
+    expect(resolveReviewQuoteSelection(selection)).toMatchObject({
+      role: 'review',
+      detail: 'notes.txt',
+      text: 'first raw line\nsecond raw line',
+    });
   });
 });

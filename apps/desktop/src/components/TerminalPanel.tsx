@@ -16,7 +16,11 @@
 // keymap is suspended (see `lib/terminal.ts` + `App.handleKeydown`) except
 // ⌘J/Ctrl+J. Copy/paste chords are handled here explicitly (⌘C/⌘V on macOS;
 // Ctrl+Shift+C/V elsewhere), and the terminal's own right-click menu provides
-// Copy / Paste / Select All / Clear / New terminal / Close terminal.
+// Copy / Quote / Paste / Select All / Clear / New terminal / Close terminal.
+// T49: Quote captures the live xterm selection (`term.getSelection()`) into
+// the composer's shared quote cards (App `handleAddQuote`), clears the xterm
+// selection, and hands focus to the composer; existing Copy/Paste/menu/keyboard
+// ownership is unchanged.
 
 import {
   memo,
@@ -37,6 +41,7 @@ import {
   Copy,
   Eraser,
   Plus,
+  Quote as QuoteIcon,
   RotateCcw,
   SquareTerminal,
   TextSelect,
@@ -58,6 +63,7 @@ import {
 } from '../contract';
 import { copyToClipboard, readClipboardText } from '../lib/clipboard';
 import { eventMatchesChords } from '../lib/keymap';
+import { QUOTE_COPY, terminalQuoteDraft, type QuoteDraft } from '../lib/messageQuotes';
 import { openExternalUrl } from '../lib/tauri';
 import { currentResolvedScheme, currentThemePreset, terminalThemeFor } from '../lib/themes';
 import {
@@ -101,6 +107,12 @@ export interface TerminalPanelProps {
   toggleChords?: readonly string[];
   /** Hide the panel without closing its shells (X / Hide button). */
   onClosePanel: () => void;
+  /**
+   * T49: add the selected terminal output to the composer's quote cards (App's
+   * shared `handleAddQuote`). The menu's Quote item is enabled only with a
+   * selection; quoting clears the xterm selection and App focuses the composer.
+   */
+  onQuote?: (draft: QuoteDraft) => void;
 }
 
 interface TerminalRuntime {
@@ -118,7 +130,7 @@ interface TerminalMenuState {
   hasSelection: boolean;
 }
 
-type TerminalMenuAction = 'copy' | 'paste' | 'select-all' | 'clear' | 'new' | 'close';
+type TerminalMenuAction = 'copy' | 'quote' | 'paste' | 'select-all' | 'clear' | 'new' | 'close';
 
 function isMacPlatform(): boolean {
   if (typeof navigator === 'undefined') return false;
@@ -171,6 +183,7 @@ function TerminalPanelImpl({
   shortcut,
   toggleChords = DEFAULT_TOGGLE_CHORDS,
   onClosePanel,
+  onQuote,
 }: TerminalPanelProps) {
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
   const [activeKey, setActiveKeyState] = useState<number | null>(null);
@@ -529,11 +542,20 @@ function TerminalPanelImpl({
       const runtime = runtimesRef.current.get(key);
       const hasSelection = runtime?.term.hasSelection() ?? false;
       const width = 208;
-      const height = 264;
+      const height = 300;
       const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1024;
       const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 768;
-      const x = Math.max(8, Math.min(event.clientX, viewportWidth - width - 8));
-      const y = Math.max(8, Math.min(event.clientY, viewportHeight - height - 8));
+      // Keyboard-invoked contextmenu (Shift+F10) reports 0,0: anchor near the
+      // focused pane instead so the menu opens on screen.
+      let anchorX = event.clientX;
+      let anchorY = event.clientY;
+      if (anchorX === 0 && anchorY === 0 && event.currentTarget instanceof HTMLElement) {
+        const rect = event.currentTarget.getBoundingClientRect();
+        anchorX = Math.round(rect.left + 16);
+        anchorY = Math.round(rect.top + 16);
+      }
+      const x = Math.max(8, Math.min(anchorX, viewportWidth - width - 8));
+      const y = Math.max(8, Math.min(anchorY, viewportHeight - height - 8));
       setMenu({ x, y, key, hasSelection });
     },
     [setMenu],
@@ -554,6 +576,19 @@ function TerminalPanelImpl({
             });
           }
           focusRuntime(current.key);
+          return;
+        }
+        case 'quote': {
+          const draft = terminalQuoteDraft(runtime?.term.getSelection() ?? '');
+          if (draft !== null && onQuote !== undefined) {
+            // App's shared quote handler adds the card (cap/dedupe/limit) and
+            // focuses the composer for terminal/review sources; do not steal
+            // focus back into xterm here.
+            onQuote(draft);
+          } else {
+            focusRuntime(current.key);
+          }
+          runtime?.term.clearSelection();
           return;
         }
         case 'paste':
@@ -577,7 +612,7 @@ function TerminalPanelImpl({
           return;
       }
     },
-    [closeTab, createTab, focusRuntime, pasteFromClipboard, setMenu, setNotice],
+    [closeTab, createTab, focusRuntime, onQuote, pasteFromClipboard, setMenu, setNotice],
   );
 
   const handleMenuKeyDown = useCallback(
@@ -1146,6 +1181,18 @@ function TerminalPanelImpl({
             <Copy size={13} strokeWidth={1.8} aria-hidden="true" />
             <span className="terminal-menu-label">Copy</span>
             <kbd className="terminal-menu-shortcut">{copyHint}</kbd>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="terminal-menu-item"
+            disabled={!menu.hasSelection || onQuote === undefined}
+            data-testid="terminal-menu-quote"
+            title="Quote selection into chat"
+            onClick={() => handleMenuAction('quote')}
+          >
+            <QuoteIcon size={13} strokeWidth={1.8} aria-hidden="true" />
+            <span className="terminal-menu-label">{QUOTE_COPY.action}</span>
           </button>
           <button
             type="button"

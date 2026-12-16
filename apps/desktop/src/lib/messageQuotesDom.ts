@@ -1,11 +1,15 @@
-// T46 DOM helpers for transcript quoting: resolve a live selection inside a
-// turn to a quote draft (role + turn/message id + text), decide which part of a
-// message a right-click landed in, and derive a keyboard-triggered message
-// menu target. Pure rules live in `lib/messageQuotes.ts`; this module is the
-// only one that reads the DOM and is covered by jsdom tests + Playwright QA.
+// T46 DOM helpers for transcript quoting, extended by T49 with Review diff
+// selection resolution: resolve a live selection inside a turn to a quote draft
+// (role + turn/message id + text), decide which part of a message a right-click
+// landed in, derive a keyboard-triggered message menu target, and resolve a
+// selection inside the Review diff pane to a `Review · <path>` quote draft.
+// Pure rules live in `lib/messageQuotes.ts`; this module is the only one that
+// reads the DOM and is covered by jsdom tests + Playwright QA.
 
 import {
   normalizeQuoteText,
+  normalizeQuotePassage,
+  reviewQuoteDraft,
   type QuoteAnchorRect,
   type QuoteDraft,
   type QuoteRole,
@@ -219,4 +223,126 @@ export function clearTranscriptSelection(): void {
   } catch {
     // Best-effort: a missing selection API must never break quote capture.
   }
+}
+
+// ---------------------------------------------------------------------------
+// T49 Review diff selection → Review quote draft
+// ---------------------------------------------------------------------------
+
+/** The Review diff pane (`ReviewPanel`) carries `data-review-diff` + the path. */
+const REVIEW_QUOTE_SELECTOR = '[data-review-diff]';
+/** Only the diff body is quotable (not the sticky path header or banners). */
+const REVIEW_DIFF_BODY_SELECTOR = '.diff-view, .diff-raw';
+/**
+ * Diff text chunks quoted from a selected range. Line numbers (`.diff-ln`),
+ * change signs (`.diff-sign`) and the rendered gutter are deliberately excluded
+ * so the quote is the code/text the user selected, not the presentation chrome.
+ */
+const REVIEW_TEXT_CHUNK_SELECTOR = '.diff-text, .diff-hunk-head, .diff-nonl, .diff-raw';
+
+/** A Review selection resolved to a quote draft (path in `detail`). */
+export interface ReviewSelectionQuote extends QuoteDraft {
+  /** Normalized selected diff text (capped later by `addMessageQuote`). */
+  text: string;
+  /** Last visible line rect of the selection (viewport coords); null without layout. */
+  rect: QuoteAnchorRect | null;
+}
+
+interface ReviewSelectionAnchor {
+  pane: Element;
+  body: Element;
+  chunk: Element;
+}
+
+function reviewSelectionAnchorForNode(node: Node | null): ReviewSelectionAnchor | null {
+  const el = elementForNode(node);
+  if (!el) return null;
+  if (el.closest(QUOTE_EXCLUDED_SELECTOR)) return null;
+  const chunk = el.closest(REVIEW_TEXT_CHUNK_SELECTOR);
+  if (!chunk) return null;
+  const pane = chunk.closest(REVIEW_QUOTE_SELECTOR);
+  const body = chunk.closest(REVIEW_DIFF_BODY_SELECTOR);
+  if (!pane || !body) return null;
+  // A stale range can still point into a diff that a file switch unmounted.
+  if (typeof pane.isConnected === 'boolean' && !pane.isConnected) return null;
+  if (body.closest(REVIEW_QUOTE_SELECTOR) !== pane) return null;
+  return { pane, body, chunk };
+}
+
+function collectReviewChunks(node: Node, chunks: string[]): void {
+  if (node.nodeType !== 1) return;
+  const element = node as Element;
+  if (element.matches(REVIEW_TEXT_CHUNK_SELECTOR)) {
+    chunks.push(element.textContent ?? '');
+    return;
+  }
+  for (const child of Array.from(element.childNodes)) collectReviewChunks(child, chunks);
+}
+
+/**
+ * Extract the text of a selection inside a Review diff body:
+ *  - walks the cloned range and collects only quotable diff chunks (`.diff-text`
+ *    per line, `.diff-hunk-head`, `.diff-nonl`, `.diff-raw`), so line numbers and
+ *    `+`/`-` gutter signs never leak into the quote;
+ *  - joins consecutive diff chunks with a newline;
+ *  - falls back to the cloned range's text when the selection lives inside one
+ *    text node (a single-line partial selection clones as a bare text node);
+ *  - normalizes with the layout-preserving `normalizeQuotePassage`.
+ */
+export function extractReviewDiffSelectionText(range: Range): string {
+  let fragment: DocumentFragment;
+  try {
+    fragment = range.cloneContents();
+  } catch {
+    return '';
+  }
+  const chunks: string[] = [];
+  for (const child of Array.from(fragment.childNodes)) collectReviewChunks(child, chunks);
+  const raw = chunks.length > 0 ? chunks.join('\n') : (fragment.textContent ?? '');
+  return normalizeQuotePassage(raw);
+}
+
+/**
+ * Resolve the current (or supplied) document selection to a Review quote when
+ * both endpoints sit in diff text inside the same Review diff pane and file.
+ *
+ * Refused: collapsed/empty selections, selections outside the Review diff body
+ * (transcript, terminal, sidebar, review header/file list, banners), a
+ * selection spanning two diff panes, and selections touching an excluded
+ * control. `detail` is the selected file path read from the pane's
+ * `data-review-path` (missing → plain `Review`).
+ */
+export function resolveReviewQuoteSelection(
+  selectionArg?: Selection | null,
+): ReviewSelectionQuote | null {
+  const selection =
+    selectionArg === undefined
+      ? typeof window !== 'undefined'
+        ? window.getSelection()
+        : null
+      : selectionArg;
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
+  const anchor = reviewSelectionAnchorForNode(selection.anchorNode);
+  const focus = reviewSelectionAnchorForNode(selection.focusNode);
+  if (!anchor || !focus) return null;
+  if (anchor.pane !== focus.pane || anchor.body !== focus.body) return null;
+  let range: Range;
+  let text: string;
+  try {
+    range = selection.getRangeAt(0);
+    text = extractReviewDiffSelectionText(range);
+  } catch {
+    return null;
+  }
+  if (text.length === 0) return null;
+  const path = anchor.pane.getAttribute('data-review-path') ?? '';
+  const draft = reviewQuoteDraft(text, path);
+  if (!draft) return null;
+  let rect: QuoteAnchorRect | null = null;
+  try {
+    rect = selectionRect(range);
+  } catch {
+    rect = null;
+  }
+  return { ...draft, text, rect };
 }

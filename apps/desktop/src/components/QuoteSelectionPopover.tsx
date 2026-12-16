@@ -1,12 +1,16 @@
 // T46: floating "Quote" button shown near a live transcript text selection.
+// T49: the same button also appears for a selection inside the Review diff
+// pane (resolved by `resolveReviewQuoteSelection` → `Review · <path>`).
 //
 // The popover is a portal at document.body with fixed viewport-clamped
 // placement (`lib/messageQuotes.placeQuoteButton`). It is a pointer shortcut
 // only: the primary keyboard path is the message context menu
-// (Shift+F10 / ContextMenu key → Quote selection), which works with the same
-// capture handler. Requirements honoured here:
-//  - show only when the selection resolves to one transcript message role
-//    (`resolveQuoteSelection` rejects inputs, buttons, menus, cross-message);
+// (Shift+F10 / ContextMenu key → Quote selection) for the transcript and the
+// Review header `Quote selection` action for diffs. Requirements honoured here:
+//  - show only when the selection resolves to one transcript message role or
+//    one Review diff file (`resolveQuoteSelection` rejects inputs, buttons,
+//    menus, cross-message; `resolveReviewQuoteSelection` rejects non-diff
+//    chrome and cross-pane selections);
 //  - never steal the selection on click (`mousedown` preventDefault + capture
 //    the selection text at show time, not at click time);
 //  - hide on collapse, scroll, resize, Escape and when a context menu opens;
@@ -20,11 +24,18 @@ import {
   placeQuoteButton,
   type QuoteDraft,
 } from '../lib/messageQuotes';
-import { resolveQuoteSelection, type SelectionQuote } from '../lib/messageQuotesDom';
+import {
+  resolveQuoteSelection,
+  resolveReviewQuoteSelection,
+  type ReviewSelectionQuote,
+  type SelectionQuote,
+} from '../lib/messageQuotesDom';
 import { getContextMenuRequest, useActiveContextMenu } from './ContextMenu';
 
+type CapturedQuote = SelectionQuote | ReviewSelectionQuote;
+
 interface QuoteButtonState {
-  quote: SelectionQuote;
+  quote: CapturedQuote;
   left: number;
   top: number;
 }
@@ -40,7 +51,8 @@ function samePlacement(
     current.quote.role === next.quote.role &&
     current.quote.text === next.quote.text &&
     current.quote.turnId === next.quote.turnId &&
-    current.quote.messageId === next.quote.messageId
+    current.quote.messageId === next.quote.messageId &&
+    (current.quote.detail ?? '') === (next.quote.detail ?? '')
   );
 }
 
@@ -64,7 +76,7 @@ export function QuoteSelectionPopover({
       setButton(null);
       return;
     }
-    const quote = resolveQuoteSelection();
+    const quote = resolveQuoteSelection() ?? resolveReviewQuoteSelection();
     if (quote === null || quote.rect === null) {
       suppressedRef.current = null;
       setButton(null);
@@ -165,10 +177,12 @@ export function QuoteSelectionPopover({
   if (!enabled || menuOpen || button === null) return null;
 
   const captured = button.quote;
+  const fromTranscript = captured.role === 'user' || captured.role === 'assistant';
   return createPortal(
     <div
       className="quote-selection-popover"
       data-testid="quote-selection-popover"
+      data-quote-source={captured.role}
       style={{ left: button.left, top: button.top }}
     >
       <button
@@ -177,8 +191,12 @@ export function QuoteSelectionPopover({
         className="quote-selection-button"
         data-testid="quote-selection-button"
         aria-label={QUOTE_COPY.quoteSelection}
-        aria-keyshortcuts="Shift+F10"
-        title="Quote selection into chat (or Shift+F10 for the message menu)"
+        aria-keyshortcuts={fromTranscript ? 'Shift+F10' : undefined}
+        title={
+          fromTranscript
+            ? 'Quote selection into chat (or Shift+F10 for the message menu)'
+            : 'Quote selection into chat'
+        }
         onMouseDown={(event) => {
           // Keep the current selection and focus while clicking the button.
           event.preventDefault();
@@ -192,6 +210,7 @@ export function QuoteSelectionPopover({
             text: captured.text,
             turnId: captured.turnId,
             messageId: captured.messageId,
+            ...(captured.detail !== undefined ? { detail: captured.detail } : null),
           });
         }}
       >

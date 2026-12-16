@@ -1204,14 +1204,15 @@ function ComposerImpl({
                 className="composer-quote"
                 data-testid="composer-quote"
                 data-quote-role={quote.role}
+                data-quote-detail={quote.detail}
                 data-quote-id={quote.id}
                 role="group"
-                aria-label={quoteSourceLabel(quote.role)}
+                aria-label={quoteSourceLabel(quote.role, quote.detail)}
               >
                 <div className="composer-quote-head">
                   <span className="composer-quote-source">
                     <QuoteIcon size={11} strokeWidth={1.9} aria-hidden="true" />
-                    {quoteSourceLabel(quote.role)}
+                    {quoteSourceLabel(quote.role, quote.detail)}
                   </span>
                   <button
                     type="button"
