@@ -2,7 +2,22 @@
 
 use serde_json::{json, Value};
 
-use super::McpError;
+use super::{McpError, MCP_PROTOCOL_VERSION};
+
+const CLIENT_NAME: &str = "opencode-rs";
+
+/// Build the `initialize` request params shared by the client and the HTTP transport's
+/// session-expiry re-initialization.
+pub(crate) fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": {
+            "name": CLIENT_NAME,
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+    })
+}
 
 /// Build a JSON-RPC 2.0 request object.
 pub(crate) fn request_message(id: u64, method: &str, params: Option<Value>) -> Value {

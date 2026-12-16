@@ -1160,7 +1160,7 @@ impl AppRuntime {
         .map_err(|error| format!("Could not open the editor: {error}"))?
     }
 
-    /// Settings overview (T6.3): the global config path, the seven permission
+    /// Settings overview (T6.3): the global config path, the eight permission
     /// actions' effective **global** settings and the read-only global MCP
     /// server list. Project `opencode.toml` MCP entries are never read here and
     /// MCP env/header secrets are never included.
@@ -1282,7 +1282,7 @@ impl AppRuntime {
     ///
     /// `pattern` is validated as a `globset` glob (same compiler as the
     /// permission engine), trimmed and bounded; `effect` is `allow`/`ask`/
-    /// `deny`; `action` is one of the seven canonical actions. Adding a rule to
+    /// `deny`; `action` is one of the eight canonical actions. Adding a rule to
     /// an action that currently uses a single string shorthand converts the
     /// action to a pattern table and keeps the shorthand effect as the
     /// catch-all `"*"` rule, so `shell = "ask"` + `git *` allow allows `git …`

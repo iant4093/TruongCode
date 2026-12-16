@@ -224,7 +224,7 @@ pub fn permission_setting(table: &toml::Table, action: &str) -> PermissionSettin
     }
 }
 
-/// All seven permission settings in canonical order.
+/// All eight permission settings in canonical order.
 pub fn permission_settings(table: &toml::Table) -> Vec<PermissionSettingDto> {
     PERMISSION_ACTIONS
         .iter()
@@ -1373,7 +1373,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_permissions_fall_back_to_ask_and_all_seven_are_listed_in_order() {
+    fn missing_permissions_fall_back_to_ask_and_all_eight_are_listed_in_order() {
         let settings = permission_settings(&table(""));
         assert_eq!(
             settings
@@ -1424,6 +1424,74 @@ read = "allow"
         );
         assert_eq!(permission_setting(&parsed, "edit").effect, "deny");
         assert_eq!(permission_setting(&parsed, "read").effect, "allow");
+    }
+
+    #[test]
+    fn mcp_pattern_rules_allow_ask_and_deny_individual_mcp_tools() {
+        let mut parsed = table("[permissions]\nshell = \"allow\"\n");
+        // `shell = allow` says nothing about MCP tools: the action is missing and
+        // falls back to the engine's Ask default.
+        let mcp = permission_setting(&parsed, "mcp");
+        assert_eq!(mcp.action, "mcp");
+        assert_eq!(mcp.effect, "ask");
+        assert!(!mcp.has_pattern_rules);
+        assert!(mcp.rules.is_empty());
+        assert_eq!(
+            permission_setting(&parsed, "shell").effect,
+            "allow",
+            "shell stays independent of the mcp action"
+        );
+
+        // Per-tool pattern rules for `[permissions.mcp]`: catch-all allow, server
+        // prefix allow, then specific Ask / Deny overrides.
+        assert!(add_permission_rule(&mut parsed, "mcp", "*", "allow").expect("mcp catch-all"));
+        assert!(add_permission_rule(&mut parsed, "mcp", "qastdio_*", "allow").expect("prefix"));
+        assert!(add_permission_rule(&mut parsed, "mcp", "qastdio_echo", "ask").expect("ask tool"));
+        assert!(
+            add_permission_rule(&mut parsed, "mcp", "qastdio_danger", "deny").expect("deny tool")
+        );
+        let mcp = permission_setting(&parsed, "mcp");
+        assert!(mcp.has_pattern_rules);
+        assert_eq!(mcp.pattern_count, 4);
+        assert_eq!(
+            mcp.effect, "allow",
+            "a catch-all `*` rule reports its effect for the simple setting"
+        );
+        assert_eq!(
+            mcp.rules
+                .iter()
+                .map(|rule| (rule.pattern.as_str(), rule.effect.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("*", "allow"),
+                ("qastdio_*", "allow"),
+                ("qastdio_echo", "ask"),
+                ("qastdio_danger", "deny"),
+            ],
+            "rules are listed in engine evaluation order (catch-all first, last match wins)"
+        );
+        // Other actions are untouched by mcp rule edits.
+        assert_eq!(permission_setting(&parsed, "shell").effect, "allow");
+        assert!(!permission_setting(&parsed, "shell").has_pattern_rules);
+
+        // Simple replacement writes the `mcp` string key and drops the table.
+        apply_permission(&mut parsed, "mcp", "deny").expect("apply mcp");
+        let mcp = permission_setting(&parsed, "mcp");
+        assert_eq!(mcp.effect, "deny");
+        assert!(!mcp.has_pattern_rules);
+        assert_eq!(permission_setting(&parsed, "shell").effect, "allow");
+
+        // Removing the last mcp pattern cleans up the action key (Ask fallback).
+        let mut mcp_only = table("[permissions.mcp]\n\"qastdio_echo\" = \"ask\"\n");
+        remove_permission_rule(&mut mcp_only, "mcp", "qastdio_echo", "ask").expect("remove mcp");
+        let mcp = permission_setting(&mcp_only, "mcp");
+        assert_eq!(mcp.effect, "ask");
+        assert!(!mcp.has_pattern_rules);
+        assert!(!mcp_only
+            .get("permissions")
+            .and_then(toml::Value::as_table)
+            .expect("permissions table")
+            .contains_key("mcp"));
     }
 
     #[test]

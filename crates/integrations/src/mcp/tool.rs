@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::client::McpClient;
 use super::protocol::McpToolDescriptor;
-use super::{sanitize_tool_name, McpError};
+use super::McpError;
 
 /// One discovered MCP tool exposed through the `opencode_core::tool::Tool` contract.
 ///
@@ -29,15 +29,14 @@ impl McpTool {
     pub(crate) fn from_descriptor(
         client: Arc<McpClient>,
         server: &str,
-        namespace: &str,
+        name: &str,
         descriptor: &McpToolDescriptor,
     ) -> Self {
-        let name = format!("{namespace}_{}", sanitize_tool_name(&descriptor.name));
         Self {
             client,
             server: server.to_owned(),
             original_name: descriptor.name.clone(),
-            name,
+            name: name.to_owned(),
             description: descriptor.description.clone(),
             parameters: descriptor.input_schema.clone(),
         }
@@ -74,7 +73,7 @@ impl Tool for McpTool {
     }
 
     fn permission_action(&self) -> Option<PermissionAction> {
-        Some(PermissionAction::Shell)
+        Some(PermissionAction::Mcp)
     }
 
     fn is_read_only(&self) -> bool {
@@ -86,8 +85,10 @@ impl Tool for McpTool {
         // `Invalid arguments: <serde_error>` message for any other JSON shape.
         let arguments = serde_json::from_value::<serde_json::Map<String, Value>>(args)
             .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
-        // Permission is checked before any `tools/call` reaches the server.
-        ctx.check_permission(PermissionAction::Shell, self.name.clone())
+        // Permission is checked before any `tools/call` reaches the server. The `mcp` action's
+        // target is the namespaced tool name, so `[permissions.mcp]` pattern rules authorize
+        // individual tools (for example `"server_*" = "allow"` or `"server_echo" = "deny"`).
+        ctx.check_permission(PermissionAction::Mcp, self.name.clone())
             .await?;
         let call = self
             .client

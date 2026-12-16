@@ -162,7 +162,11 @@ impl MessagePart {
         }
     }
 
-    pub fn image(media_type: impl Into<String>, data: impl Into<String>, name: Option<String>) -> Self {
+    pub fn image(
+        media_type: impl Into<String>,
+        data: impl Into<String>,
+        name: Option<String>,
+    ) -> Self {
         MessagePart::Image {
             media_type: media_type.into(),
             data: data.into(),

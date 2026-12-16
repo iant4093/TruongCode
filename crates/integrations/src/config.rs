@@ -77,10 +77,12 @@
 //! edit = "ask"
 //! bash = { "git status*" = "allow", "git push*" = "ask", "*" = "ask" }
 //! read = { "**/.env*" = "ask", "**/.ssh/*" = "deny", "*" = "allow" }
+//! mcp = { "qastdio_*" = "allow", "qastdio_danger" = "deny", "*" = "ask" }
 //! ```
 //!
 //! Action keys are `read`, `edit`, `glob`, `grep`, `shell` (with `bash` accepted
-//! as an alias for `Shell`), `webfetch` and `subagent`
+//! as an alias for `Shell`), `webfetch`, `subagent` and `mcp` (the target for
+//! `mcp` is the namespaced MCP tool name, for example `qastdio_get-Token`)
 //! ([`opencode_core::PermissionAction::from_key`]). Effects are `allow`, `ask`
 //! and `deny` (matched case-insensitively).
 //!

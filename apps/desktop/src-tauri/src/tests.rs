@@ -3800,7 +3800,7 @@ async fn settings_overview_reports_global_permissions_and_mcp_without_secrets_or
         }],
         "overview exposes actual global pattern rules in engine order"
     );
-    for action in ["grep", "shell", "webfetch", "subagent"] {
+    for action in ["grep", "shell", "webfetch", "subagent", "mcp"] {
         assert_eq!(
             by_action(action).effect,
             "ask",
@@ -5965,7 +5965,7 @@ async fn complete_setup_saves_auth_and_config_and_opens_a_ready_workbench() {
     }
 
     // Global config: chosen default model plus read-only onboarding defaults;
-    // edit/shell/webfetch stay at their safe `ask` default.
+    // edit/shell/webfetch/mcp stay at their safe `ask` default.
     let global = fixture.global_config().expect("global config written");
     let parsed: toml::Table = global.parse().expect("global config parses");
     assert_eq!(
@@ -5984,7 +5984,7 @@ async fn complete_setup_saves_auth_and_config_and_opens_a_ready_workbench() {
             "expected `{action} = allow`"
         );
     }
-    for action in ["edit", "shell", "webfetch"] {
+    for action in ["edit", "shell", "webfetch", "mcp"] {
         assert!(!permissions.contains_key(action), "unexpected `{action}`");
     }
     let effective = load_config(&fixture.paths).expect("load effective config");
@@ -7776,7 +7776,7 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
         .build()
         .expect("create mock webview");
 
-    // `get_settings_overview` (no args): config path + 7 permissions + 2 global MCP servers.
+    // `get_settings_overview` (no args): config path + 8 permissions + 2 global MCP servers.
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");

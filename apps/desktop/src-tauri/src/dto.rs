@@ -266,7 +266,7 @@ pub struct SettingsOverview {
     /// model, else the chat model). The runtime falls back to Automatic when a
     /// configured model is unavailable.
     pub title_model: Option<String>,
-    /// The seven canonical permission actions in fixed order.
+    /// The eight canonical permission actions in fixed order.
     pub permissions: Vec<PermissionSettingDto>,
     /// Global MCP servers sorted by name (read-only; env/headers never included).
     pub mcp_servers: Vec<McpServerSettingDto>,

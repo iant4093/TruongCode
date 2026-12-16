@@ -54,6 +54,7 @@ describe('permission choices', () => {
     expect(permissionActionLabel('shell')).toBe('Shell');
     expect(permissionActionLabel('webfetch')).toBe('Web fetch');
     expect(permissionActionLabel('subagent')).toBe('Subagent');
+    expect(permissionActionLabel('mcp')).toBe('MCP');
   });
 
   it('maps decisions to tones', () => {

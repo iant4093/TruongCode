@@ -18,7 +18,9 @@ use opencode_core::event::EventBus;
 use opencode_core::file_tracker::{FileRecord, FileTracker};
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::{
-    PermissionAction, PermissionDecision, PermissionError, PermissionRequest, PermissionRequester,
+    engine::{PermissionEngine, PermissionMode},
+    PermissionAction, PermissionDecision, PermissionEffect, PermissionError, PermissionRequest,
+    PermissionRequester, PermissionRule, PermissionScope,
 };
 use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
 use opencode_core::tool::{Tool, ToolContext, ToolError};
@@ -234,13 +236,23 @@ fn mock_tools(mode: &str) -> Vec<Value> {
     ];
     if mode == "dupe" {
         tools.push(json!({
-            "name": "Dup-Tool",
+            "name": "Dup.Tool",
             "description": "First of two tools whose sanitized names collide.",
             "inputSchema": { "type": "object", "properties": {} },
         }));
         tools.push(json!({
-            "name": "dup_tool",
+            "name": "Dup/Tool",
             "description": "Second of two tools whose sanitized names collide.",
+            "inputSchema": { "type": "object", "properties": {} },
+        }));
+        tools.push(json!({
+            "name": "Dup-Tool",
+            "description": "Case and hyphen are preserved, so this does not collide.",
+            "inputSchema": { "type": "object", "properties": {} },
+        }));
+        tools.push(json!({
+            "name": "dup_tool",
+            "description": "Lowercase name; preserved case keeps it distinct.",
             "inputSchema": { "type": "object", "properties": {} },
         }));
     }
@@ -302,8 +314,10 @@ fn mock_tools_call_response(id: &Value, params: &Value, label: &str) -> Value {
                 text_result(format!("called Upper-Case.Tool with {value}")),
             )
         }
-        "Dup-Tool" => rpc_result(id, text_result(format!("dup first from {label}"))),
-        "dup_tool" => rpc_result(id, text_result(format!("dup second from {label}"))),
+        "Dup.Tool" => rpc_result(id, text_result(format!("dup first from {label}"))),
+        "Dup/Tool" => rpc_result(id, text_result(format!("dup second from {label}"))),
+        "Dup-Tool" => rpc_result(id, text_result(format!("dup hyphen from {label}"))),
+        "dup_tool" => rpc_result(id, text_result(format!("dup lower from {label}"))),
         other => rpc_error(id, -32602, &format!("unknown tool: {other}")),
     }
 }
@@ -372,6 +386,15 @@ enum HttpMode {
     Paginated,
     /// `initialize` answers with HTTP 500.
     InitError,
+    /// The `tools/list` request made with the first (expired) session answers HTTP 404;
+    /// after the client re-initializes, requests succeed.
+    SessionExpiredList,
+    /// `tools/call` with the first (expired) session answers HTTP 404; after the client
+    /// re-initializes, the retried call succeeds.
+    SessionExpiredCall,
+    /// Every `tools/call` answers HTTP 404, even after re-initialization; the client must
+    /// retry at most once and surface the HTTP error.
+    AlwaysExpiredCall,
 }
 
 struct HttpMock {
@@ -503,6 +526,12 @@ async fn handle_http_connection(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push(request);
+    let initialize_count = requests
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|prior| prior.rpc_method() == Some("initialize"))
+        .count();
 
     if http_method == "DELETE" {
         let status = if has_session && authorized { 204 } else { 400 };
@@ -549,6 +578,18 @@ async fn handle_http_connection(
         // Notification (`notifications/initialized`): accept without a body.
         return write_empty(&mut stream, 202).await;
     };
+    // 2025-06-18 session expiry: the first request after the initial handshake answers 404
+    // while the original session id is still in use. A re-initialized session (second
+    // `initialize`) is accepted.
+    if initialize_count == 1
+        && ((mode == HttpMode::SessionExpiredList && rpc_method == "tools/list")
+            || (mode == HttpMode::SessionExpiredCall && rpc_method == "tools/call"))
+    {
+        return write_text(&mut stream, 404, "Not Found", "session expired").await;
+    }
+    if mode == HttpMode::AlwaysExpiredCall && rpc_method == "tools/call" {
+        return write_text(&mut stream, 404, "Not Found", "session expired").await;
+    }
     if rpc_method == "initialize" && mode == HttpMode::InitError {
         return write_text(
             &mut stream,
@@ -892,7 +933,7 @@ impl SnapshotManager for NoopSnapshotManager {
 
 fn tool_context(
     temp: &TempDir,
-    requester: Arc<RecordingPermissionRequester>,
+    requester: Arc<dyn PermissionRequester>,
     cancel: CancellationToken,
 ) -> ToolContext {
     let workspace = temp.path().to_path_buf();
@@ -918,6 +959,19 @@ fn allowing_context(temp: &TempDir) -> (ToolContext, Arc<RecordingPermissionRequ
     (context, requester)
 }
 
+fn permission_rule(
+    action: PermissionAction,
+    pattern: &str,
+    effect: PermissionEffect,
+) -> PermissionRule {
+    PermissionRule {
+        action,
+        pattern: pattern.to_owned(),
+        effect,
+        scope: PermissionScope::Global,
+    }
+}
+
 fn find_tool(tools: &[Arc<dyn Tool>], name: &str) -> Arc<dyn Tool> {
     tools
         .iter()
@@ -938,7 +992,7 @@ fn expected_names(namespace: &str) -> BTreeSet<String> {
         "whereami",
         "rpc_error",
         "slow",
-        "upper_case_tool",
+        "Upper-Case_Tool",
     ]
     .into_iter()
     .map(|tool| format!("{namespace}_{tool}"))
@@ -1072,15 +1126,25 @@ fn mcp_server_config_serde_contract_is_compatible() {
 
 #[test]
 fn naming_helpers_sanitize_and_namespace() {
-    assert_eq!(sanitize_server_name("My-Server.v2"), "my_server_v2");
-    assert_eq!(sanitize_server_name("  Mixed CASE  "), "__mixed_case__");
+    // OpenCode's rule: preserve case and hyphens, replace everything outside
+    // `[A-Za-z0-9_-]` with `_`, and turn dots in server names into `_`.
+    assert_eq!(sanitize_server_name("My-Server.v2"), "My-Server_v2");
+    assert_eq!(sanitize_server_name("  Mixed CASE  "), "__Mixed_CASE__");
     assert_eq!(sanitize_server_name("already_ok_1"), "already_ok_1");
+    assert_eq!(sanitize_server_name("qastdio.local"), "qastdio_local");
     assert_eq!(sanitize_server_name(""), "server");
-    assert_eq!(sanitize_tool_name("Upper-Case.Tool"), "upper_case_tool");
+    assert_eq!(sanitize_tool_name("Upper-Case.Tool"), "Upper-Case_Tool");
+    assert_eq!(sanitize_tool_name("get-Token"), "get-Token");
     assert_eq!(sanitize_tool_name("dir/list"), "dir_list");
+    assert_eq!(sanitize_tool_name(""), "tool");
+    assert_eq!(sanitize_tool_name("..."), "___");
     assert_eq!(
         namespaced_tool_name("My-Server", "Upper-Case.Tool"),
-        "my_server_upper_case_tool"
+        "My-Server_Upper-Case_Tool"
+    );
+    assert_eq!(
+        namespaced_tool_name("qastdio.local", "get-Token"),
+        "qastdio_local_get-Token"
     );
 }
 
@@ -1093,13 +1157,13 @@ async fn stdio_connect_lists_tools_and_calls_them() {
         .insert(MOCK_ECHO_ENV.to_owned(), "env-value".to_owned());
     let (manager, info) = connected_manager(config, SMALL_TIMEOUT).await;
     assert_eq!(info.name, "Mock Stdio");
-    assert_eq!(info.namespace, "mock_stdio");
+    assert_eq!(info.namespace, "Mock_Stdio");
     assert_eq!(info.transport, McpTransport::Stdio);
     assert_eq!(info.tool_count, 7);
     assert_eq!(manager.servers(), vec![info.clone()]);
 
     let tools = manager.tools();
-    assert_eq!(tool_names(&tools), expected_names("mock_stdio"));
+    assert_eq!(tool_names(&tools), expected_names("Mock_Stdio"));
     for tool in &tools {
         let definition = tool.definition();
         assert_eq!(definition.name, tool.name());
@@ -1109,11 +1173,11 @@ async fn stdio_connect_lists_tools_and_calls_them() {
             tool.name()
         );
         assert!(definition.parameters.is_object());
-        assert_eq!(tool.permission_action(), Some(PermissionAction::Shell));
+        assert_eq!(tool.permission_action(), Some(PermissionAction::Mcp));
         assert!(!tool.is_read_only());
         assert!(tool.affected_paths(&json!({})).is_empty());
     }
-    let echo_definition = find_tool(&tools, "mock_stdio_echo").definition();
+    let echo_definition = find_tool(&tools, "Mock_Stdio_echo").definition();
     assert_eq!(echo_definition.description, "Echo text back.");
     assert_eq!(
         echo_definition.parameters["properties"]["text"]["type"],
@@ -1122,7 +1186,7 @@ async fn stdio_connect_lists_tools_and_calls_them() {
     assert_eq!(echo_definition.parameters["required"], json!(["text"]));
 
     let (ctx, requester) = allowing_context(&temp);
-    let echo = find_tool(&tools, "mock_stdio_echo");
+    let echo = find_tool(&tools, "Mock_Stdio_echo");
     let output = echo
         .execute(json!({ "text": "hello mcp" }), &ctx)
         .await
@@ -1134,12 +1198,12 @@ async fn stdio_connect_lists_tools_and_calls_them() {
 
     let requests = requester.recorded();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].action, PermissionAction::Shell);
-    assert_eq!(requests[0].target, "mock_stdio_echo");
+    assert_eq!(requests[0].action, PermissionAction::Mcp);
+    assert_eq!(requests[0].target, "Mock_Stdio_echo");
     assert_eq!(requests[0].session_id, ctx.session_id);
 
     // The original MCP name (with punctuation) is used for `tools/call`.
-    let upper = find_tool(&tools, "mock_stdio_upper_case_tool");
+    let upper = find_tool(&tools, "Mock_Stdio_Upper-Case_Tool");
     let output = upper
         .execute(json!({ "value": "abc" }), &ctx)
         .await
@@ -1147,7 +1211,7 @@ async fn stdio_connect_lists_tools_and_calls_them() {
     assert_eq!(output.content, "called Upper-Case.Tool with abc");
 
     // Text items are concatenated; image/resource items are summarized.
-    let mixed = find_tool(&tools, "mock_stdio_mixed");
+    let mixed = find_tool(&tools, "Mock_Stdio_mixed");
     let output = mixed
         .execute(json!({}), &ctx)
         .await
@@ -1155,7 +1219,7 @@ async fn stdio_connect_lists_tools_and_calls_them() {
     assert_eq!(output.content, EXPECTED_MIXED);
 
     // `isError: true` becomes a typed tool error carrying the server text.
-    let fail = find_tool(&tools, "mock_stdio_fail");
+    let fail = find_tool(&tools, "Mock_Stdio_fail");
     let error = fail
         .execute(json!({}), &ctx)
         .await
@@ -1163,7 +1227,7 @@ async fn stdio_connect_lists_tools_and_calls_them() {
     assert_eq!(error, ToolError::Other("boom from Mock Stdio".to_owned()));
 
     // JSON-RPC errors become typed tool errors carrying the code and message.
-    let rpc_error_tool = find_tool(&tools, "mock_stdio_rpc_error");
+    let rpc_error_tool = find_tool(&tools, "Mock_Stdio_rpc_error");
     let error = rpc_error_tool
         .execute(json!({}), &ctx)
         .await
@@ -1180,7 +1244,7 @@ async fn stdio_connect_lists_tools_and_calls_them() {
     }
 
     // Env extends the inherited environment and cwd is honored.
-    let whereami = find_tool(&tools, "mock_stdio_whereami");
+    let whereami = find_tool(&tools, "Mock_Stdio_whereami");
     let output = whereami
         .execute(json!({}), &ctx)
         .await
@@ -1227,7 +1291,7 @@ async fn stdio_drains_stderr_so_child_does_not_block() {
     let config = stdio_config("Noisy", "stderr_flood", None);
     let started = Instant::now();
     let (manager, info) = connected_manager(config, Duration::from_secs(5)).await;
-    assert_eq!(info.namespace, "noisy");
+    assert_eq!(info.namespace, "Noisy");
     assert!(
         started.elapsed() < Duration::from_secs(4),
         "stderr flood delayed startup: {:?}",
@@ -1236,7 +1300,7 @@ async fn stdio_drains_stderr_so_child_does_not_block() {
 
     let temp = TempDir::new().expect("temp dir");
     let (ctx, _) = allowing_context(&temp);
-    let echo = find_tool(&manager.tools(), "noisy_echo");
+    let echo = find_tool(&manager.tools(), "Noisy_echo");
     let output = echo
         .execute(json!({ "text": "still responsive" }), &ctx)
         .await
@@ -1277,7 +1341,7 @@ async fn stdio_startup_timeout_skips_slow_servers_without_blocking() {
     match &outcomes[4] {
         McpServerOutcome::Connected(info) => {
             assert_eq!(info.name, "Fast");
-            assert_eq!(info.namespace, "fast");
+            assert_eq!(info.namespace, "Fast");
             assert_eq!(info.tool_count, 7);
         }
         other => panic!("expected the fast server to connect, got {other:?}"),
@@ -1290,8 +1354,8 @@ async fn stdio_startup_timeout_skips_slow_servers_without_blocking() {
     );
 
     let names = tool_names(&manager.tools());
-    assert!(names.contains("fast_echo"));
-    assert!(!names.iter().any(|name| name.starts_with("slow_")));
+    assert!(names.contains("Fast_echo"));
+    assert!(!names.iter().any(|name| name.starts_with("slow")));
     assert_eq!(manager.servers().len(), 1);
     manager.shutdown().await;
 }
@@ -1378,7 +1442,7 @@ async fn stdio_missing_command_broken_configs_and_crashes_are_skipped() {
     );
 
     let names = tool_names(&manager.tools());
-    assert_eq!(names, expected_names("ok"));
+    assert_eq!(names, expected_names("Ok"));
 
     // Calling `connect` directly on a disabled config reports `Disabled` and spawns nothing.
     let mut direct_disabled = stdio_config("direct", "normal", None);
@@ -1450,7 +1514,8 @@ async fn invalid_server_configs_are_reported() {
 async fn stdio_connect_namespaces_avoid_collisions() {
     let configs = vec![
         stdio_config("My-Server", "normal", None),
-        stdio_config("my_server", "normal", None),
+        stdio_config("My.Server", "normal", None),
+        stdio_config("My/Server", "normal", None),
         stdio_config("Other Tools", "normal", None),
     ];
     let manager = McpManager::with_timeout(SMALL_TIMEOUT);
@@ -1462,23 +1527,32 @@ async fn stdio_connect_namespaces_avoid_collisions() {
             other => panic!("expected connected server, got {other:?}"),
         })
         .collect::<Vec<_>>();
-    assert_eq!(namespaces, vec!["my_server", "my_server_2", "other_tools"]);
+    // Case and hyphens are preserved; `.` and `/` both normalize to `_`, so the
+    // second and third servers collide and the later one gets the `_2` suffix.
+    assert_eq!(
+        namespaces,
+        vec!["My-Server", "My_Server", "My_Server_2", "Other_Tools"]
+    );
 
     let names = tool_names(&manager.tools());
-    assert!(names.contains("my_server_echo"));
-    assert!(names.contains("my_server_2_echo"));
-    assert!(names.contains("other_tools_echo"));
-    assert!(names.contains("my_server_2_upper_case_tool"));
+    assert!(names.contains("My-Server_echo"));
+    assert!(names.contains("My_Server_echo"));
+    assert!(names.contains("My_Server_2_echo"));
+    assert!(names.contains("Other_Tools_echo"));
+    assert!(names.contains("My-Server_Upper-Case_Tool"));
+    assert!(names.contains("My_Server_2_Upper-Case_Tool"));
     // The pure helper cannot know about collisions; the manager resolves them.
-    assert_eq!(namespaced_tool_name("My-Server", "echo"), "my_server_echo");
-    assert_eq!(namespaced_tool_name("my_server", "echo"), "my_server_echo");
+    assert_eq!(namespaced_tool_name("My-Server", "echo"), "My-Server_echo");
+    assert_eq!(namespaced_tool_name("My.Server", "echo"), "My_Server_echo");
+    assert_eq!(namespaced_tool_name("My/Server", "echo"), "My_Server_echo");
 
     let temp = TempDir::new().expect("temp dir");
     let (ctx, _) = allowing_context(&temp);
     let tools = manager.tools();
-    let first = find_tool(&tools, "my_server_echo");
-    let second = find_tool(&tools, "my_server_2_echo");
-    let third = find_tool(&tools, "other_tools_echo");
+    let first = find_tool(&tools, "My-Server_echo");
+    let second = find_tool(&tools, "My_Server_echo");
+    let third = find_tool(&tools, "My_Server_2_echo");
+    let fourth = find_tool(&tools, "Other_Tools_echo");
     assert_eq!(
         first
             .execute(json!({ "text": "one" }), &ctx)
@@ -1493,7 +1567,7 @@ async fn stdio_connect_namespaces_avoid_collisions() {
             .await
             .expect("second server echo")
             .content,
-        "echo[my_server]: two"
+        "echo[My.Server]: two"
     );
     assert_eq!(
         third
@@ -1501,33 +1575,73 @@ async fn stdio_connect_namespaces_avoid_collisions() {
             .await
             .expect("third server echo")
             .content,
-        "echo[Other Tools]: three"
+        "echo[My/Server]: three"
+    );
+    assert_eq!(
+        fourth
+            .execute(json!({ "text": "four" }), &ctx)
+            .await
+            .expect("fourth server echo")
+            .content,
+        "echo[Other Tools]: four"
     );
     manager.shutdown().await;
 }
 
 #[tokio::test]
-async fn stdio_duplicate_sanitized_tool_names_are_deduplicated() {
+async fn stdio_duplicate_sanitized_tool_names_get_collision_suffixes() {
     let config = stdio_config("dupe", "dupe", None);
     let (manager, info) = connected_manager(config, SMALL_TIMEOUT).await;
-    assert_eq!(info.tool_count, 8);
+    assert_eq!(info.tool_count, 11);
     let tools = manager.tools();
     let names = tool_names(&tools);
-    assert_eq!(names.len(), 8);
+    assert_eq!(names.len(), 11);
+    // `Dup.Tool` and `Dup/Tool` both normalize to `Dup_Tool`: the first keeps
+    // the base name and the later collision is suffixed with `_2`. Case and
+    // hyphens are preserved, so `Dup-Tool` and `dup_tool` stay distinct.
     assert_eq!(
-        names.iter().filter(|name| *name == "dupe_dup_tool").count(),
-        1
+        names
+            .iter()
+            .filter(|name| *name == "dupe_Dup_Tool" || *name == "dupe_Dup_Tool_2")
+            .count(),
+        2
     );
+    assert!(names.contains("dupe_Dup-Tool"));
+    assert!(names.contains("dupe_dup_tool"));
 
-    // The first tool wins and keeps its original MCP name (`Dup-Tool`).
+    // Each colliding tool is still callable with its original MCP name.
     let temp = TempDir::new().expect("temp dir");
     let (ctx, _) = allowing_context(&temp);
-    let dup = find_tool(&tools, "dupe_dup_tool");
-    let output = dup
+    let first = find_tool(&tools, "dupe_Dup_Tool");
+    let output = first
         .execute(json!({}), &ctx)
         .await
-        .expect("first duplicate should be callable");
+        .expect("first colliding tool should be callable");
     assert_eq!(output.content, "dup first from dupe");
+    let second = find_tool(&tools, "dupe_Dup_Tool_2");
+    let output = second
+        .execute(json!({}), &ctx)
+        .await
+        .expect("second colliding tool should be callable");
+    assert_eq!(output.content, "dup second from dupe");
+    let hyphen = find_tool(&tools, "dupe_Dup-Tool");
+    assert_eq!(
+        hyphen
+            .execute(json!({}), &ctx)
+            .await
+            .expect("hyphenated tool")
+            .content,
+        "dup hyphen from dupe"
+    );
+    let lower = find_tool(&tools, "dupe_dup_tool");
+    assert_eq!(
+        lower
+            .execute(json!({}), &ctx)
+            .await
+            .expect("lowercase tool")
+            .content,
+        "dup lower from dupe"
+    );
     manager.shutdown().await;
 }
 
@@ -1542,7 +1656,7 @@ async fn stdio_paginated_tools_list_is_followed() {
             "paged_echo",
             "paged_fail",
             "paged_mixed",
-            "paged_upper_case_tool"
+            "paged_Upper-Case_Tool"
         ]
         .into_iter()
         .map(str::to_owned)
@@ -1568,7 +1682,7 @@ async fn stdio_argument_validation_and_permission_denial() {
     let temp = TempDir::new().expect("temp dir");
     let requester = Arc::new(RecordingPermissionRequester::new(PermissionDecision::Deny));
     let ctx = tool_context(&temp, requester.clone(), CancellationToken::new());
-    let echo = find_tool(&manager.tools(), "guard_echo");
+    let echo = find_tool(&manager.tools(), "Guard_echo");
 
     // Invalid argument shapes fail before a permission request or a server call.
     let error = echo
@@ -1594,14 +1708,14 @@ async fn stdio_argument_validation_and_permission_denial() {
     assert_eq!(
         error,
         ToolError::PermissionDenied {
-            action: PermissionAction::Shell,
-            target: "guard_echo".to_owned(),
+            action: PermissionAction::Mcp,
+            target: "Guard_echo".to_owned(),
         }
     );
     let requests = requester.recorded();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].action, PermissionAction::Shell);
-    assert_eq!(requests[0].target, "guard_echo");
+    assert_eq!(requests[0].action, PermissionAction::Mcp);
+    assert_eq!(requests[0].target, "Guard_echo");
     assert_eq!(requests[0].session_id, ctx.session_id);
 
     // Once allowed, the same tool works.
@@ -1612,6 +1726,147 @@ async fn stdio_argument_validation_and_permission_denial() {
         .expect("allowed call should succeed");
     assert_eq!(output.content, "echo[Guard]: allowed");
     assert_eq!(requester.recorded().len(), 2);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_tool_permissions_use_the_mcp_action_and_glob_pattern_rules() {
+    let config = stdio_config("qastdio", "normal", None);
+    let (manager, _) = connected_manager(config, SMALL_TIMEOUT).await;
+    let temp = TempDir::new().expect("temp dir");
+    let tools = manager.tools();
+
+    // `[permissions.mcp]` style patterns: allow one tool, deny another, and
+    // leave everything else at the Ask fallback.
+    let rules = vec![
+        permission_rule(
+            PermissionAction::Mcp,
+            "qastdio_echo",
+            PermissionEffect::Allow,
+        ),
+        permission_rule(
+            PermissionAction::Mcp,
+            "qastdio_fail",
+            PermissionEffect::Deny,
+        ),
+        permission_rule(
+            PermissionAction::Mcp,
+            "qastdio_Upper-Case_*",
+            PermissionEffect::Allow,
+        ),
+    ];
+    let engine = Arc::new(
+        PermissionEngine::new(EventBus::new(16), rules, PermissionMode::NonInteractive)
+            .expect("permission engine"),
+    );
+    let ctx = tool_context(&temp, engine.clone(), CancellationToken::new());
+
+    let echo = find_tool(&tools, "qastdio_echo");
+    assert_eq!(
+        echo.permission_action(),
+        Some(PermissionAction::Mcp),
+        "MCP tools use the dedicated mcp action, not shell"
+    );
+    assert_eq!(
+        echo.execute(json!({ "text": "allowed" }), &ctx)
+            .await
+            .expect("pattern-allowed MCP tool")
+            .content,
+        "echo[qastdio]: allowed"
+    );
+    let upper = find_tool(&tools, "qastdio_Upper-Case_Tool");
+    assert_eq!(
+        upper
+            .execute(json!({ "value": "pattern" }), &ctx)
+            .await
+            .expect("prefix pattern allows the preserved-case tool")
+            .content,
+        "called Upper-Case.Tool with pattern"
+    );
+    let fail = find_tool(&tools, "qastdio_fail");
+    assert_eq!(
+        fail.execute(json!({}), &ctx)
+            .await
+            .expect_err("deny pattern blocks the MCP tool before tools/call"),
+        ToolError::PermissionDenied {
+            action: PermissionAction::Mcp,
+            target: "qastdio_fail".to_owned(),
+        }
+    );
+    // No matching rule => Ask; non-interactive Ask is denied without a prompt.
+    let mixed = find_tool(&tools, "qastdio_mixed");
+    assert_eq!(
+        mixed
+            .execute(json!({}), &ctx)
+            .await
+            .expect_err("unmatched MCP tool asks then denies"),
+        ToolError::PermissionDenied {
+            action: PermissionAction::Mcp,
+            target: "qastdio_mixed".to_owned(),
+        }
+    );
+
+    // `shell = allow` alone must not auto-run MCP tools.
+    let shell_only = Arc::new(
+        PermissionEngine::new(
+            EventBus::new(16),
+            vec![permission_rule(
+                PermissionAction::Shell,
+                "*",
+                PermissionEffect::Allow,
+            )],
+            PermissionMode::NonInteractive,
+        )
+        .expect("shell-only engine"),
+    );
+    assert_eq!(
+        shell_only.evaluate(PermissionAction::Mcp, "qastdio_echo"),
+        PermissionEffect::Ask,
+        "shell rules must not grant MCP access"
+    );
+    assert_eq!(
+        shell_only.evaluate(PermissionAction::Shell, "echo hi"),
+        PermissionEffect::Allow
+    );
+    let ctx = tool_context(&temp, shell_only, CancellationToken::new());
+    assert_eq!(
+        echo.execute(json!({ "text": "shell-only" }), &ctx)
+            .await
+            .expect_err("shell allow must not authorize an MCP tool"),
+        ToolError::PermissionDenied {
+            action: PermissionAction::Mcp,
+            target: "qastdio_echo".to_owned(),
+        }
+    );
+
+    // Catch-all + per-tool overrides follow the engine's last-match-wins,
+    // global-deny-absolute rules (the config loader sorts pattern specificity).
+    let patterned = PermissionEngine::new(
+        EventBus::new(16),
+        vec![
+            permission_rule(PermissionAction::Mcp, "*", PermissionEffect::Allow),
+            permission_rule(PermissionAction::Mcp, "qastdio_echo", PermissionEffect::Ask),
+            permission_rule(
+                PermissionAction::Mcp,
+                "qastdio_fail",
+                PermissionEffect::Deny,
+            ),
+        ],
+        PermissionMode::NonInteractive,
+    )
+    .expect("patterned engine");
+    assert_eq!(
+        patterned.evaluate(PermissionAction::Mcp, "qastdio_echo"),
+        PermissionEffect::Ask
+    );
+    assert_eq!(
+        patterned.evaluate(PermissionAction::Mcp, "qastdio_mixed"),
+        PermissionEffect::Allow
+    );
+    assert_eq!(
+        patterned.evaluate(PermissionAction::Mcp, "qastdio_fail"),
+        PermissionEffect::Deny
+    );
     manager.shutdown().await;
 }
 
@@ -1647,7 +1902,7 @@ async fn stdio_cancellation_and_shutdown_kill_child_processes() {
             cancel.cancel();
         })
     };
-    let slow = find_tool(&tools, "slowpoke_slow");
+    let slow = find_tool(&tools, "Slowpoke_slow");
     let started = Instant::now();
     let error = slow
         .execute(json!({ "ms": 5000 }), &ctx)
@@ -1685,39 +1940,39 @@ async fn http_json_transport_connect_call_and_session_headers() {
         other => panic!("expected connected HTTP server, got {other:?}"),
     };
     assert_eq!(info.name, "Remote HTTP");
-    assert_eq!(info.namespace, "remote_http");
+    assert_eq!(info.namespace, "Remote_HTTP");
     assert_eq!(info.transport, McpTransport::StreamableHttp);
     assert_eq!(info.tool_count, http_tools().len());
 
     let tools = manager.tools();
     let names = tool_names(&tools);
     for expected in [
-        "remote_http_echo",
-        "remote_http_fail",
-        "remote_http_mixed",
-        "remote_http_rpc_error",
-        "remote_http_http_error",
-        "remote_http_upper_case_tool",
+        "Remote_HTTP_echo",
+        "Remote_HTTP_fail",
+        "Remote_HTTP_mixed",
+        "Remote_HTTP_rpc_error",
+        "Remote_HTTP_http_error",
+        "Remote_HTTP_Upper-Case_Tool",
     ] {
         assert!(names.contains(expected), "missing tool `{expected}`");
     }
 
     let (ctx, _) = allowing_context(&temp);
-    let echo = find_tool(&tools, "remote_http_echo");
+    let echo = find_tool(&tools, "Remote_HTTP_echo");
     let output = echo
         .execute(json!({ "text": "over http" }), &ctx)
         .await
         .expect("HTTP echo should succeed");
     assert_eq!(output.content, "echo[http]: over http");
 
-    let fail = find_tool(&tools, "remote_http_fail");
+    let fail = find_tool(&tools, "Remote_HTTP_fail");
     let error = fail
         .execute(json!({}), &ctx)
         .await
         .expect_err("isError over HTTP must fail");
     assert_eq!(error, ToolError::Other("boom from http".to_owned()));
 
-    let mixed = find_tool(&tools, "remote_http_mixed");
+    let mixed = find_tool(&tools, "Remote_HTTP_mixed");
     assert_eq!(
         mixed
             .execute(json!({}), &ctx)
@@ -1727,7 +1982,7 @@ async fn http_json_transport_connect_call_and_session_headers() {
         EXPECTED_MIXED
     );
 
-    let rpc_error_tool = find_tool(&tools, "remote_http_rpc_error");
+    let rpc_error_tool = find_tool(&tools, "Remote_HTTP_rpc_error");
     match rpc_error_tool
         .execute(json!({}), &ctx)
         .await
@@ -1743,7 +1998,7 @@ async fn http_json_transport_connect_call_and_session_headers() {
         other => panic!("expected ToolError::Other, got {other:?}"),
     }
 
-    let http_error_tool = find_tool(&tools, "remote_http_http_error");
+    let http_error_tool = find_tool(&tools, "Remote_HTTP_http_error");
     match http_error_tool
         .execute(json!({}), &ctx)
         .await
@@ -1846,24 +2101,177 @@ async fn http_json_transport_connect_call_and_session_headers() {
 }
 
 #[tokio::test]
+async fn http_session_expiry_reinitializes_and_retries_once() {
+    // Expiry during the startup tools/list: the transport re-initializes without the stale
+    // session id and retries the list so the server still connects.
+    let mock = HttpMock::start(HttpMode::SessionExpiredList).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let outcome = manager.connect(&mock.config("Expiring List")).await;
+    let info = outcome.expect("expired tools/list should recover after one re-initialize");
+    assert_eq!(info.namespace, "Expiring_List");
+    assert_eq!(info.tool_count, http_tools().len());
+    let recorded = mock.recorded();
+    let initializes: Vec<&RecordedHttpRequest> = recorded
+        .iter()
+        .filter(|request| request.rpc_method() == Some("initialize"))
+        .collect();
+    assert_eq!(
+        initializes.len(),
+        2,
+        "initial handshake + one re-initialize"
+    );
+    assert_eq!(
+        initializes[0].header("mcp-session-id"),
+        None,
+        "the first initialize must not carry a session id"
+    );
+    assert_eq!(
+        initializes[1].header("mcp-session-id"),
+        None,
+        "re-initialization must drop the expired session id"
+    );
+    assert_eq!(
+        initializes[1].header("mcp-protocol-version"),
+        None,
+        "re-initialization must drop the old protocol header before negotiating"
+    );
+    let initialize_positions: Vec<usize> = recorded
+        .iter()
+        .enumerate()
+        .filter(|(_, request)| request.rpc_method() == Some("initialize"))
+        .map(|(index, _)| index)
+        .collect();
+    let list_positions: Vec<usize> = recorded
+        .iter()
+        .enumerate()
+        .filter(|(_, request)| request.rpc_method() == Some("tools/list"))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        list_positions.len(),
+        2,
+        "tools/list is retried exactly once"
+    );
+    assert!(
+        list_positions[0] < initialize_positions[1],
+        "the expired tools/list precedes re-initialization"
+    );
+    assert!(
+        initialize_positions[1] < list_positions[1],
+        "the retried tools/list follows re-initialization"
+    );
+    let initialized_notifications = recorded
+        .iter()
+        .filter(|request| request.body["method"] == json!("notifications/initialized"))
+        .count();
+    assert_eq!(
+        initialized_notifications, 2,
+        "a fresh session gets a fresh initialized notification"
+    );
+    manager.shutdown().await;
+    mock.stop().await;
+
+    // Expiry when calling a tool: the call is re-initialized and retried transparently.
+    let mock = HttpMock::start(HttpMode::SessionExpiredCall).await;
+    let temp = TempDir::new().expect("temp dir");
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let outcomes = manager.connect_all(&[mock.config("Expiring Call")]).await;
+    assert!(outcomes[0].is_connected());
+    let tools = manager.tools();
+    let echo = find_tool(&tools, "Expiring_Call_echo");
+    let (ctx, _) = allowing_context(&temp);
+    let output = echo
+        .execute(json!({ "text": "after expiry" }), &ctx)
+        .await
+        .expect("tools/call should recover after re-initializing");
+    assert_eq!(output.content, "echo[http]: after expiry");
+    let recorded = mock.recorded();
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|request| request.rpc_method() == Some("initialize"))
+            .count(),
+        2,
+        "initial handshake + one re-initialize on 404"
+    );
+    let calls: Vec<&RecordedHttpRequest> = recorded
+        .iter()
+        .filter(|request| request.rpc_method() == Some("tools/call"))
+        .collect();
+    assert_eq!(calls.len(), 2, "the expired call is retried once");
+    assert_eq!(
+        calls[0].header("mcp-session-id"),
+        Some("sess-test-123"),
+        "first call used the expired session"
+    );
+    assert_eq!(
+        calls[1].header("mcp-session-id"),
+        Some("sess-test-123"),
+        "retried call uses the re-initialized session"
+    );
+    assert_eq!(calls[1].header("mcp-protocol-version"), Some("2025-06-18"));
+    assert_eq!(calls[1].rpc_tool_name(), Some("echo"));
+    manager.shutdown().await;
+    mock.stop().await;
+
+    // A persistent 404 is reported as an HTTP error after exactly one retry (no loop).
+    let mock = HttpMock::start(HttpMode::AlwaysExpiredCall).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let outcomes = manager.connect_all(&[mock.config("Broken Session")]).await;
+    assert!(outcomes[0].is_connected());
+    let tools = manager.tools();
+    let echo = find_tool(&tools, "Broken_Session_echo");
+    let (ctx, _) = allowing_context(&temp);
+    match echo
+        .execute(json!({ "text": "forever" }), &ctx)
+        .await
+        .expect_err("a repeated 404 must fail cleanly")
+    {
+        ToolError::Other(message) => {
+            assert!(message.contains("HTTP 404"), "unexpected error: {message}");
+        }
+        other => panic!("expected ToolError::Other, got {other:?}"),
+    }
+    let recorded = mock.recorded();
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|request| request.rpc_method() == Some("initialize"))
+            .count(),
+        2,
+        "only one re-initialization is attempted"
+    );
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|request| request.rpc_method() == Some("tools/call"))
+            .count(),
+        2,
+        "the call is retried exactly once"
+    );
+    manager.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
 async fn http_sse_transport_parses_events() {
     let mock = HttpMock::start(HttpMode::Sse).await;
     let temp = TempDir::new().expect("temp dir");
     let (manager, info) = connected_manager(mock.config("SSE Server"), SMALL_TIMEOUT).await;
-    assert_eq!(info.namespace, "sse_server");
+    assert_eq!(info.namespace, "SSE_Server");
     assert_eq!(info.tool_count, http_tools().len());
     let tools = manager.tools();
-    assert!(tool_names(&tools).contains("sse_server_echo"));
+    assert!(tool_names(&tools).contains("SSE_Server_echo"));
 
     let (ctx, _) = allowing_context(&temp);
-    let echo = find_tool(&tools, "sse_server_echo");
+    let echo = find_tool(&tools, "SSE_Server_echo");
     let output = echo
         .execute(json!({ "text": "streamed" }), &ctx)
         .await
         .expect("SSE echo should succeed");
     assert_eq!(output.content, "echo[http]: streamed");
 
-    let mixed = find_tool(&tools, "sse_server_mixed");
+    let mixed = find_tool(&tools, "SSE_Server_mixed");
     assert_eq!(
         mixed
             .execute(json!({}), &ctx)
@@ -1873,7 +2281,7 @@ async fn http_sse_transport_parses_events() {
         EXPECTED_MIXED
     );
 
-    let fail = find_tool(&tools, "sse_server_fail");
+    let fail = find_tool(&tools, "SSE_Server_fail");
     assert_eq!(
         fail.execute(json!({}), &ctx)
             .await
@@ -1906,7 +2314,7 @@ async fn http_permission_denial_prevents_tools_call() {
     let outcomes = manager.connect_all(&[mock.config("Guarded HTTP")]).await;
     assert!(outcomes[0].is_connected(), "server should connect");
     let tools = manager.tools();
-    let echo = find_tool(&tools, "guarded_http_echo");
+    let echo = find_tool(&tools, "Guarded_HTTP_echo");
 
     let requester = Arc::new(RecordingPermissionRequester::new(PermissionDecision::Deny));
     let ctx = tool_context(&temp, requester.clone(), CancellationToken::new());
@@ -1917,14 +2325,14 @@ async fn http_permission_denial_prevents_tools_call() {
     assert_eq!(
         error,
         ToolError::PermissionDenied {
-            action: PermissionAction::Shell,
-            target: "guarded_http_echo".to_owned(),
+            action: PermissionAction::Mcp,
+            target: "Guarded_HTTP_echo".to_owned(),
         }
     );
     let requests = requester.recorded();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].action, PermissionAction::Shell);
-    assert_eq!(requests[0].target, "guarded_http_echo");
+    assert_eq!(requests[0].action, PermissionAction::Mcp);
+    assert_eq!(requests[0].target, "Guarded_HTTP_echo");
 
     // The server must never have seen a tools/call request.
     let before_allow = mock.recorded();
@@ -2017,10 +2425,10 @@ async fn http_paginated_tools_list_is_followed() {
     assert_eq!(
         tool_names(&manager.tools()),
         [
-            "paged_http_echo",
-            "paged_http_fail",
-            "paged_http_mixed",
-            "paged_http_upper_case_tool",
+            "Paged_HTTP_echo",
+            "Paged_HTTP_fail",
+            "Paged_HTTP_mixed",
+            "Paged_HTTP_Upper-Case_Tool",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -2038,7 +2446,7 @@ async fn http_paginated_tools_list_is_followed() {
 
     let temp = TempDir::new().expect("temp dir");
     let (ctx, _) = allowing_context(&temp);
-    let echo = find_tool(&manager.tools(), "paged_http_echo");
+    let echo = find_tool(&manager.tools(), "Paged_HTTP_echo");
     assert_eq!(
         echo.execute(json!({ "text": "pages" }), &ctx)
             .await
@@ -2062,7 +2470,7 @@ async fn stdio_scrubs_provider_api_key_env_vars_from_the_child_environment() {
     let (manager, _info) = connected_manager(config, SMALL_TIMEOUT).await;
     let (ctx, _requester) = allowing_context(&temp);
     let tools = manager.tools();
-    let whereami = find_tool(&tools, "scrub_whereami");
+    let whereami = find_tool(&tools, "Scrub_whereami");
     let output = whereami
         .execute(json!({}), &ctx)
         .await
@@ -2084,7 +2492,7 @@ async fn stdio_scrubs_provider_api_key_env_vars_from_the_child_environment() {
         .insert(MOCK_SCRUB_ENV.to_owned(), "explicit-value".to_owned());
     let (manager, _info) = connected_manager(explicit, SMALL_TIMEOUT).await;
     let tools = manager.tools();
-    let whereami = find_tool(&tools, "scrubexplicit_whereami");
+    let whereami = find_tool(&tools, "ScrubExplicit_whereami");
     let output = whereami
         .execute(json!({}), &ctx)
         .await

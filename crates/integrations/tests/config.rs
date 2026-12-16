@@ -778,6 +778,94 @@ read = { "**/.env*" = "ask", "**/.ssh/*" = "deny", "*" = "allow" }
 }
 
 #[test]
+fn mcp_permission_table_supports_per_tool_patterns_without_shell_leakage() {
+    let fixture = Fixture::new();
+    fixture.write_global(
+        r#"
+[permissions]
+shell = "allow"
+
+[permissions.mcp]
+"qastdio_*" = "allow"
+"qastdio_danger" = "deny"
+"qastdio_get-Token" = "ask"
+"*" = "ask"
+"#,
+    );
+    let loaded = fixture.load();
+    let rules = &loaded.config.permissions;
+    let mcp_patterns: Vec<(&str, PermissionEffect)> = rules
+        .iter()
+        .filter(|rule| rule.action == PermissionAction::Mcp)
+        .map(|rule| (rule.pattern.as_str(), rule.effect))
+        .collect();
+    assert_eq!(
+        mcp_patterns,
+        [
+            ("*", PermissionEffect::Ask),
+            ("qastdio_*", PermissionEffect::Allow),
+            ("qastdio_danger", PermissionEffect::Deny),
+            ("qastdio_get-Token", PermissionEffect::Ask),
+        ],
+        "mcp patterns are sorted least-specific first so last-match-wins applies"
+    );
+
+    let global = engine(rules);
+    assert_eq!(
+        global.evaluate(PermissionAction::Mcp, "qastdio_echo"),
+        PermissionEffect::Allow
+    );
+    assert_eq!(
+        global.evaluate(PermissionAction::Mcp, "qastdio_get-Token"),
+        PermissionEffect::Ask,
+        "per-tool Ask overrides the server prefix allow (case/hyphen preserved)"
+    );
+    assert_eq!(
+        global.evaluate(PermissionAction::Mcp, "qastdio_danger"),
+        PermissionEffect::Deny
+    );
+    assert_eq!(
+        global.evaluate(PermissionAction::Mcp, "other_echo"),
+        PermissionEffect::Ask
+    );
+    // `shell = allow` authorizes shell only; MCP tools keep their own action.
+    assert_eq!(
+        global.evaluate(PermissionAction::Shell, "echo hi"),
+        PermissionEffect::Allow
+    );
+    assert_eq!(
+        global.evaluate(PermissionAction::Mcp, "echo hi"),
+        PermissionEffect::Ask
+    );
+
+    // Project rules can narrow MCP tools (deny/ask), while project Allow stays dropped.
+    fixture.write_project(
+        r#"
+[permissions.mcp]
+"qastdio_*" = "deny"
+"qastdio_get-Token" = "allow"
+"#,
+    );
+    let loaded = fixture.load();
+    let narrowed = engine(&loaded.config.permissions);
+    assert_eq!(
+        narrowed.evaluate(PermissionAction::Mcp, "qastdio_echo"),
+        PermissionEffect::Deny,
+        "project deny narrows the global prefix allow"
+    );
+    assert_eq!(
+        narrowed.evaluate(PermissionAction::Mcp, "qastdio_get-Token"),
+        PermissionEffect::Deny,
+        "a project allow is dropped and cannot weaken the narrowed rule"
+    );
+    assert_eq!(
+        narrowed.evaluate(PermissionAction::Mcp, "qastdio_danger"),
+        PermissionEffect::Deny,
+        "global deny remains absolute"
+    );
+}
+
+#[test]
 fn project_permissions_are_narrowing_only_and_cannot_grant_allow() {
     let fixture = Fixture::new();
     fixture.write_global(

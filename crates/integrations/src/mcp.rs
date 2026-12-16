@@ -38,29 +38,33 @@
 //!
 //! # Tool naming
 //!
-//! Tools are namespaced as `<namespace>_<tool>`. The namespace is derived from the server name by
-//! [`sanitize_server_name`] (lowercased; every character outside `[a-z0-9_]` becomes `_`; an empty
-//! name falls back to `server`) and the tool portion is normalized by [`sanitize_tool_name`] with
-//! the same rule, so provider-facing names only contain `[a-z0-9_]`. The original MCP tool name is
-//! preserved and sent in `tools/call`.
+//! Tools are namespaced as `<namespace>_<tool>`, matching OpenCode's `effectiveName` rule: every
+//! character outside `[A-Za-z0-9_-]` becomes `_`, while case and hyphens are preserved. Server
+//! names are normalized by [`sanitize_server_name`] (so `.` in a server name becomes `_`; an empty
+//! name falls back to `server`) and the tool portion by [`sanitize_tool_name`] (an empty tool name
+//! falls back to `tool`). The original MCP tool name is preserved and sent in `tools/call`.
 //!
-//! Sanitization can collapse distinct names onto the same identifier. The manager resolves that
-//! deterministically: when two connected servers sanitize to the same namespace, the later
+//! Sanitization can still collapse distinct names onto the same identifier. The manager resolves
+//! that deterministically: when two connected servers sanitize to the same namespace, the later
 //! connection gets `_2`, `_3`, ... appended to its namespace (`my_server`, `my_server_2`, ...).
-//! Within one server, tools whose sanitized names collide are deduplicated: the first is kept and
-//! the rest are skipped with a warning. [`namespaced_tool_name`] computes the uncollided base
-//! `<sanitized_server>_<tool>` name.
+//! Within one server, a tool whose sanitized name collides with an earlier tool keeps the base
+//! name and later ones get `_2`, `_3`, ... appended to the tool portion (`dup_tool`, `dup_tool_2`,
+//! ...), so no discovered tool is silently lost. [`namespaced_tool_name`] computes the uncollided
+//! base `<sanitized_server>_<tool>` name.
 //!
 //! # Permissions and errors
 //!
 //! MCP tools are never read-only (`is_read_only() == false`). Before any `tools/call`, [`McpTool`]
-//! calls `ToolContext::check_permission(PermissionAction::Shell, <namespaced tool name>)`; `Shell`
-//! is used because an MCP server is an external process that can perform arbitrary side effects.
-//! A denial becomes `ToolError::PermissionDenied` and no request reaches the server. Invalid
-//! arguments become `ToolError::InvalidArguments`; an MCP `isError: true` result becomes
-//! `ToolError::Other(<concatenated text>)`; JSON-RPC, HTTP and transport failures also map to typed
-//! `ToolError`s. Tool results concatenate text content; image, audio, resource and resource-link
-//! items are summarized safely instead of echoing base64 payloads.
+//! calls `ToolContext::check_permission(PermissionAction::Mcp, <namespaced tool name>)`, matching
+//! OpenCode's per-MCP-tool permission action. The `mcp` action defaults to **Ask** (onboarding
+//! defaults only allow `read`, `glob`, `grep` and `subagent`; `shell = allow` does not cover MCP
+//! tools) and supports global/per-project pattern rules such as `[permissions.mcp] "server_*" =
+//! "allow"` or `"server_echo" = "deny"`. A denial becomes `ToolError::PermissionDenied` and no
+//! request reaches the server. Invalid arguments become `ToolError::InvalidArguments`; an MCP
+//! `isError: true` result becomes `ToolError::Other(<concatenated text>)`; JSON-RPC, HTTP and
+//! transport failures also map to typed `ToolError`s. Tool results concatenate text content;
+//! image, audio, resource and resource-link items are summarized safely instead of echoing base64
+//! payloads.
 //!
 //! # Transports
 //!
@@ -71,14 +75,21 @@
 //! * **Streamable HTTP** POSTs JSON-RPC to the configured URL with the configured headers, accepts
 //!   both `application/json` and `text/event-stream` responses (plus JSON-RPC batches), captures
 //!   and echoes the `Mcp-Session-Id` header returned by `initialize`, sends `MCP-Protocol-Version`
-//!   after the handshake, and sends a best-effort `DELETE` on shutdown.
+//!   after the handshake, and sends a best-effort `DELETE` on shutdown. When a non-`initialize`
+//!   request answers HTTP 404 while a session is open (the 2025-06-18 session-expiry signal), the
+//!   transport starts a fresh session (`initialize` + `notifications/initialized` without the old
+//!   `Mcp-Session-Id`) and retries the request once; a second 404 is reported as a normal HTTP
+//!   error.
 //!
 //! This is a deliberately thin JSON-RPC client built on the pinned `reqwest`/`tokio` crates rather
 //! than the pinned `rmcp` 3.14 client: rmcp 3.14 negotiates the newer `2026-07-28` sessionless
 //! protocol by default and drives a heavier worker/service layer; the subset needed here
 //! (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`) is small and easier to
-//! keep deterministic against local mock servers. OAuth, resources, prompts, elicitation, sampling
-//! and server-initiated requests beyond `ping` are intentionally out of scope.
+//! keep deterministic against local mock servers. This client advertises revision `2025-06-18` and
+//! does **not** implement the `2026-07-28` sessionless handshake (its `_meta` envelope and
+//! `supportedVersions` negotiation); servers that only speak `2026-07-28` are not supported yet.
+//! OAuth, resources, prompts, elicitation, sampling and server-initiated requests beyond `ping`
+//! are intentionally out of scope.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -102,7 +113,7 @@ pub use tool::McpTool;
 /// server. A server that misses the deadline is killed (stdio) or abandoned (HTTP) and skipped.
 pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// MCP protocol revision advertised in `initialize`.
+/// MCP protocol revision advertised in `initialize` (the 2025-06-18 Streamable HTTP revision).
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// Transport for one MCP server.
@@ -184,7 +195,8 @@ impl McpServerConfig {
 
 /// Normalize an MCP server name into a tool namespace.
 ///
-/// The name is lowercased and every character outside `[a-z0-9_]` is replaced with `_`. An empty
+/// Matches OpenCode's normalization: every character outside `[A-Za-z0-9_-]` is replaced with
+/// `_`, while case and hyphens are preserved (so `.` in a server name becomes `_`). An empty
 /// result falls back to `server`. See the module documentation for how the manager resolves
 /// namespaces that collide after sanitization.
 pub fn sanitize_server_name(name: &str) -> String {
@@ -197,11 +209,16 @@ pub fn sanitize_server_name(name: &str) -> String {
 
 /// Normalize an MCP tool name for use inside a provider-facing tool name.
 ///
-/// Uses the same rule as [`sanitize_server_name`] (lowercase; characters outside `[a-z0-9_]`
-/// become `_`) but does not apply the empty-name fallback; the original name is kept for
-/// `tools/call`.
+/// Uses the same rule as [`sanitize_server_name`] (characters outside `[A-Za-z0-9_-]` become `_`;
+/// case and hyphens are preserved), with an empty result falling back to `tool` so the namespaced
+/// name never ends in a bare `_`. The original name is kept for `tools/call`.
 pub fn sanitize_tool_name(tool: &str) -> String {
-    sanitize_component(tool)
+    let sanitized = sanitize_component(tool);
+    if sanitized.is_empty() {
+        "tool".to_owned()
+    } else {
+        sanitized
+    }
 }
 
 /// Compute the uncollided base `<sanitized_server>_<tool>` name.
@@ -221,8 +238,8 @@ fn sanitize_component(value: &str) -> String {
     value
         .chars()
         .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '_' {
-                character.to_ascii_lowercase()
+            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+                character
             } else {
                 '_'
             }

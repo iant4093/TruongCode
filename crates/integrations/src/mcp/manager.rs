@@ -12,7 +12,8 @@ use super::stdio::StdioTransport;
 use super::tool::McpTool;
 use super::transport::RpcTransport;
 use super::{
-    sanitize_server_name, McpError, McpServerConfig, McpTransport, DEFAULT_STARTUP_TIMEOUT,
+    sanitize_server_name, sanitize_tool_name, McpError, McpServerConfig, McpTransport,
+    DEFAULT_STARTUP_TIMEOUT,
 };
 
 /// Summary of one connected MCP server.
@@ -236,16 +237,18 @@ impl McpManager {
         let mut seen_names = BTreeSet::new();
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
         for descriptor in &descriptors {
-            let tool = McpTool::from_descriptor(client.clone(), name, namespace, descriptor);
-            if !seen_names.insert(tool.tool_name().to_owned()) {
-                tracing::warn!(
-                    target: "opencode_integrations::mcp",
-                    server = %name,
-                    tool = %descriptor.name,
-                    "skipping MCP tool whose sanitized name collides with an earlier tool on the same server"
-                );
-                continue;
+            // Distinct raw names can normalize to the same provider-facing name (for example
+            // `Dup.Tool` and `Dup/Tool`). Keep every discovered tool: the first keeps the base
+            // name and later collisions get `_2`, `_3`, ... appended, mirroring how colliding
+            // server namespaces are resolved above.
+            let base = format!("{namespace}_{}", sanitize_tool_name(&descriptor.name));
+            let mut tool_name = base.clone();
+            let mut suffix = 2u64;
+            while !seen_names.insert(tool_name.clone()) {
+                tool_name = format!("{base}_{suffix}");
+                suffix += 1;
             }
+            let tool = McpTool::from_descriptor(client.clone(), name, &tool_name, descriptor);
             tools.push(Arc::new(tool));
         }
 
