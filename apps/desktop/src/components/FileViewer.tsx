@@ -105,6 +105,7 @@ import {
   type FileFreshness,
   type FileStatBaseline,
 } from '../lib/fileLiveRefresh';
+import type { WorkspaceWatchMatch } from '../lib/workspaceWatch';
 import {
   formatFileSize,
   splitFileLines,
@@ -148,6 +149,7 @@ export function FileViewer({
   onClose,
   onRetry,
   onRefresh,
+  watchEvent,
   onOpenInEditor,
   onReveal,
   onOpenFile,
@@ -169,6 +171,12 @@ export function FileViewer({
    * `null` when a newer switch/close superseded it or the read failed.
    */
   onRefresh: () => Promise<WorkspaceFileContent | null>;
+  /**
+   * T105: the App-debounced filesystem-watch match for this open path. `seq`
+   * only increases; a new value triggers the same T83 policy after a
+   * path-guarded stat confirmation. Absent in legacy callers/tests.
+   */
+  watchEvent?: { seq: number; kind: WorkspaceWatchMatch } | null;
   /** Open the loaded file in an editor (`null` = the host's default choice). */
   onOpenInEditor: (path: string, editorId: string | null) => void;
   /** Reveal the loaded file in Finder / File Explorer / the file manager. */
@@ -209,6 +217,9 @@ export function FileViewer({
   const [freshness, setFreshness] = useState<FileFreshness>('current');
   const [refreshing, setRefreshing] = useState(false);
   const [justUpdated, setJustUpdated] = useState(false);
+  // T105: the watch seq this viewer mounted with is never re-applied.
+  const watchSeqRef = useRef(watchEvent?.seq ?? 0);
+  const watchProbeRef = useRef(0);
 
   const isMediaKind = isMediaPreviewKind(previewKind);
   const wantsMedia =
@@ -427,6 +438,51 @@ export function FileViewer({
     }
   }
   refreshCurrentRef.current = refreshCurrent;
+
+  // T105: filesystem-watch refresh. App already debounced the burst and matched
+  // this open path; confirm against disk with the same path-guarded stat probe
+  // the T83 poll uses (macOS FSEvents rename/modify hints are imprecise), then
+  // apply the same policy as the poll: text/Markdown/HTML/Source re-read in
+  // place, media only marks itself stale (`File changed — Refresh`), and a
+  // missing file marks `File removed — Refresh` instead of auto-refreshing
+  // into an error. The T83 1.8 s poll remains as reconciliation.
+  useEffect(() => {
+    const watch = watchEvent;
+    if (!watch || watch.seq === watchSeqRef.current) return undefined;
+    watchSeqRef.current = watch.seq;
+    const target = activePathRef.current;
+    if (target.trim().length === 0) return undefined;
+    const seq = ++watchProbeRef.current;
+    let cancelled = false;
+    const apply = (reading: FileFreshness) => {
+      if (cancelled || seq !== watchProbeRef.current || activePathRef.current !== target) return;
+      if (reading === 'removed') {
+        setFreshness('removed');
+        return;
+      }
+      if (liveRef.current.autoRefresh) {
+        void refreshCurrentRef.current(true);
+      } else {
+        setFreshness('changed');
+      }
+    };
+    workspaceFileStat(target)
+      .then((stat) => {
+        if (cancelled || seq !== watchProbeRef.current || activePathRef.current !== target) return;
+        if (stat === null || typeof stat !== 'object' || typeof stat.exists !== 'boolean') {
+          apply(watch.kind === 'removed' ? 'removed' : 'changed');
+          return;
+        }
+        apply(stat.exists ? 'changed' : 'removed');
+      })
+      .catch(() => {
+        // Stat failed: fall back to the coarse watcher hint.
+        apply(watch.kind === 'removed' ? 'removed' : 'changed');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [watchEvent]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

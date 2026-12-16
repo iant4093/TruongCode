@@ -129,6 +129,10 @@ use crate::setup::{
     write_global_config, CustomProviderInput, SetupInfo, CUSTOM_LOCAL_KEY_PLACEHOLDER,
 };
 use crate::updater::UpdateLockGuard;
+use crate::workspace_watch::{
+    WorkspaceFilesEventSink, WorkspaceWatchStatus, WorkspaceWatcher, IGNORED_DIR_NAMES,
+    MAX_CHANGED_PATHS, WATCH_DEBOUNCE_MS, WATCH_MAX_BATCH_MS,
+};
 use crate::worktrees::{WorktreeCreateResult, WorktreeList, WorktreeSettings};
 
 /// Environment variable that overrides the workspace opened at startup.
@@ -204,6 +208,11 @@ pub struct DesktopOptions {
     /// system browser (`open` / `xdg-open` / `cmd /C start`); tests inject an
     /// opener that captures the authorization URL and drives the callback.
     pub oauth_opener: Option<OAuthBrowserOpener>,
+    /// T105: destination for `workspace-files-changed` events. Production
+    /// passes the Tauri main-webview sink; tests record in memory. `None`
+    /// means no watcher is started (the T83 stat poll and manual refresh keep
+    /// working), so embedders/tests opt in explicitly.
+    pub workspace_watch_sink: Option<Arc<dyn WorkspaceFilesEventSink>>,
 }
 
 impl DesktopOptions {
@@ -264,6 +273,14 @@ impl DesktopOptions {
     /// production leaves it `None` so the system browser opens).
     pub fn with_oauth_opener(mut self, opener: OAuthBrowserOpener) -> Self {
         self.oauth_opener = Some(opener);
+        self
+    }
+
+    /// T105: attach the `workspace-files-changed` event sink and enable the
+    /// active-workspace filesystem watcher (production: the Tauri main-webview
+    /// sink; tests: a recording sink).
+    pub fn with_workspace_watch_sink(mut self, sink: Arc<dyn WorkspaceFilesEventSink>) -> Self {
+        self.workspace_watch_sink = Some(sink);
         self
     }
 }
@@ -588,6 +605,22 @@ pub struct AppRuntime {
     /// events. Holds only a `Weak<AppRuntime>`, so it never keeps the runtime
     /// alive; aborted by [`AppRuntime::shutdown`].
     background_listener: std::sync::Mutex<Option<JoinHandle<()>>>,
+    /// T105: `workspace-files-changed` destination. `None` = no watcher
+    /// (embedders/tests that did not ask for one).
+    workspace_watch_sink: Option<Arc<dyn WorkspaceFilesEventSink>>,
+    /// T105: the active-workspace watcher + last non-fatal start error.
+    workspace_watcher: std::sync::Mutex<WorkspaceWatchSlot>,
+    /// T105: set by [`AppRuntime::shutdown`] before the watcher slot is taken,
+    /// so a display-runtime adoption racing shutdown can never start a new
+    /// watcher after cleanup.
+    watch_shutdown: AtomicBool,
+}
+
+/// T105: active workspace watcher bookkeeping.
+#[derive(Default)]
+struct WorkspaceWatchSlot {
+    watcher: Option<WorkspaceWatcher>,
+    error: Option<String>,
 }
 
 /// Build a settings overview from the global config table and attach the live
@@ -1263,6 +1296,7 @@ impl AppRuntime {
             })
             .into_iter()
             .collect();
+        let workspace_watch_sink = options.workspace_watch_sink.clone();
         let app = Arc::new(Self {
             options,
             sink,
@@ -1277,6 +1311,9 @@ impl AppRuntime {
             shared_repository: std::sync::Mutex::new(initial_repository),
             shared_snapshots: std::sync::Mutex::new(initial_snapshots),
             background_listener: std::sync::Mutex::new(None),
+            workspace_watch_sink,
+            workspace_watcher: std::sync::Mutex::new(WorkspaceWatchSlot::default()),
+            watch_shutdown: AtomicBool::new(false),
         });
         // T90: subscribe before returning so a background shell finishing right
         // after startup is still observed.
@@ -1286,6 +1323,9 @@ impl AppRuntime {
         let startup_runtime = app.inner.lock().await.runtime.clone();
         if let Some(runtime) = startup_runtime {
             app.watch_mcp_catalog(&runtime);
+            // T105: start the workspace filesystem watcher for the displayed
+            // workspace (non-fatal on failure; T83 poll/manual refresh remain).
+            app.sync_workspace_watch(&runtime.workspace_root);
         }
         app
     }
@@ -3051,6 +3091,10 @@ impl AppRuntime {
                     }
                     (old_runtime, old_bridge)
                 };
+                // T105: a displayed session moved to another workspace makes
+                // that workspace the displayed one; this path uses
+                // `adopt_runtime` directly, so re-point the watcher here.
+                self.sync_workspace_watch(&new_runtime.workspace_root);
                 retire_runtime(old_bridge, old_runtime).await;
             }
             Ok(())
@@ -6595,6 +6639,11 @@ impl AppRuntime {
     /// reaped. Idempotent; after shutdown every command returns a clean
     /// "shut down" error.
     pub async fn shutdown(&self) {
+        // T105: stop the workspace filesystem watcher first. The flag is set
+        // before the slot is taken, so any display adoption racing shutdown
+        // sees it under the same lock and never restarts a watcher. Dropping
+        // the handle stops the notify backend and joins its worker thread.
+        self.stop_workspace_watch();
         // T90: stop watching background-shell completions before anything is
         // killed; debounce tasks that already woke re-check `retired` under the
         // state lock and refuse to start. The listener holds only a weak handle,
@@ -7044,7 +7093,119 @@ impl AppRuntime {
     fn adopt_display_runtime(&self, runtime: Runtime) -> (Arc<Runtime>, BridgeHandle) {
         let (runtime, bridge) = self.adopt_runtime(runtime);
         self.watch_mcp_catalog(&runtime);
+        // T105: every runtime that becomes the displayed one re-points the
+        // workspace watcher (a no-op for same-workspace rebuilds; stop + start
+        // when the displayed workspace changed via `open_workspace`/
+        // `open_session_anywhere`/session activation). `watch_shutdown` makes a
+        // racing shutdown safe.
+        self.sync_workspace_watch(&runtime.workspace_root);
         (runtime, bridge)
+    }
+
+    /// T105: point the filesystem watcher at the displayed workspace.
+    ///
+    /// Called for the startup runtime, every adopted display runtime and the
+    /// cross-workspace session move. Same workspace → no-op; another workspace
+    /// → stop the old watcher (backend + worker joined) and start a new one for
+    /// the canonical root. A start failure is recorded and logged, never
+    /// returned: the runtime stays usable and the T83 stat poll/manual refresh
+    /// keep working.
+    ///
+    /// The watcher slot lock is held across the stop/start, and `shutdown`
+    /// sets `watch_shutdown` before taking the slot, so a shutdown racing a
+    /// display adoption can never leave a freshly started watcher behind.
+    pub(crate) fn sync_workspace_watch(&self, workspace_root: &Path) {
+        if self.workspace_watch_sink.is_none() {
+            return;
+        }
+        let mut slot = match self.workspace_watcher.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if self.watch_shutdown.load(Ordering::Acquire) {
+            slot.watcher.take();
+            slot.error = None;
+            return;
+        }
+        let target_key = match crate::workspace_watch::workspace_watch_key(workspace_root) {
+            Some(key) => key,
+            None => {
+                slot.watcher.take();
+                let error = format!(
+                    "cannot watch workspace `{}`: the directory is unavailable",
+                    workspace_root.display()
+                );
+                tracing::warn!(%error, "workspace watcher not started; the file stat poll remains active");
+                slot.error = Some(error);
+                return;
+            }
+        };
+        if slot
+            .watcher
+            .as_ref()
+            .is_some_and(|watcher| watcher.workspace_key() == target_key)
+        {
+            slot.error = None;
+            return;
+        }
+        // Stop the old watcher first: dropping it stops the backend and joins
+        // its worker, so old-workspace events cannot leak into the new one.
+        slot.watcher.take();
+        let Some(sink) = self.workspace_watch_sink.clone() else {
+            return;
+        };
+        match WorkspaceWatcher::start(workspace_root, sink) {
+            Ok(watcher) => {
+                tracing::info!(workspace = %watcher.workspace_key(), "workspace watcher started");
+                slot.watcher = Some(watcher);
+                slot.error = None;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    workspace = %workspace_root.display(),
+                    "workspace watcher could not start; the FileViewer stat poll and manual refresh remain active"
+                );
+                slot.watcher = None;
+                slot.error = Some(error);
+            }
+        }
+    }
+
+    /// T105: stop the workspace watcher (`shutdown`). Sets the shutdown flag
+    /// before taking the slot so a racing display-runtime adoption cannot
+    /// restart it; dropping the handle joins the backend and worker threads.
+    fn stop_workspace_watch(&self) {
+        self.watch_shutdown.store(true, Ordering::Release);
+        let old = match self.workspace_watcher.lock() {
+            Ok(mut slot) => slot.watcher.take(),
+            Err(poisoned) => poisoned.into_inner().watcher.take(),
+        };
+        drop(old);
+    }
+
+    /// T105: active watcher state for the `workspace_watch_status` command
+    /// (QA/debug; no secrets, only the watched workspace root + limits).
+    pub fn workspace_watch_status(&self) -> WorkspaceWatchStatus {
+        let slot = match self.workspace_watcher.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        WorkspaceWatchStatus {
+            active: slot.watcher.is_some(),
+            workspace: slot
+                .watcher
+                .as_ref()
+                .map(|watcher| watcher.workspace_key().to_owned()),
+            error: slot.error.clone(),
+            ignored_dirs: IGNORED_DIR_NAMES
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+            debounce_ms: WATCH_DEBOUNCE_MS,
+            max_batch_ms: WATCH_MAX_BATCH_MS,
+            max_paths: MAX_CHANGED_PATHS,
+        }
     }
 
     /// T87: forward the displayed runtime's applied catalog changes (tool /

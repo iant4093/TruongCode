@@ -71,6 +71,7 @@ export function FilesPanel({
   open,
   workspacePath,
   activePath,
+  watchTick = 0,
   editors,
   revealLabel,
   onClose,
@@ -82,6 +83,12 @@ export function FilesPanel({
   workspacePath: string;
   /** Workspace-relative path currently shown in the file viewer (if any). */
   activePath: string | null;
+  /**
+   * T105: bumped by App after a debounced `workspace-files-changed` batch while
+   * this tab is open. Refetches the tree in place; the expanded-dir set, active
+   * row and current rows stay mounted while the new listing loads.
+   */
+  watchTick?: number;
   editors: readonly OpenInEditor[];
   revealLabel: string;
   onClose: () => void;
@@ -123,8 +130,9 @@ export function FilesPanel({
     setError(null);
   }, [workspacePath, selectTreePath]);
 
-  // Load/refresh whenever the panel opens (and on the refresh button). The
-  // current rows stay visible while refreshing; stale responses are ignored.
+  // Load/refresh whenever the panel opens (and on the refresh button or a T105
+  // filesystem-watch batch). The current rows stay visible while refreshing;
+  // stale responses are ignored and the expanded set / selection survive.
   useEffect(() => {
     if (!open) return;
     const id = ++requestRef.current;
@@ -148,7 +156,7 @@ export function FilesPanel({
     return () => {
       if (requestRef.current === id) requestRef.current += 1;
     };
-  }, [open, refreshTick, workspacePath]);
+  }, [open, refreshTick, workspacePath, watchTick]);
 
   // Keep ancestors of the file open in the viewer expanded so its row shows.
   useEffect(() => {

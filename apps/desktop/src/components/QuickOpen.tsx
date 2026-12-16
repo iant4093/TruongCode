@@ -45,6 +45,7 @@ function errorText(reason: unknown): string {
 }
 
 export function QuickOpen({
+  watchTick = 0,
   onDismiss,
   onChoose,
   editors,
@@ -52,6 +53,11 @@ export function QuickOpen({
   onOpenInEditor,
   onReveal,
 }: {
+  /**
+   * T105: bumped by App (debounced) when the workspace filesystem changes
+   * while Quick Open is open; refetches the current query/index in place.
+   */
+  watchTick?: number;
   onDismiss: () => void;
   onChoose: (match: WorkspaceFileMatch) => void;
   /** Installed editors for the row context menu's Open in editor action. */
@@ -137,7 +143,8 @@ export function QuickOpen({
   }, []);
 
   // Debounced workspace search: 120ms after typing; empty query fetches the
-  // bounded index immediately. Stale responses are ignored.
+  // bounded index immediately. Stale responses are ignored. T105: a debounced
+  // filesystem-watch batch re-runs the same search in place (query kept).
   useEffect(() => {
     const id = ++requestId.current;
     setLoading(true);
@@ -160,7 +167,7 @@ export function QuickOpen({
         });
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [query, retryTick]);
+  }, [query, retryTick, watchTick]);
 
   const choose = useCallback((match: WorkspaceFileMatch) => {
     chooseRef.current(match);
