@@ -282,7 +282,6 @@ import {
   ACCEPT_ALL_IN_CHAT_TOAST,
   NEW_CHAT_ACCESS_KEY,
   adoptNewChatAccessMode,
-  autoAcceptedPermissionToast,
   effectiveAccessMode,
   loadAccessModes,
   permissionAutoApproved,
@@ -291,6 +290,10 @@ import {
   setChatAccessMode,
   type AccessMode,
 } from './lib/accessMode';
+import {
+  createAutoAcceptController,
+  type AutoAcceptController,
+} from './lib/permissionAutoAccept';
 import { agentDisplayName, nextAgentId } from './lib/agents';
 import {
   ensureNotificationPermission,
@@ -1202,6 +1205,8 @@ export function App() {
   const undoToastIdRef = useRef<number | null>(null);
   /** T31: the pending delete controller (one 8 s undo window at a time). */
   const pendingDeleteControllerRef = useRef<PendingDeleteController | null>(null);
+  /** T74: quiet auto-accept sender (shared failure coalescing across requests). */
+  const autoAcceptControllerRef = useRef<AutoAcceptController | null>(null);
   /**
    * T31: session id for which we navigated to Home because deleting the active
    * thread left no fallback. Its commit snapshot then lands the new-thread
@@ -1339,6 +1344,22 @@ export function App() {
       });
     }
     return pendingDeleteControllerRef.current;
+  }
+
+  /**
+   * T74: lazily created quiet auto-accept sender. Auto-accepted permissions
+   * send `allow` once with no toast, chime or OS notification; the composer's
+   * Access badge is the indicator. Only an IPC failure toasts (once per burst
+   * of overlapping requests), so turn-on Accept all stays silent per action.
+   */
+  function getAutoAcceptController(): AutoAcceptController {
+    if (autoAcceptControllerRef.current === null) {
+      autoAcceptControllerRef.current = createAutoAcceptController({
+        reply: replyPermission,
+        toast: (kind, text) => pushToast(kind, text),
+      });
+    }
+    return autoAcceptControllerRef.current;
   }
 
   /** Commit any open undo window now (used before switching workspaces). */
@@ -3386,15 +3407,13 @@ export function App() {
         requestAccess = cur.accessModes[NEW_CHAT_ACCESS_KEY];
       }
       if (permissionAutoApproved(requestAccess, request.action)) {
-        void replyPermission(request.id, 'allow')
-          .then((delivered) => {
-            if (delivered) {
-              pushToast('info', autoAcceptedPermissionToast(request.action, request.target));
-            }
-          })
-          .catch(() => {
-            pushToast('error', 'Could not auto-accept the permission request — try again.');
-          });
+        // T74: auto-accepted actions are quiet — answer allow-once with no
+        // info toast, permission chime or OS notification. The composer's
+        // Access badge (Accept edits / Accept all) is the status indicator;
+        // only an auto-approval IPC failure toasts (coalesced when several
+        // auto-accepts are in flight). Returning here also keeps these
+        // requests away from the prompt-only sound/notification code below.
+        void getAutoAcceptController().accept(request.id);
         return;
       }
       // Real prompt (not auto-accepted): subtle chime while focused; an OS

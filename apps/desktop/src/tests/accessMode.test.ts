@@ -4,6 +4,7 @@
 // engine before `permission_requested`, so they are never a UI decision).
 import { describe, expect, it } from 'vitest';
 import type { PermissionAction } from '../contract';
+import * as accessModeModule from '../lib/accessMode';
 import {
   ACCEPT_ALL_IN_CHAT_TOAST,
   ACCESS_MODE_OPTIONS,
@@ -13,7 +14,6 @@ import {
   accessModeDescription,
   accessModeLabel,
   adoptNewChatAccessMode,
-  autoAcceptedPermissionToast,
   defaultAccessMode,
   effectiveAccessMode,
   isAccessMode,
@@ -270,13 +270,10 @@ describe('auto-approval decision matrix (mode × action)', () => {
     }
   });
 
-  it('uses the existing action-aware auto-accept toast copy and one Accept-all chat toast', () => {
-    expect(autoAcceptedPermissionToast('edit', 'src/main.rs')).toBe(
-      'Auto-accepted edit permission for src/main.rs.',
-    );
-    expect(autoAcceptedPermissionToast('shell', 'cargo test')).toBe(
-      'Auto-accepted shell permission for cargo test.',
-    );
+  it('keeps only the one-time Accept-all-in-chat toast; the per-action auto-accept toast copy is gone (T74)', () => {
     expect(ACCEPT_ALL_IN_CHAT_TOAST).toBe('Allowed once — Accept all is now on for this chat.');
+    // T74: auto-accepted actions are silent. Only the user-chosen modal action
+    // keeps a one-time toast, and no action-aware `Auto-accepted …` copy exists.
+    expect(Object.keys(accessModeModule)).not.toContain('autoAcceptedPermissionToast');
   });
 });
