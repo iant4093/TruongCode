@@ -326,7 +326,12 @@ async fn execute_run(
 
     let turn_done = Arc::new(Notify::new());
     let mut renderer = EventRenderer::new(json);
-    let printer = render_events(&mut receiver, &mut renderer, Arc::clone(&turn_done));
+    let printer = render_events(
+        &mut receiver,
+        &mut renderer,
+        Arc::clone(&turn_done),
+        session.id,
+    );
     let turn = async {
         let result = runner.run_turn(prompt).await;
         turn_done.notify_one();
@@ -362,6 +367,7 @@ async fn render_events(
     receiver: &mut broadcast::Receiver<AgentEvent>,
     renderer: &mut EventRenderer,
     turn_done: Arc<Notify>,
+    parent_session_id: Uuid,
 ) -> io::Result<()> {
     // One pinned `Notified` future for the whole loop: a `notify_one` that
     // races with an event is never lost by dropping a freshly created waiter.
@@ -374,7 +380,14 @@ async fn render_events(
                 match received {
                     Ok(event) => {
                         renderer.handle(&event)?;
-                        if matches!(event, AgentEvent::TurnFinished { .. }) {
+                        // A General/Explore subagent emits its own TurnFinished
+                        // on the shared event bus. Only the parent session's
+                        // finish ends the headless render loop — child finishes
+                        // must not truncate the parent's tool result/final text.
+                        if matches!(
+                            event,
+                            AgentEvent::TurnFinished { session_id, .. } if session_id == parent_session_id
+                        ) {
                             break 'events;
                         }
                     }
