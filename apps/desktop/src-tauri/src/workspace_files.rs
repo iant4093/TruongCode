@@ -26,6 +26,8 @@ use opencode_tui::tui::completions::{list_workspace_files, search_workspace_file
 pub const MAX_QUICK_OPEN_RESULTS: usize = 50;
 /// Maximum bytes returned by the read-only viewer; files are truncated beyond this.
 pub const MAX_READ_BYTES: usize = 512 * 1024;
+/// Maximum files returned by the T32 workspace Files tree listing.
+pub const MAX_TREE_FILES: usize = 2000;
 
 /// One Quick Open result row. `path` is workspace-relative with `/` separators.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +35,18 @@ pub struct WorkspaceFileMatch {
     pub path: String,
     pub name: String,
     pub dir: String,
+}
+
+/// T32 workspace Files tree payload: a bounded, sorted, `.gitignore`-aware file
+/// list (directories are derived from the paths on the frontend).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceTreeListing {
+    /// Sorted workspace-relative files (`/` separators), each with `{path, name, dir}`.
+    pub files: Vec<WorkspaceFileMatch>,
+    /// The effective cap that was applied (1..=2000).
+    pub limit: usize,
+    /// True when the walk/limit was hit, so the tree may omit some files.
+    pub truncated: bool,
 }
 
 /// Read-only file viewer payload. `content` is empty when `binary` is true.
@@ -85,6 +99,34 @@ pub fn search_files(root: &Path, query: &str, limit: Option<usize>) -> Vec<Works
             WorkspaceFileMatch { path, name, dir }
         })
         .collect()
+}
+
+/// Bounded workspace file listing for the T32 Files tree.
+///
+/// Reuses the same `.gitignore`/hidden-aware workspace walk as Quick Open but
+/// asks for the flat search index (which has no directory bucket quota) so a
+/// large folder is not truncated to a handful of entries. `limit` defaults to
+/// [`MAX_TREE_FILES`] and is clamped to `1..=MAX_TREE_FILES`; the result is
+/// sorted by path and reports `truncated` when the cap was reached.
+pub fn list_tree_files(root: &Path, limit: Option<usize>) -> WorkspaceTreeListing {
+    let limit = limit.unwrap_or(MAX_TREE_FILES).clamp(1, MAX_TREE_FILES);
+    let hits = search_workspace_files(root, "", limit);
+    let truncated = hits.len() >= limit;
+    let mut paths: Vec<String> = hits.into_iter().map(|hit| hit.path).collect();
+    paths.sort();
+    paths.dedup();
+    let files = paths
+        .into_iter()
+        .map(|path| {
+            let (dir, name) = split_path(&path);
+            WorkspaceFileMatch { path, name, dir }
+        })
+        .collect();
+    WorkspaceTreeListing {
+        files,
+        limit,
+        truncated,
+    }
 }
 
 fn language_for_extension(extension: &str) -> Option<&'static str> {
@@ -376,6 +418,60 @@ mod tests {
             root_itself.contains("workspace folder itself") || root_itself.contains("folder"),
             "{root_itself}"
         );
+    }
+
+    #[test]
+    fn tree_listing_is_sorted_ignored_aware_and_bounded() {
+        let root = fixture();
+        let listing = list_tree_files(root.path(), None);
+        let paths: Vec<&str> = listing
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert!(paths.contains(&"README.md"), "{paths:?}");
+        assert!(paths.contains(&"src/App.tsx"), "{paths:?}");
+        assert!(paths.contains(&"src/main.tsx"), "{paths:?}");
+        assert!(paths.contains(&"docs/notes.md"), "{paths:?}");
+        assert!(
+            !paths.iter().any(|path| path.contains("ignored")),
+            "{paths:?}"
+        );
+        assert!(!paths.iter().any(|path| path == &".env"), "{paths:?}");
+        assert!(
+            paths.windows(2).all(|pair| pair[0] <= pair[1]),
+            "sorted: {paths:?}"
+        );
+        assert_eq!(listing.limit, MAX_TREE_FILES);
+        assert!(!listing.truncated);
+        let app = listing
+            .files
+            .iter()
+            .find(|file| file.path == "src/App.tsx")
+            .expect("app row");
+        assert_eq!(app.name, "App.tsx");
+        assert_eq!(app.dir, "src");
+
+        // Explicit limit clamps to 1..=MAX_TREE_FILES and reports truncation.
+        let capped = list_tree_files(root.path(), Some(2));
+        assert_eq!(capped.files.len(), 2);
+        assert_eq!(capped.limit, 2);
+        assert!(capped.truncated);
+        let zero = list_tree_files(root.path(), Some(0));
+        assert_eq!(zero.files.len(), 1);
+        assert_eq!(zero.limit, 1);
+        assert!(zero.truncated);
+        let huge = list_tree_files(root.path(), Some(99_999));
+        assert_eq!(huge.limit, MAX_TREE_FILES);
+        assert!(!huge.truncated);
+    }
+
+    #[test]
+    fn tree_listing_handles_a_missing_workspace_without_error() {
+        let missing = tempfile::tempdir().expect("temp");
+        let listing = list_tree_files(&missing.path().join("gone"), None);
+        assert!(listing.files.is_empty());
+        assert!(!listing.truncated);
     }
 
     #[cfg(unix)]

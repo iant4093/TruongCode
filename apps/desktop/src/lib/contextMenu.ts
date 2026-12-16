@@ -469,9 +469,16 @@ export interface ProjectMenuOptions {
   path: string;
   isCurrent: boolean;
   canOpen: boolean;
+  /** Platform wording for the T32 reveal action (`Reveal in Finder`, …). */
+  revealLabel?: string;
 }
 
-/** Home / Settings project row menu: Open project + Copy path (real actions). */
+/**
+ * Home / Settings project row menu: Open project, Copy path and (for the
+ * active workspace only) Reveal in Finder / File Explorer. Revealing another
+ * project's path is never possible: the host only reveals inside the active
+ * workspace, so the item stays visible but disabled for non-current rows.
+ */
 export function projectMenuSections(options: ProjectMenuOptions): MenuSectionSpec[] {
   const path = options.path.trim();
   return [
@@ -489,15 +496,27 @@ export function projectMenuSections(options: ProjectMenuOptions): MenuSectionSpe
         enabled: path.length > 0,
       },
     ]),
+    section('system', [
+      {
+        id: 'project-reveal',
+        label: options.revealLabel ?? 'Reveal in Finder',
+        description: options.isCurrent
+          ? 'Show the workspace folder in the system file manager'
+          : 'Only the current workspace can be revealed',
+        enabled: options.isCurrent && path.length > 0,
+      },
+    ]),
   ];
 }
 
 export interface ProjectSwitcherMenuOptions {
   path: string;
   canOpen: boolean;
+  /** Platform wording for the T32 reveal action (`Reveal in Finder`, …). */
+  revealLabel?: string;
 }
 
-/** Sidebar project-switcher menu: Switch project… (existing project menu) + Copy path. */
+/** Sidebar project-switcher menu: Switch project…, Copy path + Reveal in Finder. */
 export function projectSwitcherMenuSections(
   options: ProjectSwitcherMenuOptions,
 ): MenuSectionSpec[] {
@@ -514,6 +533,14 @@ export function projectSwitcherMenuSections(
         id: 'project-copy-path',
         label: 'Copy path',
         description: 'Copy the current project path',
+        enabled: path.length > 0,
+      },
+    ]),
+    section('system', [
+      {
+        id: 'project-reveal',
+        label: options.revealLabel ?? 'Reveal in Finder',
+        description: 'Show the workspace folder in the system file manager',
         enabled: path.length > 0,
       },
     ]),

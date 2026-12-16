@@ -388,26 +388,58 @@ describe('link menu + open allowlist', () => {
 });
 
 describe('project + generic menus', () => {
-  it('offers Open project and Copy path for project rows', () => {
+  it('offers Open project, Copy path and T32 Reveal for project rows', () => {
     const sections = projectMenuSections({ path: '/work/app', isCurrent: false, canOpen: true });
-    expect(ids(sections)).toEqual(['project-open', 'project-copy-path']);
-    expect(flat(sections).every((entry) => entry.enabled)).toBe(true);
+    expect(ids(sections)).toEqual(['project-open', 'project-copy-path', 'project-reveal']);
     expect(item(sections, 'project-open')?.label).toBe('Open project');
+    expect(item(sections, 'project-copy-path')?.enabled).toBe(true);
+    // Non-current projects are outside the active workspace: reveal disabled.
+    expect(item(sections, 'project-reveal')?.enabled).toBe(false);
+    expect(item(sections, 'project-open')?.enabled).toBe(true);
+    expect(item(sections, 'project-copy-path')?.enabled).toBe(true);
+
     const current = projectMenuSections({ path: '/work/app', isCurrent: true, canOpen: false });
     expect(item(current, 'project-open')?.enabled).toBe(false);
     expect(item(current, 'project-copy-path')?.enabled).toBe(true);
-    const empty = projectMenuSections({ path: '  ', isCurrent: false, canOpen: true });
+    expect(item(current, 'project-reveal')?.enabled).toBe(true);
+    expect(item(current, 'project-reveal')?.label).toBe('Reveal in Finder');
+
+    const windows = projectMenuSections({
+      path: '/work/app',
+      isCurrent: true,
+      canOpen: true,
+      revealLabel: 'Show in File Explorer',
+    });
+    expect(item(windows, 'project-reveal')?.label).toBe('Show in File Explorer');
+
+    const empty = projectMenuSections({ path: '  ', isCurrent: true, canOpen: true });
     expect(item(empty, 'project-open')?.enabled).toBe(false);
     expect(item(empty, 'project-copy-path')?.enabled).toBe(false);
+    expect(item(empty, 'project-reveal')?.enabled).toBe(false);
   });
 
-  it('offers Switch project… and Copy path for the sidebar switcher', () => {
+  it('offers Switch project…, Copy path and T32 Reveal for the sidebar switcher', () => {
     const sections = projectSwitcherMenuSections({ path: '/work/app', canOpen: true });
-    expect(ids(sections)).toEqual(['project-switch', 'project-copy-path']);
+    expect(ids(sections)).toEqual(['project-switch', 'project-copy-path', 'project-reveal']);
     expect(item(sections, 'project-switch')?.label).toBe('Switch project…');
+    expect(item(sections, 'project-reveal')?.enabled).toBe(true);
+    expect(item(sections, 'project-reveal')?.label).toBe('Reveal in Finder');
+
     const locked = projectSwitcherMenuSections({ path: '/work/app', canOpen: false });
     expect(item(locked, 'project-switch')?.enabled).toBe(false);
     expect(item(locked, 'project-copy-path')?.enabled).toBe(true);
+    // Reveal is independent of the runtime lock: it only needs a workspace path.
+    expect(item(locked, 'project-reveal')?.enabled).toBe(true);
+
+    const linux = projectSwitcherMenuSections({
+      path: '/work/app',
+      canOpen: true,
+      revealLabel: 'Reveal in file manager',
+    });
+    expect(item(linux, 'project-reveal')?.label).toBe('Reveal in file manager');
+
+    const empty = projectSwitcherMenuSections({ path: '', canOpen: false });
+    expect(item(empty, 'project-reveal')?.enabled).toBe(false);
   });
 
   it('keeps the generic fallback non-empty with Copy enabled only when text is selected', () => {

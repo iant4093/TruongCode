@@ -1111,6 +1111,53 @@ impl AppRuntime {
         crate::workspace_files::read_file(&runtime.workspace_root, path)
     }
 
+    /// T32 workspace Files tree: bounded (≤2000), sorted, `.gitignore`-aware
+    /// workspace file list; directories are derived from the paths in the UI.
+    pub async fn list_workspace_tree(
+        &self,
+        limit: Option<usize>,
+    ) -> Result<crate::workspace_files::WorkspaceTreeListing, String> {
+        let runtime = self.require_runtime().await?;
+        Ok(crate::workspace_files::list_tree_files(
+            &runtime.workspace_root,
+            limit,
+        ))
+    }
+
+    /// T32 open-in: reveal a workspace-relative file/folder (or the workspace
+    /// root when `path` is omitted) in the system file manager. Path-guarded,
+    /// argv-only and spawned on a blocking worker.
+    pub async fn reveal_in_file_manager(&self, path: Option<&str>) -> Result<(), String> {
+        let runtime = self.require_runtime().await?;
+        let root = runtime.workspace_root.clone();
+        let path = path.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            crate::open_in::reveal_in_file_manager(&root, path.as_deref())
+        })
+        .await
+        .map_err(|error| format!("Could not reveal the file: {error}"))?
+    }
+
+    /// T32 open-in: open a workspace-relative file/folder (or the workspace
+    /// root) in an allowlisted installed editor, or in the system default
+    /// handler when `editor` is omitted/blank. Path-guarded, argv-only and
+    /// spawned on a blocking worker.
+    pub async fn open_in_editor(
+        &self,
+        path: Option<&str>,
+        editor: Option<&str>,
+    ) -> Result<(), String> {
+        let runtime = self.require_runtime().await?;
+        let root = runtime.workspace_root.clone();
+        let path = path.map(str::to_owned);
+        let editor = editor.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            crate::open_in::open_in_editor(&root, path.as_deref(), editor.as_deref())
+        })
+        .await
+        .map_err(|error| format!("Could not open the editor: {error}"))?
+    }
+
     /// Settings overview (T6.3): the global config path, the seven permission
     /// actions' effective **global** settings and the read-only global MCP
     /// server list. Project `opencode.toml` MCP entries are never read here and

@@ -1,0 +1,307 @@
+import { describe, expect, it } from 'vitest';
+import {
+  FILES_EMPTY_LABEL,
+  ancestorDirectories,
+  buildFileTree,
+  compareTreeNames,
+  expandAncestors,
+  handleTreeKey,
+  pickTreeFocus,
+  toggleExpanded,
+  truncatedTreeNotice,
+  visibleTreeRows,
+  type FileTreeRow,
+} from '../lib/fileTree';
+
+const PATHS = [
+  'README.md',
+  'docs/notes.md',
+  'src/App.tsx',
+  'src/components/Button.tsx',
+  'src/components/ui/Icon.tsx',
+  'src/main.tsx',
+  'Zebra.txt',
+];
+
+function expanded(paths: string[]): ReadonlySet<string> {
+  return new Set(paths);
+}
+
+describe('buildFileTree', () => {
+  it('builds a nested tree with directories sorted before files at every level', () => {
+    const tree = buildFileTree(PATHS);
+    expect(tree.map((node) => `${node.kind}:${node.name}`)).toEqual([
+      'directory:docs',
+      'directory:src',
+      'file:README.md',
+      'file:Zebra.txt',
+    ]);
+    const src = tree.find((node) => node.name === 'src')!;
+    expect(src.children.map((node) => node.name)).toEqual([
+      'components',
+      'App.tsx',
+      'main.tsx',
+    ]);
+    const components = src.children.find((node) => node.name === 'components')!;
+    expect(components.children.map((node) => node.name)).toEqual(['ui', 'Button.tsx']);
+    const ui = components.children.find((node) => node.name === 'ui')!;
+    expect(ui.children).toHaveLength(1);
+    expect(ui.children[0]).toMatchObject({
+      kind: 'file',
+      name: 'Icon.tsx',
+      path: 'src/components/ui/Icon.tsx',
+    });
+    expect(ui.path).toBe('src/components/ui');
+    expect(ui.children[0]!.children).toEqual([]);
+  });
+
+  it('sorts case-insensitively with a deterministic tie-break and keeps directories first', () => {
+    const tree = buildFileTree(['b.txt', 'A.txt', 'a.txt', 'z/inner.ts', 'Bdir/file.ts', 'adir/file.ts']);
+    expect(tree.map((node) => `${node.kind}:${node.name}`)).toEqual([
+      'directory:adir',
+      'directory:Bdir',
+      'directory:z',
+      'file:A.txt',
+      'file:a.txt',
+      'file:b.txt',
+    ]);
+    expect(compareTreeNames('A', 'a')).toBe(-1);
+    expect(compareTreeNames('a', 'A')).toBe(1);
+    expect(compareTreeNames('same', 'same')).toBe(0);
+  });
+
+  it('deduplicates repeated paths and ignores empty, absolute, backslash and traversal rows', () => {
+    const tree = buildFileTree([
+      'src/App.tsx',
+      'src/App.tsx',
+      '',
+      '/etc/passwd',
+      '\\windows\\system32',
+      '../outside.txt',
+      'src/../../escape.txt',
+      './src/main.tsx',
+      'src//App.tsx',
+    ]);
+    const rows = visibleTreeRows(tree, expanded(['src']));
+    expect(rows.map((row) => row.path)).toEqual(['src', 'src/App.tsx', 'src/main.tsx']);
+  });
+
+  it('upgrades a path that is both a file and a directory prefix to a directory', () => {
+    const tree = buildFileTree(['thing', 'thing/child.ts']);
+    expect(tree).toHaveLength(1);
+    expect(tree[0]!.kind).toBe('directory');
+    const rows = visibleTreeRows(tree, expanded(['thing']));
+    expect(rows.map((row) => `${row.kind}:${row.path}`)).toEqual([
+      'directory:thing',
+      'file:thing/child.ts',
+    ]);
+  });
+
+  it('handles an empty list', () => {
+    expect(buildFileTree([])).toEqual([]);
+  });
+});
+
+describe('visibleTreeRows', () => {
+  it('hides collapsed subtrees and shows expanded children recursively with depth/parent metadata', () => {
+    const tree = buildFileTree(PATHS);
+    expect(visibleTreeRows(tree, new Set())).toEqual([
+      {
+        path: 'docs',
+        name: 'docs',
+        kind: 'directory',
+        depth: 0,
+        expanded: false,
+        hasChildren: true,
+        parentPath: null,
+      },
+      {
+        path: 'src',
+        name: 'src',
+        kind: 'directory',
+        depth: 0,
+        expanded: false,
+        hasChildren: true,
+        parentPath: null,
+      },
+      {
+        path: 'README.md',
+        name: 'README.md',
+        kind: 'file',
+        depth: 0,
+        expanded: false,
+        hasChildren: false,
+        parentPath: null,
+      },
+      {
+        path: 'Zebra.txt',
+        name: 'Zebra.txt',
+        kind: 'file',
+        depth: 0,
+        expanded: false,
+        hasChildren: false,
+        parentPath: null,
+      },
+    ]);
+
+    const srcRows = visibleTreeRows(tree, expanded(['src'])).filter((row) => row.path.startsWith('src'));
+    expect(srcRows.map((row) => `${row.depth}:${row.path}:${row.expanded}`)).toEqual([
+      '0:src:true',
+      '1:src/components:false',
+      '1:src/App.tsx:false',
+      '1:src/main.tsx:false',
+    ]);
+    expect(srcRows[1]!.parentPath).toBe('src');
+    expect(srcRows[2]!.parentPath).toBe('src');
+    expect(srcRows[2]!.hasChildren).toBe(false);
+
+    const deep = visibleTreeRows(tree, expanded(['src', 'src/components', 'src/components/ui']));
+    expect(deep.map((row) => `${row.depth}:${row.path}`)).toEqual([
+      '0:docs',
+      '0:src',
+      '1:src/components',
+      '2:src/components/ui',
+      '3:src/components/ui/Icon.tsx',
+      '2:src/components/Button.tsx',
+      '1:src/App.tsx',
+      '1:src/main.tsx',
+      '0:README.md',
+      '0:Zebra.txt',
+    ]);
+  });
+
+  it('ignores expanded paths that are not directories in the tree', () => {
+    const tree = buildFileTree(['src/App.tsx']);
+    const rows = visibleTreeRows(tree, expanded(['src', 'src/App.tsx', 'ghost']));
+    expect(rows.map((row) => row.path)).toEqual(['src', 'src/App.tsx']);
+  });
+});
+
+describe('expand/collapse helpers', () => {
+  it('toggles directories without mutating the input set', () => {
+    const base = expanded(['src']);
+    const opened = toggleExpanded(base, 'docs');
+    expect([...opened].sort()).toEqual(['docs', 'src']);
+    expect([...base]).toEqual(['src']);
+    const closed = toggleExpanded(opened, 'src');
+    expect([...closed].sort()).toEqual(['docs']);
+  });
+
+  it('computes ancestor directories and expands only the missing ones', () => {
+    expect(ancestorDirectories('src/components/ui/Icon.tsx')).toEqual([
+      'src',
+      'src/components',
+      'src/components/ui',
+    ]);
+    expect(ancestorDirectories('README.md')).toEqual([]);
+    const base = expanded(['src']);
+    const next = expandAncestors(base, 'src/components/ui/Icon.tsx');
+    expect([...next].sort()).toEqual(['src', 'src/components', 'src/components/ui']);
+    // Already fully expanded → the same set instance (stable state).
+    expect(expandAncestors(next, 'src/components/ui/Icon.tsx')).toBe(next);
+    expect(expandAncestors(base, 'README.md')).toBe(base);
+  });
+});
+
+describe('pickTreeFocus', () => {
+  const tree = buildFileTree(['src/App.tsx', 'src/main.tsx', 'README.md']);
+  const rows = visibleTreeRows(tree, expanded(['src']));
+
+  it('prefers the active row, then the open viewer file, then the first row', () => {
+    expect(pickTreeFocus(rows, ['src/main.tsx', 'src/App.tsx'])).toBe('src/main.tsx');
+    expect(pickTreeFocus(rows, ['src/components/x.tsx', 'src/App.tsx'])).toBe('src/App.tsx');
+    expect(pickTreeFocus(rows, [null, 'ghost'])).toBe('src');
+    expect(pickTreeFocus([], ['src'])).toBeNull();
+  });
+});
+
+describe('handleTreeKey', () => {
+  const tree = buildFileTree(['README.md', 'src/App.tsx', 'src/main.tsx', 'src/components/ui/Icon.tsx']);
+  const collapsed = visibleTreeRows(tree, new Set());
+  const srcOpen = visibleTreeRows(tree, expanded(['src']));
+  const deepOpen = visibleTreeRows(tree, expanded(['src', 'src/components', 'src/components/ui']));
+
+  it('moves with ArrowUp/ArrowDown and clamps at both ends without wrapping', () => {
+    expect(handleTreeKey(collapsed, 'src', 'ArrowDown', new Set())).toEqual({ focusPath: 'README.md' });
+    expect(handleTreeKey(collapsed, 'src', 'ArrowUp', new Set())).toEqual({ focusPath: 'src' });
+    expect(handleTreeKey(collapsed, collapsed[collapsed.length - 1]!.path, 'ArrowDown', new Set())).toEqual({
+      focusPath: collapsed[collapsed.length - 1]!.path,
+    });
+    expect(handleTreeKey(collapsed, null, 'ArrowDown', new Set())).toEqual({ focusPath: 'src' });
+    expect(handleTreeKey(collapsed, null, 'ArrowUp', new Set())).toEqual({ focusPath: 'src' });
+    expect(handleTreeKey(collapsed, 'src', 'Home', new Set())).toEqual({ focusPath: 'src' });
+    expect(handleTreeKey(collapsed, 'src', 'End', new Set())).toEqual({
+      focusPath: collapsed[collapsed.length - 1]!.path,
+    });
+    expect(handleTreeKey([], null, 'ArrowDown', new Set())).toBeNull();
+  });
+
+  it('expands a collapsed directory with ArrowRight and enters an expanded one', () => {
+    expect(handleTreeKey(collapsed, 'src', 'ArrowRight', new Set())).toEqual({
+      togglePath: 'src',
+      focusPath: 'src',
+    });
+    // src is expanded: its first child is the components directory.
+    expect(handleTreeKey(srcOpen, 'src', 'ArrowRight', expanded(['src']))).toEqual({
+      focusPath: 'src/components',
+    });
+    // A file has no children; right does nothing.
+    expect(handleTreeKey(srcOpen, 'src/App.tsx', 'ArrowRight', expanded(['src']))).toBeNull();
+    // A fully expanded directory with a visible first child enters it.
+    expect(
+      handleTreeKey(deepOpen, 'src', 'ArrowRight', expanded(['src', 'src/components', 'src/components/ui'])),
+    ).toEqual({ focusPath: 'src/components' });
+  });
+
+  it('collapses an expanded directory with ArrowLeft and otherwise moves to the parent', () => {
+    expect(handleTreeKey(srcOpen, 'src', 'ArrowLeft', expanded(['src']))).toEqual({
+      togglePath: 'src',
+      focusPath: 'src',
+    });
+    expect(handleTreeKey(srcOpen, 'src/App.tsx', 'ArrowLeft', expanded(['src']))).toEqual({
+      focusPath: 'src',
+    });
+    // Collapsed top-level directory: nothing above it.
+    expect(handleTreeKey(collapsed, 'src', 'ArrowLeft', new Set())).toBeNull();
+    // Nested child whose parent is collapsed (should not normally be visible,
+    // but the helper still resolves to the parent row when it is present).
+    expect(
+      handleTreeKey(deepOpen, 'src/components/ui/Icon.tsx', 'ArrowLeft', expanded(['src', 'src/components', 'src/components/ui'])),
+    ).toEqual({ focusPath: 'src/components/ui' });
+  });
+
+  it('toggles directories and opens files with Enter/Space', () => {
+    expect(handleTreeKey(collapsed, 'src', 'Enter', new Set())).toEqual({
+      togglePath: 'src',
+      focusPath: 'src',
+    });
+    expect(handleTreeKey(srcOpen, 'src/App.tsx', 'Enter', expanded(['src']))).toEqual({
+      openPath: 'src/App.tsx',
+    });
+    expect(handleTreeKey(collapsed, 'src', ' ', new Set())).toEqual({
+      togglePath: 'src',
+      focusPath: 'src',
+    });
+    expect(handleTreeKey(srcOpen, 'src/main.tsx', ' ', expanded(['src']))).toEqual({
+      openPath: 'src/main.tsx',
+    });
+    expect(handleTreeKey(collapsed, 'src', 'Escape', new Set())).toBeNull();
+    expect(handleTreeKey(collapsed, 'src', 'a', new Set())).toBeNull();
+  });
+
+  it('starts from the first row when the current path is no longer visible', () => {
+    const rows: FileTreeRow[] = visibleTreeRows(tree, new Set());
+    expect(handleTreeKey(rows, 'missing', 'ArrowDown', new Set())).toEqual({
+      focusPath: 'src',
+    });
+    expect(handleTreeKey(rows, 'missing', 'Enter', new Set())).toBeNull();
+  });
+});
+
+describe('copy helpers', () => {
+  it('formats the truncation notice and empty label', () => {
+    expect(truncatedTreeNotice(2000)).toBe('Showing the first 2,000 files — the list is capped.');
+    expect(truncatedTreeNotice(50)).toContain('50 files');
+    expect(FILES_EMPTY_LABEL).toBe('No files in this workspace.');
+  });
+});

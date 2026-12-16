@@ -1,0 +1,424 @@
+// T32 workspace Files tree: a compact left drawer inside the workbench backed
+// by the bounded, `.gitignore`-aware `list_workspace_tree` host listing.
+// Expand/collapse directories, open files in the T17 read-only viewer, refresh,
+// active-file highlight, roving-focus keyboard navigation (↑/↓/←/→/Home/End/
+// Enter/Space), inline loading/error/empty/truncated states, right-click
+// Open / Open in editor / Reveal, and narrow-viewport overlay behavior (CSS).
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  KeyboardEvent as ReactKeyboardEvent,
+  MouseEvent as ReactMouseEvent,
+} from 'react';
+import {
+  ChevronRight,
+  FileText,
+  Folder,
+  FolderOpen,
+  FolderTree,
+  Loader2,
+  RefreshCw,
+  X,
+} from 'lucide-react';
+import type { OpenInEditor } from '../contract';
+import { listWorkspaceTree } from '../contract';
+import { describeError } from '../lib/format';
+import {
+  FILES_EMPTY_LABEL,
+  buildFileTree,
+  expandAncestors,
+  handleTreeKey,
+  pickTreeFocus,
+  toggleExpanded,
+  truncatedTreeNotice,
+  visibleTreeRows,
+  type FileTreeRow,
+} from '../lib/fileTree';
+import {
+  defaultOpenInEditor,
+  editorIdFromMenuId,
+  editorMenuId,
+  openInMenuSections,
+  quickOpenMenuSections,
+} from '../lib/openIn';
+import {
+  showContextMenu,
+  toContextSections,
+  type ContextMenuIcon,
+} from './ContextMenu';
+
+const TREE_ICONS: Record<string, ContextMenuIcon> = {
+  'file-open': FileText,
+  'file-open-editor': FolderOpen,
+  'file-reveal': FolderOpen,
+  reveal: FolderOpen,
+};
+
+function isTreeKey(key: string): boolean {
+  return (
+    key === 'ArrowDown' ||
+    key === 'ArrowUp' ||
+    key === 'ArrowLeft' ||
+    key === 'ArrowRight' ||
+    key === 'Home' ||
+    key === 'End' ||
+    key === 'Enter' ||
+    key === ' '
+  );
+}
+
+export function FilesPanel({
+  open,
+  workspacePath,
+  activePath,
+  editors,
+  revealLabel,
+  onClose,
+  onOpenFile,
+  onOpenInEditor,
+  onReveal,
+}: {
+  open: boolean;
+  workspacePath: string;
+  /** Workspace-relative path currently shown in the file viewer (if any). */
+  activePath: string | null;
+  editors: readonly OpenInEditor[];
+  revealLabel: string;
+  onClose: () => void;
+  onOpenFile: (path: string) => void;
+  onOpenInEditor: (path: string | null, editorId: string | null) => void;
+  onReveal: (path: string | null) => void;
+}) {
+  const [files, setFiles] = useState<string[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [truncated, setTruncated] = useState(false);
+  const [limit, setLimit] = useState(0);
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set<string>());
+  const [activeTreePath, setActiveTreePath] = useState<string | null>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
+
+  const requestRef = useRef(0);
+  // Mirror of the active row kept in a ref so a keydown that lands in the same
+  // task as a focus change (Tab/click → arrow) always reads the current row.
+  const activeTreePathRef = useRef<string | null>(null);
+  const rowRefs = useRef(new Map<string, HTMLDivElement>());
+  const shouldFocusRef = useRef(false);
+  const wasOpenRef = useRef(false);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+
+  const tree = useMemo(() => buildFileTree(files), [files]);
+  const rows = useMemo(() => visibleTreeRows(tree, expanded), [tree, expanded]);
+
+  const selectTreePath = useCallback((path: string | null) => {
+    activeTreePathRef.current = path;
+    setActiveTreePath(path);
+  }, []);
+
+  // A different workspace starts from a clean tree (collapsed, no stale rows).
+  useEffect(() => {
+    setFiles([]);
+    setExpanded(new Set<string>());
+    selectTreePath(null);
+    setTruncated(false);
+    setError(null);
+  }, [workspacePath, selectTreePath]);
+
+  // Load/refresh whenever the panel opens (and on the refresh button). The
+  // current rows stay visible while refreshing; stale responses are ignored.
+  useEffect(() => {
+    if (!open) return;
+    const id = ++requestRef.current;
+    setLoading(true);
+    setError(null);
+    void listWorkspaceTree()
+      .then((listing) => {
+        if (id !== requestRef.current) return;
+        setFiles(listing.files.map((file) => file.path));
+        setLimit(listing.limit);
+        setTruncated(listing.truncated);
+        setLoading(false);
+      })
+      .catch((reason: unknown) => {
+        if (id !== requestRef.current) return;
+        setFiles([]);
+        setTruncated(false);
+        setLoading(false);
+        setError(describeError(reason));
+      });
+    return () => {
+      if (requestRef.current === id) requestRef.current += 1;
+    };
+  }, [open, refreshTick, workspacePath]);
+
+  // Opening the panel moves focus into the tree (active file → first row).
+  useEffect(() => {
+    if (open && !wasOpenRef.current) shouldFocusRef.current = true;
+    if (!open) wasOpenRef.current = false;
+    else wasOpenRef.current = true;
+  }, [open]);
+
+  // Keep ancestors of the file open in the viewer expanded so its row shows.
+  useEffect(() => {
+    if (!open || !activePath) return;
+    setExpanded((previous) => expandAncestors(previous, activePath));
+  }, [open, activePath]);
+
+  // Active row follows: current row → open viewer file → first row. Focus is
+  // only moved for an explicit open or keyboard navigation, never on a refresh
+  // while the user is typing elsewhere.
+  useEffect(() => {
+    if (!open || loading || error !== null) return;
+    const preferred = pickTreeFocus(rows, [activeTreePath, activePath]);
+    if (preferred === null) return;
+    if (preferred !== activeTreePathRef.current) {
+      selectTreePath(preferred);
+      return;
+    }
+    if (shouldFocusRef.current) {
+      shouldFocusRef.current = false;
+      rowRefs.current.get(preferred)?.focus();
+    }
+  }, [open, loading, error, rows, activeTreePath, activePath, selectTreePath]);
+
+  const toggleDir = useCallback((path: string) => {
+    setExpanded((previous) => toggleExpanded(previous, path));
+    selectTreePath(path);
+  }, [selectTreePath]);
+
+  function activateRow(row: FileTreeRow) {
+    selectTreePath(row.path);
+    if (row.kind === 'directory') toggleDir(row.path);
+    else onOpenFile(row.path);
+  }
+
+  function focusRow(path: string) {
+    selectTreePath(path);
+    rowRefs.current.get(path)?.focus();
+  }
+
+  function handleTreeKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeRef.current();
+      return;
+    }
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (!isTreeKey(event.key)) return;
+    const result = handleTreeKey(rows, activeTreePathRef.current, event.key, expanded);
+    if (result === null) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (result.togglePath !== undefined) {
+      setExpanded((previous) => toggleExpanded(previous, result.togglePath!));
+    }
+    if (result.openPath !== undefined) {
+      onOpenFile(result.openPath);
+      return;
+    }
+    if (result.focusPath !== undefined) focusRow(result.focusPath);
+  }
+
+  function openRowMenu(event: ReactMouseEvent<HTMLDivElement>, row: FileTreeRow) {
+    event.preventDefault();
+    event.stopPropagation();
+    selectTreePath(row.path);
+    const anchor = event.currentTarget;
+    const at = { x: event.clientX, y: event.clientY };
+    const defaultEditorId = defaultOpenInEditor(editors);
+    const isFile = row.kind === 'file';
+    const specs = isFile
+      ? quickOpenMenuSections({ editors, revealLabel })
+      : openInMenuSections({ editors, defaultEditorId, revealLabel });
+    const handlers: Record<string, { onSelect: () => void; restoreFocusOnSelect?: boolean }> = {
+      'file-open': {
+        onSelect: () => onOpenFile(row.path),
+      },
+      'file-open-editor': {
+        restoreFocusOnSelect: true,
+        onSelect: () => onOpenInEditor(row.path, null),
+      },
+      'file-reveal': {
+        restoreFocusOnSelect: true,
+        onSelect: () => onReveal(row.path),
+      },
+      reveal: {
+        restoreFocusOnSelect: true,
+        onSelect: () => onReveal(row.path),
+      },
+    };
+    for (const editor of editors) {
+      if (!editor.available) continue;
+      handlers[editorMenuId(editor.id)] = {
+        restoreFocusOnSelect: true,
+        onSelect: () => onOpenInEditor(row.path, editorIdFromMenuId(editorMenuId(editor.id))),
+      };
+    }
+    showContextMenu({
+      x: at.x,
+      y: at.y,
+      label: `File actions for ${row.name}`,
+      menuId: 'files-tree-context-menu',
+      testId: 'context-menu-files-tree',
+      width: 236,
+      estimatedHeight: isFile ? 160 : 220,
+      anchor,
+      header: { title: row.name, meta: isFile ? 'File' : 'Folder' },
+      sections: toContextSections(specs, TREE_ICONS, handlers),
+    });
+  }
+
+  const refresh = () => setRefreshTick((tick) => tick + 1);
+
+  return (
+    <aside
+      className="files-slot"
+      inert={!open}
+      aria-hidden={!open}
+      data-files-panel={open ? 'open' : 'closed'}
+      data-files-workspace={workspacePath}
+    >
+      <div
+        className="files-drawer"
+        role="region"
+        aria-label="Workspace files"
+        onKeyDown={(event) => {
+          // The tree handles its own Escape (and stops propagation); this
+          // covers focus on the Refresh/Close header buttons too.
+          if (event.key !== 'Escape') return;
+          event.preventDefault();
+          event.stopPropagation();
+          closeRef.current();
+        }}
+      >
+        <header className="files-head">
+          <div className="files-title-row">
+            <FolderTree size={15} strokeWidth={1.7} aria-hidden="true" />
+            <span className="files-title">Files</span>
+          </div>
+          <div className="files-head-actions">
+            <button
+              type="button"
+              className="icon-button files-action"
+              aria-label="Refresh files"
+              title="Refresh files"
+              onClick={refresh}
+            >
+              <RefreshCw
+                size={14}
+                strokeWidth={1.7}
+                aria-hidden="true"
+                className={loading ? 'spin' : undefined}
+              />
+            </button>
+            <button
+              type="button"
+              className="icon-button files-action"
+              aria-label="Close files"
+              title="Close files (Esc)"
+              onClick={() => closeRef.current()}
+            >
+              <X size={15} strokeWidth={1.7} aria-hidden="true" />
+            </button>
+          </div>
+        </header>
+        <div className="files-body">
+          {error !== null ? (
+            <div className="files-state is-error" role="alert">
+              <p className="files-state-title">Could not load files</p>
+              <p className="files-state-detail">{error}</p>
+              <button type="button" className="button files-retry" onClick={refresh}>
+                <RefreshCw size={13} aria-hidden="true" /> Retry
+              </button>
+            </div>
+          ) : loading && rows.length === 0 ? (
+            <div className="files-state" role="status">
+              <Loader2 size={16} className="spin" aria-hidden="true" />
+              <p className="files-state-title">Loading files…</p>
+            </div>
+          ) : tree.length === 0 ? (
+            <div className="files-state files-empty" role="status">
+              <Folder size={18} strokeWidth={1.6} aria-hidden="true" />
+              <p className="files-state-title">{FILES_EMPTY_LABEL}</p>
+            </div>
+          ) : (
+            <>
+              {truncated && (
+                <div className="files-notice" role="status" data-files-truncated="true">
+                  {truncatedTreeNotice(limit)}
+                </div>
+              )}
+              <div
+                className="files-tree"
+                role="tree"
+                aria-label="Workspace files"
+                aria-busy={loading}
+                onKeyDown={handleTreeKeyDown}
+                data-files-tree
+              >
+                {rows.map((row) => {
+                  const isDirectory = row.kind === 'directory';
+                  const isOpen = row.path === activePath;
+                  const isActive = row.path === activeTreePath;
+                  return (
+                    <div
+                      key={row.path}
+                      ref={(node) => {
+                        if (node) rowRefs.current.set(row.path, node);
+                        else rowRefs.current.delete(row.path);
+                      }}
+                      role="treeitem"
+                      aria-level={row.depth + 1}
+                      aria-expanded={isDirectory ? row.expanded : undefined}
+                      aria-selected={isOpen ? true : undefined}
+                      aria-label={row.path}
+                      tabIndex={isActive ? 0 : -1}
+                      className={`files-row${isDirectory ? ' is-dir' : ' is-file'}${
+                        isActive ? ' is-active' : ''
+                      }${isOpen ? ' is-open' : ''}`}
+                      style={{ paddingLeft: `${8 + row.depth * 13}px` }}
+                      data-tree-path={row.path}
+                      data-tree-kind={row.kind}
+                      data-tree-expanded={
+                        isDirectory ? (row.expanded ? 'true' : 'false') : undefined
+                      }
+                      onFocus={() => {
+                        activeTreePathRef.current = row.path;
+                        setActiveTreePath(row.path);
+                      }}
+                      onClick={() => activateRow(row)}
+                      onContextMenu={(event) => openRowMenu(event, row)}
+                    >
+                      <span className="files-row-chevron" aria-hidden="true">
+                        {isDirectory && (
+                          <ChevronRight
+                            size={13}
+                            strokeWidth={1.8}
+                            className={row.expanded ? 'is-open' : undefined}
+                          />
+                        )}
+                      </span>
+                      <span className="files-row-icon" aria-hidden="true">
+                        {isDirectory ? (
+                          row.expanded ? (
+                            <FolderOpen size={14} strokeWidth={1.6} />
+                          ) : (
+                            <Folder size={14} strokeWidth={1.6} />
+                          )
+                        ) : (
+                          <FileText size={13} strokeWidth={1.6} />
+                        )}
+                      </span>
+                      <span className="files-row-name">{row.name}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </aside>
+  );
+}

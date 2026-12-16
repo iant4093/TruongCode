@@ -1268,6 +1268,61 @@ export function readWorkspaceFile(path: string): Promise<WorkspaceFileContent> {
 }
 
 // ---------------------------------------------------------------------------
+// T32 — Open-in + workspace Files tree
+// ---------------------------------------------------------------------------
+
+/** Bounded workspace file listing for the Files tree (`list_workspace_tree`). */
+export interface WorkspaceTreeListing {
+  /** Sorted workspace-relative files (`/` separators). */
+  files: WorkspaceFileMatch[];
+  /** Effective cap that was applied (1..=2000). */
+  limit: number;
+  /** True when the cap/walk was hit, so the tree may omit files. */
+  truncated: boolean;
+}
+
+/** One editor the host can open workspace files/folders in. */
+export interface OpenInEditor {
+  /** Allowlisted id: `system`, `vscode`, `cursor`, `zed`, `sublime`. */
+  id: string;
+  /** Human label (`System default`, `VS Code`, `Cursor`, …). */
+  label: string;
+  /** True when this editor can be launched on the current machine. */
+  available: boolean;
+}
+
+/** Files tree: bounded (≤2000), sorted, `.gitignore`-aware workspace listing. */
+export function listWorkspaceTree(limit = 2000): Promise<WorkspaceTreeListing> {
+  return invoke<WorkspaceTreeListing>('list_workspace_tree', { limit });
+}
+
+/** Installed open-in editors (system default first, then VS Code/Cursor/Zed/Sublime). */
+export function listOpenInEditors(): Promise<OpenInEditor[]> {
+  return invoke<OpenInEditor[]>('open_in_editors');
+}
+
+/**
+ * Reveal a workspace-relative file/folder (or the workspace root when `path`
+ * is null) in Finder / File Explorer / the Linux file manager. Path-guarded
+ * and argv-only in Rust; never accepts an absolute path from here.
+ */
+export function revealInFileManager(path: string | null = null): Promise<void> {
+  return invoke<void>('reveal_in_file_manager', { path });
+}
+
+/**
+ * Open a workspace-relative file/folder (or the workspace root) in an
+ * allowlisted editor, or the system default handler when `editor` is null.
+ * The host re-validates the path and editor id; argv only.
+ */
+export function openInEditor(
+  path: string | null = null,
+  editor: string | null = null,
+): Promise<void> {
+  return invoke<void>('open_in_editor', { path, editor });
+}
+
+// ---------------------------------------------------------------------------
 // T28 — real terminal panel (PTY + xterm)
 // ---------------------------------------------------------------------------
 

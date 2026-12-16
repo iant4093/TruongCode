@@ -18,6 +18,7 @@ export type PaletteCommandId =
   | 'search-sessions'
   | 'find-in-session'
   | 'open-file'
+  | 'toggle-files'
   | 'previous-session'
   | 'next-session'
   | 'open-project'
@@ -112,6 +113,13 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       description: 'Quick open a file',
       keywords: ['quick', 'open', 'file', 'workspace', 'view', 'preview', 'browse'],
       shortcut: hints.quickOpen,
+    },
+    {
+      id: 'toggle-files',
+      label: 'Toggle file tree',
+      description: 'Show or hide workspace files',
+      keywords: ['files', 'file tree', 'explorer', 'workspace', 'panel', 'drawer', 'sidebar', 'browse', '⌘\\', 'ctrl+\\'],
+      shortcut: hints.files,
     },
     {
       id: 'previous-session',

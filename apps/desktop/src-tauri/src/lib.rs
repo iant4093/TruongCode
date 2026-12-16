@@ -31,6 +31,7 @@ pub mod commands;
 pub mod dto;
 pub mod export_file;
 pub mod mcp_import;
+pub mod open_in;
 pub mod remote;
 pub mod session_search;
 pub mod settings;
@@ -50,9 +51,10 @@ pub use commands::{
     add_permission_rule, apply_opencode_mcp_import, bootstrap, cancel_turn, compact_now,
     complete_setup, delete_mcp_server, delete_session, export_session_json, fork_session,
     get_composer_menu, get_home_overview, get_settings_overview, get_setup_info, list_models,
-    list_projects, list_sessions, load_session, new_session, open_session_anywhere, open_workspace,
-    preview_opencode_mcp_import, read_clipboard_text, read_workspace_file, remove_permission_rule,
-    rename_session, reply_permission, search_sessions, search_workspace_files, send_prompt,
+    list_projects, list_sessions, list_workspace_tree, load_session, new_session, open_in_editor,
+    open_in_editors, open_session_anywhere, open_workspace, preview_opencode_mcp_import,
+    read_clipboard_text, read_workspace_file, remove_permission_rule, rename_session,
+    reply_permission, reveal_in_file_manager, search_sessions, search_workspace_files, send_prompt,
     set_mcp_server_enabled, set_model, set_permission, set_reasoning_effort, set_title_model,
     switch_mode, undo_snapshot, upsert_mcp_server, workspace_relative_path, write_session_export,
 };
@@ -62,6 +64,7 @@ pub use dto::{
     PermissionPatternDto, PermissionSettingDto, ProjectDto, ReasoningVariantDto, SendPromptResult,
     SessionDetail, SessionDto, SessionExport, SettingsOverview, UndoResult, WorkspaceSnapshot,
 };
+pub use open_in::OpenInEditor;
 pub use remote::{
     build_router, remote_regenerate_pin, remote_start, remote_status, remote_stop,
     remote_tailscale_disable, remote_tailscale_enable, remote_tailscale_refresh, RemoteAuth,
@@ -80,7 +83,7 @@ pub use terminal::{
 pub use updater::{
     check_update_feed, install_native_update, UpdateFeedStatus, UPDATE_PROGRESS_EVENT,
 };
-pub use workspace_files::{WorkspaceFileContent, WorkspaceFileMatch};
+pub use workspace_files::{WorkspaceFileContent, WorkspaceFileMatch, WorkspaceTreeListing};
 
 use std::sync::Arc;
 
@@ -227,6 +230,10 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             search_sessions,
             search_workspace_files,
             read_workspace_file,
+            list_workspace_tree,
+            open_in_editors,
+            open_in_editor,
+            reveal_in_file_manager,
             read_clipboard_text,
             remote_status,
             remote_start,
