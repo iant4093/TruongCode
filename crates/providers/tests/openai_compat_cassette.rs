@@ -17,7 +17,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use opencode_core::message::{Message, MessagePart, Role, TokenUsage};
+use opencode_core::message::{Message, MessagePart, Role, TokenUsage, ToolResultImage};
 use opencode_core::provider::{
     CompletionRequest, PromptCacheBreakpoint, Provider, ProviderError, ReasoningEffort, StreamChunk,
 };
@@ -1397,4 +1397,80 @@ async fn start_hold_open_server() -> (String, oneshot::Receiver<()>) {
         }
     });
     (format!("http://{address}"), disconnected_rx)
+}
+
+// =============================================================================
+// T75 — tool-result images over loopback
+// =============================================================================
+
+#[tokio::test]
+async fn loopback_request_carries_tool_result_image_as_tool_text_plus_user_image_message() {
+    let server = MockServer::from_cassette("basic_text.jsonl").await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let mut request = base_request();
+    request.messages = vec![
+        Message::text(Uuid::from_u128(1), Role::User, "screenshot the page", 1_000),
+        Message {
+            id: Uuid::from_u128(2),
+            session_id: Uuid::nil(),
+            role: Role::Assistant,
+            parts: vec![MessagePart::tool_call(
+                "call_shot",
+                "browser_screenshot",
+                json!({}),
+            )],
+            created_at: 1_001,
+        },
+        Message {
+            id: Uuid::from_u128(3),
+            session_id: Uuid::nil(),
+            role: Role::Tool,
+            parts: vec![MessagePart::tool_result_with_images(
+                "call_shot",
+                "browser_screenshot",
+                "Screenshot of Fixture (http://127.0.0.1:4180/fixture.html) — 800×600, attached as tool-result image.",
+                false,
+                false,
+                vec![ToolResultImage {
+                    media_type: "image/png".to_owned(),
+                    data: png.to_owned(),
+                    name: Some("browser-screenshot.png".to_owned()),
+                }],
+            )],
+            created_at: 1_002,
+        },
+    ];
+
+    let items = collect_chunks(&provider, request).await;
+    let chunks = ok_chunks(&items);
+    assert!(
+        chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::Done { .. })),
+        "stream completes: {chunks:?}"
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let messages = requests[0].body["messages"]
+        .as_array()
+        .expect("messages array");
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|message| message["role"].as_str().expect("role"))
+        .collect();
+    assert_eq!(roles, vec!["system", "user", "assistant", "tool", "user"]);
+    assert_eq!(
+        messages[3]["content"],
+        "Screenshot of Fixture (http://127.0.0.1:4180/fixture.html) — 800×600, attached as tool-result image.\n[image attached: browser-screenshot.png]"
+    );
+    assert_eq!(messages[3]["tool_call_id"], "call_shot");
+    let synthetic = messages[4]["content"]
+        .as_array()
+        .expect("user content parts");
+    assert_eq!(synthetic.len(), 2);
+    assert_eq!(
+        synthetic[1]["image_url"]["url"],
+        format!("data:image/png;base64,{png}")
+    );
 }

@@ -238,6 +238,7 @@ impl Tool for EditTool {
                 "replacements": replacements,
             }),
             truncated: false,
+            images: Vec::new(),
         })
     }
 }

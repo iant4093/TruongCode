@@ -342,6 +342,7 @@ fn tool_output(raw: &[u8], exit_code: u32) -> ToolOutput {
         diff: None,
         metadata: json!({ "exit_code": exit_code }),
         truncated: output_was_truncated(raw),
+        images: Vec::new(),
     }
 }
 

@@ -18,6 +18,7 @@ function tool(overrides: Partial<ToolStepView> = {}): ToolStepView {
     output: 'ok',
     isError: false,
     truncated: false,
+    images: [],
     diff: null,
     durationMs: 12,
     startedAt: 0,

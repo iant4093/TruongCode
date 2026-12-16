@@ -25,6 +25,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 use opencode_core::event::TurnStopReason;
+use opencode_core::image::image_label;
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::{PermissionAction, PermissionDecision, PermissionRequest};
 use opencode_core::todo::TodoStatus;
@@ -553,6 +554,14 @@ fn render_tool_card(
         }
         return;
     }
+    if !card.images.is_empty() {
+        for image in &card.images {
+            out.push(Line::from(Span::styled(
+                format!("    {}", image_label(image)),
+                Style::new().fg(theme.accent_soft),
+            )));
+        }
+    }
     if !card.output.is_empty() {
         let output_style = if card.is_error {
             Style::new().fg(theme.error)
@@ -569,7 +578,7 @@ fn render_tool_card(
             )));
         }
         out.extend(lines);
-    } else if card.diff.is_none() {
+    } else if card.diff.is_none() && card.images.is_empty() {
         out.push(Line::from(Span::styled(
             "    (no output)",
             Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),

@@ -274,6 +274,7 @@ impl Tool for SkillTool {
                 "bytes": skill.body.len(),
             }),
             truncated: body_truncated,
+            images: Vec::new(),
         })
     }
 }

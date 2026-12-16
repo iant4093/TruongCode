@@ -358,6 +358,7 @@ impl Tool for ApplyPatchTool {
                 "deleted": deleted,
             }),
             truncated: false,
+            images: Vec::new(),
         })
     }
 }

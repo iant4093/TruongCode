@@ -156,6 +156,7 @@ impl Tool for ListTool {
             diff: None,
             metadata: json!({ "count": count, "truncated": truncated, "depth": depth_arg }),
             truncated,
+            images: Vec::new(),
         })
     }
 }

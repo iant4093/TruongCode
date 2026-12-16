@@ -259,6 +259,7 @@ impl Tool for WriteTool {
                 "created": !existed,
             }),
             truncated: false,
+            images: Vec::new(),
         })
     }
 }

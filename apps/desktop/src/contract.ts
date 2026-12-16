@@ -94,6 +94,19 @@ export interface TodoItem {
   status: TodoStatus;
 }
 
+/**
+ * One image attached to a tool result (T75). `data` is raw base64 without a
+ * `data:` URL prefix; `name` is a display filename hint only. Mirrors
+ * `opencode_core::message::ToolResultImage`; the host validates MIME type,
+ * base64, bytes and count before persisting, and the UI only builds data URLs
+ * for the four allowlisted image MIME types.
+ */
+export interface ToolResultImage {
+  media_type: string;
+  data: string;
+  name?: string;
+}
+
 export type MessagePart =
   | { type: 'text'; text: string }
   | { type: 'reasoning'; text: string; signature?: string }
@@ -105,6 +118,8 @@ export type MessagePart =
       output: string;
       is_error: boolean;
       truncated: boolean;
+      /** T75: additive image attachments; omitted by the host when empty. */
+      images?: ToolResultImage[];
     }
   | {
       /** User-supplied image attachment (raw base64 + MIME, filename hint). */
@@ -809,6 +824,8 @@ export type AgentEvent =
       is_error: boolean;
       truncated: boolean;
       diff?: string;
+      /** T75: additive tool-result images for live rendering; omitted when empty. */
+      images?: ToolResultImage[];
     }
   | { type: 'permission_requested'; request: PermissionRequest }
   | {

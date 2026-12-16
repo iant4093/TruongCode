@@ -157,6 +157,7 @@ fn populated_state() -> AppState {
             "--- a/greeting.txt\n+++ b/greeting.txt\n@@ -1,2 +1,2 @@\n-hello world\n+hello friend\n"
                 .to_owned(),
         ),
+        images: Vec::new(),
     });
     state.apply_event(&AgentEvent::StepFinished {
         session_id: session,
@@ -508,6 +509,7 @@ fn event_reducer_streams_text_reasoning_tools_usage_and_turn_end() {
         is_error: false,
         truncated: false,
         diff: Some("@@ -1 +1 @@\n-old\n+new".to_owned()),
+        images: Vec::new(),
     });
     {
         let card = state.tool_card(0).expect("completed card");
@@ -1453,11 +1455,97 @@ fn markdown_diff_and_code_highlight_helpers_behave() {
         is_error: true,
         truncated: false,
         diff: None,
+        images: Vec::new(),
     });
     let buffer = render_at(&state, 100, 24);
     let text = buffer_text(&buffer);
     assert_contains(&text, &["[31mred[0m output"], "sanitized tool output");
     assert!(!text.contains('\u{1b}'));
+}
+
+#[test]
+fn tool_result_images_render_as_image_markers_in_tool_cards() {
+    use opencode_core::message::{Message, MessagePart, Role, ToolResultImage};
+
+    let image = ToolResultImage::new(
+        "image/png",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+        Some("browser-screenshot.png".to_owned()),
+    );
+
+    // Persisted transcript path: ToolResult images rebuild the card with the
+    // image markers and expand the card so they are visible.
+    let mut state = dashboard_state();
+    let session = state.session_id.expect("session");
+    state.load_messages(&[
+        Message::new(
+            session,
+            Role::Assistant,
+            vec![MessagePart::tool_call(
+                "c1",
+                "browser_screenshot",
+                serde_json::json!({}),
+            )],
+            1,
+        ),
+        Message::new(
+            session,
+            Role::Tool,
+            vec![MessagePart::tool_result_with_images(
+                "c1",
+                "browser_screenshot",
+                "Screenshot of Fixture — 800×600, attached as tool-result image.",
+                false,
+                false,
+                vec![image.clone()],
+            )],
+            2,
+        ),
+    ]);
+    let card = state.tool_card(0).expect("tool card");
+    assert_eq!(card.images, vec![image.clone()]);
+    assert!(card.expanded, "image cards expand by default");
+    let text = buffer_text(&render_at(&state, 120, 30));
+    assert_contains(
+        &text,
+        &[
+            "[image: browser-screenshot.png]",
+            "Screenshot of Fixture — 800×600, attached as tool-result image.",
+        ],
+        "persisted tool-result image marker",
+    );
+
+    // Live event path: ToolCallCompleted images land on the card; an unnamed
+    // image renders the bare `[image]` marker.
+    let mut live = dashboard_state();
+    let live_session = live.session_id.expect("session");
+    live.apply_event(&AgentEvent::ToolCallStarted {
+        session_id: live_session,
+        message_id: Uuid::new_v4(),
+        call_id: "live-shot".to_owned(),
+        name: "browser_screenshot".to_owned(),
+        arguments: serde_json::json!({}),
+    });
+    live.apply_event(&AgentEvent::ToolCallCompleted {
+        session_id: live_session,
+        message_id: Uuid::new_v4(),
+        call_id: "live-shot".to_owned(),
+        name: "browser_screenshot".to_owned(),
+        output: "Screenshot attached.".to_owned(),
+        is_error: false,
+        truncated: false,
+        diff: None,
+        images: vec![ToolResultImage::new("image/png", "iVBORw0KGgo=", None)],
+    });
+    let live_card = live.tool_card(0).expect("live card");
+    assert_eq!(live_card.images.len(), 1);
+    assert!(live_card.expanded);
+    let live_text = buffer_text(&render_at(&live, 120, 30));
+    assert_contains(
+        &live_text,
+        &["[image]", "Screenshot attached."],
+        "live tool-result image marker",
+    );
 }
 
 // ---------------------------------------------------------------------------

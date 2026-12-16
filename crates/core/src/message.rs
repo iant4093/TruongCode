@@ -47,6 +47,36 @@ pub struct TokenUsage {
     pub cache_write_tokens: u32,
 }
 
+/// One image attached to a tool result (T75).
+///
+/// `media_type` is an allowed image MIME type (`image/png`, `image/jpeg`,
+/// `image/webp`, `image/gif`), `data` is raw standard base64 (no `data:` URL
+/// prefix) and `name` is a display filename hint only, never a path. Tools are
+/// not trusted: the runner re-validates every image with
+/// [`crate::image::sanitize_tool_result_images`] before it is persisted,
+/// emitted or sent to a provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolResultImage {
+    pub media_type: String,
+    pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl ToolResultImage {
+    pub fn new(
+        media_type: impl Into<String>,
+        data: impl Into<String>,
+        name: Option<String>,
+    ) -> Self {
+        Self {
+            media_type: media_type.into(),
+            data: data.into(),
+            name,
+        }
+    }
+}
+
 /// A typed piece of a [`Message`].
 ///
 /// Serialized JSON is internally tagged with `"type"`:
@@ -77,6 +107,12 @@ pub enum MessagePart {
         is_error: bool,
         #[serde(default)]
         truncated: bool,
+        /// T75: image attachments returned by the tool. Additive and
+        /// backward compatible: payloads without `images` deserialize to an
+        /// empty list and empty lists are omitted from JSON, so text-only tool
+        /// results keep their exact previous wire shape.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ToolResultImage>,
     },
     /// User-supplied image attachment (base64-encoded bytes + MIME type).
     /// Only valid on user messages; adapters map it to their native image
@@ -159,6 +195,26 @@ impl MessagePart {
             output: output.into(),
             is_error,
             truncated,
+            images: Vec::new(),
+        }
+    }
+
+    /// Build a tool result that may also carry validated image attachments.
+    pub fn tool_result_with_images(
+        call_id: impl Into<String>,
+        name: impl Into<String>,
+        output: impl Into<String>,
+        is_error: bool,
+        truncated: bool,
+        images: Vec<ToolResultImage>,
+    ) -> Self {
+        MessagePart::ToolResult {
+            call_id: call_id.into(),
+            name: name.into(),
+            output: output.into(),
+            is_error,
+            truncated,
+            images,
         }
     }
 

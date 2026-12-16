@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::event::EventBus;
 use crate::file_tracker::FileTracker;
 use crate::lsp::LspClient;
+use crate::message::ToolResultImage;
 use crate::mode::AgentMode;
 use crate::permission::{
     PermissionAction, PermissionDecision, PermissionError, PermissionRequest, PermissionRequester,
@@ -48,17 +49,35 @@ pub struct ToolOutput {
     pub metadata: Value,
     #[serde(default)]
     pub truncated: bool,
+    /// T75: image attachments to persist on the tool result and forward to the
+    /// model. The runner re-validates and caps them
+    /// ([`crate::image::sanitize_tool_result_images`]); tools never bypass it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ToolResultImage>,
 }
 
 impl ToolOutput {
-    /// Plain-text output with no diff/metadata.
+    /// Plain-text output with no diff/metadata/images.
     pub fn text(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
             diff: None,
             metadata: Value::Null,
             truncated: false,
+            images: Vec::new(),
         }
+    }
+
+    /// Attach image payloads to this output (builder style).
+    pub fn with_images(mut self, images: Vec<ToolResultImage>) -> Self {
+        self.images = images;
+        self
+    }
+
+    /// Attach one image payload to this output (builder style).
+    pub fn with_image(mut self, image: ToolResultImage) -> Self {
+        self.images.push(image);
+        self
     }
 }
 

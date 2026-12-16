@@ -169,6 +169,7 @@ impl Tool for ReadTool {
                 "truncated": truncated,
             }),
             truncated,
+            images: Vec::new(),
         })
     }
 }

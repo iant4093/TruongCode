@@ -567,6 +567,7 @@ impl SubagentTool {
                         "model_id": model.id,
                     }),
                     truncated: false,
+                    images: Vec::new(),
                 })
             }
             TurnStopReason::Cancelled => Err(ToolError::Cancelled),

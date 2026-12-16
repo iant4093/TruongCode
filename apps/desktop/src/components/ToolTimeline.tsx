@@ -11,6 +11,7 @@ import { ChevronRight, CircleCheck, CircleX, GitCompare, Loader2 } from 'lucide-
 import { visibleToolRows, type ToolStepView } from '../lib/ledger';
 import { summarizeTools } from '../lib/toolSummary';
 import { formatDuration, summarizeToolCall } from '../lib/format';
+import { ToolResultImageGrid } from './ToolResultImages';
 
 const PREVIEW_LINES = 8;
 const PREVIEW_CHARS = 720;
@@ -43,14 +44,17 @@ export function ToolTimeline({
   const summary = summarizeTools(tools);
   const rows = visibleToolRows(tools);
   const diffCallId = summary.diffCallId;
+  // T75: a run that returned images (for example browser_screenshot) opens by
+  // default so the attached thumbnails are visible without an extra click.
+  const hasImages = rows.some((tool) => tool.images.length > 0);
 
   // Abnormal states are never silent: an error auto-reveals the detailed rows
   // (and its group summary keeps a `N failed` marker afterwards).
   useEffect(() => {
-    if (summary.errorCount > 0) {
+    if (summary.errorCount > 0 || hasImages) {
       setOpen(true);
     }
-  }, [summary.errorCount]);
+  }, [summary.errorCount, hasImages]);
 
   if (summary.total === 0) {
     return null;
@@ -110,7 +114,8 @@ export function ToolTimeline({
               tool.output.length > 0 ||
               tool.progress.length > 0 ||
               tool.isError ||
-              tool.truncated;
+              tool.truncated ||
+              tool.images.length > 0;
             return (
               <li
                 key={tool.callId}
@@ -142,6 +147,16 @@ export function ToolTimeline({
                       </span>
                     )}
                     {tool.truncated && <span className="badge badge-warn tool-tag">Truncated</span>}
+                    {tool.images.length > 0 && (
+                      <span
+                        className="badge tool-tag tool-image-badge"
+                        title={`${tool.images.length} image${
+                          tool.images.length === 1 ? '' : 's'
+                        } attached to this tool result`}
+                      >
+                        {tool.images.length === 1 ? 'Image' : `${tool.images.length} images`}
+                      </span>
+                    )}
                     <span className="tool-duration tabular">
                       {tool.status === 'running' ? 'running…' : formatDuration(tool.durationMs)}
                     </span>
@@ -168,6 +183,16 @@ export function ToolTimeline({
                     </button>
                   )}
                 </div>
+
+                {tool.images.length > 0 && (
+                  <div className="tool-step-images">
+                    <ToolResultImageGrid
+                      images={tool.images}
+                      testIdPrefix="tool-card-image"
+                      label={`Tool-result images (${tool.images.length}) for ${tool.name}`}
+                    />
+                  </div>
+                )}
 
                 {previewOpen && (
                   <div className="tool-preview">
@@ -205,7 +230,7 @@ export function ToolTimeline({
                           )}
                         </div>
                       </>
-                    ) : (
+                    ) : tool.images.length > 0 ? null : (
                       <div className="tool-preview-empty">No output recorded.</div>
                     )}
                   </div>

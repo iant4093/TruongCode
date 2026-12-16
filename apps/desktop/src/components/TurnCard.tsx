@@ -12,7 +12,6 @@
 // the final assistant answer is full Markdown as soon as the turn completes.
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent } from 'react';
-import { createPortal } from 'react-dom';
 import {
   Check,
   ChevronRight,
@@ -30,6 +29,7 @@ import {
 } from 'lucide-react';
 import type { ImageAttachmentInput } from '../contract';
 import { imageAltText, imageDataUrl } from '../lib/attachments';
+import { ImageLightbox, type PreviewImage } from './ImageLightbox';
 import { copyToClipboard } from '../lib/clipboard';
 import { estimateContextMenuHeight, messageMenuSections } from '../lib/contextMenu';
 import { composerFallback, findCodeBlockText, selectElementText } from '../lib/fieldEdit';
@@ -91,11 +91,6 @@ function ReasoningBlock({ text }: { text: string }) {
  */
 function StreamingText({ text }: { text: string }) {
   return <div className="md-streaming">{text}</div>;
-}
-
-interface PreviewImage {
-  src: string;
-  alt: string;
 }
 
 /**
@@ -223,76 +218,6 @@ function AttachmentThumb({
       />
       {state === 'loading' && <span className="turn-attachment-loading" aria-hidden="true" />}
     </button>
-  );
-}
-
-/**
- * Simple full-image lightbox: backdrop click, the X button and Esc close it;
- * focus moves to the close button on open and returns to the thumbnail that
- * opened it on close. Only the close button is tabbable (Tab is trapped there),
- * so keyboard focus cannot wander behind the overlay.
- */
-function ImageLightbox({
-  preview,
-  onClose,
-}: {
-  preview: PreviewImage;
-  onClose: () => void;
-}) {
-  const closeRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    closeRef.current?.focus();
-    const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        onClose();
-        return;
-      }
-      if (event.key === 'Tab') {
-        event.preventDefault();
-        closeRef.current?.focus();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown, true);
-    return () => document.removeEventListener('keydown', onKeyDown, true);
-  }, [onClose]);
-
-  return createPortal(
-    <div
-      className="image-lightbox-backdrop"
-      data-testid="image-lightbox-backdrop"
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-    >
-      <div
-        className="image-lightbox"
-        role="dialog"
-        aria-modal="true"
-        aria-label={`Image preview: ${preview.alt}`}
-        data-testid="image-lightbox"
-      >
-        <button
-          ref={closeRef}
-          type="button"
-          className="image-lightbox-close"
-          aria-label="Close image preview"
-          title="Close (Esc)"
-          onClick={onClose}
-        >
-          <X size={16} strokeWidth={2} aria-hidden="true" />
-        </button>
-        <img
-          className="image-lightbox-image"
-          src={preview.src}
-          alt={preview.alt}
-          draggable={false}
-        />
-        <div className="image-lightbox-caption">{preview.alt}</div>
-      </div>
-    </div>,
-    document.body,
   );
 }
 

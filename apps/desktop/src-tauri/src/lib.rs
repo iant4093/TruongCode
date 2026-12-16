@@ -29,6 +29,7 @@ pub mod attachments;
 pub mod bridge;
 pub mod browser;
 pub mod browser_diag;
+pub mod browser_snapshot;
 pub mod browser_tools;
 pub mod clipboard;
 pub mod commands;

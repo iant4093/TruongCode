@@ -29,6 +29,7 @@ import {
 import { formatDuration, summarizeToolCall } from '../lib/format';
 import { toolStatusLabel, toolStatusTone } from '../lib/view';
 import { DiffView } from './DiffView';
+import { ToolResultImageGrid } from './ToolResultImages';
 import { NoticeBanner } from './Notice';
 import { Badge, EmptyState, Spinner } from './ui';
 
@@ -98,6 +99,7 @@ function InspectorImpl({ open, tool, todos, warnings, diagnostics }: InspectorPr
   const trackedHadDiff = useRef(false);
 
   const hasDiff = tool !== null && tool.diff !== null && tool.diff.trim().length > 0;
+  const imageCount = tool ? tool.images.length : 0;
   const summary = tool ? summarizeToolCall(tool.name, tool.arguments) : '';
   const durationLabel = tool
     ? tool.durationMs !== null
@@ -223,18 +225,29 @@ function InspectorImpl({ open, tool, todos, warnings, diagnostics }: InspectorPr
                       <pre className="inspector-code mono">{tool.progress}</pre>
                     )}
                   </>
-                ) : tool.output.length > 0 ? (
+                ) : tool.output.length > 0 || imageCount > 0 ? (
                   <>
                     {tool.isError && (
                       <div className="error-banner inspector-error" role="alert">
                         Tool reported an error
                       </div>
                     )}
-                    <pre
-                      className={`inspector-code mono${tool.isError ? ' is-error' : ''}`}
-                    >
-                      {tool.output}
-                    </pre>
+                    {imageCount > 0 && (
+                      <div className="inspector-tool-images" data-testid="inspector-tool-images">
+                        <ToolResultImageGrid
+                          images={tool.images}
+                          testIdPrefix="inspector-tool-image"
+                          label={`Tool-result images (${imageCount}) for ${tool.name}`}
+                        />
+                      </div>
+                    )}
+                    {tool.output.length > 0 && (
+                      <pre
+                        className={`inspector-code mono${tool.isError ? ' is-error' : ''}`}
+                      >
+                        {tool.output}
+                      </pre>
+                    )}
                   </>
                 ) : (
                   <div className="muted inspector-state">No output recorded for this step.</div>

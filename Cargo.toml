@@ -109,6 +109,13 @@ axum = "=0.8.9"
 mdns-sd = "=0.22.0"
 qrcode = { version = "=0.15.0", features = ["svg"] }
 
+# T75: macOS native WKWebView screenshot (already pinned transitively by Tauri/wry)
+objc2 = "=0.6.5"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSData", "NSDictionary", "NSObject"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSImage", "NSBitmapImageRep", "NSImageRep"] }
+objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "WKWebView", "WKSnapshotConfiguration", "block2"] }
+block2 = "=0.6.2"
+
 # Auth & logging
 keyring = "=4.2.0"
 # OAuth PKCE S256 (T67); already present in Cargo.lock via transitive deps

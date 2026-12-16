@@ -340,6 +340,7 @@ fn agent_event_wire_tags_and_round_trips_cover_every_variant() {
             is_error: false,
             truncated: false,
             diff: None,
+            images: Vec::new(),
         },
         AgentEvent::PermissionRequested {
             request: request.clone(),

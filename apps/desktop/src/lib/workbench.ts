@@ -44,6 +44,7 @@ import {
   type NoticeView,
   type ToolStepView,
   type TurnView,
+  normalizeToolResultImages,
 } from './ledger';
 import { permissionActionLabel, permissionDecisionLabel } from './permission';
 import {
@@ -364,6 +365,7 @@ function startToolCall(
     output: '',
     isError: false,
     truncated: false,
+    images: [],
     diff: null,
     durationMs: null,
     startedAt: now,
@@ -400,6 +402,7 @@ function completeToolCall(
     output: event.output,
     isError: event.is_error,
     truncated: event.truncated,
+    images: event.images !== undefined ? normalizeToolResultImages(event.images) : (previous?.images ?? []),
     diff: event.diff ?? previous?.diff ?? null,
     durationMs:
       previous?.startedAt !== null && previous?.startedAt !== undefined

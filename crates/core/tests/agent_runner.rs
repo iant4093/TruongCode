@@ -27,7 +27,7 @@ use opencode_core::agent::{
 };
 use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
 use opencode_core::file_tracker::FileTracker;
-use opencode_core::message::{Message, MessagePart, Role, TokenUsage};
+use opencode_core::message::{Message, MessagePart, Role, TokenUsage, ToolResultImage};
 use opencode_core::mode::AgentMode;
 use opencode_core::model::ModelSpec;
 use opencode_core::normalize_path;
@@ -968,6 +968,7 @@ fn tool_completed(events: &[AgentEvent]) -> Vec<CompletedView> {
                 is_error,
                 truncated,
                 diff,
+                ..
             } => Some(CompletedView {
                 session_id: *session_id,
                 message_id: *message_id,
@@ -1122,6 +1123,7 @@ fn tool_result_of(message: &Message) -> (&str, &str, &str, bool, bool) {
                 output,
                 is_error,
                 truncated,
+                ..
             } => Some((
                 call_id.as_str(),
                 name.as_str(),
@@ -1854,6 +1856,7 @@ async fn tool_output_truncated_flag_is_preserved_without_spillover() {
         diff: Some("--- a\n+++ b\n".to_owned()),
         metadata: json!({ "exit_code": 0 }),
         truncated: true,
+        images: Vec::new(),
     };
     let (tool, _calls) = mock_tool_with_output("flagging", true, Vec::new(), output);
     let mut h = harness(
@@ -3251,5 +3254,298 @@ async fn subagent_tool_enabled_false_keeps_child_wiring_but_omits_the_tool() {
     assert!(
         disabled.config().subagent.is_some(),
         "Explore/compaction wiring stays configured"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T75 — tool-result images
+// ---------------------------------------------------------------------------
+
+const SHOT_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+fn shot_image(name: Option<&str>) -> ToolResultImage {
+    ToolResultImage::new("image/png", SHOT_PNG_B64, name.map(str::to_owned))
+}
+
+#[tokio::test]
+async fn tool_result_images_are_persisted_emitted_and_forwarded_to_the_next_request() {
+    let expected_output =
+        "Screenshot of Example (https://example.com) — 800×600, attached as tool-result image.";
+    let output =
+        ToolOutput::text(expected_output).with_image(shot_image(Some("browser-screenshot.png")));
+    let (shot, _) = mock_tool_with_output("browser_screenshot", true, Vec::new(), output);
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("call_shot", "browser_screenshot"),
+                call_args("call_shot", "{}"),
+                usage(10, 4),
+                done(),
+            ]),
+            Script::ok(vec![text("It is red."), usage(30, 6), done()]),
+        ])
+        .with_tools(vec![shot]),
+    );
+
+    let outcome = h.run("what color is the square?").await.expect("turn");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.final_text.as_deref(), Some("It is red."));
+
+    // 1. Persisted ToolResult carries the validated image payload.
+    let messages = h.messages();
+    assert_eq!(messages.len(), 4);
+    let tool_message = &messages[2];
+    assert_eq!(tool_message.role, Role::Tool);
+    let expected = ToolResultImage::new(
+        "image/png",
+        SHOT_PNG_B64,
+        Some("browser-screenshot.png".to_owned()),
+    );
+    assert_eq!(
+        tool_message.parts,
+        vec![MessagePart::tool_result_with_images(
+            "call_shot",
+            "browser_screenshot",
+            expected_output,
+            false,
+            false,
+            vec![expected.clone()],
+        )]
+    );
+
+    // 2. Live event carries the same images (for the UI) and serializes them.
+    let completed: Vec<&AgentEvent> = h
+        .events()
+        .iter()
+        .filter(|event| matches!(event, AgentEvent::ToolCallCompleted { call_id, .. } if call_id == "call_shot"))
+        .collect();
+    assert_eq!(completed.len(), 1);
+    match completed[0] {
+        AgentEvent::ToolCallCompleted { images, .. } => {
+            assert_eq!(images, &vec![expected.clone()])
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let event_json = serde_json::to_value(completed[0]).expect("serialize event");
+    assert_eq!(event_json["images"][0]["media_type"], "image/png");
+    assert_eq!(event_json["images"][0]["name"], "browser-screenshot.png");
+    assert_eq!(event_json["images"][0]["data"], SHOT_PNG_B64);
+
+    // 3. The next provider request (step 2) carries the ToolResult image.
+    let requests = h.requests();
+    assert_eq!(requests.len(), 2, "tool step + follow-up model call");
+    let second = &requests[1];
+    let tool_result = second
+        .messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .find_map(|part| match part {
+            MessagePart::ToolResult {
+                call_id, images, ..
+            } if call_id == "call_shot" => Some(images.clone()),
+            _ => None,
+        })
+        .expect("tool result visible to the second request");
+    assert_eq!(tool_result, vec![expected]);
+}
+
+#[tokio::test]
+async fn runner_sanitizes_untrusted_tool_images_and_notes_omissions() {
+    let output = ToolOutput::text("shot").with_images(vec![
+        ToolResultImage::new(
+            "image/png",
+            SHOT_PNG_B64,
+            Some("../../escape/shot.png".to_owned()),
+        ),
+        ToolResultImage::new("image/svg+xml", SHOT_PNG_B64, None),
+        ToolResultImage::new("image/png", "not base64!!", None),
+        ToolResultImage::new("image/jpeg", SHOT_PNG_B64, None),
+        shot_image(Some("two.png")),
+        shot_image(Some("three.png")),
+        shot_image(Some("four.png")),
+        shot_image(Some("five.png")),
+    ]);
+    let (tool, _) = mock_tool_with_output("browser_screenshot", true, Vec::new(), output);
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("c1", "browser_screenshot"),
+                call_args("c1", "{}"),
+                usage(10, 4),
+                done(),
+            ]),
+            Script::ok(vec![text("done"), usage(5, 1), done()]),
+        ])
+        .with_tools(vec![tool]),
+    );
+
+    h.run("take shots").await.expect("turn completes");
+    let messages = h.messages();
+    let (output, images) = messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .find_map(|part| match part {
+            MessagePart::ToolResult {
+                call_id,
+                output,
+                images,
+                ..
+            } if call_id == "c1" => Some((output.clone(), images.clone())),
+            _ => None,
+        })
+        .expect("tool result persisted");
+    // Valid images keep order; the name is reduced to a basename.
+    assert_eq!(images.len(), 4, "cap is 4 images per result: {images:?}");
+    assert_eq!(images[0].name.as_deref(), Some("shot.png"));
+    assert_eq!(
+        images
+            .iter()
+            .map(|image| image.name.as_deref())
+            .collect::<Vec<_>>(),
+        vec![
+            Some("shot.png"),
+            Some("two.png"),
+            Some("three.png"),
+            Some("four.png")
+        ]
+    );
+    // Invalid/over-cap images are dropped with visible notes, never persisted.
+    assert!(output.starts_with("shot\n[image omitted: "), "{output}");
+    assert!(
+        output.contains("image 2: only PNG, JPEG, WebP or GIF images are supported"),
+        "{output}"
+    );
+    assert!(
+        output.contains("image 3: image data is not valid base64"),
+        "{output}"
+    );
+    assert!(
+        output.contains("image 4: image data does not match its declared type"),
+        "{output}"
+    );
+    assert!(
+        output.contains("image 8: too many images (max 4 per tool result)"),
+        "{output}"
+    );
+
+    // Live event mirrors the sanitized set.
+    let event_images = h
+        .events()
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolCallCompleted { images, .. } => Some(images.clone()),
+            _ => None,
+        })
+        .expect("completed event");
+    assert_eq!(event_images.len(), 4);
+    assert!(event_images
+        .iter()
+        .all(|image| image.data == SHOT_PNG_B64 && image.media_type == "image/png"));
+
+    // The next request sees the notes in the tool text and only the valid images.
+    let second = &h.requests()[1];
+    let forwarded = second
+        .messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .find_map(|part| match part {
+            MessagePart::ToolResult { output, images, .. } if images.len() == 4 => {
+                Some((output.clone(), images.len()))
+            }
+            _ => None,
+        })
+        .expect("sanitized tool result forwarded");
+    assert_eq!(forwarded.1, 4);
+    assert!(forwarded.0.contains("[image omitted: image 2:"));
+}
+
+#[test]
+fn tool_result_image_payloads_are_additive_and_backward_compatible() {
+    use opencode_core::event::AgentEvent;
+    use opencode_core::tool::ToolOutput;
+
+    // Legacy tool_result JSON without `images` still deserializes ...
+    let legacy = json!({
+        "type": "tool_result",
+        "call_id": "c1",
+        "name": "read",
+        "output": "ok",
+        "is_error": false,
+        "truncated": false
+    });
+    let part: MessagePart = serde_json::from_value(legacy.clone()).expect("legacy part");
+    assert!(matches!(&part, MessagePart::ToolResult { images, .. } if images.is_empty()));
+    // ... and text-only results serialize back to the exact legacy shape.
+    assert_eq!(
+        serde_json::to_value(&part).expect("serialize legacy"),
+        legacy
+    );
+
+    let with_images = MessagePart::tool_result_with_images(
+        "c1",
+        "browser_screenshot",
+        "shot",
+        false,
+        false,
+        vec![shot_image(Some("shot.png"))],
+    );
+    let encoded = serde_json::to_value(&with_images).expect("serialize images");
+    assert_eq!(encoded["images"][0]["media_type"], "image/png");
+    assert_eq!(encoded["images"][0]["name"], "shot.png");
+    assert_eq!(encoded["images"][0]["data"], SHOT_PNG_B64);
+    let decoded: MessagePart = serde_json::from_value(encoded).expect("deserialize images");
+    assert_eq!(decoded, with_images);
+
+    // ToolOutput: legacy JSON (no images) → empty; empty images are omitted.
+    let legacy_output: ToolOutput =
+        serde_json::from_value(json!({"content": "ok", "truncated": false}))
+            .expect("legacy output");
+    assert!(legacy_output.images.is_empty());
+    let legacy_output_json = serde_json::to_value(&legacy_output).expect("serialize output");
+    assert!(legacy_output_json.get("images").is_none());
+    let rich_output = ToolOutput::text("shot").with_image(shot_image(None));
+    let rich_json = serde_json::to_value(&rich_output).expect("serialize rich output");
+    assert_eq!(rich_json["images"][0]["media_type"], "image/png");
+    assert_eq!(
+        serde_json::from_value::<ToolOutput>(rich_json).expect("roundtrip output"),
+        rich_output
+    );
+
+    // AgentEvent::ToolCallCompleted: legacy JSON (no images) → empty images and
+    // the old wire shape back; new events include images.
+    let session = Uuid::from_u128(1);
+    let message_id = Uuid::from_u128(2);
+    let legacy_event = json!({
+        "type": "tool_call_completed",
+        "session_id": session,
+        "message_id": message_id,
+        "call_id": "c1",
+        "name": "read",
+        "output": "ok",
+        "is_error": false,
+        "truncated": false
+    });
+    let event: AgentEvent = serde_json::from_value(legacy_event.clone()).expect("legacy event");
+    assert!(matches!(&event, AgentEvent::ToolCallCompleted { images, .. } if images.is_empty()));
+    assert_eq!(
+        serde_json::to_value(&event).expect("serialize event"),
+        legacy_event
+    );
+    let rich_event = AgentEvent::ToolCallCompleted {
+        session_id: session,
+        message_id,
+        call_id: "c1".to_owned(),
+        name: "browser_screenshot".to_owned(),
+        output: "shot".to_owned(),
+        is_error: false,
+        truncated: false,
+        diff: None,
+        images: vec![shot_image(Some("shot.png"))],
+    };
+    let rich_event_json = serde_json::to_value(&rich_event).expect("serialize rich event");
+    assert_eq!(rich_event_json["images"][0]["name"], "shot.png");
+    assert_eq!(
+        serde_json::from_value::<AgentEvent>(rich_event_json).expect("roundtrip rich event"),
+        rich_event
     );
 }

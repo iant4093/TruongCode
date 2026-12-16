@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use opencode_core::event::{AgentEvent, TurnStopReason};
-use opencode_core::message::{Message, MessagePart, Role};
+use opencode_core::message::{Message, MessagePart, Role, ToolResultImage};
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::PermissionAction;
 use opencode_core::permission::PermissionDecision;
@@ -1944,7 +1944,7 @@ async fn import_session_json_round_trips_every_part_into_a_fresh_workspace_sessi
     ));
     assert!(matches!(
         &assistant.parts[2],
-        MessagePart::ToolResult { call_id, name, output, is_error: false, truncated: false }
+        MessagePart::ToolResult { call_id, name, output, is_error: false, truncated: false, .. }
             if call_id == "call-1" && name == "write" && output == "Wrote a.txt"
     ));
     assert!(matches!(
@@ -3525,6 +3525,108 @@ async fn export_session_json_is_pretty_deterministic_and_round_trips_messages() 
     provider.shutdown().await;
 }
 
+#[tokio::test]
+async fn tool_result_images_round_trip_through_session_export_and_import() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    let created = runtime.new_session().await.expect("new session");
+    let source_id = created.session.id;
+    let snapshot = runtime.bootstrap().await.expect("bootstrap");
+    assert_eq!(snapshot.session.as_ref().map(|s| s.id), Some(source_id));
+    let db_path = fixture
+        .paths
+        .data_dir
+        .join(opencode_tui::runtime::DB_FILENAME);
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("open repo");
+    repository
+        .append_message(&Message::new(
+            source_id,
+            Role::Assistant,
+            vec![MessagePart::tool_call(
+                "call-shot",
+                "browser_screenshot",
+                serde_json::json!({}),
+            )],
+            1_700_000_000_000,
+        ))
+        .expect("append assistant");
+    repository
+        .append_message(&Message::new(
+            source_id,
+            Role::Tool,
+            vec![MessagePart::tool_result_with_images(
+                "call-shot",
+                "browser_screenshot",
+                "Screenshot of Fixture — 800×600, attached as tool-result image.",
+                false,
+                false,
+                vec![ToolResultImage::new(
+                    "image/png",
+                    png,
+                    Some("browser-screenshot.png".to_owned()),
+                )],
+            )],
+            1_700_000_001_000,
+        ))
+        .expect("append tool");
+    drop(repository);
+
+    // Export carries the tool-result image in the existing `parts` JSON (T58
+    // export format is unchanged apart from the additive `images` field).
+    let exported = runtime.export_session_json(None).await.expect("export");
+    let value: serde_json::Value = serde_json::from_str(&exported).expect("export json");
+    let tool_part = &value["messages"][1]["parts"][0];
+    assert_eq!(tool_part["type"], "tool_result");
+    assert_eq!(tool_part["images"][0]["media_type"], "image/png");
+    assert_eq!(tool_part["images"][0]["data"], png);
+    assert_eq!(tool_part["images"][0]["name"], "browser-screenshot.png");
+
+    // Import as a new session preserves the image payload and remaps ids.
+    let imported = runtime
+        .import_session_json(&exported)
+        .await
+        .expect("import exported session");
+    let imported_session = imported.session.clone().expect("imported active session");
+    assert_ne!(imported_session.id, source_id);
+    let imported_tool = imported
+        .messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .find_map(|part| match part {
+            MessagePart::ToolResult {
+                call_id, images, ..
+            } if call_id == "call-shot" => Some(images.clone()),
+            _ => None,
+        })
+        .expect("imported tool result");
+    assert_eq!(imported_tool.len(), 1);
+    assert_eq!(imported_tool[0].media_type, "image/png");
+    assert_eq!(imported_tool[0].data, png);
+    assert_eq!(
+        imported_tool[0].name.as_deref(),
+        Some("browser-screenshot.png")
+    );
+
+    // The remote/transcript DTO reuses MessagePart, so the same JSON is served
+    // to the UI transcript without a second mapping.
+    let transcript = runtime
+        .load_session(&imported_session.id.to_string())
+        .await
+        .expect("load");
+    let transcript_json = serde_json::to_value(&transcript).expect("transcript json");
+    assert_eq!(
+        transcript_json["messages"][1]["parts"][0]["images"][0]["name"],
+        "browser-screenshot.png"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
 #[test]
 fn write_session_export_file_validates_payload_paths_and_writes_atomically() {
     use crate::export_file::{write_session_export_file, MAX_SESSION_EXPORT_BYTES};
@@ -3802,6 +3904,7 @@ async fn browser_tools_are_registered_on_the_desktop_runtime() {
         "browser_forward",
         "browser_reload",
         "browser_snapshot",
+        "browser_screenshot",
         "browser_find",
         "browser_evaluate",
         "browser_wait",
@@ -4874,6 +4977,7 @@ async fn fork_session_copies_history_with_fresh_message_ids_and_leaves_the_sourc
                     output: "file body".to_owned(),
                     is_error: false,
                     truncated: false,
+                    images: Vec::new(),
                 },
                 MessagePart::Compaction {
                     summary: "Summary of the source".to_owned(),
@@ -17385,6 +17489,7 @@ async fn fork_session_from_message_copies_the_turn_prefix_with_fresh_ids_and_lea
                 output: "ok".to_owned(),
                 is_error: false,
                 truncated: false,
+                images: Vec::new(),
             },
             MessagePart::Compaction {
                 summary: "summary two".to_owned(),

@@ -23,6 +23,7 @@
 pub mod agent;
 pub mod event;
 pub mod file_tracker;
+pub mod image;
 pub mod lsp;
 pub mod message;
 pub mod mode;
@@ -36,8 +37,12 @@ pub mod tool;
 
 pub use event::{AgentEvent, EventBus, TurnStopReason};
 pub use file_tracker::{FileRecord, FileTracker};
+pub use image::{
+    append_image_notes, decode_base64, encode_base64, image_label, sanitize_tool_result_images,
+    ImageError, SanitizedToolImages,
+};
 pub use lsp::{DiagnosticSeverity, LspClient, LspDiagnostic};
-pub use message::{Message, MessagePart, Role, TokenUsage};
+pub use message::{Message, MessagePart, Role, TokenUsage, ToolResultImage};
 pub use mode::{AgentMode, ParseAgentModeError};
 pub use model::{ModelCatalog, ModelSpec, ProviderKind, ProviderSpec};
 pub use path_util::{normalize_path, resolve_path};

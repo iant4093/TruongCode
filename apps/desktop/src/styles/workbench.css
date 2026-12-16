@@ -1751,6 +1751,145 @@ html[data-resolved-scheme='light'] .md-body th {
   font-size: 11.5px;
 }
 
+/* T75 — tool-result images (transcript tool cards + Inspector) */
+.tool-step-images {
+  padding: 8px 12px 10px 34px;
+  border-top: 1px solid var(--border-subtle);
+  background: #1a1a1a;
+}
+
+.tool-result-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-width: 100%;
+}
+
+.tool-result-image {
+  position: relative;
+  display: block;
+  flex: none;
+  max-width: 100%;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.05);
+  cursor: zoom-in;
+  line-height: 0;
+  transition: border-color 120ms ease, transform 120ms ease;
+}
+
+.tool-result-image:hover {
+  border-color: var(--border-strong);
+}
+
+.tool-result-image:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 2px;
+}
+
+.tool-result-image-img {
+  display: block;
+  width: 168px;
+  max-width: 100%;
+  height: 112px;
+  object-fit: cover;
+  transition: opacity 140ms ease;
+}
+
+.tool-result-image.is-loading .tool-result-image-img {
+  opacity: 0.35;
+}
+
+.tool-result-image-loading {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    100deg,
+    rgba(255, 255, 255, 0.03) 20%,
+    rgba(255, 255, 255, 0.1) 42%,
+    rgba(255, 255, 255, 0.03) 64%
+  );
+  background-size: 220% 100%;
+  animation: tc-attachment-shimmer 1.3s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.tool-result-image-fallback {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  padding: 9px 11px;
+  border-style: dashed;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: default;
+}
+
+.tool-result-image-fallback-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-image-badge {
+  color: var(--text-secondary);
+}
+
+.inspector-tool-images {
+  padding: 10px 10px 0;
+}
+
+.inspector-tool-images + .inspector-code {
+  border-top: 1px solid var(--border-subtle);
+  margin-top: 10px;
+}
+
+html[data-resolved-scheme='light'] .tool-step-images {
+  background: #f7f5f1;
+}
+
+html[data-resolved-scheme='light'] .tool-result-image {
+  border-color: #d3cec4;
+  background: #f3f0ea;
+}
+
+html[data-resolved-scheme='light'] .tool-result-image:hover {
+  border-color: #8f897d;
+}
+
+html[data-resolved-scheme='light'] .tool-result-image-loading {
+  background: linear-gradient(
+    100deg,
+    rgba(0, 0, 0, 0.03) 20%,
+    rgba(0, 0, 0, 0.08) 42%,
+    rgba(0, 0, 0, 0.03) 64%
+  );
+  background-size: 220% 100%;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tool-result-image,
+  .tool-result-image-img {
+    transition: none;
+  }
+  .tool-result-image-loading {
+    animation: none;
+  }
+}
+
+html[data-reduce-motion='true'] .tool-result-image,
+html[data-reduce-motion='true'] .tool-result-image-img {
+  transition: none;
+}
+
+html[data-reduce-motion='true'] .tool-result-image-loading {
+  animation: none;
+}
+
 /* ---------------------------------------------------------------- composer -- */
 .composer-wrap {
   position: relative;

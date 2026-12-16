@@ -1398,12 +1398,13 @@ impl AgentRunner {
                     let result_parts: Vec<MessagePart> = outcomes
                         .iter()
                         .map(|outcome| {
-                            MessagePart::tool_result(
+                            MessagePart::tool_result_with_images(
                                 outcome.call_id.clone(),
                                 outcome.name.clone(),
                                 outcome.output.clone(),
                                 outcome.is_error,
                                 outcome.truncated,
+                                outcome.images.clone(),
                             )
                         })
                         .collect();
@@ -1422,6 +1423,7 @@ impl AgentRunner {
                             is_error: outcome.is_error,
                             truncated: outcome.truncated,
                             diff: outcome.diff.clone(),
+                            images: outcome.images.clone(),
                         });
                     }
                     let cancelled = config.cancel.is_cancelled()
