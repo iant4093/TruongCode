@@ -18,6 +18,11 @@
 //  * a fence that is never closed extends to EOF (streaming-friendly, exactly
 //    like marked); it is returned with `closed: false` and rendered as a
 //    Mermaid block, which shows the raw source fallback if Mermaid rejects it;
+//  * T112: callers can pass `{ requireClosed: true }` to opt out of that
+//    streaming-friendly rule — an unclosed Mermaid fence then stays in the
+//    Markdown segment (so marked renders it as an ordinary code block) and
+//    only closed fences become diagrams. Assistant prose uses this: a partial
+//    streaming answer must never turn into a diagram or an error card;
 //  * non-Mermaid fences (including a `mermaid` fence nested inside a longer
 //    fence) are skipped as whole code blocks and stay Markdown, so their
 //    contents are never split; fences inside blockquotes/lists are left to
@@ -47,6 +52,17 @@ export interface MermaidMarkdownDiagramSegment {
 export type MermaidMarkdownSegment =
   | MermaidMarkdownTextSegment
   | MermaidMarkdownDiagramSegment;
+
+export interface MermaidFenceSplitOptions {
+  /**
+   * T112: when true, only fully closed Mermaid fences become diagram
+   * segments. An unclosed Mermaid fence (plus everything after it) stays in a
+   * Markdown segment, which existing callers render as an ordinary fenced
+   * code block — the assistant-prose streaming rule. Default `false` keeps
+   * the T104 FileViewer behaviour (unclosed → Mermaid run-to-EOF segment).
+   */
+  requireClosed?: boolean;
+}
 
 interface SourceLine {
   /** Line text without its terminator (`\r` is not included). */
@@ -133,13 +149,21 @@ export function isMermaidFenceInfo(info: string): boolean {
  * Mermaid fence, and `[]` for an empty source. Every character of the source
  * that is not part of a Mermaid fence (opening fence line, content, closing
  * fence line) appears verbatim in a Markdown segment.
+ *
+ * With `{ requireClosed: true }` (T112) an unclosed Mermaid fence is not a
+ * diagram: it stays inside the trailing Markdown segment and `hasMermaidFence`
+ * reports it accordingly.
  */
-export function splitMermaidFences(source: string): MermaidMarkdownSegment[] {
+export function splitMermaidFences(
+  source: string,
+  options?: MermaidFenceSplitOptions,
+): MermaidMarkdownSegment[] {
   if (source.length === 0) return [];
   const lines = Array.from(iterateLines(source));
   const segments: MermaidMarkdownSegment[] = [];
   let markdownStart = 0;
   let index = 0;
+  const requireClosed = options?.requireClosed === true;
 
   while (index < lines.length) {
     const openingLine = lines[index]!;
@@ -161,7 +185,9 @@ export function splitMermaidFences(source: string): MermaidMarkdownSegment[] {
       // Unclosed fence: CommonMark/marked run it to EOF. It stays part of the
       // Markdown segment unless it is a Mermaid fence, in which case the rest
       // of the file is the diagram source (raw fallback if it does not parse).
-      if (mermaid) {
+      // T112: `requireClosed` callers keep even a Mermaid fence in Markdown so
+      // a partial answer is rendered as a plain code block, never a diagram.
+      if (mermaid && !requireClosed) {
         const before = source.slice(markdownStart, openingLine.start);
         if (before.length > 0) segments.push({ kind: 'markdown', text: before });
         const content = lines
@@ -192,7 +218,7 @@ export function splitMermaidFences(source: string): MermaidMarkdownSegment[] {
   return segments;
 }
 
-/** True when `source` contains at least one Mermaid fence (closed or not). */
-export function hasMermaidFence(source: string): boolean {
-  return splitMermaidFences(source).some((segment) => segment.kind === 'mermaid');
+/** True when `source` contains at least one Mermaid fence (closed or not, per options). */
+export function hasMermaidFence(source: string, options?: MermaidFenceSplitOptions): boolean {
+  return splitMermaidFences(source, options).some((segment) => segment.kind === 'mermaid');
 }
