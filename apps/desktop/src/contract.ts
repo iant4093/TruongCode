@@ -1333,6 +1333,20 @@ export interface SettingsOverview {
    * files or directories); secret-free.
    */
   custom_command_notices: string[];
+  /**
+   * T86: every custom skill file row for Settings → Skills, read live from the
+   * project `.opencode/skills/<id>/SKILL.md` and global `skills/<id>/SKILL.md`
+   * locations. For each id the project row (effective) comes before a shadowed
+   * global row; both scopes stay listed so either file can be edited or
+   * deleted. Instructions bodies are user content shown only in the user's
+   * own Settings editor.
+   */
+  custom_skill_rows: CustomSkillRow[];
+  /**
+   * Non-fatal custom-skill loader notices (skipped malformed/symlinked files
+   * or folders); secret-free.
+   */
+  custom_skill_notices: string[];
 }
 
 /** T79: layer a custom command file lives in (`project` overrides `global`). */
@@ -1534,6 +1548,77 @@ export function deleteCustomAgent(
   scope: CustomAgentScope,
 ): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('delete_custom_agent', { name, scope });
+}
+
+/** T86: layer a custom skill lives in (`project` overrides `global`). */
+export type CustomSkillScope = 'project' | 'global';
+
+/**
+ * T86: one custom skill file row for Settings → Skills. Unlike the composer's
+ * effective `@Skills` list, both scopes stay visible: a global skill shadowed
+ * by a same-id project skill is still listed with `shadowed: true`, and the
+ * project row carries `overrides_global: true`.
+ */
+export interface CustomSkillRow {
+  /** Skill id: the folder name under `skills/` (e.g. `release-notes`). */
+  id: string;
+  /** Display name (`name` frontmatter, or the id when absent). */
+  name: string;
+  /** One-line `description` frontmatter, or `null` when absent. */
+  description: string | null;
+  /** Instructions body (Markdown after the frontmatter) for the editor. */
+  body: string;
+  /** `project` (`.opencode/skills`) or `global` (`skills`) layer. */
+  scope: CustomSkillScope;
+  /** Source `SKILL.md` path, normalized to `/` separators (display only). */
+  path: string;
+  /** True for a project skill that overrides a same-id global skill. */
+  overrides_global: boolean;
+  /** True for a global skill hidden by a same-id project skill. */
+  shadowed: boolean;
+  /** Names of unknown frontmatter keys preserved verbatim when editing. */
+  extra_fields: string[];
+}
+
+/** T86: editor input for `save_custom_skill`. */
+export interface CustomSkillInput {
+  /** Skill id (`[a-z0-9][a-z0-9_-]{0,31}`); locked on edit. */
+  id: string;
+  /** Optional display `name` frontmatter; blank/`null` = default to the id. */
+  name?: string | null;
+  /** Required one-line description (≤240 characters). */
+  description: string;
+  /** Required instructions body (≤32 KiB). */
+  body: string;
+  /** `project` or `global`. */
+  scope: CustomSkillScope;
+}
+
+/**
+ * T86: create or edit one custom skill `SKILL.md` in the project
+ * `.opencode/skills/<id>/` or global `skills/<id>/` directory. Saving an
+ * existing id in the same scope edits that file (unknown frontmatter
+ * preserved); the same id may exist in both scopes (project overrides global).
+ * Resolves with the refreshed overview; `@Skills` reads the files live so the
+ * skill is mentionable immediately, while the `skill` tool registry and prompt
+ * listing refresh when idle (or on the next turn when a displayed turn is
+ * running). Rejects with a clean string for validation, reserved ids,
+ * symlinked paths and malformed files.
+ */
+export function saveCustomSkill(input: CustomSkillInput): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('save_custom_skill', { input });
+}
+
+/**
+ * T86: delete one custom skill's `SKILL.md` from the project or global scope
+ * and resolve with the refreshed overview. A missing skill is a clean error;
+ * extra files in the skill folder are left untouched.
+ */
+export function deleteCustomSkill(
+  id: string,
+  scope: CustomSkillScope,
+): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('delete_custom_skill', { id, scope });
 }
 
 /**

@@ -39,6 +39,8 @@ function overview(commands: CustomCommandSetting[], notices: string[] = []): Set
     custom_agent_rows: [],
     custom_commands: commands,
     custom_command_notices: notices,
+    custom_skill_rows: [],
+    custom_skill_notices: [],
     permissions: [],
     mcp_servers: [],
   };

@@ -31,6 +31,7 @@ export type SettingsTabId =
   | 'models'
   | 'commands'
   | 'agents'
+  | 'skills'
   | 'projects'
   | 'worktrees'
   | 'about'
@@ -48,7 +49,8 @@ export interface SettingsTab {
  * Notifications, Shortcuts, Providers, Models, Projects, About, then our
  * advanced Permissions and MCP servers pages (T6.3); T37 adds the real
  * Worktrees page after Projects; T79 adds the real Commands manager after
- * Models; T82 adds the real Agents manager right after Commands. Unimplemented OpenCode categories
+ * Models; T82 adds the real Agents manager right after Commands; T86 adds the
+ * real Skills manager right after Agents. Unimplemented OpenCode categories
  * (Extensions, Pairing, Browser, Experimental) are omitted rather than faked;
  * Notifications only exposes real toggles for this app's events (no
  * Questions, no named sound packs).
@@ -62,6 +64,7 @@ export const SETTINGS_TABS: readonly SettingsTab[] = [
   { id: 'models', label: 'Models' },
   { id: 'commands', label: 'Commands' },
   { id: 'agents', label: 'Agents' },
+  { id: 'skills', label: 'Skills' },
   { id: 'projects', label: 'Projects' },
   { id: 'worktrees', label: 'Worktrees' },
   { id: 'about', label: 'About' },

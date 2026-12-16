@@ -54,11 +54,13 @@ use opencode_core::permission::{PermissionDecision, PermissionRequest};
 use opencode_core::provider::ReasoningEffort;
 use opencode_core::{FileTracker, SnapshotManager};
 use opencode_integrations::config::{
-    catalog_for, delete_custom_agent as delete_custom_agent_file, load_config,
-    load_custom_agent_manager, load_custom_commands, load_model_catalog, load_opencode_mcp_import,
+    catalog_for, delete_custom_agent as delete_custom_agent_file,
+    delete_custom_skill as delete_custom_skill_file, load_config, load_custom_agent_manager,
+    load_custom_commands, load_custom_skill_manager, load_model_catalog, load_opencode_mcp_import,
     save_custom_agent as save_custom_agent_file, save_custom_command as save_custom_command_file,
-    ConfigError, ConfigPaths, ConfigScope, CustomAgentDefinition, CustomAgentInput,
-    CustomAgentToolPolicy, CustomCommandInput,
+    save_custom_skill as save_custom_skill_file, ConfigError, ConfigPaths, ConfigScope,
+    CustomAgentDefinition, CustomAgentInput, CustomAgentToolPolicy, CustomCommandInput,
+    CustomSkillInput,
 };
 use opencode_integrations::mcp::{
     McpAuthState, McpAuthStatus, McpManager, McpOAuthFlow, McpPromptRole, McpServerConfig,
@@ -84,10 +86,11 @@ use crate::bridge::{
 use crate::dto::{
     project_name, reasoning_variants, ComposerCommand, ComposerMcpPrompt,
     ComposerMcpPromptArgument, ComposerMenu, ComposerSkill, CustomAgentInputDto,
-    CustomAgentSettingDto, CustomCommandInputDto, HomeOverview, HomeSessionDto, McpAuthStatusDto,
-    McpImportApplyResult, McpImportPreview, McpPromptMessageDto, McpPromptResultDto, MessageDto,
-    ModelDto, ProjectDto, ReasoningVariantDto, SendPromptResult, SessionDetail, SessionDto,
-    SessionExport, SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
+    CustomAgentSettingDto, CustomCommandInputDto, CustomSkillInputDto, HomeOverview,
+    HomeSessionDto, McpAuthStatusDto, McpImportApplyResult, McpImportPreview, McpPromptMessageDto,
+    McpPromptResultDto, MessageDto, ModelDto, ProjectDto, ReasoningVariantDto, SendPromptResult,
+    SessionDetail, SessionDto, SessionExport, SettingsOverview, SteerPromptResult, UndoResult,
+    WorkspaceSnapshot,
 };
 use crate::export_file::write_session_export_file;
 use crate::mcp_auth::{McpAuthChangedEvent, McpAuthEventSink};
@@ -102,9 +105,10 @@ use crate::settings::{
     add_permission_rule, apply_general_model, apply_imported_mcp_server, apply_mcp_server,
     apply_permission, apply_subagent_model, apply_title_model, attach_custom_agents,
     build_settings_overview, canonical_action, canonical_effect, custom_agent_rows,
-    custom_command_settings, general_model_setting, mcp_server_settings, permission_setting,
-    remove_mcp_server, remove_permission_rule, set_mcp_server_enabled, subagent_model_setting,
-    title_model_setting, validate_general_model, validate_subagent_model, McpServerInput,
+    custom_command_settings, custom_skill_rows, general_model_setting, mcp_server_settings,
+    permission_setting, remove_mcp_server, remove_permission_rule, set_mcp_server_enabled,
+    subagent_model_setting, title_model_setting, validate_general_model, validate_subagent_model,
+    McpServerInput,
 };
 use crate::setup::{
     apply_onboarding_config, build_setup_info, persist_default_model, persist_reasoning_effort,
@@ -529,6 +533,12 @@ pub struct AppRuntime {
     /// the composer picker and `subagent` tool schema catch up; every new turn
     /// already builds a fresh runtime from the saved files.
     agents_dirty: AtomicBool,
+    /// T86: set when a custom-skill save/delete could not refresh the displayed
+    /// runtime immediately (a displayed turn was running, or the rebuild
+    /// failed). The next idle [`AppRuntime::snapshot`] retries the rebuild so
+    /// the `skill` tool registry (and the runtime's loaded skills) catch up;
+    /// every new turn already builds a fresh runtime from the saved files.
+    skills_dirty: AtomicBool,
     /// T70: one SQLite repository (one connection) shared by the display
     /// runtime and every concurrent turn runtime. Cloning the repository is
     /// cheap and serializes all DB writes inside the process.
@@ -547,6 +557,7 @@ fn overview_with_custom_agents(runtime: &Runtime, raw: &toml::Table) -> Settings
     let mut overview = build_settings_overview(&runtime.loaded.paths.global_config, raw);
     attach_custom_agents_live(runtime, &mut overview);
     attach_custom_commands(runtime, &mut overview);
+    attach_custom_skills(runtime, &mut overview);
     attach_mcp_capabilities(&runtime.mcp, &mut overview);
     overview
 }
@@ -628,6 +639,34 @@ fn attach_custom_commands(runtime: &Runtime, overview: &mut SettingsOverview) {
             overview.custom_command_notices =
                 vec![format!("could not list custom commands: {error}")];
         }
+    }
+}
+
+/// T86: attach the live custom-skill rows (project + global, read from disk so
+/// a save/delete is visible immediately without waiting for a runtime rebuild)
+/// and the non-fatal loader notices to a Settings overview. A listing failure
+/// never fails the whole overview: the list stays empty with a readable notice.
+fn attach_custom_skills(runtime: &Runtime, overview: &mut SettingsOverview) {
+    match load_custom_skill_manager(&runtime.loaded.paths) {
+        Ok(loaded) => {
+            overview.custom_skill_rows = custom_skill_rows(&loaded.entries);
+            overview.custom_skill_notices = loaded.notices;
+        }
+        Err(error) => {
+            overview.custom_skill_rows = Vec::new();
+            overview.custom_skill_notices = vec![format!("could not list custom skills: {error}")];
+        }
+    }
+}
+
+/// T86: map the wire scope string (`project` / `global`) to a config scope.
+fn skill_scope(scope: &str) -> Result<ConfigScope, String> {
+    match scope {
+        "project" => Ok(ConfigScope::Project),
+        "global" => Ok(ConfigScope::Global),
+        other => Err(format!(
+            "unknown skill scope `{other}`; expected `project` or `global`"
+        )),
     }
 }
 
@@ -856,6 +895,7 @@ impl AppRuntime {
             oauth_opener,
             update_in_progress: Arc::new(AtomicBool::new(false)),
             agents_dirty: AtomicBool::new(false),
+            skills_dirty: AtomicBool::new(false),
             shared_repository: std::sync::Mutex::new(initial_repository),
             shared_snapshots: std::sync::Mutex::new(initial_snapshots),
         }
@@ -4674,9 +4714,16 @@ impl AppRuntime {
             })
             .collect();
         let files = list_workspace_files(&runtime.workspace_root, MAX_WORKSPACE_FILES);
-        let skills = runtime
-            .loaded
-            .skills
+        // T86: reload the skill files for the menu so saves/deletes are visible
+        // at once (even while a displayed turn is running). The tolerant
+        // manager skips malformed/symlinked files with notices instead of
+        // failing the menu; a listing failure falls back to the skills loaded
+        // with the runtime.
+        let live_skills = match load_custom_skill_manager(&runtime.loaded.paths) {
+            Ok(loaded) => loaded.skills,
+            Err(_) => runtime.loaded.skills.clone(),
+        };
+        let skills = live_skills
             .values()
             .map(|skill| ComposerSkill {
                 id: skill.id.clone(),
@@ -4804,19 +4851,20 @@ impl AppRuntime {
         self.settings_overview().await
     }
 
-    /// T82: rebuild the displayed runtime after a custom-agent file change so
-    /// the composer primary-agent picker (`WorkspaceSnapshot.agents`) and the
-    /// `subagent` tool enum reflect the new definitions.
+    /// T82/T86: rebuild the displayed runtime after a custom-agent or
+    /// custom-skill file change so the composer primary-agent picker
+    /// (`WorkspaceSnapshot.agents`), the `subagent` tool enum and the `skill`
+    /// tool registry reflect the new definitions.
     ///
     /// Only runs when the displayed session is idle and no lifecycle transition
     /// is in progress; running turns (displayed or background) are never
     /// cancelled. Returns `Ok(true)` when the runtime was swapped and
     /// `Ok(false)` when the refresh was deferred or the rebuild failed;
-    /// `agents_dirty` stays set until a swap succeeds, so the next idle
-    /// [`AppRuntime::snapshot`] retries. Every new turn already builds a fresh
-    /// runtime from disk, so prompt/model/tool edits apply to the next turn
-    /// even when the display refresh was deferred.
-    async fn try_refresh_agents_runtime(&self) -> Result<bool, String> {
+    /// `agents_dirty`/`skills_dirty` stay set until a swap succeeds, so the
+    /// next idle [`AppRuntime::snapshot`] retries. Every new turn already builds
+    /// a fresh runtime from disk, so prompt/model/tool/skill edits apply to the
+    /// next turn even when the display refresh was deferred.
+    async fn try_refresh_manager_runtime(&self) -> Result<bool, String> {
         {
             let state = self.inner.lock().await;
             if state.retired || state.busy || state.transitioning || state.display_switching {
@@ -4841,7 +4889,7 @@ impl AppRuntime {
             Err(error) => {
                 tracing::warn!(
                     %error,
-                    "could not rebuild the runtime after a custom agent change"
+                    "could not rebuild the runtime after a custom agent or skill change"
                 );
                 return Ok(false);
             }
@@ -4885,6 +4933,7 @@ impl AppRuntime {
         };
         retire_runtime(old_bridge, old_runtime).await;
         self.agents_dirty.store(false, Ordering::Release);
+        self.skills_dirty.store(false, Ordering::Release);
         Ok(true)
     }
 
@@ -4942,7 +4991,7 @@ impl AppRuntime {
         // The file is saved: request a display-runtime refresh (immediate when
         // idle, deferred to the next idle snapshot while a displayed turn runs).
         self.agents_dirty.store(true, Ordering::Release);
-        if let Err(error) = self.try_refresh_agents_runtime().await {
+        if let Err(error) = self.try_refresh_manager_runtime().await {
             tracing::warn!(%error, "could not refresh the runtime after saving a custom agent");
         }
         self.settings_overview().await
@@ -4980,8 +5029,101 @@ impl AppRuntime {
             .map_err(|error| format!("could not delete agent `{name}`: {error}"))?
             .map_err(|error| error.to_string())?;
         self.agents_dirty.store(true, Ordering::Release);
-        if let Err(error) = self.try_refresh_agents_runtime().await {
+        if let Err(error) = self.try_refresh_manager_runtime().await {
             tracing::warn!(%error, "could not refresh the runtime after deleting a custom agent");
+        }
+        self.settings_overview().await
+    }
+
+    /// T86: create or edit one custom skill `SKILL.md`.
+    ///
+    /// `scope` is `project` (the active workspace's
+    /// `.opencode/skills/<id>/SKILL.md`) or `global`
+    /// (`<global config dir>/skills/<id>/SKILL.md`). Saving an id that already
+    /// exists in the same scope edits that file (unknown frontmatter keys and
+    /// comments are preserved; the write is atomic); the same id may exist in
+    /// both scopes, where the project skill overrides the global one. Ids are
+    /// limited to `[a-z0-9][a-z0-9_-]{0,31}` and may not be reserved ids.
+    ///
+    /// The Settings overview and `get_composer_menu` read the skill files live,
+    /// so the `@Skills` popup reflects the change immediately without a restart.
+    /// Saving is allowed while a turn runs (it affects future turns only): the
+    /// next turn builds a fresh runtime from disk with the new `skill` tool
+    /// registry. When the displayed session is idle the displayed runtime is
+    /// rebuilt immediately so the `skill` tool and system-prompt listing update;
+    /// while a displayed turn runs that refresh is deferred to the next idle
+    /// snapshot. Returns the refreshed [`SettingsOverview`].
+    pub async fn save_custom_skill(
+        &self,
+        input: CustomSkillInputDto,
+    ) -> Result<SettingsOverview, String> {
+        let runtime = self.require_runtime().await?;
+        {
+            let state = self.inner.lock().await;
+            if state.transitioning || state.display_switching {
+                return Err(
+                    "another workspace operation is in progress; try again in a moment".to_owned(),
+                );
+            }
+        }
+        let scope = skill_scope(&input.scope)?;
+        let skill = CustomSkillInput {
+            id: input.id,
+            name: input.name,
+            description: input.description,
+            body: input.body,
+            scope,
+        };
+        let paths = runtime.loaded.paths.clone();
+        let saved_id = skill.id.clone();
+        tokio::task::spawn_blocking(move || save_custom_skill_file(&paths, &skill))
+            .await
+            .map_err(|error| format!("could not save skill `{saved_id}`: {error}"))?
+            .map_err(|error| error.to_string())?;
+        // The file is saved: request a display-runtime refresh (immediate when
+        // idle, deferred to the next idle snapshot while a displayed turn runs).
+        self.skills_dirty.store(true, Ordering::Release);
+        if let Err(error) = self.try_refresh_manager_runtime().await {
+            tracing::warn!(%error, "could not refresh the runtime after saving a custom skill");
+        }
+        self.settings_overview().await
+    }
+
+    /// T86: delete one project or global custom skill `SKILL.md`.
+    ///
+    /// `scope` is `project` or `global`; the other scope and every extra file
+    /// in the skill folder (for example `scripts/` or `references/`) are
+    /// untouched. Only `SKILL.md` is removed; the skill folder (and an empty
+    /// `skills/` directory) is removed only when empty, never recursively. A
+    /// missing skill is a clean `skill \`id\` was not found in the <scope>
+    /// scope` error. Symlinked directories/folders/targets, non-regular
+    /// targets and path-like ids are refused. Allowed while a turn runs with the
+    /// same refresh policy as [`Self::save_custom_skill`]. Returns the refreshed
+    /// [`SettingsOverview`].
+    pub async fn delete_custom_skill(
+        &self,
+        id: &str,
+        scope: &str,
+    ) -> Result<SettingsOverview, String> {
+        let runtime = self.require_runtime().await?;
+        {
+            let state = self.inner.lock().await;
+            if state.transitioning || state.display_switching {
+                return Err(
+                    "another workspace operation is in progress; try again in a moment".to_owned(),
+                );
+            }
+        }
+        let scope = skill_scope(scope)?;
+        let paths = runtime.loaded.paths.clone();
+        let skill_id = id.to_owned();
+        tokio::task::spawn_blocking(move || delete_custom_skill_file(&paths, &skill_id, scope))
+            .await
+            .map_err(|error| format!("could not delete skill `{id}`: {error}"))?
+            .map_err(|error| error.to_string())?;
+        self.skills_dirty.store(true, Ordering::Release);
+        if let Err(error) = self.try_refresh_manager_runtime().await {
+            tracing::warn!(%error, "could not refresh the runtime after deleting a custom skill");
         }
         self.settings_overview().await
     }
@@ -5438,12 +5580,16 @@ impl AppRuntime {
 
     /// Build the JSON snapshot of the current state (runtime must exist).
     pub(crate) async fn snapshot(&self) -> Result<WorkspaceSnapshot, String> {
-        // T82: apply a deferred custom-agent runtime refresh before building
-        // the snapshot (a save/delete while a displayed turn ran defers it
-        // here, so the picker and `subagent` schema catch up once idle).
-        if self.agents_dirty.load(Ordering::Acquire) {
-            if let Err(error) = self.try_refresh_agents_runtime().await {
-                tracing::warn!(%error, "could not apply the deferred custom-agent refresh");
+        // T82/T86: apply a deferred custom-agent/custom-skill runtime refresh
+        // before building the snapshot (a save/delete while a displayed turn
+        // ran defers it here, so the picker, `subagent` schema and `skill`
+        // registry catch up once idle).
+        if self.agents_dirty.load(Ordering::Acquire) || self.skills_dirty.load(Ordering::Acquire) {
+            if let Err(error) = self.try_refresh_manager_runtime().await {
+                tracing::warn!(
+                    %error,
+                    "could not apply the deferred custom-agent/custom-skill refresh"
+                );
             }
         }
         let (runtime, session, mode, busy, running_session_id, running_session_ids, agent) = {

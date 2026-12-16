@@ -32,12 +32,13 @@ use opencode_core::permission::{
 };
 use opencode_integrations::config::{
     sanitize_url_for_display, CommandFileEntry, CustomAgentDefinition, CustomAgentFileEntry,
-    CustomAgentToolPolicy,
+    CustomAgentToolPolicy, SkillFileEntry,
 };
 
 use crate::dto::{
-    CustomAgentRowDto, CustomAgentSettingDto, CustomCommandSettingDto, McpOAuthSettingDto,
-    McpServerSettingDto, PermissionPatternDto, PermissionSettingDto, SettingsOverview,
+    CustomAgentRowDto, CustomAgentSettingDto, CustomCommandSettingDto, CustomSkillRowDto,
+    McpOAuthSettingDto, McpServerSettingDto, PermissionPatternDto, PermissionSettingDto,
+    SettingsOverview,
 };
 
 /// The nine canonical permission actions exposed by the desktop editor.
@@ -1475,7 +1476,36 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
         mcp_servers: mcp_server_settings(table),
         custom_commands: Vec::new(),
         custom_command_notices: Vec::new(),
+        custom_skill_rows: Vec::new(),
+        custom_skill_notices: Vec::new(),
     }
+}
+
+/// T86: every custom-skill file row (project + global, including a shadowed
+/// global row) for Settings → Skills. The instructions body is user content
+/// shown only in the user's own Settings editor.
+pub fn custom_skill_rows(entries: &[SkillFileEntry]) -> Vec<CustomSkillRowDto> {
+    entries
+        .iter()
+        .map(|entry| {
+            let definition = &entry.definition;
+            CustomSkillRowDto {
+                id: definition.id.clone(),
+                name: definition.name.clone(),
+                description: definition.description.clone(),
+                body: definition.body.clone(),
+                scope: match definition.scope {
+                    opencode_integrations::config::ConfigScope::Global => "global",
+                    opencode_integrations::config::ConfigScope::Project => "project",
+                }
+                .to_owned(),
+                path: opencode_core::normalize_path(&definition.path),
+                overrides_global: entry.overrides_global,
+                shadowed: entry.shadowed,
+                extra_fields: entry.extra_fields.clone(),
+            }
+        })
+        .collect()
 }
 
 /// Custom-command file rows (project + global, T79) for Settings → Commands. Rows stay
