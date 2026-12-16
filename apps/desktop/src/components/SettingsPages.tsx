@@ -7,7 +7,7 @@
 // Updates card and external links.
 import { useMemo, useState } from 'react';
 import { providerBlurb } from '../lib/onboarding';
-import { ExternalLink, Folder, KeyRound, Plus, RefreshCw, Search, X } from 'lucide-react';
+import { Check, ExternalLink, Folder, KeyRound, Play, Plus, RefreshCw, Search, X } from 'lucide-react';
 import type { HomeOverview, ModelDto, SetupInfo, SetupProvider } from '../contract';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
@@ -38,7 +38,16 @@ import {
   type UiPreferences,
   type ZoomPercent,
 } from '../lib/preferences';
-import { SOUND_TOGGLES } from '../lib/sounds';
+import {
+  SOUND_PACKS,
+  SOUND_TOGGLES,
+  clampSoundVolume,
+  playUiSound,
+  soundPackFor,
+  soundVolumeLabel,
+  type SoundPackId,
+} from '../lib/sounds';
+import { THEME_PRESETS } from '../lib/themes';
 import {
   filterSetupProviders,
   groupModelsByProvider,
@@ -325,12 +334,47 @@ export function AppearancePanel({
             onChange={(next) => onChangePreferences({ colorScheme: next })}
           />
         </Row>
-        <Row
-          title="Theme"
-          description="Bundled surface."
-        >
-          <span className="settings-static-value">TruongCode Dark / Light</span>
-        </Row>
+        <div className="settings-pref-block">
+          <div className="settings-pref-copy">
+            <div className="settings-pref-title">Theme preset</div>
+            <div className="settings-pref-desc">
+              Dark presets apply when the scheme resolves to Dark; Light uses Daylight.
+            </div>
+          </div>
+          <div className="theme-preset-grid" role="radiogroup" aria-label="Theme preset">
+            {THEME_PRESETS.map((preset) => {
+              const selected = preferences.themePreset === preset.id;
+              return (
+                <label
+                  key={preset.id}
+                  className={`theme-preset-card${selected ? ' is-selected' : ''}`}
+                  data-theme-option={preset.id}
+                >
+                  <input
+                    className="theme-preset-radio"
+                    type="radio"
+                    name="theme-preset"
+                    value={preset.id}
+                    checked={selected}
+                    onChange={() => onChangePreferences({ themePreset: preset.id })}
+                  />
+                  <span className="theme-preset-swatch" aria-hidden="true">
+                    {preset.swatches.map((color, index) => (
+                      <span key={`${preset.id}-${index}`} style={{ background: color }} />
+                    ))}
+                  </span>
+                  <span className="theme-preset-copy">
+                    <span className="theme-preset-name">
+                      {preset.label}
+                      {selected ? <Check size={12} aria-hidden="true" /> : null}
+                    </span>
+                    <span className="theme-preset-desc">{preset.description}</span>
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        </div>
         <Row
           title="UI Font"
           description="Interface font."
@@ -1090,6 +1134,14 @@ export function NotificationsPanel({
   permission: 'unknown' | 'granted' | 'denied' | 'unsupported';
   onRequestPermission: () => void;
 }) {
+  const pack = soundPackFor(preferences.soundPack);
+  const volume = clampSoundVolume(preferences.soundVolume);
+  // Preview is an explicit audition: it ignores the per-event enable toggles
+  // (so a pack can be heard before enabling anything) but respects volume —
+  // at 0 the button is disabled because playUiSound is a true mute.
+  function previewSound() {
+    playUiSound('agent', undefined, { pack: preferences.soundPack, volume });
+  }
   return (
     <section aria-labelledby="settings-notifications-title">
       <div className="settings-page-head">
@@ -1157,6 +1209,57 @@ export function NotificationsPanel({
             />
           </Row>
         ))}
+      </div>
+
+      <h4 className="settings-section-heading">Sound pack</h4>
+      <div className="card settings-pref-card" role="group" aria-label="Sound pack and volume">
+        <Row title="Sound pack" description={pack.description}>
+          <select
+            className="settings-select"
+            aria-label="Sound pack"
+            value={preferences.soundPack}
+            onChange={(event) =>
+              onChangePreferences({ soundPack: event.target.value as SoundPackId })
+            }
+          >
+            {SOUND_PACKS.map((entry) => (
+              <option key={entry.id} value={entry.id}>
+                {entry.label}
+              </option>
+            ))}
+          </select>
+        </Row>
+        <Row title="Volume" description="Master level for all chimes. 0 mutes.">
+          <div className="sound-volume-control">
+            <input
+              type="range"
+              className="sound-volume-slider"
+              min={0}
+              max={100}
+              step={5}
+              value={volume}
+              aria-label="Sound volume"
+              aria-valuetext={soundVolumeLabel(volume)}
+              onChange={(event) =>
+                onChangePreferences({ soundVolume: clampSoundVolume(Number(event.target.value)) })
+              }
+            />
+            <span className="sound-volume-value" aria-hidden="true">
+              {soundVolumeLabel(volume)}
+            </span>
+            <button
+              type="button"
+              className="button sound-preview-button"
+              onClick={previewSound}
+              disabled={volume === 0}
+              aria-label="Preview sound pack"
+              title="Preview the Agent chime with this pack and volume."
+            >
+              <Play size={11} aria-hidden="true" />
+              Preview
+            </button>
+          </div>
+        </Row>
       </div>
     </section>
   );

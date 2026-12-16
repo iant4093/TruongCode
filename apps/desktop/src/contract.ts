@@ -44,7 +44,8 @@ export type PermissionAction =
   | 'shell'
   | 'webfetch'
   | 'subagent'
-  | 'mcp';
+  | 'mcp'
+  | 'browser';
 export type PermissionDecision = 'allow' | 'allow_always' | 'deny';
 export type TurnStopReason = 'completed' | 'max_steps' | 'cancelled' | 'error';
 export type DiagnosticSeverity = 'error' | 'warning' | 'information' | 'hint';

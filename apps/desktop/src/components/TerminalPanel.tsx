@@ -28,7 +28,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { Terminal, type ITheme } from '@xterm/xterm';
+import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import {
@@ -58,6 +58,7 @@ import {
 } from '../contract';
 import { copyToClipboard, readClipboardText } from '../lib/clipboard';
 import { openExternalUrl } from '../lib/tauri';
+import { currentResolvedScheme, currentThemePreset, terminalThemeFor } from '../lib/themes';
 import {
   TERMINAL_DEFAULT_HEIGHT,
   TERMINAL_FONT_SIZE,
@@ -113,64 +114,6 @@ interface TerminalMenuState {
 
 type TerminalMenuAction = 'copy' | 'paste' | 'select-all' | 'clear' | 'new' | 'close';
 
-/** Dark xterm theme matching the Codex Dark workbench surface. */
-const DARK_TERMINAL_THEME: ITheme = {
-  background: '#0d0d0d',
-  foreground: '#e8e8e8',
-  cursor: '#e8e8e8',
-  cursorAccent: '#0d0d0d',
-  selectionBackground: 'rgba(255, 255, 255, 0.24)',
-  selectionInactiveBackground: 'rgba(255, 255, 255, 0.13)',
-  scrollbarSliderBackground: 'rgba(255, 255, 255, 0.16)',
-  scrollbarSliderHoverBackground: 'rgba(255, 255, 255, 0.28)',
-  scrollbarSliderActiveBackground: 'rgba(255, 255, 255, 0.38)',
-  black: '#1f1f1f',
-  red: '#e06c75',
-  green: '#98c379',
-  yellow: '#e5c07b',
-  blue: '#61afef',
-  magenta: '#c678dd',
-  cyan: '#56b6c2',
-  white: '#d6d6d6',
-  brightBlack: '#6e6e6e',
-  brightRed: '#ff7b86',
-  brightGreen: '#b5e890',
-  brightYellow: '#ffd68a',
-  brightBlue: '#82c4ff',
-  brightMagenta: '#e39ff0',
-  brightCyan: '#7fd6e0',
-  brightWhite: '#ffffff',
-};
-
-/** Light xterm theme matching the Light workbench surface (`#fbfaf7`). */
-const LIGHT_TERMINAL_THEME: ITheme = {
-  background: '#fbfaf7',
-  foreground: '#22211d',
-  cursor: '#22211d',
-  cursorAccent: '#fbfaf7',
-  selectionBackground: 'rgba(45, 93, 149, 0.22)',
-  selectionInactiveBackground: 'rgba(45, 93, 149, 0.12)',
-  scrollbarSliderBackground: 'rgba(31, 30, 27, 0.22)',
-  scrollbarSliderHoverBackground: 'rgba(31, 30, 27, 0.34)',
-  scrollbarSliderActiveBackground: 'rgba(31, 30, 27, 0.46)',
-  black: '#22211d',
-  red: '#b3382f',
-  green: '#2c7a44',
-  yellow: '#8a651a',
-  blue: '#2d5d95',
-  magenta: '#8a3fa0',
-  cyan: '#1f7a7a',
-  white: '#7a766d',
-  brightBlack: '#6f6a60',
-  brightRed: '#c94a3f',
-  brightGreen: '#3a9458',
-  brightYellow: '#a57d26',
-  brightBlue: '#3d74b3',
-  brightMagenta: '#a052b8',
-  brightCyan: '#2a9292',
-  brightWhite: '#4a473f',
-};
-
 function isMacPlatform(): boolean {
   if (typeof navigator === 'undefined') return false;
   return /Mac/i.test(`${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`);
@@ -178,17 +121,6 @@ function isMacPlatform(): boolean {
 
 function pasteShortcutLabel(isMac: boolean): string {
   return isMac ? '⌘V' : 'Ctrl+Shift+V';
-}
-
-/** Current xterm theme, synced with `data-resolved-scheme` (dark default). */
-function resolvedTerminalTheme(): ITheme {
-  if (
-    typeof document !== 'undefined' &&
-    document.documentElement.dataset.resolvedScheme === 'light'
-  ) {
-    return LIGHT_TERMINAL_THEME;
-  }
-  return DARK_TERMINAL_THEME;
 }
 
 /** Effective monospace stack (`--font-mono`, driven by Settings → code font). */
@@ -220,7 +152,7 @@ function terminalOptions() {
     minimumContrastRatio: 1,
     rightClickSelectsWord: false,
     scrollback: TERMINAL_SCROLLBACK,
-    theme: resolvedTerminalTheme(),
+    theme: terminalThemeFor(currentResolvedScheme(), currentThemePreset()),
   };
 }
 
@@ -798,12 +730,12 @@ function TerminalPanelImpl({
   }, [fitActive]);
 
   // Sync xterm theme + code font with the app's live appearance settings
-  // (`data-resolved-scheme` covers System→Light OS switches; `style` covers
-  // Settings → code font changes).
+  // (`data-resolved-scheme` covers System→Light OS switches, `data-theme-preset`
+  // covers curated presets (T40); `style` covers Settings → code font changes).
   useEffect(() => {
     const root = document.documentElement;
     const applyAppearance = () => {
-      const theme = resolvedTerminalTheme();
+      const theme = terminalThemeFor(currentResolvedScheme(), currentThemePreset());
       const fontFamily = currentMonoFont();
       for (const runtime of runtimesRef.current.values()) {
         runtime.term.options.theme = theme;
@@ -812,7 +744,7 @@ function TerminalPanelImpl({
       requestAnimationFrame(() => fitActive());
     };
     const observer = new MutationObserver(applyAppearance);
-    observer.observe(root, { attributes: true, attributeFilter: ['data-resolved-scheme', 'style'] });
+    observer.observe(root, { attributes: true, attributeFilter: ['data-resolved-scheme', 'data-theme-preset', 'style'] });
     return () => observer.disconnect();
   }, [fitActive]);
 

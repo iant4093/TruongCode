@@ -1,11 +1,12 @@
-// Typed, validated UI preferences persisted in localStorage (T9 + T10).
+// Typed, validated UI preferences persisted in localStorage (T9 + T10 + T40).
 //
 // Presentation-only settings that apply immediately and survive restarts:
 // Show agent, spellcheck, auto-accept permissions, colour scheme (Dark / Light
 // / System), UI zoom (90–120%), reduce motion (System/On/Off), UI & code font
 // stacks, desktop notification toggles (Agent/Permissions/Errors), in-app
-// sound toggles (Agent/Permissions/Errors/Interface), hidden model ids and
-// the model picker's favourite ids (T18).
+// sound toggles (Agent/Permissions/Errors/Interface), sound pack + master
+// volume (T40), theme preset (T40), hidden model ids and the model picker's
+// favourite ids (T18).
 // Backend config and permissions remain the source of truth for anything
 // security/model-related; nothing here is read by the Rust host.
 //
@@ -14,6 +15,19 @@
 
 import type { ModelDto } from '../contract';
 import { MAX_OPEN_TABS, normalizeActiveTabId, normalizeOpenTabs, type OpenTab } from './tabs';
+import {
+  DEFAULT_THEME_PRESET,
+  normalizeThemePreset,
+  resolveScheme,
+  type ThemePresetId,
+} from './themes';
+import {
+  DEFAULT_SOUND_PACK,
+  DEFAULT_SOUND_VOLUME,
+  clampSoundVolume,
+  normalizeSoundPack,
+  type SoundPackId,
+} from './sounds';
 
 export type ColorSchemePref = 'dark' | 'light' | 'system';
 export type ReduceMotionPref = 'system' | 'on' | 'off';
@@ -32,6 +46,8 @@ export interface UiPreferences {
   autoAcceptPermissions: boolean;
   /** Dark (default), Light, or System (follows prefers-color-scheme live). */
   colorScheme: ColorSchemePref;
+  /** Curated dark-scheme palette (T40): default / midnight / graphite / warm. Light uses Daylight. */
+  themePreset: ThemePresetId;
   /** Whole-shell zoom percentage. */
   zoom: ZoomPercent;
   /** System follows prefers-reduced-motion; On disables animations app-wide; Off allows them. */
@@ -49,6 +65,10 @@ export interface UiPreferences {
   soundPermissions: boolean;
   soundErrors: boolean;
   soundInterface: boolean;
+  /** Synthesized chime pack (T40): default / soft / crisp. */
+  soundPack: SoundPackId;
+  /** Master chime volume 0–100 (T40); 0 mutes, 100 = original loudness. */
+  soundVolume: number;
   /** Model ids hidden from the composer model picker. */
   hiddenModels: string[];
   /** Model ids starred in the searchable model picker (T18); shown as a Favourites section. */
@@ -70,6 +90,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   spellcheck: true,
   autoAcceptPermissions: false,
   colorScheme: 'dark',
+  themePreset: DEFAULT_THEME_PRESET,
   zoom: 100,
   reduceMotion: 'system',
   uiFont: 'system',
@@ -81,6 +102,8 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   soundPermissions: true,
   soundErrors: false,
   soundInterface: false,
+  soundPack: DEFAULT_SOUND_PACK,
+  soundVolume: DEFAULT_SOUND_VOLUME,
   hiddenModels: [],
   favouriteModels: [],
   interfaceLayout: 'side',
@@ -193,6 +216,8 @@ export function parsePreferences(raw: unknown): UiPreferences {
     spellcheck: boolOr(raw.spellcheck, DEFAULT_PREFERENCES.spellcheck),
     autoAcceptPermissions: boolOr(raw.autoAcceptPermissions, DEFAULT_PREFERENCES.autoAcceptPermissions),
     colorScheme: schemeOk ? (raw.colorScheme as ColorSchemePref) : DEFAULT_PREFERENCES.colorScheme,
+    // T40: unknown/corrupt presets & packs fall back to Default; volume clamps to 0–100.
+    themePreset: normalizeThemePreset(raw.themePreset),
     zoom: zoomOk ? (raw.zoom as ZoomPercent) : DEFAULT_PREFERENCES.zoom,
     reduceMotion:
       raw.reduceMotion === 'on' || raw.reduceMotion === 'off' || raw.reduceMotion === 'system'
@@ -207,6 +232,8 @@ export function parsePreferences(raw: unknown): UiPreferences {
     soundPermissions: boolOr(raw.soundPermissions, DEFAULT_PREFERENCES.soundPermissions),
     soundErrors: boolOr(raw.soundErrors, DEFAULT_PREFERENCES.soundErrors),
     soundInterface: boolOr(raw.soundInterface, DEFAULT_PREFERENCES.soundInterface),
+    soundPack: normalizeSoundPack(raw.soundPack),
+    soundVolume: clampSoundVolume(raw.soundVolume ?? DEFAULT_PREFERENCES.soundVolume),
     hiddenModels: normalizeModelIds(raw.hiddenModels),
     favouriteModels: normalizeModelIds(raw.favouriteModels),
     interfaceLayout: layoutOk ? (raw.interfaceLayout as InterfaceLayout) : DEFAULT_PREFERENCES.interfaceLayout,
@@ -271,12 +298,18 @@ export interface DocumentPreferenceInput
   extends Pick<UiPreferences, 'zoom' | 'reduceMotion' | 'colorScheme'> {
   uiFont?: UiFontId;
   codeFont?: CodeFontId;
+  themePreset?: ThemePresetId;
 }
+
+/** Window event fired when the resolved scheme or theme preset changes (T40). */
+export const APPEARANCE_CHANGE_EVENT = 'truongcode:appearance-change';
 
 /**
  * Apply document-level preferences: `--ui-zoom` (consumed by the app-frame CSS),
  * `data-reduce-motion` (System/On/Off), `data-color-scheme`
- * (dark/light/system), `--font-sans` + `--font-mono` stacks, and `data-zoom`.
+ * (dark/light/system), `--font-sans` + `--font-mono` stacks, `data-zoom`, and
+ * (T40) `data-theme-preset` + `data-resolved-scheme` for the curated palette
+ * and light/dark Shiki + xterm themes.
  * Safe to call repeatedly and in non-browser tests.
  */
 export function applyPreferencesToDocument(
@@ -284,6 +317,8 @@ export function applyPreferencesToDocument(
   root: HTMLElement | null = typeof document === 'undefined' ? null : document.documentElement,
 ): void {
   if (root === null) return;
+  const previousResolved = root.dataset.resolvedScheme;
+  const previousTheme = root.dataset.themePreset;
   const scale = prefs.zoom / 100;
   root.style.setProperty('--ui-zoom', String(scale));
   root.style.setProperty('--font-sans', uiFontStack(prefs.uiFont ?? 'system'));
@@ -291,6 +326,7 @@ export function applyPreferencesToDocument(
   root.dataset.zoom = String(prefs.zoom);
   root.dataset.reduceMotion = prefs.reduceMotion;
   root.dataset.colorScheme = prefs.colorScheme;
+  const themePreset = normalizeThemePreset(prefs.themePreset);
   // Resolve System against the OS preference so the CSS only needs one
   // `html[data-resolved-scheme='light']` branch; App re-applies this on
   // matchMedia change so a live OS switch repaints immediately.
@@ -303,8 +339,23 @@ export function applyPreferencesToDocument(
   } catch {
     prefersLight = false;
   }
-  root.dataset.resolvedScheme =
-    prefs.colorScheme === 'system' ? (prefersLight ? 'light' : 'dark') : prefs.colorScheme;
+  const resolved = resolveScheme(prefs.colorScheme, prefersLight);
+  root.dataset.resolvedScheme = resolved;
+  root.dataset.themePreset = themePreset;
+  // T40: let live code highlighters (MarkdownView Shiki) re-render when the
+  // resolved scheme or preset actually changes. App already re-applies this on
+  // OS scheme changes; no reload is needed for light↔dark syntax or presets.
+  if (
+    (previousResolved !== resolved || previousTheme !== themePreset) &&
+    typeof window !== 'undefined' &&
+    typeof window.dispatchEvent === 'function'
+  ) {
+    try {
+      window.dispatchEvent(new Event(APPEARANCE_CHANGE_EVENT));
+    } catch {
+      /* appearance still applies through the dataset attributes */
+    }
+  }
 }
 
 /** True when `modelId` is hidden from the picker. */

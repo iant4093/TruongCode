@@ -209,7 +209,7 @@ import {
   type DesktopNotificationKind,
   type NotificationContext,
 } from './lib/notifications';
-import { playUiSound, soundEnabled, type UiSoundKind } from './lib/sounds';
+import { playSoundForPreferences, soundEnabled, type UiSoundKind } from './lib/sounds';
 import {
   ZOOM_OPTIONS,
   applyPreferencesToDocument,
@@ -1686,7 +1686,9 @@ export function App() {
   /** Play the in-app chime when enabled for this event and the session is not muted. */
   function maybePlaySound(kind: UiSoundKind, sessionId?: string | null): void {
     if (isSilencedNow(sessionId)) return;
-    if (soundEnabled(ref.current.preferences, kind)) playUiSound(kind);
+    if (soundEnabled(ref.current.preferences, kind)) {
+      playSoundForPreferences(kind, ref.current.preferences);
+    }
   }
 
   function activeSessionTitle(): string {
@@ -6933,7 +6935,7 @@ export function App() {
     const isNew =
       cur.phase === 'ready' && cur.view === 'workbench' && cur.board.turns.length === 0;
     if (isNew && !wasEmptyThreadRef.current && cur.preferences.soundInterface) {
-      playUiSound('interface');
+      playSoundForPreferences('interface', cur.preferences);
     }
     wasEmptyThreadRef.current = isNew;
   }, [state.phase, state.view, state.board.turns.length]);

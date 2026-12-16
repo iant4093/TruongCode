@@ -2,14 +2,19 @@
 // (raw HTML escaped + DOMPurify allowlist); code blocks are highlighted with
 // the lazy Shiki highlighter once it is ready and stay escaped plaintext before
 // that. A delegated click handler powers the per-block copy buttons.
+// T40: appearance changes (resolved scheme / theme preset) bump a tick so
+// fenced code blocks re-highlight with the matching light/dark Shiki theme
+// without a reload.
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { FC, MouseEvent } from 'react';
 import { copyToClipboard } from '../lib/clipboard';
 import { ensureHighlighter, highlightCode, isHighlighterReady } from '../lib/highlight';
 import { renderMarkdown } from '../lib/markdown';
+import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
 
 const MarkdownViewImpl: FC<{ text: string }> = ({ text }) => {
   const [ready, setReady] = useState<boolean>(() => isHighlighterReady());
+  const [appearanceTick, setAppearanceTick] = useState(0);
   const timers = useRef<Set<number>>(new Set());
 
   useEffect(() => {
@@ -26,6 +31,13 @@ const MarkdownViewImpl: FC<{ text: string }> = ({ text }) => {
   }, [ready]);
 
   useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onAppearanceChange = () => setAppearanceTick((tick) => tick + 1);
+    window.addEventListener(APPEARANCE_CHANGE_EVENT, onAppearanceChange);
+    return () => window.removeEventListener(APPEARANCE_CHANGE_EVENT, onAppearanceChange);
+  }, []);
+
+  useEffect(() => {
     const pending = timers.current;
     return () => {
       for (const timer of pending) {
@@ -37,7 +49,7 @@ const MarkdownViewImpl: FC<{ text: string }> = ({ text }) => {
 
   const html = useMemo(
     () => renderMarkdown(text, ready ? { highlight: highlightCode } : {}),
-    [text, ready],
+    [text, ready, appearanceTick],
   );
 
   async function handleClick(event: MouseEvent<HTMLDivElement>) {
