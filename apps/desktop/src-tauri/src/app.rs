@@ -93,8 +93,9 @@ use crate::dto::{
     CustomAgentSettingDto, CustomCommandInputDto, CustomSkillInputDto, HomeOverview,
     HomeSessionDto, McpAuthStatusDto, McpImportApplyResult, McpImportPreview, McpPromptMessageDto,
     McpPromptResultDto, MessageDto, ModelDto, MoveTargetGroup, MoveTargetKind, MoveTargetLocation,
-    MoveTargets, ProjectDto, ReasoningVariantDto, SendPromptResult, SessionDetail, SessionDto,
-    SessionExport, SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
+    MoveTargets, ProjectDto, ReasoningVariantDto, ReviewPatchExport, SendPromptResult,
+    SessionDetail, SessionDto, SessionExport, SettingsOverview, SteerPromptResult, UndoResult,
+    WorkspaceSnapshot,
 };
 use crate::export_file::write_session_export_file;
 use crate::mcp_auth::{McpAuthChangedEvent, McpAuthEventSink};
@@ -106,6 +107,7 @@ use crate::questions::{
     parse_question_id, PendingQuestion, QuestionAnswerInput, QuestionBroker, QuestionError,
     QuestionResolved,
 };
+use crate::review_patch::{assemble_review_patch, resolve_patch_path, write_review_patch_file};
 use crate::settings::{
     add_permission_rule, apply_general_model, apply_imported_mcp_server, apply_mcp_server,
     apply_permission, apply_subagent_model, apply_title_model, attach_custom_agents,
@@ -5814,6 +5816,44 @@ impl AppRuntime {
         joined.map_err(|error| match error {
             opencode_core::snapshot::SnapshotError::Other(message) => message,
             other => format!("failed to review changes: {other}"),
+        })
+    }
+
+    /// T92: re-read a review source on the host, assemble its unified patch
+    /// and atomically write it to the `.patch` path chosen in the native save
+    /// dialog.
+    ///
+    /// `source` / `base` / `session_id` go through [`Self::review_changes`]
+    /// unchanged (same guards and clean errors), so the exported bytes come
+    /// from the live source rather than from caller-supplied content.
+    /// `file` optionally restricts the patch to one reviewed path — an unknown
+    /// path, an empty review or a selected file with no patch content is a
+    /// clean error. The destination is validated first (absolute, existing
+    /// parent, `.patch` enforced/appended), then written via a same-directory
+    /// temp file + fsync + rename. The patch is capped at 8 MiB.
+    pub async fn export_review_patch(
+        &self,
+        path: &str,
+        source: Option<&str>,
+        base: Option<&str>,
+        session_id: Option<&str>,
+        file: Option<&str>,
+    ) -> Result<ReviewPatchExport, String> {
+        // Validate the destination before re-reading the review so a bad path
+        // is a quick clean error and no review work is wasted.
+        resolve_patch_path(path)?;
+        let review = self
+            .review_changes(source.unwrap_or("session"), base, session_id)
+            .await?;
+        let patch = assemble_review_patch(&review.files, file)?;
+        let saved = write_review_patch_file(path, &patch.text)?;
+        Ok(ReviewPatchExport {
+            path: saved.to_string_lossy().into_owned(),
+            bytes: patch.text.len(),
+            files: patch.files,
+            binary: patch.binary,
+            truncated: patch.truncated,
+            skipped: patch.skipped,
         })
     }
 

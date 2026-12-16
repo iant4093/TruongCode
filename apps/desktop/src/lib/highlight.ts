@@ -1,4 +1,4 @@
-// Lazy Shiki highlighter for fenced Markdown code blocks.
+// Lazy Shiki highlighter for fenced Markdown code blocks and T92 Review diffs.
 //
 // Uses Shiki's JavaScript regex engine (`shiki/engine/javascript`) instead of
 // the Oniguruma wasm build: the Tauri CSP is `default-src 'self'` (no
@@ -11,6 +11,12 @@
 // the highlighter is ready (or when a language is not in the bundled subset),
 // and callers fall back to escaped plaintext. Nothing here can block or break
 // streaming Markdown.
+//
+// T92: `highlightTokens` exposes the same lazy highlighter as structured,
+// per-line tokens (`content` / `color` / `fontStyle`) instead of HTML so the
+// Review diff can render React spans — untrusted diff text never touches
+// `dangerouslySetInnerHTML`. The bundled language subset gains Java, C and C++
+// (still code-split, loaded with the single lazy highlighter).
 //
 // T40: the highlighter loads a small curated set of themes and picks one per
 // resolved scheme / palette (light → `github-light-high-contrast`, never dark
@@ -25,6 +31,16 @@ import { currentShikiTheme, type CodeThemeId } from './themes';
 export const SHIKI_THEME = 'houston';
 
 type Highlighter = Awaited<ReturnType<typeof createHighlighterCore>>;
+
+/** One Shiki token flattened to the fields the Review diff renders. */
+export interface HighlightToken {
+  /** Exact source text of the token (concatenation per line equals the line). */
+  content: string;
+  /** Theme foreground colour (hex), when the theme set one. */
+  color?: string;
+  /** Shiki/vscode-textmate FontStyle bitmask (1 italic, 2 bold, 4 underline, 8 strikethrough). */
+  fontStyle?: number;
+}
 
 // Curated theme set: one per dark preset + a dedicated light syntax theme.
 // Loaded with the highlighter (tiny, code-split with the first code block).
@@ -58,6 +74,9 @@ const LANGUAGE_LOADERS = [
   () => import('@shikijs/langs/sql'),
   () => import('@shikijs/langs/go'),
   () => import('@shikijs/langs/diff'),
+  () => import('@shikijs/langs/java'),
+  () => import('@shikijs/langs/c'),
+  () => import('@shikijs/langs/cpp'),
 ] as const;
 
 /** Fenced languages rendered as plain escaped text without Shiki. */
@@ -143,6 +162,51 @@ export function highlightCode(code: string, rawLang: string): string | null {
       return null;
     }
     return highlighter.codeToHtml(code, { lang, theme: currentShikiTheme() });
+  } catch (error) {
+    console.warn(`TruongCode: could not highlight \`${lang}\` code; using plain text.`, error);
+    return null;
+  }
+}
+
+/**
+ * T92: tokenize `code` with the theme for the current resolved scheme +
+ * preset (or an explicit `themeOverride` for tests/diagnostics) and return
+ * one token array per input line. Returns `null` when the highlighter is not
+ * ready, the language is not in the bundled subset, or tokenization fails —
+ * callers fall back to plain escaped text (a single React text node).
+ *
+ * Pure JS regex engine, no HTML string: the Review diff renders each token's
+ * `content` as a React text child, so `<script>`, event handlers and `&` are
+ * escaped by React exactly like plain diff text. Token text is never parsed as
+ * HTML and never reaches `dangerouslySetInnerHTML`.
+ */
+export function highlightTokens(
+  code: string,
+  rawLang: string,
+  themeOverride?: CodeThemeId,
+): HighlightToken[][] | null {
+  if (highlighter === null) {
+    return null;
+  }
+  const lang = normalizeLanguage(rawLang);
+  if (PLAIN_LANGUAGES.has(lang)) {
+    return null;
+  }
+  try {
+    if (!highlighter.getLoadedLanguages().includes(lang)) {
+      return null;
+    }
+    const result = highlighter.codeToTokens(code, {
+      lang,
+      theme: themeOverride ?? currentShikiTheme(),
+    });
+    return result.tokens.map((line) =>
+      line.map((token) => ({
+        content: token.content,
+        ...(token.color !== undefined ? { color: token.color } : {}),
+        ...(typeof token.fontStyle === 'number' ? { fontStyle: token.fontStyle } : {}),
+      })),
+    );
   } catch (error) {
     console.warn(`TruongCode: could not highlight \`${lang}\` code; using plain text.`, error);
     return null;

@@ -37,9 +37,23 @@
 // source switches, and are flagged `changed` / `moved` / detached when the
 // diff no longer matches the anchored line text. The pure model lives in
 // `lib/reviewComments.ts`; the diff renderer is `ReviewDiff.tsx`.
+//
+// T92: the Review diff gets lazy Shiki syntax highlighting (ReviewDiff +
+// `lib/reviewHighlight.ts`), per-file collapse/expand (state lives here per
+// file path; reset on close/reopen/source/session switches, not persisted),
+// and Copy patch / Copy file patch / Export patch (save dialog → host
+// `export_review_patch` re-reads the review and writes a real unified patch
+// atomically; `lib/reviewPatch.ts` mirrors the assembly for clipboard copies).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ChevronDown,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  ClipboardCopy,
+  Copy,
+  Download,
   FileDiff,
   FileMinus,
   FilePen,
@@ -52,6 +66,8 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import {
+  exportReviewPatch,
+  pickReviewPatchPath,
   reviewChanges,
   type ReviewFileStatus,
   type ReviewSource,
@@ -69,9 +85,18 @@ import {
   reviewBaseOptions,
   reviewEmptyMessage,
   reviewSourceAvailability,
+  reviewStatusLabel,
   reviewSummary,
   selectedReviewBase,
 } from '../lib/review';
+import {
+  buildReviewPatch,
+  defaultReviewPatchPath,
+  reviewPatchCopiedToast,
+  reviewPatchSavedToast,
+} from '../lib/reviewPatch';
+import { copyToClipboard } from '../lib/clipboard';
+import { emitToast } from '../lib/toastBus';
 import { QUOTE_COPY, type QuoteDraft } from '../lib/messageQuotes';
 import {
   clearTranscriptSelection,
@@ -194,6 +219,17 @@ export function ReviewPanel({
   const [showComments, setShowComments] = useState(true);
   const [composer, setComposer] = useState<ReviewComposerState | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  // T92: per-file collapse state (file paths whose diff body is collapsed).
+  // In-memory only: resets on close/reopen, session/workspace/source/base
+  // switches; a refresh keeps the collapsed state for files still present.
+  // Default is expanded for every file.
+  const [collapsedPaths, setCollapsedPaths] = useState<ReadonlySet<string>>(
+    () => new Set<string>(),
+  );
+  // T92: export patch in flight (save dialog + host write); disables the
+  // export buttons and shows the busy indicator.
+  const [patchBusy, setPatchBusy] = useState(false);
+  const patchBusyRef = useRef(false);
   const [focusRequest, setFocusRequest] = useState<
     | { kind: 'line'; key: string }
     | { kind: 'comment'; commentId: string; action: string }
@@ -233,6 +269,8 @@ export function ReviewPanel({
     setComposer(null);
     setConfirmDeleteId(null);
     setShowComments(true);
+    setCollapsedPaths(new Set<string>());
+    setPatchBusy(false);
   }, [sessionId, workspace, changeExpanded]);
 
   // Reopening the tab starts fresh; closing (dock closed, tab switched or
@@ -245,6 +283,8 @@ export function ReviewPanel({
       setBase(null);
       setComposer(null);
       setConfirmDeleteId(null);
+      setCollapsedPaths(new Set<string>());
+      setPatchBusy(false);
     }
   }, [open, changeExpanded]);
 
@@ -253,6 +293,8 @@ export function ReviewPanel({
     setSelectedPath(null);
     setComposer(null);
     setConfirmDeleteId(null);
+    setCollapsedPaths(new Set<string>());
+    setPatchBusy(false);
   }, [source, base]);
 
   // Switching files drops any half-written composer / delete confirmation so a
@@ -388,6 +430,40 @@ export function ReviewPanel({
     return counts;
   }, [files, workspaceComments]);
   const workspaceCommentCount = workspaceComments.length;
+
+  // --- T92: collapse state + patch builds ----------------------------------
+  const collapsibleFiles = useMemo(
+    () => files.filter((file) => !file.binary && file.diff.length > 0),
+    [files],
+  );
+  const allCollapsed =
+    collapsibleFiles.length > 0 &&
+    collapsibleFiles.every((file) => collapsedPaths.has(file.path));
+  const selectedCollapsible =
+    selected !== null && !selected.binary && selected.diff.length > 0;
+  const selectedCollapsed =
+    selectedCollapsible && selected !== null && collapsedPaths.has(selected.path);
+  // Patch assembly is pure and bounded by the review payload (≤512 KiB), so a
+  // memoized build per review/selection is cheap and keeps buttons' disabled
+  // states honest (`disabled` when there is nothing applicable to copy/export).
+  const patchBuild = useMemo(() => buildReviewPatch(files), [files]);
+  const filePatchBuild = useMemo(
+    () => (selected === null ? null : buildReviewPatch([selected])),
+    [selected],
+  );
+  const patchAvailable = patchBuild.text.length > 0;
+  const filePatchAvailable = filePatchBuild !== null && filePatchBuild.text.length > 0;
+
+  // Drop collapsed keys for files that disappeared after a refresh so a later
+  // file with the same path always starts expanded again.
+  useEffect(() => {
+    setCollapsedPaths((previous) => {
+      if (previous.size === 0) return previous;
+      const present = new Set(files.map((file) => file.path));
+      const next = new Set(Array.from(previous).filter((path) => present.has(path)));
+      return next.size === previous.size ? previous : next;
+    });
+  }, [files]);
 
   const commitComments = useCallback((next: ReviewComment[]) => {
     allCommentsRef.current = next;
@@ -643,6 +719,101 @@ export function ReviewPanel({
   const refresh = useCallback(() => {
     setReloadKey((value) => value + 1);
   }, []);
+
+  // --- T92: collapse handlers ----------------------------------------------
+  const setFileCollapsed = (path: string, collapsed: boolean) => {
+    setCollapsedPaths((previous) => {
+      if (collapsed === previous.has(path)) return previous;
+      const next = new Set(previous);
+      if (collapsed) next.add(path);
+      else next.delete(path);
+      return next;
+    });
+    if (collapsed) {
+      // Collapsing unmounts the diff rows: drop any diff selection so the
+      // Quote action can't keep a stale draft for hidden code.
+      clearTranscriptSelection();
+      setSelectionQuote(null);
+    }
+  };
+
+  const toggleSelectedCollapsed = () => {
+    if (selected === null || !selectedCollapsible) return;
+    setFileCollapsed(selected.path, !selectedCollapsed);
+  };
+
+  const toggleAllCollapsed = () => {
+    if (collapsibleFiles.length === 0) return;
+    if (allCollapsed) {
+      setCollapsedPaths(new Set<string>());
+      return;
+    }
+    setCollapsedPaths(new Set(collapsibleFiles.map((file) => file.path)));
+    clearTranscriptSelection();
+    setSelectionQuote(null);
+  };
+
+  // --- T92: copy / export patch --------------------------------------------
+  const copyPatchText = async (build: ReturnType<typeof buildReviewPatch>) => {
+    if (build.text.length === 0) {
+      emitToast('info', 'No patch content to copy.');
+      return;
+    }
+    const copied = await copyToClipboard(build.text);
+    if (!copied) {
+      emitToast('error', 'Couldn’t copy the patch.');
+      return;
+    }
+    emitToast('success', reviewPatchCopiedToast(build));
+  };
+
+  const handleCopyPatch = () => {
+    void copyPatchText(patchBuild);
+  };
+
+  const handleCopyFilePatch = () => {
+    if (filePatchBuild === null) return;
+    void copyPatchText(filePatchBuild);
+  };
+
+  /**
+   * Export the whole review (`target: 'all'`) or the selected file
+   * (`target: 'file'`). The native save dialog picks the `.patch` destination;
+   * the host re-reads the review source, assembles the patch and writes it
+   * atomically. Cancelling the dialog is silent; failures toast cleanly.
+   */
+  const handleExportPatch = async (target: 'all' | 'file') => {
+    if (patchBusyRef.current) return;
+    if (review === null) return;
+    if (target === 'all' && files.length === 0) return;
+    if (target === 'file' && selected === null) return;
+    const build = target === 'all' ? patchBuild : filePatchBuild;
+    if (build === null || build.text.length === 0) {
+      emitToast('info', 'There’s no patch content to export.');
+      return;
+    }
+    const filePath = target === 'file' && selected !== null ? selected.path : null;
+    patchBusyRef.current = true;
+    setPatchBusy(true);
+    try {
+      const chosen = await pickReviewPatchPath(
+        defaultReviewPatchPath(workspacePath ?? '', source, filePath),
+      );
+      if (chosen === null) return;
+      const saved = await exportReviewPatch(chosen, {
+        source,
+        base: source === 'branch' ? base : null,
+        sessionId,
+        file: filePath,
+      });
+      emitToast('success', reviewPatchSavedToast(saved.path, saved));
+    } catch (reason: unknown) {
+      emitToast('error', `Could not export the patch: ${describeReviewError(reason)}`);
+    } finally {
+      patchBusyRef.current = false;
+      setPatchBusy(false);
+    }
+  };
 
   const onPanelKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
     const target = event.target instanceof HTMLElement ? event.target : null;
@@ -1090,6 +1261,44 @@ export function ReviewPanel({
               </button>
               <button
                 type="button"
+                className="icon-button review-action review-copy-patch-action"
+                aria-label="Copy patch"
+                title={
+                  patchAvailable
+                    ? 'Copy the unified patch for all changed files'
+                    : 'No patch content to copy'
+                }
+                data-testid="review-copy-patch"
+                disabled={!patchAvailable}
+                onClick={handleCopyPatch}
+              >
+                <ClipboardCopy size={14} strokeWidth={1.9} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="icon-button review-action review-export-patch-action"
+                aria-label="Export patch"
+                title={
+                  patchAvailable
+                    ? 'Save the unified patch for all changed files…'
+                    : 'No patch content to export'
+                }
+                data-testid="review-export-patch"
+                aria-busy={patchBusy}
+                disabled={!patchAvailable || patchBusy}
+                onClick={() => {
+                  void handleExportPatch('all');
+                }}
+              >
+                <Download
+                  size={14}
+                  strokeWidth={1.9}
+                  className={patchBusy ? 'spin' : undefined}
+                  aria-hidden="true"
+                />
+              </button>
+              <button
+                type="button"
                 className="icon-button review-action review-expand-action"
                 aria-label={expanded ? 'Restore review' : 'Expand review'}
                 aria-pressed={expanded}
@@ -1238,21 +1447,43 @@ export function ReviewPanel({
             >
               {selected !== null ? (
                 <>
-                  <div className="review-diff-head">
-                    <span
-                      className="mono review-diff-path"
-                      title={selected.old_path ? `${selected.old_path} → ${selected.path}` : selected.path}
-                    >
-                      {selected.old_path ? `${selected.old_path} → ${selected.path}` : selected.path}
+                  <div
+                    className="review-diff-head"
+                    data-review-collapsed={selectedCollapsed ? 'true' : 'false'}
+                    data-review-file-status={selected.status}
+                  >
+                    <span className="review-diff-title">
+                      <span
+                        className={`review-mark review-mark-${selected.status}`}
+                        role="img"
+                        aria-label={reviewStatusLabel(selected.status)}
+                        title={reviewStatusLabel(selected.status)}
+                      >
+                        {STATUS_MARK[selected.status]}
+                      </span>
+                      <span
+                        className="mono review-diff-path"
+                        title={
+                          selected.old_path
+                            ? `${selected.old_path} → ${selected.path}`
+                            : selected.path
+                        }
+                      >
+                        {selected.old_path
+                          ? `${selected.old_path} → ${selected.path}`
+                          : selected.path}
+                      </span>
                     </span>
                     <span className="review-diff-meta">
-                      <span className="review-diff-stats tabular" aria-hidden="true">
+                      <span className="review-diff-stats tabular">
                         <span className="diff-stat-add">+{selected.additions}</span>
                         <span className="diff-stat-del">−{selected.deletions}</span>
                       </span>
-                      {resolvedComments.length > 0 && (
+                      {(resolvedComments.length > 0 || selectedCollapsed) && (
                         <span
-                          className="review-diff-comment-total muted tabular"
+                          className={`review-diff-comment-total muted tabular${
+                            resolvedComments.length === 0 ? ' is-empty' : ''
+                          }`}
                           data-review-diff-comment-total={resolvedComments.length}
                           title={`${reviewCommentCountLabel(resolvedComments.length)} on this file`}
                         >
@@ -1260,9 +1491,103 @@ export function ReviewPanel({
                           <span>{resolvedComments.length}</span>
                         </span>
                       )}
+                      <span
+                        className="review-diff-actions"
+                        role="group"
+                        aria-label="File diff actions"
+                      >
+                        {selectedCollapsible && (
+                          <button
+                            type="button"
+                            className="icon-button review-diff-action review-collapse-file"
+                            aria-label={selectedCollapsed ? 'Expand file' : 'Collapse file'}
+                            aria-expanded={!selectedCollapsed}
+                            aria-controls="review-diff-body"
+                            title={
+                              selectedCollapsed
+                                ? 'Expand this file’s diff'
+                                : 'Collapse this file’s diff'
+                            }
+                            data-testid="review-collapse-file"
+                            onClick={toggleSelectedCollapsed}
+                          >
+                            {selectedCollapsed ? (
+                              <ChevronRight size={14} strokeWidth={2} aria-hidden="true" />
+                            ) : (
+                              <ChevronDown size={14} strokeWidth={2} aria-hidden="true" />
+                            )}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="icon-button review-diff-action review-copy-file-patch"
+                          aria-label="Copy file patch"
+                          title={
+                            filePatchAvailable
+                              ? 'Copy the unified patch for this file'
+                              : 'No patch content for this file'
+                          }
+                          data-testid="review-copy-file-patch"
+                          disabled={!filePatchAvailable}
+                          onClick={handleCopyFilePatch}
+                        >
+                          <Copy size={13} strokeWidth={1.9} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-button review-diff-action review-export-file-patch"
+                          aria-label="Export file patch"
+                          title={
+                            filePatchAvailable
+                              ? 'Save the unified patch for this file…'
+                              : 'No patch content for this file'
+                          }
+                          data-testid="review-export-file-patch"
+                          aria-busy={patchBusy}
+                          disabled={!filePatchAvailable || patchBusy}
+                          onClick={() => {
+                            void handleExportPatch('file');
+                          }}
+                        >
+                          <Download
+                            size={13}
+                            strokeWidth={1.9}
+                            className={patchBusy ? 'spin' : undefined}
+                            aria-hidden="true"
+                          />
+                        </button>
+                        {collapsibleFiles.length > 1 && (
+                          <button
+                            type="button"
+                            className="icon-button review-diff-action review-collapse-all"
+                            aria-label={allCollapsed ? 'Expand all files' : 'Collapse all files'}
+                            title={
+                              allCollapsed
+                                ? 'Expand every file diff'
+                                : 'Collapse every file diff'
+                            }
+                            data-testid="review-collapse-all"
+                            onClick={toggleAllCollapsed}
+                          >
+                            {allCollapsed ? (
+                              <ChevronsUpDown size={14} strokeWidth={1.9} aria-hidden="true" />
+                            ) : (
+                              <ChevronsDownUp size={14} strokeWidth={1.9} aria-hidden="true" />
+                            )}
+                          </button>
+                        )}
+                      </span>
                     </span>
                   </div>
-                  {selected.binary ? (
+                  {selectedCollapsed ? (
+                    <div className="review-collapsed" id="review-diff-body" role="status">
+                      <FileDiff size={14} aria-hidden="true" />
+                      <span>
+                        Diff collapsed · +{selected.additions} −{selected.deletions} ·{' '}
+                        {reviewCommentCountLabel(resolvedComments.length)} on this file
+                      </span>
+                    </div>
+                  ) : selected.binary ? (
                     <div className="review-binary muted">Binary file — diff not shown</div>
                   ) : selected.diff.length === 0 ? (
                     <div className="review-binary muted">
@@ -1279,7 +1604,7 @@ export function ReviewPanel({
                           className="review-diff-truncated"
                         />
                       )}
-                      <div className="review-diff">
+                      <div className="review-diff" id="review-diff-body">
                         <ReviewDiff
                           path={selected.path}
                           oldPath={selected.old_path ?? null}

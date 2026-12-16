@@ -22076,3 +22076,114 @@ html[data-resolved-scheme='light'] .browser-diag-error {
     animation: none;
   }
 }
+
+/* ==========================================================================
+   T92 — Review diff polish: Shiki tokens, per-file collapse, patch actions
+   ========================================================================== */
+
+/* File header: status mark + path on the left; counts + file actions right. */
+.review-diff-head {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.review-diff-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.review-diff-title .review-mark {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  font-size: 10px;
+}
+
+.review-diff-meta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  flex: none;
+  gap: 6px;
+  row-gap: 4px;
+  min-width: 0;
+}
+
+.review-diff-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex: none;
+}
+
+.review-diff-actions .icon-button,
+.review-diff-action {
+  width: 23px;
+  height: 23px;
+  min-height: 23px;
+  color: var(--text-muted);
+}
+
+.review-diff-action:focus-visible {
+  outline: 1px solid var(--border-strong);
+  outline-offset: -1px;
+  color: var(--text-primary);
+}
+
+.review-diff-action:disabled,
+.review-action:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.review-diff-action:disabled:hover {
+  background: transparent;
+  color: var(--text-muted);
+}
+
+/* Empty comment count shown only while collapsed. */
+.review-diff-comment-total.is-empty {
+  opacity: 0.55;
+}
+
+/* Collapsed file body: a calm summary row (the sticky header stays above). */
+.review-collapsed {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.015);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.review-collapsed svg {
+  flex: none;
+}
+
+/* Token spans inherit the exact `.diff-text` metrics: highlighting can never
+   shift layout. Colours come from the Shiki theme through inline styles; a
+   token without a colour stays readable on the add/remove row tints. */
+.review-diff .diff-text .diff-token {
+  font: inherit;
+  white-space: pre;
+}
+
+/* Light scheme: keep the new header/action surfaces legible on the cream
+   diff pane (token colours come from `github-light-high-contrast`). */
+html[data-resolved-scheme='light'] .review-diff-action:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.055);
+  color: #1a1916;
+}
+
+html[data-resolved-scheme='light'] .review-collapsed {
+  color: #6b665d;
+  background: #f8f5ef;
+  border-bottom-color: #e5e1d9;
+}

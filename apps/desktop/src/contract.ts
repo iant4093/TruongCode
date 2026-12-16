@@ -606,6 +606,27 @@ export interface SessionReview {
   is_git?: boolean;
 }
 
+/**
+ * T92: result of `export_review_patch`: the final absolute `.patch` path plus
+ * honest counters for the saved patch (text sections, binary markers,
+ * truncated/omitted files). The host re-reads the review from the live source
+ * and assembles/writes the patch itself; the frontend only chooses the path.
+ */
+export interface ReviewPatchExport {
+  /** Final absolute path actually written (`.patch` appended when omitted). */
+  path: string;
+  /** Bytes written. */
+  bytes: number;
+  /** Patch sections written (text diffs + binary markers). */
+  files: number;
+  /** Binary files represented by a `Binary files … differ` marker. */
+  binary: number;
+  /** Files flagged truncated by the review bounds (patch may not apply). */
+  truncated: number;
+  /** Files with no textual diff and no binary marker (omitted). */
+  skipped: number;
+}
+
 // ---------------------------------------------------------------------------
 // Desktop composer menu + `/compact` (T3.7) — `get_composer_menu` / `compact_now`
 // ---------------------------------------------------------------------------
@@ -2453,6 +2474,50 @@ export function reviewChanges(
   sessionId: string | null = null,
 ): Promise<SessionReview> {
   return invoke<SessionReview>('review_changes', { source, base, sessionId });
+}
+
+/**
+ * T92: native save dialog for a review patch export (`dialog:allow-save`),
+ * filtered to `.patch`. Resolves to the chosen absolute path, or `null` when
+ * the user cancels or outside Tauri (plain browser preview). Dialog failures
+ * reject so the caller can toast them.
+ */
+export async function pickReviewPatchPath(defaultPath: string): Promise<string | null> {
+  if (!isTauri()) {
+    return null;
+  }
+  const { save } = await import('@tauri-apps/plugin-dialog');
+  const selected = await save({
+    title: 'Export review patch',
+    defaultPath,
+    filters: [{ name: 'Patch', extensions: ['patch'] }],
+  });
+  return typeof selected === 'string' && selected.trim().length > 0 ? selected : null;
+}
+
+/**
+ * T92: re-read the selected review source on the host, assemble the unified
+ * patch (all files, or only `file`) and atomically write it to the chosen
+ * `.patch` path. `source`/`base`/`sessionId` are validated exactly like
+ * `review_changes`; `file` must match one reviewed path (the host never writes
+ * arbitrary caller-supplied content). Resolves with the final path + counters.
+ */
+export function exportReviewPatch(
+  path: string,
+  options: {
+    source?: ReviewSource;
+    base?: string | null;
+    sessionId?: string | null;
+    file?: string | null;
+  } = {},
+): Promise<ReviewPatchExport> {
+  return invoke<ReviewPatchExport>('export_review_patch', {
+    path,
+    source: options.source ?? 'session',
+    base: options.base ?? null,
+    sessionId: options.sessionId ?? null,
+    file: options.file ?? null,
+  });
 }
 
 /** Subscribe to every runtime `AgentEvent`; resolves to an unlisten function. */
