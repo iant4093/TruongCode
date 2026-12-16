@@ -57,7 +57,6 @@ import {
   isTextField,
   pasteIntoField,
   pointFromElement,
-  readClipboardText,
   readFieldSelection,
   selectAllField,
   selectPageText,
@@ -558,7 +557,6 @@ function buildEditRequest(
   field: EditableField,
   range: { start: number; end: number },
   point: ContextMenuPoint,
-  cached: { text: string | null },
 ): { requestId: number; restoreFocus: () => void } {
   const isMac = isMacPlatform();
   const readOnly = field.readOnly || field.disabled;
@@ -591,7 +589,9 @@ function buildEditRequest(
       paste: {
         restoreFocusOnSelect: false,
         onSelect: async () => {
-          const outcome = await pasteIntoField(field, range, cached.text);
+          // Only an explicit Paste click reads the clipboard (Rust host command
+          // first, navigator fallback) — never on menu open or app load.
+          const outcome = await pasteIntoField(field, range);
           if (outcome === 'failed') {
             emitToast('error', 'Could not paste from the clipboard.');
             focusFieldRangeSafe(field, range);
@@ -661,24 +661,9 @@ export function openEditContextMenu(
     selection = readFieldSelection(field);
   }
   const range = { start: selection.start, end: selection.end };
-  const cached: { text: string | null } = { text: null };
-  const { requestId } = buildEditRequest(field, range, point, cached);
-  // Enabling Paste from the real clipboard state is best-effort: a denied or
-  // unavailable read leaves Paste enabled (the click retries + falls back).
-  void (async () => {
-    const text = await readClipboardText();
-    if (text === null) return;
-    cached.text = text;
-    updateContextMenu(requestId, (request) => ({
-      ...request,
-      sections: request.sections.map((entry) => ({
-        ...entry,
-        items: entry.items.map((item) =>
-          item.id === 'paste' ? { ...item, enabled: !field.readOnly && !field.disabled && text.length > 0 } : item,
-        ),
-      })),
-    }));
-  })();
+  // Deliberately no clipboard read here: the menu opens without touching the
+  // system clipboard, and Paste reads it only when clicked.
+  buildEditRequest(field, range, point);
 }
 
 /** Open the editable-field menu for the field under `target` (test helper). */

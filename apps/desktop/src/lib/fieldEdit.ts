@@ -9,7 +9,7 @@
 // dispatches a bubbling `input` event. When the browser supports native
 // editing commands (`insertText` / `delete`), those run first so the edit is
 // also undo-friendly and fires the same input event React listens to.
-import { copyToClipboard } from './clipboard';
+import { copyToClipboard, readClipboardText } from './clipboard';
 import {
   clampTextRange,
   deleteTextRange,
@@ -221,18 +221,8 @@ export function selectAllField(el: EditableField): void {
   }
 }
 
-/** Read the clipboard as text; null when unavailable/denied. */
-export async function readClipboardText(): Promise<string | null> {
-  try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
-      const text = await navigator.clipboard.readText();
-      return typeof text === 'string' ? text : null;
-    }
-  } catch {
-    // Chrome/Safari may reject without permission or user activation.
-  }
-  return null;
-}
+// Re-exported so existing menu imports/tests keep one clipboard read path.
+export { readClipboardText } from './clipboard';
 
 export type PasteOutcome = 'ok' | 'empty' | 'failed';
 

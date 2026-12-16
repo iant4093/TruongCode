@@ -109,6 +109,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
   for (const harness of harnesses.splice(0)) {
     act(() => harness.root.unmount());
     harness.container.remove();
@@ -237,6 +238,43 @@ describe('React-controlled Cut / Copy / Paste / Select all (input-event fallback
     expect(outcome).toBe('failed');
     expect(el.value).toBe('hello');
     expect(state.value).toBe('hello');
+  });
+
+  it('pastes through the Tauri host command first when running inside the app', async () => {
+    const invoke = vi.fn(async (command: string) =>
+      command === 'read_clipboard_text' ? ' host-clipboard ' : null,
+    );
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = { invoke };
+    const readText = vi.fn(async () => 'from-navigator');
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { readText },
+    });
+    const { el, state } = renderControlledField('hello');
+    let outcome: string | undefined;
+    await act(async () => {
+      outcome = await pasteIntoField(el, { start: 5, end: 5 });
+    });
+    expect(outcome).toBe('ok');
+    expect(invoke).toHaveBeenCalledWith('read_clipboard_text', {}, undefined);
+    expect(readText).not.toHaveBeenCalled();
+    expect(el.value).toBe('hello host-clipboard ');
+    expect(state.value).toBe('hello host-clipboard ');
+  });
+
+  it('falls back to navigator.clipboard when the Tauri host command rejects', async () => {
+    const invoke = vi.fn(async () => Promise.reject('clipboard offline'));
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = { invoke };
+    installClipboard(' fallback');
+    const { el, state } = renderControlledField('hello');
+    let outcome: string | undefined;
+    await act(async () => {
+      outcome = await pasteIntoField(el, { start: 5, end: 5 });
+    });
+    expect(outcome).toBe('ok');
+    expect(invoke).toHaveBeenCalledWith('read_clipboard_text', {}, undefined);
+    expect(el.value).toBe('hello fallback');
+    expect(state.value).toBe('hello fallback');
   });
 
   it('uses the cached clipboard text when the live read is unavailable', async () => {

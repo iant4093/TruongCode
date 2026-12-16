@@ -9409,3 +9409,50 @@ async fn session_search_ipc_command_is_registered_and_returns_wire_shape() {
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// T27: read_clipboard_text IPC wire contract
+// ---------------------------------------------------------------------------
+
+/// The right-click Paste command is registered in `with_commands` and returns
+/// the clipboard text as a plain JSON string (or a clean error string). The
+/// machine clipboard is replaced by a test-only override so this never reads
+/// the real clipboard; production code has no override.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_clipboard_text_ipc_returns_text_or_clean_error() {
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    crate::clipboard::set_test_clipboard(Some(Ok("pasted token\nsecond line".to_owned())));
+    let text =
+        invoke_ipc(&webview, "read_clipboard_text", json!({})).expect("read_clipboard_text IPC ok");
+    assert_eq!(text, json!("pasted token\nsecond line"));
+
+    crate::clipboard::set_test_clipboard(Some(Ok(String::new())));
+    let empty = invoke_ipc(&webview, "read_clipboard_text", json!({}))
+        .expect("empty clipboard is valid text");
+    assert_eq!(empty, json!(""));
+
+    crate::clipboard::set_test_clipboard(Some(Err(
+        "The clipboard is larger than 1 MiB and cannot be pasted; copy a smaller selection."
+            .to_owned(),
+    )));
+    let error = invoke_ipc(&webview, "read_clipboard_text", json!({}))
+        .expect_err("oversized clipboard rejects over IPC");
+    assert_eq!(
+        error.as_str(),
+        Some("The clipboard is larger than 1 MiB and cannot be pasted; copy a smaller selection.")
+    );
+
+    crate::clipboard::set_test_clipboard(None);
+    // An unexpected argument key is harmless: the command takes no arguments.
+    crate::clipboard::set_test_clipboard(Some(Ok("still works".to_owned())));
+    let with_extra = invoke_ipc(&webview, "read_clipboard_text", json!({"unused": true}))
+        .expect("no-argument command ignores extra keys");
+    assert_eq!(with_extra, json!("still works"));
+    crate::clipboard::set_test_clipboard(None);
+}
