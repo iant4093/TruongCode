@@ -1,22 +1,23 @@
-// Settings → Server: opt-in remote control (T14).
+// Settings → Server: opt-in remote control (T14, minimal copy T26).
 //
 // Desktop-only surface for the in-process remote server: enable/disable, port,
 // pairing code + QR (generated Rust-side, never exposed over HTTP), copyable
-// URLs, Tailscale HTTPS controls, paired-client count and the security notes.
-// The companion web app lives in apps/desktop/remote-web (served by the Rust
-// server; T15 owns its UI).
+// URLs, Tailscale HTTPS controls, paired-client count and one essential
+// security line. The companion web app lives in apps/desktop/remote-web (served
+// by the Rust server; T15 owns its UI).
 import { useEffect, useState } from 'react';
-import {
-  Check,
-  Copy,
-  Loader2,
-  QrCode,
-  RefreshCw,
-  ShieldCheck,
-  Wifi,
-} from 'lucide-react';
+import { Check, Copy, Loader2, RefreshCw, ShieldCheck } from 'lucide-react';
 import type { RemoteStatus } from '../contract';
-import { DEFAULT_REMOTE_PORT, parseRemotePort, qrDataUrl, tailscaleStateLabel } from '../lib/remote';
+import {
+  DEFAULT_REMOTE_PORT,
+  parseRemotePort,
+  qrDataUrl,
+  remoteGuidance,
+  remoteStateLabel,
+  remoteUrlRows,
+  tailscaleHint,
+  tailscaleStateLabel,
+} from '../lib/remote';
 import type { ShellPhase } from './Sidebar';
 
 interface ServerPanelProps {
@@ -31,8 +32,10 @@ interface ServerPanelProps {
   onRegeneratePin: () => void;
   onTailscaleEnable: () => void;
   onTailscaleDisable: () => void;
-  onTailscaleRefresh: () => void;
 }
+
+const SECURITY_TOOLTIP =
+  'Shares this session, Home overview and pending permissions only; keys, config and arbitrary files stay local. Code rotates on start/regenerate; stopping revokes paired clients. 5 failed attempts/min → 429. Cookie is HttpOnly + SameSite=Strict; mutations need X-TC-Remote: 1 and JSON.';
 
 export function ServerPanel({
   phase,
@@ -46,7 +49,6 @@ export function ServerPanel({
   onRegeneratePin,
   onTailscaleEnable,
   onTailscaleDisable,
-  onTailscaleRefresh,
 }: ServerPanelProps) {
   const runtimeReady = phase === 'ready';
   const running = status?.running === true;
@@ -57,6 +59,21 @@ export function ServerPanel({
   useEffect(() => {
     if (!running && status?.port) setPortInput(String(status.port));
   }, [running, status?.port]);
+
+  // Re-detect the LAN IPv4 / self-check when the window regains focus, so a
+  // Wi-Fi switch or firewall change shows up without reopening Settings.
+  useEffect(() => {
+    if (!running) return;
+    const refresh = () => {
+      if (document.visibilityState === 'visible') onRefresh();
+    };
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [running, onRefresh]);
 
   async function copy(key: string, value: string) {
     try {
@@ -75,11 +92,12 @@ export function ServerPanel({
         type="button"
         className="button button-quiet remote-copy"
         aria-label={`Copy ${label}`}
+        title={isCopied ? 'Copied' : `Copy ${label}`}
+        data-copied={isCopied ? 'true' : undefined}
         onClick={() => void copy(key, value)}
         disabled={disabled}
       >
-        {isCopied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-        <span>{isCopied ? 'Copied' : 'Copy'}</span>
+        {isCopied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
       </button>
     );
   }
@@ -97,6 +115,15 @@ export function ServerPanel({
   const tailscale = status?.tailscale ?? null;
   const urls = status?.urls;
   const busySpinner = <Loader2 size={13} className="spin" aria-hidden="true" />;
+  const urlRows = urls ? remoteUrlRows(urls, status?.mdns ?? { active: false, warning: null }) : [];
+  const guidance = urls
+    ? remoteGuidance({
+        running,
+        urls,
+        lan: status?.lan ?? { state: 'unavailable', url: null },
+      })
+    : { sameNetwork: null, warning: null };
+  const hint = tailscale ? tailscaleHint(tailscale) : null;
 
   return (
     <section aria-labelledby="settings-server-title">
@@ -105,13 +132,23 @@ export function ServerPanel({
           <h3 id="settings-server-title" className="settings-page-title">
             Remote access
           </h3>
-          <p className="muted settings-page-sub">Share this session on your network.</p>
+          <p className="muted settings-page-sub">Control this session from your phone.</p>
         </div>
         {status && (
           <div className="settings-page-actions">
             <span className={`badge remote-state-badge${running ? ' is-on' : ''}`} role="status">
-              {running ? 'Running' : 'Off'}
+              {remoteStateLabel(running)}
             </span>
+            <button
+              type="button"
+              className="button button-quiet remote-refresh"
+              onClick={onRefresh}
+              disabled={loading || busy}
+              aria-label="Refresh remote status"
+              title="Refresh remote status"
+            >
+              <RefreshCw size={13} className={loading ? 'spin' : undefined} aria-hidden="true" />
+            </button>
           </div>
         )}
       </div>
@@ -137,13 +174,17 @@ export function ServerPanel({
         </div>
       ) : (
         <>
-          <div className="card settings-pref-card remote-control-card" role="group" aria-label="Remote control">
+          <div
+            className="card settings-pref-card remote-control-card"
+            role="group"
+            aria-label="Remote control"
+          >
             <div className="settings-pref-row remote-control-row">
               <div className="settings-pref-copy">
                 <div className="settings-pref-title">Remote control</div>
-                <div className="settings-pref-desc">
-                  Shares this session on your network. LAN HTTP is unencrypted.
-                </div>
+                {running && status && (
+                  <div className="settings-pref-desc">Port {status.port}</div>
+                )}
               </div>
               <div className="remote-control-actions">
                 {running ? (
@@ -195,12 +236,6 @@ export function ServerPanel({
                 {portError}
               </div>
             )}
-            {!running && (
-              <div className="remote-off-note">
-                <Wifi size={13} aria-hidden="true" /> Default port {DEFAULT_REMOTE_PORT}. LAN HTTP is
-                unencrypted.
-              </div>
-            )}
           </div>
 
           {running && status && urls && (
@@ -212,9 +247,7 @@ export function ServerPanel({
                   <div className="remote-pairing-code" data-pairing-code>
                     {status.pairingCode}
                   </div>
-                  <p className="remote-hint">
-                    Enter this code in the Remote app or scan the QR. Treat it like a password.
-                  </p>
+                  <p className="remote-hint">Scan the QR or enter the code.</p>
                   <div className="remote-pairing-actions">
                     {status.pairingCode && copyButton('pin', 'pairing code', status.pairingCode)}
                     <button
@@ -222,6 +255,7 @@ export function ServerPanel({
                       className="button"
                       onClick={onRegeneratePin}
                       disabled={busy}
+                      aria-label="Regenerate pairing code"
                     >
                       <RefreshCw size={13} aria-hidden="true" /> Regenerate
                     </button>
@@ -234,12 +268,9 @@ export function ServerPanel({
                         src={qrDataUrl(status.qrSvg)}
                         width={176}
                         height={176}
-                        alt="QR code to open the Remote web app with the pairing code prefilled"
+                        alt="QR code to open the Remote app with the pairing code prefilled"
                       />
                     </div>
-                    <figcaption>
-                      <QrCode size={12} aria-hidden="true" /> Scan to open with the code prefilled
-                    </figcaption>
                   </figure>
                 )}
               </div>
@@ -248,87 +279,50 @@ export function ServerPanel({
                   <ShieldCheck size={13} aria-hidden="true" /> {status.pairedClients} paired{' '}
                   {status.pairedClients === 1 ? 'client' : 'clients'}
                 </span>
-                <span className="mono remote-pairing-url">
-                  {urls.preferredPairingUrl ?? '—'}
-                </span>
-                {urls.preferredPairingUrl && copyButton('pair-url', 'pairing URL', urls.preferredPairingUrl)}
+                {urls.preferredPairingUrl && (
+                  <span className="remote-pairing-link">
+                    Pairing link
+                    {copyButton('pair-url', 'pairing link', urls.preferredPairingUrl)}
+                  </span>
+                )}
               </div>
 
               <h4 className="settings-section-heading">URLs</h4>
               <div className="card remote-urls-card" role="group" aria-label="Connection URLs">
-                {urls.tailscale && (
-                  <div className="remote-url-row remote-url-tailscale">
+                {urlRows.map((row) => (
+                  <div
+                    key={row.key}
+                    className={`remote-url-row${row.primary ? ' is-primary' : ''}`}
+                    data-url-kind={row.key}
+                    title={row.title}
+                  >
                     <div className="remote-url-copy">
-                      <span className="remote-url-label">Tailscale HTTPS</span>
-                      <code>{urls.tailscale}</code>
-                      <span className="remote-url-note">Encrypted via Tailscale Serve.</span>
+                      <span className="remote-url-label">{row.label}</span>
+                      <code>{row.value}</code>
                     </div>
-                    {copyButton('url-tailscale', 'Tailscale URL', urls.tailscale)}
+                    {copyButton(`url-${row.key}`, row.copyLabel, row.value, row.disabled)}
                   </div>
-                )}
-                {urls.mdns && (
-                  <div className="remote-url-row">
-                    <div className="remote-url-copy">
-                      <span className="remote-url-label">Local name</span>
-                      <code>{urls.mdns}</code>
-                      <span className="remote-url-note">
-                        {status.mdns.active
-                          ? `Advertising ${status.mdns.hostname}.`
-                          : status.mdns.warning ?? 'mDNS inactive — use LAN or Tailscale.'}
-                      </span>
-                    </div>
-                    {copyButton('url-mdns', 'mDNS URL', urls.mdns, !status.mdns.active)}
-                  </div>
-                )}
-                <div className="remote-url-row">
-                  <div className="remote-url-copy">
-                    <span className="remote-url-label">LAN</span>
-                    <code>{urls.lan ?? 'No LAN address'}</code>
-                    <span className="remote-url-note">
-                      Unencrypted — anyone with the code can control sessions. Use Tailscale off-LAN.
-                    </span>
-                  </div>
-                  {urls.lan && copyButton('url-lan', 'LAN URL', urls.lan)}
-                </div>
-                {urls.directTailscale && (
-                  <div className="remote-url-row">
-                    <div className="remote-url-copy">
-                      <span className="remote-url-label">Tailscale HTTP</span>
-                      <code>{urls.directTailscale}</code>
-                      <span className="remote-url-note">Tailnet-only; unencrypted.</span>
-                    </div>
-                    {copyButton('url-tailscale-direct', 'Tailscale direct URL', urls.directTailscale)}
-                  </div>
-                )}
-                <div className="remote-url-row">
-                  <div className="remote-url-copy">
-                    <span className="remote-url-label">This computer</span>
-                    <code>{urls.loopback}</code>
-                    <span className="remote-url-note">Local only.</span>
-                  </div>
-                  {copyButton('url-loopback', 'loopback URL', urls.loopback)}
-                </div>
+                ))}
               </div>
+              {guidance.sameNetwork && <p className="remote-troubleshoot">{guidance.sameNetwork}</p>}
+              {guidance.warning && (
+                <p className="remote-troubleshoot remote-troubleshoot-warn" role="status">
+                  {guidance.warning}
+                </p>
+              )}
 
-              <h4 className="settings-section-heading">Tailscale HTTPS</h4>
-              <div className="card remote-tailscale-card" role="group" aria-label="Tailscale HTTPS">
+              <h4 className="settings-section-heading">Tailscale</h4>
+              <div className="card remote-tailscale-card" role="group" aria-label="Tailscale">
                 <div className="remote-tailscale-head">
-                  <div>
-                    <div className="remote-tailscale-title">
-                      <span
-                        className={`remote-dot${tailscale?.connected ? ' is-on' : ''}`}
-                        aria-hidden="true"
-                      />
-                      Tailscale{' '}
-                      <span className="remote-tailscale-state">
-                        {tailscale ? tailscaleStateLabel(tailscale) : 'Checking…'}
-                      </span>
-                    </div>
-                    <div className="remote-tailscale-sub">
-                      {tailscale?.connected
-                        ? `Machine ${tailscale.machineName ?? '—'}${tailscale.tailnetUrl ? ` · ${tailscale.tailnetUrl}` : ''}`
-                        : 'Optional; LAN pairing works without it.'}
-                    </div>
+                  <div className="remote-tailscale-title">
+                    <span
+                      className={`remote-dot${tailscale?.connected ? ' is-on' : ''}`}
+                      aria-hidden="true"
+                    />
+                    Tailscale{' '}
+                    <span className="remote-tailscale-state">
+                      {tailscale ? tailscaleStateLabel(tailscale) : 'Checking…'}
+                    </span>
                   </div>
                   <div className="remote-tailscale-actions">
                     {tailscale?.connected &&
@@ -351,37 +345,15 @@ export function ServerPanel({
                           {busy && busySpinner} Enable HTTPS
                         </button>
                       ))}
-                    <button
-                      type="button"
-                      className="button button-quiet"
-                      onClick={onTailscaleRefresh}
-                      disabled={busy}
-                    >
-                      <RefreshCw size={13} aria-hidden="true" /> Refresh
-                    </button>
                   </div>
                 </div>
-                {tailscale?.connected && !tailscale.serveEnabled && (
-                  <p className="remote-hint">
-                    Runs <code>tailscale serve --bg --https=443 http://127.0.0.1:{status.port}</code>{' '}
-                    at your machine&apos;s <code>*.ts.net</code> name. Needs Tailscale admin rights and
-                    HTTPS enabled.
-                  </p>
-                )}
-                {tailscale?.serveEnabled && tailscale.tailnetUrl && (
-                  <p className="remote-hint">
-                    Serve active: {tailscale.tailnetUrl} →{' '}
-                    <code>http://127.0.0.1:{status.port}</code>.
-                  </p>
-                )}
+                {hint && <p className="remote-hint">{hint}</p>}
                 {tailscale?.error && (
                   <div className="remote-tailscale-error" role="alert">
                     {tailscale.error}
                   </div>
                 )}
-                {tailscale?.guidance && (
-                  <div className="remote-guidance">{tailscale.guidance}</div>
-                )}
+                {tailscale?.guidance && <div className="remote-guidance">{tailscale.guidance}</div>}
               </div>
             </>
           )}
@@ -392,29 +364,10 @@ export function ServerPanel({
             </div>
           )}
 
-          <div className="card remote-security-card" role="note" aria-label="Remote control security notes">
-            <div className="remote-security-title">
-              <ShieldCheck size={14} aria-hidden="true" /> Security
-            </div>
-            <ul className="remote-security-list">
-              <li>
-                Shares the current session, Home overview and pending permissions. Keys, config and
-                arbitrary files stay local.
-              </li>
-              <li>
-                6-digit code; 5 failed attempts/min → 429. Session cookie is <code>HttpOnly</code>{' '}
-                + <code>SameSite=Strict</code>; mutations need <code>X-TC-Remote: 1</code> and JSON.
-              </li>
-              <li>
-                <strong>LAN HTTP is unencrypted.</strong> Use Tailscale off-LAN. Anyone with the code
-                can control sessions; Permissions and auto-accept still apply.
-              </li>
-              <li>
-                Code rotates on start/regenerate; stopping revokes clients. Off by default and stops
-                when the app quits.
-              </li>
-            </ul>
-          </div>
+          <p className="remote-security-line" title={SECURITY_TOOLTIP}>
+            <ShieldCheck size={13} aria-hidden="true" /> LAN is unencrypted. Anyone with the code
+            can control sessions.
+          </p>
         </>
       )}
     </section>

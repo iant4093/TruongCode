@@ -84,7 +84,6 @@ import {
   enableRemoteTailscale,
   getRemoteStatus,
   readWorkspaceFile,
-  refreshRemoteTailscale,
   regenerateRemotePin,
   startRemote,
   stopRemote,
@@ -4086,9 +4085,6 @@ export function App() {
   function handleRemoteTailscaleDisable(): void {
     void runRemoteAction(() => disableRemoteTailscale());
   }
-  function handleRemoteTailscaleRefresh(): void {
-    void runRemoteAction(() => refreshRemoteTailscale(), true);
-  }
 
   // --- View switching ------------------------------------------------------
   // Settings is controlled by App state so the model picker's footer can deep
@@ -5309,7 +5305,6 @@ export function App() {
         onRegenerateRemotePin={handleRemoteRegeneratePin}
         onRemoteTailscaleEnable={handleRemoteTailscaleEnable}
         onRemoteTailscaleDisable={handleRemoteTailscaleDisable}
-        onRemoteTailscaleRefresh={handleRemoteTailscaleRefresh}
         onCheckUpdates={() => void handleCheckUpdates()}
         onRequestInstall={handleRequestInstall}
         onCancelInstall={handleCancelInstall}

@@ -122,7 +122,6 @@ export function SettingsView({
   onRegenerateRemotePin,
   onRemoteTailscaleEnable,
   onRemoteTailscaleDisable,
-  onRemoteTailscaleRefresh,
 }: {
   appVersion: string | null;
   phase: ShellPhase;
@@ -190,7 +189,6 @@ export function SettingsView({
   onRegenerateRemotePin: () => void;
   onRemoteTailscaleEnable: () => void;
   onRemoteTailscaleDisable: () => void;
-  onRemoteTailscaleRefresh: () => void;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -399,7 +397,6 @@ export function SettingsView({
               onRegeneratePin={onRegenerateRemotePin}
               onTailscaleEnable={onRemoteTailscaleEnable}
               onTailscaleDisable={onRemoteTailscaleDisable}
-              onTailscaleRefresh={onRemoteTailscaleRefresh}
             />
           )}
 

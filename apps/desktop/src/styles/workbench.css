@@ -8976,8 +8976,8 @@ html[data-reduce-motion='on'] .brand-wordmark *::before {
 }
 
 /* ==========================================================================
-   T14 — Settings → Server (Remote access): opt-in remote control, pairing,
-   connection URLs, Tailscale HTTPS, security notes.
+   T14/T26 — Settings → Server (Remote access): opt-in remote control, pairing,
+   LAN-first URLs, Tailscale and one essential security line. Minimal copy.
    ========================================================================== */
 
 .remote-state-badge {
@@ -8992,6 +8992,11 @@ html[data-reduce-motion='on'] .brand-wordmark *::before {
   background: var(--ok-bg);
   color: var(--ok);
   border-color: transparent;
+}
+
+.remote-refresh {
+  min-height: 28px;
+  padding: 5px 7px;
 }
 
 .remote-control-card {
@@ -9031,16 +9036,6 @@ html[data-reduce-motion='on'] .brand-wordmark *::before {
   margin: 0 16px 12px;
   color: var(--danger-text);
   font-size: 12px;
-}
-
-.remote-off-note {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 0 16px 13px;
-  color: var(--text-muted);
-  font-size: 11.5px;
-  line-height: 1.5;
 }
 
 .remote-stop-button {
@@ -9115,18 +9110,6 @@ html[data-reduce-motion='on'] .brand-wordmark *::before {
   line-height: 1.55;
 }
 
-.remote-hint code,
-.remote-security-list code,
-.remote-guidance code {
-  padding: 1px 5px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 4px;
-  background: var(--surface-input);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  overflow-wrap: anywhere;
-}
-
 .remote-pairing-actions {
   display: flex;
   align-items: center;
@@ -9136,17 +9119,15 @@ html[data-reduce-motion='on'] .brand-wordmark *::before {
 
 .remote-copy {
   min-height: 28px;
-  padding: 5px 8px;
-  font-size: 11.5px;
-  gap: 5px;
+  padding: 5px 7px;
+  gap: 4px;
 }
 
 .remote-qr {
   flex: none;
-  width: 186px;
+  width: 184px;
   max-width: 100%;
   margin: 0;
-  text-align: center;
 }
 
 .remote-qr-frame {
@@ -9163,33 +9144,10 @@ html[data-reduce-motion='on'] .brand-wordmark *::before {
   height: 168px;
 }
 
-.remote-qr figcaption {
-  display: block;
-  margin: 7px auto 0;
-  max-width: 186px;
-  color: var(--text-muted);
-  font-size: 10.5px;
-  line-height: 1.45;
-  white-space: normal;
-  text-align: center;
-}
-
-.remote-qr figcaption svg {
-  display: inline-block;
-  vertical-align: -2px;
-  margin-right: 3px;
-}
-
-.remote-qr figcaption code {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  overflow-wrap: anywhere;
-}
-
 .remote-pairing-meta {
   display: flex;
   align-items: center;
-  gap: 8px 12px;
+  gap: 6px 14px;
   flex-wrap: wrap;
   margin: 2px 0 6px;
   color: var(--text-muted);
@@ -9200,12 +9158,6 @@ html[data-reduce-motion='on'] .brand-wordmark *::before {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-}
-
-.remote-pairing-url {
-  font-size: 11px;
-  color: var(--text-secondary);
-  overflow-wrap: anywhere;
 }
 
 .remote-urls-card {
@@ -9219,7 +9171,7 @@ html[data-reduce-motion='on'] .brand-wordmark *::before {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
-  padding: 11px 14px;
+  padding: 10px 14px;
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -9241,6 +9193,10 @@ html[data-reduce-motion='on'] .brand-wordmark *::before {
   font-weight: 550;
 }
 
+.remote-url-row.is-primary .remote-url-label {
+  color: var(--text-primary);
+}
+
 .remote-url-copy > code {
   font-family: var(--font-mono);
   font-size: 12px;
@@ -9248,10 +9204,15 @@ html[data-reduce-motion='on'] .brand-wordmark *::before {
   overflow-wrap: anywhere;
 }
 
-.remote-url-note {
+.remote-troubleshoot {
+  margin: 8px 2px 0;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 11.5px;
   line-height: 1.5;
+}
+
+.remote-troubleshoot-warn {
+  color: var(--warn-text);
 }
 
 .remote-tailscale-card {
@@ -9261,7 +9222,7 @@ html[data-reduce-motion='on'] .brand-wordmark *::before {
 
 .remote-tailscale-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
@@ -9291,14 +9252,6 @@ html[data-reduce-motion='on'] .brand-wordmark *::before {
 .remote-tailscale-state {
   color: var(--text-secondary);
   font-weight: 500;
-}
-
-.remote-tailscale-sub {
-  margin-top: 3px;
-  color: var(--text-muted);
-  font-size: 11.5px;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
 }
 
 .remote-tailscale-actions {
@@ -9336,36 +9289,19 @@ html[data-reduce-motion='on'] .brand-wordmark *::before {
   line-height: 1.5;
 }
 
-.remote-security-card {
-  margin-top: 16px;
-  padding: 14px 16px;
-}
-
-.remote-security-title {
+.remote-security-line {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
-  margin-bottom: 8px;
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 600;
+  margin: 14px 2px 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
 }
 
-.remote-security-list {
-  margin: 0;
-  padding-left: 18px;
-  color: var(--text-secondary);
-  font-size: 12px;
-  line-height: 1.55;
-}
-
-.remote-security-list li + li {
-  margin-top: 6px;
-}
-
-.remote-security-list strong {
-  color: var(--text-primary);
-  font-weight: 600;
+.remote-security-line svg {
+  flex: none;
+  margin-top: 2px;
 }
 
 html[data-resolved-scheme='light'] .remote-state-badge {
@@ -9394,6 +9330,10 @@ html[data-resolved-scheme='light'] .remote-tailscale-error {
 html[data-resolved-scheme='light'] .remote-guidance {
   border-color: #dfcf9f;
   background: var(--warn-bg);
+}
+
+html[data-resolved-scheme='light'] .remote-troubleshoot-warn {
+  color: #8a6a1f;
 }
 
 @media (max-width: 1050px) {
