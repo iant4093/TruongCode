@@ -45,10 +45,15 @@ use opencode_core::event::{AgentEvent, TurnStopReason};
 use opencode_core::message::{Message, MessagePart, Role};
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::PermissionDecision;
+use opencode_integrations::env_secrets::EnvSecretStore;
 use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
 
 use crate::questions::{ChannelQuestionSink, PendingQuestion, QuestionBroker, QuestionEvent};
 use crate::runtime::{exit_code_for, Runtime, EXIT_ERROR};
+use crate::secrets::{
+    ChannelSecretRequestSink, PendingSecretRequest, SecretRequestBroker, SecretRequestEvent,
+    SecretRequestResponder,
+};
 use crate::tui::completions::{collect_tui_commands, list_workspace_files, MAX_WORKSPACE_FILES};
 use crate::tui::render;
 use crate::tui::state::{
@@ -134,6 +139,15 @@ pub(crate) struct Host {
     /// T101: broker lifecycle events consumed by the event loop (asked /
     /// resolved) so the ask-user overlay follows the waiting tool exactly.
     question_rx: mpsc::UnboundedReceiver<QuestionEvent>,
+    /// T111: pending-secret-request broker shared with the attached
+    /// `request_secret` tool.
+    secrets: Arc<SecretRequestBroker>,
+    /// T111: T107 store the host answer path writes into (also handed to the
+    /// attached `request_secret` tool for the already_set check).
+    secret_store: EnvSecretStore,
+    /// T111: broker lifecycle events consumed by the event loop (requested /
+    /// resolved) so the masked overlay follows the waiting tool exactly.
+    secret_rx: mpsc::UnboundedReceiver<SecretRequestEvent>,
     /// T101: sessions created by this turn's built-in `subagent` calls (from
     /// `SessionCreated` events). A `question` asked by a read-only Explore or
     /// General child is presented on the parent's overlay; questions from any
@@ -146,6 +160,8 @@ impl Drop for Host {
         // T101: never leave a `question` tool future waiting if the host is
         // dropped (quit path, error return or test teardown).
         self.questions.cancel_all();
+        // T111: same for a waiting `request_secret` tool future.
+        self.secrets.cancel_all();
         self.shell_listener.abort();
     }
 }
@@ -297,6 +313,16 @@ impl Host {
             question_tx,
         ))));
         runtime.attach_question_tool(Arc::clone(&questions));
+        // T111: only the interactive TUI host attaches the masked write-only
+        // `request_secret` tool; headless `run` and plain `Runtime::build`
+        // never register it. The answer path writes straight into the runtime's
+        // T107 store for the workspace captured by each tool call.
+        let (secret_tx, secret_rx) = mpsc::unbounded_channel();
+        let secrets = Arc::new(SecretRequestBroker::new(Arc::new(
+            ChannelSecretRequestSink::new(secret_tx),
+        )));
+        let secret_store = EnvSecretStore::from_paths(&runtime.loaded.paths);
+        runtime.attach_request_secret_tool(Arc::clone(&secrets), secret_store.clone());
         let events = runtime.events.subscribe();
         let session = runtime.create_session()?;
         let runner = runtime.runner_for(&session);
@@ -359,6 +385,9 @@ impl Host {
             shell_listener,
             questions,
             question_rx,
+            secrets,
+            secret_store,
+            secret_rx,
             turn_children: HashSet::new(),
         })
     }
@@ -370,6 +399,8 @@ impl Host {
         // T101: resolve any still-waiting `question` tool as cancelled before
         // shutting the runtime down.
         self.questions.cancel_all();
+        // T111: same for any still-waiting `request_secret` prompt.
+        self.secrets.cancel_all();
         // T81: leaving the TUI is the end of the process: stop any background
         // shells started in this workspace before reaping MCP/LSP children.
         self.runtime.shutdown_background_shells().await;
@@ -426,6 +457,15 @@ impl Host {
                         dirty = true;
                     }
                 }
+                maybe_secret = self.secret_rx.recv() => {
+                    // T111: masked secret prompt lifecycle (requested /
+                    // resolved), placed after the agent-event branch for the
+                    // same child-session attribution reason as questions.
+                    if let Some(event) = maybe_secret {
+                        self.handle_secret_event(event);
+                        dirty = true;
+                    }
+                }
                 maybe_background = self.bg_rx.recv() => {
                     if let Some(message) = maybe_background {
                         self.handle_background(message).await;
@@ -478,10 +518,16 @@ impl Host {
                 // the tool future (and turn) winds down and no stale form stays.
                 self.questions.cancel_all();
                 self.state.clear_questions();
+                // T111: same for any masked secret prompt; the typed value is
+                // dropped with the modal.
+                self.secrets.cancel_all();
+                self.state.clear_secret_requests();
             }
             Effect::Quit => {
                 self.questions.cancel_all();
                 self.state.clear_questions();
+                self.secrets.cancel_all();
+                self.state.clear_secret_requests();
                 self.quitting = true;
             }
             Effect::SetMode(mode) => {
@@ -531,6 +577,48 @@ impl Host {
                     self.state.push_notice(
                         NoticeKind::Warning,
                         format!("Could not skip the question: {error}"),
+                    );
+                }
+            }
+            Effect::AnswerSecretRequest {
+                secret_request_id,
+                value,
+                scope,
+            } => {
+                // The value goes straight into the T107 store here; the broker
+                // only wakes the waiting tool with the saved scope. No value is
+                // stored on the state, logged or sent to the tool.
+                let responder = SecretRequestResponder::new(
+                    Arc::clone(&self.secrets),
+                    self.secret_store.clone(),
+                );
+                match responder.answer(secret_request_id, &value, scope) {
+                    Ok(_) => {
+                        // The broker's `Resolved` event closes the overlay (and
+                        // promotes the next queued request) through the loop.
+                    }
+                    Err(error @ crate::secrets::SecretRequestError::NotPending(_)) => {
+                        // Raced cancellation: clear the stale overlay and say so.
+                        self.state.secret_request_lost(secret_request_id);
+                        self.state.push_notice(
+                            NoticeKind::Warning,
+                            format!("Could not save the secret: {error}"),
+                        );
+                    }
+                    Err(error) => {
+                        // Store rejection (invalid value / corrupt store / I/O):
+                        // keep the prompt and typed value for an inline retry.
+                        self.state
+                            .secret_request_failed(secret_request_id, error.to_string());
+                    }
+                }
+            }
+            Effect::SkipSecretRequest { secret_request_id } => {
+                if let Err(error) = self.secrets.skip(secret_request_id) {
+                    self.state.secret_request_lost(secret_request_id);
+                    self.state.push_notice(
+                        NoticeKind::Warning,
+                        format!("Could not skip the secret request: {error}"),
                     );
                 }
             }
@@ -875,6 +963,10 @@ impl Host {
         // T101: the rebuilt runtime must keep the ask-user tool bound to the
         // host's long-lived broker (the old runtime is dropped below).
         new_runtime.attach_question_tool(Arc::clone(&self.questions));
+        // T111: rebuilds keep the request_secret tool bound to the host's
+        // long-lived broker and T107 store.
+        new_runtime
+            .attach_request_secret_tool(Arc::clone(&self.secrets), self.secret_store.clone());
         let new_events = new_runtime.events.subscribe();
         let old_runtime = std::mem::replace(&mut self.runtime, new_runtime);
         self.options = options;
@@ -926,6 +1018,8 @@ impl Host {
         // into the new session.
         self.questions.cancel_all();
         self.state.clear_questions();
+        self.secrets.cancel_all();
+        self.state.clear_secret_requests();
         self.turn_children.clear();
         self.turn_runner = None;
         self.subtask = None;
@@ -1443,6 +1537,44 @@ impl Host {
         is_parent || is_subtask_child || self.turn_children.contains(&pending.session_id)
     }
 
+    /// T111: fold a broker secret-request lifecycle event into the masked
+    /// overlay. Requests from the displayed session, the active foreground
+    /// subtask child or a child created by this turn's `subagent` tool are
+    /// presented; a request from any abandoned/unknown session is cancelled
+    /// immediately so the old tool future (and turn) winds down.
+    fn handle_secret_event(&mut self, event: SecretRequestEvent) {
+        match event {
+            SecretRequestEvent::Requested(pending) => {
+                if !self.secret_is_for_active_turn(&pending) {
+                    if self.secrets.abandon(pending.id) {
+                        tracing::debug!(
+                            request = %pending.id,
+                            session = %pending.session_id,
+                            "cancelled secret request from an abandoned session"
+                        );
+                    }
+                    return;
+                }
+                self.state.present_secret_request(pending);
+            }
+            SecretRequestEvent::Resolved(resolved) => {
+                self.state.resolve_secret_request(&resolved);
+            }
+        }
+    }
+
+    /// T111: whether a pending secret request belongs to the displayed session,
+    /// the active foreground subtask child or one of this turn's `subagent`
+    /// children (same routing as T101 questions).
+    fn secret_is_for_active_turn(&self, pending: &PendingSecretRequest) -> bool {
+        let is_parent = self.state.session_id == Some(pending.session_id);
+        let is_subtask_child = self
+            .subtask
+            .as_ref()
+            .is_some_and(|subtask| subtask.child_session_id == pending.session_id);
+        is_parent || is_subtask_child || self.turn_children.contains(&pending.session_id)
+    }
+
     fn drain_events(&mut self) {
         loop {
             match self.events.try_recv() {
@@ -1487,6 +1619,9 @@ impl Host {
                 // sure any stale overlay/broker entry is resolved as cancelled.
                 self.state.clear_questions();
                 self.questions.cancel_all();
+                // T111: same for a stale masked secret prompt.
+                self.state.clear_secret_requests();
+                self.secrets.cancel_all();
                 // `TurnFinished` is published before `run_turn` returns; pull
                 // any events still queued so the reducer sees them first.
                 self.drain_events();
@@ -1523,6 +1658,8 @@ impl Host {
                 self.turn_children.clear();
                 self.state.clear_questions();
                 self.questions.cancel_all();
+                self.state.clear_secret_requests();
+                self.secrets.cancel_all();
                 let mark = self.state.transcript.len();
                 self.drain_events();
                 self.state.busy = false;
@@ -1571,6 +1708,8 @@ impl Host {
                 self.turn_children.clear();
                 self.state.clear_questions();
                 self.questions.cancel_all();
+                self.state.clear_secret_requests();
+                self.secrets.cancel_all();
                 // Pull any queued events first: this clears a child permission
                 // modal that was resolved as the turn wound down and lets the
                 // parent session events settle before the card completes.
@@ -1657,6 +1796,7 @@ mod tests {
     use opencode_core::background_shells::{ShellCompletion, ShellEntry, ShellStatus};
     use opencode_core::mode::AgentMode;
     use opencode_integrations::config::ConfigPaths;
+    use opencode_integrations::env_secrets::EnvSecretScope;
     use serde_json::{json, Value};
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4170,6 +4310,943 @@ mod tests {
         );
         assert!(!host.state.busy);
         assert!(host.state.pending_question.is_none());
+
+        drop(host);
+        provider.shutdown();
+    }
+
+    // --- T111 masked write-only secret-prompt helpers ---------------------
+
+    fn secret_args(name: &str, reason: Option<&str>, scope: Option<&str>) -> Value {
+        let mut args = json!({"name": name});
+        if let Some(reason) = reason {
+            args["reason"] = json!(reason);
+        }
+        if let Some(scope) = scope {
+            args["scope"] = json!(scope);
+        }
+        args
+    }
+
+    /// Drain already-queued secret lifecycle events (`Resolved` is emitted
+    /// synchronously by the broker inside `execute_effect`).
+    fn pump_secret_events(host: &mut Host) {
+        while let Ok(event) = host.secret_rx.try_recv() {
+            host.handle_secret_event(event);
+        }
+    }
+
+    /// Send one key through the state machine, execute effects and fold all
+    /// synchronously emitted secret/question events.
+    async fn host_secret_key(host: &mut Host, code: KeyCode, modifiers: KeyModifiers) {
+        let effects = host
+            .state
+            .handle_key(KeyEvent::new(code, modifiers), Instant::now());
+        for effect in effects {
+            host.execute_effect(effect).await;
+        }
+        pump_secret_events(host);
+        pump_question_events(host);
+    }
+
+    async fn host_secret_type(host: &mut Host, text: &str) {
+        for ch in text.chars() {
+            host_secret_key(host, KeyCode::Char(ch), KeyModifiers::NONE).await;
+        }
+    }
+
+    /// Wait for the next masked secret prompt to be announced and presented.
+    async fn next_secret_modal(host: &mut Host) -> PendingSecretRequest {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            // In the real event loop the agent-event branch runs before the
+            // secret branch, so a child's SessionCreated is observed first.
+            host.drain_events();
+            if let Some(modal) = &host.state.pending_secret {
+                return PendingSecretRequest {
+                    id: modal.request_id,
+                    session_id: modal.session_id,
+                    call_id: modal.call_id.clone(),
+                    name: modal.name.clone(),
+                    reason: modal.reason.clone(),
+                    scope: modal.requested_scope,
+                    created_at: 0,
+                };
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let event = tokio::time::timeout(remaining, host.secret_rx.recv())
+                .await
+                .expect("secret prompt announced in time")
+                .expect("secret event channel open");
+            host.drain_events();
+            host.handle_secret_event(event);
+        }
+    }
+
+    fn persisted_tool_result(host: &Host, tool: &str) -> (String, bool) {
+        let messages = host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .expect("load persisted messages");
+        messages
+            .iter()
+            .flat_map(|message| message.parts.iter())
+            .find_map(|part| match part {
+                MessagePart::ToolResult {
+                    name,
+                    output,
+                    is_error,
+                    ..
+                } if name == tool => Some((output.clone(), *is_error)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{tool} tool result persisted"))
+    }
+
+    fn persisted_secret_result(host: &Host) -> (String, bool) {
+        persisted_tool_result(host, "request_secret")
+    }
+
+    fn persisted_messages_debug(host: &Host) -> String {
+        format!(
+            "{:?}",
+            host.runtime
+                .repository
+                .load_messages(host.session_id)
+                .expect("load persisted messages")
+        )
+    }
+
+    fn secret_store_for(host: &Host) -> opencode_integrations::env_secrets::EnvSecretStore {
+        opencode_integrations::env_secrets::EnvSecretStore::from_paths(&host.runtime.loaded.paths)
+    }
+
+    fn stored_secret(host: &Host, name: &str) -> Option<String> {
+        secret_store_for(host)
+            .resolve(&host.runtime.workspace_root)
+            .expect("resolve store")
+            .remove(name)
+    }
+
+    fn secret_tool_card(host: &Host) -> Option<crate::tui::state::ToolCard> {
+        host.state
+            .transcript
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                TranscriptEntry::Tool(card) if card.name == "request_secret" => {
+                    Some((**card).clone())
+                }
+                _ => None,
+            })
+    }
+
+    /// Single masked prompt: the model asks for a missing token, the value is
+    /// typed into the overlay (validated inline, masked in the buffer), saved
+    /// straight into the T107 store when Enter is pressed (the user switches
+    /// the scope), and the same turn resumes with only `{status:"set"}`. A
+    /// following `bash` call receives the injected secret while its output is
+    /// redacted to `***` before it reaches the model — the value never appears
+    /// in a provider request, a tool result, the transcript or the state dump.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_request_secret_saves_masked_value_write_only_and_resumes_the_same_turn() {
+        let value = "tui-live-secret-value-1234567890";
+        let provider = MockAnthropic::start_scripted(vec![
+            tool_use_sse(
+                "call-secret-save",
+                "request_secret",
+                &secret_args(
+                    "T111_TUI_TOKEN",
+                    Some("needed for the deploy check"),
+                    Some("project"),
+                ),
+            ),
+            tool_use_sse(
+                "call-secret-bash",
+                "bash",
+                &json!({
+                    "command": "printf 'len=%s\\n' \"${#T111_TUI_TOKEN}\"; printenv T111_TUI_TOKEN"
+                }),
+            ),
+            text_sse("Saved and injected."),
+        ])
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nshell = \"allow\"\n");
+        let mut host = test_host(&fixture).await;
+        submit_draft(&mut host, "use the deploy token").await;
+
+        let pending = next_secret_modal(&mut host).await;
+        assert_eq!(pending.session_id, host.session_id);
+        assert_eq!(pending.call_id, "call-secret-save");
+        assert_eq!(pending.name, "T111_TUI_TOKEN");
+        assert_eq!(
+            pending.reason.as_deref(),
+            Some("needed for the deploy check")
+        );
+        assert_eq!(pending.scope, EnvSecretScope::Project);
+        assert_eq!(host.secrets.pending().len(), 1);
+        assert!(host.state.busy, "the same turn keeps running while waiting");
+        assert!(host.state.composer.is_empty());
+
+        // Prompt advertised + turn blocked: no second provider step until Enter.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let requests = provider.turn_requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "the next provider step must wait for the user's secret"
+        );
+        let first_tools = tool_names(&request_json(&requests[0]));
+        assert!(
+            first_tools.contains(&"request_secret".to_owned()),
+            "interactive TUI advertises request_secret: {first_tools:?}"
+        );
+        host.drain_events();
+        let card = secret_tool_card(&host).expect("running request_secret tool card");
+        assert_eq!(card.status, ToolStatus::Running);
+        let pending_json = serde_json::to_value(host.secrets.pending()[0].clone()).expect("json");
+        assert!(
+            pending_json.get("value").is_none(),
+            "pending payload must not carry a value: {pending_json}"
+        );
+
+        // Inline validation: empty and whitespace-only values keep the prompt
+        // open, show the store's message and never reach the model or the store.
+        host_secret_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(host.state.pending_secret.is_some());
+        assert_eq!(host.secrets.pending().len(), 1);
+        assert!(host
+            .state
+            .pending_secret
+            .as_ref()
+            .and_then(|modal| modal.error.as_deref())
+            .is_some_and(|error| error.contains("value must not be empty")));
+        host_secret_type(&mut host, "   ").await;
+        host_secret_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(host
+            .state
+            .pending_secret
+            .as_ref()
+            .and_then(|modal| modal.error.as_deref())
+            .is_some_and(|error| error.contains("only whitespace")));
+        for _ in 0..3 {
+            host_secret_key(&mut host, KeyCode::Backspace, KeyModifiers::NONE).await;
+        }
+
+        // Type the value: it lives only in the modal state, masked; nothing
+        // leaks into the composer, the store or the provider while typing.
+        host_secret_type(&mut host, value).await;
+        let modal = host.state.pending_secret.as_ref().expect("secret modal");
+        assert_eq!(modal.value, value);
+        assert_eq!(modal.masked_len(), value.chars().count());
+        assert!(modal.error.is_none(), "editing clears the inline error");
+        assert_eq!(host.state.composer.text(), "");
+        assert!(stored_secret(&host, "T111_TUI_TOKEN").is_none());
+        assert_eq!(provider.turn_requests().len(), 1);
+
+        // Tab switches the save scope from the requested project to global.
+        host_secret_key(&mut host, KeyCode::Tab, KeyModifiers::NONE).await;
+        assert_eq!(
+            host.state.pending_secret.as_ref().expect("modal").scope,
+            EnvSecretScope::Global
+        );
+
+        // Enter: the host writes the value straight into the T107 store and
+        // wakes the tool with only the scope. The prompt closes; no value is
+        // left in the overlay/state/composer.
+        host_secret_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(
+            host.state.pending_secret.is_none(),
+            "save closes the prompt"
+        );
+        assert!(host.secrets.pending().is_empty());
+        assert_eq!(host.state.composer.text(), "");
+        let store = secret_store_for(&host);
+        let resolved = store
+            .resolve(&host.runtime.workspace_root)
+            .expect("resolve");
+        assert_eq!(
+            resolved.get("T111_TUI_TOKEN").map(String::as_str),
+            Some(value)
+        );
+        let rows = store.list(&host.runtime.workspace_root).expect("list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "T111_TUI_TOKEN");
+        assert_eq!(rows[0].scope, EnvSecretScope::Global);
+        let state_debug = format!("{:?}", host.state);
+        assert!(
+            !state_debug.contains("tui-live-secret-value"),
+            "the typed value must be gone from the TUI state after save"
+        );
+
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(outcome.steps, 3, "secret step + bash step + final step");
+        assert_eq!(outcome.final_text.as_deref(), Some("Saved and injected."));
+        assert!(!host.state.busy);
+        assert!(host.state.pending_secret.is_none());
+
+        // The model-facing request carries only the confirmation (`set`, name,
+        // scope) — never the value. The following bash call receives the
+        // injected secret while its output is redacted to `***`.
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 3, "secret step + bash step + final step");
+        assert!(
+            requests[1].contains("The user saved the secret `T111_TUI_TOKEN`"),
+            "set confirmation missing: {}",
+            requests[1]
+        );
+        assert!(
+            requests[1].contains("global"),
+            "saved scope missing: {}",
+            requests[1]
+        );
+        assert!(
+            !requests[1].contains(value),
+            "the value must never reach the model: {}",
+            requests[1]
+        );
+        assert!(
+            requests[2].contains("***"),
+            "bash output must be redacted: {}",
+            requests[2]
+        );
+        assert!(
+            requests[2].contains(&format!("len={}", value.len())),
+            "the shell saw the injected secret: {}",
+            requests[2]
+        );
+        assert!(
+            !requests[2].contains(value),
+            "the redacted bash output leaked the value: {}",
+            requests[2]
+        );
+        for request in &requests {
+            assert!(
+                !request.contains("tui-live-secret-value"),
+                "value leaked into a provider request: {request}"
+            );
+        }
+
+        // Persisted transcript: non-error set result with no value; the bash
+        // tool result is redacted; no persisted message/state contains it.
+        let (output, is_error) = persisted_secret_result(&host);
+        assert!(!is_error, "a saved secret result is not an error");
+        assert!(
+            output.contains("The user saved the secret `T111_TUI_TOKEN`"),
+            "{output}"
+        );
+        assert!(output.contains("global"), "{output}");
+        assert!(!output.contains(value));
+        let (bash_output, bash_error) = persisted_tool_result(&host, "bash");
+        assert!(!bash_error, "the bash call succeeded: {bash_output}");
+        assert!(bash_output.contains("***"), "{bash_output}");
+        assert!(bash_output.contains(&format!("len={}", value.len())));
+        assert!(!bash_output.contains(value));
+        assert!(!persisted_messages_debug(&host).contains("tui-live-secret-value"));
+        let card = secret_tool_card(&host).expect("completed request_secret tool card");
+        assert_eq!(card.status, ToolStatus::Completed);
+        assert!(
+            !card.output.contains(value),
+            "tool card leaked the value: {}",
+            card.output
+        );
+
+        drop(host);
+        provider.shutdown();
+    }
+
+    /// `already_set`: a secret that already resolves for the workspace (a
+    /// global fallback or a project override) returns `{status:"already_set",
+    /// scope}` without showing a modal; the turn resumes and the stored value
+    /// is untouched and never echoed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_request_secret_already_set_never_prompts_and_reports_the_effective_scope() {
+        let provider = MockAnthropic::start_scripted(vec![
+            tool_use_sse(
+                "call-secret-already",
+                "request_secret",
+                &secret_args("T111_ALREADY_TOKEN", Some("needed"), Some("project")),
+            ),
+            text_sse("Continuing with the stored token."),
+        ])
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let existing = "existing-global-secret-123456";
+        secret_store_for(&host)
+            .set(
+                &host.runtime.workspace_root,
+                "T111_ALREADY_TOKEN",
+                existing,
+                EnvSecretScope::Global,
+            )
+            .expect("seed global secret");
+        submit_draft(&mut host, "use the already stored token").await;
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(
+            outcome.steps, 2,
+            "no prompt step: the tool returns immediately"
+        );
+        assert!(
+            host.state.pending_secret.is_none(),
+            "no masked prompt is shown for an already-set secret"
+        );
+        assert!(host.secrets.pending().is_empty());
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].contains("already set"),
+            "already_set confirmation missing: {}",
+            requests[1]
+        );
+        assert!(
+            requests[1].contains("global"),
+            "effective scope missing: {}",
+            requests[1]
+        );
+        assert!(!requests[1].contains(existing));
+        let (output, is_error) = persisted_secret_result(&host);
+        assert!(!is_error);
+        assert!(output.contains("already set"), "{output}");
+        assert!(output.contains("global"), "{output}");
+        assert!(!output.contains(existing));
+        assert_eq!(
+            stored_secret(&host, "T111_ALREADY_TOKEN").as_deref(),
+            Some(existing)
+        );
+        assert!(!persisted_messages_debug(&host).contains("existing-global-secret"));
+        drop(host);
+        provider.shutdown();
+    }
+
+    /// Esc on the masked prompt is Skip (non-error): the typed draft is
+    /// dropped, nothing is stored, the tool resumes with the declined result
+    /// and the same turn continues.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_request_secret_esc_skips_with_a_declined_result() {
+        let provider = MockAnthropic::start_scripted(vec![
+            tool_use_sse(
+                "call-secret-skip",
+                "request_secret",
+                &secret_args("T111_SKIP_TOKEN", Some("needed for the skip check"), None),
+            ),
+            text_sse("Understood - continuing without it."),
+        ])
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        submit_draft(&mut host, "ask for the token").await;
+        let pending = next_secret_modal(&mut host).await;
+        assert_eq!(pending.name, "T111_SKIP_TOKEN");
+
+        // A typed draft must be dropped by Skip and never reach the store or
+        // the model.
+        host_secret_type(&mut host, "skip-draft-value-444").await;
+        host_secret_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+        assert!(host.state.pending_secret.is_none(), "Esc closes the prompt");
+        assert!(host.secrets.pending().is_empty());
+        assert!(!host.state.cancelling, "skip is not a cancel");
+        assert_eq!(host.state.composer.text(), "");
+
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(outcome.steps, 2, "skip resumes the same turn");
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].contains("User declined to provide the secret"),
+            "declined text missing: {}",
+            requests[1]
+        );
+        assert!(requests[1].contains("T111_SKIP_TOKEN"));
+        assert!(!requests[1].contains("skip-draft-value-444"));
+        let (output, is_error) = persisted_secret_result(&host);
+        assert!(!is_error, "a skipped secret is a normal non-error result");
+        assert!(
+            output.starts_with("User declined to provide the secret"),
+            "{output}"
+        );
+        assert!(output.contains("T111_SKIP_TOKEN"));
+        assert!(stored_secret(&host, "T111_SKIP_TOKEN").is_none());
+        assert!(!persisted_messages_debug(&host).contains("skip-draft-value-444"));
+        let card = secret_tool_card(&host).expect("skipped request_secret tool card");
+        assert_eq!(card.status, ToolStatus::Completed);
+
+        drop(host);
+        provider.shutdown();
+    }
+
+    /// Ctrl+C in the masked prompt cancels the turn through the existing path:
+    /// the broker resolves the pending wait as cancelled, the typed draft is
+    /// dropped, nothing is stored, the turn ends `Cancelled` (no hang), and the
+    /// next prompt runs on the rebuilt runner.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_request_secret_ctrl_c_cancels_the_turn_and_the_next_prompt_still_runs() {
+        let provider = MockAnthropic::start_scripted(vec![
+            tool_use_sse(
+                "call-secret-cancel",
+                "request_secret",
+                &secret_args("T111_CANCEL_TOKEN", None, None),
+            ),
+            text_sse("Next turn works."),
+        ])
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        submit_draft(&mut host, "ask for the token").await;
+        let _pending = next_secret_modal(&mut host).await;
+        assert!(host.state.busy);
+
+        host_secret_type(&mut host, "cancel-draft-value-777").await;
+        host_secret_key(&mut host, KeyCode::Char('c'), KeyModifiers::CONTROL).await;
+        assert!(host.state.pending_secret.is_none());
+        assert!(host.state.cancelling);
+        assert!(
+            host.secrets.pending().is_empty(),
+            "CancelTurn resolves secret broker waits"
+        );
+        assert_eq!(host.state.composer.text(), "");
+        assert!(
+            !format!("{:?}", host.state).contains("cancel-draft-value-777"),
+            "the typed draft must be dropped on cancel"
+        );
+
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(
+            outcome.reason,
+            TurnStopReason::Cancelled,
+            "cancelling the prompt cancels the turn"
+        );
+        assert!(!host.state.busy);
+        assert_eq!(
+            provider.turn_requests().len(),
+            1,
+            "no provider step was requested while the prompt waited"
+        );
+        assert!(stored_secret(&host, "T111_CANCEL_TOKEN").is_none());
+        assert!(!persisted_messages_debug(&host).contains("cancel-draft-value-777"));
+
+        // The cancelled turn's runner is rebuilt: the next prompt still runs.
+        submit_draft(&mut host, "next prompt").await;
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(outcome.final_text.as_deref(), Some("Next turn works."));
+        assert_eq!(provider.turn_requests().len(), 2);
+
+        drop(host);
+        provider.shutdown();
+    }
+
+    /// Plan and Explore are read-only and still advertise the read-only
+    /// `request_secret` tool; a prompt from either mode saves into the store
+    /// (the Explore case also switches the requested global scope to project).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_request_secret_is_offered_and_answered_in_plan_and_explore_modes() {
+        // Plan
+        let provider = MockAnthropic::start_scripted(vec![
+            tool_use_sse(
+                "call-secret-plan",
+                "request_secret",
+                &secret_args("T111_PLAN_TOKEN", None, None),
+            ),
+            text_sse("Plan resumed with the token."),
+        ])
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host_secret_key(&mut host, KeyCode::Tab, KeyModifiers::NONE).await;
+        assert_eq!(host.state.mode, AgentMode::Plan);
+        assert_eq!(host.runner.mode(), AgentMode::Plan);
+        submit_draft(&mut host, "plan the work").await;
+        let _pending = next_secret_modal(&mut host).await;
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 1);
+        let tools = tool_names(&request_json(&requests[0]));
+        assert!(
+            tools.contains(&"request_secret".to_owned()),
+            "Plan advertises the read-only request_secret tool: {tools:?}"
+        );
+        for forbidden in ["write", "edit", "bash"] {
+            assert!(
+                !tools.contains(&forbidden.to_owned()),
+                "Plan stays read-only ({forbidden}): {tools:?}"
+            );
+        }
+        host_secret_type(&mut host, "plan-secret-value-123").await;
+        host_secret_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(host.state.pending_secret.is_none());
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].contains("The user saved the secret `T111_PLAN_TOKEN`"),
+            "{}",
+            requests[1]
+        );
+        assert!(!requests[1].contains("plan-secret-value-123"));
+        assert_eq!(
+            stored_secret(&host, "T111_PLAN_TOKEN").as_deref(),
+            Some("plan-secret-value-123")
+        );
+        assert_eq!(
+            secret_store_for(&host)
+                .list(&host.runtime.workspace_root)
+                .expect("list")[0]
+                .scope,
+            EnvSecretScope::Project,
+            "default scope is project"
+        );
+        drop(host);
+        provider.shutdown();
+
+        // Explore (read-only, no subagent tool), with a scope switch to project.
+        let provider = MockAnthropic::start_scripted(vec![
+            tool_use_sse(
+                "call-secret-explore",
+                "request_secret",
+                &secret_args(
+                    "T111_EXPLORE_TOKEN",
+                    Some("explore needs it"),
+                    Some("global"),
+                ),
+            ),
+            text_sse("Explore resumed with the token."),
+        ])
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let options = fixture.options().with_mode(AgentMode::Explore);
+        let runtime = Runtime::build(options.runtime_options())
+            .await
+            .expect("build Explore runtime");
+        let mut host = Host::new(runtime, options).expect("build Explore host");
+        assert_eq!(host.state.mode, AgentMode::Explore);
+        submit_draft(&mut host, "explore and ask me first").await;
+        let _pending = next_secret_modal(&mut host).await;
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 1);
+        let tools = tool_names(&request_json(&requests[0]));
+        assert!(
+            tools.contains(&"request_secret".to_owned()),
+            "Explore advertises the read-only request_secret tool: {tools:?}"
+        );
+        assert!(!tools.contains(&"write".to_owned()));
+        assert!(!tools.contains(&"subagent".to_owned()));
+        host_secret_type(&mut host, "explore-secret-value-456").await;
+        host_secret_key(&mut host, KeyCode::Tab, KeyModifiers::NONE).await;
+        assert_eq!(
+            host.state.pending_secret.as_ref().expect("modal").scope,
+            EnvSecretScope::Project
+        );
+        host_secret_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].contains("The user saved the secret `T111_EXPLORE_TOKEN`"),
+            "{}",
+            requests[1]
+        );
+        assert!(requests[1].contains("project"), "{}", requests[1]);
+        assert!(!requests[1].contains("explore-secret-value-456"));
+        assert_eq!(
+            stored_secret(&host, "T111_EXPLORE_TOKEN").as_deref(),
+            Some("explore-secret-value-456")
+        );
+        let rows = secret_store_for(&host)
+            .list(&host.runtime.workspace_root)
+            .expect("list");
+        assert!(rows
+            .iter()
+            .any(|row| row.name == "T111_EXPLORE_TOKEN" && row.scope == EnvSecretScope::Project));
+
+        drop(host);
+        provider.shutdown();
+    }
+
+    /// A custom primary agent inherits `request_secret` unless its `tools`
+    /// allowlist excludes it; an allowlist that includes it keeps it and the
+    /// prompt still resumes the turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_request_secret_follows_custom_primary_agent_tool_policy() {
+        let provider = MockAnthropic::start_scripted(vec![
+            text_sse("READER_WITHOUT_REQUEST_SECRET"),
+            tool_use_sse(
+                "call-secret-coach",
+                "request_secret",
+                &secret_args("T111_COACH_TOKEN", None, None),
+            ),
+            text_sse("ASKER_WITH_REQUEST_SECRET_ANSWERED"),
+        ])
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_project_agent(
+            "reader",
+            "---\ndescription: Read only coach\nmode: primary\ntools: read, glob\n---\nREADER PROMPT\n",
+        );
+        fixture.write_project_agent(
+            "asker",
+            "---\ndescription: Asking coach\nmode: primary\ntools: read, request_secret\n---\nASKER PROMPT\n",
+        );
+        let mut host = test_host(&fixture).await;
+
+        submit_draft(&mut host, "/agent reader").await;
+        assert_eq!(host.state.active_agent.as_deref(), Some("reader"));
+        submit_draft(&mut host, "review quietly").await;
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(
+            outcome.final_text.as_deref(),
+            Some("READER_WITHOUT_REQUEST_SECRET")
+        );
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 1);
+        let tools = tool_names(&request_json(&requests[0]));
+        assert!(
+            !tools.contains(&"request_secret".to_owned()),
+            "reader excludes request_secret: {tools:?}"
+        );
+
+        submit_draft(&mut host, "/agent asker").await;
+        assert_eq!(host.state.active_agent.as_deref(), Some("asker"));
+        submit_draft(&mut host, "ask for the token").await;
+        let pending = next_secret_modal(&mut host).await;
+        assert_eq!(pending.name, "T111_COACH_TOKEN");
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 2);
+        let tools = tool_names(&request_json(&requests[1]));
+        assert!(
+            tools.contains(&"request_secret".to_owned()),
+            "asker includes request_secret: {tools:?}"
+        );
+        assert!(
+            !tools.contains(&"write".to_owned()),
+            "the allowlist still excludes write: {tools:?}"
+        );
+        host_secret_type(&mut host, "coach-secret-value-789").await;
+        host_secret_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(
+            outcome.final_text.as_deref(),
+            Some("ASKER_WITH_REQUEST_SECRET_ANSWERED")
+        );
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests[2].contains("The user saved the secret `T111_COACH_TOKEN`"),
+            "{}",
+            requests[2]
+        );
+        assert!(!requests[2].contains("coach-secret-value-789"));
+
+        drop(host);
+        provider.shutdown();
+    }
+
+    /// Plain `Runtime::build` (headless `run` / non-interactive) never
+    /// registers `request_secret`: the model gets `Unknown tool:
+    /// request_secret` and the turn completes without waiting. Only the
+    /// interactive `Host` attaches the tool + broker to the same runtime.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_request_secret_tool_is_absent_from_plain_runtime_runners_and_headless_turns() {
+        let provider = MockAnthropic::start_scripted(vec![
+            tool_use_sse(
+                "call-secret-headless",
+                "request_secret",
+                &secret_args("T111_HEADLESS_TOKEN", Some("needed"), None),
+            ),
+            text_sse("Headless continued without a secret UI."),
+        ])
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+
+        let mut runtime_options = fixture.options().runtime_options();
+        runtime_options.permission_mode =
+            opencode_core::permission::engine::PermissionMode::NonInteractive;
+        let runtime = Runtime::build(runtime_options)
+            .await
+            .expect("build headless runtime");
+        let live_names: Vec<String> = runtime
+            .live_tools()
+            .iter()
+            .map(|tool| tool.name().to_owned())
+            .collect();
+        assert!(
+            !live_names.iter().any(|name| name == "request_secret"),
+            "plain Runtime::build must not register request_secret: {live_names:?}"
+        );
+        let session = runtime.create_session().expect("create session");
+        let runner = runtime.runner_for(&session);
+        assert!(
+            !runner
+                .config()
+                .tools
+                .iter()
+                .any(|tool| tool.name() == "request_secret"),
+            "headless runner has no request_secret tool"
+        );
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            runner.run_turn("ask me for a secret"),
+        )
+        .await
+        .expect("headless turn must not hang on request_secret")
+        .expect("headless turn completes");
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(
+            outcome.final_text.as_deref(),
+            Some("Headless continued without a secret UI.")
+        );
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 2);
+        let first_tools = tool_names(&request_json(&requests[0]));
+        assert!(
+            !first_tools.contains(&"request_secret".to_owned()),
+            "headless request must not advertise request_secret: {first_tools:?}"
+        );
+        assert!(
+            !first_tools.contains(&"question".to_owned()),
+            "headless request must not advertise question either: {first_tools:?}"
+        );
+        assert!(
+            requests[1].contains("Unknown tool: request_secret"),
+            "headless request_secret call is an unknown-tool error: {}",
+            requests[1]
+        );
+        assert!(!requests[1].contains("The user saved the secret"));
+
+        let host = Host::new(runtime, fixture.options()).expect("build TUI host");
+        let attached: Vec<String> = host
+            .runtime
+            .live_tools()
+            .iter()
+            .map(|tool| tool.name().to_owned())
+            .collect();
+        assert!(
+            attached.iter().any(|name| name == "request_secret"),
+            "interactive host attaches request_secret: {attached:?}"
+        );
+        assert!(host
+            .runner
+            .config()
+            .tools
+            .iter()
+            .any(|tool| tool.name() == "request_secret"));
+        assert!(host.secrets.pending().is_empty());
+        drop(host);
+        provider.shutdown();
+    }
+
+    /// A secret requested by a read-only Explore child (launched by the
+    /// built-in `subagent` tool) is routed to the parent's masked overlay and
+    /// saved for the same workspace; the child resumes with the confirmation
+    /// and the parent continues with the child's result.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_request_secret_from_a_read_only_explore_subagent_is_presented_and_resumed() {
+        let provider = MockAnthropic::start_scripted(vec![
+            tool_use_sse(
+                "call-subagent",
+                "subagent",
+                &json!({
+                    "prompt": "Research the options and ask for the token",
+                    "agent": "explore"
+                }),
+            ),
+            tool_use_sse(
+                "call-secret-child",
+                "request_secret",
+                &secret_args(
+                    "T111_CHILD_TOKEN",
+                    Some("child needs the token"),
+                    Some("project"),
+                ),
+            ),
+            text_sse("Child got the secret confirmation."),
+            text_sse("Delegated research complete; token is set."),
+        ])
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nsubagent = \"allow\"\n");
+        let mut host = test_host(&fixture).await;
+        submit_draft(&mut host, "research this with a subagent").await;
+
+        let pending = next_secret_modal(&mut host).await;
+        assert_ne!(
+            pending.session_id, host.session_id,
+            "the secret request comes from the Explore child session"
+        );
+        assert_eq!(pending.call_id, "call-secret-child");
+        assert_eq!(pending.name, "T111_CHILD_TOKEN");
+        assert_eq!(pending.scope, EnvSecretScope::Project);
+        assert!(host.state.busy);
+        assert_eq!(host.secrets.pending().len(), 1);
+        assert!(
+            host.turn_children.contains(&pending.session_id),
+            "the child's SessionCreated event was tracked for this turn"
+        );
+
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 2, "main subagent step + child secret step");
+        let child_body = request_json(&requests[1]);
+        assert!(
+            system_text(&child_body).contains("You are a read-only Explore subagent"),
+            "second request is the Explore child"
+        );
+        let child_tools = tool_names(&child_body);
+        assert!(
+            child_tools.contains(&"request_secret".to_owned()),
+            "Explore child advertises request_secret: {child_tools:?}"
+        );
+        assert!(!child_tools.contains(&"write".to_owned()));
+        assert!(!child_tools.contains(&"subagent".to_owned()));
+
+        host_secret_type(&mut host, "child-secret-value-321").await;
+        host_secret_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(host.state.pending_secret.is_none());
+        assert!(host.secrets.pending().is_empty());
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(
+            outcome.final_text.as_deref(),
+            Some("Delegated research complete; token is set.")
+        );
+        let requests = provider.turn_requests();
+        assert_eq!(
+            requests.len(),
+            4,
+            "main subagent step -> child secret -> child final -> main final"
+        );
+        assert!(
+            requests[2].contains("The user saved the secret `T111_CHILD_TOKEN`"),
+            "the child's resumed request is missing the confirmation: {}",
+            requests[2]
+        );
+        assert!(requests[2].contains("project"), "{}", requests[2]);
+        for request in &requests {
+            assert!(
+                !request.contains("child-secret-value-321"),
+                "child secret leaked into a provider request: {request}"
+            );
+        }
+        assert!(
+            requests[3].contains("Child got the secret confirmation."),
+            "the parent request is missing the child's result: {}",
+            requests[3]
+        );
+        assert!(!host.state.busy);
+        assert!(host.state.pending_secret.is_none());
+        assert_eq!(
+            stored_secret(&host, "T111_CHILD_TOKEN").as_deref(),
+            Some("child-secret-value-321")
+        );
+        assert!(!persisted_messages_debug(&host).contains("child-secret-value-321"));
 
         drop(host);
         provider.shutdown();

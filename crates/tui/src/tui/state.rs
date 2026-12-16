@@ -25,9 +25,11 @@ use opencode_core::model::ModelSpec;
 use opencode_core::permission::{PermissionDecision, PermissionRequest};
 use opencode_core::todo::TodoItem;
 use opencode_integrations::config::{expand_command_template, parse_command_draft};
+use opencode_integrations::env_secrets::{EnvSecretScope, MAX_ENV_SECRET_VALUE_BYTES};
 use opencode_storage::repository::SessionRecord;
 
 use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionPrompt, QuestionResolved};
+use crate::secrets::{PendingSecretRequest, SecretRequestResolved};
 use crate::tui::completions::{
     filter_files, filter_slash_commands, tui_builtin_commands, BuiltinCommand, FileMatch,
     SlashCommand, SlashCommandKind, MAX_COMPLETION_ITEMS,
@@ -149,6 +151,28 @@ pub enum Effect {
     SkipQuestion {
         /// Pending question id carried by `QuestionEvent::Asked`.
         question_id: Uuid,
+    },
+    /// T111: save the secret the user typed in the masked overlay. The host
+    /// writes it straight into the T107 store through
+    /// `SecretRequestResponder::answer` (the value is never part of a tool
+    /// result or event) and the broker's `Resolved` event closes the overlay.
+    AnswerSecretRequest {
+        /// Pending secret-request id carried by
+        /// `SecretRequestEvent::Requested`.
+        secret_request_id: Uuid,
+        /// The value the user typed. Write-only: rendered only as bullets and
+        /// cleared when the overlay closes.
+        value: String,
+        /// Scope the user selected in the overlay (`project` or `global`).
+        scope: EnvSecretScope,
+    },
+    /// T111: skip the masked prompt through `SecretRequestBroker::skip`; the
+    /// waiting tool resumes with a normal "User declined to provide the
+    /// secret." result and the turn continues.
+    SkipSecretRequest {
+        /// Pending secret-request id carried by
+        /// `SecretRequestEvent::Requested`.
+        secret_request_id: Uuid,
     },
 }
 
@@ -751,6 +775,101 @@ impl QuestionModal {
     }
 }
 
+/// T111: in-progress masked write-only secret prompt inside the active
+/// [`SecretModal`]. The typed value lives only here until the user presses
+/// Enter; it is rendered exclusively as one `•` per character and is dropped
+/// with the modal on close (never written to the transcript, notifications or
+/// any event).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretModal {
+    /// Broker id used for [`Effect::AnswerSecretRequest`] /
+    /// [`Effect::SkipSecretRequest`].
+    pub request_id: Uuid,
+    /// Session that asked (the displayed session or an active child).
+    pub session_id: Uuid,
+    /// Tool call id that is waiting for the value.
+    pub call_id: String,
+    /// Uppercase environment variable name the model asked for.
+    pub name: String,
+    /// Optional one-line reason shown in the overlay.
+    pub reason: Option<String>,
+    /// Scope the model requested (shown as a quiet "requested" hint when the
+    /// user changes it).
+    pub requested_scope: EnvSecretScope,
+    /// Scope currently selected in the overlay; defaults to the requested
+    /// scope and can be toggled with Tab / ← → before saving.
+    pub scope: EnvSecretScope,
+    /// The value being typed. Never rendered raw (always one `•` per char).
+    pub value: String,
+    /// Set once Enter (save) or Esc (skip) was emitted; further keys are
+    /// ignored until the broker's resolved event closes the overlay.
+    pub submitting: bool,
+    /// Inline validation or host error (cleared by the next edit/scope change).
+    pub error: Option<String>,
+}
+
+impl SecretModal {
+    /// Open the masked prompt for one pending request. Always starts empty:
+    /// there is no prefill and no previously stored value is ever read.
+    pub fn open(pending: PendingSecretRequest) -> Self {
+        let requested_scope = pending.scope;
+        Self {
+            request_id: pending.id,
+            session_id: pending.session_id,
+            call_id: pending.call_id,
+            name: pending.name,
+            reason: pending.reason,
+            requested_scope,
+            scope: requested_scope,
+            value: String::new(),
+            submitting: false,
+            error: None,
+        }
+    }
+
+    /// The masked rendering: exactly one `•` per Unicode scalar value.
+    pub fn masked(&self) -> String {
+        "•".repeat(self.value.chars().count())
+    }
+
+    /// Number of characters currently typed (the mask length).
+    pub fn masked_len(&self) -> usize {
+        self.value.chars().count()
+    }
+
+    /// Whether the user changed the scope away from the model's request.
+    pub fn scope_changed(&self) -> bool {
+        self.scope != self.requested_scope
+    }
+
+    /// Toggle the save scope between project and global (Tab / ← →).
+    pub fn toggle_scope(&mut self) {
+        self.scope = match self.scope {
+            EnvSecretScope::Project => EnvSecretScope::Global,
+            EnvSecretScope::Global => EnvSecretScope::Project,
+        };
+    }
+
+    /// Append one typed character. Rejects control characters and keeps the
+    /// encoded value within T107's 16 KiB limit (returns `false` so the caller
+    /// can show the inline error). The exact bytes are preserved (no trimming).
+    pub fn insert_char(&mut self, ch: char) -> bool {
+        if ch.is_control() {
+            return false;
+        }
+        if self.value.len() + ch.len_utf8() > MAX_ENV_SECRET_VALUE_BYTES {
+            return false;
+        }
+        self.value.push(ch);
+        true
+    }
+
+    /// Delete the last typed character.
+    pub fn backspace(&mut self) -> bool {
+        self.value.pop().is_some()
+    }
+}
+
 /// Popup / overlay currently shown above the composer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Overlay {
@@ -884,6 +1003,11 @@ pub struct AppState {
     /// T101: pending question sets queued behind the active form (several
     /// read-only `question` calls may wait in one batch; shown one at a time).
     pub question_backlog: VecDeque<PendingQuestion>,
+    /// T111: active masked secret prompt, if the model is waiting for a value.
+    pub pending_secret: Option<SecretModal>,
+    /// T111: pending secret requests queued behind the active prompt (shown
+    /// one at a time, oldest first).
+    pub secret_backlog: VecDeque<PendingSecretRequest>,
     /// Latest todo list from `TodoListUpdated`.
     pub todos: Vec<TodoItem>,
     /// Diagnostic counts per normalized path from `DiagnosticsUpdated`.
@@ -939,6 +1063,8 @@ impl AppState {
             permission_backlog: VecDeque::new(),
             pending_question: None,
             question_backlog: VecDeque::new(),
+            pending_secret: None,
+            secret_backlog: VecDeque::new(),
             todos: Vec::new(),
             diagnostics: BTreeMap::new(),
             composer: Composer::default(),
@@ -1054,6 +1180,8 @@ impl AppState {
         self.permission_backlog.clear();
         self.pending_question = None;
         self.question_backlog.clear();
+        self.pending_secret = None;
+        self.secret_backlog.clear();
         self.todos.clear();
         self.diagnostics.clear();
         self.stream_assistant = None;
@@ -1379,6 +1507,9 @@ impl AppState {
                 // drop any stale ask-user state so the composer is usable.
                 self.pending_question = None;
                 self.question_backlog.clear();
+                // T111: same for a masked secret prompt / queue.
+                self.pending_secret = None;
+                self.secret_backlog.clear();
                 self.last_stop = Some(*reason);
                 self.stream_assistant = None;
                 self.stream_reasoning = None;
@@ -1487,6 +1618,8 @@ impl AppState {
         self.turn_finished_seen = true;
         self.pending_question = None;
         self.question_backlog.clear();
+        self.pending_secret = None;
+        self.secret_backlog.clear();
         self.stream_assistant = None;
         self.stream_reasoning = None;
         self.last_stop = Some(TurnStopReason::Error);
@@ -2176,6 +2309,89 @@ impl AppState {
             .position(|pending| pending.id == question_id)
         {
             self.question_backlog.remove(position);
+        }
+    }
+
+    /// T111: open an announced masked secret prompt (or queue it behind the
+    /// active one). Called by the host when the broker emits
+    /// `SecretRequestEvent::Requested`.
+    pub fn present_secret_request(&mut self, pending: PendingSecretRequest) {
+        if self.pending_secret.is_none() {
+            self.pending_secret = Some(SecretModal::open(pending));
+        } else {
+            self.secret_backlog.push_back(pending);
+        }
+    }
+
+    fn promote_secret_backlog(&mut self) {
+        if self.pending_secret.is_none() {
+            if let Some(next) = self.secret_backlog.pop_front() {
+                self.pending_secret = Some(SecretModal::open(next));
+            }
+        }
+    }
+
+    /// T111: fold the broker's resolved event: clear the active prompt (and
+    /// show the next queued request, if any) or drop a queued entry. Dropping
+    /// the modal drops the typed value with it.
+    pub fn resolve_secret_request(&mut self, resolved: &SecretRequestResolved) {
+        let matches_active = self
+            .pending_secret
+            .as_ref()
+            .is_some_and(|modal| modal.request_id == resolved.id);
+        if matches_active {
+            self.pending_secret = None;
+            self.promote_secret_backlog();
+        } else if let Some(position) = self
+            .secret_backlog
+            .iter()
+            .position(|pending| pending.id == resolved.id)
+        {
+            self.secret_backlog.remove(position);
+        }
+    }
+
+    /// T111: clear every secret prompt/queue entry (cancel turn, session
+    /// switch, TUI quit). The typed value is dropped with the modal.
+    pub fn clear_secret_requests(&mut self) {
+        self.pending_secret = None;
+        self.secret_backlog.clear();
+    }
+
+    /// T111: the host rejected a save (invalid value or store error). Keep the
+    /// prompt and the typed value for an inline retry and show the clean error
+    /// (never containing the value).
+    pub fn secret_request_failed(&mut self, secret_request_id: Uuid, message: String) {
+        if let Some(modal) = self.pending_secret.as_mut() {
+            if modal.request_id == secret_request_id {
+                modal.submitting = false;
+                modal.error = Some(message);
+                return;
+            }
+        }
+        self.secret_request_lost(secret_request_id);
+    }
+
+    /// T111: the request was already resolved/cancelled elsewhere. Clear the
+    /// stale prompt (or queued entry) so the UI cannot get stuck and warn.
+    pub fn secret_request_lost(&mut self, secret_request_id: Uuid) {
+        let matches_active = self
+            .pending_secret
+            .as_ref()
+            .is_some_and(|modal| modal.request_id == secret_request_id);
+        if matches_active {
+            self.pending_secret = None;
+            self.promote_secret_backlog();
+            self.push_notice(
+                NoticeKind::Warning,
+                "The secret request is no longer pending; the agent may have been cancelled.",
+            );
+        } else if let Some(position) = self
+            .secret_backlog
+            .iter()
+            .position(|pending| pending.id == secret_request_id)
+        {
+            self.secret_backlog.remove(position);
         }
     }
 

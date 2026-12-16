@@ -119,6 +119,7 @@ use opencode_tools::write::WriteTool;
 
 use crate::model_prompt::optimize_system_prompt;
 use crate::questions::{QuestionBroker, QuestionTool, QUESTION_TOOL_NAME};
+use crate::secrets::{RequestSecretTool, SecretRequestBroker, REQUEST_SECRET_TOOL_NAME};
 use crate::skills::{compose_system_prompt_with_skills, LiveSkillTool};
 
 /// T107: per-workspace env-secret resolver backed by the shared
@@ -912,6 +913,31 @@ impl Runtime {
     pub fn attach_question_tool(&mut self, broker: Arc<QuestionBroker>) {
         self.tools.retain(|tool| tool.name() != QUESTION_TOOL_NAME);
         self.tools.push(Arc::new(QuestionTool::new(broker)));
+    }
+
+    /// T111: attach the interactive `request_secret` tool bound to `broker`
+    /// and the runtime's T107 write-only secret store (idempotent: replaces any
+    /// previous request_secret tool).
+    ///
+    /// Only the interactive TUI host calls this after [`Runtime::build`];
+    /// headless `run`, direct `Runtime::build` tests and the desktop runtime
+    /// never do. The read-only tool is advertised in Build, Plan and Explore
+    /// (including read-only Explore children), and a custom agent's `tools`
+    /// allow/deny policy can still remove it for its turns. The masked overlay
+    /// itself is the user interaction (`permission_action()` is `None`).
+    ///
+    /// The store comes from the runtime's `ConfigPaths`; the workspace used for
+    /// project secrets is captured from each tool call, so a secret requested
+    /// by a subtask child is stored for the same runtime workspace.
+    pub fn attach_request_secret_tool(
+        &mut self,
+        broker: Arc<SecretRequestBroker>,
+        store: opencode_integrations::env_secrets::EnvSecretStore,
+    ) {
+        self.tools
+            .retain(|tool| tool.name() != REQUEST_SECRET_TOOL_NAME);
+        self.tools
+            .push(Arc::new(RequestSecretTool::new(broker, store)));
     }
 
     /// T87: the current main tool set — built-ins, skills, browser/question

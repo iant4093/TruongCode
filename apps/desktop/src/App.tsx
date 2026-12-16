@@ -39,6 +39,7 @@ import {
 import {
   addPermissionRule,
   answerQuestion,
+  answerSecretRequest,
   applyOpencodeMcpImport,
   bootstrap,
   cancelTurn,
@@ -72,6 +73,7 @@ import {
   listenMcpAuthChanged,
   listenMcpCatalogChanged,
   listenQuestionEvents,
+  listenSecretRequestEvents,
   listenWorkspaceFilesChanged,
   listenUpdateProgress,
   loadSession,
@@ -83,6 +85,7 @@ import {
   moveSession,
   openWorkspace,
   pendingQuestions,
+  pendingSecretRequests,
   pickSessionExportPath,
   pickSessionImportPath,
   renameSession,
@@ -111,6 +114,7 @@ import {
   setTitleModel,
   setWorktreeStartup,
   skipQuestion,
+  skipSecretRequest,
   startMcpOAuth,
   steerPrompt,
   stopSessionTurn,
@@ -141,9 +145,12 @@ import {
   type PermissionRequest,
   type PermissionEffect,
   type PendingQuestion,
+  type PendingSecretRequest,
+  type EnvSecretScope,
   type ProjectDto,
   type QuestionAnswerInput,
   type QuestionResolvedEvent,
+  type SecretRequestResolvedEvent,
   type ReasoningEffort,
   type SessionDto,
   type SettingsOverview,
@@ -193,6 +200,7 @@ import { PermissionModal } from './components/PermissionModal';
 import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
 import { QuickOpen } from './components/QuickOpen';
 import { QuestionBanner, QuestionDock } from './components/QuestionDock';
+import { SecretRequestModal } from './components/SecretRequestModal';
 import { QueuedFollowUps } from './components/QueuedFollowUps';
 import { QuoteSelectionPopover } from './components/QuoteSelectionPopover';
 import { RenameSessionModal } from './components/RenameSessionModal';
@@ -311,6 +319,15 @@ import {
   upsertPendingQuestion,
   type QuestionsState,
 } from './lib/questions';
+import {
+  applySecretRequestResolved,
+  initialSecretRequestsState,
+  isPendingSecretRequestPayload,
+  isSecretRequestResolvedPayload,
+  reconcileSecretRequests,
+  upsertPendingSecretRequest,
+  type SecretRequestsState,
+} from './lib/secretPrompt';
 import { stepFindIndex } from './lib/find';
 import { scanTranscriptFind, type FindOverlayRect } from './lib/findDom';
 import {
@@ -609,6 +626,8 @@ interface AppState {
   board: WorkbenchState;
   /** T43: pending agent questions + submit/skip status (drafts live in the dock). */
   questions: QuestionsState;
+  /** T111: pending masked secret requests + save/skip status (the value lives in the modal). */
+  secretRequests: SecretRequestsState;
   startupError: string;
   /** Re-opened onboarding from Settings while the runtime is already ready. */
   setupReconfigure: boolean;
@@ -891,7 +910,7 @@ const NO_SESSIONS: readonly HomeSession[] = [];
  * root. Other workspaces' requests are not observable and are not invented.
  */
 function inboxWaitingSignalsFor(
-  state: Pick<AppState, 'board' | 'questions'>,
+  state: Pick<AppState, 'board' | 'questions' | 'secretRequests'>,
 ): ReturnType<typeof resolveInboxWaitingSignals> {
   const board = state.board;
   return resolveInboxWaitingSignals({
@@ -905,6 +924,12 @@ function inboxWaitingSignalsFor(
       })),
       ...state.questions.pending.map((question) => ({
         sessionId: question.session_id,
+        kind: 'question' as const,
+      })),
+      // T111: a masked secret prompt blocks the turn just like a question; the
+      // Inbox "needs you" indicator treats it as input needed.
+      ...state.secretRequests.pending.map((request) => ({
+        sessionId: request.session_id,
         kind: 'question' as const,
       })),
     ],
@@ -995,6 +1020,7 @@ function initialAppState(): AppState {
     view: 'workbench',
     board: initialState(),
     questions: initialQuestionsState(),
+    secretRequests: initialSecretRequestsState(),
     startupError: '',
     setupReconfigure: false,
     draft: '',
@@ -1469,6 +1495,8 @@ export function App() {
     handleAgentEvent,
     handleQuestionAsked,
     handleQuestionResolved,
+    handleSecretRequested,
+    handleSecretResolved,
     handleMcpAuthEvent,
     handleMcpCatalogEvent,
     handleWorkspaceFilesChanged,
@@ -4062,6 +4090,148 @@ export function App() {
     );
   }
 
+  // --- T111: masked write-only secret requests -----------------------------
+  /** Re-read the host's pending secret queue (mount/reload, stale save/skip). */
+  async function refreshPendingSecretRequests() {
+    try {
+      const pending = (await pendingSecretRequests()).filter(isPendingSecretRequestPayload);
+      update((s) => {
+        const secretRequests = reconcileSecretRequests(s.secretRequests, pending);
+        return secretRequests === s.secretRequests ? s : { ...s, secretRequests };
+      });
+    } catch {
+      // Best effort: the live event still delivers, and a reload retries.
+    }
+  }
+
+  /** `secret-requested` event: queue it and close shell popovers it would sit
+   *  above. The modal is global (Home/Search/Settings/any session), so a
+   *  hidden or background session's request is answered in place by id. */
+  function handleSecretRequested(payload: PendingSecretRequest) {
+    if (!isPendingSecretRequestPayload(payload)) return;
+    if (ref.current.phase !== 'ready') return;
+    update((s) => ({
+      ...s,
+      secretRequests: upsertPendingSecretRequest(s.secretRequests, payload),
+      paletteOpen: false,
+      modelPickerOpen: false,
+      renameOpen: false,
+      renameBusy: false,
+      renameError: null,
+      projectMenuAnchor: null,
+      worktreeMenuAnchor: null,
+      worktreeCreateError: null,
+      worktreeActionError: null,
+      sessionMenu: null,
+      moveTarget: s.moving ? s.moveTarget : null,
+      moveError: s.moving ? s.moveError : null,
+    }));
+  }
+
+  /** `secret-resolved` event: clear the modal/queue entry for that id. */
+  function handleSecretResolved(payload: SecretRequestResolvedEvent) {
+    if (!isSecretRequestResolvedPayload(payload)) return;
+    update((s) => {
+      const secretRequests = applySecretRequestResolved(s.secretRequests, payload);
+      return secretRequests === s.secretRequests ? s : { ...s, secretRequests };
+    });
+  }
+
+  /**
+   * Save the typed value through `answer_secret_request` (write-only). The
+   * value is sent once to this one IPC call and is never stored in App state,
+   * localStorage, the console, an event or a toast. Resolves `true` only when
+   * the host accepted it (then the pending request is removed and the modal's
+   * value is cleared); `false` keeps the modal open with the inline error.
+   */
+  async function handleSecretSubmit(value: string, scope: EnvSecretScope): Promise<boolean> {
+    const cur = ref.current;
+    const pending = cur.secretRequests.pending[0];
+    if (pending === undefined || cur.secretRequests.busyId !== null) return false;
+    const id = pending.id;
+    update((s) => ({ ...s, secretRequests: { ...s.secretRequests, busyId: id, error: null } }));
+    try {
+      const resolved = await answerSecretRequest(id, value, scope);
+      update((s) => {
+        const secretRequests = applySecretRequestResolved(s.secretRequests, resolved);
+        return {
+          ...s,
+          secretRequests: {
+            ...secretRequests,
+            busyId: secretRequests.busyId === id ? null : secretRequests.busyId,
+            error: secretRequests.pending.length === 0 ? null : secretRequests.error,
+          },
+        };
+      });
+      return true;
+    } catch (reason) {
+      const message = describeError(reason);
+      update((s) => ({
+        ...s,
+        secretRequests: {
+          ...s.secretRequests,
+          busyId: s.secretRequests.busyId === id ? null : s.secretRequests.busyId,
+          error: s.secretRequests.pending.some((entry) => entry.id === id)
+            ? message
+            : s.secretRequests.error,
+        },
+      }));
+      // A stale id means the request was already resolved/cancelled elsewhere:
+      // re-read the host queue so the modal does not linger.
+      if (message.includes('no longer pending')) {
+        pushToast('error', `Could not save the secret: ${message}`);
+        void refreshPendingSecretRequests();
+      }
+      return false;
+    }
+  }
+
+  /** Skip the active secret request; the turn resumes with a declined result. */
+  async function handleSecretSkip() {
+    const cur = ref.current;
+    const pending = cur.secretRequests.pending[0];
+    if (pending === undefined || cur.secretRequests.busyId !== null) return;
+    const id = pending.id;
+    update((s) => ({ ...s, secretRequests: { ...s.secretRequests, busyId: id, error: null } }));
+    try {
+      const resolved = await skipSecretRequest(id);
+      update((s) => {
+        const secretRequests = applySecretRequestResolved(s.secretRequests, resolved);
+        return {
+          ...s,
+          secretRequests: {
+            ...secretRequests,
+            busyId: secretRequests.busyId === id ? null : secretRequests.busyId,
+            error: secretRequests.pending.length === 0 ? null : secretRequests.error,
+          },
+        };
+      });
+    } catch (reason) {
+      const message = describeError(reason);
+      pushToast('error', `Could not skip the secret request: ${message}`);
+      update((s) => ({
+        ...s,
+        secretRequests: {
+          ...s.secretRequests,
+          busyId: s.secretRequests.busyId === id ? null : s.secretRequests.busyId,
+          error: s.secretRequests.pending.some((entry) => entry.id === id)
+            ? message
+            : s.secretRequests.error,
+        },
+      }));
+      void refreshPendingSecretRequests();
+    }
+  }
+
+  /** Clear the inline backend error as soon as the user edits the value/scope. */
+  function clearSecretError() {
+    update((s) =>
+      s.secretRequests.error === null
+        ? s
+        : { ...s, secretRequests: { ...s.secretRequests, error: null } },
+    );
+  }
+
   // --- Agent event folding -------------------------------------------------
   function handleAgentEvent(event: AgentEvent) {
     if (ref.current.phase !== 'ready') return;
@@ -4391,6 +4561,41 @@ export function App() {
           });
         }
       }
+      // T111: a finished turn cannot have a pending secret request left. Clear
+      // only requests belonging to THIS turn's session tree; requests from
+      // other concurrent sessions stay queued in the modal.
+      if (ref.current.secretRequests.pending.length > 0) {
+        const finishedTree = new Set(
+          sessionSubtreeIds(cur.board.sessions, event.session_id),
+        );
+        const cache = hiddenRunningRef.current.get(event.session_id);
+        if (cache !== undefined) {
+          for (const id of sessionSubtreeIds(cache.board.sessions, event.session_id)) {
+            finishedTree.add(id);
+          }
+        }
+        if (
+          ref.current.secretRequests.pending.some((request) =>
+            finishedTree.has(request.session_id),
+          )
+        ) {
+          update((s) => {
+            const pending = s.secretRequests.pending.filter(
+              (request) => !finishedTree.has(request.session_id),
+            );
+            return {
+              ...s,
+              secretRequests: {
+                pending,
+                busyId: pending.some((request) => request.id === s.secretRequests.busyId)
+                  ? s.secretRequests.busyId
+                  : null,
+                error: pending.length === 0 ? null : s.secretRequests.error,
+              },
+            };
+          });
+        }
+      }
       // T23: decide whether the next queued follow-up may auto-send after this
       // turn. The actual send waits for the follow-up resync to settle the
       // workspace (busy false / session confirmed); a cancelled turn or an
@@ -4547,6 +4752,8 @@ export function App() {
       // T43: a question may have been asked while the webview was reloading;
       // the turn is still blocked in Rust, so recover it from the host.
       void refreshPendingQuestions();
+      // T111: same for a masked secret request (and its queue).
+      void refreshPendingSecretRequests();
     } catch (reason) {
       update((s) => ({
         ...s,
@@ -9142,6 +9349,7 @@ export function App() {
     );
     if (failed) return;
     await refreshPendingQuestions();
+    void refreshPendingSecretRequests();
     void refreshComposerMenu(true);
     void refreshProjects(true);
     void refreshHomeOverview(true);
@@ -9412,6 +9620,9 @@ export function App() {
       // the turn by accident. Skip is the explicit decline; Stop (button or
       // Ctrl+G) still cancels the turn and clears the question.
       if (cur.questions.pending.length > 0) return;
+      // T111: the masked secret modal handles Esc itself (skip); the same
+      // never-accidentally-stop-turn guard applies.
+      if (cur.secretRequests.pending.length > 0) return;
       if (cur.board.busy && !cur.board.cancelling) {
         event.preventDefault();
         void handleCancel();
@@ -10366,6 +10577,7 @@ export function App() {
       state.board.permissions,
       state.board.sessions,
       state.questions.pending,
+      state.secretRequests.pending,
       state.board.busy,
       state.board.runningSessionId,
       state.board.activeSessionId,
@@ -10443,6 +10655,9 @@ export function App() {
   // T43: the dock shows the oldest pending question; later ones surface as
   // soon as it is answered/skipped (the backend keeps them in arrival order).
   const activeQuestion = state.questions.pending[0] ?? null;
+  // T111: the modal shows the oldest pending secret request; later ones
+  // surface as soon as it is saved/skipped (host FIFO order, T70 by id).
+  const activeSecretRequest = state.secretRequests.pending[0] ?? null;
   const toolSelected = selectedTool(board);
   const activeTitle =
     board.activeSession === null ||
@@ -10503,6 +10718,7 @@ export function App() {
   const browserObscured =
     modalOpen ||
     state.questions.pending.length > 0 ||
+    state.secretRequests.pending.length > 0 ||
     state.terminalOpen ||
     state.findOpen ||
     state.fileViewerOpen ||
@@ -10961,6 +11177,8 @@ export function App() {
     handleAgentEvent,
     handleQuestionAsked,
     handleQuestionResolved,
+    handleSecretRequested,
+    handleSecretResolved,
     handleMcpAuthEvent,
     handleMcpCatalogEvent,
     handleWorkspaceFilesChanged,
@@ -10979,6 +11197,7 @@ export function App() {
     let unlistenUpdates: (() => void) | null = null;
     let unlistenBrowserPanel: (() => void) | null = null;
     let unlistenQuestions: (() => void) | null = null;
+    let unlistenSecrets: (() => void) | null = null;
     let unlistenMcpAuth: (() => void) | null = null;
     let unlistenMcpCatalog: (() => void) | null = null;
     let unlistenWorkspaceFiles: (() => void) | null = null;
@@ -11074,6 +11293,23 @@ export function App() {
       })
       .catch(() => undefined);
 
+    // T111: masked secret-request lifecycle events. Registered before
+    // `loadInitial` so a request asked while the shell is booting is not lost;
+    // the `pending_secret_requests` query inside `loadInitial` covers anything
+    // emitted before listeners exist.
+    void listenSecretRequestEvents(
+      (payload) => actionsRef.current.handleSecretRequested(payload),
+      (payload) => actionsRef.current.handleSecretResolved(payload),
+    )
+      .then((stop) => {
+        if (disposed) {
+          stop();
+        } else {
+          unlistenSecrets = stop;
+        }
+      })
+      .catch(() => undefined);
+
     // T67: MCP OAuth sign-in state changes (`pending` → `authorized`/`error`).
     // Registered before `loadInitial` so a fast sign-in cannot be missed.
     void listenMcpAuthChanged((payload) => actionsRef.current.handleMcpAuthEvent(payload))
@@ -11147,6 +11383,7 @@ export function App() {
       unlistenUpdates?.();
       unlistenBrowserPanel?.();
       unlistenQuestions?.();
+      unlistenSecrets?.();
       unlistenMcpAuth?.();
       unlistenMcpCatalog?.();
       unlistenWorkspaceFiles?.();
@@ -12260,6 +12497,23 @@ export function App() {
           onDecide={(decision) => handlePermissionDecision(permissionRequest, decision)}
         />
       )}
+
+      {activeSecretRequest !== null &&
+        state.phase === 'ready' &&
+        !state.setupReconfigure && (
+          <SecretRequestModal
+            key={activeSecretRequest.id}
+            pending={activeSecretRequest}
+            pendingCount={state.secretRequests.pending.length}
+            busy={state.secretRequests.busyId === activeSecretRequest.id}
+            error={state.secretRequests.error}
+            onSubmit={handleSecretSubmit}
+            onSkip={() => void handleSecretSkip()}
+            onCancelTurn={() => void handleCancel()}
+            onClearError={clearSecretError}
+            isMac={IS_MAC_PLATFORM}
+          />
+        )}
 
       {sessionMenuSession && state.sessionMenu && (
         <SessionMenu

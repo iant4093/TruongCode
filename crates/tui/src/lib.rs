@@ -12,6 +12,9 @@
 //! * [`questions`] — T101: the interactive-TUI `question` tool, its
 //!   validation/broker protocol and the model-facing answer/skip output
 //!   (attached only by the interactive TUI host, never by headless `run`);
+//! * [`secrets`] — T111: the interactive-TUI `request_secret` tool, its masked
+//!   write-only prompt broker and the T107 store answer path (attached only by
+//!   the interactive TUI host, never by headless `run`);
 //! * [`runtime`] — the shared runtime builder wiring config, providers,
 //!   built-in/MCP tools, the permission engine, SQLite persistence, hidden-dir
 //!   snapshots, LSP and the `AgentRunner`; also pure exit-code mapping,
@@ -26,5 +29,6 @@ pub mod cli;
 pub mod model_prompt;
 pub mod questions;
 pub mod runtime;
+pub mod secrets;
 pub mod skills;
 pub mod tui;

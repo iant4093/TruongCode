@@ -34,12 +34,14 @@ use opencode_core::permission::{
 };
 use opencode_core::snapshot::SnapshotManager;
 use opencode_integrations::config::ConfigPaths;
+use opencode_integrations::env_secrets::EnvSecretScope;
 use opencode_storage::repository::SessionRecord;
 use opencode_tui::questions::{
     PendingQuestion, QuestionAnswerInput, QuestionOption, QuestionPrompt, QuestionResolution,
     QuestionResolved,
 };
 use opencode_tui::runtime::{Runtime, RuntimeOptions};
+use opencode_tui::secrets::{PendingSecretRequest, SecretRequestResolution, SecretRequestResolved};
 use opencode_tui::tui::completions::{
     filter_files, fuzzy_match, list_workspace_files, tui_builtin_commands, SlashCommand,
     MAX_WORKSPACE_FILES,
@@ -3207,5 +3209,428 @@ fn question_keys_are_documented_in_help_and_key_bindings() {
             "Permission modal: y allow once",
         ],
         "help overlay",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T111: masked write-only request_secret overlay (state + TestBackend render)
+// ---------------------------------------------------------------------------
+
+fn pending_secret(name: &str, reason: Option<&str>, scope: EnvSecretScope) -> PendingSecretRequest {
+    PendingSecretRequest {
+        id: Uuid::new_v4(),
+        session_id: Uuid::new_v4(),
+        call_id: "call-secret-state".to_owned(),
+        name: name.to_owned(),
+        reason: reason.map(str::to_owned),
+        scope,
+        created_at: 1_700_000_000_000,
+    }
+}
+
+fn secret_state(pending: PendingSecretRequest) -> (AppState, Uuid) {
+    let mut state = dashboard_state();
+    state.busy = true;
+    let id = pending.id;
+    state.present_secret_request(pending);
+    (state, id)
+}
+
+fn secret_text(state: &AppState, width: u16, height: u16) -> String {
+    buffer_text(&render_at(state, width, height))
+}
+
+fn resolved_secret(
+    id: Uuid,
+    status: SecretRequestResolution,
+    name: &str,
+    scope: EnvSecretScope,
+) -> SecretRequestResolved {
+    SecretRequestResolved {
+        id,
+        status,
+        name: name.to_owned(),
+        scope,
+    }
+}
+
+#[test]
+fn secret_overlay_renders_masked_value_scope_reason_and_saves() {
+    let now = Instant::now();
+    let raw = "s3cr3t-Value-42";
+    let (mut state, id) = secret_state(pending_secret(
+        "DEPLOY_TOKEN",
+        Some("needed for the deploy script"),
+        EnvSecretScope::Project,
+    ));
+    let before = secret_text(&state, 110, 32);
+    assert_contains(
+        &before,
+        &[
+            "secret · Request secret",
+            "SECRET REQUEST",
+            "DEPLOY_TOKEN",
+            "needed for the deploy script",
+            "Project",
+            "Global",
+            "Type the secret…",
+            "Saved to the local secret store. The model only sees that it was set.",
+            "Enter  save",
+            "Esc  skip",
+            "Ctrl+C  cancel",
+            "Tab / ← →  scope",
+        ],
+        "secret overlay",
+    );
+    assert!(!before.contains(raw));
+
+    // Enter on an empty value is an inline validation error and no effect.
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    assert!(state.pending_secret.is_some());
+    let empty = secret_text(&state, 110, 32);
+    assert_contains(
+        &empty,
+        &["invalid value for secret `DEPLOY_TOKEN`: value must not be empty"],
+        "empty secret error",
+    );
+    assert!(!empty.contains(raw));
+
+    // Whitespace-only is rejected with the store's message too.
+    type_text(&mut state, "   ", now);
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    let blank = secret_text(&state, 110, 32);
+    assert_contains(
+        &blank,
+        &["value must not be only whitespace"],
+        "blank secret",
+    );
+    // Clear the three spaces and type the real value.
+    for _ in 0..3 {
+        assert!(state.handle_key(press(KeyCode::Backspace), now).is_empty());
+    }
+    assert_eq!(state.pending_secret.as_ref().expect("modal").value, "");
+
+    // Typing renders one bullet per character and never the raw value.
+    type_text(&mut state, raw, now);
+    let typed = secret_text(&state, 110, 32);
+    let mask = "•".repeat(raw.chars().count());
+    assert_contains(&typed, &[&mask], "masked value");
+    assert!(
+        !typed.contains(raw),
+        "raw value leaked into the terminal buffer:\n{typed}"
+    );
+    assert!(!typed.contains("s3cr3t"));
+    let modal = state.pending_secret.as_ref().expect("modal");
+    assert_eq!(modal.masked_len(), raw.chars().count());
+    assert_eq!(modal.value, raw);
+    assert!(modal.error.is_none(), "editing clears the inline error");
+
+    // Tab switches the save scope to Global; the requested scope stays noted.
+    assert!(state.handle_key(press(KeyCode::Tab), now).is_empty());
+    let scoped = secret_text(&state, 110, 32);
+    assert_contains(&scoped, &["(requested: project)"], "scope changed hint");
+    assert_eq!(
+        state.pending_secret.as_ref().expect("modal").scope,
+        EnvSecretScope::Global
+    );
+    // Arrow keys switch the scope too (right goes back to Project, left to Global).
+    assert!(state.handle_key(press(KeyCode::Right), now).is_empty());
+    assert_eq!(
+        state.pending_secret.as_ref().expect("modal").scope,
+        EnvSecretScope::Project
+    );
+    assert!(state.handle_key(press(KeyCode::Left), now).is_empty());
+    assert_eq!(
+        state.pending_secret.as_ref().expect("modal").scope,
+        EnvSecretScope::Global
+    );
+
+    // Backspace removes one character; typing again restores the value.
+    assert!(state.handle_key(press(KeyCode::Backspace), now).is_empty());
+    assert_eq!(
+        state.pending_secret.as_ref().expect("modal").value,
+        &raw[..raw.len() - 1]
+    );
+    type_text(&mut state, &raw[raw.len() - 1..], now);
+
+    // Enter emits the save effect with the typed value + chosen scope.
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert_eq!(
+        effects,
+        vec![Effect::AnswerSecretRequest {
+            secret_request_id: id,
+            value: raw.to_owned(),
+            scope: EnvSecretScope::Global,
+        }]
+    );
+    assert!(state.pending_secret.as_ref().expect("modal").submitting);
+    let saving = secret_text(&state, 110, 32);
+    assert_contains(&saving, &["Saving the secret…"], "saving state");
+    assert!(!saving.contains(raw));
+    // Repeated keys while submitting emit nothing.
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    assert!(state.handle_key(press(KeyCode::Char('x')), now).is_empty());
+    assert_eq!(
+        state.pending_secret.as_ref().expect("modal").value,
+        raw,
+        "keys while submitting never edit the value"
+    );
+
+    // The broker's resolved event closes the modal; the next frame contains no value.
+    state.resolve_secret_request(&resolved_secret(
+        id,
+        SecretRequestResolution::Set,
+        "DEPLOY_TOKEN",
+        EnvSecretScope::Global,
+    ));
+    assert!(state.pending_secret.is_none());
+    let after = secret_text(&state, 110, 32);
+    assert!(!after.contains("Request secret"));
+    assert!(!after.contains("••••"));
+    assert!(!after.contains(raw));
+    assert!(!after.contains("s3cr3t"));
+}
+
+#[test]
+fn secret_overlay_esc_skips_ctrl_c_cancels_and_queue_is_fifo() {
+    let now = Instant::now();
+
+    // Two pending requests: FIFO, the oldest is shown with a queue badge.
+    let (mut state, first_id) =
+        secret_state(pending_secret("FIRST_TOKEN", None, EnvSecretScope::Project));
+    let second = pending_secret(
+        "SECOND_TOKEN",
+        Some("second reason"),
+        EnvSecretScope::Global,
+    );
+    let second_id = second.id;
+    state.present_secret_request(second);
+    assert_eq!(state.secret_backlog.len(), 1);
+    let queued = secret_text(&state, 110, 30);
+    assert_contains(
+        &queued,
+        &["FIRST_TOKEN", "2 pending"],
+        "queued secret prompt",
+    );
+
+    // Esc skips: a non-error effect, submitting state, then the resolved event
+    // promotes the queued request.
+    let effects = state.handle_key(press(KeyCode::Esc), now);
+    assert_eq!(
+        effects,
+        vec![Effect::SkipSecretRequest {
+            secret_request_id: first_id,
+        }]
+    );
+    assert!(state.pending_secret.as_ref().expect("modal").submitting);
+    assert!(state.handle_key(press(KeyCode::Esc), now).is_empty());
+    state.resolve_secret_request(&resolved_secret(
+        first_id,
+        SecretRequestResolution::Skipped,
+        "FIRST_TOKEN",
+        EnvSecretScope::Project,
+    ));
+    let active = state
+        .pending_secret
+        .as_ref()
+        .expect("second request promoted");
+    assert_eq!(active.request_id, second_id);
+    assert_eq!(active.name, "SECOND_TOKEN");
+    assert_eq!(active.reason.as_deref(), Some("second reason"));
+    assert_eq!(active.scope, EnvSecretScope::Global);
+    assert!(state.secret_backlog.is_empty());
+    let second_text = secret_text(&state, 110, 30);
+    assert_contains(
+        &second_text,
+        &["SECOND_TOKEN", "second reason", "Global"],
+        "second queued request",
+    );
+    assert!(!second_text.contains("FIRST_TOKEN"));
+
+    // A host/store rejection keeps the prompt and the typed value for an
+    // inline retry; the error never contains the value.
+    type_text(&mut state, "retry-me", now);
+    state.secret_request_failed(
+        second_id,
+        "invalid value for secret `SECOND_TOKEN`: value must not be empty".to_owned(),
+    );
+    let modal = state.pending_secret.as_ref().expect("modal");
+    assert_eq!(modal.value, "retry-me");
+    assert!(!modal.submitting);
+    assert!(modal.error.is_some());
+    let errored = secret_text(&state, 110, 30);
+    assert_contains(
+        &errored,
+        &["! invalid value for secret `SECOND_TOKEN`"],
+        "inline host error",
+    );
+    assert!(!errored.contains("retry-me"));
+    assert_contains(&errored, &["••••••••"], "value still masked after error");
+
+    // Retry emits the same save effect again.
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert_eq!(
+        effects,
+        vec![Effect::AnswerSecretRequest {
+            secret_request_id: second_id,
+            value: "retry-me".to_owned(),
+            scope: EnvSecretScope::Global,
+        }]
+    );
+    state.resolve_secret_request(&resolved_secret(
+        second_id,
+        SecretRequestResolution::Set,
+        "SECOND_TOKEN",
+        EnvSecretScope::Global,
+    ));
+    assert!(state.pending_secret.is_none());
+
+    // Ctrl+C cancels the turn through the existing path and clears the prompt
+    // + backlog; the typed value never leaks into the composer or a frame.
+    let (mut state, _) = secret_state(pending_secret(
+        "CTRL_C_TOKEN",
+        None,
+        EnvSecretScope::Project,
+    ));
+    state.present_secret_request(pending_secret(
+        "BACKLOG_TOKEN",
+        None,
+        EnvSecretScope::Project,
+    ));
+    type_text(&mut state, "typed-value-999", now);
+    let effects = state.handle_key(ctrl('c'), now);
+    assert_eq!(effects, vec![Effect::CancelTurn]);
+    assert!(state.cancelling);
+    assert!(state.pending_secret.is_none());
+    assert!(state.secret_backlog.is_empty());
+    assert!(
+        state.composer.is_empty(),
+        "typed secret must not leak into the composer"
+    );
+    let after = secret_text(&state, 110, 30);
+    assert!(!after.contains("typed-value-999"));
+    assert!(!after.contains("Request secret"));
+
+    // A resolved event for a queued id drops just that entry; a lost active
+    // request clears the stale prompt and shows the next one.
+    let mut state = dashboard_state();
+    state.busy = true;
+    let first = pending_secret("ACTIVE_TOKEN", None, EnvSecretScope::Project);
+    let second = pending_secret("QUEUED_TOKEN", None, EnvSecretScope::Project);
+    let active_id = first.id;
+    state.present_secret_request(first);
+    state.present_secret_request(second.clone());
+    state.resolve_secret_request(&resolved_secret(
+        second.id,
+        SecretRequestResolution::Skipped,
+        "QUEUED_TOKEN",
+        EnvSecretScope::Project,
+    ));
+    assert!(state.secret_backlog.is_empty());
+    assert_eq!(
+        state.pending_secret.as_ref().map(|modal| modal.request_id),
+        Some(active_id)
+    );
+    state.secret_request_lost(active_id);
+    assert!(state.pending_secret.is_none());
+    assert!(state.secret_backlog.is_empty());
+}
+
+#[test]
+fn secret_overlay_handles_long_unicode_reasons_and_narrow_terminals_without_panicking() {
+    let now = Instant::now();
+    let reason = format!("{} — needed for the release check", "理由 ".repeat(40));
+    let (mut state, _id) = secret_state(pending_secret(
+        "UNICODE_TOKEN",
+        Some(&reason),
+        EnvSecretScope::Global,
+    ));
+    let raw = "pässwörd-秘密-🔐-42";
+    type_text(&mut state, raw, now);
+    let mask = "•".repeat(raw.chars().count());
+    let modal = state.pending_secret.as_ref().expect("modal");
+    assert_eq!(modal.masked_len(), raw.chars().count());
+    assert_eq!(modal.value, raw);
+
+    // 40×12: renders without panicking, the title and the masked value field
+    // stay visible (scroll-to-focus skips the wrapped reason), and the raw
+    // value is never drawn.
+    let narrow = secret_text(&state, 40, 12);
+    assert_contains(
+        &narrow,
+        &["secret · Request secret"],
+        "narrow secret overlay",
+    );
+    assert!(
+        narrow.contains(&mask),
+        "masked value should stay visible in the narrow layout:\n{narrow}"
+    );
+    assert!(!narrow.contains(raw));
+    assert!(!narrow.contains("pässwörd"));
+    assert!(!narrow.contains("秘密"));
+    assert!(!narrow.contains("🔐"));
+
+    // Inline validation error stays visible on the narrow layout too.
+    for _ in 0..raw.chars().count() {
+        state.handle_key(press(KeyCode::Backspace), now);
+    }
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    let errored = secret_text(&state, 40, 12);
+    assert_contains(
+        &errored,
+        &["invalid value for secret", "not be empty"],
+        "narrow error",
+    );
+    assert!(!errored.contains(raw));
+
+    // Even smaller terminals never panic.
+    for (width, height) in [(40u16, 12u16), (24, 8), (12, 5), (8, 4)] {
+        let _ = render_at(&state, width, height);
+    }
+
+    // 16 KiB cap: typing beyond the limit shows an inline error and keeps the
+    // prompt open; the value stays masked and never appears in the buffer.
+    let (mut state, _) = secret_state(pending_secret("LIMIT_TOKEN", None, EnvSecretScope::Project));
+    let mut oversized = "Zq".repeat(8 * 1024);
+    oversized.push('b');
+    type_text(&mut state, &oversized, now);
+    let text = secret_text(&state, 100, 30);
+    assert_contains(&text, &["Values are limited to 16 KiB."], "size error");
+    let modal = state.pending_secret.as_ref().expect("modal");
+    assert_eq!(modal.value.len(), 16 * 1024);
+    assert!(!text.contains("ZqZqZqZq"));
+    assert!(state.handle_key(press(KeyCode::Esc), now).len() == 1);
+}
+
+#[test]
+fn secret_keys_are_documented_in_help_and_key_bindings() {
+    let bindings = KEY_BINDINGS
+        .iter()
+        .map(|(key, action)| format!("{key} {action}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_contains(
+        &bindings,
+        &[
+            "Secret: type / Backspace",
+            "Secret: Tab / ← →",
+            "Secret: Enter",
+            "Secret: Esc / Ctrl+C",
+            "masked prompt",
+            "cancel the turn",
+        ],
+        "secret key bindings",
+    );
+    let mut state = dashboard_state();
+    state.open_help();
+    let help = question_text(&state, 140, 60);
+    assert_contains(
+        &help,
+        &[
+            "Secret prompt: type the value (shown as • per character)",
+            "Tab/←→ project/global scope",
+            "Esc skip · Ctrl+C cancel turn",
+        ],
+        "secret help overlay",
     );
 }

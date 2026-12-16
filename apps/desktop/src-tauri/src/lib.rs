@@ -45,6 +45,8 @@ pub mod question_tools;
 pub mod questions;
 pub mod remote;
 pub mod review_patch;
+pub mod secret_requests;
+pub mod secret_tools;
 pub mod session_import;
 pub mod session_search;
 pub mod settings;
@@ -61,6 +63,8 @@ mod env_secrets_tests;
 mod mcp_auth_tests;
 #[cfg(test)]
 mod mcp_live_tests;
+#[cfg(test)]
+mod secret_request_tests;
 #[cfg(test)]
 mod terminal_tests;
 #[cfg(test)]
@@ -80,25 +84,26 @@ pub use browser_downloads::{
     BrowserDownload, BrowserDownloads, DownloadStatus, BROWSER_DOWNLOAD_EVENT,
 };
 pub use commands::{
-    add_permission_rule, answer_question, apply_opencode_mcp_import, begin_new_thread, bootstrap,
-    cancel_turn, compact_now, complete_setup, create_worktree, delete_custom_agent,
-    delete_custom_command, delete_custom_skill, delete_mcp_server, delete_session,
-    export_review_patch, export_session_json, fork_session, fork_session_from_message,
-    get_composer_menu, get_home_overview, get_settings_overview, get_setup_info,
-    get_worktree_settings, import_session_file, invoke_mcp_prompt, list_empty_sessions,
-    list_env_secrets, list_models, list_projects, list_sessions, list_workspace_tree,
-    list_worktrees, load_session, mcp_auth_status, move_session, move_session_targets, new_session,
-    open_in_editor, open_in_editors, open_session_anywhere, open_workspace, pending_questions,
-    preview_opencode_mcp_import, prune_empty_sessions, read_clipboard_text, read_image_attachment,
-    read_workspace_file, read_workspace_media, redo_snapshot, remove_env_secret,
-    remove_permission_rule, remove_worktree, rename_session, reply_permission, retry_mcp_auth,
-    reveal_in_file_manager, review_changes, review_session, rewind_session_to_message,
-    save_custom_agent, save_custom_command, save_custom_skill, search_sessions,
-    search_workspace_files, send_prompt, send_prompt_to_session, set_agent, set_auto_resume,
-    set_env_secret, set_general_model, set_mcp_server_enabled, set_model, set_permission,
-    set_reasoning_effort, set_subagent_model, set_title_model, set_worktree_startup, sign_out_mcp,
-    skip_question, start_mcp_oauth, steer_prompt, steer_session_prompt, stop_session_turn,
-    switch_mode, undo_snapshot, upsert_mcp_server, workspace_file_stat, workspace_relative_path,
+    add_permission_rule, answer_question, answer_secret_request, apply_opencode_mcp_import,
+    begin_new_thread, bootstrap, cancel_turn, compact_now, complete_setup, create_worktree,
+    delete_custom_agent, delete_custom_command, delete_custom_skill, delete_mcp_server,
+    delete_session, export_review_patch, export_session_json, fork_session,
+    fork_session_from_message, get_composer_menu, get_home_overview, get_settings_overview,
+    get_setup_info, get_worktree_settings, import_session_file, invoke_mcp_prompt,
+    list_empty_sessions, list_env_secrets, list_models, list_projects, list_sessions,
+    list_workspace_tree, list_worktrees, load_session, mcp_auth_status, move_session,
+    move_session_targets, new_session, open_in_editor, open_in_editors, open_session_anywhere,
+    open_workspace, pending_questions, pending_secret_requests, preview_opencode_mcp_import,
+    prune_empty_sessions, read_clipboard_text, read_image_attachment, read_workspace_file,
+    read_workspace_media, redo_snapshot, remove_env_secret, remove_permission_rule,
+    remove_worktree, rename_session, reply_permission, retry_mcp_auth, reveal_in_file_manager,
+    review_changes, review_session, rewind_session_to_message, save_custom_agent,
+    save_custom_command, save_custom_skill, search_sessions, search_workspace_files, send_prompt,
+    send_prompt_to_session, set_agent, set_auto_resume, set_env_secret, set_general_model,
+    set_mcp_server_enabled, set_model, set_permission, set_reasoning_effort, set_subagent_model,
+    set_title_model, set_worktree_startup, sign_out_mcp, skip_question, skip_secret_request,
+    start_mcp_oauth, steer_prompt, steer_session_prompt, stop_session_turn, switch_mode,
+    undo_snapshot, upsert_mcp_server, workspace_file_stat, workspace_relative_path,
     workspace_watch_status, write_session_export,
 };
 pub use dto::{
@@ -129,6 +134,13 @@ pub use remote::{
     remote_tailscale_disable, remote_tailscale_enable, remote_tailscale_refresh, RemoteAuth,
     RemoteBackend, RemoteContext, RemoteControl, RemoteStatus,
 };
+pub use secret_requests::{
+    NullSecretRequestSink, PendingSecretRequest, SecretRequestBroker, SecretRequestError,
+    SecretRequestEventSink, SecretRequestOutcome, SecretRequestResolution, SecretRequestResolved,
+    SecretRequestTarget, SecretRequestWait, TauriSecretRequestSink, ValidatedSecretRequest,
+    SECRET_REQUESTED_EVENT, SECRET_RESOLVED_EVENT,
+};
+pub use secret_tools::{RequestSecretTool, REQUEST_SECRET_TOOL_NAME};
 pub use session_search::{SearchHighlight, SearchSource, SessionSearchHit, SessionSearchSnippet};
 pub use settings::{McpKeyValueInput, McpOAuthInput, McpServerInput};
 pub use setup::CustomProviderInput;
@@ -180,6 +192,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let question_sink: Arc<dyn questions::QuestionEventSink> =
                 Arc::new(questions::TauriQuestionSink::new(handle.clone()));
             let questions = Arc::new(questions::QuestionBroker::new(question_sink));
+            // T111: pending-secret-request broker shared by the AppRuntime and
+            // every runtime rebuild. The Tauri sink emits `secret-requested` /
+            // `secret-resolved` only to the `main` webview.
+            let secret_sink: Arc<dyn secret_requests::SecretRequestEventSink> =
+                Arc::new(secret_requests::TauriSecretRequestSink::new(handle.clone()));
+            let secret_requests = Arc::new(secret_requests::SecretRequestBroker::new(secret_sink));
             // T67: MCP OAuth sign-in state changes go only to the `main` webview.
             let mcp_auth_sink: Arc<dyn mcp_auth::McpAuthEventSink> =
                 Arc::new(mcp_auth::TauriMcpAuthSink::new(handle.clone()));
@@ -195,6 +213,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 DesktopOptions::default()
                     .with_browser(Arc::clone(&browser))
                     .with_questions(Arc::clone(&questions))
+                    .with_secret_requests(Arc::clone(&secret_requests))
                     .with_mcp_auth_sink(mcp_auth_sink)
                     .with_workspace_watch_sink(workspace_watch_sink),
                 sink,
@@ -207,6 +226,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let terminals = Arc::new(TerminalManager::new(terminal_sink));
             app.manage(runtime);
             app.manage(questions);
+            app.manage(secret_requests);
             app.manage(remote);
             app.manage(terminals);
             app.manage(browser);
@@ -304,6 +324,9 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             pending_questions,
             answer_question,
             skip_question,
+            pending_secret_requests,
+            answer_secret_request,
+            skip_secret_request,
             switch_mode,
             list_sessions,
             list_empty_sessions,

@@ -116,6 +116,10 @@ use crate::questions::{
     QuestionResolved,
 };
 use crate::review_patch::{assemble_review_patch, resolve_patch_path, write_review_patch_file};
+use crate::secret_requests::{
+    parse_secret_request_id, parse_secret_scope, PendingSecretRequest, SecretRequestBroker,
+    SecretRequestResolved,
+};
 use crate::settings::{
     add_permission_rule, apply_auto_resume, apply_general_model, apply_imported_mcp_server,
     apply_mcp_server, apply_permission, apply_subagent_model, apply_title_model,
@@ -203,6 +207,11 @@ pub struct DesktopOptions {
     /// always installs one (the caller may pass a broker with a Tauri/recording
     /// event sink); `None` in a raw `build_runtime` call means no question tool.
     pub questions: Option<Arc<QuestionBroker>>,
+    /// T111: the pending-secret-request broker, attached so `build_runtime` can
+    /// register the desktop-only `request_secret` tool against it. `AppRuntime::start`
+    /// always installs one (the caller may pass a broker with a Tauri/recording
+    /// event sink); `None` in a raw `build_runtime` call means no request_secret tool.
+    pub secrets: Option<Arc<SecretRequestBroker>>,
     /// T67: destination for `mcp-auth-changed` events (the Tauri sink emits to
     /// the `main` webview; tests record in memory; `None` = no events, the
     /// overview still reflects the state).
@@ -262,6 +271,13 @@ impl DesktopOptions {
     /// desktop-only `question` tool and the host can answer pending questions.
     pub fn with_questions(mut self, questions: Arc<QuestionBroker>) -> Self {
         self.questions = Some(questions);
+        self
+    }
+
+    /// T111: attach the pending-secret-request broker so the runtime advertises
+    /// the desktop-only `request_secret` tool and the host can answer it.
+    pub fn with_secret_requests(mut self, secrets: Arc<SecretRequestBroker>) -> Self {
+        self.secrets = Some(secrets);
         self
     }
 
@@ -577,6 +593,9 @@ pub struct AppRuntime {
     /// T43: pending-question broker shared with every runtime build (the
     /// desktop `question` tool asks through it; commands answer/skip here).
     questions: Arc<QuestionBroker>,
+    /// T111: pending-secret-request broker shared with every runtime build (the
+    /// desktop `request_secret` tool asks through it; commands save/skip here).
+    secrets: Arc<SecretRequestBroker>,
     /// T67: `mcp-auth-changed` event destination (None = no events).
     mcp_auth_sink: Option<Arc<dyn McpAuthEventSink>>,
     /// T67: browser opener for interactive MCP sign-in (None = system browser).
@@ -1313,6 +1332,17 @@ impl AppRuntime {
             ))),
         };
         options.questions = Some(Arc::clone(&questions));
+        // T111: every desktop runtime gets a secret-request broker +
+        // `request_secret` tool. Production passes a broker wired to the Tauri
+        // `main` webview; tests/embedders without one still get the tool, with
+        // a debug-only sink, and answer through AppRuntime::answer_secret_request.
+        let secrets = match options.secrets.clone() {
+            Some(broker) => broker,
+            None => Arc::new(SecretRequestBroker::new(Arc::new(
+                crate::secret_requests::NullSecretRequestSink,
+            ))),
+        };
+        options.secrets = Some(Arc::clone(&secrets));
         let workspace = startup_workspace(&options);
         let mode = options.mode;
         let mut inner = Inner::new(mode);
@@ -1379,6 +1409,7 @@ impl AppRuntime {
             inner: Arc::new(Mutex::new(inner)),
             pending_permissions,
             questions,
+            secrets,
             mcp_auth_sink,
             oauth_opener,
             update_in_progress: Arc::new(AtomicBool::new(false)),
@@ -1514,6 +1545,80 @@ impl AppRuntime {
         }
         drop(state);
         parse_question_id(question_id).map_err(question_error_message)
+    }
+
+    /// T111: secret requests currently awaiting a user-entered value, oldest
+    /// first. Source of truth for a frontend reload (`events may have been
+    /// missed`); empty on a fresh host or after every save/skip/cancel.
+    pub fn pending_secret_requests(&self) -> Vec<PendingSecretRequest> {
+        self.secrets.pending()
+    }
+
+    /// T111: the shared pending-secret-request broker (host-side mirror for
+    /// tests and embedders). Commands go through
+    /// [`Self::answer_secret_request`] / [`Self::skip_secret_request`] so the
+    /// store-write and stale-id checks apply.
+    pub fn secret_request_broker(&self) -> Arc<SecretRequestBroker> {
+        Arc::clone(&self.secrets)
+    }
+
+    /// T111: save the value the user typed into the masked modal.
+    ///
+    /// * `secret_request_id` is the UUID from `pending_secret_requests` / the
+    ///   `secret-requested` event; unknown/stale ids are a clean error.
+    /// * `value` is **write-only**: it is validated and written straight into
+    ///   T107's `0600` store for the workspace captured by the requesting tool
+    ///   (never for an arbitrary IPC-supplied path), then dropped. It is never
+    ///   returned, logged or included in an error; invalid values leave the
+    ///   request pending so the modal can show the message inline and retry.
+    /// * `scope` is the user's choice in the modal (`project` / `global`);
+    ///   omitted/`None` keeps the scope the model requested.
+    /// * On success the waiting tool receives only `{status:"set", name, scope}`.
+    pub async fn answer_secret_request(
+        &self,
+        secret_request_id: &str,
+        value: &str,
+        scope: Option<&str>,
+    ) -> Result<SecretRequestResolved, String> {
+        let id = self.secret_request_id(secret_request_id).await?;
+        let target = self.secrets.target(id).map_err(|error| error.to_string())?;
+        let chosen = match scope {
+            Some(raw) => parse_secret_scope(raw).map_err(|error| error.to_string())?,
+            None => target.pending.scope,
+        };
+        let runtime = self.require_runtime().await?;
+        let store = EnvSecretStore::from_paths(&runtime.loaded.paths);
+        let name = target.pending.name;
+        let workspace = target.workspace_root;
+        let value = value.to_owned();
+        tokio::task::spawn_blocking(move || store.set(&workspace, &name, &value, chosen))
+            .await
+            .map_err(|error| format!("could not save the env secret: {error}"))?
+            .map_err(|error| error.to_string())?;
+        self.secrets
+            .complete_set(id, chosen)
+            .map_err(|error| error.to_string())
+    }
+
+    /// T111: skip one pending secret request (Esc / Skip). The waiting tool
+    /// receives the normal "User declined to provide the secret." result and
+    /// the turn continues (it is not an error).
+    pub async fn skip_secret_request(
+        &self,
+        secret_request_id: &str,
+    ) -> Result<SecretRequestResolved, String> {
+        let id = self.secret_request_id(secret_request_id).await?;
+        self.secrets.skip(id).map_err(|error| error.to_string())
+    }
+
+    /// Parse a secret-request id after checking the runtime is still live.
+    async fn secret_request_id(&self, secret_request_id: &str) -> Result<Uuid, String> {
+        let state = self.inner.lock().await;
+        if state.retired {
+            return Err("the TruongCode runtime has been shut down".to_owned());
+        }
+        drop(state);
+        parse_secret_request_id(secret_request_id).map_err(|error| error.to_string())
     }
 
     /// Current workspace snapshot, or the stored clean startup error.
@@ -2296,6 +2401,8 @@ impl AppRuntime {
             // pending entry + dock immediately, without touching questions
             // pending in other concurrent sessions.
             self.questions.cancel_for_sessions(&subtree);
+            // T111: same for a waiting `request_secret` prompt of THIS turn.
+            self.secrets.cancel_for_sessions(&subtree);
         }
         Ok(cancelled)
     }
@@ -2328,6 +2435,8 @@ impl AppRuntime {
         // T43/T70/T78: clear only the target turn's waiting questions (its
         // subagent subtree); pending questions of other concurrent turns stay.
         self.questions.cancel_for_sessions(&subtree);
+        // T111: same for a waiting `request_secret` prompt of THIS turn.
+        self.secrets.cancel_for_sessions(&subtree);
         Ok(true)
     }
 
@@ -6848,6 +6957,9 @@ impl AppRuntime {
         // T43/T70: resolve/drop every pending question so no turn task or UI
         // dock can stay blocked on shutdown.
         self.questions.cancel_all();
+        // T111: same for any pending secret request; no turn task or modal may
+        // stay blocked on shutdown.
+        self.secrets.cancel_all();
         // Stop the bridges before joining so cancellation events do not try to
         // reach a webview that is already tearing down.
         if let Some(bridge) = display_bridge {
@@ -7219,6 +7331,8 @@ impl AppRuntime {
         // other concurrent sessions' questions stay pending.
         if !subtree.is_empty() {
             self.questions.cancel_for_sessions(&subtree);
+            // T111: same for a waiting `request_secret` prompt of THIS turn.
+            self.secrets.cancel_for_sessions(&subtree);
         }
         if let Some(task) = task {
             join_turn_task(task).await;
@@ -7760,6 +7874,19 @@ async fn build_runtime(
             .tools
             .push(Arc::new(crate::question_tools::QuestionTool::new(
                 Arc::clone(questions),
+            )));
+    }
+    // T111: the desktop-only `request_secret` tool asks through the shared
+    // broker and checks/writes T107's store (project secrets target the
+    // workspace captured from the tool call). Never added by the CLI/TUI
+    // `Runtime::build`, which has no UI to answer a masked prompt.
+    if let Some(secrets) = &options.secrets {
+        let store = EnvSecretStore::from_paths(&runtime.loaded.paths);
+        runtime
+            .tools
+            .push(Arc::new(crate::secret_tools::RequestSecretTool::new(
+                Arc::clone(secrets),
+                store,
             )));
     }
     Ok(runtime)
