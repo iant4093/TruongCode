@@ -280,6 +280,10 @@ export interface TabMenuOptions {
   canOpenSession: boolean;
   /** False while an update/modal locks tab actions. */
   canOpen?: boolean;
+  /** T78: this tab's session owns a running/starting turn (offers Stop turn). */
+  tabRunning?: boolean;
+  /** T78: a targeted Stop for this tab's turn is still winding down. */
+  tabStopping?: boolean;
 }
 
 /**
@@ -290,6 +294,24 @@ export interface TabMenuOptions {
 export function tabMenuSections(options: TabMenuOptions): MenuSectionSpec[] {
   const canOpen = options.canOpen ?? true;
   return [
+    // T78: background Stop for a running tab. Targets the tab's session id
+    // directly — the active tab/display never changes and other turns keep
+    // running. Omitted for idle tabs (the old menu shape is unchanged).
+    ...(options.tabRunning === true
+      ? [
+          section('stop', [
+            {
+              id: 'tab-stop',
+              label: options.tabStopping === true ? 'Stopping…' : 'Stop turn',
+              description:
+                options.tabStopping === true
+                  ? 'Waiting for this tab’s turn to stop; other sessions keep running'
+                  : 'Stop this tab’s running turn. Other sessions keep running.',
+              enabled: true,
+            },
+          ]),
+        ]
+      : []),
     section('tab', [
       {
         id: 'tab-open',

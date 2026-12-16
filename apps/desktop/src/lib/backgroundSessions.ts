@@ -22,6 +22,7 @@ import type {
 } from '../contract';
 import type { LedgerBlock, NoticeKind, NoticeView, ToolStepView, TurnView } from './ledger';
 import type { WorkbenchState } from './workbench';
+import { sameProjectPath } from './projects';
 
 /** Why a background turn ended, as shown by the background-finish toast. */
 export interface BackgroundTurnNotice {
@@ -125,6 +126,36 @@ export function sessionWorkspaceDiffersFrom(
     return hidden.workspacePath !== current.workspacePath;
   }
   return false;
+}
+
+/**
+ * T78: running session ids whose turn could be mutating the displayed
+ * workspace. Rewind/undo restore files in the displayed workspace, so they are
+ * blocked while any of these runs.
+ *
+ * The active/displayed workspace's session list (`boardSessionIds`) is
+ * authoritative for same-workspace ids; other running ids are resolved through
+ * the cross-project overview and the hidden running-session cache. A running
+ * id whose workspace cannot be resolved is treated conservatively as
+ * same-workspace (the host is authoritative and refuses if it disagrees).
+ */
+export function sameWorkspaceRunningIdsFor(options: {
+  runningSessionIds: readonly string[];
+  workspacePath: string;
+  boardSessionIds: readonly string[];
+  activeSessionId: string | null;
+  overviewSessions?: readonly { id: string; workspace_path: string }[];
+  hidden?: ReadonlyMap<string, { workspacePath: string }>;
+}): string[] {
+  const boardIds = new Set(options.boardSessionIds);
+  return options.runningSessionIds.filter((id) => {
+    if (id === options.activeSessionId || boardIds.has(id)) return true;
+    const meta = options.overviewSessions?.find((session) => session.id === id);
+    if (meta !== undefined) return sameProjectPath(meta.workspace_path, options.workspacePath);
+    const hidden = options.hidden?.get(id);
+    if (hidden !== undefined) return sameProjectPath(hidden.workspacePath, options.workspacePath);
+    return true;
+  });
 }
 
 /**

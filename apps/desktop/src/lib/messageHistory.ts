@@ -18,6 +18,13 @@ export const REWIND_CONFIRM = {
 /** The backend's exact busy refusals (mirrored so the UI can explain them early). */
 export const FORK_BUSY_MESSAGE = 'Turn is running. Stop it first, then fork.';
 export const REWIND_BUSY_MESSAGE = 'Turn is running. Stop it first, then rewind.';
+/**
+ * T78: rewind restores workspace files, so it is also refused while another
+ * session's turn runs in the same workspace (the displayed session may be
+ * idle). Mirrors the host's exact error.
+ */
+export const REWIND_WORKSPACE_BUSY_MESSAGE =
+  'A turn is running in this workspace. Stop it first, then rewind.';
 
 /** Short success toasts for the two message history actions. */
 export const FORKED_TOAST = 'Forked session.';

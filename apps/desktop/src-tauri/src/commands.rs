@@ -85,22 +85,75 @@ pub async fn read_image_attachment(path: String) -> Result<ReadImageAttachment, 
     read_image_attachment_file(&path)
 }
 
-/// Cancel the active turn (idempotent; `true` when a turn was signalled).
+/// Cancel the displayed turn (idempotent; `true` when a turn was signalled).
+///
+/// T78: an optional `sessionId` (camelCase in JS) targets a specific running
+/// turn instead — the displayed session is unchanged and an idle/unknown
+/// target is the clean `No turn is running in this session.` error. Omitting
+/// `sessionId` keeps the original displayed-session command unchanged.
 #[tauri::command]
-pub async fn cancel_turn(state: State<'_, Arc<AppRuntime>>) -> Result<bool, String> {
-    state.inner().cancel_turn().await
+pub async fn cancel_turn(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: Option<String>,
+) -> Result<bool, String> {
+    match session_id {
+        Some(session_id) => state.inner().cancel_session_turn(&session_id).await,
+        None => state.inner().cancel_turn().await,
+    }
+}
+
+/// T78: cancel the running turn of `sessionId` (background or displayed).
+/// Explicit-session Stop used by the session row/tab/Inbox controls. Idle or
+/// unknown sessions are a clean error; other sessions' turns are untouched.
+#[tauri::command]
+pub async fn stop_session_turn(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+) -> Result<bool, String> {
+    state.inner().cancel_session_turn(&session_id).await
 }
 
 /// T55: steer the running turn. The prompt is injected at the next step
 /// boundary and persisted as a normal user message carrying `message_id`;
 /// the runner emits `steer_injected` when it is saved. Refused cleanly when no
 /// turn is running (the frontend falls back to its follow-up queue).
+///
+/// T78: an optional `sessionId` steers that session's running turn instead
+/// (background or displayed); omitting it keeps the displayed-session command
+/// unchanged. Idle/unknown targets reject with `No turn is running in this
+/// session.`; the target session is not displayed or switched.
 #[tauri::command]
 pub async fn steer_prompt(
     state: State<'_, Arc<AppRuntime>>,
     prompt: String,
+    session_id: Option<String>,
 ) -> Result<SteerPromptResult, String> {
-    state.inner().steer_prompt(&prompt).await
+    match session_id {
+        Some(session_id) => {
+            state
+                .inner()
+                .steer_session_prompt(&session_id, &prompt)
+                .await
+        }
+        None => state.inner().steer_prompt(&prompt).await,
+    }
+}
+
+/// T78: steer the running turn of `sessionId` (background or displayed) using
+/// the same T55 queue/caps/validation as `steer_prompt`. API only — the
+/// desktop UI does not expose a background Steer control. Idle/unknown
+/// targets reject with `No turn is running in this session.`; the displayed
+/// session is not changed.
+#[tauri::command]
+pub async fn steer_session_prompt(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+    prompt: String,
+) -> Result<SteerPromptResult, String> {
+    state
+        .inner()
+        .steer_session_prompt(&session_id, &prompt)
+        .await
 }
 
 /// Answer a pending permission request with `allow`, `allow_always` or `deny`.

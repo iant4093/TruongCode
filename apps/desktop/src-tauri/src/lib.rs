@@ -77,8 +77,9 @@ pub use commands::{
     rewind_session_to_message, save_custom_command, search_sessions, search_workspace_files,
     send_prompt, send_prompt_to_session, set_agent, set_general_model, set_mcp_server_enabled,
     set_model, set_permission, set_reasoning_effort, set_subagent_model, set_title_model,
-    set_worktree_startup, sign_out_mcp, skip_question, start_mcp_oauth, steer_prompt, switch_mode,
-    undo_snapshot, upsert_mcp_server, workspace_relative_path, write_session_export,
+    set_worktree_startup, sign_out_mcp, skip_question, start_mcp_oauth, steer_prompt,
+    steer_session_prompt, stop_session_turn, switch_mode, undo_snapshot, upsert_mcp_server,
+    workspace_relative_path, write_session_export,
 };
 pub use dto::{
     ComposerCommand, ComposerMcpPrompt, ComposerMcpPromptArgument, ComposerMenu,
@@ -261,7 +262,9 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             send_prompt_to_session,
             read_image_attachment,
             cancel_turn,
+            stop_session_turn,
             steer_prompt,
+            steer_session_prompt,
             reply_permission,
             pending_questions,
             answer_question,

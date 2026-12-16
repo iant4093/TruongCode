@@ -22,6 +22,7 @@ import {
   Pin,
   Plus,
   RotateCcw,
+  Square,
   X,
 } from 'lucide-react';
 import { MAX_OPEN_TABS, tabTitleAttribute, type TabView } from '../lib/tabs';
@@ -49,6 +50,7 @@ export function SessionTabsStrip({
   onCloseOthers,
   onCloseAll,
   onOpenTabMenu,
+  onStopTabTurn,
 }: {
   hints?: ShortcutHints;
   ariaShortcuts?: ShortcutAria;
@@ -64,6 +66,8 @@ export function SessionTabsStrip({
   onCloseAll: () => void;
   /** T27: open the tab context menu at the pointer (or from the keyboard). */
   onOpenTabMenu?: (tabId: string, anchor: HTMLElement, point: ContextMenuPoint) => void;
+  /** T78: Stop the active running tab's turn (targeted background Stop). */
+  onStopTabTurn?: (sessionId: string) => void;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement>(null);
@@ -139,6 +143,7 @@ export function SessionTabsStrip({
             data-tab-id={tab.id}
             data-session-id={tab.sessionId}
             data-busy={tab.busy ? 'true' : undefined}
+            data-stopping={tab.stopping ? 'true' : undefined}
             data-unread={tab.unread ? 'true' : undefined}
             data-pinned={tab.pinned ? 'true' : undefined}
             className={`session-tab${tab.active ? ' is-active' : ''}${tab.busy ? ' is-busy' : ''}${
@@ -174,11 +179,15 @@ export function SessionTabsStrip({
             }}
           >
             {tab.busy && (
-              <Loader2
-                size={11}
-                className="spin session-tab-busy"
-                aria-label="Turn running"
-              />
+              <span
+                className={`session-tab-busy${tab.stopping ? ' is-stopping' : ''}`}
+                role="img"
+                aria-label={tab.stopping ? 'Stopping…' : 'Turn running'}
+                title={tab.stopping ? 'Stopping…' : 'Turn running'}
+                data-testid={`tab-busy-${tab.sessionId}`}
+              >
+                <Loader2 size={11} className="spin" aria-hidden="true" />
+              </span>
             )}
             {tab.unread && !tab.busy && (
               <span
@@ -260,6 +269,18 @@ export function SessionTabsStrip({
             >
               <Copy size={13} aria-hidden="true" /> Duplicate tab
             </button>
+            {activeTab?.busy === true && onStopTabTurn !== undefined && (
+              <button
+                type="button"
+                role="menuitem"
+                className="session-tabs-menu-item"
+                data-testid="side-tabs-stop-turn"
+                onClick={() => run(() => onStopTabTurn(activeTab.sessionId))}
+              >
+                <Square size={13} aria-hidden="true" />{' '}
+                {activeTab.stopping === true ? 'Stopping…' : 'Stop turn'}
+              </button>
+            )}
             <div className="session-tabs-menu-sep" role="separator" />
             <button
               type="button"

@@ -359,6 +359,39 @@ impl Inner {
         ids.into_iter().map(|id| id.to_string()).collect()
     }
 
+    /// T78: whether `id` has a running or starting turn in this registry.
+    fn session_turn_busy(&self, id: Uuid) -> bool {
+        self.running.contains_key(&id) || self.pending_turns.contains(&id)
+    }
+
+    /// T78: whether any running/starting turn (or a fresh-draft send being
+    /// prepared) can touch the workspace rooted at `workspace_key`.
+    ///
+    /// Turns own independent runtimes; a turn's `workspace_key` is the
+    /// canonical workspace it edits. `pending_turns` only carries session ids
+    /// (the runtime is still being built), so their sessions are looked up in
+    /// the shared repository. A lookup failure is treated as busy: workspace
+    /// files must never be restored under a turn we could not attribute.
+    fn workspace_turn_busy(&self, runtime: &Runtime, workspace_key: &str) -> bool {
+        if self
+            .running
+            .values()
+            .any(|turn| turn.runtime.workspace_key == workspace_key)
+        {
+            return true;
+        }
+        if self.pending_new_session && runtime.workspace_key == workspace_key {
+            return true;
+        }
+        self.pending_turns
+            .iter()
+            .any(|id| match runtime.repository.get_session(*id) {
+                Ok(Some(session)) => session.workspace_path == workspace_key,
+                Ok(None) => false,
+                Err(_) => true,
+            })
+    }
+
     /// The stored startup/unavailable error for a missing runtime.
     fn unavailable_error(&self) -> String {
         if self.retired {
@@ -1247,6 +1280,10 @@ impl AppRuntime {
     /// turns running, which are left untouched. Stop clears only this turn's
     /// pending steers and pending questions (including its subagent children);
     /// other sessions' prompts/questions stay pending.
+    ///
+    /// T78: [`Self::cancel_session_turn`] is the explicit-session variant used
+    /// by background Stop controls; this displayed-session command is unchanged
+    /// for the composer Stop button, Esc and Ctrl+G.
     pub async fn cancel_turn(&self) -> Result<bool, String> {
         let (cancelled, subtree) = {
             let state = self.inner.lock().await;
@@ -1273,6 +1310,74 @@ impl AppRuntime {
             self.questions.cancel_for_sessions(&subtree);
         }
         Ok(cancelled)
+    }
+
+    /// T78: request cancellation of the running turn owned by `session_id`.
+    ///
+    /// Targets the turn registry directly, so a background turn (hidden,
+    /// displayed on another session, or running in another workspace/model)
+    /// can be stopped without switching the display. Other sessions' turns,
+    /// steers and questions are never touched. Idle and unknown sessions are
+    /// the clean `No turn is running in this session.` error (a Stop racing a
+    /// finish); the malformed id error is the shared `invalid session id …`.
+    /// This is safe while a display transition is in progress: it only touches
+    /// the target turn's own runner/bridge/runtime.
+    pub async fn cancel_session_turn(&self, session_id: &str) -> Result<bool, String> {
+        let id = parse_session_id(session_id)?;
+        let subtree = {
+            let state = self.inner.lock().await;
+            if state.retired {
+                return Err("the TruongCode runtime has been shut down".to_owned());
+            }
+            match state.running.get(&id) {
+                Some(turn) => {
+                    turn.runner.cancel();
+                    subtree_session_ids(&turn.runtime, turn.session_id)
+                }
+                None => return Err("No turn is running in this session.".to_owned()),
+            }
+        };
+        // T43/T70/T78: clear only the target turn's waiting questions (its
+        // subagent subtree); pending questions of other concurrent turns stay.
+        self.questions.cancel_for_sessions(&subtree);
+        Ok(true)
+    }
+
+    /// T78: steer the running turn owned by `session_id` (background or
+    /// displayed) without changing the displayed session.
+    ///
+    /// Reuses the T55 runner queue: the same text validation, 50k-char cap,
+    /// 5-pending cap, step-budget refusal and next-step-boundary injection.
+    /// The prompt is persisted into the target session's transcript as a
+    /// normal user message and announced with `SteerInjected`. Idle/unknown
+    /// sessions are the clean `No turn is running in this session.` refusal;
+    /// malformed ids and shutdown/transition errors are shared with the
+    /// displayed-session command. UI only uses the API (no background Steer
+    /// control).
+    pub async fn steer_session_prompt(
+        &self,
+        session_id: &str,
+        prompt: &str,
+    ) -> Result<SteerPromptResult, String> {
+        let id = parse_session_id(session_id)?;
+        let state = self.inner.lock().await;
+        if state.retired {
+            return Err("the TruongCode runtime has been shut down".to_owned());
+        }
+        if state.transitioning {
+            return Err("the workspace is being updated; try again in a moment".to_owned());
+        }
+        let Some(turn) = state.running.get(&id) else {
+            return Err("No turn is running in this session.".to_owned());
+        };
+        let receipt = turn
+            .runner
+            .steer(prompt)
+            .map_err(|error| error.to_string())?;
+        Ok(SteerPromptResult {
+            session_id: receipt.session_id,
+            message_id: receipt.message_id,
+        })
     }
 
     /// Try to acquire the one-at-a-time update installation lock.
@@ -1731,9 +1836,11 @@ impl AppRuntime {
         Ok(detail)
     }
 
-    /// Import-path activation: used only from `import_session_json` under an
-    /// active idle transition (no turns can be running). Rebuilds the display
-    /// runtime for the imported session's model when needed, then displays it.
+    /// Import-path activation: used only from `import_session_json` under its
+    /// scoped transition (the displayed session is idle; turns in other
+    /// sessions may keep running). Rebuilds only the display runtime for the
+    /// imported session's model when needed, then displays it. Running turns
+    /// own their runtimes and are never touched.
     async fn activate_session(&self, id: Uuid) -> Result<SessionDetail, String> {
         let mut state = self.inner.lock().await;
         if state.retired {
@@ -1920,16 +2027,21 @@ impl AppRuntime {
     /// reports the effective ones). Message timestamps are preserved; the new
     /// session row uses `now`.
     ///
-    /// Refused while a turn is running or cancelling with `Turn is running.
-    /// Stop it first, then import.` (the running turn is never cancelled
-    /// silently), and while another lifecycle transition is active. Invalid
-    /// payloads are clean errors; a failure while appending history or
-    /// activating the session deletes the partial session so no half-imported
-    /// thread is left behind. The source file (for
+    /// T78 policy: importing is **displayed-session idle** — the displayed
+    /// session (and a fresh-draft send being prepared) must be idle, with
+    /// `Turn is running. Stop it first, then import.` otherwise; the displayed
+    /// turn is never cancelled. Turns running in **other** sessions (same
+    /// workspace, another workspace or another model) keep running untouched:
+    /// import only appends a new session row/messages (and may rebuild the
+    /// display runtime for the imported model), never workspace files or the
+    /// running turns' runtimes. A concurrent lifecycle transition is refused
+    /// as usual. Invalid payloads are clean errors; a failure while appending
+    /// history or activating the session deletes the partial session so no
+    /// half-imported thread is left behind. The source file (for
     /// [`Self::import_session_file`]) is only read, never written.
     pub async fn import_session_json(&self, json: &str) -> Result<WorkspaceSnapshot, String> {
         let parsed = crate::session_import::parse_session_import(json)?;
-        self.begin_idle_transition("Turn is running. Stop it first, then import.")
+        self.begin_scoped_idle_transition(&[], "Turn is running. Stop it first, then import.")
             .await?;
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
@@ -2028,6 +2140,14 @@ impl AppRuntime {
                     source.id, source.workspace_path
                 ));
             }
+            // T78: copying a background session that is still streaming would
+            // snapshot a half-written transcript, so refuse that target without
+            // touching its turn. (A displayed running turn was already
+            // cancelled by `begin_transition`, preserving the classic fork
+            // semantics for the active thread.)
+            if self.inner.lock().await.session_turn_busy(source.id) {
+                return Err("Turn is running in this session. Stop it first, then fork.".to_owned());
+            }
             let messages = runtime
                 .repository
                 .load_messages(source.id)
@@ -2096,7 +2216,9 @@ impl AppRuntime {
                 state.runner = Some(Arc::new(runner));
                 state.mode = fork.mode;
                 state.agent = agent;
-                state.busy = false;
+                // T78: other sessions' turns keep running; recompute the T70
+                // busy/running summary for the newly displayed fork.
+                state.sync_running_summary();
             }
             Ok(())
         }
@@ -2123,11 +2245,15 @@ impl AppRuntime {
     /// without snapshot/undo history or subagent children, and makes no
     /// provider call. The source session is never modified.
     ///
-    /// Refused while a turn is running (`Turn is running. Stop it first, then
-    /// fork.`) instead of cancelling it; a concurrent lifecycle transition is
-    /// refused like every other command. The new fork becomes the active
-    /// session and the returned snapshot is ready for the transcript, tabs,
-    /// sidebar and Review refresh.
+    /// T78 policy: this is a DB-only copy, so it is **displayed/target
+    /// session idle**: the displayed session and the source session must both
+    /// be idle (`Turn is running. Stop it first, then fork.` otherwise, never
+    /// cancelling them). Turns running in other sessions — same workspace,
+    /// another workspace or another model — keep running untouched; the fork
+    /// becomes displayed and the snapshot continues to report those running
+    /// ids. A concurrent lifecycle transition is refused like every other
+    /// command. The new fork becomes the active session and the returned
+    /// snapshot is ready for the transcript, tabs, sidebar and Review refresh.
     pub async fn fork_session_from_message(
         &self,
         session_id: &str,
@@ -2135,8 +2261,11 @@ impl AppRuntime {
     ) -> Result<WorkspaceSnapshot, String> {
         let source_id = parse_session_id(session_id)?;
         let target_message_id = parse_message_id(message_id)?;
-        self.begin_idle_transition("Turn is running. Stop it first, then fork.")
-            .await?;
+        self.begin_scoped_idle_transition(
+            &[source_id],
+            "Turn is running. Stop it first, then fork.",
+        )
+        .await?;
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
             let source = runtime
@@ -2183,7 +2312,9 @@ impl AppRuntime {
                 state.runner = Some(Arc::new(runner));
                 state.mode = fork.session.mode;
                 state.agent = agent;
-                state.busy = false;
+                // T78: keep the T70 running summary accurate — turns in other
+                // sessions keep running while the fork becomes the display.
+                state.sync_running_summary();
             }
             Ok(())
         }
@@ -2207,13 +2338,17 @@ impl AppRuntime {
     /// unchanged.
     ///
     /// The target must be the active session (otherwise the shared workspace
-    /// could be restored underneath a different thread). Refused while a turn
-    /// is running or cancelling with `Turn is running. Stop it first, then
-    /// rewind.` — the turn is never cancelled silently. Unknown, foreign and
-    /// malformed ids are clean errors. The title, mode, model and workspace are
-    /// kept; `updated_at` is bumped. Returns the ready snapshot with the
-    /// truncated transcript so the caller can refresh the board, tabs and
-    /// Review.
+    /// could be restored underneath a different thread). T78 policy: rewind
+    /// restores workspace files, so it refuses while **any running/starting
+    /// turn shares the displayed workspace** with `A turn is running in this
+    /// workspace. Stop it first, then rewind.` — this includes the displayed
+    /// session and other sessions in the same workspace. The turn is never
+    /// cancelled silently. Turns in other workspaces own separate snapshot
+    /// managers/repositories and keep running; rewind is allowed while they
+    /// run. Unknown, foreign and malformed ids are clean errors. The title,
+    /// mode, model and workspace are kept; `updated_at` is bumped. Returns the
+    /// ready snapshot with the truncated transcript so the caller can refresh
+    /// the board, tabs and Review.
     pub async fn rewind_session_to_message(
         &self,
         session_id: &str,
@@ -2221,8 +2356,10 @@ impl AppRuntime {
     ) -> Result<WorkspaceSnapshot, String> {
         let target_id = parse_session_id(session_id)?;
         let target_message_id = parse_message_id(message_id)?;
-        self.begin_idle_transition("Turn is running. Stop it first, then rewind.")
-            .await?;
+        self.begin_workspace_idle_transition(
+            "A turn is running in this workspace. Stop it first, then rewind.",
+        )
+        .await?;
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
             let active = {
@@ -4722,7 +4859,16 @@ impl AppRuntime {
                     "another workspace operation is in progress; try again in a moment".to_owned(),
                 );
             }
-            if state.busy {
+            let runtime = match &state.runtime {
+                Some(runtime) => Arc::clone(runtime),
+                None => return Err(state.unavailable_error()),
+            };
+            // T78: undo/redo restore files in the displayed workspace. Refuse
+            // while any running/starting turn shares that workspace — the
+            // displayed turn or a background session in the same workspace —
+            // while turns in other workspaces keep running (they own separate
+            // snapshot managers and never share these files).
+            if state.workspace_turn_busy(&runtime, &runtime.workspace_key) {
                 return Err(match direction {
                     SnapshotDirection::Undo => {
                         "cannot undo while a turn is running; cancel the turn first"
@@ -4733,10 +4879,6 @@ impl AppRuntime {
                 }
                 .to_owned());
             }
-            let runtime = match &state.runtime {
-                Some(runtime) => Arc::clone(runtime),
-                None => return Err(state.unavailable_error()),
-            };
             let target = requested
                 .or_else(|| state.session.as_ref().map(|session| session.id))
                 .ok_or_else(|| match direction {
@@ -5159,13 +5301,23 @@ impl AppRuntime {
         }
     }
 
-    /// Enter a lifecycle transition that must not cancel any turn.
+    /// T78: enter a lifecycle transition that only needs the displayed session
+    /// (and `target_ids`, when given) to be idle.
     ///
-    /// T70: fork-from-message, rewind and session import rewrite history /
-    /// snapshots / display state, so they refuse with `busy_error` while ANY
-    /// turn is running or starting (displayed or background) — never silently
-    /// cancelling concurrent work. Also refuses concurrent lifecycle commands.
-    async fn begin_idle_transition(&self, busy_error: &str) -> Result<(), String> {
+    /// Used by DB-only lifecycle actions that never rewrite workspace files
+    /// and never touch running turns' runtimes — currently fork-from-message
+    /// and session import. Unlike [`Self::begin_transition`] it never cancels a
+    /// turn; unlike the old global idle guard it lets turns in other sessions
+    /// or other workspaces keep running. Refused with `busy_error` while the
+    /// displayed session or any target session has a running/starting turn,
+    /// while a fresh-draft send is being prepared (it adopts the displayed
+    /// slot when it commits), or while another lifecycle/display switch is
+    /// active.
+    async fn begin_scoped_idle_transition(
+        &self,
+        target_ids: &[Uuid],
+        busy_error: &str,
+    ) -> Result<(), String> {
         let mut state = self.inner.lock().await;
         if state.retired {
             return Err("the TruongCode runtime has been shut down".to_owned());
@@ -5175,11 +5327,40 @@ impl AppRuntime {
                 "another workspace operation is in progress; try again in a moment".to_owned(),
             );
         }
-        if !state.running.is_empty()
-            || !state.pending_turns.is_empty()
+        let displayed_busy = match state.session.as_ref().map(|session| session.id) {
+            Some(id) => state.session_turn_busy(id),
+            None => state.pending_new_session,
+        };
+        if displayed_busy
             || state.pending_new_session
-            || state.busy
+            || target_ids.iter().any(|id| state.session_turn_busy(*id))
         {
+            return Err(busy_error.to_owned());
+        }
+        state.transitioning = true;
+        Ok(())
+    }
+
+    /// T78: enter a transition that restores workspace files/snapshots
+    /// (rewind, undo/redo). Refused with `busy_error` while any running or
+    /// starting turn shares the displayed workspace (including the displayed
+    /// session itself); turns in other workspaces own separate snapshot
+    /// managers and files and keep running untouched.
+    async fn begin_workspace_idle_transition(&self, busy_error: &str) -> Result<(), String> {
+        let mut state = self.inner.lock().await;
+        if state.retired {
+            return Err("the TruongCode runtime has been shut down".to_owned());
+        }
+        if state.transitioning || state.display_switching {
+            return Err(
+                "another workspace operation is in progress; try again in a moment".to_owned(),
+            );
+        }
+        let runtime = match &state.runtime {
+            Some(runtime) => Arc::clone(runtime),
+            None => return Err(state.unavailable_error()),
+        };
+        if state.workspace_turn_busy(&runtime, &runtime.workspace_key) {
             return Err(busy_error.to_owned());
         }
         state.transitioning = true;

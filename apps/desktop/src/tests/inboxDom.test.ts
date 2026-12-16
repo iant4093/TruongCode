@@ -653,3 +653,31 @@ describe('Sidebar — Inbox remembered groups + lazy new-thread draft (T71)', ()
     expect(draftCard()).not.toBeNull();
   });
 });
+
+describe('Inbox — T78 background Stop pending state', () => {
+  it('shows Stopping… on the targeted Working row only (accessible + visible)', () => {
+    render({ runningSessionIds: ['working', 'recent-1'], stoppingSessionIds: ['working'] });
+    const targeted = inboxRow('working')!;
+    expect(targeted.getAttribute('data-running')).toBe('true');
+    expect(targeted.getAttribute('data-stopping')).toBe('true');
+    expect(targeted.classList.contains('is-stopping')).toBe(true);
+    expect(targeted.querySelector('[data-testid="inbox-stopping-working"]')?.textContent).toBe(
+      'Stopping…',
+    );
+    expect(targeted.querySelector('[data-testid="inbox-running-working"]')?.getAttribute('title')).toBe(
+      'Stopping…',
+    );
+    expect(targeted.getAttribute('title')).toContain('Stopping…');
+    const other = inboxRow('recent-1')!;
+    expect(other.getAttribute('data-running')).toBe('true');
+    expect(other.getAttribute('data-stopping')).toBeNull();
+    expect(other.textContent).not.toContain('Stopping…');
+    expect(other.getAttribute('title')).toContain('Running');
+  });
+
+  it('clears the pending label when the session is no longer running', () => {
+    render({ runningSessionId: null, runningSessionIds: [], stoppingSessionIds: ['working'] });
+    expect(inboxRow('working')?.getAttribute('data-stopping')).toBeNull();
+    expect(container.textContent).not.toContain('Stopping…');
+  });
+});

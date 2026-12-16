@@ -954,13 +954,50 @@ export function sendPromptToSession(
  * `No steps remain in this turn; queue this prompt as a follow-up instead.`,
  * or a validation error) when the prompt could not be steered. Text-only.
  */
-export function steerPrompt(prompt: string): Promise<SteerPromptResult> {
-  return invoke<SteerPromptResult>('steer_prompt', { prompt });
+export function steerPrompt(prompt: string, sessionId?: string): Promise<SteerPromptResult> {
+  // T78: an optional `sessionId` steers that session's running turn (background
+  // or displayed) without switching the display; omitted keeps the exact
+  // pre-T78 `{ prompt }` payload.
+  return invoke<SteerPromptResult>(
+    'steer_prompt',
+    sessionId === undefined ? { prompt } : { prompt, sessionId },
+  );
 }
 
-/** Cancel the active turn. Resolves to false when no turn was running. */
-export function cancelTurn(): Promise<boolean> {
-  return invoke<boolean>('cancel_turn');
+/**
+ * T78: steer the running turn of `sessionId` (background or displayed) using
+ * the dedicated command. Same T55 validation/caps/next-step injection as
+ * `steerPrompt`; idle/unknown targets reject with `No turn is running in this
+ * session.` and the displayed session never changes. API only — the desktop
+ * UI exposes background Stop, not background Steer.
+ */
+export function steerSessionPrompt(
+  sessionId: string,
+  prompt: string,
+): Promise<SteerPromptResult> {
+  return invoke<SteerPromptResult>('steer_session_prompt', { sessionId, prompt });
+}
+
+/**
+ * Cancel the displayed turn. Resolves to false when no displayed turn was
+ * running. T78: an optional `sessionId` targets that session's running turn
+ * instead (same optional-argument behavior as `cancel_turn`).
+ */
+export function cancelTurn(sessionId?: string): Promise<boolean> {
+  return sessionId === undefined
+    ? invoke<boolean>('cancel_turn')
+    : invoke<boolean>('cancel_turn', { sessionId });
+}
+
+/**
+ * T78: cancel the running turn of `sessionId` (background or displayed)
+ * without switching the display; used by the session row/tab/Inbox "Stop
+ * turn" controls. Resolves true when the turn was signalled; idle/unknown
+ * targets reject with `No turn is running in this session.` (the UI treats
+ * that as a Stop racing a finish) and other sessions' turns are never touched.
+ */
+export function stopSessionTurn(sessionId: string): Promise<boolean> {
+  return invoke<boolean>('stop_session_turn', { sessionId });
 }
 
 /** Answer a pending `permission_requested` event. Resolves to whether it was delivered. */

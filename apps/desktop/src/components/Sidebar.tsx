@@ -169,6 +169,7 @@ function SidebarImpl({
   activeSessionId,
   runningSessionId = null,
   runningSessionIds = [],
+  stoppingSessionIds = [],
   workspacePath,
   pendingSessionId,
   resyncing,
@@ -238,6 +239,8 @@ function SidebarImpl({
   runningSessionId?: string | null;
   /** T70: every running session id (multiple concurrent turns). */
   runningSessionIds?: readonly string[];
+  /** T78: running sessions with a targeted Stop in flight (shows Stopping…). */
+  stoppingSessionIds?: readonly string[];
   workspacePath: string;
   pendingSessionId: string | null;
   resyncing: boolean;
@@ -587,6 +590,7 @@ function SidebarImpl({
         ? [runningSessionId]
         : [],
   );
+  const stoppingIdSet = new Set(stoppingSessionIds);
 
   function renderRow(row: SidebarSessionRow) {
     const active = view === 'workbench' && row.session.id === activeSessionId;
@@ -597,6 +601,7 @@ function SidebarImpl({
     const muted = mutedIds.includes(row.session.id);
     const unread = !row.isChild && unreadIds.includes(row.session.id) && !muted;
     const running = runningIdSet.has(row.session.id);
+    const stopping = running && stoppingIdSet.has(row.session.id);
     const projectSuffix =
       isAllScope && row.projectName.length > 0 ? ` · ${row.projectName}` : '';
     return (
@@ -622,16 +627,17 @@ function SidebarImpl({
             row.isChild ? ' is-child' : ''
           }${loading ? ' is-loading' : ''}${unread ? ' is-unread' : ''}${
             muted ? ' is-muted' : ''
-          }${running ? ' is-running' : ''}`}
+          }${running ? ' is-running' : ''}${stopping ? ' is-stopping' : ''}`}
           aria-current={active ? 'true' : undefined}
           data-session-id={row.session.id}
           data-project-path={row.workspacePath}
           data-unread={unread ? 'true' : undefined}
           data-muted={muted ? 'true' : undefined}
           data-running={running ? 'true' : undefined}
+          data-stopping={stopping ? 'true' : undefined}
           title={`${title}${pinned ? ' · Pinned' : ''}${unread ? ' · Unread' : ''}${
             muted ? ' · Muted' : ''
-          }${running ? ' · Running' : ''} — ${
+          }${running ? (stopping ? ' · Stopping…' : ' · Running') : ''} — ${
             loading ? 'Opening…' : `${sessionMeta(row.session)}${projectSuffix}`
           }`}
           disabled={!ready || pending || locked}
@@ -655,12 +661,21 @@ function SidebarImpl({
           </span>
           {running && !loading && (
             <span
-              className="session-row-running"
+              className={`session-row-running${stopping ? ' is-stopping' : ''}`}
               data-testid={`session-running-${row.session.id}`}
-              title="Turn running"
+              data-stopping={stopping ? 'true' : undefined}
+              title={stopping ? 'Stopping…' : 'Turn running'}
             >
               <Loader2 size={12} className="spin" aria-hidden="true" />
-              <span className="sr-only">Running</span>
+              <span className="sr-only">{stopping ? 'Stopping…' : 'Running'}</span>
+              {stopping && (
+                <span
+                  className="session-row-stopping-label"
+                  data-testid={`session-stopping-${row.session.id}`}
+                >
+                  Stopping…
+                </span>
+              )}
             </span>
           )}
           {unread && (
@@ -896,6 +911,7 @@ function SidebarImpl({
             activeSessionId={activeSessionId}
             pendingSessionId={pendingSessionId}
             sessionMenuId={sessionMenuId}
+            stoppingSessionIds={stoppingSessionIds}
             overviewLoading={overviewLoading}
             overviewError={overviewError}
             overviewTruncated={overviewMayBeTruncated(overview)}
