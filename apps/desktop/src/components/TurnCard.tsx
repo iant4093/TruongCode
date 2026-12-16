@@ -34,6 +34,12 @@ import { composerFallback, findCodeBlockText, selectElementText } from '../lib/f
 import { turnAnchorMessageId, turnAssistantAnchorMessageId } from '../lib/messageHistory';
 import type { TurnView } from '../lib/ledger';
 import { turnCopyText, turnFeed } from '../lib/ledger';
+import {
+  sessionLinkLabel,
+  sessionLinkTitle,
+  tokenizeSessionMentions,
+  type SessionLinkTarget,
+} from '../lib/sessionMentions';
 import { emitToast } from '../lib/toastBus';
 import { showContextMenu, toContextSections, type ContextMenuIcon } from './ContextMenu';
 import { MarkdownView } from './MarkdownView';
@@ -79,6 +85,81 @@ function StreamingText({ text }: { text: string }) {
 interface PreviewImage {
   src: string;
   alt: string;
+}
+
+/**
+ * T44: clickable `@session:<uuid>` chip inside a user bubble. A real button so
+ * Tab/Enter/Space work; the label is the known session title or the short-id
+ * fallback, and `data-session-raw` keeps the exact source token available for
+ * tests/tooltips. The raw message text stays in the turn data for copy/export.
+ */
+function SessionChip({
+  id,
+  raw,
+  label,
+  title,
+  onOpen,
+}: {
+  id: string;
+  raw: string;
+  label: string;
+  title: string;
+  onOpen: (sessionId: string) => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="session-link turn-session-link"
+      data-session-id={id}
+      data-session-raw={raw}
+      title={title}
+      aria-label={`Open session: ${label}`}
+      onClick={() => onOpen(id)}
+    >
+      <span className="session-link-label">{label}</span>
+    </button>
+  );
+}
+
+/**
+ * User-bubble text: literal text plus session chips for valid `@session:`
+ * tokens. Every non-token segment is rendered as React text (unsafe HTML is
+ * never interpreted); copy/export read the raw `turn.request.text`.
+ */
+function UserMessageText({
+  text,
+  sessionLinks,
+  onOpenSessionLink,
+}: {
+  text: string;
+  sessionLinks: ReadonlyMap<string, SessionLinkTarget>;
+  onOpenSessionLink: (sessionId: string) => void;
+}) {
+  const segments = useMemo(() => tokenizeSessionMentions(text), [text]);
+  if (segments.every((segment) => segment.kind === 'text')) {
+    return <>{text}</>;
+  }
+  return (
+    <>
+      {segments.map((segment, index) => {
+        if (segment.kind === 'text') {
+          return <span key={`text:${index}`}>{segment.text}</span>;
+        }
+        const target = sessionLinks.get(segment.id);
+        const label = sessionLinkLabel(segment.id, target?.title);
+        return (
+          <SessionChip
+            key={`session:${segment.id}:${index}`}
+            id={segment.id}
+            raw={segment.raw}
+            label={label}
+            title={sessionLinkTitle(segment.id, target)}
+            onOpen={onOpenSessionLink}
+          />
+        );
+      })}
+    </>
+  );
 }
 
 /**
@@ -210,6 +291,8 @@ function TurnCardImpl({
   onSelectTool,
   onForkHere,
   onRewindHere,
+  sessionLinks,
+  onOpenSessionLink,
 }: {
   turn: TurnView;
   selectedCallId: string | null;
@@ -218,6 +301,10 @@ function TurnCardImpl({
   onForkHere: (messageId: string) => void;
   /** T36: ask to rewind to the start of this turn (opens the confirm modal). */
   onRewindHere: (messageId: string) => void;
+  /** T44: known session titles/workspaces for `@session:` chip labels. */
+  sessionLinks: ReadonlyMap<string, SessionLinkTarget>;
+  /** T44: open a session from a chip (stable; App switches cross-workspace). */
+  onOpenSessionLink: (sessionId: string) => void;
 }) {
   const feed = useMemo(() => turnFeed(turn), [turn]);
   const streaming = turn.status === 'streaming';
@@ -401,7 +488,13 @@ function TurnCardImpl({
               </div>
             )}
             {turn.request.text.length > 0 && (
-              <div className="turn-bubble-text">{turn.request.text}</div>
+              <div className="turn-bubble-text">
+                <UserMessageText
+                  text={turn.request.text}
+                  sessionLinks={sessionLinks}
+                  onOpenSessionLink={onOpenSessionLink}
+                />
+              </div>
             )}
           </div>
         </div>
@@ -446,13 +539,22 @@ function TurnCardImpl({
                         />
                       </summary>
                       <div className="compaction-body">
-                        <MarkdownView text={item.block.summary} />
+                        <MarkdownView
+                          text={item.block.summary}
+                          sessionLinks={sessionLinks}
+                          onOpenSessionLink={onOpenSessionLink}
+                        />
                       </div>
                     </details>
                   ) : item.block.id === streamingTailId ? (
                     <StreamingText key={item.block.id} text={item.block.text} />
                   ) : (
-                    <MarkdownView key={item.block.id} text={item.block.text} />
+                    <MarkdownView
+                      key={item.block.id}
+                      text={item.block.text}
+                      sessionLinks={sessionLinks}
+                      onOpenSessionLink={onOpenSessionLink}
+                    />
                   )
                 ) : (
                   <ToolTimeline

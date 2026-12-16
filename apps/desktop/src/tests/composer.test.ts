@@ -1,16 +1,19 @@
 // Pure composer popup logic: `/` command detection + filtering, `@` workspace
 // file mentions, fuzzy ranking, draft insertion and the desktop command list.
 import { describe, expect, it } from 'vitest';
-import type { ComposerCommand, ComposerMenu, ComposerSkill } from '../contract';
+import type { ComposerCommand, ComposerMenu, ComposerSkill, HomeSession } from '../contract';
 import {
   COMPOSER_PLACEHOLDER,
   COMPOSER_QUEUE_PLACEHOLDER,
   INIT_PROMPT,
   MAX_COMPOSER_ITEMS,
+  MAX_SESSION_ITEMS,
   MAX_SKILL_ITEMS,
   MAX_SLASH_ITEMS,
   MENTION_EMPTY_LABEL,
   MENTION_EMPTY_LABEL_FILES_ONLY,
+  MENTION_EMPTY_LABEL_SESSIONS,
+  MENTION_EMPTY_LABEL_SKILLS,
   MENTION_GROUP_LABELS,
   REVIEW_PROMPT,
   applyMention,
@@ -450,12 +453,54 @@ const SKILLS: ComposerSkill[] = [
 
 const MENTION_FILES = ['README.md', 'src/main.rs', 'docs/deploy.md', 'src/release.ts', 'crates/tui/src/tui.rs'];
 
+const SESSION_A = '550e8400-e29b-41d4-a716-446655440000';
+const SESSION_B = '6ba7b810-9dad-11d1-80b4-00c04fd430c8';
+const SESSION_RELEASE = '9f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f';
+
+/** T44 fixture: newest first (SESSION_RELEASE → SESSION_B → SESSION_A). */
+const MENTION_SESSIONS: HomeSession[] = [
+  {
+    id: SESSION_A,
+    parent_id: null,
+    title: 'Harden the AgentRunner stream',
+    mode: 'build',
+    model_id: 'anthropic/claude-sonnet-4-5',
+    workspace_path: '/Users/ian/projects/TruongCode',
+    created_at: 1_700_000_000_000,
+    updated_at: 1_700_100_000_000,
+  },
+  {
+    id: SESSION_B,
+    parent_id: null,
+    title: 'Design notes for the release',
+    mode: 'plan',
+    model_id: 'anthropic/claude-sonnet-4-5',
+    workspace_path: '/Users/ian/projects/notes',
+    created_at: 1_700_000_000_000,
+    updated_at: 1_700_200_000_000,
+  },
+  {
+    id: SESSION_RELEASE,
+    parent_id: null,
+    title: 'Release checklist follow-up',
+    mode: 'build',
+    model_id: 'anthropic/claude-sonnet-4-5',
+    workspace_path: '/Users/ian/projects/TruongCode',
+    created_at: 1_700_000_000_000,
+    updated_at: 1_700_300_000_000,
+  },
+];
+
 function skillIds(items: ReturnType<typeof buildMentionItems>): string[] {
   return items.filter((item) => item.kind === 'skill').map((item) => item.skill.id);
 }
 
 function filePaths(items: ReturnType<typeof buildMentionItems>): string[] {
   return items.filter((item) => item.kind === 'file').map((item) => item.path);
+}
+
+function sessionIds(items: ReturnType<typeof buildMentionItems>): string[] {
+  return items.filter((item) => item.kind === 'session').map((item) => item.session.id);
 }
 
 describe('skill mention helpers', () => {
@@ -500,40 +545,40 @@ describe('skill mention helpers', () => {
     expect(isMentionableSkillId('line\nbreak')).toBe(false);
     expect(isMentionableSkillId('@already')).toBe(false);
     const odd = skill('has space', 'Space Skill', 'Cannot be one @token.');
-    const items = buildMentionItems([], [odd], '');
+    const items = buildMentionItems([], [odd], [], '');
     expect(items).toEqual([]);
     expect(mentionEmptyLabel([odd])).toBe(MENTION_EMPTY_LABEL_FILES_ONLY);
   });
 
   it('puts matching Skills before matching Files and keeps host order for empty queries', () => {
-    const empty = buildMentionItems(MENTION_FILES, SKILLS, '', { skills: 2, files: 3 });
+    const empty = buildMentionItems(MENTION_FILES, SKILLS, [], '', { skills: 2, files: 3 });
     expect(empty.map((item) => item.kind)).toEqual(['skill', 'skill', 'file', 'file', 'file']);
     expect(skillIds(empty)).toEqual(['commit-messages', 'release-notes']);
     expect(filePaths(empty)).toEqual(['README.md', 'src/main.rs', 'docs/deploy.md']);
 
-    const release = buildMentionItems(MENTION_FILES, SKILLS, 'rel');
+    const release = buildMentionItems(MENTION_FILES, SKILLS, [], 'rel');
     expect(release.map((item) => item.kind)).toEqual(['skill', 'file']);
     expect(skillIds(release)).toEqual(['release-notes']);
     // File matching is unchanged: the same filter/ranking as before T33.
     expect(filePaths(release)).toEqual(filterWorkspaceFiles(MENTION_FILES, 'rel'));
 
-    const deploy = buildMentionItems(MENTION_FILES, SKILLS, 'deploy');
+    const deploy = buildMentionItems(MENTION_FILES, SKILLS, [], 'deploy');
     expect(skillIds(deploy)).toEqual(['deploy-check']);
     expect(filePaths(deploy)).toEqual(filterWorkspaceFiles(MENTION_FILES, 'deploy'));
     expect(deploy.map((item) => item.kind)).toEqual(['skill', 'file']);
   });
 
   it('keeps files-only matches unchanged when no skill matches a query', () => {
-    const items = buildMentionItems(MENTION_FILES, SKILLS, 'README');
+    const items = buildMentionItems(MENTION_FILES, SKILLS, [], 'README');
     expect(skillIds(items)).toEqual([]);
     expect(filePaths(items)).toEqual(['README.md']);
-    const filesOnly = buildMentionItems(MENTION_FILES, [], 'main');
+    const filesOnly = buildMentionItems(MENTION_FILES, [], [], 'main');
     expect(filesOnly.every((item) => item.kind === 'file')).toBe(true);
     expect(filePaths(filesOnly)).toEqual(filterWorkspaceFiles(MENTION_FILES, 'main'));
   });
 
   it('groups the flat list into Skills and Files sections with flat keyboard start indexes', () => {
-    const items = buildMentionItems(MENTION_FILES, SKILLS, '', { skills: 3, files: 2 });
+    const items = buildMentionItems(MENTION_FILES, SKILLS, [], '', { skills: 3, files: 2 });
     const groups = groupMentionItems(items);
     expect(groups.map((group) => [group.kind, group.label, group.start, group.items.length])).toEqual([
       ['skill', MENTION_GROUP_LABELS.skill, 0, 3],
@@ -543,7 +588,7 @@ describe('skill mention helpers', () => {
     expect(groups[1].label).toBe('Files');
 
     // A files-only result renders just the Files section, starting at index 0.
-    const filesOnly = groupMentionItems(buildMentionItems(MENTION_FILES, SKILLS, 'README'));
+    const filesOnly = groupMentionItems(buildMentionItems(MENTION_FILES, SKILLS, [], 'README'));
     expect(filesOnly).toHaveLength(1);
     expect(filesOnly[0].kind).toBe('file');
     expect(filesOnly[0].start).toBe(0);
@@ -551,7 +596,7 @@ describe('skill mention helpers', () => {
   });
 
   it('keyboard stepping crosses group boundaries and wraps at both ends', () => {
-    const items = buildMentionItems(MENTION_FILES, SKILLS, '', { skills: 2, files: 2 });
+    const items = buildMentionItems(MENTION_FILES, SKILLS, [], '', { skills: 2, files: 2 });
     // [skill, skill, file, file]: index 1 → 2 enters the Files group.
     expect(items.map((item) => item.kind)).toEqual(['skill', 'skill', 'file', 'file']);
     expect(stepMentionIndex(0, 1, items.length)).toBe(1);
@@ -566,17 +611,23 @@ describe('skill mention helpers', () => {
   });
 
   it('shows a non-selectable no-results empty state with skill-aware wording', () => {
-    expect(buildMentionItems(MENTION_FILES, SKILLS, 'zzzz')).toEqual([]);
+    expect(buildMentionItems(MENTION_FILES, SKILLS, [], 'zzzz')).toEqual([]);
     expect(groupMentionItems([])).toEqual([]);
-    expect(mentionEmptyLabel(SKILLS)).toBe(MENTION_EMPTY_LABEL);
+    expect(mentionEmptyLabel(SKILLS)).toBe(MENTION_EMPTY_LABEL_SKILLS);
     expect(mentionEmptyLabel(SKILLS)).toBe('No matching files or skills');
+    expect(mentionEmptyLabel(SKILLS, MENTION_SESSIONS)).toBe(MENTION_EMPTY_LABEL);
+    expect(mentionEmptyLabel(SKILLS, MENTION_SESSIONS)).toBe(
+      'No matching files, skills, or sessions',
+    );
+    expect(mentionEmptyLabel([], MENTION_SESSIONS)).toBe(MENTION_EMPTY_LABEL_SESSIONS);
+    expect(mentionEmptyLabel([], MENTION_SESSIONS)).toBe('No matching files or sessions');
     expect(mentionEmptyLabel([])).toBe(MENTION_EMPTY_LABEL_FILES_ONLY);
     expect(mentionEmptyLabel([])).toBe('No matching files');
   });
 
   it('inserts a skill mention as the natural @<id> token with a trailing space', () => {
     // Selecting the top row for `@rel` (release-notes) via applyMention.
-    const items = buildMentionItems(MENTION_FILES, SKILLS, 'rel');
+    const items = buildMentionItems(MENTION_FILES, SKILLS, [], 'rel');
     expect(items[0]).toEqual({ kind: 'skill', skill: SKILLS[1] });
     const trigger = mentionQuery('use @rel', 8);
     expect(trigger).toEqual({ query: 'rel', start: 4, end: 8 });
@@ -598,12 +649,134 @@ describe('skill mention helpers', () => {
   });
 
   it('keeps OpenCode-style skill mentions and file mentions distinguishable in the flat list', () => {
-    const items = buildMentionItems(['release-notes'], [SKILLS[1]], 'rel');
+    const items = buildMentionItems(['release-notes'], [SKILLS[1]], [], 'rel');
     expect(items).toHaveLength(2);
     expect(items[0].kind).toBe('skill');
     expect(items[1]).toEqual({ kind: 'file', path: 'release-notes' });
     // Both insert the same text, but only the skill row carries the badge/branch.
     expect(applyMention('@rel', { start: 0, end: 4 }, SKILLS[1].id).value).toBe('@release-notes ');
     expect(applyMention('@rel', { start: 0, end: 4 }, 'release-notes').value).toBe('@release-notes ');
+  });
+});
+
+describe('session mention helpers (T44)', () => {
+  it('puts matching Skills before Sessions before Files and caps each group', () => {
+    const empty = buildMentionItems(MENTION_FILES, SKILLS, MENTION_SESSIONS, '', {
+      skills: 2,
+      sessions: 2,
+      files: 2,
+    });
+    expect(empty.map((item) => item.kind)).toEqual([
+      'skill',
+      'skill',
+      'session',
+      'session',
+      'file',
+      'file',
+    ]);
+    expect(skillIds(empty)).toEqual(['commit-messages', 'release-notes']);
+    // Empty queries keep the host's newest-first session order.
+    expect(sessionIds(empty)).toEqual([SESSION_RELEASE, SESSION_B]);
+    expect(filePaths(empty)).toEqual(['README.md', 'src/main.rs']);
+
+    const release = buildMentionItems(MENTION_FILES, SKILLS, MENTION_SESSIONS, 'release');
+    expect(release.map((item) => item.kind)).toEqual(['skill', 'session', 'session', 'file']);
+    expect(skillIds(release)).toEqual(['release-notes']);
+    expect(sessionIds(release)).toEqual([SESSION_RELEASE, SESSION_B]);
+    expect(filePaths(release)).toEqual(['src/release.ts']);
+  });
+
+  it('caps the Sessions group at MAX_SESSION_ITEMS newest-first', () => {
+    const many: HomeSession[] = Array.from({ length: MAX_SESSION_ITEMS + 3 }, (_, index) => ({
+      ...MENTION_SESSIONS[0]!,
+      id: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+      title: `Thread ${index}`,
+      updated_at: 1_700_000_000_000 + index * 1_000,
+    }));
+    const items = buildMentionItems([], [], many, '');
+    expect(items).toHaveLength(MAX_SESSION_ITEMS);
+    expect(items.every((item) => item.kind === 'session')).toBe(true);
+    expect(sessionIds(items)[0]).toBe(many[many.length - 1]!.id);
+    expect(buildMentionItems([], [], many, '', { sessions: 0 })).toEqual([]);
+  });
+
+  it('splits Skills, Sessions and Files groups with flat keyboard indexes', () => {
+    const items = buildMentionItems(MENTION_FILES, SKILLS, MENTION_SESSIONS, '', {
+      skills: 2,
+      sessions: 2,
+      files: 2,
+    });
+    const groups = groupMentionItems(items);
+    expect(groups.map((group) => [group.kind, group.label, group.start, group.items.length])).toEqual([
+      ['skill', MENTION_GROUP_LABELS.skill, 0, 2],
+      ['session', MENTION_GROUP_LABELS.session, 2, 2],
+      ['file', MENTION_GROUP_LABELS.file, 4, 2],
+    ]);
+    expect(MENTION_GROUP_LABELS).toEqual({ skill: 'Skills', session: 'Sessions', file: 'Files' });
+
+    // No skills: Sessions first, then Files, both starting at their flat index.
+    const sessionsAndFiles = groupMentionItems(
+      buildMentionItems(MENTION_FILES, [], MENTION_SESSIONS, ''),
+    );
+    expect(sessionsAndFiles.map((group) => [group.kind, group.start, group.items.length])).toEqual([
+      ['session', 0, 3],
+      ['file', 3, MENTION_FILES.length],
+    ]);
+
+    // Files-only results still render one Files section starting at index 0.
+    const filesOnly = groupMentionItems(buildMentionItems(MENTION_FILES, [], [], 'README'));
+    expect(filesOnly).toHaveLength(1);
+    expect(filesOnly[0]!.kind).toBe('file');
+    expect(filesOnly[0]!.start).toBe(0);
+  });
+
+  it('searches sessions by title, project basename, id and @session: token query', () => {
+    expect(sessionIds(buildMentionItems([], [], MENTION_SESSIONS, 'notes'))).toEqual([SESSION_B]);
+    expect(sessionIds(buildMentionItems([], [], MENTION_SESSIONS, 'truongcode'))).toEqual([
+      SESSION_RELEASE,
+      SESSION_A,
+    ]);
+    expect(sessionIds(buildMentionItems([], [], MENTION_SESSIONS, '550e8400'))).toEqual([SESSION_A]);
+    expect(sessionIds(buildMentionItems([], [], MENTION_SESSIONS, 'session:550e8400'))).toEqual([
+      SESSION_A,
+    ]);
+    // A session-only query returns just the Sessions group (skills/files do
+    // not match "design").
+    const design = buildMentionItems(MENTION_FILES, SKILLS, MENTION_SESSIONS, 'design');
+    expect(design.map((item) => item.kind)).toEqual(['session']);
+    expect(sessionIds(design)).toEqual([SESSION_B]);
+  });
+
+  it('inserts a session mention as @session:<uuid> with a trailing space', () => {
+    const target = `session:${SESSION_RELEASE}`;
+    const inserted = applyMention('see @rel', { start: 4, end: 8 }, target);
+    expect(inserted).toEqual({
+      value: `see @session:${SESSION_RELEASE} `,
+      caret: `see @session:${SESSION_RELEASE} `.length,
+    });
+    // The mention trigger closes once the trailing space lands, just like
+    // skill/file mentions.
+    expect(mentionQuery(inserted.value, inserted.caret)).toBeNull();
+    expect(detectComposerTrigger(inserted.value, inserted.caret)).toBeNull();
+    // Text after the caret is preserved and the caret stays after the space.
+    const withTail = applyMention('@rel+tail', { start: 0, end: 4 }, target);
+    expect(withTail.value).toBe(`@session:${SESSION_RELEASE} +tail`);
+    expect(withTail.caret).toBe(`@session:${SESSION_RELEASE} `.length);
+
+    // Typing the token prefix still drives the popup: `@session:9f1c` filters
+    // Sessions to that id (and not Skills/Files).
+    const trigger = mentionQuery('@session:9f1c', 13);
+    expect(trigger).toEqual({ query: 'session:9f1c', start: 0, end: 13 });
+    expect(trigger).not.toBeNull();
+    const items = buildMentionItems(MENTION_FILES, SKILLS, MENTION_SESSIONS, trigger!.query);
+    expect(items.map((item) => item.kind)).toEqual(['session']);
+    expect(sessionIds(items)).toEqual([SESSION_RELEASE]);
+  });
+
+  it('leaves skill/file insertion untouched when a session group exists', () => {
+    const skillInsert = applyMention('use @rel', { start: 4, end: 8 }, SKILLS[1]!.id);
+    expect(skillInsert.value).toBe('use @release-notes ');
+    const fileInsert = applyMention('@REA', { start: 0, end: 4 }, 'README.md');
+    expect(fileInsert.value).toBe('@README.md ');
   });
 });

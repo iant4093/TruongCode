@@ -185,6 +185,7 @@ import {
 import { buildDesktopCommands, commandPrefill } from './lib/composer';
 import { sameProjectPath, shellBreadcrumb } from './lib/projects';
 import { adjacentSessionId, fallbackSessionId, sessionSubtreeIds, sessionTitle } from './lib/sessions';
+import { buildSessionLinkIndex, selectMentionSessions } from './lib/sessionMentions';
 import { paletteCommands, type PaletteCommandId } from './lib/palette';
 import { stepFindIndex } from './lib/find';
 import { scanTranscriptFind, type FindOverlayRect } from './lib/findDom';
@@ -904,6 +905,7 @@ export function App() {
     handleKeydown,
     handleForkFromMessage,
     handleRewindToMessage,
+    openSessionLink,
   });
 
   // T32: load installed editors once the runtime is ready. The system-default
@@ -1446,6 +1448,10 @@ export function App() {
   }
   const handleComposerMenuOpen = useCallback(() => {
     void refreshComposerMenu();
+    // T44: opening the `@` popup also refreshes the cross-project session list
+    // (throttled like the other overview refreshes; the last good list stays
+    // visible while it loads).
+    void refreshHomeOverview();
   }, []);
 
   // --- Recent projects (project switcher) ---------------------------------
@@ -3999,7 +4005,11 @@ export function App() {
   // Inspector stays closed, view goes to the workbench and every cross-project
   // list refreshes. Failures surface as a clean toast and refresh the lists so
   // stale rows disappear.
-  async function handleOpenSession(sessionId: string) {
+  async function handleOpenSession(
+    sessionId: string,
+    options: { fromMention?: boolean } = {},
+  ) {
+    const fromMention = options.fromMention === true;
     let cur = ref.current;
     if (
       cur.phase !== 'ready' ||
@@ -4011,7 +4021,10 @@ export function App() {
       return;
     }
     if (cur.pendingDelete !== null && cur.pendingDelete.hiddenIds.includes(sessionId)) {
-      pushToast('info', 'Session deleted.');
+      // T44: a session link whose target was just deleted reports the same
+      // clean "unavailable" toast as any other dead link.
+      if (fromMention) pushToast('error', 'Session unavailable.');
+      else pushToast('info', 'Session deleted.');
       return;
     }
     if ((cur.board.busy || cur.board.cancelling) && sessionId !== cur.board.activeSessionId) {
@@ -4027,7 +4040,13 @@ export function App() {
       if (cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy) return;
     }
     flushPendingDeltas();
-    update((s) => ({ ...s, pendingSessionId: sessionId, projectMenuAnchor: null }));
+    update((s) => ({
+      ...s,
+      pendingSessionId: sessionId,
+      projectMenuAnchor: null,
+      sessionMenu: null,
+      worktreeMenuAnchor: null,
+    }));
     try {
       const snapshot = await openSessionAnywhere(sessionId);
       lastResyncAtRef.current = Date.now();
@@ -4051,6 +4070,9 @@ export function App() {
         showJump: false,
         searchInitialQuery: '',
         focusSignal: s.focusSignal + 1,
+        projectMenuAnchor: null,
+        sessionMenu: null,
+        worktreeMenuAnchor: null,
       }));
       // T31: opening a cross-workspace session marks it read too.
       clearSessionUnread(sessionId);
@@ -4061,10 +4083,33 @@ export function App() {
     } catch (reason) {
       const message = describeError(reason);
       update((s) => ({ ...s, pendingSessionId: null }));
-      pushToast('error', `Could not open the session: ${message}`);
+      // T44: clickable session links surface a clean message for deleted or
+      // unreachable targets instead of the raw backend error.
+      if (fromMention) pushToast('error', 'Session unavailable.');
+      else pushToast('error', `Could not open the session: ${message}`);
       void refreshHomeOverview(true);
       void refreshProjects(true);
     }
+  }
+
+  /**
+   * T44: open a session from a clickable `@session:<uuid>` chip. Clicking the
+   * thread already on screen is a no-op (no IPC reload); other targets reuse
+   * the cross-workspace opener (pending-delete flush, busy/switch guards,
+   * tabs/draft/read-state handling) and report `Session unavailable.` when the
+   * target was deleted or its workspace is gone.
+   */
+  function openSessionLink(sessionId: string) {
+    const cur = ref.current;
+    if (sessionId === cur.board.activeSessionId) {
+      update((s) =>
+        s.projectMenuAnchor === null && s.sessionMenu === null && s.worktreeMenuAnchor === null
+          ? s
+          : { ...s, projectMenuAnchor: null, sessionMenu: null, worktreeMenuAnchor: null },
+      );
+      return;
+    }
+    void handleOpenSession(sessionId, { fromMention: true });
   }
 
   function handleOpenHome() {
@@ -5446,6 +5491,11 @@ export function App() {
   const handleRewindHere = useCallback((messageId: string) => {
     actionsRef.current.handleRewindToMessage(messageId);
   }, []);
+  // T44: memoized TurnCards receive this stable callback for clickable
+  // `@session:` chips; the latest cross-workspace opener is read via actionsRef.
+  const handleOpenSessionLink = useCallback((sessionId: string) => {
+    actionsRef.current.openSessionLink(sessionId);
+  }, []);
 
   const closeInspector = useCallback(() => {
     update((s) => (s.inspectorOpen ? { ...s, inspectorOpen: false } : s));
@@ -6577,6 +6627,29 @@ export function App() {
     state.sessionUi,
     pendingDeletedIds,
   );
+  // T44: `@` mention Sessions group — recent top-level sessions across every
+  // visible project (the same bounded Home overview), with archived, hidden,
+  // pending-delete and the active thread omitted.
+  const mentionSessions = useMemo(
+    () =>
+      selectMentionSessions(state.overview?.sessions ?? NO_SESSIONS, state.sessionUi, {
+        pendingDeletedIds,
+        activeSessionId: board.activeSessionId,
+      }),
+    [state.overview?.sessions, state.sessionUi, pendingDeletedIds, board.activeSessionId],
+  );
+  // T44: id → title/workspace lookup for clickable `@session:` chips. The
+  // cross-workspace overview covers other projects; board sessions and the
+  // active thread cover a just-created local thread before the next refresh.
+  const sessionLinkIndex = useMemo(
+    () =>
+      buildSessionLinkIndex([
+        ...(state.overview?.sessions ?? []),
+        ...board.sessions,
+        ...(board.activeSession ? [board.activeSession] : []),
+      ]),
+    [state.overview?.sessions, board.sessions, board.activeSession],
+  );
   const turns = board.turns;
   const telemetry = useMemo(() => totalUsage(turns), [turns]);
   const diagnosticsCount = countDiagnostics(board.diagnostics);
@@ -6995,6 +7068,7 @@ export function App() {
     handleKeydown,
     handleForkFromMessage,
     handleRewindToMessage,
+    openSessionLink,
   };
 
   // --- Mount / listeners ---------------------------------------------------
@@ -7551,6 +7625,7 @@ export function App() {
           commands={composerCommands}
           files={composerFiles}
           skills={composerSkills}
+          sessions={mentionSessions}
           onCommand={onComposerCommandStable}
           onMenuOpen={handleComposerMenuOpen}
           onSend={onSendStable}
@@ -7648,6 +7723,8 @@ export function App() {
                           onSelectTool={handleSelectTool}
                           onForkHere={handleForkHere}
                           onRewindHere={handleRewindHere}
+                          sessionLinks={sessionLinkIndex}
+                          onOpenSessionLink={handleOpenSessionLink}
                         />
                       ))}
                     </div>

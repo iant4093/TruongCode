@@ -212,3 +212,136 @@ describe('Shiki lazy highlighter', () => {
     expect(html).toContain('const');
   });
 });
+
+describe('session mention links (T44)', () => {
+  const A = '550e8400-e29b-41d4-a716-446655440000';
+  const B = '6ba7b810-9dad-11d1-80b4-00c04fd430c8';
+
+  function mentionOptions(labels: Record<string, string> = {}) {
+    const labelOf = (id: string) => labels[id] ?? `Session ${id.slice(0, 8)}`;
+    return {
+      sessionMention: {
+        label: labelOf,
+        title: (id: string) => `Open session: ${labelOf(id)}`,
+      },
+    };
+  }
+
+  function buttonCount(html: string): number {
+    return (html.match(/data-session-id=/g) ?? []).length;
+  }
+
+  it('renders @session tokens as clickable chips carrying the id, raw token and escaped label', () => {
+    const html = renderMarkdown(`See @session:${A}, then @session:${B}.`, {
+      ...mentionOptions({ [A]: 'Fix login' }),
+    });
+    expect(buttonCount(html)).toBe(2);
+    expect(html).toContain('class="session-link md-session-link"');
+    expect(html).toContain('type="button"');
+    expect(html).toContain(`data-session-id="${A}"`);
+    expect(html).toContain(`data-session-raw="@session:${A}"`);
+    expect(html).toContain('title="Open session: Fix login"');
+    expect(html).toContain('aria-label="Open session: Fix login"');
+    expect(html).toContain('<span class="session-link-label">Fix login</span>');
+    expect(html).toContain(`data-session-id="${B}"`);
+    // Unknown title → short-id fallback label.
+    expect(html).toContain('<span class="session-link-label">Session 6ba7b810</span>');
+    // Surrounding punctuation stays outside the chip as plain text.
+    expect(html).toContain('See <button');
+    expect(html).toContain('</button>, then');
+    expect(html).toContain('</button>.');
+  });
+
+  it('leaves raw tokens untouched when no sessionMention option is supplied', () => {
+    const html = renderMarkdown(`See @session:${A}.`);
+    expect(buttonCount(html)).toBe(0);
+    expect(html).toContain(`@session:${A}`);
+  });
+
+  it('never links tokens inside inline code or fenced code blocks', () => {
+    const html = renderMarkdown(
+      [
+        `Inline \`@session:${A}\` stays plain and @session:${B} links.`,
+        '',
+        '```',
+        `@session:${A}`,
+        '```',
+      ].join('\n'),
+      mentionOptions(),
+    );
+    expect(buttonCount(html)).toBe(1);
+    expect(html).toContain(`data-session-id="${B}"`);
+    // The code spans keep the raw token text.
+    expect(html).toContain(`<code>@session:${A}</code>`);
+    expect(html).toContain(`@session:${A}</code>`);
+    expect(html).not.toContain(`data-session-id="${A}"`);
+  });
+
+  it('does not link malformed, embedded, email, URL or path-like tokens', () => {
+    const cases = [
+      `foo@session:${A}`,
+      `@@session:${A}`,
+      `/@session:${A}`,
+      `x-@session:${A}`,
+      `@session:${A}-extra`,
+      `@session:${A}/path`,
+      `@session:${A}_x`,
+      `@session:${A}extra`,
+      `@session:${A.slice(0, -1)}`,
+      `https://host/@session:${A}`,
+      `@SESSION:${A}`,
+    ];
+    for (const sample of cases) {
+      const html = renderMarkdown(sample, mentionOptions());
+      expect(buttonCount(html), sample).toBe(0);
+      expect(html.toLowerCase(), sample).toContain('@session:');
+    }
+  });
+
+  it('keeps links intact: a mention inside link text stays raw text (no nested buttons)', () => {
+    const html = renderMarkdown(`[see @session:${A}](https://example.com "Docs")`, mentionOptions());
+    expect(buttonCount(html)).toBe(0);
+    expect(html).toContain('href="https://example.com"');
+    expect(html).toContain(`see @session:${A}`);
+    expect(html).not.toMatch(/<a[^>]*>[\s\S]*<button/);
+    // A mention after the link still becomes a chip.
+    const after = renderMarkdown(`[docs](https://example.com) @session:${A}`, mentionOptions());
+    expect(buttonCount(after)).toBe(1);
+    expect(after).toContain('</a>');
+  });
+
+  it('escapes untrusted session titles and keeps raw HTML in the source inert', () => {
+    const evilTitle = '<img src=x onerror=alert(1)></span><script>alert(2)</script>';
+    const html = renderMarkdown(`@session:${A}`, mentionOptions({ [A]: evilTitle }));
+    expect(buttonCount(html)).toBe(1);
+    expect(html).not.toContain('<img');
+    expect(html).not.toContain('<script');
+    expect(html).not.toContain('onerror=alert(1)>');
+    expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
+    // Inline raw HTML around a mention is escaped, never trusted; the mention
+    // itself still links. Block-level raw HTML stays one inert escaped block.
+    const source = renderMarkdown(
+      `<span onclick="alert(1)">@session:${A}</span>`,
+      mentionOptions(),
+    );
+    expect(buttonCount(source)).toBe(1);
+    expect(source).toContain('&lt;span onclick="alert(1)"&gt;');
+    expect(source).not.toMatch(/<span[^>]*onclick/i);
+    const block = renderMarkdown(`<div onclick="alert(1)">@session:${A}</div>`, mentionOptions());
+    expect(buttonCount(block)).toBe(0);
+    expect(block).toContain('&lt;div onclick=&quot;alert(1)&quot;&gt;');
+    expect(block).not.toMatch(/<div[^>]*onclick/i);
+    expect(block).toContain(`@session:${A}`);
+  });
+
+  it('links multiple mentions around punctuation and emphasis', () => {
+    const html = renderMarkdown(
+      `(@session:${A}), **@session:${B}** and *@session:${A}*.`,
+      mentionOptions({ [A]: 'Alpha', [B]: 'Beta' }),
+    );
+    expect(buttonCount(html)).toBe(3);
+    expect(html).toMatch(/\(<button[^>]*data-session-id="550e8400[^>]*>[\s\S]*?<\/button>\), <strong>/);
+    expect(html).toContain('<strong><button');
+    expect(html).toContain('<em><button');
+  });
+});
