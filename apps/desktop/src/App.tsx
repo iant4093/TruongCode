@@ -39,6 +39,7 @@ import {
   cancelTurn,
   checkUpdateFeed,
   compactNow,
+  createWorktree,
   deleteMcpServer,
   deleteSession,
   exportSessionJson,
@@ -51,6 +52,7 @@ import {
   installNativeUpdate,
   listOpenInEditors,
   listProjects,
+  listWorktrees,
   listenAgentEvents,
   listenUpdateProgress,
   loadSession,
@@ -63,6 +65,7 @@ import {
   pickWorkspaceDirectory,
   replyPermission,
   removePermissionRule,
+  removeWorktree,
   revealInFileManager,
   sendPrompt,
   setModel,
@@ -93,6 +96,8 @@ import {
   type SetupInfo,
   type UpdateProgress,
   type WorkspaceSnapshot,
+  type WorktreeInfo,
+  type WorktreeList,
 } from './contract';
 import {
   disableRemoteTailscale,
@@ -145,6 +150,7 @@ import {
   isWindowsPlatform,
 } from './components/WindowControls';
 import { WorkspaceModal } from './components/WorkspaceModal';
+import { WorktreeMenu } from './components/WorktreeMenu';
 import { Badge } from './components/ui';
 import type { NoticeKind } from './lib/ledger';
 import {
@@ -291,6 +297,7 @@ import {
 } from './lib/openIn';
 import { providerLabel, shortcutHints, workspaceBasename, type AppView } from './lib/view';
 import { isReviewShortcut } from './lib/review';
+import { composerWorktreeControl, worktreeNameFromPath } from './lib/worktrees';
 import {
   canCheckForUpdates,
   canInstallUpdate,
@@ -409,6 +416,19 @@ interface AppState {
   projects: ProjectDto[];
   /** Trigger element of the open recent-project menu (null when closed). */
   projectMenuAnchor: HTMLElement | null;
+  /** T37: worktrees of the active Git repository (null before load / non-git). */
+  worktrees: WorktreeList | null;
+  worktreesLoading: boolean;
+  /** Load error; `Not a git repository.` is rendered as the quiet non-git state. */
+  worktreesError: string | null;
+  /** Trigger element of the open new-thread worktree picker (null when closed). */
+  worktreeMenuAnchor: HTMLElement | null;
+  /** Busy worktree action: `create`, `remove:<path>` (null when idle). */
+  worktreeBusy: string | null;
+  worktreeCreateError: string | null;
+  worktreeActionError: string | null;
+  /** Settings → Worktrees: worktree path awaiting remove confirmation. */
+  worktreeConfirmPath: string | null;
   /** Searchable model picker dialog (T18): composer button, ⌘K/⌘' or palette. */
   modelPickerOpen: boolean;
   /** Active Settings tab (controlled by App so the picker can deep-link Models/Providers). */
@@ -589,6 +609,14 @@ function initialAppState(): AppState {
     composerMenu: null,
     projects: [],
     projectMenuAnchor: null,
+    worktrees: null,
+    worktreesLoading: false,
+    worktreesError: null,
+    worktreeMenuAnchor: null,
+    worktreeBusy: null,
+    worktreeCreateError: null,
+    worktreeActionError: null,
+    worktreeConfirmPath: null,
     modelPickerOpen: false,
     settingsTab: 'preferences',
     compacting: false,
@@ -1339,6 +1367,56 @@ export function App() {
     } catch {
       // Keep the previous list; the menu still shows the current project and
       // `Open folder…`, so a failed refresh never blocks switching.
+    }
+  }
+
+  // --- Git worktrees (T37) --------------------------------------------------
+  // Best-effort like the project list: stale responses are dropped and the
+  // last good inventory stays visible while refreshing. A non-git workspace
+  // resolves with `Not a git repository.` and is rendered as a quiet empty
+  // state (not a generic error). `reset` clears stale action/confirm state
+  // when the workspace or Settings tab changes.
+  const worktreesSeqRef = useRef(0);
+  async function refreshWorktrees(reset = false): Promise<void> {
+    if (ref.current.phase !== 'ready') return;
+    const seq = (worktreesSeqRef.current += 1);
+    update((s) =>
+      s.phase === 'ready'
+        ? {
+            ...s,
+            worktreesLoading: true,
+            worktreeActionError: null,
+            worktreeConfirmPath: null,
+            ...(reset
+              ? {
+                  worktrees: null,
+                  worktreesError: null,
+                  worktreeCreateError: null,
+                }
+              : {}),
+          }
+        : s,
+    );
+    try {
+      const list = await listWorktrees();
+      if (seq !== worktreesSeqRef.current) return;
+      update((s) =>
+        s.phase === 'ready'
+          ? { ...s, worktrees: list, worktreesLoading: false, worktreesError: null }
+          : s,
+      );
+    } catch (reason) {
+      if (seq !== worktreesSeqRef.current) return;
+      update((s) =>
+        s.phase === 'ready'
+          ? {
+              ...s,
+              worktrees: null,
+              worktreesLoading: false,
+              worktreesError: describeError(reason),
+            }
+          : s,
+      );
     }
   }
 
@@ -2124,6 +2202,9 @@ export function App() {
         renameBusy: false,
         renameError: null,
         projectMenuAnchor: null,
+        worktreeMenuAnchor: null,
+        worktreeCreateError: null,
+        worktreeActionError: null,
         view: 'workbench',
       }));
     }
@@ -3330,7 +3411,14 @@ export function App() {
       return;
     }
     hideContextMenu();
-    update((s) => ({ ...s, projectMenuAnchor: anchor, sessionMenu: null }));
+    update((s) => ({
+      ...s,
+      projectMenuAnchor: anchor,
+      sessionMenu: null,
+      worktreeMenuAnchor: null,
+      worktreeCreateError: null,
+      worktreeActionError: null,
+    }));
     void refreshProjects(true);
   }
 
@@ -3376,6 +3464,198 @@ export function App() {
   function handleOpenFolderFromMenu() {
     closeProjectMenu();
     openWorkspaceDialog();
+  }
+
+  // --- Git worktrees (T37) --------------------------------------------------
+  // The new-thread picker and Settings → Worktrees share one inventory. Git
+  // work runs through the host's list/create/remove commands; opening a
+  // worktree reuses the exact open_workspace flow above (submitWorkspace) so
+  // tabs/drafts/models/snapshots behave like any project switch.
+  function openWorktreeMenu(anchor: HTMLElement) {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.setupReconfigure ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase) ||
+      cur.board.workspacePath.trim().length === 0
+    ) {
+      return;
+    }
+    if (cur.worktreeMenuAnchor === anchor) {
+      closeWorktreeMenu();
+      return;
+    }
+    hideContextMenu();
+    update((s) => ({
+      ...s,
+      worktreeMenuAnchor: anchor,
+      worktreeCreateError: null,
+      worktreeActionError: null,
+      projectMenuAnchor: null,
+      sessionMenu: null,
+    }));
+    void refreshWorktrees(false);
+  }
+
+  function closeWorktreeMenu() {
+    if (ref.current.worktreeMenuAnchor === null) return;
+    update((s) =>
+      s.worktreeMenuAnchor === null
+        ? s
+        : {
+            ...s,
+            worktreeMenuAnchor: null,
+            worktreeCreateError: null,
+            worktreeActionError: null,
+          },
+    );
+  }
+
+  /** True while opening/creating/removing worktrees must be refused. */
+  function worktreeSwitchBlocked(): boolean {
+    const cur = ref.current;
+    return (
+      cur.phase !== 'ready' ||
+      cur.setupReconfigure ||
+      cur.workspaceBusy ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      cur.worktreeBusy !== null ||
+      isUpdateInFlight(cur.update.phase)
+    );
+  }
+
+  /** Open a listed worktree through the shared project/workspace switch flow. */
+  function handleSelectWorktree(path: string) {
+    if (worktreeSwitchBlocked()) return;
+    closeWorktreeMenu();
+    handleSelectProject(path);
+  }
+
+  function handleOpenWorktreesFromMenu() {
+    closeProjectMenu();
+    openSettingsView('worktrees');
+  }
+
+  /**
+   * Create a worktree from the new-thread picker (`menu`: create + open the
+   * new worktree) or Settings (`settings`: create and stay, the row's Open
+   * button switches). Resolves true when the surface should clear its form.
+   */
+  async function handleCreateWorktree(
+    name: string,
+    base: string,
+    surface: 'menu' | 'settings',
+  ): Promise<boolean> {
+    const cur = ref.current;
+    if (
+      worktreeSwitchBlocked() ||
+      cur.board.busy ||
+      cur.board.workspacePath.trim().length === 0
+    ) {
+      return false;
+    }
+    update((s) => ({ ...s, worktreeBusy: 'create', worktreeCreateError: null }));
+    let info: WorktreeInfo;
+    try {
+      info = await createWorktree(name.trim(), base.trim().length > 0 ? base.trim() : null);
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        worktreeBusy: null,
+        worktreeCreateError: describeError(reason),
+      }));
+      return false;
+    }
+    await refreshWorktrees(false);
+    if (surface === 'settings') {
+      update((s) => ({ ...s, worktreeBusy: null, worktreeCreateError: null }));
+      pushToast('success', `Created worktree ${info.name}.`);
+      return true;
+    }
+    // Keep the picker open (and its inline error visible) when the new
+    // worktree was created but open_workspace failed: do not yank focus back
+    // to the composer — a focus move would dismiss the popover.
+    const opened = await submitWorkspace(
+      info.path,
+      `Created and opened worktree ${info.name}.`,
+      true,
+    );
+    if (opened) {
+      update((s) => ({
+        ...s,
+        worktreeBusy: null,
+        worktreeCreateError: null,
+        worktreeMenuAnchor: null,
+      }));
+      return true;
+    }
+    update((s) => ({
+      ...s,
+      worktreeBusy: null,
+      worktreeCreateError: `Created worktree ${info.name}, but could not open it: ${
+        s.workspaceError ?? 'unknown error'
+      }`,
+    }));
+    return false;
+  }
+
+  function requestRemoveWorktree(path: string) {
+    const cur = ref.current;
+    if (
+      worktreeSwitchBlocked() ||
+      cur.board.busy ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing
+    ) {
+      return;
+    }
+    update((s) => ({
+      ...s,
+      worktreeConfirmPath: path,
+      worktreeActionError: null,
+      worktreeCreateError: null,
+    }));
+  }
+
+  function cancelRemoveWorktree() {
+    if (ref.current.worktreeBusy !== null) return;
+    update((s) => ({ ...s, worktreeConfirmPath: null, worktreeActionError: null }));
+  }
+
+  async function confirmRemoveWorktree(path: string) {
+    const cur = ref.current;
+    if (
+      worktreeSwitchBlocked() ||
+      cur.board.busy ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing
+    ) {
+      return;
+    }
+    const target = cur.worktrees?.worktrees.find((entry) => entry.path === path) ?? null;
+    update((s) => ({ ...s, worktreeBusy: `remove:${path}`, worktreeActionError: null }));
+    try {
+      const list = await removeWorktree(path);
+      update((s) => ({
+        ...s,
+        worktrees: list,
+        worktreesLoading: false,
+        worktreesError: null,
+        worktreeBusy: null,
+        worktreeActionError: null,
+        worktreeConfirmPath: null,
+      }));
+      pushToast('success', `Removed worktree ${target?.name ?? worktreeNameFromPath(path)}.`);
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        worktreeBusy: null,
+        worktreeActionError: describeError(reason),
+      }));
+    }
   }
 
   // --- Home / Search navigation (T5.1) ------------------------------------
@@ -3528,6 +3808,9 @@ export function App() {
       ...s,
       paletteOpen: true,
       projectMenuAnchor: null,
+      worktreeMenuAnchor: null,
+      worktreeCreateError: null,
+      worktreeActionError: null,
       sessionMenu: null,
     }));
     // Recent sessions come from the same cross-workspace overview as Home.
@@ -4129,6 +4412,9 @@ export function App() {
       findTotal: 0,
       findRects: [],
       projectMenuAnchor: null,
+      worktreeMenuAnchor: null,
+      worktreeCreateError: null,
+      worktreeActionError: null,
       sessionMenu: null,
     }));
   }
@@ -4174,6 +4460,9 @@ export function App() {
       ...s,
       quickOpenOpen: true,
       projectMenuAnchor: null,
+      worktreeMenuAnchor: null,
+      worktreeCreateError: null,
+      worktreeActionError: null,
       sessionMenu: null,
     }));
   }
@@ -4265,6 +4554,9 @@ export function App() {
       setupReconfigure: false,
       modelPickerOpen: true,
       projectMenuAnchor: null,
+      worktreeMenuAnchor: null,
+      worktreeCreateError: null,
+      worktreeActionError: null,
       sessionMenu: null,
       paletteOpen: false,
     }));
@@ -4557,7 +4849,14 @@ export function App() {
     ) {
       return;
     }
-    update((s) => ({ ...s, workspaceOpen: true, workspaceError: null }));
+    update((s) => ({
+      ...s,
+      workspaceOpen: true,
+      workspaceError: null,
+      worktreeMenuAnchor: null,
+      worktreeCreateError: null,
+      worktreeActionError: null,
+    }));
   }
 
   function closeWorkspaceDialog() {
@@ -4570,13 +4869,17 @@ export function App() {
     }));
   }
 
-  async function submitWorkspace(path: string) {
+  async function submitWorkspace(
+    path: string,
+    successToast?: string,
+    keepPopoverOnError = false,
+  ): Promise<boolean> {
     flushPendingDeltas();
-    if (ref.current.workspaceBusy) return;
+    if (ref.current.workspaceBusy) return false;
     // T31: delete_session is workspace-scoped — commit an open undo window
     // before the runtime switches projects.
     if (ref.current.pendingDelete !== null) await flushPendingDelete();
-    if (ref.current.workspaceBusy) return;
+    if (ref.current.workspaceBusy) return false;
     update((s) => ({ ...s, workspaceBusy: true, workspaceError: null }));
     try {
       const snapshot = await openWorkspace(path);
@@ -4608,7 +4911,11 @@ export function App() {
       }));
       void refreshProjects(true);
       void refreshHomeOverview(true);
-      pushToast('success', `Opened ${workspaceBasename(snapshot.workspace_path)}.`);
+      pushToast(
+        'success',
+        successToast ?? `Opened ${workspaceBasename(snapshot.workspace_path)}.`,
+      );
+      return true;
     } catch (reason) {
       const message = describeError(reason);
       update((s) => ({
@@ -4617,9 +4924,13 @@ export function App() {
         workspaceError: message,
         board: pushAlert(s.board, 'error', `Could not open workspace: ${message}`),
         // A switch picked from the project menu has no dialog to return focus
-        // to; put focus back in the composer. A modal switch keeps its focus.
-        focusSignal: s.workspaceOpen ? s.focusSignal : s.focusSignal + 1,
+        // to; put focus back in the composer. A modal switch keeps its focus,
+        // and a create-and-open from the worktree picker keeps the popover so
+        // its inline error stays visible.
+        focusSignal:
+          s.workspaceOpen || keepPopoverOnError ? s.focusSignal : s.focusSignal + 1,
       }));
+      return false;
     }
   }
 
@@ -5114,11 +5425,15 @@ export function App() {
       setupReconfigure: false,
       projectMenuAnchor: null,
       sessionMenu: null,
+      worktreeMenuAnchor: null,
+      worktreeCreateError: null,
+      worktreeActionError: null,
     }));
     if (ref.current.phase === 'ready') {
       void refreshSettingsOverview();
       void refreshSettingsSetup();
       void refreshHomeOverview(true);
+      if (tab === 'worktrees') void refreshWorktrees(true);
     }
     // Remote status is independent of the runtime phase (the Server page shows
     // a read-only note when not ready, but the server status is still useful).
@@ -5386,6 +5701,7 @@ export function App() {
       if (cur.workspaceOpen || currentPermission(cur.board.permissions) !== null) return;
       if (
         cur.projectMenuAnchor !== null ||
+        cur.worktreeMenuAnchor !== null ||
         cur.sessionMenu !== null ||
         document.querySelector('.composer-popup, .plus-menu, .composer-agent-menu, .dropdown-menu')
       ) {
@@ -5425,6 +5741,7 @@ export function App() {
         cur.workspaceOpen ||
         cur.modelPickerOpen ||
         cur.projectMenuAnchor !== null ||
+        cur.worktreeMenuAnchor !== null ||
         cur.sessionMenu !== null ||
         cur.setupReconfigure ||
         // Composer popovers/dropdowns own their keys locally; never stop the
@@ -5632,9 +5949,18 @@ export function App() {
         event.preventDefault();
         // Leave no shell popover behind the composer picker.
         update((s) =>
-          s.projectMenuAnchor === null && s.sessionMenu === null
+          s.projectMenuAnchor === null &&
+          s.worktreeMenuAnchor === null &&
+          s.sessionMenu === null
             ? s
-            : { ...s, projectMenuAnchor: null, sessionMenu: null },
+            : {
+                ...s,
+                projectMenuAnchor: null,
+                worktreeMenuAnchor: null,
+                worktreeCreateError: null,
+                worktreeActionError: null,
+                sessionMenu: null,
+              },
         );
         openModelPicker();
         return;
@@ -5673,7 +5999,17 @@ export function App() {
       case 'n': {
         if (busyGuard) return;
         event.preventDefault();
-        update((s) => (s.projectMenuAnchor === null ? s : { ...s, projectMenuAnchor: null }));
+        update((s) =>
+          s.projectMenuAnchor === null && s.worktreeMenuAnchor === null
+            ? s
+            : {
+                ...s,
+                projectMenuAnchor: null,
+                worktreeMenuAnchor: null,
+                worktreeCreateError: null,
+                worktreeActionError: null,
+              },
+        );
         void handleNewSession();
         return;
       }
@@ -5710,6 +6046,9 @@ export function App() {
   const onOpenProjectMenuStable = useCallback((anchor: HTMLElement) => {
     openProjectMenu(anchor);
   }, []);
+  const onOpenWorktreeMenuStable = useCallback((anchor: HTMLElement) => {
+    openWorktreeMenu(anchor);
+  }, []);
   const onOpenSessionMenuStable = useCallback(
     (sessionId: string, anchor: HTMLElement, point?: ContextMenuPoint) => {
       openSessionMenu(sessionId, anchor, point);
@@ -5736,6 +6075,7 @@ export function App() {
   }, []);
   const onSettingsTabStable = useCallback((tab: SettingsTabId) => {
     update((s) => (s.settingsTab === tab ? s : { ...s, settingsTab: tab }));
+    if (tab === 'worktrees') void refreshWorktrees(true);
   }, [update]);
   const onReasoningEffortStable = useCallback((effort: ReasoningEffort | null) => {
     void handleSelectReasoningEffort(effort);
@@ -5906,6 +6246,13 @@ export function App() {
     state.resyncing ||
     updateBusy ||
     board.workspacePath.trim().length === 0;
+  // T37: opening/switching worktrees follows the project-switch lock plus any
+  // in-flight worktree action; creating/removing additionally waits for a
+  // running turn (so Git never races edits the agent is making).
+  const worktreeSwitchLocked =
+    projectSwitchLocked || state.workspaceBusy || state.worktreeBusy !== null;
+  const worktreeMutateLocked = worktreeSwitchLocked || board.busy;
+  const worktreeControl = composerWorktreeControl(state.worktrees, state.worktreesError);
   const canSend =
     state.phase === 'ready' &&
     !board.busy &&
@@ -6163,8 +6510,52 @@ export function App() {
   // dialogs (which make the app frame inert).
   useEffect(() => {
     if (!state.workspaceOpen && permissionId === null) return;
-    update((s) => (s.projectMenuAnchor === null ? s : { ...s, projectMenuAnchor: null }));
+    update((s) =>
+      s.projectMenuAnchor === null && s.worktreeMenuAnchor === null
+        ? s
+        : {
+            ...s,
+            projectMenuAnchor: null,
+            worktreeMenuAnchor: null,
+            worktreeCreateError: null,
+            worktreeActionError: null,
+          },
+    );
   }, [state.workspaceOpen, permissionId, update]);
+
+  // T37: the worktree picker belongs to the new-thread composer; dismiss it
+  // when another view takes over or onboarding starts.
+  useEffect(() => {
+    if (state.worktreeMenuAnchor === null) return;
+    if (
+      state.view === 'workbench' &&
+      state.phase === 'ready' &&
+      !state.setupReconfigure
+    ) {
+      return;
+    }
+    update((s) =>
+      s.worktreeMenuAnchor === null
+        ? s
+        : {
+            ...s,
+            worktreeMenuAnchor: null,
+            worktreeCreateError: null,
+            worktreeActionError: null,
+          },
+    );
+  }, [state.view, state.phase, state.setupReconfigure, state.worktreeMenuAnchor, update]);
+
+  // T37: refresh the worktree inventory whenever the active workspace changes
+  // (bootstrap, project switch, worktree open/create). The request sequence
+  // drops stale responses from the previous repository; `reset` clears stale
+  // form/confirm state from the old workspace.
+  useEffect(() => {
+    if (state.phase !== 'ready' || state.setupReconfigure) return;
+    if (state.board.workspacePath.trim().length === 0) return;
+    void refreshWorktrees(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.phase, state.setupReconfigure, state.board.workspacePath]);
 
   actionsRef.current = {
     loadInitial,
@@ -6582,6 +6973,21 @@ export function App() {
         onDeleteMcpServer={handleDeleteMcpServer}
         onSetMcpServerEnabled={handleSetMcpServerEnabled}
         onApplyOpencodeMcpImport={handleApplyOpencodeMcpImport}
+        worktrees={state.worktrees}
+        worktreesLoading={state.worktreesLoading}
+        worktreesError={state.worktreesError}
+        worktreeBusy={state.worktreeBusy}
+        worktreeCreateError={state.worktreeCreateError}
+        worktreeActionError={state.worktreeActionError}
+        worktreeConfirmPath={state.worktreeConfirmPath}
+        worktreeSwitchLocked={worktreeSwitchLocked}
+        worktreeMutateLocked={worktreeMutateLocked}
+        onRefreshWorktrees={() => void refreshWorktrees(true)}
+        onOpenWorktree={handleSelectWorktree}
+        onCreateWorktree={(name, base) => handleCreateWorktree(name, base, 'settings')}
+        onRequestRemoveWorktree={requestRemoveWorktree}
+        onCancelRemoveWorktree={cancelRemoveWorktree}
+        onConfirmRemoveWorktree={(path) => void confirmRemoveWorktree(path)}
       />
     </div>
   );
@@ -6657,6 +7063,12 @@ export function App() {
           projectMenuOpen={projectMenuOpen}
           projectDisabled={projectSwitchLocked}
           onOpenProjectMenu={onOpenProjectMenuStable}
+          worktreeLabel={worktreeControl.label}
+          worktreeTitle={worktreeControl.title}
+          worktreeActive={worktreeControl.active}
+          worktreeMenuOpen={state.worktreeMenuAnchor !== null}
+          worktreeDisabled={worktreeSwitchLocked}
+          onOpenWorktreeMenu={onOpenWorktreeMenuStable}
           commands={composerCommands}
           files={composerFiles}
           skills={composerSkills}
@@ -7027,9 +7439,30 @@ export function App() {
           locked={projectSwitchLocked}
           onSelect={handleSelectProject}
           onOpenFolder={handleOpenFolderFromMenu}
+          onOpenWorktrees={handleOpenWorktreesFromMenu}
           onClose={closeProjectMenu}
         />
       )}
+
+      {state.worktreeMenuAnchor !== null &&
+        state.phase === 'ready' &&
+        !state.setupReconfigure &&
+        state.view === 'workbench' && (
+          <WorktreeMenu
+            anchor={state.worktreeMenuAnchor}
+            list={state.worktrees}
+            loading={state.worktreesLoading}
+            error={state.worktreesError}
+            busy={state.worktreeBusy}
+            createError={state.worktreeCreateError}
+            switchLocked={worktreeSwitchLocked}
+            createLocked={worktreeMutateLocked}
+            onRefresh={() => void refreshWorktrees(false)}
+            onOpen={handleSelectWorktree}
+            onCreate={(name, base) => handleCreateWorktree(name, base, 'menu')}
+            onClose={closeWorktreeMenu}
+          />
+        )}
 
       {state.workspaceOpen && (
         <WorkspaceModal
@@ -7037,7 +7470,9 @@ export function App() {
           busy={state.workspaceBusy}
           error={state.workspaceError}
           onCancel={closeWorkspaceDialog}
-          onSubmit={submitWorkspace}
+          onSubmit={(path) => {
+            void submitWorkspace(path);
+          }}
           onBrowse={pickWorkspaceDirectory}
         />
       )}
@@ -7140,6 +7575,7 @@ export function App() {
           // and already exclusive with the host through hideContextMenu()).
           if (ref.current.sessionMenu !== null) closeSessionMenu(false);
           if (ref.current.projectMenuAnchor !== null) closeProjectMenu();
+          if (ref.current.worktreeMenuAnchor !== null) closeWorktreeMenu();
         }}
       />
 

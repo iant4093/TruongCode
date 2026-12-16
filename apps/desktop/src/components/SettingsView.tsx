@@ -14,6 +14,7 @@ import {
   Bell,
   Boxes,
   Folder,
+  GitBranch,
   Info,
   Keyboard,
   Palette,
@@ -29,6 +30,7 @@ import type {
   PermissionEffect,
   SettingsOverview,
   SetupInfo,
+  WorktreeList,
 } from '../contract';
 import type { WorkbenchState } from '../lib/workbench';
 import { isUpdateInFlight, versionLabel } from '../lib/update';
@@ -40,6 +42,7 @@ import type { UiPreferences } from '../lib/preferences';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import type { ShellPhase } from './Sidebar';
 import { McpPanel, PermissionsPanel, ShortcutsPanel } from './SettingsPanels';
+import { WorktreesPanel } from './WorktreesPanel';
 import {
   AboutPanel,
   AppearancePanel,
@@ -59,6 +62,7 @@ const SETTINGS_TAB_ICONS = {
   providers: Plug,
   models: Boxes,
   projects: Folder,
+  worktrees: GitBranch,
   about: Info,
   server: RadioTower,
   permissions: ShieldCheck,
@@ -125,6 +129,21 @@ export function SettingsView({
   onRegenerateRemotePin,
   onRemoteTailscaleEnable,
   onRemoteTailscaleDisable,
+  worktrees,
+  worktreesLoading,
+  worktreesError,
+  worktreeBusy,
+  worktreeCreateError,
+  worktreeActionError,
+  worktreeConfirmPath,
+  worktreeSwitchLocked,
+  worktreeMutateLocked,
+  onRefreshWorktrees,
+  onOpenWorktree,
+  onCreateWorktree,
+  onRequestRemoveWorktree,
+  onCancelRemoveWorktree,
+  onConfirmRemoveWorktree,
 }: {
   appVersion: string | null;
   phase: ShellPhase;
@@ -199,6 +218,22 @@ export function SettingsView({
   onRegenerateRemotePin: () => void;
   onRemoteTailscaleEnable: () => void;
   onRemoteTailscaleDisable: () => void;
+  /** T37 worktrees: inventory, load/action state and handlers for the page. */
+  worktrees: WorktreeList | null;
+  worktreesLoading: boolean;
+  worktreesError: string | null;
+  worktreeBusy: string | null;
+  worktreeCreateError: string | null;
+  worktreeActionError: string | null;
+  worktreeConfirmPath: string | null;
+  worktreeSwitchLocked: boolean;
+  worktreeMutateLocked: boolean;
+  onRefreshWorktrees: () => void;
+  onOpenWorktree: (path: string) => void;
+  onCreateWorktree: (name: string, base: string) => Promise<boolean>;
+  onRequestRemoveWorktree: (path: string) => void;
+  onCancelRemoveWorktree: () => void;
+  onConfirmRemoveWorktree: (path: string) => void;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -392,6 +427,26 @@ export function SettingsView({
               onRequestInstall={onRequestInstall}
               onCancelInstall={onCancelInstall}
               onConfirmInstall={onConfirmInstall}
+            />
+          )}
+
+          {activeTab === 'worktrees' && (
+            <WorktreesPanel
+              worktrees={worktrees}
+              loading={worktreesLoading}
+              error={worktreesError}
+              busy={worktreeBusy}
+              createError={worktreeCreateError}
+              actionError={worktreeActionError}
+              confirmPath={worktreeConfirmPath}
+              switchLocked={worktreeSwitchLocked}
+              mutateLocked={worktreeMutateLocked}
+              onRefresh={onRefreshWorktrees}
+              onOpen={onOpenWorktree}
+              onCreate={onCreateWorktree}
+              onRequestRemove={onRequestRemoveWorktree}
+              onCancelRemove={onCancelRemoveWorktree}
+              onConfirmRemove={onConfirmRemoveWorktree}
             />
           )}
 

@@ -11154,3 +11154,367 @@ async fn read_clipboard_text_ipc_returns_text_or_clean_error() {
     assert_eq!(with_extra, json!("still works"));
     crate::clipboard::set_test_clipboard(None);
 }
+
+// ---------------------------------------------------------------------------
+// T37: Git worktrees — real temp repos through AppRuntime and the Tauri IPC
+// ---------------------------------------------------------------------------
+
+/// Initialize a real Git repository at `workspace` (committing the fixture's
+/// project config), using a local identity and no ambient repo env.
+fn init_git_workspace(workspace: &Path) -> String {
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(workspace)
+            .args(args)
+            .env("LC_ALL", "C")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .expect("spawn git in desktop test");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    run(&["init", "-q", "-b", "main"]);
+    run(&["add", "-A"]);
+    run(&[
+        "-c",
+        "user.name=TC Test",
+        "-c",
+        "user.email=tc@example.test",
+        "commit",
+        "-qm",
+        "init",
+    ]);
+    run(&["rev-parse", "--abbrev-ref", "HEAD"])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktrees_runtime_lists_creates_opens_and_removes_real_git_worktrees() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
+
+    // A plain folder is the clean non-git empty state, never a broken list.
+    let non_git = runtime
+        .list_worktrees()
+        .await
+        .expect_err("non-git workspace");
+    assert_eq!(non_git, "Not a git repository.");
+    assert_eq!(
+        runtime
+            .create_worktree("whatever", None)
+            .await
+            .expect_err("non-git create"),
+        "Not a git repository."
+    );
+    assert_eq!(
+        runtime
+            .remove_worktree("/tmp/not-a-worktree")
+            .await
+            .expect_err("non-git remove"),
+        "Not a git repository."
+    );
+
+    assert_eq!(init_git_workspace(&fixture.workspace), "main");
+    let listed = runtime.list_worktrees().await.expect("list worktrees");
+    assert_eq!(listed.repo_name, "workspace");
+    assert_eq!(listed.worktrees.len(), 1);
+    assert!(listed.worktrees[0].is_main);
+    assert!(listed.worktrees[0].is_current);
+    assert_eq!(listed.worktrees[0].branch.as_deref(), Some("main"));
+    assert_eq!(listed.branches, vec!["main".to_owned()]);
+    let canonical_data_dir = std::fs::canonicalize(&fixture.paths.data_dir)
+        .unwrap_or_else(|_| fixture.paths.data_dir.clone());
+    assert!(listed
+        .worktrees_dir
+        .starts_with(&opencode_core::normalize_path(&canonical_data_dir)));
+
+    // Create from main; the checkout is outside the repo and at the committed HEAD.
+    let created = runtime
+        .create_worktree("feature-one", Some("main"))
+        .await
+        .expect("create worktree");
+    assert_eq!(created.name, "feature-one");
+    assert_eq!(created.branch.as_deref(), Some("truongcode/feature-one"));
+    assert!(!created.is_main);
+    assert!(!created.is_current);
+    let created_path = PathBuf::from(&created.path);
+    assert!(created_path.join("opencode.toml").exists());
+    assert!(created_path.starts_with(&listed.worktrees_dir));
+    assert!(!created_path.starts_with(&fixture.workspace));
+
+    let duplicate = runtime
+        .create_worktree("feature-one", None)
+        .await
+        .expect_err("duplicate worktree");
+    assert!(duplicate.contains("already exists"), "{duplicate}");
+    let bad_name = runtime
+        .create_worktree("bad name; rm -rf", None)
+        .await
+        .expect_err("invalid name");
+    assert!(bad_name.starts_with("Use letters, numbers"), "{bad_name}");
+    let bad_base = runtime
+        .create_worktree("bad-base", Some("nope"))
+        .await
+        .expect_err("invalid base");
+    assert!(bad_base.contains("does not exist"), "{bad_base}");
+
+    // Open the new worktree via the same open_workspace command the UI uses.
+    let opened = runtime
+        .open_workspace(&created.path)
+        .await
+        .expect("open created worktree");
+    assert_eq!(opened.workspace_path, created.path);
+    let in_linked = runtime.list_worktrees().await.expect("list in linked");
+    assert_eq!(in_linked.worktrees.len(), 2);
+    assert_eq!(in_linked.repo_root, in_linked.worktrees[0].path);
+    assert_ne!(in_linked.repo_root, created.path);
+    let current = in_linked
+        .worktrees
+        .iter()
+        .find(|row| row.is_current)
+        .expect("current row");
+    assert_eq!(current.path, created.path);
+    assert!(!current.is_main);
+
+    // Active + main checkouts refuse removal; dirty work is never deleted.
+    let active_refusal = runtime
+        .remove_worktree(&created.path)
+        .await
+        .expect_err("active worktree");
+    assert!(
+        active_refusal.contains("active worktree"),
+        "{active_refusal}"
+    );
+    let main_path = in_linked.worktrees[0].path.clone();
+    let main_refusal = runtime
+        .remove_worktree(&main_path)
+        .await
+        .expect_err("main checkout");
+    assert!(main_refusal.contains("main checkout"), "{main_refusal}");
+
+    runtime
+        .open_workspace(&main_path)
+        .await
+        .expect("open main again");
+    std::fs::write(created_path.join("scratch.txt"), "uncommitted\n")
+        .expect("write untracked scratch");
+    let dirty_refusal = runtime
+        .remove_worktree(&created.path)
+        .await
+        .expect_err("dirty worktree");
+    assert!(
+        dirty_refusal.starts_with("Worktree has uncommitted changes."),
+        "{dirty_refusal}"
+    );
+    assert!(created_path.join("scratch.txt").exists());
+    std::fs::remove_file(created_path.join("scratch.txt")).expect("clean scratch");
+
+    let after = runtime
+        .remove_worktree(&created.path)
+        .await
+        .expect("remove clean worktree");
+    assert_eq!(after.worktrees.len(), 1);
+    assert!(after.worktrees[0].is_main);
+    assert!(after.worktrees[0].is_current);
+    assert!(!created_path.exists());
+    assert!(
+        after
+            .branches
+            .contains(&"truongcode/feature-one".to_owned()),
+        "removal keeps the branch: {:?}",
+        after.branches
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktrees_ipc_commands_round_trip_and_return_clean_errors() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // Non-git workspace → exact clean error string across IPC.
+    let non_git = invoke_ipc(&webview, "list_worktrees", json!({}))
+        .expect_err("non-git worktrees are a clean error");
+    assert_eq!(non_git, json!("Not a git repository."));
+
+    init_git_workspace(&fixture.workspace);
+    let listed = invoke_ipc(&webview, "list_worktrees", json!({})).expect("list_worktrees IPC ok");
+    assert_eq!(listed["repo_name"], "workspace");
+    assert_eq!(listed["worktrees"].as_array().map(Vec::len), Some(1));
+    assert_eq!(listed["worktrees"][0]["name"], "workspace");
+    assert_eq!(listed["worktrees"][0]["branch"], "main");
+    assert_eq!(listed["worktrees"][0]["is_main"], true);
+    assert_eq!(listed["worktrees"][0]["is_current"], true);
+    assert_eq!(listed["worktrees"][0]["detached"], false);
+    assert_eq!(listed["worktrees"][0]["locked"], false);
+    assert_eq!(listed["worktrees"][0]["prunable"], false);
+    assert_eq!(listed["branches"], json!(["main"]));
+    assert!(listed["worktrees_dir"]
+        .as_str()
+        .is_some_and(|dir| dir.starts_with('/')));
+    assert!(
+        listed["worktrees"][0].get("workspace_path").is_none(),
+        "worktree DTO must not leak internal session fields"
+    );
+
+    // `create_worktree` takes `{ name, base }`; explicit base + omitted base.
+    let created = invoke_ipc(
+        &webview,
+        "create_worktree",
+        json!({"name": "ipc-worktree", "base": "main"}),
+    )
+    .expect("create_worktree IPC ok");
+    assert_eq!(created["name"], "ipc-worktree");
+    assert_eq!(created["branch"], "truongcode/ipc-worktree");
+    assert_eq!(created["is_current"], false);
+    assert_eq!(created["is_main"], false);
+    assert!(created["head"]
+        .as_str()
+        .is_some_and(|head| head.len() == 40));
+    let created_path = created["path"]
+        .as_str()
+        .expect("created worktree path")
+        .to_owned();
+
+    let head_made = invoke_ipc(&webview, "create_worktree", json!({"name": "ipc-head"}))
+        .expect("create_worktree default base IPC ok");
+    assert_eq!(head_made["branch"], "truongcode/ipc-head");
+    let head_path = head_made["path"].as_str().expect("head path").to_owned();
+
+    // Invalid name/base cross as exact clean validation copy; nothing is created.
+    let bad_name = invoke_ipc(&webview, "create_worktree", json!({"name": "Bad Name"}))
+        .expect_err("invalid worktree name");
+    assert_eq!(
+        bad_name,
+        json!(
+            "Use letters, numbers, '.', '_' or '-' for the worktree name, starting with a letter or number."
+        )
+    );
+    let bad_base = invoke_ipc(
+        &webview,
+        "create_worktree",
+        json!({"name": "bad-base", "base": "nope"}),
+    )
+    .expect_err("invalid base branch");
+    assert_eq!(
+        bad_base,
+        json!("Base branch `nope` does not exist in this repository.")
+    );
+
+    // Open the created worktree; the next list marks it current (main is not).
+    let opened = invoke_ipc(&webview, "open_workspace", json!({"path": created_path}))
+        .expect("open_workspace IPC ok");
+    assert_eq!(opened["workspace_path"], created_path.as_str());
+    let listed = invoke_ipc(&webview, "list_worktrees", json!({})).expect("list current IPC ok");
+    let rows = listed["worktrees"].as_array().expect("worktree rows");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        rows.iter().filter(|row| row["is_current"] == true).count(),
+        1
+    );
+    assert_eq!(
+        rows.iter()
+            .find(|row| row["is_current"] == true)
+            .map(|row| row["path"].clone()),
+        Some(json!(created_path))
+    );
+    let main_row = rows
+        .iter()
+        .find(|row| row["is_main"] == true)
+        .expect("main row");
+    assert_eq!(main_row["is_current"], false);
+
+    let active_refusal = invoke_ipc(&webview, "remove_worktree", json!({"path": created_path}))
+        .expect_err("active worktree cannot be removed");
+    assert!(active_refusal
+        .as_str()
+        .unwrap_or_default()
+        .contains("active worktree"));
+
+    // Return to the main checkout; arbitrary paths are never removable.
+    let main_raw = fixture.workspace.to_string_lossy().to_string();
+    invoke_ipc(&webview, "open_workspace", json!({"path": main_raw})).expect("open main IPC ok");
+    let outside = fixture
+        .workspace
+        .parent()
+        .expect("workspace parent")
+        .join("outside-worktree");
+    std::fs::create_dir_all(&outside).expect("create outside dir");
+    let outside_err = invoke_ipc(
+        &webview,
+        "remove_worktree",
+        json!({"path": outside.to_string_lossy()}),
+    )
+    .expect_err("arbitrary directory is not a worktree");
+    assert!(outside_err
+        .as_str()
+        .unwrap_or_default()
+        .contains("not a worktree of the active repository"));
+    assert!(outside.is_dir(), "arbitrary folder must stay untouched");
+    let main_path = main_row["path"].as_str().expect("main path").to_owned();
+    let main_refusal = invoke_ipc(&webview, "remove_worktree", json!({"path": main_path}))
+        .expect_err("main checkout cannot be removed");
+    assert!(main_refusal
+        .as_str()
+        .unwrap_or_default()
+        .contains("main checkout"));
+
+    // Removing a listed worktree returns the refreshed snake_case inventory.
+    let refreshed = invoke_ipc(&webview, "remove_worktree", json!({"path": created_path}))
+        .expect("remove_worktree IPC ok");
+    let rows = refreshed["worktrees"]
+        .as_array()
+        .expect("rows after remove");
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["path"] != created_path.as_str()));
+    assert!(!Path::new(&created_path).exists());
+    assert_eq!(refreshed["worktrees"][0]["is_main"], true);
+    assert_eq!(refreshed["worktrees"][0]["is_current"], true);
+
+    let head_removed = invoke_ipc(&webview, "remove_worktree", json!({"path": head_path}))
+        .expect("remove second worktree IPC ok");
+    assert_eq!(head_removed["worktrees"].as_array().map(Vec::len), Some(1));
+    let gone = invoke_ipc(&webview, "remove_worktree", json!({"path": created_path}))
+        .expect_err("already removed worktree");
+    assert!(gone
+        .as_str()
+        .unwrap_or_default()
+        .contains("not a worktree of the active repository"));
+
+    // A missing `path` (e.g. the wrong snake_case key) is rejected by Tauri's
+    // argument parser before the command runs.
+    let missing_arg = invoke_ipc(
+        &webview,
+        "remove_worktree",
+        json!({"worktree_path": created_path}),
+    )
+    .expect_err("missing required path argument");
+    assert!(
+        missing_arg.is_string() || missing_arg.is_object(),
+        "unexpected IPC error payload: {missing_arg}"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

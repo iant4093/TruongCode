@@ -13009,3 +13009,555 @@ html[data-resolved-scheme='light'] .review-mark-deleted {
   color: #9a3d35;
   background: #f9e8e4;
 }
+
+/* ======================================================================== */
+/* T37 — Git worktrees: composer location control, picker, Settings page    */
+/* ======================================================================== */
+
+/* ---- Composer location control (new-thread project row) ---- */
+.composer-worktree-switcher {
+  flex: none;
+  width: auto;
+  min-height: 24px;
+  padding: 2px 5px;
+  gap: 5px;
+  border-radius: 5px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.composer-worktree-switcher .project-switcher-name {
+  flex: 0 1 auto;
+  max-width: 132px;
+}
+
+.composer-worktree-switcher > svg {
+  color: var(--text-muted);
+}
+
+.composer-worktree-switcher.is-worktree-active {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.composer-worktree-switcher.is-worktree-active > svg:first-child {
+  color: var(--text-secondary);
+}
+
+html[data-resolved-scheme='light'] .composer-worktree-switcher {
+  color: #55524b;
+}
+
+html[data-resolved-scheme='light'] .composer-worktree-switcher.is-worktree-active {
+  background: rgba(0, 0, 0, 0.055);
+  color: #1a1916;
+}
+
+/* ---- New-thread worktree picker popover (surface reuses .project-menu) ---- */
+.worktree-menu {
+  gap: 0;
+  padding: 7px;
+  overflow-y: auto;
+}
+
+.worktree-menu-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px 5px 6px;
+  min-width: 0;
+}
+
+.worktree-menu-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.worktree-menu-label {
+  padding: 3px 2px 0;
+}
+
+.worktree-menu-repo {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 0 2px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.worktree-menu-repo > svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.worktree-menu-repo-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.worktree-menu-count {
+  flex: none;
+  font-size: 11px;
+}
+
+.worktree-menu-refresh {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  color: var(--text-muted);
+}
+
+.worktree-menu-state {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.worktree-menu-state p {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.worktree-menu-state-title {
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.worktree-menu-empty > svg {
+  flex: none;
+  margin-top: 1px;
+  color: var(--text-muted);
+}
+
+.worktree-menu-error {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+
+.worktree-menu-retry {
+  flex: none;
+  min-height: 26px;
+  padding: 3px 8px;
+  font-size: 11.5px;
+}
+
+.worktree-menu-section-label {
+  padding: 4px 8px 3px;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  line-height: 1.4;
+  text-transform: uppercase;
+}
+
+.worktree-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 196px;
+  overflow-y: auto;
+  padding-right: 1px;
+}
+
+.worktree-menu-item {
+  align-items: flex-start;
+  padding: 6px 7px;
+}
+
+.worktree-menu-item .project-menu-item-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+}
+
+.worktree-menu-item .project-menu-item-copy {
+  gap: 1px;
+}
+
+.worktree-menu-item .project-menu-name-row {
+  gap: 5px;
+}
+
+.worktree-menu-item .project-menu-item-aside {
+  font-size: 10.5px;
+}
+
+.worktree-menu-branch {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  line-height: 1.35;
+}
+
+.worktree-menu-item .project-menu-path {
+  font-size: 10.5px;
+  line-height: 1.35;
+}
+
+.worktree-menu-badge {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-secondary);
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 1.65;
+}
+
+.worktree-menu-item.is-prunable .worktree-menu-branch {
+  color: var(--text-muted);
+}
+
+.worktree-menu-item.is-current:disabled {
+  opacity: 1;
+}
+
+.worktree-menu-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 1px 4px 2px;
+}
+
+.worktree-menu-form .worktree-menu-label {
+  padding: 2px 4px 0;
+}
+
+.worktree-menu-fields {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.worktree-menu-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.worktree-menu-field-name {
+  flex: 1 1 auto;
+}
+
+.worktree-menu-field-base {
+  flex: 0 0 132px;
+}
+
+.worktree-menu-field .text-input {
+  min-height: 29px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.worktree-menu-error {
+  margin: 0;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.worktree-menu-hint {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.worktree-menu-busy-note {
+  margin: 0;
+  color: var(--warn-text);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.worktree-menu-create {
+  justify-content: center;
+  min-height: 30px;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+/* ---- Settings → Worktrees ---- */
+.settings-worktrees-repo {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+  margin: 2px 0 10px;
+  font-size: 12px;
+}
+
+.settings-worktrees-repo-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-secondary);
+}
+
+.settings-worktrees-repo-name {
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.settings-worktrees-repo-count {
+  font-size: 11.5px;
+}
+
+.settings-worktrees-repo-path {
+  flex: 1 1 180px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.settings-worktrees-refreshing {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+}
+
+.settings-worktrees-card {
+  overflow: hidden;
+}
+
+.settings-worktree-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.settings-worktree-row {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.settings-worktree-row:last-child {
+  border-bottom: 0;
+}
+
+.settings-worktree-row.is-current {
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.settings-worktree-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text-secondary);
+}
+
+.settings-worktree-row.is-current .settings-worktree-icon {
+  color: var(--text-primary);
+}
+
+.settings-worktree-copy {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.settings-worktree-name-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-worktree-name {
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.settings-worktree-name-line > svg {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.settings-worktree-branch {
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.settings-worktree-path {
+  margin-top: 1px;
+  overflow-wrap: anywhere;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.settings-worktree-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.settings-worktree-action {
+  min-height: 26px;
+  padding: 3px 7px;
+  gap: 4px;
+  font-size: 11.5px;
+}
+
+.settings-worktree-create {
+  margin-top: 12px;
+}
+
+.settings-worktree-create-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.settings-worktree-create-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.settings-worktree-form-grid {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.settings-worktree-field {
+  flex: 1 1 170px;
+  margin-bottom: 0;
+}
+
+.settings-worktree-field:last-child {
+  flex: 0 1 210px;
+}
+
+.settings-worktree-field .text-input {
+  min-height: 31px;
+  padding: 5px 9px;
+  font-size: 12.5px;
+}
+
+.settings-worktree-form-error {
+  margin: 8px 0 0;
+  padding: 7px 10px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.settings-worktree-create-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  margin-top: 10px;
+}
+
+.settings-worktree-hint {
+  flex: 1 1 240px;
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.settings-worktree-create-button {
+  flex: none;
+}
+
+.settings-worktree-note {
+  margin: 12px 2px 0;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.settings-worktrees-empty .card-body {
+  gap: 6px;
+}
+
+.worktree-delete-dialog code {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 1000px) {
+  .settings-worktree-field,
+  .settings-worktree-field:last-child {
+    flex: 1 1 140px;
+  }
+}
+
+html[data-resolved-scheme='light'] .settings-worktree-row.is-current {
+  background: #f7f5f0;
+}
+
+html[data-resolved-scheme='light'] .settings-worktree-icon,
+html[data-resolved-scheme='light'] .settings-worktrees-repo-icon {
+  background: #f0ede7;
+  border-color: #d3cec4;
+  color: #55524b;
+}
+
+html[data-resolved-scheme='light'] .worktree-menu-badge {
+  background: rgba(0, 0, 0, 0.06);
+  color: #55524b;
+}
+
+html[data-resolved-scheme='light'] .settings-worktree-branch,
+html[data-resolved-scheme='light'] .worktree-menu-branch {
+  color: #55524b;
+}
