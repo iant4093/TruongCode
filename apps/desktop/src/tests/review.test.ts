@@ -5,6 +5,8 @@ import type { ReviewFile, ReviewTotals, SessionReview } from '../contract';
 import {
   REVIEW_GROUP_LABELS,
   REVIEW_GROUP_ORDER,
+  REVIEW_SOURCE_LABELS,
+  REVIEW_SOURCES,
   REVIEW_STATUS_LETTERS,
   describeReviewError,
   edgeReviewPath,
@@ -13,9 +15,16 @@ import {
   groupReviewFiles,
   hasReviewChanges,
   isReviewShortcut,
+  normalizeReviewSource,
   nextReviewPath,
+  reviewBaseLabel,
+  reviewBaseOptions,
+  reviewEmptyMessage,
+  reviewSourceAvailability,
+  reviewSourceOf,
   reviewStatusLabel,
   reviewSummary,
+  selectedReviewBase,
 } from '../lib/review';
 
 function file(overrides: Partial<ReviewFile> & { path: string }): ReviewFile {
@@ -61,7 +70,23 @@ describe('review grouping and labels', () => {
     const onlyDeleted = groupReviewFiles([file({ path: 'gone.txt', status: 'deleted' })]);
     expect(onlyDeleted.map((group) => group.label)).toEqual(['Deleted']);
     expect(groupReviewFiles([])).toEqual([]);
-    expect(REVIEW_GROUP_ORDER).toEqual(['modified', 'added', 'deleted']);
+    expect(REVIEW_GROUP_ORDER).toEqual(['modified', 'added', 'deleted', 'renamed']);
+
+    // T68: Git renames render in their own group, last, with an R mark.
+    const renamed = [
+      ...FILES,
+      file({ path: 'src/moved.ts', status: 'renamed', old_path: 'src/old-name.ts' }),
+    ];
+    const renamedGroups = groupReviewFiles(renamed);
+    expect(renamedGroups.map((group) => group.status)).toEqual([
+      'modified',
+      'added',
+      'deleted',
+      'renamed',
+    ]);
+    expect(renamedGroups[3]?.label).toBe('Renamed');
+    expect(renamedGroups[3]?.files.map((entry) => entry.old_path)).toEqual(['src/old-name.ts']);
+    expect(renameLast(renamed).at(-1)).toBe('src/moved.ts');
   });
 
   it('flattens files in rendered group order, not backend order', () => {
@@ -75,12 +100,18 @@ describe('review grouping and labels', () => {
     expect(firstReviewPath([])).toBeNull();
   });
 
-  it('uses short M/A/D status marks and lowercase wire statuses', () => {
-    expect(REVIEW_STATUS_LETTERS).toEqual({ modified: 'M', added: 'A', deleted: 'D' });
-    expect(REVIEW_GROUP_LABELS).toEqual({ modified: 'Modified', added: 'Added', deleted: 'Deleted' });
+  it('uses short M/A/D/R status marks and lowercase wire statuses', () => {
+    expect(REVIEW_STATUS_LETTERS).toEqual({ modified: 'M', added: 'A', deleted: 'D', renamed: 'R' });
+    expect(REVIEW_GROUP_LABELS).toEqual({
+      modified: 'Modified',
+      added: 'Added',
+      deleted: 'Deleted',
+      renamed: 'Renamed',
+    });
     expect(reviewStatusLabel('modified')).toBe('Modified');
     expect(reviewStatusLabel('added')).toBe('Added');
     expect(reviewStatusLabel('deleted')).toBe('Deleted');
+    expect(reviewStatusLabel('renamed')).toBe('Renamed');
   });
 
   it('formats the header summary as `N files · +X −Y` (singular for one file)', () => {
@@ -167,5 +198,100 @@ describe('review error copy', () => {
     expect(describeReviewError('')).toBe('Could not load changes.');
     expect(describeReviewError(null)).toBe('Could not load changes.');
     expect(describeReviewError({})).toBe('Could not load changes.');
+  });
+});
+
+/** Flatten files so a test can assert the rename group renders last. */
+function renameLast(files: readonly ReviewFile[]): string[] {
+  return flattenReviewFiles(files).map((entry) => entry.path);
+}
+
+describe('review sources (T68)', () => {
+  it('exposes Session / Uncommitted / Branch in a fixed order with labels', () => {
+    expect(REVIEW_SOURCES).toEqual(['session', 'uncommitted', 'branch']);
+    expect(REVIEW_SOURCE_LABELS).toEqual({
+      session: 'Session',
+      uncommitted: 'Uncommitted',
+      branch: 'Branch',
+    });
+  });
+
+  it('defaults to the session source for pre-T68 payloads and normalizes unknown values', () => {
+    expect(reviewSourceOf(null)).toBe('session');
+    expect(reviewSourceOf(review())).toBe('session');
+    expect(reviewSourceOf(review({ source: 'uncommitted' }))).toBe('uncommitted');
+    expect(reviewSourceOf(review({ source: 'branch' }))).toBe('branch');
+    expect(normalizeReviewSource('branch')).toBe('branch');
+    expect(normalizeReviewSource('uncommitted')).toBe('uncommitted');
+    expect(normalizeReviewSource('session')).toBe('session');
+    expect(normalizeReviewSource('everything')).toBe('session');
+    expect(normalizeReviewSource(null)).toBe('session');
+  });
+
+  it('formats branch base labels and per-source empty states', () => {
+    expect(reviewBaseLabel('main')).toBe('vs main');
+    expect(reviewBaseLabel(' origin/main ')).toBe('vs origin/main');
+    expect(reviewBaseLabel(null)).toBe('');
+    expect(reviewBaseLabel('   ')).toBe('');
+    expect(reviewEmptyMessage('session')).toBe('No session changes yet.');
+    expect(reviewEmptyMessage('uncommitted')).toBe('Working tree is clean.');
+    expect(reviewEmptyMessage('branch', 'main')).toBe('No changes against main.');
+    expect(reviewEmptyMessage('branch', 'origin/main')).toBe('No changes against origin/main.');
+    expect(reviewEmptyMessage('branch', null)).toBe('No changes against the base branch.');
+    expect(reviewEmptyMessage('branch', '')).toBe('No changes against the base branch.');
+  });
+
+  it('derives Git source availability from additive metadata', () => {
+    // Pre-T68 payload / mock: unknown, so everything stays selectable.
+    expect(reviewSourceAvailability(review())).toEqual({
+      uncommitted: true,
+      branch: true,
+      bases: [],
+      note: null,
+    });
+    // Non-Git workspace: both Git sources disabled with a clean note.
+    expect(reviewSourceAvailability(review({ is_git: false, bases: [] }))).toEqual({
+      uncommitted: false,
+      branch: false,
+      bases: [],
+      note: 'Not a git repository.',
+    });
+    // Git repo with bases: all selectable, no note.
+    expect(reviewSourceAvailability(review({ is_git: true, bases: ['main', 'release'] }))).toEqual({
+      uncommitted: true,
+      branch: true,
+      bases: ['main', 'release'],
+      note: null,
+    });
+    // Git repo with no candidate base (e.g. unborn): only Branch is disabled.
+    expect(reviewSourceAvailability(review({ is_git: true, bases: [] }))).toEqual({
+      uncommitted: true,
+      branch: false,
+      bases: [],
+      note: 'No base branch available.',
+    });
+  });
+
+  it('builds base options and picks the explicit, resolved or auto base', () => {
+    const branchReview = review({
+      source: 'branch',
+      base: 'release',
+      bases: ['main', 'release', 'origin/main'],
+    });
+    expect(reviewBaseOptions(branchReview, null)).toEqual(['release', 'main', 'origin/main']);
+    expect(reviewBaseOptions(branchReview, 'origin/main')).toEqual([
+      'release',
+      'origin/main',
+      'main',
+    ]);
+    expect(reviewBaseOptions(null, 'main')).toEqual(['main']);
+    expect(reviewBaseOptions(review({ base: null, bases: ['main'] }), null)).toEqual(['main']);
+
+    // Explicit choice wins; else the host-resolved base; else the auto base.
+    expect(selectedReviewBase(branchReview, 'origin/main')).toBe('origin/main');
+    expect(selectedReviewBase(branchReview, null)).toBe('release');
+    expect(selectedReviewBase(review({ base: null, bases: ['main', 'dev'] }), null)).toBe('main');
+    expect(selectedReviewBase(null, null)).toBe('');
+    expect(selectedReviewBase(review({ bases: [] }), '  ')).toBe('');
   });
 });

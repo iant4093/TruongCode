@@ -1,11 +1,18 @@
-// T30 — session-wide Review pane.
+// T30 — session-wide Review pane (T68 adds Session / Uncommitted / Branch sources).
 //
 // A read-only right-hand drawer inside the workbench: the active session's
 // changed files (earliest snapshot baseline → current workspace, scoped to the
 // union of that session's recorded snapshot paths) grouped as Modified / Added
 // / Deleted, with the selected file's bounded unified diff below. Every
 // rendering rule (grouping, summary, selection, shortcut) lives in
-// `lib/review.ts`; fetching is one read-only `review_session` invoke.
+// `lib/review.ts`; fetching is one read-only `review_changes` invoke.
+//
+// T68: the source selector switches between `Session` (default snapshot
+// review), `Uncommitted` (Git working tree vs HEAD) and `Branch` (working tree
+// vs the merge base of a base ref and HEAD, with a compact base picker). Source
+// and base are remembered only while the drawer stays open and reset on close,
+// reopen or a session switch. Non-Git workspaces disable the Git sources with a
+// short note; a Git repo with no base disables Branch.
 //
 // T49: a passage selected inside the diff pane can be quoted into the composer
 // — via the shared floating Quote button (`QuoteSelectionPopover`) or the
@@ -18,6 +25,7 @@ import {
   FileMinus,
   FilePen,
   FilePlus,
+  GitBranch,
   Maximize2,
   Minimize2,
   Quote as QuoteIcon,
@@ -25,8 +33,9 @@ import {
   X,
 } from 'lucide-react';
 import {
-  reviewSession,
+  reviewChanges,
   type ReviewFileStatus,
+  type ReviewSource,
   type SessionReview,
 } from '../contract';
 import {
@@ -35,7 +44,14 @@ import {
   flattenReviewFiles,
   groupReviewFiles,
   nextReviewPath,
+  REVIEW_SOURCE_LABELS,
+  REVIEW_SOURCE_TITLES,
+  REVIEW_SOURCES,
+  reviewBaseOptions,
+  reviewEmptyMessage,
+  reviewSourceAvailability,
   reviewSummary,
+  selectedReviewBase,
 } from '../lib/review';
 import { QUOTE_COPY, type QuoteDraft } from '../lib/messageQuotes';
 import {
@@ -67,12 +83,14 @@ const STATUS_MARK: Record<ReviewFileStatus, string> = {
   modified: 'M',
   added: 'A',
   deleted: 'D',
+  renamed: 'R',
 };
 
 const GROUP_ICONS: Record<ReviewFileStatus, typeof FilePen> = {
   modified: FilePen,
   added: FilePlus,
   deleted: FileMinus,
+  renamed: FilePen,
 };
 
 export function ReviewPanel({
@@ -87,6 +105,10 @@ export function ReviewPanel({
   const [review, setReview] = useState<SessionReview | null>(null);
   const [error, setError] = useState('');
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  // T68: source + explicit base are per-open-drawer state; reset on close,
+  // reopen and session change (default: Session / automatic base).
+  const [source, setSource] = useState<ReviewSource>('session');
+  const [base, setBase] = useState<string | null>(null);
   // T61: the drawer can temporarily take the full workspace width so long
   // paths and wide diffs are readable; closing or switching sessions resets it.
   const [expanded, setExpanded] = useState(false);
@@ -97,23 +119,50 @@ export function ReviewPanel({
   const listRef = useRef<HTMLDivElement | null>(null);
   const diffRef = useRef<HTMLDivElement | null>(null);
 
-  // Fetch whenever the drawer opens, the session changes, or the shell asks
-  // for a refresh. Stale responses (quick session switches, repeated refresh)
-  // are dropped by the request sequence.
+  // A different session starts from its own first changed file and the default
+  // Session source.
+  useEffect(() => {
+    setSelectedPath(null);
+    setExpanded(false);
+    setSource('session');
+    setBase(null);
+  }, [sessionId]);
+
+  // Reopening the drawer starts fresh; closing drops the old selection, source
+  // and base choice.
+  useEffect(() => {
+    if (!open) {
+      setSelectedPath(null);
+      setExpanded(false);
+      setSource('session');
+      setBase(null);
+    }
+  }, [open]);
+
+  // Switching source or base starts at the new source's first file.
+  useEffect(() => {
+    setSelectedPath(null);
+  }, [source, base]);
+
+  // Fetch whenever the drawer opens, the session changes, the source/base
+  // changes, or the shell asks for a refresh. Stale responses (quick session
+  // switches, repeated refreshes, rapid source switches) are dropped by the
+  // request sequence.
   useEffect(() => {
     if (!open) return;
     const sequence = requestRef.current + 1;
     requestRef.current = sequence;
-    if (sessionId === null) {
+    if (source === 'session' && sessionId === null) {
       setReview(null);
       setError('');
       setPhase('ready');
+      setSelectedPath(null);
       return;
     }
     let cancelled = false;
     setPhase('loading');
     setError('');
-    reviewSession(sessionId)
+    reviewChanges(source, source === 'branch' ? base : null, sessionId)
       .then((next) => {
         if (cancelled || requestRef.current !== sequence) return;
         setReview(next);
@@ -133,21 +182,7 @@ export function ReviewPanel({
     return () => {
       cancelled = true;
     };
-  }, [open, sessionId, refreshKey, reloadKey]);
-
-  // A different session starts from its own first changed file.
-  useEffect(() => {
-    setSelectedPath(null);
-    setExpanded(false);
-  }, [sessionId]);
-
-  // Reopening the drawer starts fresh; closing drops the old selection.
-  useEffect(() => {
-    if (!open) {
-      setSelectedPath(null);
-      setExpanded(false);
-    }
-  }, [open]);
+  }, [open, sessionId, source, base, refreshKey, reloadKey]);
 
   // T49: track a live selection inside the diff body so the header Quote
   // action enables only when there is something honest to quote. The shared
@@ -233,7 +268,10 @@ export function ReviewPanel({
     const target = event.target instanceof HTMLElement ? event.target : null;
     if (
       target &&
-      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable)
     ) {
       return;
     }
@@ -280,6 +318,23 @@ export function ReviewPanel({
 
   const summaryVisible = phase === 'ready' && review !== null && review.files.length > 0;
   const loading = phase === 'loading';
+  // T68 source metadata comes from the latest response; an old response (or a
+  // pre-T68 mock without `is_git`) leaves every source selectable.
+  const availability = reviewSourceAvailability(review);
+  const baseOptions = reviewBaseOptions(review, base);
+  const baseValue = selectedReviewBase(review, base);
+  const emptyMessage = reviewEmptyMessage(source, review?.base ?? baseValue);
+  const sourceDisabled = (option: ReviewSource): boolean => {
+    if (option === 'uncommitted') return !availability.uncommitted;
+    if (option === 'branch') return !availability.branch;
+    return false;
+  };
+  const sourceTitle = (option: ReviewSource): string => {
+    if (sourceDisabled(option)) {
+      return option === 'branch' ? 'No base branch available.' : 'Not a git repository.';
+    }
+    return REVIEW_SOURCE_TITLES[option];
+  };
 
   return (
     <div
@@ -365,6 +420,68 @@ export function ReviewPanel({
           </div>
         </header>
 
+        <div className="review-sources" data-review-sources data-review-source-current={source}>
+          <div className="review-source-tabs" role="group" aria-label="Review source">
+            {REVIEW_SOURCES.map((option) => {
+              const disabled = sourceDisabled(option);
+              const active = source === option;
+              return (
+                <button
+                  key={option}
+                  type="button"
+                  className={`review-source-tab${active ? ' is-active' : ''}`}
+                  aria-pressed={active}
+                  disabled={disabled}
+                  title={sourceTitle(option)}
+                  data-review-source={option}
+                  onClick={() => {
+                    if (disabled || active) return;
+                    setSource(option);
+                  }}
+                >
+                  {REVIEW_SOURCE_LABELS[option]}
+                </button>
+              );
+            })}
+          </div>
+          {source === 'branch' && baseOptions.length > 0 && (
+            <label
+              className="review-base-picker"
+              title={
+                review?.current_branch
+                  ? `Compare ${review.current_branch} against ${baseValue}`
+                  : 'Compare against a base ref'
+              }
+            >
+              <GitBranch size={12} aria-hidden="true" />
+              <span className="review-base-prefix" aria-hidden="true">
+                vs
+              </span>
+              <select
+                className="review-base-select"
+                aria-label="Base branch"
+                data-testid="review-base-select"
+                value={baseValue}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  setBase(next.length > 0 ? next : null);
+                }}
+              >
+                {baseOptions.map((option) => (
+                  <option key={option} value={option}>
+                    {option}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {availability.note !== null && (
+            <span className="review-sources-note muted" data-review-source-note>
+              {availability.note}
+            </span>
+          )}
+        </div>
+
         {loading ? (
           <div className="review-state" role="status">
             <Spinner size={16} />
@@ -382,9 +499,9 @@ export function ReviewPanel({
             </button>
           </div>
         ) : files.length === 0 ? (
-          <div className="review-empty" role="status">
+          <div className="review-empty" role="status" data-review-empty={source}>
             <FileDiff size={22} aria-hidden="true" />
-            <div className="review-empty-title">No changes in this session.</div>
+            <div className="review-empty-title">{emptyMessage}</div>
           </div>
         ) : (
           <div className="review-body">
@@ -429,7 +546,7 @@ export function ReviewPanel({
                           data-review-path={file.path}
                           className={`review-row${active ? ' is-active' : ''}`}
                           tabIndex={-1}
-                          title={file.path}
+                          title={file.old_path ? `${file.old_path} → ${file.path}` : file.path}
                           onClick={() => setSelectedPath(file.path)}
                         >
                           <span
@@ -462,8 +579,11 @@ export function ReviewPanel({
               {selected !== null ? (
                 <>
                   <div className="review-diff-head">
-                    <span className="mono review-diff-path" title={selected.path}>
-                      {selected.path}
+                    <span
+                      className="mono review-diff-path"
+                      title={selected.old_path ? `${selected.old_path} → ${selected.path}` : selected.path}
+                    >
+                      {selected.old_path ? `${selected.old_path} → ${selected.path}` : selected.path}
                     </span>
                     <span className="review-diff-stats tabular" aria-hidden="true">
                       <span className="diff-stat-add">+{selected.additions}</span>

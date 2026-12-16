@@ -693,7 +693,7 @@ pub struct ComposerMenu {
 // ---------------------------------------------------------------------------
 
 pub use opencode_storage::review::{
-    ReviewBaseline, ReviewFile, ReviewFileStatus, ReviewTotals, SessionReview,
+    ReviewBaseline, ReviewFile, ReviewFileStatus, ReviewSource, ReviewTotals, SessionReview,
 };
 
 #[cfg(test)]

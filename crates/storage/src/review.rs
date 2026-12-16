@@ -65,6 +65,32 @@ pub enum ReviewFileStatus {
     Modified,
     /// The file existed in the baseline and is missing from the worktree now.
     Deleted,
+    /// T68: a Git source detected a rename (`old_path` → `path`). Session
+    /// reviews keep `--no-renames`, so they never produce this variant and a
+    /// rename still appears as added + deleted there.
+    Renamed,
+}
+
+/// T68: which comparison a review describes.
+///
+/// * [`ReviewSource::Session`] — the original T30 snapshot review (earliest
+///   session snapshot baseline → current workspace, scoped to the session's
+///   recorded paths).
+/// * [`ReviewSource::Uncommitted`] — the workspace's Git working tree vs
+///   `HEAD` (staged + unstaged + untracked, all as one review).
+/// * [`ReviewSource::Branch`] — the workspace's current branch since the merge
+///   base of a base ref (`base...working tree`, i.e. committed branch changes
+///   plus uncommitted work, matching OpenCode's Branch source).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewSource {
+    /// Session snapshot baseline → workspace (the default, T30 behavior).
+    #[default]
+    Session,
+    /// Git working tree (staged + unstaged + untracked) vs `HEAD`.
+    Uncommitted,
+    /// Git working tree vs the merge base of a base ref and `HEAD`.
+    Branch,
 }
 
 /// Baseline metadata for a review (the earliest snapshot of the session).
@@ -85,6 +111,10 @@ pub struct ReviewFile {
     pub path: String,
     /// Added / modified / deleted relative to the baseline tree.
     pub status: ReviewFileStatus,
+    /// T68: for Git-detected renames/copies this is the original workspace-
+    /// relative path; omitted from the wire when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
     /// Added line count from `git diff --numstat` (0 for binary files).
     pub additions: u64,
     /// Deleted line count from `git diff --numstat` (0 for binary files).
@@ -121,6 +151,29 @@ pub struct SessionReview {
     pub files: Vec<ReviewFile>,
     /// Aggregate counts and the truncation flag.
     pub totals: ReviewTotals,
+    /// T68: which comparison produced this review. Older payloads without the
+    /// field decode as [`ReviewSource::Session`].
+    #[serde(default)]
+    pub source: ReviewSource,
+    /// T68: base ref label for the Branch source (`vs <base>` in `label`);
+    /// `None` for Session and Uncommitted.
+    #[serde(default)]
+    pub base: Option<String>,
+    /// T68: human label for the compared tree: `Session`, `Working tree`, or
+    /// `vs <base>`.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// T68: current branch of the workspace's Git repository when known.
+    #[serde(default)]
+    pub current_branch: Option<String>,
+    /// T68: candidate base refs for the Branch selector (auto base first),
+    /// empty when the workspace is not a Git repository.
+    #[serde(default)]
+    pub bases: Vec<String>,
+    /// T68: whether the workspace (or the reviewed session's workspace) is a
+    /// Git repository with a working tree.
+    #[serde(default)]
+    pub is_git: bool,
 }
 
 impl SessionReview {
@@ -136,21 +189,28 @@ impl SessionReview {
                 deletions: 0,
                 truncated: false,
             },
+            source: ReviewSource::Session,
+            base: None,
+            label: None,
+            current_branch: None,
+            bases: Vec::new(),
+            is_git: false,
         }
     }
 }
 
 /// Name-status row parsed from `git diff --name-status -z`.
-struct StatusEntry {
-    status: ReviewFileStatus,
-    path: String,
+pub(crate) struct StatusEntry {
+    pub(crate) status: ReviewFileStatus,
+    pub(crate) path: String,
+    pub(crate) old_path: Option<String>,
 }
 
 /// Stats row parsed from `git diff --numstat -z`.
-struct NumstatEntry {
-    additions: u64,
-    deletions: u64,
-    binary: bool,
+pub(crate) struct NumstatEntry {
+    pub(crate) additions: u64,
+    pub(crate) deletions: u64,
+    pub(crate) binary: bool,
 }
 
 /// Removes the temporary index file even if a Git step fails midway.
@@ -168,6 +228,26 @@ impl Drop for TempIndex {
 /// already-open snapshot database connection, the hidden Git directory, the
 /// canonical work tree and the canonical workspace root (for containment).
 pub(crate) fn review_session(
+    git_dir: &Path,
+    work_tree: &Path,
+    workspace_root: &Path,
+    connection: &Connection,
+    session_id: Uuid,
+) -> Result<SessionReview, SnapshotError> {
+    let mut review =
+        review_session_inner(git_dir, work_tree, workspace_root, connection, session_id)?;
+    let metadata = crate::git_review::review_git_metadata(workspace_root);
+    review.source = ReviewSource::Session;
+    review.label = Some("Session".to_owned());
+    review.is_git = metadata.is_git;
+    review.current_branch = metadata.current_branch;
+    review.bases = metadata.bases;
+    Ok(review)
+}
+
+/// Original T30 snapshot-review implementation; `review_session` above folds in
+/// the T68 Git metadata without changing the snapshot comparison itself.
+fn review_session_inner(
     git_dir: &Path,
     work_tree: &Path,
     workspace_root: &Path,
@@ -282,6 +362,7 @@ pub(crate) fn review_session(
             files.push(ReviewFile {
                 path: entry.path,
                 status: entry.status,
+                old_path: entry.old_path,
                 additions: 0,
                 deletions: 0,
                 diff: String::new(),
@@ -296,6 +377,7 @@ pub(crate) fn review_session(
             files.push(ReviewFile {
                 path: entry.path,
                 status: entry.status,
+                old_path: entry.old_path,
                 additions,
                 deletions,
                 diff: String::new(),
@@ -328,6 +410,7 @@ pub(crate) fn review_session(
             files.push(ReviewFile {
                 path: entry.path,
                 status: entry.status,
+                old_path: entry.old_path,
                 additions: 0,
                 deletions: 0,
                 diff: String::new(),
@@ -350,6 +433,7 @@ pub(crate) fn review_session(
         files.push(ReviewFile {
             path: entry.path,
             status: entry.status,
+            old_path: entry.old_path,
             additions,
             deletions,
             diff,
@@ -358,7 +442,20 @@ pub(crate) fn review_session(
         });
     }
 
-    let totals = ReviewTotals {
+    let totals = review_totals(&files, any_truncated);
+    Ok(SessionReview {
+        session_id,
+        baseline: Some(baseline),
+        files,
+        totals,
+        ..SessionReview::empty(session_id, None)
+    })
+}
+
+/// Aggregate file/line totals across the returned files (shared by the session
+/// review and the T68 Git sources).
+pub(crate) fn review_totals(files: &[ReviewFile], truncated: bool) -> ReviewTotals {
+    ReviewTotals {
         files: files.len(),
         additions: files
             .iter()
@@ -366,14 +463,8 @@ pub(crate) fn review_session(
         deletions: files
             .iter()
             .fold(0u64, |sum, file| sum.saturating_add(file.deletions)),
-        truncated: any_truncated,
-    };
-    Ok(SessionReview {
-        session_id,
-        baseline: Some(baseline),
-        files,
-        totals,
-    })
+        truncated,
+    }
 }
 
 /// Snapshot rows for one session, oldest first: `(id, tree_oid, files_json, created_at)`.
@@ -482,22 +573,45 @@ fn ensure_review_parent_inside(workspace_root: &Path, relative: &str) -> Result<
     )))
 }
 
-/// `--name-status -z` parser: `status\0path\0` pairs in Git order.
-fn parse_name_status(raw: &[u8]) -> Result<Vec<StatusEntry>, SnapshotError> {
+/// `--name-status -z` parser.
+///
+/// Ordinary entries are `status\0path\0`; rename/copy entries (`R100`, `C094`)
+/// carry two paths: `status\0old\0new\0`. T68 enables rename/copy detection
+/// for Git sources: renames become [`ReviewFileStatus::Renamed`] with the
+/// destination as `path` and the source as `old_path`; copies are reported as
+/// [`ReviewFileStatus::Added`] with `old_path` set (the copy itself is new).
+pub(crate) fn parse_name_status(raw: &[u8]) -> Result<Vec<StatusEntry>, SnapshotError> {
     let mut entries = Vec::new();
     let mut chunks = raw
         .split(|byte| *byte == 0)
         .filter(|chunk| !chunk.is_empty());
     while let Some(status_raw) = chunks.next() {
-        let Some(path_raw) = chunks.next() else {
+        let Some(first_path_raw) = chunks.next() else {
             return Err(SnapshotError::Git(
                 "`git diff --name-status` returned a status without a path".to_owned(),
             ));
         };
-        let status = match status_raw.first().copied() {
+        let code = status_raw.first().copied();
+        let mut old_path = None;
+        let path_raw = match code {
+            Some(b'R') | Some(b'C') => {
+                let Some(destination) = chunks.next() else {
+                    return Err(SnapshotError::Git(
+                        "`git diff --name-status` returned a rename without a destination"
+                            .to_owned(),
+                    ));
+                };
+                old_path = Some(String::from_utf8_lossy(first_path_raw).into_owned());
+                destination
+            }
+            _ => first_path_raw,
+        };
+        let status = match code {
             Some(b'A') => ReviewFileStatus::Added,
             Some(b'D') => ReviewFileStatus::Deleted,
             Some(b'M') | Some(b'T') => ReviewFileStatus::Modified,
+            Some(b'R') => ReviewFileStatus::Renamed,
+            Some(b'C') => ReviewFileStatus::Added,
             _ => {
                 return Err(SnapshotError::Git(format!(
                     "unexpected `git diff --name-status` code `{}`",
@@ -506,18 +620,25 @@ fn parse_name_status(raw: &[u8]) -> Result<Vec<StatusEntry>, SnapshotError> {
             }
         };
         let path = String::from_utf8_lossy(path_raw).into_owned();
-        entries.push(StatusEntry { status, path });
+        entries.push(StatusEntry {
+            status,
+            path,
+            old_path,
+        });
     }
     Ok(entries)
 }
 
-/// `--numstat -z` parser: `adds\tdels\tpath\0` records (`-` = binary).
-fn parse_numstat(raw: &[u8]) -> Result<HashMap<String, NumstatEntry>, SnapshotError> {
+/// `--numstat -z` parser (`-` = binary).
+///
+/// Ordinary records are `adds\tdels\tpath\0`; rename/copy records are
+/// `adds\tdels\t\0old\0new\0`, so the stats are keyed by the destination path.
+pub(crate) fn parse_numstat(raw: &[u8]) -> Result<HashMap<String, NumstatEntry>, SnapshotError> {
     let mut map = HashMap::new();
-    for chunk in raw
+    let mut chunks = raw
         .split(|byte| *byte == 0)
-        .filter(|chunk| !chunk.is_empty())
-    {
+        .filter(|chunk| !chunk.is_empty());
+    while let Some(chunk) = chunks.next() {
         let mut fields = chunk.splitn(3, |byte| *byte == b'\t');
         let Some(adds_raw) = fields.next() else {
             continue;
@@ -528,7 +649,18 @@ fn parse_numstat(raw: &[u8]) -> Result<HashMap<String, NumstatEntry>, SnapshotEr
         let Some(path_raw) = fields.next() else {
             continue;
         };
-        let path = String::from_utf8_lossy(path_raw).into_owned();
+        let path = if path_raw.is_empty() {
+            // Rename/copy: skip the source path and key by the destination.
+            let Some(_source_raw) = chunks.next() else {
+                continue;
+            };
+            let Some(destination_raw) = chunks.next() else {
+                continue;
+            };
+            String::from_utf8_lossy(destination_raw).into_owned()
+        } else {
+            String::from_utf8_lossy(path_raw).into_owned()
+        };
         let binary = adds_raw == b"-" || dels_raw == b"-";
         let additions = if binary { 0 } else { parse_count(adds_raw)? };
         let deletions = if binary { 0 } else { parse_count(dels_raw)? };
@@ -552,7 +684,7 @@ fn parse_count(raw: &[u8]) -> Result<u64, SnapshotError> {
 
 /// Clamp overlong patch lines so one giant minified line cannot dominate the
 /// payload; returns the clamped text and whether any line was shortened.
-fn clamp_diff_lines(diff: &str, max_chars: usize) -> (String, bool) {
+pub(crate) fn clamp_diff_lines(diff: &str, max_chars: usize) -> (String, bool) {
     if diff.is_empty() {
         return (String::new(), false);
     }
@@ -863,6 +995,14 @@ mod tests {
         assert_eq!(baseline.snapshot_id.to_string(), baseline_id);
         assert_eq!(baseline.snapshots, 2);
         assert_eq!(review.session_id, fixture.session_id);
+        // T68: the session review keeps its source/label and reports a
+        // non-Git workspace as such (Git metadata is additive).
+        assert_eq!(review.source, ReviewSource::Session);
+        assert_eq!(review.label.as_deref(), Some("Session"));
+        assert!(review.base.is_none());
+        assert!(!review.is_git);
+        assert!(review.bases.is_empty());
+        assert!(review.current_branch.is_none());
 
         // `unscoped.txt` changed since the baseline AND is in the union → shown.
         // `unrelated.txt` was never recorded by a snapshot → never shown.
@@ -1190,5 +1330,94 @@ mod tests {
                 "error must never echo file content"
             );
         }
+    }
+
+    #[test]
+    fn git_source_parsers_handle_renames_copies_and_legacy_payloads() {
+        // `--name-status -z`: ordinary records carry one path, R/C records two.
+        let raw = b"R094\0old.txt\0new.txt\0C100\0src.txt\0copy.txt\0M\0plain.txt\0A\0added.txt\0D\0gone.txt\0";
+        let entries = parse_name_status(raw).expect("parse name-status");
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].status, ReviewFileStatus::Renamed);
+        assert_eq!(entries[0].path, "new.txt");
+        assert_eq!(entries[0].old_path.as_deref(), Some("old.txt"));
+        assert_eq!(entries[1].status, ReviewFileStatus::Added);
+        assert_eq!(entries[1].path, "copy.txt");
+        assert_eq!(entries[1].old_path.as_deref(), Some("src.txt"));
+        assert_eq!(entries[2].status, ReviewFileStatus::Modified);
+        assert!(entries[2].old_path.is_none());
+        assert_eq!(entries[3].status, ReviewFileStatus::Added);
+        assert_eq!(entries[4].status, ReviewFileStatus::Deleted);
+
+        // `--numstat -z`: rename/copy records have an empty path field followed
+        // by `old\0new`; stats are keyed by the destination.
+        let mut numstat = Vec::new();
+        numstat.extend_from_slice(b"1\t0\t\0old.txt\0new.txt\0");
+        numstat.extend_from_slice(b"0\t0\t\0src.txt\0copy.txt\0");
+        numstat.extend_from_slice(b"3\t2\tplain.txt\0");
+        numstat.extend_from_slice(b"-\t-\tbin.dat\0");
+        let stats = parse_numstat(&numstat).expect("parse numstat");
+        assert_eq!(stats["new.txt"].additions, 1);
+        assert_eq!(stats["new.txt"].deletions, 0);
+        assert!(!stats["new.txt"].binary);
+        assert_eq!(stats["copy.txt"].additions, 0);
+        assert!(!stats["copy.txt"].binary);
+        assert_eq!(
+            (stats["plain.txt"].additions, stats["plain.txt"].deletions),
+            (3, 2)
+        );
+        assert!(stats["bin.dat"].binary);
+        assert_eq!(
+            (stats["bin.dat"].additions, stats["bin.dat"].deletions),
+            (0, 0)
+        );
+        assert!(!stats.contains_key("old.txt"));
+        assert!(!stats.contains_key("src.txt"));
+
+        // T68 wire compatibility: a pre-T68 SessionReview payload (no source,
+        // base, label, current_branch, bases, is_git or old_path) still
+        // decodes with session defaults; new fields serialize additively.
+        let legacy = r#"{
+            "session_id": "11111111-1111-4111-8111-111111111111",
+            "baseline": null,
+            "files": [{
+                "path": "legacy.txt",
+                "status": "modified",
+                "additions": 1,
+                "deletions": 1,
+                "diff": "+new\\n-old\\n",
+                "binary": false,
+                "truncated": false
+            }],
+            "totals": {"files": 1, "additions": 1, "deletions": 1, "truncated": false}
+        }"#;
+        let parsed: SessionReview = serde_json::from_str(legacy).expect("legacy payload decodes");
+        assert_eq!(parsed.source, ReviewSource::Session);
+        assert!(parsed.base.is_none());
+        assert!(parsed.label.is_none());
+        assert!(parsed.current_branch.is_none());
+        assert!(parsed.bases.is_empty());
+        assert!(!parsed.is_git);
+        assert!(parsed.files[0].old_path.is_none());
+
+        let renamed: ReviewFile = serde_json::from_str(
+            r#"{"path":"new.txt","status":"renamed","old_path":"old.txt","additions":0,"deletions":0,"diff":"","binary":false,"truncated":false}"#,
+        )
+        .expect("renamed file decodes");
+        assert_eq!(renamed.status, ReviewFileStatus::Renamed);
+        assert_eq!(renamed.old_path.as_deref(), Some("old.txt"));
+        let encoded = serde_json::to_value(&renamed).expect("encode renamed file");
+        assert_eq!(encoded["status"], "renamed");
+        assert_eq!(encoded["old_path"], "old.txt");
+
+        let plain = ReviewFile {
+            old_path: None,
+            ..renamed.clone()
+        };
+        let encoded_plain = serde_json::to_value(&plain).expect("encode plain file");
+        assert!(
+            encoded_plain.get("old_path").is_none(),
+            "old_path is omitted when absent: {encoded_plain}"
+        );
     }
 }

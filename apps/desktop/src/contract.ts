@@ -434,8 +434,19 @@ export interface UndoResult {
 // T30 — session-wide Review (`review_session`)
 // ---------------------------------------------------------------------------
 
-/** Change status of one reviewed file, relative to the earliest snapshot tree. */
-export type ReviewFileStatus = 'added' | 'modified' | 'deleted';
+/** Change status of one reviewed file, relative to the compared baseline. */
+export type ReviewFileStatus = 'added' | 'modified' | 'deleted' | 'renamed';
+
+/**
+ * T68: which comparison a review describes.
+ *
+ * - `session` — the original T30 snapshot review (earliest snapshot → workspace,
+ *   scoped to the paths the session recorded).
+ * - `uncommitted` — the Git working tree (staged + unstaged + untracked) vs `HEAD`.
+ * - `branch` — the Git working tree vs the merge base of a base ref and `HEAD`
+ *   (committed branch changes plus current uncommitted work).
+ */
+export type ReviewSource = 'session' | 'uncommitted' | 'branch';
 
 /** Baseline metadata: the earliest snapshot row of the reviewed session. */
 export interface ReviewBaseline {
@@ -451,6 +462,8 @@ export interface ReviewFile {
   /** Workspace-relative path with `/` separators. */
   path: string;
   status: ReviewFileStatus;
+  /** T68: original path for a Git-detected rename/copy; omitted otherwise. */
+  old_path?: string | null;
   additions: number;
   deletions: number;
   /** Unified patch; empty for binary files or when omitted by a bound. */
@@ -470,12 +483,27 @@ export interface ReviewTotals {
   truncated: boolean;
 }
 
-/** Returned by `review_session`: baseline + changed files + totals. */
+/** Returned by `review_session` / `review_changes`: baseline + changed files + totals. */
 export interface SessionReview {
   session_id: string;
   baseline: ReviewBaseline | null;
   files: ReviewFile[];
   totals: ReviewTotals;
+  /**
+   * T68 additive source metadata. Older payloads/mocks omit these fields, so
+   * consumers default to the T30 session review (`source: 'session'`, no Git).
+   */
+  source?: ReviewSource;
+  /** Base ref label for the Branch source (`vs <base>` is in `label`). */
+  base?: string | null;
+  /** Human scope label: `Session`, `Working tree`, or `vs <base>`. */
+  label?: string | null;
+  /** Current branch of the reviewed workspace's Git repo, when known. */
+  current_branch?: string | null;
+  /** Candidate base refs for the Branch selector (auto base first). */
+  bases?: string[];
+  /** Whether the reviewed workspace is a Git repository with a working tree. */
+  is_git?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -1742,6 +1770,21 @@ export function redoSnapshot(sessionId: string | null = null): Promise<UndoResul
  */
 export function reviewSession(sessionId: string | null = null): Promise<SessionReview> {
   return invoke<SessionReview>('review_session', { sessionId });
+}
+
+/**
+ * T68: source-aware review. `source` defaults to `session` (the T30 snapshot
+ * review); `uncommitted` reviews the Git working tree vs `HEAD`; `branch`
+ * reviews the working tree vs the merge base of `base` (or the auto-detected
+ * base when `null`) and `HEAD`. `base` is ignored for non-branch sources and
+ * `sessionId` defaults to the active session.
+ */
+export function reviewChanges(
+  source: ReviewSource = 'session',
+  base: string | null = null,
+  sessionId: string | null = null,
+): Promise<SessionReview> {
+  return invoke<SessionReview>('review_changes', { source, base, sessionId });
 }
 
 /** Subscribe to every runtime `AgentEvent`; resolves to an unlisten function. */

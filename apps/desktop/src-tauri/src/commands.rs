@@ -492,6 +492,23 @@ pub async fn review_session(
     state.inner().review_session(session_id.as_deref()).await
 }
 
+/// T68: source-aware review — `source` is `session` (default snapshot review),
+/// `uncommitted` (Git working tree vs HEAD) or `branch` (working tree vs the
+/// merge base of `base`/auto base and HEAD). `base` is only used by `branch`;
+/// `sessionId` is optional and defaults to the active session.
+#[tauri::command]
+pub async fn review_changes(
+    state: State<'_, Arc<AppRuntime>>,
+    source: String,
+    base: Option<String>,
+    session_id: Option<String>,
+) -> Result<SessionReview, String> {
+    state
+        .inner()
+        .review_changes(&source, base.as_deref(), session_id.as_deref())
+        .await
+}
+
 /// Create a new empty session and make it active.
 #[tauri::command]
 pub async fn new_session(state: State<'_, Arc<AppRuntime>>) -> Result<SessionDetail, String> {

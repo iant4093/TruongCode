@@ -1,0 +1,2196 @@
+//! T68 — read-only Git review sources beyond session snapshots.
+//!
+//! Two real-Git comparisons are built here on top of the same bounded
+//! [`SessionReview`] shape as the T30 snapshot review:
+//!
+//! * **Uncommitted** — the workspace's working tree against `HEAD`: staged and
+//!   unstaged tracked changes (`git diff HEAD`, so both layers are merged into
+//!   one net diff) plus every untracked, non-ignored file from
+//!   `git status --porcelain=v1 -z --untracked-files=all`. An unborn `HEAD`
+//!   (a repository with no commits yet) has no baseline commit, so every file
+//!   that currently exists in the working tree and appears in Git status is
+//!   shown as added from `/dev/null` (staged and untracked alike).
+//! * **Branch** — the working tree against the merge base of a base ref and
+//!   `HEAD` (`git merge-base <base> HEAD`, then `git diff <merge-base>`),
+//!   matching OpenCode's Branch source: committed branch changes **plus**
+//!   current uncommitted and untracked work. The base is the explicit `base`
+//!   ref when given, otherwise the auto-detected default (primary remote's
+//!   `HEAD`, configured `init.defaultBranch`, local `main`/`master`,
+//!   remote-tracking `main`/`master`, then the current branch's upstream).
+//!
+//! Rename and copy detection (`-M -C`) runs on the tracked diff: renames carry
+//! [`ReviewFileStatus::Renamed`] and `old_path`, copies are reported as added
+//! with the source in `old_path`. Untracked files are read directly (bounded
+//! to 64 KiB; NUL bytes or invalid UTF-8 mark them binary; symlinks show their
+//! target as a `120000` added entry) and are rendered as added unified diffs.
+//!
+//! Read-only guarantees: every Git invocation runs with `GIT_OPTIONAL_LOCKS=0`,
+//! `--no-pager`, `GIT_TERMINAL_PROMPT=0`, no external diff/textconv helpers and
+//! no index writes (no `add`, `reset`, `checkout`, `stash`, …). The user's
+//! checkout, index, refs and `.git` directory are never modified and no lock
+//! file is taken. Repository discovery uses `git rev-parse --show-toplevel` and
+//! `--show-prefix`; diffs run with `--relative -- .` so a workspace that is a
+//! subdirectory of a larger repository only ever reports files inside that
+//! workspace, and a linked worktree is reviewed at its own root.
+//!
+//! Bounds match the T30 review: at most [`MAX_REVIEW_FILES`] files, at most
+//! [`MAX_REVIEW_FILE_DIFF_BYTES`] of patch per file, at most
+//! [`MAX_REVIEW_TOTAL_DIFF_BYTES`] in total, at most [`MAX_REVIEW_LINE_CHARS`]
+//! characters per patch line, and a wall-clock budget of
+//! [`MAX_REVIEW_GIT_TIME`]. List output and individual Git commands are
+//! output-capped as well; a cut list sets `totals.truncated`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use uuid::Uuid;
+
+use opencode_core::snapshot::SnapshotError;
+
+use crate::review::{
+    clamp_diff_lines, parse_name_status, parse_numstat, review_totals, NumstatEntry, ReviewFile,
+    ReviewFileStatus, ReviewSource, SessionReview, StatusEntry, MAX_REVIEW_FILES,
+    MAX_REVIEW_FILE_DIFF_BYTES, MAX_REVIEW_LINE_CHARS, MAX_REVIEW_TOTAL_DIFF_BYTES,
+};
+use crate::snapshots::validate_relative_path;
+
+/// Wall-clock budget for one Git review (list + per-file reads/diffs).
+pub const MAX_REVIEW_GIT_TIME: Duration = Duration::from_secs(10);
+/// Maximum bytes accepted from a single Git list command (name-status, numstat,
+/// status). A list cut at this bound still yields a partial review flagged
+/// `totals.truncated`.
+const MAX_REVIEW_GIT_LIST_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of base refs offered in the Branch selector (auto base first).
+const MAX_REVIEW_BASES: usize = 50;
+/// Maximum characters accepted in an explicit base ref label.
+const MAX_REVIEW_BASE_LABEL_CHARS: usize = 200;
+/// Bytes read from one untracked file (+1 to detect that the read was cut).
+const MAX_REVIEW_UNTRACKED_READ: usize = MAX_REVIEW_FILE_DIFF_BYTES + 1;
+/// Bytes of stderr kept for error messages.
+const MAX_GIT_STDERR: usize = 8 * 1024;
+/// Characters of an invalid base label echoed in an error.
+const MAX_ERROR_LABEL_CHARS: usize = 80;
+
+/// Git repository metadata attached to a review (T68, additive fields on
+/// [`SessionReview`]): whether the workspace is a Git checkout, its current
+/// branch, and the candidate base refs for the Branch source.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewGitInfo {
+    /// True when the workspace is inside a Git repository with a working tree.
+    pub is_git: bool,
+    /// Current branch short name; `None` when detached or not a repository.
+    pub current_branch: Option<String>,
+    /// Candidate base refs for the Branch selector, auto base first.
+    pub bases: Vec<String>,
+    /// Auto-detected base ref (also `bases[0]` when present).
+    pub default_base: Option<String>,
+}
+
+/// Resolved Git checkout a workspace belongs to.
+#[derive(Debug, Clone)]
+struct RepoContext {
+    /// Canonical workspace root (Git's working directory for every command).
+    workspace: PathBuf,
+    /// `--show-prefix`: workspace path relative to the repository root, `/`
+    /// separated with a trailing slash, empty when the workspace is the root.
+    prefix: String,
+}
+
+/// Raw result of one `git` invocation.
+struct GitOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    success: bool,
+    truncated: bool,
+}
+
+/// Thin read-only Git runner anchored at the workspace root.
+struct GitRunner {
+    workspace: PathBuf,
+    deadline: Instant,
+}
+
+impl GitRunner {
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new("git");
+        command
+            .current_dir(&self.workspace)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            // Global options before the subcommand: no pager, literal pathspecs
+            // (a tracked `a[1].txt` must never expand as a glob), unquoted
+            // UTF-8 output, and no fsmonitor hook side effects.
+            .args([
+                "--no-pager",
+                "--literal-pathspecs",
+                "-c",
+                "core.quotepath=false",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.longpaths=true",
+            ])
+            .args(args)
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Run one Git command with an output cap, a wall-clock deadline and an
+    /// early kill once the cap is crossed.
+    fn run_output(&self, args: &[&str], cap: usize) -> Result<GitOutput, SnapshotError> {
+        if Instant::now() >= self.deadline {
+            return Err(review_timeout());
+        }
+        let mut child = self
+            .command(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    SnapshotError::Other(
+                        "Git is not available. Install Git and try again.".to_owned(),
+                    )
+                } else {
+                    SnapshotError::Git(format!("failed to run `git {}`: {error}", args.join(" ")))
+                }
+            })?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SnapshotError::Git(
+                "`git` did not expose a stdout pipe".to_owned(),
+            ));
+        };
+        let Some(stderr) = child.stderr.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SnapshotError::Git(
+                "`git` did not expose a stderr pipe".to_owned(),
+            ));
+        };
+        let cut = Arc::new(AtomicBool::new(false));
+        let cut_reader = Arc::clone(&cut);
+        let stdout_handle = std::thread::spawn(move || read_capped(stdout, cap, cut_reader));
+        let stderr_handle = std::thread::spawn(move || read_stderr(stderr));
+
+        let mut timed_out = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if cut.load(Ordering::SeqCst) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    if Instant::now() >= self.deadline {
+                        timed_out = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(SnapshotError::Git(format!(
+                        "wait for `git {}`: {error}",
+                        args.join(" ")
+                    )));
+                }
+            }
+        };
+        let (stdout_bytes, truncated) = stdout_handle.join().unwrap_or_default();
+        let stderr_bytes: Vec<u8> = stderr_handle.join().unwrap_or_default();
+        if timed_out {
+            return Err(review_timeout());
+        }
+        let success = status.is_some_and(|status| status.success());
+        Ok(GitOutput {
+            stdout: stdout_bytes,
+            stderr: stderr_bytes,
+            success,
+            truncated,
+        })
+    }
+
+    fn failure(&self, args: &[&str], output: &GitOutput) -> SnapshotError {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            SnapshotError::Git(format!("`git {}` failed", args.join(" ")))
+        } else {
+            SnapshotError::Git(format!("`git {}` failed: {detail}", args.join(" ")))
+        }
+    }
+}
+
+fn review_timeout() -> SnapshotError {
+    SnapshotError::Other("Review timed out while reading Git changes.".to_owned())
+}
+
+/// Read at most `cap` bytes, setting `cut` once more output arrived and then
+/// stopping so the parent can kill the child.
+fn read_capped(mut reader: impl Read, cap: usize, cut: Arc<AtomicBool>) -> (Vec<u8>, bool) {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                buffer.extend_from_slice(&chunk[..read]);
+                if buffer.len() > cap {
+                    buffer.truncate(cap);
+                    cut.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let truncated = cut.load(Ordering::SeqCst);
+    (buffer, truncated)
+}
+
+/// Drain stderr completely (so the child never blocks) while keeping a bounded
+/// prefix for error messages.
+fn read_stderr(mut reader: impl Read) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if kept.len() < MAX_GIT_STDERR {
+                    let room = MAX_GIT_STDERR - kept.len();
+                    kept.extend_from_slice(&chunk[..read.min(room)]);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    kept
+}
+
+fn trim_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).trim().to_owned()
+}
+
+fn is_hex_oid(text: &str) -> bool {
+    (text.len() == 40 || text.len() == 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Detect the Git checkout containing `workspace_root`.
+///
+/// Returns `Ok(None)` when the workspace is not inside a work tree (including
+/// bare repositories, where `--show-toplevel` fails). Spawn/timeout errors are
+/// returned so the caller can tell "Git is unavailable" from "not a repo".
+fn detect_repo(
+    workspace_root: &Path,
+    deadline: Instant,
+) -> Result<Option<RepoContext>, SnapshotError> {
+    let workspace = std::fs::canonicalize(workspace_root).map_err(|error| {
+        SnapshotError::Other(format!(
+            "workspace `{}` is not accessible: {error}",
+            workspace_root.display()
+        ))
+    })?;
+    if !workspace.is_dir() {
+        return Err(SnapshotError::Other(format!(
+            "workspace `{}` is not a directory",
+            workspace.display()
+        )));
+    }
+    let runner = GitRunner {
+        workspace: workspace.clone(),
+        deadline,
+    };
+    let top = runner.run_output(&["rev-parse", "--show-toplevel"], 64 * 1024)?;
+    if !top.success || top.truncated {
+        return Ok(None);
+    }
+    let top_text = String::from_utf8_lossy(&top.stdout).trim().to_owned();
+    if top_text.is_empty() {
+        return Ok(None);
+    }
+    let root = PathBuf::from(&top_text);
+    let canonical_root = std::fs::canonicalize(&root).unwrap_or(root);
+    if !workspace.starts_with(&canonical_root) {
+        return Ok(None);
+    }
+    let prefix_out = runner.run_output(&["rev-parse", "--show-prefix"], 64 * 1024)?;
+    if !prefix_out.success || prefix_out.truncated {
+        return Ok(None);
+    }
+    let prefix = String::from_utf8_lossy(&prefix_out.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_owned();
+    if !prefix.is_empty() && !prefix.ends_with('/') {
+        return Ok(None);
+    }
+    Ok(Some(RepoContext { workspace, prefix }))
+}
+
+/// Metadata-only inspection for any workspace; never fails (a non-repository,
+/// missing Git binary or timeout simply yields the default "not Git" value).
+pub fn review_git_metadata(workspace_root: &Path) -> ReviewGitInfo {
+    let deadline = Instant::now() + MAX_REVIEW_GIT_TIME;
+    match detect_repo(workspace_root, deadline) {
+        Ok(Some(repo)) => {
+            let runner = GitRunner {
+                workspace: repo.workspace.clone(),
+                deadline,
+            };
+            inspect_repo(&runner)
+        }
+        Ok(None) | Err(_) => ReviewGitInfo::default(),
+    }
+}
+
+/// T68 entry point for the Git-backed sources.
+///
+/// `session_id` is carried through to the DTO (Git reviews are not tied to a
+/// snapshot session, so the caller may pass `Uuid::nil()` when none is active).
+/// `base` is only honored for [`ReviewSource::Branch`].
+pub fn review_git_changes(
+    workspace_root: &Path,
+    session_id: Uuid,
+    source: ReviewSource,
+    base: Option<&str>,
+) -> Result<SessionReview, SnapshotError> {
+    let deadline = Instant::now() + MAX_REVIEW_GIT_TIME;
+    let repo = detect_repo(workspace_root, deadline)?
+        .ok_or_else(|| SnapshotError::Other("Not a git repository.".to_owned()))?;
+    let runner = GitRunner {
+        workspace: repo.workspace.clone(),
+        deadline,
+    };
+    let info = inspect_repo(&runner);
+
+    let mut review = SessionReview::empty(session_id, None);
+    review.source = source;
+    review.is_git = true;
+    review.current_branch = info.current_branch.clone();
+    review.bases = info.bases.clone();
+
+    let (pending, truncated, diff_ref) = match source {
+        ReviewSource::Uncommitted => {
+            review.label = Some("Working tree".to_owned());
+            match head_commit(&runner)? {
+                Some(_) => {
+                    let tracked = collect_tracked(&runner, "HEAD")?;
+                    let (untracked, untracked_truncated) =
+                        collect_worktree_paths(&runner, &repo, true)?;
+                    let pending = merge_pending(tracked.entries, &tracked.stats, untracked);
+                    let truncated = tracked.truncated || untracked_truncated;
+                    (pending, truncated, Some("HEAD".to_owned()))
+                }
+                None => {
+                    let (paths, mut truncated) = collect_worktree_paths(&runner, &repo, false)?;
+                    // There is no baseline commit: a file exists "since the
+                    // empty tree" only while it is still on disk. A path that
+                    // was staged and then removed again has no net change.
+                    let mut existing = Vec::new();
+                    for path in paths {
+                        match std::fs::symlink_metadata(repo.workspace.join(&path)) {
+                            Ok(metadata) if metadata.is_dir() => truncated = true,
+                            Ok(_) => existing.push(path),
+                            Err(_) => {}
+                        }
+                    }
+                    (unborn_pending(existing), truncated, None)
+                }
+            }
+        }
+        ReviewSource::Branch => {
+            if head_commit(&runner)?.is_none() {
+                return Err(SnapshotError::Other(
+                    "No commits yet — nothing to compare against a base branch.".to_owned(),
+                ));
+            }
+            let (label, base_sha) = resolve_branch_base(&runner, &info, base)?;
+            if !review.bases.iter().any(|candidate| candidate == &label) {
+                review.bases.insert(0, label.clone());
+                review.bases.truncate(MAX_REVIEW_BASES);
+            }
+            let merge_base = merge_base(&runner, &base_sha, &label)?;
+            review.base = Some(label.clone());
+            review.label = Some(format!("vs {label}"));
+            let tracked = collect_tracked(&runner, &merge_base)?;
+            let (untracked, untracked_truncated) = collect_worktree_paths(&runner, &repo, true)?;
+            let pending = merge_pending(tracked.entries, &tracked.stats, untracked);
+            let truncated = tracked.truncated || untracked_truncated;
+            (pending, truncated, Some(merge_base))
+        }
+        ReviewSource::Session => {
+            return Err(SnapshotError::Other(
+                "the session review source is built from snapshots, not Git".to_owned(),
+            ));
+        }
+    };
+
+    let (files, any_truncated) =
+        assemble_files(&runner, &repo, diff_ref.as_deref(), pending, truncated)?;
+    review.totals = review_totals(&files, any_truncated);
+    review.files = files;
+    Ok(review)
+}
+
+/// One pending changed file before its bounded patch is materialized.
+struct PendingFile {
+    status: ReviewFileStatus,
+    old_path: Option<String>,
+    additions: u64,
+    deletions: u64,
+    binary: bool,
+    /// True when the file is not tracked by Git (untracked, or any status
+    /// entry in an unborn repository): its patch is built from worktree bytes.
+    worktree: bool,
+}
+
+fn unborn_pending(paths: Vec<String>) -> BTreeMap<String, PendingFile> {
+    let mut pending = BTreeMap::new();
+    for path in paths {
+        pending.insert(
+            path,
+            PendingFile {
+                status: ReviewFileStatus::Added,
+                old_path: None,
+                additions: 0,
+                deletions: 0,
+                binary: false,
+                worktree: true,
+            },
+        );
+    }
+    pending
+}
+
+fn merge_pending(
+    entries: Vec<StatusEntry>,
+    stats: &HashMap<String, NumstatEntry>,
+    untracked: Vec<String>,
+) -> BTreeMap<String, PendingFile> {
+    let mut pending: BTreeMap<String, PendingFile> = BTreeMap::new();
+    for entry in entries {
+        let stat = stats.get(&entry.path);
+        pending.insert(
+            entry.path,
+            PendingFile {
+                status: entry.status,
+                old_path: entry.old_path,
+                additions: stat.map_or(0, |stat| stat.additions),
+                deletions: stat.map_or(0, |stat| stat.deletions),
+                binary: stat.is_some_and(|stat| stat.binary),
+                worktree: false,
+            },
+        );
+    }
+    for path in untracked {
+        pending.entry(path).or_insert(PendingFile {
+            status: ReviewFileStatus::Added,
+            old_path: None,
+            additions: 0,
+            deletions: 0,
+            binary: false,
+            worktree: true,
+        });
+    }
+    pending
+}
+
+/// Materialize bounded patches for the pending files (sorted by path).
+fn assemble_files(
+    runner: &GitRunner,
+    repo: &RepoContext,
+    diff_ref: Option<&str>,
+    pending: BTreeMap<String, PendingFile>,
+    mut any_truncated: bool,
+) -> Result<(Vec<ReviewFile>, bool), SnapshotError> {
+    let capped_by_count = pending.len() > MAX_REVIEW_FILES;
+    any_truncated |= capped_by_count;
+    let mut remaining_total = MAX_REVIEW_TOTAL_DIFF_BYTES;
+    let mut files: Vec<ReviewFile> = Vec::with_capacity(pending.len().min(MAX_REVIEW_FILES));
+
+    for (path, entry) in pending.into_iter().take(MAX_REVIEW_FILES) {
+        if Instant::now() >= runner.deadline {
+            any_truncated = true;
+            files.push(ReviewFile {
+                path,
+                status: entry.status,
+                old_path: entry.old_path,
+                additions: entry.additions,
+                deletions: entry.deletions,
+                diff: String::new(),
+                binary: entry.binary,
+                truncated: true,
+            });
+            continue;
+        }
+
+        if entry.worktree {
+            let reviewed = review_worktree_file(repo, &path, remaining_total)?;
+            remaining_total = remaining_total.saturating_sub(reviewed.diff.len());
+            any_truncated |= reviewed.truncated;
+            files.push(reviewed);
+            continue;
+        }
+
+        if entry.binary {
+            files.push(ReviewFile {
+                path,
+                status: entry.status,
+                old_path: entry.old_path,
+                additions: 0,
+                deletions: 0,
+                diff: String::new(),
+                binary: true,
+                truncated: false,
+            });
+            continue;
+        }
+
+        if remaining_total == 0 {
+            any_truncated = true;
+            files.push(ReviewFile {
+                path,
+                status: entry.status,
+                old_path: entry.old_path,
+                additions: entry.additions,
+                deletions: entry.deletions,
+                diff: String::new(),
+                binary: false,
+                truncated: true,
+            });
+            continue;
+        }
+
+        let Some(reference) = diff_ref else {
+            // Only worktree entries should exist when there is no diff ref.
+            files.push(ReviewFile {
+                path,
+                status: entry.status,
+                old_path: entry.old_path,
+                additions: entry.additions,
+                deletions: entry.deletions,
+                diff: String::new(),
+                binary: false,
+                truncated: true,
+            });
+            any_truncated = true;
+            continue;
+        };
+
+        let budget = MAX_REVIEW_FILE_DIFF_BYTES.min(remaining_total);
+        let mut args: Vec<&str> = vec![
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+            "-C",
+            "--find-copies-harder",
+            "--relative",
+            "--unified=3",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            reference,
+            "--",
+        ];
+        if let Some(old_path) = entry.old_path.as_deref() {
+            // A path-scoped rename/copy diff needs both sides in the pathspec,
+            // otherwise Git emits the destination as a plain new file.
+            if old_path != path {
+                args.push(old_path);
+            }
+        }
+        args.push(&path);
+        let output = runner.run_output(&args, budget)?;
+        if !output.success && !output.truncated {
+            return Err(runner.failure(&args, &output));
+        }
+        let cut_by_size = output.truncated;
+        remaining_total = remaining_total.saturating_sub(output.stdout.len());
+        let bytes = output.stdout;
+
+        if bytes.contains(&0) {
+            any_truncated |= cut_by_size;
+            files.push(ReviewFile {
+                path,
+                status: entry.status,
+                old_path: entry.old_path,
+                additions: 0,
+                deletions: 0,
+                diff: String::new(),
+                binary: true,
+                truncated: false,
+            });
+            continue;
+        }
+
+        let decoded = String::from_utf8_lossy(&bytes);
+        let decoded = if cut_by_size {
+            decoded.trim_end_matches('\u{FFFD}')
+        } else {
+            decoded.as_ref()
+        };
+        let (diff, clamped) = clamp_diff_lines(decoded, MAX_REVIEW_LINE_CHARS);
+        let truncated = cut_by_size || clamped;
+        any_truncated |= truncated;
+        files.push(ReviewFile {
+            path,
+            status: entry.status,
+            old_path: entry.old_path,
+            additions: entry.additions,
+            deletions: entry.deletions,
+            diff,
+            binary: false,
+            truncated,
+        });
+    }
+    Ok((files, any_truncated))
+}
+
+/// Build the added-file review entry for one untracked/worktree file.
+fn review_worktree_file(
+    repo: &RepoContext,
+    path: &str,
+    remaining_total: usize,
+) -> Result<ReviewFile, SnapshotError> {
+    let added = |additions: u64, diff: String, binary: bool, truncated: bool| -> ReviewFile {
+        ReviewFile {
+            path: path.to_owned(),
+            status: ReviewFileStatus::Added,
+            old_path: None,
+            additions,
+            deletions: 0,
+            diff,
+            binary,
+            truncated,
+        }
+    };
+    let absolute = repo.workspace.join(path);
+    let metadata = match std::fs::symlink_metadata(&absolute) {
+        Ok(metadata) => metadata,
+        Err(_) => return Ok(added(0, String::new(), false, true)),
+    };
+    if metadata.is_dir() {
+        // Nested Git repositories are listed as `dir/` by `git status`; the
+        // review does not descend into them.
+        return Ok(added(0, String::new(), false, true));
+    }
+    if metadata.file_type().is_symlink() {
+        let target = match std::fs::read_link(&absolute) {
+            Ok(target) => target.to_string_lossy().into_owned(),
+            Err(_) => return Ok(added(0, String::new(), false, true)),
+        };
+        if remaining_total == 0 {
+            return Ok(added(1, String::new(), false, true));
+        }
+        let budget = MAX_REVIEW_FILE_DIFF_BYTES.min(remaining_total);
+        let content = format!("{target}\n");
+        let (diff, cut, clamped) = build_added_diff(path, &content, "120000", budget);
+        return Ok(added(
+            1,
+            diff,
+            false,
+            cut || clamped || target.len() > MAX_REVIEW_LINE_CHARS,
+        ));
+    }
+    if !metadata.is_file() {
+        return Ok(added(0, String::new(), false, true));
+    }
+
+    let mut buffer = Vec::new();
+    {
+        let file = match std::fs::File::open(&absolute) {
+            Ok(file) => file,
+            Err(_) => return Ok(added(0, String::new(), false, true)),
+        };
+        file.take(MAX_REVIEW_UNTRACKED_READ as u64)
+            .read_to_end(&mut buffer)
+            .map_err(|error| {
+                SnapshotError::Io(format!("read untracked review file `{path}`: {error}"))
+            })?;
+    }
+    let read_truncated = buffer.len() > MAX_REVIEW_FILE_DIFF_BYTES;
+    if read_truncated {
+        buffer.truncate(MAX_REVIEW_FILE_DIFF_BYTES);
+    }
+    if buffer.contains(&0) {
+        return Ok(added(0, String::new(), true, false));
+    }
+    let text = match std::str::from_utf8(&buffer) {
+        Ok(text) => text,
+        Err(error) => {
+            // A cut at the 64 KiB cap may split a multi-byte character: trim
+            // the incomplete tail instead of misclassifying the file binary.
+            if read_truncated && error.error_len().is_none() {
+                match std::str::from_utf8(&buffer[..error.valid_up_to()]) {
+                    Ok(text) => text,
+                    Err(_) => return Ok(added(0, String::new(), true, false)),
+                }
+            } else {
+                return Ok(added(0, String::new(), true, false));
+            }
+        }
+    };
+    let line_count = if text.is_empty() {
+        0
+    } else {
+        let breaks = text.bytes().filter(|byte| *byte == b'\n').count() as u64;
+        breaks + u64::from(!text.ends_with('\n'))
+    };
+    if remaining_total == 0 {
+        return Ok(added(line_count, String::new(), false, true));
+    }
+    let budget = MAX_REVIEW_FILE_DIFF_BYTES.min(remaining_total);
+    let (diff, cut, clamped) = build_added_diff(path, text, "100644", budget);
+    Ok(added(
+        line_count,
+        diff,
+        false,
+        read_truncated || cut || clamped,
+    ))
+}
+
+/// Build a Git-style added-file patch from worktree text, bounded by `budget`.
+///
+/// Returns the patch, whether the byte budget cut it, and whether any line was
+/// clamped to [`MAX_REVIEW_LINE_CHARS`].
+fn build_added_diff(path: &str, text: &str, mode: &str, budget: usize) -> (String, bool, bool) {
+    let header = format!(
+        "diff --git a/{path} b/{path}\nnew file mode {mode}\n--- /dev/null\n+++ b/{path}\n"
+    );
+    if budget == 0 {
+        return (String::new(), true, false);
+    }
+    if text.is_empty() {
+        if header.len() > budget {
+            return (String::new(), true, false);
+        }
+        return (header, false, false);
+    }
+    let total_lines = {
+        let breaks = text.bytes().filter(|byte| *byte == b'\n').count() as u64;
+        breaks + u64::from(!text.ends_with('\n'))
+    };
+    let header_len = header.len();
+    let mut out = header;
+    out.push_str(&format!("@@ -0,0 +1,{total_lines} @@\n"));
+    if out.len() >= budget {
+        return (String::new(), true, false);
+    }
+    let mut cut = false;
+    for line in text.split_inclusive('\n') {
+        let (body, has_newline) = match line.strip_suffix('\n') {
+            Some(body) => (body, true),
+            None => (line, false),
+        };
+        let mut piece = String::with_capacity(body.len() + 48);
+        piece.push('+');
+        piece.push_str(body);
+        piece.push('\n');
+        if !has_newline {
+            piece.push_str("\\ No newline at end of file\n");
+        }
+        if out.len() + piece.len() > budget {
+            cut = true;
+            break;
+        }
+        out.push_str(&piece);
+    }
+    if cut && out.len() == header_len {
+        return (String::new(), true, false);
+    }
+    let (clamped_text, clamped) = clamp_diff_lines(&out, MAX_REVIEW_LINE_CHARS);
+    (clamped_text, cut, clamped)
+}
+
+/// `HEAD^{commit}` when the repository has at least one commit.
+fn head_commit(runner: &GitRunner) -> Result<Option<String>, SnapshotError> {
+    let output = runner.run_output(
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            "HEAD^{commit}",
+        ],
+        4096,
+    )?;
+    if !output.success || output.truncated {
+        return Ok(None);
+    }
+    let sha = trim_text(&output.stdout);
+    if is_hex_oid(&sha) {
+        Ok(Some(sha))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Resolve a ref (base branch, remote HEAD target, …) to a commit SHA.
+fn resolve_commit(runner: &GitRunner, reference: &str) -> Option<String> {
+    if reference.is_empty() || reference.chars().any(char::is_control) {
+        return None;
+    }
+    let spec = format!("{reference}^{{commit}}");
+    let output = runner
+        .run_output(
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &spec,
+            ],
+            4096,
+        )
+        .ok()?;
+    if !output.success || output.truncated {
+        return None;
+    }
+    let sha = trim_text(&output.stdout);
+    if is_hex_oid(&sha) {
+        Some(sha)
+    } else {
+        None
+    }
+}
+
+/// Resolve the Branch source's base: validated explicit ref, or auto default.
+fn resolve_branch_base(
+    runner: &GitRunner,
+    info: &ReviewGitInfo,
+    explicit: Option<&str>,
+) -> Result<(String, String), SnapshotError> {
+    match explicit {
+        Some(raw) => {
+            let label = raw.trim();
+            if label.is_empty() {
+                return Err(SnapshotError::Other("Base ref cannot be empty.".to_owned()));
+            }
+            if label.chars().count() > MAX_REVIEW_BASE_LABEL_CHARS {
+                return Err(SnapshotError::Other(
+                    "Invalid base ref: too long.".to_owned(),
+                ));
+            }
+            if label.chars().any(char::is_control) || label.starts_with('-') {
+                let shown: String = label.chars().take(MAX_ERROR_LABEL_CHARS).collect();
+                return Err(SnapshotError::Other(format!("Invalid base ref `{shown}`.")));
+            }
+            let sha = resolve_commit(runner, label).ok_or_else(|| {
+                let shown: String = label.chars().take(MAX_ERROR_LABEL_CHARS).collect();
+                SnapshotError::Other(format!("Unknown base ref `{shown}`."))
+            })?;
+            Ok((label.to_owned(), sha))
+        }
+        None => {
+            let label = info
+                .default_base
+                .clone()
+                .ok_or_else(|| SnapshotError::Other("No review base available.".to_owned()))?;
+            let sha = resolve_commit(runner, &label)
+                .ok_or_else(|| SnapshotError::Other("No review base available.".to_owned()))?;
+            Ok((label, sha))
+        }
+    }
+}
+
+/// `git merge-base <base> HEAD`; a clean error when the histories are unrelated.
+fn merge_base(runner: &GitRunner, base_sha: &str, label: &str) -> Result<String, SnapshotError> {
+    let output = runner.run_output(&["merge-base", base_sha, "HEAD"], 4096)?;
+    if !output.success || output.truncated {
+        return Err(SnapshotError::Other(format!(
+            "No merge base available for {label}."
+        )));
+    }
+    let sha = trim_text(&output.stdout);
+    if is_hex_oid(&sha) {
+        Ok(sha)
+    } else {
+        Err(SnapshotError::Other(format!(
+            "No merge base available for {label}."
+        )))
+    }
+}
+
+/// Tracked changes between `diff_ref` (`HEAD` or a merge-base SHA) and the
+/// working tree, with rename/copy detection.
+struct TrackedChanges {
+    entries: Vec<StatusEntry>,
+    stats: HashMap<String, NumstatEntry>,
+    truncated: bool,
+}
+
+fn collect_tracked(runner: &GitRunner, diff_ref: &str) -> Result<TrackedChanges, SnapshotError> {
+    let name_args = [
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-M",
+        "-C",
+        "--find-copies-harder",
+        "--relative",
+        "--name-status",
+        "-z",
+        diff_ref,
+        "--",
+        ".",
+    ];
+    let name_output = runner.run_output(&name_args, MAX_REVIEW_GIT_LIST_BYTES)?;
+    if !name_output.success && !name_output.truncated {
+        return Err(runner.failure(&name_args, &name_output));
+    }
+    let mut truncated = name_output.truncated;
+    let mut entries = parse_name_status_lenient(&name_output.stdout, name_output.truncated)?;
+    // Defense in depth: only workspace-relative paths that pass the shared
+    // path validator are ever joined to the workspace or passed to Git.
+    entries.retain(|entry| {
+        // Git paths are bytes; lossy decoding of an invalid-UTF-8 filename is
+        // not a usable pathspec, so skip and flag it as an omission.
+        let path_ok =
+            !entry.path.contains('\u{FFFD}') && validate_relative_path(&entry.path).is_ok();
+        let old_ok = entry
+            .old_path
+            .as_deref()
+            .is_none_or(|old| !old.contains('\u{FFFD}') && validate_relative_path(old).is_ok());
+        let keep = path_ok && old_ok;
+        if !keep {
+            truncated = true;
+        }
+        keep
+    });
+
+    let numstat_args = [
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-M",
+        "-C",
+        "--find-copies-harder",
+        "--relative",
+        "--numstat",
+        "-z",
+        diff_ref,
+        "--",
+        ".",
+    ];
+    let numstat_output = runner.run_output(&numstat_args, MAX_REVIEW_GIT_LIST_BYTES)?;
+    if !numstat_output.success && !numstat_output.truncated {
+        return Err(runner.failure(&numstat_args, &numstat_output));
+    }
+    truncated |= numstat_output.truncated;
+    let stats = parse_numstat(&numstat_output.stdout)?;
+
+    Ok(TrackedChanges {
+        entries,
+        stats,
+        truncated,
+    })
+}
+
+/// Parse `--name-status -z` output, tolerating a list cut at the output cap by
+/// dropping trailing tokens until the remaining records are complete.
+fn parse_name_status_lenient(
+    raw: &[u8],
+    truncated: bool,
+) -> Result<Vec<StatusEntry>, SnapshotError> {
+    match parse_name_status(raw) {
+        Ok(entries) => Ok(entries),
+        Err(_) if truncated => {
+            let mut tokens: Vec<&[u8]> = raw
+                .split(|byte| *byte == 0)
+                .filter(|token| !token.is_empty())
+                .collect();
+            while !tokens.is_empty() {
+                tokens.pop();
+                let mut candidate = Vec::new();
+                for (index, token) in tokens.iter().enumerate() {
+                    if index > 0 {
+                        candidate.push(0);
+                    }
+                    candidate.extend_from_slice(token);
+                }
+                if let Ok(entries) = parse_name_status(&candidate) {
+                    return Ok(entries);
+                }
+            }
+            Ok(Vec::new())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Workspace-relative paths from `git status --porcelain=v1 -z`.
+///
+/// With `untracked_only` only `??` entries are returned (the tracked side is
+/// covered by `git diff HEAD`). Without it every status entry is returned,
+/// which is what the unborn-HEAD path uses: there is no baseline commit, so
+/// every existing file with any status becomes an added file. Paths are
+/// converted from Git's repository-root-relative status output to workspace
+/// relative paths (important when the workspace is a subdirectory).
+fn collect_worktree_paths(
+    runner: &GitRunner,
+    repo: &RepoContext,
+    untracked_only: bool,
+) -> Result<(Vec<String>, bool), SnapshotError> {
+    let args = [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--no-renames",
+        "--",
+        ".",
+    ];
+    let output = runner.run_output(&args, MAX_REVIEW_GIT_LIST_BYTES)?;
+    if !output.success && !output.truncated {
+        return Err(runner.failure(&args, &output));
+    }
+    let mut truncated = output.truncated;
+    let mut paths: Vec<String> = Vec::new();
+    for chunk in output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|chunk| !chunk.is_empty())
+    {
+        if chunk.len() < 4 {
+            truncated = true;
+            continue;
+        }
+        let code = &chunk[..2];
+        if untracked_only && code != b"??" {
+            continue;
+        }
+        let raw = String::from_utf8_lossy(&chunk[3..]).into_owned();
+        if raw.contains('\u{FFFD}') {
+            truncated = true;
+            continue;
+        }
+        let Some(relative) = strip_workspace_prefix(repo, &raw) else {
+            continue;
+        };
+        match validate_relative_path(&relative) {
+            Ok(_) => {
+                // `git status` lists a nested repository as `dir/`; the review
+                // never descends into it and flags the omission as truncated.
+                let is_dir = std::fs::symlink_metadata(repo.workspace.join(&relative))
+                    .is_ok_and(|metadata| metadata.is_dir());
+                if is_dir {
+                    truncated = true;
+                } else {
+                    paths.push(relative);
+                }
+            }
+            Err(_) => truncated = true,
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    Ok((paths, truncated))
+}
+
+/// Convert a repository-root-relative status path into a workspace-relative
+/// one; paths outside the workspace are ignored.
+fn strip_workspace_prefix(repo: &RepoContext, raw: &str) -> Option<String> {
+    if repo.prefix.is_empty() {
+        return Some(raw.to_owned());
+    }
+    raw.strip_prefix(&repo.prefix).map(str::to_owned)
+}
+
+/// Gather current branch, candidate base refs and the auto default base.
+fn inspect_repo(runner: &GitRunner) -> ReviewGitInfo {
+    let current_branch = current_branch(runner);
+    let local_branches = local_branch_names(runner);
+    let remote_branches = remote_branch_names(runner);
+    let primary = primary_remote(runner);
+
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(remote) = &primary {
+        if let Some(target) = symbolic_ref(runner, &format!("refs/remotes/{remote}/HEAD")) {
+            if let Some(name) = target.strip_prefix("refs/remotes/") {
+                candidates.push(name.to_owned());
+            }
+        }
+    }
+    if let Some(configured) = configured_init_branch(runner) {
+        if local_branches.iter().any(|branch| branch == &configured) {
+            candidates.push(configured);
+        }
+    }
+    for root_name in ["main", "master"] {
+        if local_branches.iter().any(|branch| branch == root_name) {
+            candidates.push(root_name.to_owned());
+        }
+    }
+    if let Some(remote) = &primary {
+        for root_name in ["main", "master"] {
+            let label = format!("{remote}/{root_name}");
+            if remote_branches.iter().any(|branch| branch == &label) {
+                candidates.push(label);
+            }
+        }
+    }
+    if let Some(upstream) = upstream_branch(runner) {
+        candidates.push(upstream);
+    }
+    let mut seen: Vec<String> = Vec::new();
+    candidates.retain(|candidate| {
+        if seen.iter().any(|existing| existing == candidate) {
+            false
+        } else {
+            seen.push(candidate.clone());
+            true
+        }
+    });
+    let default_base = candidates
+        .iter()
+        .find(|candidate| resolve_commit(runner, candidate).is_some())
+        .cloned();
+
+    let mut bases: Vec<String> = Vec::new();
+    if let Some(default) = &default_base {
+        bases.push(default.clone());
+    }
+    for branch in &local_branches {
+        if current_branch.as_deref() == Some(branch.as_str()) {
+            continue;
+        }
+        if bases.iter().any(|existing| existing == branch) {
+            continue;
+        }
+        bases.push(branch.clone());
+    }
+    for branch in &remote_branches {
+        if bases.iter().any(|existing| existing == branch) {
+            continue;
+        }
+        bases.push(branch.clone());
+    }
+    bases.truncate(MAX_REVIEW_BASES);
+
+    ReviewGitInfo {
+        is_git: true,
+        current_branch,
+        bases,
+        default_base,
+    }
+}
+
+fn symbolic_ref(runner: &GitRunner, reference: &str) -> Option<String> {
+    let output = runner
+        .run_output(&["symbolic-ref", "--quiet", reference], 4096)
+        .ok()?;
+    if !output.success || output.truncated {
+        return None;
+    }
+    let text = trim_text(&output.stdout);
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn current_branch(runner: &GitRunner) -> Option<String> {
+    let output = runner
+        .run_output(&["symbolic-ref", "--quiet", "--short", "HEAD"], 4096)
+        .ok()?;
+    if !output.success || output.truncated {
+        return None;
+    }
+    let text = trim_text(&output.stdout);
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn local_branch_names(runner: &GitRunner) -> Vec<String> {
+    let output = runner
+        .run_output(
+            &[
+                "for-each-ref",
+                "--sort=refname",
+                "--format=%(refname:short)",
+                "refs/heads",
+            ],
+            256 * 1024,
+        )
+        .ok();
+    let Some(output) = output else {
+        return Vec::new();
+    };
+    if !output.success {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn remote_branch_names(runner: &GitRunner) -> Vec<String> {
+    let output = runner
+        .run_output(
+            &[
+                "for-each-ref",
+                "--sort=refname",
+                "--format=%(refname:short)%00%(symref)",
+                "refs/remotes",
+            ],
+            256 * 1024,
+        )
+        .ok();
+    let Some(output) = output else {
+        return Vec::new();
+    };
+    if !output.success {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(2, '\0');
+            let name = parts.next().unwrap_or("").trim();
+            let symref = parts.next().unwrap_or("");
+            if name.is_empty() || !symref.is_empty() {
+                return None;
+            }
+            Some(name.to_owned())
+        })
+        .collect()
+}
+
+fn primary_remote(runner: &GitRunner) -> Option<String> {
+    let output = runner.run_output(&["remote"], 64 * 1024).ok()?;
+    if !output.success {
+        return None;
+    }
+    let remotes: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if remotes.iter().any(|remote| remote == "origin") {
+        return Some("origin".to_owned());
+    }
+    if remotes.len() == 1 {
+        return remotes.first().cloned();
+    }
+    if remotes.iter().any(|remote| remote == "upstream") {
+        return Some("upstream".to_owned());
+    }
+    remotes.first().cloned()
+}
+
+fn configured_init_branch(runner: &GitRunner) -> Option<String> {
+    let output = runner
+        .run_output(&["config", "--get", "init.defaultBranch"], 4096)
+        .ok()?;
+    if !output.success || output.truncated {
+        return None;
+    }
+    let text = trim_text(&output.stdout);
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn upstream_branch(runner: &GitRunner) -> Option<String> {
+    let output = runner
+        .run_output(
+            &[
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "@{upstream}",
+            ],
+            4096,
+        )
+        .ok()?;
+    if !output.success || output.truncated {
+        return None;
+    }
+    let text = trim_text(&output.stdout);
+    if text.is_empty() || text == "@{upstream}" {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+// ===========================================================================
+// Tests — real temporary Git repositories (T68). Every test builds its own
+// repo under a `TempDir`, configures a local identity under an isolated global
+// config for setup commands and never touches $HOME or the network.
+// ===========================================================================
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    struct RepoFixture {
+        root: PathBuf,
+        workspace: PathBuf,
+        _temp: TempDir,
+    }
+
+    impl RepoFixture {
+        fn new() -> Self {
+            Self::with_default_branch("main")
+        }
+
+        fn with_default_branch(branch: &str) -> Self {
+            let temp = tempfile::tempdir().expect("temp dir");
+            let root = temp.path().to_path_buf();
+            let workspace = root.join("repo");
+            std::fs::create_dir_all(&workspace).expect("create repo dir");
+            let fixture = Self {
+                root,
+                workspace,
+                _temp: temp,
+            };
+            fixture.git(&["init", "-q", "-b", branch]);
+            fixture.git(&["config", "user.email", "review@example.com"]);
+            fixture.git(&["config", "user.name", "Review Test"]);
+            fixture.git(&["config", "commit.gpgsign", "false"]);
+            fixture
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            git_in(&self.workspace, args)
+        }
+
+        fn write(&self, relative: &str, content: &str) {
+            write_bytes(&self.workspace, relative, content.as_bytes());
+        }
+
+        fn write_bytes(&self, relative: &str, content: &[u8]) {
+            write_bytes(&self.workspace, relative, content);
+        }
+
+        fn remove(&self, relative: &str) {
+            std::fs::remove_file(self.workspace.join(relative)).expect("remove workspace file");
+        }
+
+        fn commit(&self, message: &str) {
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-q", "-m", message]);
+        }
+
+        fn review(&self, source: ReviewSource, base: Option<&str>) -> SessionReview {
+            review_git_changes(&self.workspace, Uuid::new_v4(), source, base)
+                .expect("review succeeds")
+        }
+    }
+
+    fn git_in(directory: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(directory)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", null_config())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "`git {}` failed: {}\n{}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim(),
+            String::from_utf8_lossy(&output.stdout).trim()
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn null_config() -> &'static str {
+        if cfg!(windows) {
+            "NUL"
+        } else {
+            "/dev/null"
+        }
+    }
+
+    fn write_bytes(workspace: &Path, relative: &str, content: &[u8]) {
+        let path = workspace.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent");
+        }
+        std::fs::write(&path, content).expect("write file");
+    }
+
+    fn numbered(prefix: &str, lines: usize) -> String {
+        let mut out = String::new();
+        for index in 0..lines {
+            out.push_str(&format!("{prefix} line {index:02}\n"));
+        }
+        out
+    }
+
+    fn file<'a>(review: &'a SessionReview, path: &str) -> &'a ReviewFile {
+        review
+            .files
+            .iter()
+            .find(|file| file.path == path)
+            .unwrap_or_else(|| panic!("review is missing `{path}`: {:?}", review.files))
+    }
+
+    fn paths(review: &SessionReview) -> Vec<&str> {
+        review.files.iter().map(|file| file.path.as_str()).collect()
+    }
+
+    /// Deterministic recursive digest: relative path → bytes (covers the whole
+    /// workspace including `.git`, so any write, lock or index refresh shows).
+    fn dir_digest(root: &Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(root: &Path, directory: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+            let mut entries: Vec<_> = std::fs::read_dir(directory)
+                .expect("read dir")
+                .map(|entry| entry.expect("entry"))
+                .collect();
+            entries.sort_by_key(|entry| entry.path());
+            for entry in entries {
+                let path = entry.path();
+                let metadata = std::fs::symlink_metadata(&path).expect("metadata");
+                if metadata.is_dir() {
+                    walk(root, &path, out);
+                } else if metadata.file_type().is_symlink() {
+                    let relative = path
+                        .strip_prefix(root)
+                        .expect("under root")
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let target = std::fs::read_link(&path)
+                        .expect("read link")
+                        .to_string_lossy()
+                        .into_owned();
+                    out.push((relative, target.into_bytes()));
+                } else {
+                    let relative = path
+                        .strip_prefix(root)
+                        .expect("under root")
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    out.push((relative, std::fs::read(&path).expect("read file")));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[test]
+    fn uncommitted_reviews_staged_unstaged_untracked_binary_and_is_read_only() {
+        let fixture = RepoFixture::new();
+        fixture.write(".gitignore", "ignored.txt\n");
+        fixture.write("tracked.txt", "one\ntwo\n");
+        fixture.write("staged.txt", "staged before\n");
+        fixture.write("deleted.txt", "gone\n");
+        fixture.write("keep.txt", "keep\n");
+        fixture.write_bytes("tracked.bin", b"before\0binary\x01");
+        fixture.commit("initial");
+
+        // Staged modification.
+        fixture.write("staged.txt", "staged after\n");
+        fixture.git(&["add", "staged.txt"]);
+        // Unstaged modification, deletion and binary modification.
+        fixture.write("tracked.txt", "one\nTWO\n");
+        fixture.remove("deleted.txt");
+        fixture.write_bytes("tracked.bin", b"after\0binary\x02");
+        // Staged new file.
+        fixture.write("staged-new.txt", "fresh\n");
+        fixture.git(&["add", "staged-new.txt"]);
+        // Untracked: text with a space, nested path, empty file, binary and
+        // invalid UTF-8.
+        fixture.write("new file.txt", "alpha\nbeta\n");
+        fixture.write("sub/notes/new.md", "hello\n");
+        fixture.write("empty.txt", "");
+        fixture.write_bytes("image.bin", b"png\0data");
+        fixture.write_bytes("latin1.txt", b"caf\xe9\n");
+        // Ignored files never appear.
+        fixture.write("ignored.txt", "ignore me\n");
+        fixture.write("sub/ignored.log", "ignored log\n");
+        fixture.git(&["config", "status.showUntrackedFiles", "no"]);
+        fixture.write(".git/info/exclude", "*.log\n");
+
+        let workspace_before = dir_digest(&fixture.workspace);
+        let review = fixture.review(ReviewSource::Uncommitted, None);
+
+        assert_eq!(review.source, ReviewSource::Uncommitted);
+        assert_eq!(review.label.as_deref(), Some("Working tree"));
+        assert!(review.base.is_none());
+        assert!(review.baseline.is_none());
+        assert!(review.is_git);
+        assert_eq!(review.current_branch.as_deref(), Some("main"));
+        assert_eq!(review.bases, vec!["main".to_owned()]);
+        assert_eq!(
+            paths(&review),
+            vec![
+                "deleted.txt",
+                "empty.txt",
+                "image.bin",
+                "latin1.txt",
+                "new file.txt",
+                "staged-new.txt",
+                "staged.txt",
+                "sub/notes/new.md",
+                "tracked.bin",
+                "tracked.txt",
+            ]
+        );
+        assert!(!paths(&review).contains(&"ignored.txt"));
+        assert!(!paths(&review).contains(&"sub/ignored.log"));
+        assert!(!paths(&review).contains(&"keep.txt"));
+
+        let deleted = file(&review, "deleted.txt");
+        assert_eq!(deleted.status, ReviewFileStatus::Deleted);
+        assert_eq!((deleted.additions, deleted.deletions), (0, 1));
+        assert!(deleted.diff.contains("-gone"));
+        assert!(deleted.diff.contains("+++ /dev/null"));
+        assert!(!deleted.binary && !deleted.truncated);
+        assert!(deleted.old_path.is_none());
+
+        let empty = file(&review, "empty.txt");
+        assert_eq!(empty.status, ReviewFileStatus::Added);
+        assert_eq!((empty.additions, empty.deletions), (0, 0));
+        assert!(empty.diff.contains("new file mode 100644"));
+        assert!(!empty.binary && !empty.truncated);
+
+        let image = file(&review, "image.bin");
+        assert_eq!(image.status, ReviewFileStatus::Added);
+        assert!(image.binary);
+        assert!(image.diff.is_empty());
+        assert_eq!((image.additions, image.deletions), (0, 0));
+        assert!(!image.truncated);
+
+        let latin1 = file(&review, "latin1.txt");
+        assert_eq!(latin1.status, ReviewFileStatus::Added);
+        assert!(latin1.binary, "invalid UTF-8 is treated as binary");
+        assert!(latin1.diff.is_empty());
+
+        let spaced = file(&review, "new file.txt");
+        assert_eq!(spaced.status, ReviewFileStatus::Added);
+        assert_eq!((spaced.additions, spaced.deletions), (2, 0));
+        assert!(spaced.diff.contains("+alpha") && spaced.diff.contains("+beta"));
+        assert!(spaced.diff.contains("new file mode 100644"));
+        assert!(spaced.diff.contains("--- /dev/null"));
+        assert!(!spaced.binary && !spaced.truncated);
+
+        let nested = file(&review, "sub/notes/new.md");
+        assert_eq!(nested.status, ReviewFileStatus::Added);
+        assert!(nested.diff.contains("+hello"));
+
+        let staged_new = file(&review, "staged-new.txt");
+        assert_eq!(staged_new.status, ReviewFileStatus::Added);
+        assert_eq!((staged_new.additions, staged_new.deletions), (1, 0));
+        assert!(staged_new.diff.contains("+fresh"));
+
+        // Staged change: one net diff for the file, not a repeated staged +
+        // unstaged pair.
+        let staged = file(&review, "staged.txt");
+        assert_eq!(staged.status, ReviewFileStatus::Modified);
+        assert_eq!((staged.additions, staged.deletions), (1, 1));
+        assert!(staged.diff.contains("-staged before") && staged.diff.contains("+staged after"));
+        assert_eq!(staged.diff.matches("diff --git").count(), 1);
+
+        let tracked_bin = file(&review, "tracked.bin");
+        assert_eq!(tracked_bin.status, ReviewFileStatus::Modified);
+        assert!(tracked_bin.binary);
+        assert!(tracked_bin.diff.is_empty());
+
+        let tracked = file(&review, "tracked.txt");
+        assert_eq!(tracked.status, ReviewFileStatus::Modified);
+        assert_eq!((tracked.additions, tracked.deletions), (1, 1));
+        assert!(tracked.diff.contains("-two") && tracked.diff.contains("+TWO"));
+        assert!(tracked.diff.contains("--- a/tracked.txt"));
+        assert!(tracked.diff.contains("+++ b/tracked.txt"));
+
+        assert_eq!(
+            (
+                review.totals.files,
+                review.totals.additions,
+                review.totals.deletions,
+                review.totals.truncated,
+            ),
+            (10, 6, 3, false)
+        );
+
+        // Read-only: workspace, `.git` (index + objects + config + info) and the
+        // absence of lock/temp files are unchanged by the review.
+        assert_eq!(dir_digest(&fixture.workspace), workspace_before);
+        assert!(!fixture.workspace.join(".git/index.lock").exists());
+        assert!(!fixture.workspace.join(".git/HEAD.lock").exists());
+    }
+
+    #[test]
+    fn uncommitted_handles_an_unborn_head_without_commits() {
+        let fixture = RepoFixture::new();
+        fixture.write("a.txt", "first\n");
+        fixture.git(&["add", "a.txt"]);
+        // Edit after staging: the worktree bytes are what the review shows.
+        fixture.write("a.txt", "second\n");
+        fixture.write("b.txt", "bee\n");
+        fixture.write("sub/c.txt", "sea\n");
+        fixture.git(&["add", "sub/c.txt"]);
+        // Staged then removed again: no net file against the empty tree.
+        fixture.write("vanished.txt", "temp\n");
+        fixture.git(&["add", "vanished.txt"]);
+        fixture.remove("vanished.txt");
+
+        let before = dir_digest(&fixture.workspace);
+        let review = fixture.review(ReviewSource::Uncommitted, None);
+        assert_eq!(review.source, ReviewSource::Uncommitted);
+        assert_eq!(review.label.as_deref(), Some("Working tree"));
+        assert!(review.baseline.is_none());
+        assert!(review.is_git);
+        assert_eq!(review.current_branch.as_deref(), Some("main"));
+        assert!(review.bases.is_empty(), "an unborn branch has no base refs");
+        assert_eq!(paths(&review), vec!["a.txt", "b.txt", "sub/c.txt"]);
+        for path in ["a.txt", "b.txt", "sub/c.txt"] {
+            let entry = file(&review, path);
+            assert_eq!(entry.status, ReviewFileStatus::Added);
+            assert!(!entry.binary);
+            assert!(!entry.truncated);
+            assert!(entry.diff.contains("new file mode 100644"));
+            assert!(entry.diff.contains("--- /dev/null"));
+        }
+        assert!(
+            file(&review, "a.txt").diff.contains("+second"),
+            "worktree content wins over the staged snapshot"
+        );
+        assert!(!file(&review, "a.txt").diff.contains("+first"));
+        assert_eq!((review.totals.additions, review.totals.deletions), (3, 0));
+        assert_eq!(review.totals.files, 3);
+        assert!(!review.totals.truncated);
+        assert_eq!(dir_digest(&fixture.workspace), before);
+        assert!(!fixture.workspace.join(".git/index.lock").exists());
+
+        // Branch review needs a commit to compare against: clean error.
+        let error = review_git_changes(
+            &fixture.workspace,
+            Uuid::new_v4(),
+            ReviewSource::Branch,
+            None,
+        )
+        .expect_err("unborn branch review must fail cleanly");
+        assert!(
+            error.to_string().contains("No commits yet"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn clean_non_git_and_auto_base_on_the_current_branch() {
+        let fixture = RepoFixture::new();
+        fixture.write("a.txt", "a\n");
+        fixture.commit("initial");
+
+        let clean = fixture.review(ReviewSource::Uncommitted, None);
+        assert!(clean.files.is_empty());
+        assert_eq!(clean.totals.files, 0);
+        assert!(!clean.totals.truncated);
+        assert_eq!(clean.label.as_deref(), Some("Working tree"));
+        assert!(clean.is_git);
+
+        // Branch review on the base branch itself compares HEAD with the
+        // worktree, so uncommitted edits still show up (no double counting).
+        fixture.write("a.txt", "a changed\n");
+        let on_main = fixture.review(ReviewSource::Branch, None);
+        assert_eq!(on_main.base.as_deref(), Some("main"));
+        assert_eq!(on_main.label.as_deref(), Some("vs main"));
+        assert_eq!(paths(&on_main), vec!["a.txt"]);
+        assert_eq!(on_main.files[0].status, ReviewFileStatus::Modified);
+        assert!(on_main.files[0].diff.contains("+a changed"));
+
+        // Non-Git workspace: clean error for both Git sources and harmless
+        // metadata for a session review.
+        let non_git = tempfile::tempdir().expect("non-git temp dir");
+        std::fs::write(non_git.path().join("plain.txt"), "plain\n").expect("write plain file");
+        for source in [ReviewSource::Uncommitted, ReviewSource::Branch] {
+            let error = review_git_changes(non_git.path(), Uuid::new_v4(), source, None)
+                .expect_err("non-git workspace must fail cleanly");
+            assert_eq!(error.to_string(), "Not a git repository.", "{error}");
+        }
+        let info = review_git_metadata(non_git.path());
+        assert!(!info.is_git);
+        assert!(info.current_branch.is_none());
+        assert!(info.bases.is_empty());
+
+        // A missing workspace path is a clean error too, not a panic.
+        let missing = non_git.path().join("does-not-exist");
+        let error = review_git_changes(&missing, Uuid::new_v4(), ReviewSource::Uncommitted, None)
+            .expect_err("missing workspace");
+        assert!(error.to_string().contains("not accessible"), "{error}");
+    }
+
+    #[test]
+    fn uncommitted_detects_staged_renames_and_copies() {
+        let fixture = RepoFixture::new();
+        fixture.write("old.txt", &numbered("old", 20));
+        fixture.write("source.txt", &numbered("source", 20));
+        fixture.commit("initial");
+
+        fixture.git(&["mv", "old.txt", "new.txt"]);
+        let mut renamed = numbered("old", 20);
+        renamed.push_str("old line 21\n");
+        fixture.write("new.txt", &renamed);
+        let mut copied = numbered("source", 20);
+        copied.push_str("source line 21\n");
+        fixture.write("copy.txt", &copied);
+        fixture.git(&["add", "copy.txt"]);
+
+        let review = fixture.review(ReviewSource::Uncommitted, None);
+        assert_eq!(paths(&review), vec!["copy.txt", "new.txt"]);
+
+        let rename = file(&review, "new.txt");
+        assert_eq!(rename.status, ReviewFileStatus::Renamed);
+        assert_eq!(rename.old_path.as_deref(), Some("old.txt"));
+        assert_eq!((rename.additions, rename.deletions), (1, 0));
+        assert!(!rename.binary && !rename.truncated);
+        assert!(
+            rename.diff.contains("rename from old.txt"),
+            "{}",
+            rename.diff
+        );
+        assert!(rename.diff.contains("rename to new.txt"), "{}", rename.diff);
+        assert!(rename.diff.contains("+old line 21"));
+
+        let copy = file(&review, "copy.txt");
+        assert_eq!(copy.status, ReviewFileStatus::Added);
+        assert_eq!(copy.old_path.as_deref(), Some("source.txt"));
+        assert_eq!((copy.additions, copy.deletions), (1, 0));
+        assert!(copy.diff.contains("copy from source.txt"), "{}", copy.diff);
+        assert!(copy.diff.contains("copy to copy.txt"), "{}", copy.diff);
+        assert!(copy.diff.contains("+source line 21"));
+
+        assert_eq!(review.totals.files, 2);
+        assert_eq!((review.totals.additions, review.totals.deletions), (2, 0));
+        assert!(!review.totals.truncated);
+    }
+
+    #[test]
+    fn branch_reviews_committed_and_uncommitted_work_against_the_merge_base() {
+        let fixture = RepoFixture::new();
+        fixture.write("app.txt", "v1\n");
+        fixture.write("old.txt", "gone\n");
+        fixture.write("lib.txt", &numbered("lib", 5));
+        fixture.write("work.txt", "work\n");
+        fixture.write("main-only.txt", "main\n");
+        fixture.commit("initial");
+        let initial = fixture.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+        fixture.git(&["checkout", "-q", "-b", "feature"]);
+        fixture.write("app.txt", "v2\n");
+        fixture.remove("old.txt");
+        fixture.git(&["mv", "lib.txt", "lib2.txt"]);
+        let mut lib = numbered("lib", 5);
+        lib.push_str("lib line 6\n");
+        fixture.write("lib2.txt", &lib);
+        fixture.write("feature.txt", "feature\n");
+        fixture.commit("feature work");
+
+        // Main advances after the branch diverged: its commit must NOT appear
+        // in the branch review (the merge base is the initial commit).
+        fixture.git(&["checkout", "-q", "main"]);
+        fixture.write("main-only.txt", "main changed\n");
+        fixture.commit("main moves");
+        fixture.git(&["checkout", "-q", "feature"]);
+
+        // Uncommitted + untracked work on the branch is included, matching
+        // OpenCode's Branch source (merge-base → working tree).
+        fixture.write("work.txt", "work dirty\n");
+        fixture.write("draft.txt", "draft\n");
+
+        let review = fixture.review(ReviewSource::Branch, None);
+        assert_eq!(review.source, ReviewSource::Branch);
+        assert_eq!(review.base.as_deref(), Some("main"));
+        assert_eq!(review.label.as_deref(), Some("vs main"));
+        assert_eq!(review.current_branch.as_deref(), Some("feature"));
+        assert_eq!(review.bases.first().map(String::as_str), Some("main"));
+        assert!(review.is_git);
+        assert!(review.baseline.is_none());
+        assert_eq!(
+            paths(&review),
+            vec![
+                "app.txt",
+                "draft.txt",
+                "feature.txt",
+                "lib2.txt",
+                "old.txt",
+                "work.txt",
+            ]
+        );
+        assert!(!paths(&review).contains(&"main-only.txt"));
+
+        assert_eq!(file(&review, "app.txt").status, ReviewFileStatus::Modified);
+        assert!(file(&review, "app.txt").diff.contains("+v2"));
+        assert_eq!(file(&review, "old.txt").status, ReviewFileStatus::Deleted);
+        assert_eq!(file(&review, "lib2.txt").status, ReviewFileStatus::Renamed);
+        assert_eq!(
+            file(&review, "lib2.txt").old_path.as_deref(),
+            Some("lib.txt")
+        );
+        assert!(file(&review, "lib2.txt")
+            .diff
+            .contains("rename from lib.txt"));
+        assert_eq!(file(&review, "feature.txt").status, ReviewFileStatus::Added);
+        assert_eq!(file(&review, "work.txt").status, ReviewFileStatus::Modified);
+        assert!(file(&review, "work.txt").diff.contains("+work dirty"));
+        assert_eq!(file(&review, "draft.txt").status, ReviewFileStatus::Added);
+        assert!(file(&review, "draft.txt").diff.contains("+draft"));
+        assert!(!review.totals.truncated);
+
+        // Explicit base override: a branch pointing at the same merge base.
+        fixture.git(&["branch", "release", &initial]);
+        let explicit = fixture.review(ReviewSource::Branch, Some("main"));
+        assert_eq!(explicit.base.as_deref(), Some("main"));
+        assert_eq!(paths(&explicit), paths(&review));
+        let release = fixture.review(ReviewSource::Branch, Some("release"));
+        assert_eq!(release.base.as_deref(), Some("release"));
+        assert_eq!(release.label.as_deref(), Some("vs release"));
+        assert!(
+            release.bases.iter().any(|candidate| candidate == "release"),
+            "explicit base missing from the selector options: {:?}",
+            release.bases
+        );
+        assert_eq!(paths(&release), paths(&review));
+
+        // Invalid explicit bases are clean errors and never reach Git as
+        // options or revision ranges.
+        for (base, expected) in [
+            ("does-not-exist", "Unknown base ref `does-not-exist`."),
+            ("--output=/tmp/truongcode-review", "Invalid base ref"),
+            ("   ", "Base ref cannot be empty."),
+            ("main\n--all", "Invalid base ref"),
+        ] {
+            let error = review_git_changes(
+                &fixture.workspace,
+                Uuid::new_v4(),
+                ReviewSource::Branch,
+                Some(base),
+            )
+            .expect_err("invalid base must be rejected");
+            assert!(
+                error.to_string().contains(expected),
+                "base {base:?}: {error} (expected {expected:?})"
+            );
+        }
+
+        // On the base branch itself the merge base is HEAD: only the working
+        // tree diff remains (the dirty work.txt carried across the checkout and
+        // the untracked draft), never main-only history.
+        fixture.git(&["checkout", "-q", "main"]);
+        let on_main = fixture.review(ReviewSource::Branch, None);
+        assert_eq!(on_main.base.as_deref(), Some("main"));
+        assert_eq!(paths(&on_main), vec!["draft.txt", "work.txt"]);
+
+        // A branch with no changes against its base is a clean empty review.
+        fixture.remove("draft.txt");
+        fixture.write("work.txt", "work\n");
+        fixture.git(&["checkout", "-q", "-b", "clean"]);
+        let clean = fixture.review(ReviewSource::Branch, None);
+        assert!(clean.files.is_empty());
+        assert_eq!(clean.totals.files, 0);
+        assert!(!clean.totals.truncated);
+        assert_eq!(clean.base.as_deref(), Some("main"));
+        assert_eq!(clean.label.as_deref(), Some("vs main"));
+        assert_eq!(clean.current_branch.as_deref(), Some("clean"));
+    }
+
+    #[test]
+    fn branch_auto_base_prefers_remote_head_then_init_branch_then_upstream() {
+        // 1. A configured primary remote's HEAD wins over the local main.
+        let remote = RepoFixture::new();
+        remote.write("app.txt", "v1\n");
+        remote.commit("initial");
+        let initial = remote.git(&["rev-parse", "HEAD"]).trim().to_owned();
+        remote.git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/repo.git",
+        ]);
+        remote.git(&["update-ref", "refs/remotes/origin/main", &initial]);
+        remote.git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ]);
+        remote.git(&["checkout", "-q", "-b", "feature"]);
+        remote.write("app.txt", "v2\n");
+        remote.commit("feature");
+        let review = remote.review(ReviewSource::Branch, None);
+        assert_eq!(review.base.as_deref(), Some("origin/main"));
+        assert_eq!(review.label.as_deref(), Some("vs origin/main"));
+        assert_eq!(
+            review.bases,
+            vec!["origin/main".to_owned(), "main".to_owned()]
+        );
+        assert_eq!(paths(&review), vec!["app.txt"]);
+
+        // 2. No remote: a configured init.defaultBranch selects a custom trunk.
+        let trunk = RepoFixture::with_default_branch("trunk");
+        trunk.write("app.txt", "v1\n");
+        trunk.commit("initial");
+        trunk.git(&["config", "init.defaultBranch", "trunk"]);
+        trunk.git(&["checkout", "-q", "-b", "feature"]);
+        trunk.write("app.txt", "v2\n");
+        trunk.commit("feature");
+        let review = trunk.review(ReviewSource::Branch, None);
+        assert_eq!(review.base.as_deref(), Some("trunk"));
+        assert_eq!(review.label.as_deref(), Some("vs trunk"));
+        assert_eq!(review.bases, vec!["trunk".to_owned()]);
+        assert_eq!(paths(&review), vec!["app.txt"]);
+
+        // 3. No remote / configured name / main / master: the upstream of the
+        //    current branch is the last automatic fallback.
+        let upstream = RepoFixture::with_default_branch("develop");
+        upstream.write("app.txt", "v1\n");
+        upstream.commit("initial");
+        upstream.git(&["checkout", "-q", "-b", "feature"]);
+        upstream.write("app.txt", "v2\n");
+        upstream.commit("feature");
+        upstream.git(&["branch", "--set-upstream-to=develop", "feature"]);
+        let review = upstream.review(ReviewSource::Branch, None);
+        assert_eq!(review.base.as_deref(), Some("develop"));
+        assert_eq!(review.label.as_deref(), Some("vs develop"));
+        assert_eq!(review.bases, vec!["develop".to_owned()]);
+        assert_eq!(paths(&review), vec!["app.txt"]);
+
+        // 4. A repository with no candidate base at all reports a clean error.
+        let no_base = RepoFixture::with_default_branch("wip");
+        no_base.write("app.txt", "v1\n");
+        no_base.commit("initial");
+        no_base.git(&["checkout", "-q", "-b", "feature"]);
+        let error = review_git_changes(
+            &no_base.workspace,
+            Uuid::new_v4(),
+            ReviewSource::Branch,
+            None,
+        )
+        .expect_err("no candidate base");
+        assert_eq!(error.to_string(), "No review base available.", "{error}");
+        // The selector still gets the local branches it can offer as explicit
+        // bases (the current branch is omitted).
+        let info = review_git_metadata(&no_base.workspace);
+        assert!(info.is_git);
+        assert_eq!(info.default_base, None);
+        assert_eq!(info.bases, vec!["wip".to_owned()]);
+        let explicit = review_git_changes(
+            &no_base.workspace,
+            Uuid::new_v4(),
+            ReviewSource::Branch,
+            Some("wip"),
+        )
+        .expect("explicit base works even without an auto base");
+        assert_eq!(explicit.base.as_deref(), Some("wip"));
+    }
+
+    #[test]
+    fn uncommitted_caps_file_count_untracked_size_and_long_lines() {
+        // 201 untracked files: 200 are returned, sorted, and the last is dropped.
+        let fixture = RepoFixture::new();
+        fixture.git(&["commit", "-q", "--allow-empty", "-m", "initial"]);
+        let names: Vec<String> = (0..=MAX_REVIEW_FILES)
+            .map(|index| format!("bulk/f{index:03}.txt"))
+            .collect();
+        for name in &names {
+            fixture.write(name, "x\n");
+        }
+        let review = fixture.review(ReviewSource::Uncommitted, None);
+        assert_eq!(review.files.len(), MAX_REVIEW_FILES);
+        assert_eq!(review.totals.files, MAX_REVIEW_FILES);
+        assert!(review.totals.truncated);
+        assert_eq!(review.files[0].path, "bulk/f000.txt");
+        assert_eq!(
+            review.files[MAX_REVIEW_FILES - 1].path,
+            format!("bulk/f{:03}.txt", MAX_REVIEW_FILES - 1)
+        );
+        assert!(!paths(&review).contains(&names[MAX_REVIEW_FILES].as_str()));
+
+        // Oversized untracked file: bounded diff, flagged truncated.
+        let fixture = RepoFixture::new();
+        fixture.git(&["commit", "-q", "--allow-empty", "-m", "initial"]);
+        let mut big = String::new();
+        for index in 0..3_000 {
+            big.push_str(&format!("line-{index:04} {}\n", "x".repeat(40)));
+        }
+        fixture.write("big.txt", &big);
+        let mut long = String::new();
+        long.push_str(&"y".repeat(MAX_REVIEW_LINE_CHARS * 3));
+        long.push('\n');
+        fixture.write("long.txt", &long);
+        let review = fixture.review(ReviewSource::Uncommitted, None);
+        let big_file = file(&review, "big.txt");
+        assert!(
+            big_file.truncated,
+            "oversized untracked diff must be flagged"
+        );
+        assert!(!big_file.binary);
+        assert!(big_file.diff.len() <= MAX_REVIEW_FILE_DIFF_BYTES);
+        assert!(!big_file.diff.is_empty());
+        assert!(big_file.additions > 0);
+
+        let long_file = file(&review, "long.txt");
+        assert!(long_file.truncated, "overlong line must be clamped");
+        assert!(long_file.diff.contains('…'));
+        for line in long_file.diff.split('\n') {
+            assert!(
+                line.chars().count() <= MAX_REVIEW_LINE_CHARS + 1,
+                "line kept {} chars",
+                line.chars().count()
+            );
+        }
+        assert!(review.totals.truncated);
+    }
+
+    #[test]
+    fn uncommitted_caps_the_total_diff_budget() {
+        let fixture = RepoFixture::new();
+        fixture.git(&["commit", "-q", "--allow-empty", "-m", "initial"]);
+        let names: Vec<String> = (0..10)
+            .map(|index| format!("bulk/f{index:02}.txt"))
+            .collect();
+        for name in &names {
+            let mut content = String::new();
+            for line in 0..1_600 {
+                content.push_str(&format!("bulk-{line:04} {}\n", "z".repeat(50)));
+            }
+            fixture.write(name, &content);
+        }
+        let review = fixture.review(ReviewSource::Uncommitted, None);
+        assert_eq!(review.files.len(), 10);
+        let total_diff: usize = review.files.iter().map(|file| file.diff.len()).sum();
+        assert!(
+            total_diff <= MAX_REVIEW_TOTAL_DIFF_BYTES,
+            "total diff {total_diff} exceeded the cap: {:?}",
+            review
+                .files
+                .iter()
+                .map(|file| (file.path.as_str(), file.diff.len(), file.truncated))
+                .collect::<Vec<_>>()
+        );
+        assert!(review
+            .files
+            .iter()
+            .all(|file| file.diff.len() <= MAX_REVIEW_FILE_DIFF_BYTES));
+        let omitted = review
+            .files
+            .iter()
+            .filter(|file| file.truncated && file.diff.is_empty())
+            .count();
+        assert!(
+            omitted >= 1,
+            "expected files omitted once the total budget ran out"
+        );
+        assert!(review.totals.truncated);
+        assert!(review.totals.additions > 0);
+    }
+
+    #[test]
+    fn git_review_scopes_a_subdirectory_workspace_and_linked_worktrees() {
+        let fixture = RepoFixture::new();
+        fixture.write("root.txt", "root\n");
+        fixture.write("sub/a.txt", "a before\n");
+        fixture.write("sub/nested/b.txt", "b\n");
+        fixture.commit("initial");
+
+        fixture.write("root.txt", "root changed\n");
+        fixture.write("sub/a.txt", "a after\n");
+        fixture.write("root-new.txt", "outside\n");
+        fixture.write("sub/new.txt", "inside new\n");
+
+        let sub = fixture.workspace.join("sub");
+        let review = review_git_changes(&sub, Uuid::new_v4(), ReviewSource::Uncommitted, None)
+            .expect("subdir review");
+        assert_eq!(paths(&review), vec!["a.txt", "new.txt"]);
+        assert_eq!(file(&review, "a.txt").status, ReviewFileStatus::Modified);
+        assert!(file(&review, "a.txt").diff.contains("+a after"));
+        assert!(file(&review, "a.txt").diff.contains("--- a/a.txt"));
+        assert_eq!(file(&review, "new.txt").status, ReviewFileStatus::Added);
+        assert!(file(&review, "new.txt").diff.contains("+inside new"));
+        assert!(!paths(&review).contains(&"root.txt"));
+        assert!(!paths(&review).contains(&"root-new.txt"));
+        assert!(!paths(&review).contains(&"nested/b.txt"));
+        assert_eq!(review.current_branch.as_deref(), Some("main"));
+        assert_eq!(review.bases, vec!["main".to_owned()]);
+
+        // The same workspace through the Branch source uses the same relative
+        // paths and merge base.
+        let branch = review_git_changes(&sub, Uuid::new_v4(), ReviewSource::Branch, None)
+            .expect("subdir branch review");
+        assert_eq!(branch.base.as_deref(), Some("main"));
+        assert_eq!(paths(&branch), vec!["a.txt", "new.txt"]);
+
+        // Linked worktree: reviewed at its own root, independent of the main
+        // checkout's uncommitted files.
+        let wt = fixture.root.join("wt");
+        let wt_arg = wt.to_string_lossy().into_owned();
+        fixture.git(&["worktree", "add", "-q", "-b", "wt-branch", &wt_arg, "main"]);
+        std::fs::write(wt.join("root.txt"), "root changed in main\n").expect("main change");
+        std::fs::write(wt.join("root.txt"), "wt change\n").expect("write wt root");
+        write_bytes(&wt, "wt-new.txt", b"worktree new\n");
+        let wt_before = dir_digest(&wt);
+        let wt_review = review_git_changes(&wt, Uuid::new_v4(), ReviewSource::Uncommitted, None)
+            .expect("linked worktree review");
+        assert_eq!(wt_review.current_branch.as_deref(), Some("wt-branch"));
+        assert_eq!(paths(&wt_review), vec!["root.txt", "wt-new.txt"]);
+        let wt_root = file(&wt_review, "root.txt");
+        assert_eq!(wt_root.status, ReviewFileStatus::Modified);
+        assert!(wt_root.diff.contains("+wt change"));
+        assert!(!wt_root.diff.contains("main change"));
+        assert!(wt_root.diff.contains("--- a/root.txt"));
+        assert!(wt_root.diff.contains("+++ b/root.txt"));
+        assert_eq!(dir_digest(&wt), wt_before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_review_handles_symlinks_and_skips_nested_repositories() {
+        let fixture = RepoFixture::new();
+        fixture.write("target.txt", "target\n");
+        fixture.commit("initial");
+
+        std::os::unix::fs::symlink("target.txt", fixture.workspace.join("link.txt"))
+            .expect("untracked symlink");
+        let nested = fixture.workspace.join("nested");
+        std::fs::create_dir_all(&nested).expect("nested dir");
+        git_in(&nested, &["init", "-q", "-b", "main"]);
+        std::fs::write(nested.join("inner.txt"), "inner\n").expect("nested file");
+
+        let review = fixture.review(ReviewSource::Uncommitted, None);
+        assert_eq!(paths(&review), vec!["link.txt"]);
+        let link = file(&review, "link.txt");
+        assert_eq!(link.status, ReviewFileStatus::Added);
+        assert!(!link.binary);
+        assert_eq!((link.additions, link.deletions), (1, 0));
+        assert!(link.diff.contains("new file mode 120000"), "{}", link.diff);
+        assert!(link.diff.contains("+target.txt"), "{}", link.diff);
+        // The nested repository is not descended into; its omission is flagged.
+        assert!(review.totals.truncated);
+        assert!(!paths(&review).iter().any(|path| path.starts_with("nested")));
+    }
+}

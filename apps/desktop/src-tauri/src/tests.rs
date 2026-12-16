@@ -36,7 +36,7 @@ use uuid::Uuid;
 use crate::app::{AppRuntime, DesktopOptions};
 use crate::bridge::test_support::{wait_for_event, RecordingSink};
 use crate::bridge::{EventSink, TauriEventSink};
-use crate::dto::{PermissionPatternDto, WorkspaceSnapshot};
+use crate::dto::{PermissionPatternDto, ReviewSource, WorkspaceSnapshot};
 use crate::questions::{
     PendingQuestion, QuestionAnswerInput, QuestionBroker, QuestionEventSink, QuestionResolution,
     QuestionResolved, TauriQuestionSink,
@@ -7392,6 +7392,448 @@ async fn review_session_ipc_command_is_registered_with_the_documented_wire_shape
     // The IPC review stayed read-only: edits intact, no user `.git`.
     assert_eq!(fixture.read_workspace_file("ipc-review.txt"), "after\n");
     assert!(!fixture.workspace.join(".git").exists());
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T68: source-aware Review — Git uncommitted / branch sources through
+// AppRuntime and the Tauri IPC boundary.
+// ---------------------------------------------------------------------------
+
+/// Run one Git command in a desktop test workspace (commit callers pass a
+/// local identity inline; ambient repository env is scrubbed).
+fn t68_git(workspace: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(args)
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .expect("spawn git in desktop test");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn t68_commit(workspace: &Path, message: &str) {
+    t68_git(workspace, &["add", "-A"]);
+    t68_git(
+        workspace,
+        &[
+            "-c",
+            "user.name=TC Test",
+            "-c",
+            "user.email=tc@example.test",
+            "commit",
+            "-qm",
+            message,
+        ],
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_changes_reviews_git_sources_and_guards_them() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    fixture.write_workspace_file("app.txt", "v1\n");
+    fixture.write_workspace_file("old.txt", "old\n");
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
+    let active = runtime.new_session().await.expect("active session");
+    let active_id = active.session.id;
+
+    // Non-git workspace: clean errors for both Git sources; session source
+    // keeps working and reports Git metadata as absent.
+    assert_eq!(
+        runtime
+            .review_changes("uncommitted", None, None)
+            .await
+            .expect_err("non-git uncommitted"),
+        "Not a git repository."
+    );
+    assert_eq!(
+        runtime
+            .review_changes("branch", None, None)
+            .await
+            .expect_err("non-git branch"),
+        "Not a git repository."
+    );
+    let plain_session = runtime
+        .review_changes("session", None, None)
+        .await
+        .expect("session review");
+    assert_eq!(plain_session.source, ReviewSource::Session);
+    assert_eq!(plain_session.label.as_deref(), Some("Session"));
+    assert!(!plain_session.is_git);
+    assert!(plain_session.bases.is_empty());
+    assert!(plain_session.files.is_empty());
+
+    // Invalid source, malformed and unknown ids are clean errors.
+    let invalid_source = runtime
+        .review_changes("bogus", None, None)
+        .await
+        .expect_err("invalid source");
+    assert!(
+        invalid_source.contains("invalid review source `bogus`"),
+        "{invalid_source}"
+    );
+    let malformed = runtime
+        .review_changes("uncommitted", None, Some("not-a-uuid"))
+        .await
+        .expect_err("malformed id");
+    assert!(malformed.contains("invalid session id"), "{malformed}");
+    let unknown = runtime
+        .review_changes("uncommitted", None, Some(&Uuid::new_v4().to_string()))
+        .await
+        .expect_err("unknown id");
+    assert!(unknown.contains("was not found"), "{unknown}");
+
+    // Initialize a real repository (commits the fixture's project config, app
+    // and old.txt as the initial commit on `main`).
+    init_git_workspace(&fixture.workspace);
+
+    // Uncommitted: staged modification, unstaged deletion and untracked file.
+    fixture.write_workspace_file("app.txt", "v2\n");
+    t68_git(&fixture.workspace, &["add", "app.txt"]);
+    std::fs::remove_file(fixture.workspace.join("old.txt")).expect("delete old.txt");
+    fixture.write_workspace_file("new.txt", "new\n");
+    let status_before = t68_git(
+        &fixture.workspace,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    );
+    let index_before =
+        std::fs::read(fixture.workspace.join(".git/index")).expect("read index before");
+
+    let uncommitted = runtime
+        .review_changes("uncommitted", None, Some(&active_id.to_string()))
+        .await
+        .expect("uncommitted review");
+    assert_eq!(uncommitted.source, ReviewSource::Uncommitted);
+    assert_eq!(uncommitted.label.as_deref(), Some("Working tree"));
+    assert!(uncommitted.base.is_none());
+    assert!(uncommitted.baseline.is_none());
+    assert!(uncommitted.is_git);
+    assert_eq!(uncommitted.current_branch.as_deref(), Some("main"));
+    assert_eq!(uncommitted.bases, vec!["main".to_owned()]);
+    assert_eq!(uncommitted.session_id, active_id);
+    let uncommitted_paths: Vec<&str> = uncommitted
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    assert_eq!(uncommitted_paths, vec!["app.txt", "new.txt", "old.txt"]);
+    let app = uncommitted
+        .files
+        .iter()
+        .find(|file| file.path == "app.txt")
+        .expect("app file");
+    assert_eq!(
+        app.status,
+        opencode_storage::review::ReviewFileStatus::Modified
+    );
+    assert_eq!((app.additions, app.deletions), (1, 1));
+    assert!(app.diff.contains("-v1") && app.diff.contains("+v2"));
+    let added = uncommitted
+        .files
+        .iter()
+        .find(|file| file.path == "new.txt")
+        .expect("new file");
+    assert_eq!(
+        added.status,
+        opencode_storage::review::ReviewFileStatus::Added
+    );
+    assert!(added.diff.contains("+new"));
+    let deleted = uncommitted
+        .files
+        .iter()
+        .find(|file| file.path == "old.txt")
+        .expect("old file");
+    assert_eq!(
+        deleted.status,
+        opencode_storage::review::ReviewFileStatus::Deleted
+    );
+    assert_eq!(
+        (
+            uncommitted.totals.files,
+            uncommitted.totals.additions,
+            uncommitted.totals.deletions,
+            uncommitted.totals.truncated,
+        ),
+        (3, 2, 2, false)
+    );
+    // Read-only: index bytes and status are unchanged and no lock is left.
+    assert_eq!(
+        std::fs::read(fixture.workspace.join(".git/index")).expect("read index after"),
+        index_before
+    );
+    assert_eq!(
+        t68_git(
+            &fixture.workspace,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        ),
+        status_before
+    );
+    assert!(!fixture.workspace.join(".git/index.lock").exists());
+
+    // Commit the working tree on main, add a feature-branch commit, and keep
+    // one edit + one untracked file dirty on the feature branch.
+    t68_commit(&fixture.workspace, "work");
+    let base_sha = t68_git(&fixture.workspace, &["rev-parse", "HEAD"]);
+    t68_git(&fixture.workspace, &["checkout", "-q", "-b", "feature"]);
+    fixture.write_workspace_file("app.txt", "v3\n");
+    t68_commit(&fixture.workspace, "feature work");
+    fixture.write_workspace_file("app.txt", "v4\n");
+    fixture.write_workspace_file("draft.txt", "draft\n");
+
+    let branch = runtime
+        .review_changes("branch", None, None)
+        .await
+        .expect("branch review");
+    assert_eq!(branch.source, ReviewSource::Branch);
+    assert_eq!(branch.base.as_deref(), Some("main"));
+    assert_eq!(branch.label.as_deref(), Some("vs main"));
+    assert_eq!(branch.current_branch.as_deref(), Some("feature"));
+    assert_eq!(branch.bases.first().map(String::as_str), Some("main"));
+    let branch_paths: Vec<&str> = branch.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(branch_paths, vec!["app.txt", "draft.txt"]);
+    let branch_app = branch
+        .files
+        .iter()
+        .find(|file| file.path == "app.txt")
+        .expect("branch app");
+    assert!(
+        branch_app.diff.contains("-v2") && branch_app.diff.contains("+v4"),
+        "{}",
+        branch_app.diff
+    );
+    assert_eq!(branch.totals.files, 2);
+
+    // Explicit base override + invalid bases.
+    t68_git(&fixture.workspace, &["branch", "release", &base_sha]);
+    let release = runtime
+        .review_changes("branch", Some("release"), None)
+        .await
+        .expect("release base");
+    assert_eq!(release.base.as_deref(), Some("release"));
+    assert_eq!(release.label.as_deref(), Some("vs release"));
+    assert_eq!(
+        release
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        branch_paths
+    );
+    let bad_base = runtime
+        .review_changes("branch", Some("does-not-exist"), None)
+        .await
+        .expect_err("bad base");
+    assert!(
+        bad_base.contains("Unknown base ref `does-not-exist`."),
+        "{bad_base}"
+    );
+    let injected = runtime
+        .review_changes("branch", Some("--output=/tmp/t68"), None)
+        .await
+        .expect_err("injected base");
+    assert!(injected.contains("Invalid base ref"), "{injected}");
+    // `base` is ignored by non-branch sources.
+    let uncommitted_with_base = runtime
+        .review_changes("uncommitted", Some("main"), None)
+        .await
+        .expect("base ignored");
+    assert!(uncommitted_with_base.base.is_none());
+
+    // A session from another Git workspace reviews that workspace read-only.
+    let other = fixture.add_workspace("other-repo");
+    std::fs::write(other.join("app.txt"), "other v1\n").expect("write other app");
+    init_git_workspace(&other);
+    std::fs::write(other.join("app.txt"), "other v2\n").expect("edit other app");
+    let db_path = fixture
+        .paths
+        .data_dir
+        .join(opencode_tui::runtime::DB_FILENAME);
+    let other_canonical = std::fs::canonicalize(&other).expect("canonical other workspace");
+    let other_key = opencode_core::normalize_path(&other_canonical);
+    let other_session = opencode_storage::repository::SqliteRepository::open(&db_path)
+        .expect("open repository")
+        .create_session(
+            &opencode_storage::repository::NewSession::new(other_key, TEST_MODEL)
+                .with_title("Other repo review"),
+        )
+        .expect("create other session");
+    let cross = runtime
+        .review_changes("uncommitted", None, Some(&other_session.id.to_string()))
+        .await
+        .expect("cross-workspace git review");
+    assert_eq!(cross.session_id, other_session.id);
+    assert_eq!(cross.files.len(), 1, "other files: {:?}", cross.files);
+    assert_eq!(cross.files[0].path, "app.txt");
+    assert!(cross.files[0].diff.contains("+other v2"));
+    // The original workspace's changes are untouched by the read-only review.
+    assert_eq!(fixture.read_workspace_file("app.txt"), "v4\n");
+    assert_eq!(fixture.read_workspace_file("draft.txt"), "draft\n");
+
+    // The session source still delegates to the snapshot review (empty, no
+    // snapshots) and now carries the Git metadata additively.
+    let session_again = runtime
+        .review_changes("session", None, Some(&active_id.to_string()))
+        .await
+        .expect("session source");
+    assert_eq!(session_again.source, ReviewSource::Session);
+    assert!(session_again.is_git);
+    assert_eq!(session_again.current_branch.as_deref(), Some("feature"));
+    assert!(session_again.baseline.is_none());
+    assert!(session_again.files.is_empty());
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_changes_ipc_command_has_the_source_aware_wire_shape() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let runtime =
+        Arc::new(AppRuntime::start(fixture.options(), Arc::new(RecordingSink::new())).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+    runtime.new_session().await.expect("active session");
+
+    // Session source (non-git): additive metadata + old shape intact.
+    let session = invoke_ipc(&webview, "review_changes", json!({"source": "session"}))
+        .expect("session review_changes IPC");
+    assert_eq!(session["source"], "session");
+    assert_eq!(session["label"], "Session");
+    assert_eq!(session["is_git"], false);
+    assert_eq!(session["bases"], json!([]));
+    assert_eq!(session["base"], Value::Null);
+    assert_eq!(session["files"], json!([]));
+    assert_eq!(session["baseline"], Value::Null);
+    assert_eq!(
+        session["totals"],
+        json!({"files": 0, "additions": 0, "deletions": 0, "truncated": false})
+    );
+
+    // Real repository: uncommitted across the IPC boundary.
+    fixture.write_workspace_file("app.txt", "v1\n");
+    init_git_workspace(&fixture.workspace);
+    fixture.write_workspace_file("app.txt", "v2\n");
+    fixture.write_workspace_file("new.txt", "hi\n");
+    let uncommitted = invoke_ipc(
+        &webview,
+        "review_changes",
+        json!({"source": "uncommitted", "base": null, "sessionId": null}),
+    )
+    .expect("uncommitted review_changes IPC");
+    assert_eq!(uncommitted["source"], "uncommitted");
+    assert_eq!(uncommitted["label"], "Working tree");
+    assert_eq!(uncommitted["base"], Value::Null);
+    assert_eq!(uncommitted["is_git"], true);
+    assert_eq!(uncommitted["current_branch"], "main");
+    assert_eq!(uncommitted["bases"], json!(["main"]));
+    assert_eq!(uncommitted["baseline"], Value::Null);
+    let uncommitted_files = uncommitted["files"].as_array().expect("files array");
+    assert_eq!(uncommitted_files.len(), 2);
+    assert_eq!(uncommitted_files[0]["path"], "app.txt");
+    assert_eq!(uncommitted_files[0]["status"], "modified");
+    assert!(
+        uncommitted_files[0].get("old_path").is_none(),
+        "old_path is omitted for ordinary files: {}",
+        uncommitted_files[0]
+    );
+    assert_eq!(uncommitted_files[1]["path"], "new.txt");
+    assert_eq!(uncommitted_files[1]["status"], "added");
+    assert!(uncommitted_files[1]["diff"]
+        .as_str()
+        .expect("diff")
+        .contains("+hi"));
+    assert_eq!(
+        uncommitted["totals"],
+        json!({"files": 2, "additions": 2, "deletions": 1, "truncated": false})
+    );
+
+    // Missing optional args (`base`, `sessionId`) default cleanly.
+    let omitted = invoke_ipc(&webview, "review_changes", json!({"source": "uncommitted"}))
+        .expect("optional args omitted");
+    assert_eq!(omitted["label"], "Working tree");
+
+    // Branch source over IPC: committed feature change vs the auto base.
+    t68_commit(&fixture.workspace, "work");
+    t68_git(&fixture.workspace, &["checkout", "-q", "-b", "feature"]);
+    fixture.write_workspace_file("app.txt", "v3\n");
+    t68_commit(&fixture.workspace, "feature");
+    let branch = invoke_ipc(
+        &webview,
+        "review_changes",
+        json!({"source": "branch", "sessionId": null}),
+    )
+    .expect("branch review_changes IPC");
+    assert_eq!(branch["source"], "branch");
+    assert_eq!(branch["base"], "main");
+    assert_eq!(branch["label"], "vs main");
+    assert_eq!(branch["current_branch"], "feature");
+    assert_eq!(branch["bases"][0], "main");
+    let branch_files = branch["files"].as_array().expect("branch files");
+    assert_eq!(branch_files.len(), 1);
+    assert_eq!(branch_files[0]["path"], "app.txt");
+    let branch_diff = branch_files[0]["diff"].as_str().expect("branch diff");
+    assert!(branch_diff.contains("-v2") && branch_diff.contains("+v3"));
+
+    // The original `review_session` command still works and carries the
+    // additive source/label/is_git/bases fields.
+    let old = invoke_ipc(&webview, "review_session", json!({"sessionId": null}))
+        .expect("old review_session IPC");
+    assert_eq!(old["source"], "session");
+    assert_eq!(old["label"], "Session");
+    assert_eq!(old["is_git"], true);
+    assert_eq!(old["current_branch"], "feature");
+    assert_eq!(old["bases"], json!(["main"]));
+    assert_eq!(old["files"], json!([]));
+
+    // Clean errors over IPC.
+    let bad_source = invoke_ipc(&webview, "review_changes", json!({"source": "everything"}))
+        .expect_err("invalid source rejected");
+    assert!(
+        bad_source
+            .to_string()
+            .contains("invalid review source `everything`"),
+        "{bad_source}"
+    );
+    let bad_base = invoke_ipc(
+        &webview,
+        "review_changes",
+        json!({"source": "branch", "base": "nope"}),
+    )
+    .expect_err("unknown base rejected");
+    assert!(
+        bad_base.to_string().contains("Unknown base ref `nope`."),
+        "{bad_base}"
+    );
+    let malformed = invoke_ipc(
+        &webview,
+        "review_changes",
+        json!({"source": "uncommitted", "sessionId": "not-a-uuid"}),
+    )
+    .expect_err("malformed session rejected");
+    assert!(
+        malformed.to_string().contains("invalid session id"),
+        "{malformed}"
+    );
 
     runtime.shutdown().await;
     provider.shutdown().await;

@@ -13313,6 +13313,111 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
   gap: 2px;
 }
 
+/* T68 — review source selector: Session / Uncommitted / Branch (+ base picker).
+   Compact segmented tabs below the heading; disabled Git sources explain
+   themselves with a short muted note on the right. */
+.review-sources {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 10px 6px 12px;
+  border-bottom: 1px solid var(--border-titlebar);
+  background: var(--surface-inspector);
+}
+
+.review-source-tabs {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.review-source-tab {
+  appearance: none;
+  min-height: 23px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.review-source-tab:hover:not(:disabled):not(.is-active) {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.review-source-tab.is-active {
+  color: var(--text-primary);
+  background: #343434;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06) inset;
+}
+
+.review-source-tab:focus-visible {
+  outline: 1px solid var(--border-strong);
+  outline-offset: 1px;
+}
+
+.review-source-tab:disabled {
+  opacity: 0.36;
+  cursor: default;
+}
+
+.review-base-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.review-base-prefix {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.review-base-select {
+  min-width: 0;
+  max-width: 150px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0 22px 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background-color: rgba(255, 255, 255, 0.035);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11px;
+  text-overflow: ellipsis;
+}
+
+.review-base-select:focus-visible {
+  outline: 1px solid var(--border-strong);
+  outline-offset: 1px;
+}
+
+.review-sources-note {
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+}
+
 .review-action {
   width: 27px;
   height: 27px;
@@ -13443,6 +13548,12 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
 .review-mark-deleted {
   color: var(--danger-text);
   background: rgba(240, 168, 168, 0.14);
+}
+
+/* T68: Git-detected renames use a cool tint distinct from M/A/D. */
+.review-mark-renamed {
+  color: #b9c9e6;
+  background: rgba(185, 201, 230, 0.14);
 }
 
 .review-row-path {
@@ -13655,6 +13766,36 @@ html[data-resolved-scheme='light'] .review-slot.is-expanded {
 html[data-resolved-scheme='light'] .review-drawer,
 html[data-resolved-scheme='light'] .review-heading {
   border-color: #e5e1d9;
+}
+
+html[data-resolved-scheme='light'] .review-sources {
+  border-bottom-color: #e5e1d9;
+}
+
+html[data-resolved-scheme='light'] .review-source-tabs {
+  background: rgba(0, 0, 0, 0.035);
+  border-color: #e2ded5;
+}
+
+html[data-resolved-scheme='light'] .review-source-tab:hover:not(:disabled):not(.is-active) {
+  background: rgba(0, 0, 0, 0.045);
+}
+
+html[data-resolved-scheme='light'] .review-source-tab.is-active {
+  color: #1a1916;
+  background: #ffffff;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08) inset;
+}
+
+html[data-resolved-scheme='light'] .review-base-select {
+  color: #3c3933;
+  background-color: #ffffff;
+  border-color: #ddd8cf;
+}
+
+html[data-resolved-scheme='light'] .review-mark-renamed {
+  color: #38527a;
+  background: #e6edf8;
 }
 
 html[data-resolved-scheme='light'] .review-heading-title {
