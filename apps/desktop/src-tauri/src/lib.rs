@@ -70,8 +70,8 @@ pub use commands::{
     reveal_in_file_manager, review_session, rewind_session_to_message, search_sessions,
     search_workspace_files, send_prompt, set_general_model, set_mcp_server_enabled, set_model,
     set_permission, set_reasoning_effort, set_subagent_model, set_title_model,
-    set_worktree_startup, skip_question,
-    switch_mode, undo_snapshot, upsert_mcp_server, workspace_relative_path, write_session_export,
+    set_worktree_startup, skip_question, switch_mode, undo_snapshot, upsert_mcp_server,
+    workspace_relative_path, write_session_export,
 };
 pub use dto::{
     ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto, McpImportApplyResult,
