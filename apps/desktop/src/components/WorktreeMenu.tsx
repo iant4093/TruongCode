@@ -46,6 +46,7 @@ export function WorktreeMenu({
   createError,
   switchLocked,
   createLocked,
+  startupConfigured,
   onRefresh,
   onOpen,
   onCreate,
@@ -62,6 +63,8 @@ export function WorktreeMenu({
   switchLocked: boolean;
   /** Creating is unavailable (switch lock + running turn). */
   createLocked: boolean;
+  /** T48: the active repo has a non-empty startup script; creating takes longer. */
+  startupConfigured: boolean;
   onRefresh: () => void;
   onOpen: (path: string) => void;
   onCreate: (name: string, base: string) => Promise<boolean>;
@@ -395,10 +398,17 @@ export function WorktreeMenu({
                 Stop the running turn to create a worktree.
               </p>
             )}
+            {creating && startupConfigured && (
+              <p className="muted worktree-menu-busy-note" role="status">
+                Creating the worktree, then running the startup script…
+              </p>
+            )}
             <button
               type="submit"
               className="button button-primary worktree-menu-create"
               disabled={formLocked || switchLocked}
+              aria-busy={creating ? true : undefined}
+              data-worktree-creating={creating ? 'true' : undefined}
               title="Create the worktree and switch this workspace to it"
             >
               {creating ? <Spinner size={13} /> : <Plus size={14} aria-hidden="true" />}

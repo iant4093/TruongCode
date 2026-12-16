@@ -14123,7 +14123,8 @@ async fn worktrees_runtime_lists_creates_opens_and_removes_real_git_worktrees() 
     let created = runtime
         .create_worktree("feature-one", Some("main"))
         .await
-        .expect("create worktree");
+        .expect("create worktree")
+        .worktree;
     assert_eq!(created.name, "feature-one");
     assert_eq!(created.branch.as_deref(), Some("truongcode/feature-one"));
     assert!(!created.is_main);
@@ -14267,22 +14268,32 @@ async fn worktrees_ipc_commands_round_trip_and_return_clean_errors() {
         json!({"name": "ipc-worktree", "base": "main"}),
     )
     .expect("create_worktree IPC ok");
-    assert_eq!(created["name"], "ipc-worktree");
-    assert_eq!(created["branch"], "truongcode/ipc-worktree");
-    assert_eq!(created["is_current"], false);
-    assert_eq!(created["is_main"], false);
-    assert!(created["head"]
+    assert_eq!(created["worktree"]["name"], "ipc-worktree");
+    assert_eq!(created["worktree"]["branch"], "truongcode/ipc-worktree");
+    assert_eq!(created["worktree"]["is_current"], false);
+    assert_eq!(created["worktree"]["is_main"], false);
+    assert!(created["worktree"]["head"]
         .as_str()
         .is_some_and(|head| head.len() == 40));
-    let created_path = created["path"]
+    // T48: the additive startup outcome is reported alongside the worktree.
+    assert_eq!(created["startup"]["status"], "skipped");
+    assert_eq!(created["startup"]["exit_code"], serde_json::Value::Null);
+    assert_eq!(created["startup"]["duration_ms"], 0);
+    assert_eq!(created["startup"]["output"], "");
+    assert_eq!(created["startup"]["truncated"], false);
+    let created_path = created["worktree"]["path"]
         .as_str()
         .expect("created worktree path")
         .to_owned();
 
     let head_made = invoke_ipc(&webview, "create_worktree", json!({"name": "ipc-head"}))
         .expect("create_worktree default base IPC ok");
-    assert_eq!(head_made["branch"], "truongcode/ipc-head");
-    let head_path = head_made["path"].as_str().expect("head path").to_owned();
+    assert_eq!(head_made["worktree"]["branch"], "truongcode/ipc-head");
+    assert_eq!(head_made["startup"]["status"], "skipped");
+    let head_path = head_made["worktree"]["path"]
+        .as_str()
+        .expect("head path")
+        .to_owned();
 
     // Invalid name/base cross as exact clean validation copy; nothing is created.
     let bad_name = invoke_ipc(&webview, "create_worktree", json!({"name": "Bad Name"}))
@@ -14396,6 +14407,193 @@ async fn worktrees_ipc_commands_round_trip_and_return_clean_errors() {
         missing_arg.is_string() || missing_arg.is_object(),
         "unexpected IPC error payload: {missing_arg}"
     );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T48: worktree startup script — project settings + create result over IPC
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_startup_settings_and_create_run_through_ipc() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // Non-git workspace → exact clean error for both new commands.
+    let non_git_get = invoke_ipc(&webview, "get_worktree_settings", json!({}))
+        .expect_err("non-git settings are a clean error");
+    assert_eq!(non_git_get, json!("Not a git repository."));
+    let non_git_set = invoke_ipc(
+        &webview,
+        "set_worktree_startup",
+        json!({"script": "npm install"}),
+    )
+    .expect_err("non-git startup save is a clean error");
+    assert_eq!(non_git_set, json!("Not a git repository."));
+
+    init_git_workspace(&fixture.workspace);
+    let empty = invoke_ipc(&webview, "get_worktree_settings", json!({}))
+        .expect("get_worktree_settings IPC ok");
+    assert_eq!(empty["startup"], "");
+    assert!(empty["config_path"]
+        .as_str()
+        .is_some_and(|path| path.ends_with("/opencode.toml")));
+
+    // Save a real startup script that records the env paths it received.
+    let script = "echo ipc-start\nprintf '%s' \"$TRUONGCODE_WORKTREE_PATH\" > \"$TRUONGCODE_WORKTREE_PATH/ipc-env.txt\"\nprintf '%s' \"$TRUONGCODE_WORKTREE_BASE\" > \"$TRUONGCODE_WORKTREE_PATH/ipc-base.txt\"\nprintf '%s' \"$OPENCODE_WORKTREE_PATH\" > \"$TRUONGCODE_WORKTREE_PATH/ipc-open-env.txt\"";
+    let saved = invoke_ipc(&webview, "set_worktree_startup", json!({"script": script}))
+        .expect("set_worktree_startup IPC ok");
+    assert_eq!(saved["startup"], script);
+    assert_eq!(saved["config_path"], empty["config_path"]);
+
+    // Every other project key is preserved on disk (default_model + agents).
+    let raw_after =
+        std::fs::read_to_string(fixture.workspace.join("opencode.toml")).expect("read config");
+    let parsed = raw_after
+        .parse::<toml::Table>()
+        .expect("project config parses");
+    assert!(parsed
+        .get("default_model")
+        .and_then(toml::Value::as_str)
+        .is_some_and(|model| !model.is_empty()));
+    assert!(parsed
+        .get("agents")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|agents| agents.contains_key("build")));
+    assert_eq!(
+        parsed
+            .get("worktree")
+            .and_then(toml::Value::as_table)
+            .and_then(|worktree| worktree.get("startup"))
+            .and_then(toml::Value::as_str),
+        Some(script)
+    );
+
+    // Read back through IPC.
+    let loaded =
+        invoke_ipc(&webview, "get_worktree_settings", json!({})).expect("get saved startup IPC ok");
+    assert_eq!(loaded["startup"], script);
+
+    // Validation crosses as exact clean copy; the file is untouched.
+    let too_long = "x".repeat(2001);
+    let invalid = invoke_ipc(
+        &webview,
+        "set_worktree_startup",
+        json!({"script": too_long}),
+    )
+    .expect_err("oversized startup is rejected");
+    assert_eq!(
+        invalid,
+        json!("Startup scripts must be 2000 characters or fewer.")
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("opencode.toml")).expect("config intact"),
+        raw_after
+    );
+
+    // A missing `script` argument is rejected by Tauri's argument parser.
+    let missing = invoke_ipc(
+        &webview,
+        "set_worktree_startup",
+        json!({"startup": "npm i"}),
+    );
+    assert!(
+        missing.is_err(),
+        "the command requires `script`, not `startup`"
+    );
+
+    // create_worktree returns `{ worktree, startup }` and runs the script once
+    // inside the new checkout with the env paths set.
+    let created = invoke_ipc(&webview, "create_worktree", json!({"name": "ipc-started"}))
+        .expect("create_worktree IPC ok with startup");
+    let created_path = created["worktree"]["path"]
+        .as_str()
+        .expect("created worktree path")
+        .to_owned();
+    assert_eq!(created["worktree"]["name"], "ipc-started");
+    assert_eq!(created["startup"]["status"], "ok");
+    assert_eq!(created["startup"]["exit_code"], 0);
+    assert_eq!(created["startup"]["truncated"], false);
+    assert!(created["startup"]["output"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("ipc-start"));
+    assert!(created["startup"]["duration_ms"].is_u64());
+    let checkout = Path::new(&created_path);
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("ipc-env.txt")).expect("env path file"),
+        created_path
+    );
+    let listed = invoke_ipc(&webview, "list_worktrees", json!({})).expect("list IPC");
+    let repo_root = listed["repo_root"].as_str().expect("repo root").to_owned();
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("ipc-base.txt")).expect("env base file"),
+        repo_root
+    );
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("ipc-open-env.txt")).expect("opencode env file"),
+        created_path
+    );
+    assert!(!fixture.workspace.join("ipc-env.txt").exists());
+
+    // A failing startup script is a normal result: exit code + stderr tail, and
+    // the worktree stays created and opens through the existing flow.
+    let failing_script = "echo ipc-boom >&2\nexit 3";
+    invoke_ipc(
+        &webview,
+        "set_worktree_startup",
+        json!({"script": failing_script}),
+    )
+    .expect("save failing startup IPC ok");
+    let broken = invoke_ipc(&webview, "create_worktree", json!({"name": "ipc-broken"}))
+        .expect("create IPC still succeeds when startup fails");
+    assert_eq!(broken["startup"]["status"], "failed");
+    assert_eq!(broken["startup"]["exit_code"], 3);
+    assert!(broken["startup"]["output"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("ipc-boom"));
+    let broken_path = broken["worktree"]["path"]
+        .as_str()
+        .expect("broken worktree path")
+        .to_owned();
+    assert!(
+        Path::new(&broken_path).is_dir(),
+        "worktree kept after failure"
+    );
+    let listed_after = invoke_ipc(&webview, "list_worktrees", json!({})).expect("list IPC");
+    assert!(listed_after["worktrees"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|row| row["path"] == json!(broken_path))));
+
+    let opened = invoke_ipc(&webview, "open_workspace", json!({"path": broken_path}))
+        .expect("the worktree still opens after a failed startup");
+    assert_eq!(opened["workspace_path"], broken["worktree"]["path"]);
+
+    // From the linked worktree the settings still resolve the base project
+    // config; clearing removes `startup` from it.
+    let from_linked = invoke_ipc(&webview, "get_worktree_settings", json!({}))
+        .expect("settings from linked worktree IPC ok");
+    assert_eq!(from_linked["startup"], failing_script);
+    assert_eq!(from_linked["config_path"], empty["config_path"]);
+    let cleared = invoke_ipc(&webview, "set_worktree_startup", json!({"script": "   "}))
+        .expect("clear startup from linked worktree IPC ok");
+    assert_eq!(cleared["startup"], "");
+    let after_clear = invoke_ipc(&webview, "get_worktree_settings", json!({}))
+        .expect("settings after clear IPC ok");
+    assert_eq!(after_clear["startup"], "");
 
     runtime.shutdown().await;
     provider.shutdown().await;

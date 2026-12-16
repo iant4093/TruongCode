@@ -7,13 +7,31 @@
 // dialog) and creates a new worktree in the app-managed worktrees folder with a
 // validated name + base branch. A non-Git workspace shows the quiet
 // `Not a git repository.` empty state instead of a broken form.
+//
+// T48: a compact **Startup script** card edits the project-level
+// `[worktree] startup` value in the base repository's `opencode.toml` (runs
+// once after each create). The last startup run is reported inline — failed or
+// timed-out runs keep the worktree and show their capped output tail behind a
+// details disclosure.
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { AlertTriangle, Check, FolderOpen, GitBranch, Plus, RefreshCw, Trash2 } from 'lucide-react';
-import type { WorktreeInfo, WorktreeList } from '../contract';
 import {
+  AlertTriangle,
+  Check,
+  FolderOpen,
+  GitBranch,
+  Plus,
+  RefreshCw,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type { WorktreeInfo, WorktreeList, WorktreeSettings } from '../contract';
+import {
+  WORKTREE_STARTUP_MAX_CHARS,
+  WORKTREE_STARTUP_PLACEHOLDER,
   WORKTREE_NOT_GIT_HINT,
   isNotGitRepository,
+  validateWorktreeStartup,
   validateWorktreeName,
   worktreeBadges,
   worktreeBaseOptions,
@@ -22,6 +40,11 @@ import {
   worktreeCanRemove,
   worktreeCountLabel,
   worktreeCreateHint,
+  worktreeStartupFailed,
+  worktreeStartupLength,
+  worktreeStartupMeta,
+  worktreeStartupSummary,
+  type WorktreeStartupReport,
 } from '../lib/worktrees';
 import { useDialogKeyboard } from './McpServerModal';
 import { Badge, type BadgeTone } from './ui';
@@ -56,6 +79,16 @@ export interface WorktreesPanelProps {
   onRequestRemove: (path: string) => void;
   onCancelRemove: () => void;
   onConfirmRemove: (path: string) => void;
+  /** T48: project-level worktree settings (startup script) for the active repo. */
+  startup: WorktreeSettings | null;
+  startupLoading: boolean;
+  startupError: string | null;
+  startupSaving: boolean;
+  startupSaveError: string | null;
+  /** T48: latest startup run, shown inline with its output tail. */
+  startupReport: WorktreeStartupReport | null;
+  onSaveStartup: (script: string) => Promise<boolean>;
+  onDismissStartupReport: () => void;
 }
 
 /**
@@ -160,6 +193,73 @@ function WorktreeDeleteModal({
   );
 }
 
+/**
+ * T48: compact report for the latest worktree startup run. Failures/timeouts
+ * open their details automatically; the output is the host-capped tail (≤ 64
+ * KiB) in a scrollable `<pre>`, never dumped into the page or a toast.
+ */
+function StartupRunReport({
+  report,
+  onDismiss,
+}: {
+  report: WorktreeStartupReport;
+  onDismiss: () => void;
+}) {
+  const failed = worktreeStartupFailed(report.result);
+  const hasOutput = report.result.output.length > 0;
+  const [open, setOpen] = useState(failed);
+  return (
+    <div
+      className={`settings-worktree-startup-report${failed ? ' is-failed' : ''}`}
+      data-worktree-startup-report
+      data-startup-status={report.result.status}
+      role="status"
+    >
+      <div className="settings-worktree-startup-report-head">
+        <span className="settings-worktree-startup-report-icon" aria-hidden="true">
+          {failed ? <AlertTriangle size={14} /> : <Check size={14} />}
+        </span>
+        <div className="settings-worktree-startup-report-copy">
+          <div className="settings-worktree-startup-report-title">
+            {worktreeStartupSummary(report.result)}
+          </div>
+          <div className="muted settings-worktree-startup-report-meta" title={report.path}>
+            <span className="mono">{report.worktree}</span> · {worktreeStartupMeta(report.result)}
+          </div>
+        </div>
+        <button
+          type="button"
+          className="icon-button settings-worktree-startup-report-dismiss"
+          aria-label="Dismiss startup report"
+          title="Dismiss startup report"
+          onClick={onDismiss}
+        >
+          <X size={13} aria-hidden="true" />
+        </button>
+      </div>
+      {(hasOutput || failed) && (
+        <details
+          className="settings-worktree-startup-output"
+          open={open}
+          onToggle={(event) => setOpen(event.currentTarget.open)}
+          data-worktree-startup-output
+        >
+          <summary>
+            {hasOutput
+              ? `Output · ${report.result.output.length} chars${
+                  report.result.truncated ? ' (tail, truncated)' : ''
+                }`
+              : 'Output'}
+          </summary>
+          <pre tabIndex={0} aria-label="Startup script output">
+            {hasOutput ? report.result.output : 'No output was captured.'}
+          </pre>
+        </details>
+      )}
+    </div>
+  );
+}
+
 export function WorktreesPanel({
   worktrees,
   loading,
@@ -176,11 +276,26 @@ export function WorktreesPanel({
   onRequestRemove,
   onCancelRemove,
   onConfirmRemove,
+  startup,
+  startupLoading,
+  startupError,
+  startupSaving,
+  startupSaveError,
+  startupReport,
+  onSaveStartup,
+  onDismissStartupReport,
 }: WorktreesPanelProps) {
   const [name, setName] = useState('');
   const [base, setBase] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
   const nameRef = useRef<HTMLInputElement>(null);
+  // T48: startup script editor. `startupDraft` mirrors the saved backend value;
+  // it resets whenever the saved value changes (load, save, workspace switch).
+  const startupSaved = startup?.startup ?? '';
+  const [startupDraft, setStartupDraft] = useState(startupSaved);
+  useEffect(() => {
+    setStartupDraft(startupSaved);
+  }, [startupSaved]);
 
   const options = worktreeBaseOptions(worktrees?.branches ?? []);
   const branchesKey = (worktrees?.branches ?? []).join('\n');
@@ -203,6 +318,19 @@ export function WorktreesPanel({
       : null;
   const removing = busy !== null && busy.startsWith('remove:');
   const refreshing = loading && worktrees !== null;
+  const startupLength = worktreeStartupLength(startupDraft);
+  const startupValidation = validateWorktreeStartup(startupDraft);
+  const startupDirty = startupDraft !== startupSaved;
+  const startupOverLimit = startupLength > WORKTREE_STARTUP_MAX_CHARS;
+  const startupConfigured = startupSaved.trim().length > 0;
+  const startupLocked = startup === null || startupSaving || switchLocked;
+  const startupInitialLoading = startupLoading && startup === null && startupError === null;
+
+  async function submitStartup(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (startupLocked || !startupDirty || startupValidation !== null) return;
+    await onSaveStartup(startupDraft);
+  }
 
   async function submitCreate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -389,6 +517,145 @@ export function WorktreesPanel({
             </ul>
           </div>
 
+          <div className="card settings-worktree-startup" data-worktree-startup>
+            <div className="card-body settings-worktree-startup-body">
+              <div className="settings-worktree-create-head">
+                <div className="settings-card-title">Startup script</div>
+                <p className="muted settings-card-description" id="worktree-startup-hint">
+                  Runs once after creating a worktree. Use{' '}
+                  <code>$TRUONGCODE_WORKTREE_PATH</code> for the new worktree and{' '}
+                  <code>$TRUONGCODE_WORKTREE_BASE</code> for the base repository.
+                </p>
+              </div>
+              {startupInitialLoading && (
+                <div className="settings-loading" role="status">
+                  <Spinner size={14} />
+                  <span>Loading startup script…</span>
+                </div>
+              )}
+              {startupError !== null && (
+                <div
+                  className="error-banner settings-worktree-form-error"
+                  role="alert"
+                  data-worktree-startup-load-error
+                >
+                  <span>Could not load the startup script: {startupError}</span>
+                  <button
+                    type="button"
+                    className="button button-quiet settings-retry"
+                    onClick={onRefresh}
+                    disabled={loading}
+                  >
+                    <RefreshCw size={13} aria-hidden="true" />
+                    Retry
+                  </button>
+                </div>
+              )}
+              {startup !== null && (
+                <form onSubmit={(event) => void submitStartup(event)} noValidate>
+                  <label className="settings-field settings-worktree-startup-field">
+                    <span className="settings-worktree-startup-label-row">
+                      <span>Startup script</span>
+                      <span
+                        className={`settings-worktree-startup-count${
+                          startupOverLimit ? ' is-over' : ''
+                        }`}
+                        aria-hidden="true"
+                      >
+                        {startupLength} / {WORKTREE_STARTUP_MAX_CHARS}
+                      </span>
+                    </span>
+                    <textarea
+                      className="text-input settings-worktree-startup-input"
+                      name="worktree-startup"
+                      rows={3}
+                      aria-label="Startup script"
+                      aria-describedby="worktree-startup-hint"
+                      aria-invalid={startupValidation !== null ? true : undefined}
+                      placeholder={WORKTREE_STARTUP_PLACEHOLDER}
+                      value={startupDraft}
+                      onChange={(event) => setStartupDraft(event.target.value)}
+                      disabled={startupSaving}
+                      autoComplete="off"
+                      spellCheck={false}
+                      data-worktree-startup-input
+                    />
+                  </label>
+                  {startupValidation !== null && (
+                    <div
+                      className="error-banner settings-worktree-form-error"
+                      role="alert"
+                      data-worktree-startup-error
+                    >
+                      {startupValidation}
+                    </div>
+                  )}
+                  {startupSaveError !== null && (
+                    <div
+                      className="error-banner settings-worktree-form-error"
+                      role="alert"
+                      data-worktree-startup-save-error
+                    >
+                      {startupSaveError}
+                    </div>
+                  )}
+                  <div className="settings-worktree-startup-foot">
+                    <p className="muted settings-worktree-hint settings-worktree-startup-hint">
+                      Blank disables the script. Stored in{' '}
+                      <span className="mono" title={startup.config_path}>
+                        opencode.toml
+                      </span>{' '}
+                      at the repository root; the next worktree you create uses it.
+                    </p>
+                    <div className="settings-worktree-startup-actions">
+                      {startupSaving ? (
+                        <span
+                          className="muted settings-worktree-startup-saving"
+                          role="status"
+                        >
+                          <Spinner size={12} /> Saving…
+                        </span>
+                      ) : !startupDirty && startupValidation === null ? (
+                        <span
+                          className="settings-worktree-startup-saved"
+                          role="status"
+                          data-worktree-startup-saved
+                        >
+                          <Check size={12} aria-hidden="true" /> Saved
+                        </span>
+                      ) : null}
+                      <button
+                        type="submit"
+                        className="button settings-worktree-startup-save"
+                        disabled={
+                          startupLocked ||
+                          !startupDirty ||
+                          startupValidation !== null ||
+                          startupSaving
+                        }
+                        title={
+                          startupDirty
+                            ? 'Save the startup script for this repository'
+                            : 'No changes to save'
+                        }
+                        data-worktree-startup-save
+                      >
+                        Save
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              )}
+              {startupReport !== null && (
+                <StartupRunReport
+                  key={`${startupReport.path}:${startupReport.result.status}:${startupReport.result.duration_ms}`}
+                  report={startupReport}
+                  onDismiss={onDismissStartupReport}
+                />
+              )}
+            </div>
+          </div>
+
           <div className="card settings-worktree-create">
             <div className="card-body settings-worktree-create-body">
               <div className="settings-worktree-create-head">
@@ -450,13 +717,19 @@ export function WorktreesPanel({
                   </div>
                 )}
                 <div className="settings-worktree-create-foot">
-                  <p className="muted settings-worktree-hint">
-                    {worktreeCreateHint(name, base, worktrees.worktrees_dir)}
+                  <p className="muted settings-worktree-hint settings-worktree-create-hint">
+                    {creating
+                      ? startupConfigured
+                        ? 'Creating the worktree and running the startup script…'
+                        : 'Creating the worktree…'
+                      : worktreeCreateHint(name, base, worktrees.worktrees_dir)}
                   </p>
                   <button
                     type="submit"
                     className="button button-primary settings-worktree-create-button"
                     disabled={formLocked}
+                    aria-busy={creating ? true : undefined}
+                    data-worktree-creating={creating ? 'true' : undefined}
                     title={`Create a new worktree from ${
                       base.trim().length > 0 ? base : 'the current HEAD'
                     }`}
@@ -466,7 +739,7 @@ export function WorktreesPanel({
                     ) : (
                       <Plus size={14} aria-hidden="true" />
                     )}
-                    {creating ? 'Creating…' : 'Create worktree'}
+                    {creating ? 'Creating worktree…' : 'Create worktree'}
                   </button>
                 </div>
               </form>

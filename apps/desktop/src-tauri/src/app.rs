@@ -102,7 +102,7 @@ use crate::setup::{
     write_global_config, CustomProviderInput, SetupInfo, CUSTOM_LOCAL_KEY_PLACEHOLDER,
 };
 use crate::updater::UpdateLockGuard;
-use crate::worktrees::{WorktreeInfo, WorktreeList};
+use crate::worktrees::{WorktreeCreateResult, WorktreeList, WorktreeSettings};
 
 /// Environment variable that overrides the workspace opened at startup.
 ///
@@ -2313,15 +2313,19 @@ impl AppRuntime {
         run_worktree_task(move || crate::worktrees::list_worktrees(&workspace, &data_dir)).await
     }
 
-    /// T37: create worktree `truongcode/<name>` at the app-managed worktrees
-    /// folder, based on `HEAD` (default) or an existing local branch. The
+    /// T37/T48: create worktree `truongcode/<name>` at the app-managed worktrees
+    /// folder, based on `HEAD` (default) or an existing local branch, then run
+    /// the base repository's project-level startup script once inside it. The
     /// runtime keeps serving the current workspace; callers switch with
     /// [`AppRuntime::open_workspace`] when they want to open the new worktree.
+    ///
+    /// Resolves with the new worktree row **and** the startup result; a script
+    /// failure or timeout never removes the worktree and never errors here.
     pub async fn create_worktree(
         &self,
         name: &str,
         base: Option<&str>,
-    ) -> Result<WorktreeInfo, String> {
+    ) -> Result<WorktreeCreateResult, String> {
         crate::worktrees::validate_worktree_name(name).map_err(|error| error.to_string())?;
         let (workspace, data_dir) = self.worktree_context().await?;
         let name = name.trim().to_owned();
@@ -2341,6 +2345,27 @@ impl AppRuntime {
         let path = path.to_owned();
         run_worktree_task(move || crate::worktrees::remove_worktree(&workspace, &data_dir, &path))
             .await
+    }
+
+    /// T48: project-level worktree settings (the startup script) for the active
+    /// repository. Reads the **primary checkout's** `opencode.toml`
+    /// (`[worktree] startup`), even when the active workspace is a linked
+    /// worktree. A non-git workspace is the clean `Not a git repository.` error.
+    pub async fn get_worktree_settings(&self) -> Result<WorktreeSettings, String> {
+        let (workspace, _data_dir) = self.worktree_context().await?;
+        run_worktree_task(move || crate::worktrees::get_worktree_settings(&workspace)).await
+    }
+
+    /// T48: save (or clear with a blank script) the project-level worktree
+    /// startup script in the base repository's `opencode.toml`. Validation and
+    /// atomic write happen in [`crate::worktrees::set_worktree_startup`]; every
+    /// other project config key is preserved and a malformed file is never
+    /// overwritten. The runtime does not need a rebuild — creation reads the
+    /// script fresh from the file on every create.
+    pub async fn set_worktree_startup(&self, script: &str) -> Result<WorktreeSettings, String> {
+        let (workspace, _data_dir) = self.worktree_context().await?;
+        let script = script.to_owned();
+        run_worktree_task(move || crate::worktrees::set_worktree_startup(&workspace, &script)).await
     }
 
     /// Active workspace root + resolved app data directory for worktree storage.

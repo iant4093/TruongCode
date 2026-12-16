@@ -31,7 +31,7 @@ use crate::settings::McpServerInput;
 use crate::setup::CustomProviderInput;
 use crate::setup::SetupInfo;
 use crate::workspace_files::{WorkspaceFileContent, WorkspaceFileMatch, WorkspaceTreeListing};
-use crate::worktrees::{WorktreeInfo, WorktreeList};
+use crate::worktrees::{WorktreeCreateResult, WorktreeList, WorktreeSettings};
 
 /// Runtime snapshot for initial load and for recovering from a startup error.
 #[tauri::command]
@@ -479,14 +479,17 @@ pub async fn list_worktrees(state: State<'_, Arc<AppRuntime>>) -> Result<Worktre
     state.inner().list_worktrees().await
 }
 
-/// T37: create a worktree (`truongcode/<name>`) at the app-managed location;
-/// `base` is `null`/blank for the current HEAD or an existing local branch.
+/// T37/T48: create a worktree (`truongcode/<name>`) at the app-managed
+/// location; `base` is `null`/blank for the current HEAD or an existing local
+/// branch. Resolves with `{ worktree, startup }`: the startup script (configured
+/// in the base repo's `opencode.toml`) runs once in the new worktree and its
+/// outcome (`skipped`/`ok`/`failed`/`timeout`) never undoes the worktree.
 #[tauri::command]
 pub async fn create_worktree(
     state: State<'_, Arc<AppRuntime>>,
     name: String,
     base: Option<String>,
-) -> Result<WorktreeInfo, String> {
+) -> Result<WorktreeCreateResult, String> {
     state.inner().create_worktree(&name, base.as_deref()).await
 }
 
@@ -498,6 +501,26 @@ pub async fn remove_worktree(
     path: String,
 ) -> Result<WorktreeList, String> {
     state.inner().remove_worktree(&path).await
+}
+
+/// T48: project-level worktree settings (startup script) for the active
+/// repository, read from the primary checkout's `opencode.toml`.
+#[tauri::command]
+pub async fn get_worktree_settings(
+    state: State<'_, Arc<AppRuntime>>,
+) -> Result<WorktreeSettings, String> {
+    state.inner().get_worktree_settings().await
+}
+
+/// T48: save the project-level worktree startup script (blank clears it) in
+/// the active repository's primary-checkout `opencode.toml`. Every other
+/// project config key is preserved; invalid scripts return clean errors.
+#[tauri::command]
+pub async fn set_worktree_startup(
+    state: State<'_, Arc<AppRuntime>>,
+    script: String,
+) -> Result<WorktreeSettings, String> {
+    state.inner().set_worktree_startup(&script).await
 }
 
 /// Provider/model choices, prefilled workspace and key detection for guided

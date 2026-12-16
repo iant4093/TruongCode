@@ -31,7 +31,9 @@ import type {
   SettingsOverview,
   SetupInfo,
   WorktreeList,
+  WorktreeSettings,
 } from '../contract';
+import type { WorktreeStartupReport } from '../lib/worktrees';
 import type { WorkbenchState } from '../lib/workbench';
 import { isUpdateInFlight, versionLabel } from '../lib/update';
 import type { UpdateState } from '../lib/update';
@@ -145,12 +147,20 @@ export function SettingsView({
   worktreeConfirmPath,
   worktreeSwitchLocked,
   worktreeMutateLocked,
+  worktreeSettings,
+  worktreeSettingsLoading,
+  worktreeSettingsError,
+  worktreeSettingsSaving,
+  worktreeSettingsSaveError,
+  worktreeStartupReport,
   onRefreshWorktrees,
   onOpenWorktree,
   onCreateWorktree,
   onRequestRemoveWorktree,
   onCancelRemoveWorktree,
   onConfirmRemoveWorktree,
+  onSaveWorktreeStartup,
+  onDismissWorktreeStartupReport,
 }: {
   appVersion: string | null;
   phase: ShellPhase;
@@ -249,6 +259,15 @@ export function SettingsView({
   onRequestRemoveWorktree: (path: string) => void;
   onCancelRemoveWorktree: () => void;
   onConfirmRemoveWorktree: (path: string) => void;
+  /** T48: project-level worktree settings (startup script) + last run report. */
+  worktreeSettings: WorktreeSettings | null;
+  worktreeSettingsLoading: boolean;
+  worktreeSettingsError: string | null;
+  worktreeSettingsSaving: boolean;
+  worktreeSettingsSaveError: string | null;
+  worktreeStartupReport: WorktreeStartupReport | null;
+  onSaveWorktreeStartup: (script: string) => Promise<boolean>;
+  onDismissWorktreeStartupReport: () => void;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -482,12 +501,27 @@ export function SettingsView({
               confirmPath={worktreeConfirmPath}
               switchLocked={worktreeSwitchLocked}
               mutateLocked={worktreeMutateLocked}
+              startup={worktreeSettings}
+              startupLoading={worktreeSettingsLoading}
+              startupError={worktreeSettingsError}
+              startupSaving={worktreeSettingsSaving}
+              startupSaveError={worktreeSettingsSaveError}
+              startupReport={
+                worktreeStartupReport !== null &&
+                worktrees !== null &&
+                (worktreeStartupReport.repoRoot === '' ||
+                  worktreeStartupReport.repoRoot === worktrees.repo_root)
+                  ? worktreeStartupReport
+                  : null
+              }
               onRefresh={onRefreshWorktrees}
               onOpen={onOpenWorktree}
               onCreate={onCreateWorktree}
               onRequestRemove={onRequestRemoveWorktree}
               onCancelRemove={onCancelRemoveWorktree}
               onConfirmRemove={onConfirmRemoveWorktree}
+              onSaveStartup={onSaveWorktreeStartup}
+              onDismissStartupReport={onDismissWorktreeStartupReport}
             />
           )}
 

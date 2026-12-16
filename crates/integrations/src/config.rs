@@ -189,6 +189,7 @@ mod paths;
 mod prompt;
 mod settings;
 mod skills;
+mod worktree;
 
 pub use crate::mcp::{McpServerConfig, McpTransport};
 pub use auth::{
@@ -220,3 +221,8 @@ pub use settings::{
     load_config, AgentModels, Config, DEFAULT_COMPACTION_THRESHOLD, DEFAULT_MAX_STEPS_PER_TURN,
 };
 pub use skills::{load_skills, SkillDefinition, SKILL_FILENAME};
+pub use worktree::{
+    apply_worktree_startup, raw_worktree_startup, validate_worktree_startup,
+    worktree_config_from_table, WorktreeConfig, WorktreeConfigError, WorktreeStartupError,
+    WORKTREE_STARTUP_MAX_CHARS,
+};
