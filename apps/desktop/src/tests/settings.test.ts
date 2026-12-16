@@ -1,6 +1,6 @@
 // Pure Settings helpers (T6.3 + T9): OpenCode-order nav tabs, seven-permission
 // metadata, Allow/Ask/Deny hints, pattern-rule notes, MCP transport labels, the
-// read-only shortcuts reference, and the Models/Providers page grouping helpers.
+// editable shortcuts model (T39/T50/T54), and the Models/Providers page grouping helpers.
 // No DOM or Tauri required.
 import { describe, expect, it } from 'vitest';
 import type { McpImportPreview, McpServerSetting, ModelDto, SetupProvider } from '../contract';

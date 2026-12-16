@@ -19,7 +19,6 @@ import {
   framesEqual,
   hasExplicitScheme,
   hiddenBrowserFrame,
-  isBrowserShortcut,
   isLocalHttpHost,
   normalizeBrowserUrl,
   type BrowserFrame,
@@ -312,21 +311,6 @@ describe('chrome copy + shortcut', () => {
     expect(browserSecurity('http://localhost:3000/')).toBe('local');
     expect(browserSecurity('about:blank')).toBe('none');
     expect(browserSecurity('')).toBe('none');
-  });
-
-  it('uses ⇧⌘E on macOS and Ctrl+Shift+E elsewhere only', () => {
-    const base = { key: 'e', metaKey: false, ctrlKey: false, altKey: false, shiftKey: false };
-    expect(isBrowserShortcut({ ...base, metaKey: true, shiftKey: true }, true)).toBe(true);
-    expect(isBrowserShortcut({ ...base, metaKey: true, shiftKey: true }, false)).toBe(false);
-    expect(isBrowserShortcut({ ...base, ctrlKey: true, shiftKey: true }, false)).toBe(true);
-    expect(isBrowserShortcut({ ...base, ctrlKey: true, shiftKey: true }, true)).toBe(false);
-    expect(isBrowserShortcut({ ...base, metaKey: true, shiftKey: true, altKey: true }, true)).toBe(
-      false,
-    );
-    expect(isBrowserShortcut({ ...base, metaKey: true }, true)).toBe(false);
-    expect(isBrowserShortcut({ ...base, ctrlKey: true, shiftKey: true, key: 'b' }, false)).toBe(
-      false,
-    );
   });
 
   it('normalizes host errors to one clean line', () => {

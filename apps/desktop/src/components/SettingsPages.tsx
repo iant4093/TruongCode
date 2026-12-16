@@ -203,7 +203,7 @@ export function PreferencesPanel({
       <div className="card settings-pref-card" role="group" aria-label="Composer and permission preferences">
         <Row
           title="Show agent"
-          description="Compact Build / Plan control in the composer."
+          description="Switch between agents in the composer. When hidden, defaults to Build agent."
         >
           <ToggleSwitch
             checked={preferences.showAgent}

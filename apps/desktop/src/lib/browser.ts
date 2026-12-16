@@ -271,26 +271,8 @@ export function domOverlayOpen(doc: Document | null | undefined = typeof documen
 }
 
 // ---------------------------------------------------------------------------
-// Shortcut + copy helpers
+// Copy helpers
 // ---------------------------------------------------------------------------
-
-export interface BrowserShortcutEvent {
-  key: string;
-  metaKey: boolean;
-  ctrlKey: boolean;
-  altKey: boolean;
-  shiftKey: boolean;
-}
-
-/** ⇧⌘E on macOS / Ctrl+Shift+E elsewhere toggles the Browser panel. This chord
- * is unused by the rest of the shell (⇧⌘B is the sidebar, ⌥⌘B is Review). */
-export function isBrowserShortcut(event: BrowserShortcutEvent, isMac: boolean): boolean {
-  const key = event.key.toLowerCase();
-  if (isMac) {
-    return event.metaKey && event.shiftKey && !event.altKey && !event.ctrlKey && key === 'e';
-  }
-  return event.ctrlKey && event.shiftKey && !event.metaKey && !event.altKey && key === 'e';
-}
 
 /** Title shown in the panel's meta row (falls back to the URL / new-tab label). */
 export function browserPageTitle(input: {

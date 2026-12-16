@@ -97,7 +97,8 @@ describe('paletteCommands', () => {
     expect(byId['open-project']?.shortcut).toBe('⌘O');
     expect(byId.settings?.shortcut).toBe('⌘,');
     expect(byId['rename-session']?.shortcut).toBe('⌃R');
-    expect(byId['open-model']?.shortcut).toBe('⌘K');
+    expect(byId['open-model']?.shortcut).toBe("⌘'");
+    expect(byId['focus-composer']?.shortcut).toBe('⌃L');
     expect(byId['cycle-variant']?.shortcut).toBe('⇧⌘D');
     expect(byId.review?.label).toBe('Review changes');
     expect(byId.review?.shortcut).toBe('⌥⌘B');
@@ -123,7 +124,8 @@ describe('paletteCommands', () => {
     expect(win.find((c) => c.id === 'rename-session')?.shortcut).toBe('Ctrl+R');
     expect(win.find((c) => c.id === 'toggle-terminal')?.shortcut).toBe('Ctrl+J');
     expect(win.find((c) => c.id === 'review')?.shortcut).toBe('Ctrl+Shift+R');
-    expect(win.find((c) => c.id === 'open-model')?.shortcut).toBe('Ctrl+K');
+    expect(win.find((c) => c.id === 'open-model')?.shortcut).toBe("Ctrl+'");
+    expect(win.find((c) => c.id === 'focus-composer')?.shortcut).toBe('Ctrl+L');
     expect(win.find((c) => c.id === 'cycle-variant')?.shortcut).toBe('Ctrl+Shift+D');
     expect(win.find((c) => c.id === 'find-in-session')?.shortcut).toBe('Ctrl+F');
     expect(win.find((c) => c.id === 'open-file')?.shortcut).toBe('Ctrl+P');

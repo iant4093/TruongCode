@@ -42,7 +42,7 @@ export type CodeFontId = 'system' | 'menlo' | 'sfmono' | 'consolas' | 'courier';
 export type InterfaceLayout = 'side' | 'top';
 
 export interface UiPreferences {
-  /** Show the compact Build/Plan agent dropdown in the composer (OpenCode default OFF). */
+  /** Show the compact composer agent dropdown (OpenCode default ON: `general.showCustomAgents`). */
   showAgent: boolean;
   /** Enable browser spellcheck on the composer textarea (default ON). */
   spellcheck: boolean;
@@ -96,7 +96,9 @@ export interface UiPreferences {
 export const PREFS_STORAGE_KEY = 'truongcode.ui.preferences.v1';
 
 export const DEFAULT_PREFERENCES: UiPreferences = {
-  showAgent: false,
+  // OpenCode 2.5.1 default: `show_agent: true` (composer agent picker; when
+  // hidden the Build agent still applies).
+  showAgent: true,
   spellcheck: true,
   autoAcceptPermissions: false,
   colorScheme: 'dark',

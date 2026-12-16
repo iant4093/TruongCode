@@ -112,7 +112,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     return patch.keymapOverrides;
   }
 
-  it('renders six groups, 24 editable rows and 14 fixed rows; fixed rows have no edit controls', () => {
+  it('renders six groups, 26 editable rows and 14 fixed rows; fixed rows have no edit controls', () => {
     renderPanel();
     expect(Array.from(container.querySelectorAll('.shortcut-group-title')).map((el) => el.textContent?.trim())).toEqual([
       'General',
@@ -124,11 +124,12 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     ]);
     const editable = container.querySelectorAll('.shortcut-edit-row');
     const fixed = container.querySelectorAll('.shortcut-fixed-row');
-    expect(editable).toHaveLength(24);
+    expect(editable).toHaveLength(26);
     expect(fixed).toHaveLength(14);
-    // Default palette row shows the current keycap and the action buttons.
+    // Default palette row shows the current keycaps (⌘K + ⇧⌘P) and the action buttons.
     const palette = row('commandPalette');
     expect(palette.textContent).toContain('Command palette');
+    expect(palette.textContent).toContain('⌘K');
     expect(palette.textContent).toContain('⇧⌘P');
     expect(palette.querySelector('[data-shortcut-edit="commandPalette"]')?.textContent).toContain('Edit');
     expect(palette.querySelector('[data-shortcut-add="commandPalette"]')).not.toBeNull();
@@ -175,6 +176,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     expect(palette.classList.contains('is-recording')).toBe(false);
     expect(palette.textContent).toContain('⌥⌘P');
     expect(palette.textContent).not.toContain('⇧⌘P');
+    expect(palette.textContent).not.toContain('⌘K');
     expect(palette.textContent).toContain('Custom');
     expect(palette.querySelector('[data-shortcut-reset="commandPalette"]')).not.toBeNull();
     expect(container.querySelector('.shortcuts-custom-count')?.textContent).toBe('1 customized');
@@ -182,22 +184,25 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
 
     click(button('[data-shortcut-reset="commandPalette"]'));
     expect(lastOverrides()).toEqual({});
+    expect(row('commandPalette').textContent).toContain('⌘K');
     expect(row('commandPalette').textContent).toContain('⇧⌘P');
     expect(row('commandPalette').textContent).not.toContain('Custom');
     expect(container.querySelector('.shortcuts-custom-count')?.textContent).toBe('All defaults');
     expect(button('[data-shortcut-reset-all]').disabled).toBe(true);
   });
 
-  it('records a second chord with Add, then replaces one slot via its keycap', () => {
+  it('records a third chord with Add, then replaces one slot via its keycap', () => {
     renderPanel();
     click(button('[data-shortcut-add="commandPalette"]'));
     expect(row('commandPalette').textContent).toContain('Recording');
     press({ key: 'P', code: 'KeyP', metaKey: true, altKey: true });
-    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Shift+P', 'Mod+Alt+P'] });
+    expect(lastOverrides()).toEqual({
+      commandPalette: ['Mod+K', 'Mod+Shift+P', 'Mod+Alt+P'],
+    });
     const palette = row('commandPalette');
     const keycaps = Array.from(palette.querySelectorAll<HTMLButtonElement>('.shortcut-key-button'));
-    expect(keycaps.map((el) => el.textContent)).toEqual(['⇧⌘P', '⌥⌘P']);
-    // T50: two chords is below the four-chord ceiling, so Add stays available.
+    expect(keycaps.map((el) => el.textContent)).toEqual(['⌘K', '⇧⌘P', '⌥⌘P']);
+    // Three chords is below the four-chord ceiling, so Add stays available.
     expect(palette.querySelector('[data-shortcut-add="commandPalette"]')).not.toBeNull();
     expect(palette.querySelectorAll('[data-shortcut-edit="commandPalette"]')).toHaveLength(1);
 
@@ -205,25 +210,29 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     click(keycaps[1]);
     expect(row('commandPalette').textContent).toContain('Recording');
     press({ key: 'O', code: 'KeyO', metaKey: true, altKey: true });
-    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Shift+P', 'Mod+Alt+O'] });
+    expect(lastOverrides()).toEqual({
+      commandPalette: ['Mod+K', 'Mod+Alt+O', 'Mod+Alt+P'],
+    });
     expect(
       Array.from(row('commandPalette').querySelectorAll('.shortcut-key-button')).map(
         (el) => el.textContent,
       ),
-    ).toEqual(['⇧⌘P', '⌥⌘O']);
+    ).toEqual(['⌘K', '⌥⌘O', '⌥⌘P']);
 
     // Clicking the first keycap records a replacement for the first slot.
     click(row('commandPalette').querySelectorAll<HTMLButtonElement>('.shortcut-key-button')[0]);
     press({ key: 'I', code: 'KeyI', metaKey: true, altKey: true });
-    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Alt+I', 'Mod+Alt+O'] });
-    // Reset restores both default chords.
+    expect(lastOverrides()).toEqual({
+      commandPalette: ['Mod+Alt+I', 'Mod+Alt+O', 'Mod+Alt+P'],
+    });
+    // Reset restores all default chords.
     click(button('[data-shortcut-reset="commandPalette"]'));
     expect(lastOverrides()).toEqual({});
     expect(
       Array.from(row('commandPalette').querySelectorAll('.shortcut-key-button')).map(
         (el) => el.textContent,
       ),
-    ).toEqual(['⇧⌘P']);
+    ).toEqual(['⌘K', '⇧⌘P']);
   });
 
   it('Edit on a multi-chord action replaces all its chords; a keycap click replaces one slot', () => {
@@ -299,6 +308,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     expect(row('commandPalette').classList.contains('is-recording')).toBe(false);
     expect(row('commandPalette').querySelector('[role="alert"]')).toBeNull();
     expect(changes).toHaveLength(0);
+    expect(row('commandPalette').textContent).toContain('⌘K');
     expect(row('commandPalette').textContent).toContain('⇧⌘P');
 
     // A valid chord after the conflict saves normally and clears the error.
@@ -414,6 +424,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     act(() => root.unmount());
     root = createRoot(container);
     renderPanel({ commandPalette: ['Mod+B'] });
+    expect(row('commandPalette').textContent).toContain('⌘K');
     expect(row('commandPalette').textContent).toContain('⇧⌘P');
     expect(row('commandPalette').textContent).not.toContain('Custom');
     expect(container.querySelector('.shortcuts-custom-count')?.textContent).toBe('All defaults');
@@ -422,28 +433,26 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
   it('adds a third and fourth chord with Add, then hides Add at the four-chord limit', () => {
     renderPanel();
     const add = () => button('[data-shortcut-add="commandPalette"]');
+    // The palette starts with two defaults (⌘K, ⇧⌘P); two Add recordings reach four.
     click(add());
     press({ key: 'P', code: 'KeyP', metaKey: true, altKey: true });
-    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Shift+P', 'Mod+Alt+P'] });
+    expect(lastOverrides()).toEqual({
+      commandPalette: ['Mod+K', 'Mod+Shift+P', 'Mod+Alt+P'],
+    });
     expect(row('commandPalette').querySelector('[data-shortcut-add="commandPalette"]')).not.toBeNull();
     click(add());
     press({ key: 'O', code: 'KeyO', metaKey: true, altKey: true });
     expect(lastOverrides()).toEqual({
-      commandPalette: ['Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+O'],
-    });
-    click(add());
-    press({ key: 'I', code: 'KeyI', metaKey: true, altKey: true });
-    expect(lastOverrides()).toEqual({
-      commandPalette: ['Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+O', 'Mod+Alt+I'],
+      commandPalette: ['Mod+K', 'Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+O'],
     });
     const keycaps = Array.from(
       row('commandPalette').querySelectorAll<HTMLButtonElement>('.shortcut-key-button'),
     );
-    expect(keycaps.map((el) => el.textContent)).toEqual(['⇧⌘P', '⌥⌘P', '⌥⌘O', '⌥⌘I']);
+    expect(keycaps.map((el) => el.textContent)).toEqual(['⌘K', '⇧⌘P', '⌥⌘P', '⌥⌘O']);
     // At four chords Add disappears: the UI offers no path to a fifth chord.
     expect(row('commandPalette').querySelector('[data-shortcut-add="commandPalette"]')).toBeNull();
     // The bounded helper refuses a fifth chord and names the four-chord limit.
-    const fifth = applyKeymapChord(lastOverrides() ?? {}, 'commandPalette', 'Mod+Alt+U', null, true);
+    const fifth = applyKeymapChord(lastOverrides() ?? {}, 'commandPalette', 'Mod+Alt+I', null, true);
     expect(fifth.ok).toBe(false);
     if (!fifth.ok) {
       expect(fifth.issue.kind).toBe('limit');
@@ -453,9 +462,9 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     click(keycaps[3]);
     press({ key: 'U', code: 'KeyU', metaKey: true, altKey: true });
     expect(lastOverrides()).toEqual({
-      commandPalette: ['Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+O', 'Mod+Alt+U'],
+      commandPalette: ['Mod+K', 'Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+U'],
     });
-    // Reset restores the single default chord and Add comes back.
+    // Reset restores the two default chords and Add comes back.
     click(button('[data-shortcut-reset="commandPalette"]'));
     expect(lastOverrides()).toEqual({});
     expect(row('commandPalette').querySelector('[data-shortcut-add="commandPalette"]')).not.toBeNull();
@@ -463,16 +472,15 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
       Array.from(row('commandPalette').querySelectorAll('.shortcut-key-button')).map(
         (el) => el.textContent,
       ),
-    ).toEqual(['⇧⌘P']);
+    ).toEqual(['⌘K', '⇧⌘P']);
   });
 
   it('removes a single chord with the per-chord × control, leaving the rest and unbinding on the last', () => {
     renderPanel();
-    // Start from one default chord and add three more to reach four.
+    // Start from the two default chords and add two more to reach four.
     for (const [key, code] of [
       ['P', 'KeyP'],
       ['O', 'KeyO'],
-      ['I', 'KeyI'],
     ] as const) {
       click(button('[data-shortcut-add="commandPalette"]'));
       press({ key, code, metaKey: true, altKey: true });
@@ -481,10 +489,10 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
       row('commandPalette').querySelectorAll<HTMLButtonElement>('[data-shortcut-remove]'),
     );
     expect(removeButtons.map((el) => el.getAttribute('aria-label'))).toEqual([
+      'Remove ⌘K from Command palette',
       'Remove ⇧⌘P from Command palette',
       'Remove ⌥⌘P from Command palette',
       'Remove ⌥⌘O from Command palette',
-      'Remove ⌥⌘I from Command palette',
     ]);
     // The remove control is a real, focusable button (keyboard/touch reachable).
     expect(removeButtons[1]?.tabIndex).toBe(0);
@@ -496,21 +504,22 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     click(removeButtons[1] ?? null);
     expect(row('commandPalette').classList.contains('is-recording')).toBe(false);
     expect(lastOverrides()).toEqual({
-      commandPalette: ['Mod+Shift+P', 'Mod+Alt+O', 'Mod+Alt+I'],
+      commandPalette: ['Mod+K', 'Mod+Alt+P', 'Mod+Alt+O'],
     });
     expect(
       Array.from(row('commandPalette').querySelectorAll('.shortcut-key-button')).map(
         (el) => el.textContent,
       ),
-    ).toEqual(['⇧⌘P', '⌥⌘O', '⌥⌘I']);
+    ).toEqual(['⌘K', '⌥⌘P', '⌥⌘O']);
     expect(row('commandPalette').textContent).toContain('Custom');
     expect(row('commandPalette').querySelector('[data-shortcut-add="commandPalette"]')).not.toBeNull();
 
-    // Remove the first, then the last of the custom chords: the default stays.
+    // Remove the first default (⌘K), then a custom chord: one custom chord stays.
     click(button('[data-shortcut-remove="commandPalette:0"]'));
-    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Alt+O', 'Mod+Alt+I'] });
+    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Alt+P', 'Mod+Alt+O'] });
     click(button('[data-shortcut-remove="commandPalette:1"]'));
-    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Alt+O'] });
+    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Alt+P'] });
+    expect(row('commandPalette').textContent).not.toContain('⌘K');
     expect(row('commandPalette').textContent).not.toContain('⇧⌘P');
 
     // Removing the last remaining chord leaves the action explicitly unbound.
@@ -534,6 +543,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     // Reset restores the default chord.
     click(button('[data-shortcut-reset="commandPalette"]'));
     expect(lastOverrides()).toEqual({});
+    expect(row('commandPalette').textContent).toContain('⌘K');
     expect(row('commandPalette').textContent).toContain('⇧⌘P');
     expect(row('commandPalette').textContent).not.toContain('Custom');
   });
