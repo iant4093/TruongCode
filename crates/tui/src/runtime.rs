@@ -74,16 +74,19 @@ use opencode_core::file_tracker::FileTracker;
 use opencode_core::lsp::LspClient;
 use opencode_core::mode::AgentMode;
 use opencode_core::model::{ModelSpec, ProviderKind, ProviderSpec};
-use opencode_core::permission::engine::{PermissionEngine, PermissionMode};
+use opencode_core::permission::engine::{
+    AgentPermissionPolicy, AgentPermissionRequester, PermissionEngine, PermissionMode,
+};
 use opencode_core::permission::{
     PermissionDecision, PermissionError, PermissionRequest, PermissionRequester, PermissionRule,
+    PermissionScope,
 };
 use opencode_core::provider::{Provider, ReasoningEffort};
 use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
 use opencode_core::tool::Tool;
 use opencode_integrations::config::{
-    ConfigError, ConfigLoader, ConfigPaths, CustomAgentDefinition, CustomAgentToolPolicy,
-    LoadedConfig,
+    ConfigError, ConfigLoader, ConfigPaths, ConfigScope, CustomAgentDefinition,
+    CustomAgentToolPolicy, LoadedConfig,
 };
 use opencode_integrations::lsp::{LspConfig, LspManager};
 use opencode_integrations::mcp::{
@@ -929,6 +932,54 @@ impl Runtime {
             .unwrap_or_else(|| self.model.clone())
     }
 
+    /// T85: build the permission requester for one custom agent definition.
+    ///
+    /// * No effective rules (missing/empty `permission`, or a project map whose
+    ///   `allow` entries were all dropped) → the runtime's base requester,
+    ///   exactly as before T85.
+    /// * Otherwise → the shared [`Runtime::permission_engine`] wrapped with the
+    ///   agent's [`AgentPermissionPolicy`] and the same denial tracker as the
+    ///   base requester. Agent `ask` outcomes are prompted through the shared
+    ///   engine (same FIFO queue, events and `AllowAlways` hook); agent
+    ///   `deny`/`allow` outcomes resolve without a prompt. Project policies are
+    ///   narrowing only.
+    ///
+    /// The requester is always built from the base engine, never from another
+    /// agent-aware requester, so a custom subagent applies its own map rather
+    /// than its parent primary's.
+    fn agent_permission_requester(
+        &self,
+        definition: &CustomAgentDefinition,
+    ) -> Arc<dyn PermissionRequester> {
+        if definition.permissions.is_empty() {
+            return Arc::clone(&self.permission_requester);
+        }
+        let scope = match definition.scope {
+            ConfigScope::Global => PermissionScope::Global,
+            ConfigScope::Project => PermissionScope::Project,
+        };
+        match AgentPermissionPolicy::new(scope, definition.permissions.clone()) {
+            Ok(policy) => Arc::new(DenialRecordingRequester {
+                inner: Arc::new(AgentPermissionRequester::new(
+                    Arc::clone(&self.permission_engine),
+                    policy,
+                )),
+                tracker: self.permission_tracker.clone(),
+            }),
+            Err(error) => {
+                // The loader validates every pattern before a definition is
+                // accepted; this is only reachable for hand-built definitions.
+                // Fall back to the base engine rather than panicking.
+                tracing::warn!(
+                    agent = %definition.name,
+                    %error,
+                    "could not compile custom agent permission rules; using the base permission engine"
+                );
+                Arc::clone(&self.permission_requester)
+            }
+        }
+    }
+
     /// T65: build the main-chat runner for `session` and an optional custom
     /// **primary** agent id (`None`, `"build"` or an unknown id = Build).
     ///
@@ -949,12 +1000,21 @@ impl Runtime {
     ///   question); it can only remove tools, never add one. `subagent` is
     ///   available unless the policy restricts it, and is auto-registered with
     ///   the same Explore/General/custom wiring as Build;
-    /// * `session.mode` is kept (main sessions are Build), and permissions stay
-    ///   with the global permission engine (no per-agent permissions).
+    /// * **permissions (T85)** — a custom primary's `permission` map is applied
+    ///   on top of the shared engine through a per-runner requester: a global
+    ///   agent map may allow/ask/deny for targets it matches, a project agent
+    ///   map can only narrow (`allow` entries are dropped), and no matching
+    ///   rule falls back to the base engine unchanged. Denials still reach the
+    ///   shared tracker and prompts still use the shared FIFO queue/events.
+    ///   Build (`None`/`"build"`/unknown) keeps the base requester.
     ///
     /// `runner_for` is the Build shortcut (`runner_for_agent(session, None)`).
     pub fn runner_for_agent(&self, session: &SessionRecord, agent: Option<&str>) -> AgentRunner {
         let primary = agent.and_then(|name| self.custom_primary_agent(name));
+        let permission_requester = match primary {
+            Some(primary) => self.agent_permission_requester(&primary.definition),
+            None => Arc::clone(&self.permission_requester),
+        };
         let store: Arc<dyn MessageStore> = Arc::new(self.repository.clone());
         // T57: the same MCP instructions section is available to every runner
         // that can reach MCP tools: the main turn, General, Explore (read-only
@@ -1041,7 +1101,7 @@ impl Runtime {
             .with_file_tracker(file_tracker)
             .with_snapshots(snapshots)
             .with_lsp_client(Some(lsp_client))
-            .with_permission_requester(Arc::clone(&self.permission_requester))
+            .with_permission_requester(permission_requester)
             .with_tool_output_dir(Some(self.tool_output_dir.clone()))
             .with_compaction_threshold(self.loaded.config.compaction_threshold)
             .with_subagent(
@@ -1165,7 +1225,10 @@ impl Runtime {
                     custom.model.clone(),
                     system_prompt,
                 )
-                .with_tools(tools);
+                .with_tools(tools)
+                // T85: the child applies its own `permission` map (built from
+                // the base engine), not the parent/selected primary's map.
+                .with_permission_requester(self.agent_permission_requester(&custom.definition));
                 if let Some(max_steps_per_turn) = custom.definition.max_steps_per_turn {
                     config = config.with_max_steps_per_turn(max_steps_per_turn);
                 }

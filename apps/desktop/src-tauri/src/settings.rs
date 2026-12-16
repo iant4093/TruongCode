@@ -36,7 +36,8 @@ use opencode_integrations::config::{
 };
 
 use crate::dto::{
-    CustomAgentRowDto, CustomAgentSettingDto, CustomCommandSettingDto, CustomSkillRowDto,
+    AgentPermissionRuleDto, CustomAgentRowDto, CustomAgentSettingDto, CustomCommandSettingDto,
+    CustomSkillRowDto,
     McpOAuthSettingDto, McpServerSettingDto, PermissionPatternDto, PermissionSettingDto,
     SettingsOverview,
 };
@@ -1598,9 +1599,29 @@ pub fn custom_agent_rows(entries: &[CustomAgentFileEntry]) -> Vec<CustomAgentRow
                 alias: entry.alias,
                 hidden: entry.hidden,
                 extra_fields: entry.extra_fields.clone(),
+                permissions: definition
+                    .permissions
+                    .iter()
+                    .map(agent_permission_rule_dto)
+                    .collect(),
             }
         })
         .collect()
+}
+
+/// Map one parsed per-agent [`PermissionRule`] (T85) onto the editor DTO:
+/// canonical action key, pattern and effect string.
+pub fn agent_permission_rule_dto(rule: &PermissionRule) -> AgentPermissionRuleDto {
+    AgentPermissionRuleDto {
+        action: rule.action.as_str().to_owned(),
+        pattern: rule.pattern.clone(),
+        effect: match rule.effect {
+            PermissionEffect::Allow => "allow",
+            PermissionEffect::Ask => "ask",
+            PermissionEffect::Deny => "deny",
+        }
+        .to_owned(),
+    }
 }
 
 /// Attach the runtime's loaded custom agent definitions and loader notices to

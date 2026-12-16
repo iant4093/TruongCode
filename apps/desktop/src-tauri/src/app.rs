@@ -50,7 +50,10 @@ use opencode_core::message::{Message, MessagePart};
 use opencode_core::mode::AgentMode;
 use opencode_core::model::ModelSpec;
 use opencode_core::permission::engine::PermissionMode;
-use opencode_core::permission::{PermissionDecision, PermissionRequest};
+use opencode_core::permission::{
+    PermissionAction, PermissionDecision, PermissionEffect, PermissionRequest, PermissionRule,
+    PermissionScope,
+};
 use opencode_core::provider::ReasoningEffort;
 use opencode_core::{FileTracker, SnapshotManager};
 use opencode_integrations::config::{
@@ -624,6 +627,55 @@ fn agent_tools(tools_mode: &str, tools: Vec<String>) -> Result<CustomAgentToolPo
             "unknown agent tools mode `{other}`; expected `inherit`, `allow` or `except`"
         )),
     }
+}
+
+/// T85: map the wire per-agent permission rules onto core rules for one agent
+/// scope. The host is authoritative for project narrowing: an `allow` entry in
+/// a project agent is dropped here as well as in the integrations save path
+/// and by the core policy. Pattern globs, lengths, effects and the rule cap
+/// are validated by `save_custom_agent`; action/effect strings are validated
+/// here first for clean IPC errors.
+fn agent_permissions(
+    rules: Vec<crate::dto::AgentPermissionRuleDto>,
+    scope: ConfigScope,
+) -> Result<Vec<PermissionRule>, String> {
+    let rule_scope = match scope {
+        ConfigScope::Project => PermissionScope::Project,
+        ConfigScope::Global => PermissionScope::Global,
+    };
+    let mut permissions = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let action = PermissionAction::from_key(rule.action.trim()).ok_or_else(|| {
+            format!(
+                "unknown permission action `{}`: expected `read`, `edit`, `glob`, `grep`, `shell`/`bash`, `webfetch`, `subagent`, `mcp` or `browser`",
+                rule.action.trim()
+            )
+        })?;
+        let effect = match rule.effect.trim().to_ascii_lowercase().as_str() {
+            "allow" => PermissionEffect::Allow,
+            "ask" => PermissionEffect::Ask,
+            "deny" => PermissionEffect::Deny,
+            other => {
+                return Err(format!(
+                    "invalid permission effect `{other}` for `{action}`: expected `allow`, `ask` or `deny`"
+                ))
+            }
+        };
+        if scope == ConfigScope::Project && effect == PermissionEffect::Allow {
+            continue;
+        }
+        let pattern = rule.pattern.trim().to_owned();
+        if pattern.is_empty() {
+            return Err(format!("permission pattern for `{action}` cannot be empty"));
+        }
+        permissions.push(PermissionRule {
+            action,
+            pattern,
+            effect,
+            scope: rule_scope,
+        });
+    }
+    Ok(permissions)
 }
 
 /// T79: attach the live custom-command rows (project + global, read from disk
@@ -3910,10 +3962,9 @@ impl AppRuntime {
                 let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
                 let old_bridge = state.bridge.replace(new_bridge);
                 if let Some(session) = state.session.clone() {
-                    let runner = new_runtime.runner_for(&session);
-                    if runner.mode() != state.mode {
-                        runner.set_mode(state.mode);
-                    }
+                    // T85: keep the selected primary agent (and its permission
+                    // map) when the runtime is rebuilt for MCP reconnection.
+                    let runner = build_runner(&new_runtime, &session, &state.agent, state.mode);
                     state.runner = Some(Arc::new(runner));
                 } else {
                     state.runner = None;
@@ -4990,12 +5041,14 @@ impl AppRuntime {
         let scope = agent_scope(&input.scope)?;
         let mode = agent_mode(&input.mode)?;
         let tools = agent_tools(&input.tools_mode, input.tools)?;
+        let permissions = agent_permissions(input.permissions, scope)?;
         let agent = CustomAgentInput {
             name: input.name,
             description: input.description,
             mode,
             model: input.model,
             tools,
+            permissions,
             temperature: input.temperature,
             steps: input.steps,
             prompt: input.prompt,

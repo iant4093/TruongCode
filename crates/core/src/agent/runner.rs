@@ -849,6 +849,7 @@ impl AgentRunner {
                             temperature: custom.temperature,
                             tools,
                             read_only,
+                            permission_requester: custom.permission_requester.clone(),
                         }
                     })
                     .collect();

@@ -28,7 +28,22 @@
 //! | `temperature` | Optional finite value `0..=2`, applied to the child's provider requests |
 //! | `steps` / `maxSteps` | Optional child step budget (1–100) |
 //! | `hidden` / `disable` | `true` skips the definition with a notice |
-//! | `permission` | Ignored with a notice (TruongCode permissions use the global permission engine) |
+//! | `permission` | OpenCode-style map: an action key maps to `allow`, `ask` or `deny`, or to an indented pattern→effect map. Enforced per agent (T85): global agents may allow/ask/deny; project agents can only narrow (their `allow` entries are dropped with a notice) |
+//!
+//! T85 turns the previously ignored `permission` frontmatter into per-agent
+//! rules. Canonical actions are `read`, `edit`, `glob`, `grep`, `shell`/`bash`,
+//! `webfetch`, `subagent`, `mcp` and `browser`; an action-level scalar expands
+//! to the `*` pattern and pattern maps are ordered by ascending specificity so
+//! the most specific match wins (last-match-wins, same globset semantics as
+//! `[permissions]`; shell prefix allows still downgrade compound commands to
+//! `ask`). Invalid effects, shapes, empty patterns or invalid globs reject the
+//! whole definition with a notice; unknown action keys are ignored with a
+//! notice and their raw lines are preserved verbatim when the editor rewrites
+//! the file. Project-scoped definitions can never widen the global engine:
+//! `allow` entries are dropped at parse time (and again by the core policy) so
+//! a workspace agent cannot turn a global ask/deny into an allow. `bash` is
+//! accepted as an alias for `shell`; the editor writes the canonical `shell`
+//! key.
 //!
 //! T82 adds a safe management layer on top of the read-only runtime loader:
 //!
@@ -60,6 +75,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
+
+use opencode_core::permission::engine::{pattern_specificity, validate_permission_glob};
+use opencode_core::permission::{
+    PermissionAction, PermissionEffect, PermissionRule, PermissionScope,
+};
 
 use super::error::ConfigError;
 use super::frontmatter;
@@ -97,13 +117,14 @@ pub const RESERVED_PRIMARY_AGENT_NAMES: [&str; 1] = ["build"];
 /// hand-written files keep loading exactly as before; delete accepts these
 /// names (format-only validation) so a stray file can still be removed.
 pub const RESERVED_MANAGER_AGENT_NAMES: [&str; 4] = ["build", "plan", "explore", "general"];
-/// Frontmatter keys owned by the T82 editor. Every other key (including
-/// `permission`, `color`, `top_p`, …) is preserved verbatim when editing.
-const MANAGED_AGENT_FRONTMATTER_KEYS: [&str; 10] = [
+/// Frontmatter keys owned by the T82/T85 editor. Every other key (including
+/// `color`, `top_p`, …) is preserved verbatim when editing.
+const MANAGED_AGENT_FRONTMATTER_KEYS: [&str; 11] = [
     "description",
     "mode",
     "model",
     "tools",
+    "permission",
     "temperature",
     "steps",
     "maxSteps",
@@ -115,6 +136,10 @@ const MANAGED_AGENT_FRONTMATTER_KEYS: [&str; 10] = [
 pub const CUSTOM_AGENT_TOOLS_MAX_COUNT: usize = 64;
 /// Largest accepted tool name in a managed `tools` policy (characters).
 pub const CUSTOM_AGENT_TOOL_NAME_MAX_CHARS: usize = 64;
+/// Largest number of rules one managed `permission` map may expand to.
+pub const CUSTOM_AGENT_PERMISSIONS_MAX_RULES: usize = 128;
+/// Largest accepted permission pattern length (characters).
+pub const CUSTOM_AGENT_PERMISSION_PATTERN_MAX_CHARS: usize = 256;
 
 /// How a custom agent may be invoked (OpenCode `mode` frontmatter, T65).
 ///
@@ -211,6 +236,12 @@ pub struct CustomAgentDefinition {
     pub max_steps_per_turn: Option<usize>,
     /// Declared OpenCode mode (`primary`, `subagent` or `all`).
     pub mode: CustomAgentMode,
+    /// Effective per-agent permission rules parsed from the OpenCode-style
+    /// `permission` map (T85), ordered for last-match-wins evaluation after
+    /// ascending-specificity sorting. Empty when the file has no `permission`
+    /// block. Project-scoped definitions never contain `allow` rules: project
+    /// agents can only narrow the base permission engine.
+    pub permissions: Vec<PermissionRule>,
     /// Source Markdown file.
     pub path: PathBuf,
     /// Whether the definition came from the global or project layer.
@@ -603,13 +634,12 @@ fn parse_agent_file(
         None => None,
     };
 
+    // T85: OpenCode-style per-agent permission map. Invalid shapes/effects
+    // reject the definition (like an invalid `mode`/`temperature`); unknown
+    // action keys are ignored with a notice; project agents may only narrow.
+    let permissions = parse_permissions(&document, name, path, scope, notices)?;
+
     // OpenCode fields we deliberately do not implement: notice, never fail.
-    if document.get("permission").is_some() || document.get_map("permission").is_some() {
-        notices.push(format!(
-            "custom agent `{name}` (`{}`): `permission` frontmatter is ignored; TruongCode permissions come from the global permission engine",
-            path.display()
-        ));
-    }
     if let Some(declared) = document
         .get("name")
         .map(str::trim)
@@ -633,8 +663,10 @@ fn parse_agent_file(
     }
 
     // Unknown frontmatter keys (and maps) are preserved verbatim on edit and
-    // surfaced read-only in the manager; ignored OpenCode fields (`permission`,
-    // `color`, …) are included because the editor does not manage them.
+    // surfaced read-only in the manager; ignored OpenCode fields (`color`, …)
+    // are included because the editor does not manage them. `permission` is
+    // managed since T85 (unknown actions inside it are preserved separately
+    // when an existing file is rewritten).
     let mut extra_fields: Vec<String> = Vec::new();
     for (key, _) in &document.frontmatter {
         if !MANAGED_AGENT_FRONTMATTER_KEYS.contains(&key.as_str())
@@ -660,6 +692,7 @@ fn parse_agent_file(
         temperature,
         max_steps_per_turn,
         mode,
+        permissions,
         path: path.to_path_buf(),
         scope,
     };
@@ -753,6 +786,235 @@ fn parse_bool(raw: &str) -> Result<bool, String> {
     }
 }
 
+/// Parse the OpenCode-style `permission` block of one custom agent (T85).
+///
+/// Supported shapes:
+///
+/// ```yaml
+/// permission:
+///   edit: deny
+///   bash:
+///     "git *": allow
+///     "*": ask
+///   webfetch: deny
+/// ```
+///
+/// A scalar action expands to the `*` pattern. A pattern map is sorted by
+/// ascending specificity (stable) so the last matching rule is the most
+/// specific one. `bash` is accepted as an alias for `shell`. Unknown action
+/// keys are ignored with a notice; invalid effects, empty values/patterns,
+/// nested pattern maps and invalid globs reject the definition. For project
+/// agents every `allow` entry is dropped with a notice (narrowing only).
+fn parse_permissions(
+    document: &frontmatter::Document,
+    name: &str,
+    path: &Path,
+    scope: ConfigScope,
+    notices: &mut Vec<String>,
+) -> Result<Vec<PermissionRule>, String> {
+    let is_project = scope == ConfigScope::Project;
+    if let Some(raw) = document
+        .get("permission")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Err(format!(
+            "`{}`: `permission` must be a map of action keys to `allow`/`ask`/`deny` or per-action pattern maps; found scalar `{}`",
+            path.display(),
+            truncate_chars(raw, 40)
+        ));
+    }
+    let Some(block) = document.get_block("permission") else {
+        return Ok(Vec::new());
+    };
+    if block.lines.is_empty() {
+        // `permission:` with no entries is an empty map: inherit everything.
+        return Ok(Vec::new());
+    }
+    let Some(top_indent) = block.lines.iter().map(|line| line.indent).min() else {
+        return Ok(Vec::new());
+    };
+    struct PermissionGroup<'a> {
+        key: &'a str,
+        value: &'a str,
+        children: Vec<&'a frontmatter::MapBlockLine>,
+    }
+    let mut groups: Vec<PermissionGroup<'_>> = Vec::new();
+    for line in &block.lines {
+        if line.indent == top_indent {
+            groups.push(PermissionGroup {
+                key: line.key.as_str(),
+                value: line.value.as_str(),
+                children: Vec::new(),
+            });
+        } else if line.indent > top_indent {
+            let Some(group) = groups.last_mut() else {
+                return Err(format!(
+                    "`{}`: `permission` entry `{}` is indented before any action key",
+                    path.display(),
+                    line.key
+                ));
+            };
+            group.children.push(line);
+        } else {
+            return Err(format!(
+                "`{}`: `permission` action `{}` has inconsistent indentation",
+                path.display(),
+                line.key
+            ));
+        }
+    }
+
+    let rule_scope = if is_project {
+        PermissionScope::Project
+    } else {
+        PermissionScope::Global
+    };
+    let mut rules: Vec<PermissionRule> = Vec::new();
+    for group in groups {
+        let action_key = group.key.trim();
+        if action_key.is_empty() {
+            return Err(format!(
+                "`{}`: `permission` contains an empty action key",
+                path.display()
+            ));
+        }
+        let Some(action) = PermissionAction::from_key(action_key) else {
+            notices.push(format!(
+                "custom agent `{name}` (`{}`): ignored unknown `permission` action `{action_key}` (supported: read, edit, glob, grep, shell/bash, webfetch, subagent, mcp, browser)",
+                path.display()
+            ));
+            continue;
+        };
+        if group.children.is_empty() {
+            let value = group.value.trim();
+            if value.is_empty() {
+                return Err(format!(
+                    "`{}`: `permission.{action_key}` has no effect; expected `allow`, `ask`, `deny` or an indented pattern map",
+                    path.display()
+                ));
+            }
+            let effect = parse_permission_effect(value, action_key, path)?;
+            if is_project && effect == PermissionEffect::Allow {
+                notices.push(project_allow_notice(name, path, action_key, None));
+                continue;
+            }
+            rules.push(PermissionRule {
+                action,
+                pattern: "*".to_owned(),
+                effect,
+                scope: rule_scope,
+            });
+            continue;
+        }
+        if !group.value.trim().is_empty() {
+            return Err(format!(
+                "`{}`: `permission.{action_key}` cannot combine scalar effect `{}` with pattern entries",
+                path.display(),
+                truncate_chars(group.value.trim(), 40)
+            ));
+        }
+        let Some(child_indent) = group.children.iter().map(|line| line.indent).min() else {
+            continue;
+        };
+        let mut parsed_children: Vec<(String, PermissionEffect)> = Vec::new();
+        for child in &group.children {
+            if child.indent != child_indent {
+                return Err(format!(
+                    "`{}`: `permission.{action_key}` pattern maps can only be one level deep (`{}`)",
+                    path.display(),
+                    child.key
+                ));
+            }
+            let pattern = child.key.trim();
+            if pattern.is_empty() {
+                return Err(format!(
+                    "`{}`: `permission.{action_key}` contains an empty pattern",
+                    path.display()
+                ));
+            }
+            if pattern.chars().count() > CUSTOM_AGENT_PERMISSION_PATTERN_MAX_CHARS {
+                return Err(format!(
+                    "`{}`: `permission.{action_key}` pattern is longer than {CUSTOM_AGENT_PERMISSION_PATTERN_MAX_CHARS} characters",
+                    path.display()
+                ));
+            }
+            let value = child.value.trim();
+            if value.is_empty() {
+                return Err(format!(
+                    "`{}`: `permission.{action_key}` pattern `{pattern}` has no effect; expected `allow`, `ask` or `deny`",
+                    path.display()
+                ));
+            }
+            let effect = parse_permission_effect(value, action_key, path)?;
+            validate_permission_glob(pattern).map_err(|error| {
+                format!(
+                    "`{}`: `permission.{action_key}` pattern `{pattern}`: {error}",
+                    path.display()
+                )
+            })?;
+            if is_project && effect == PermissionEffect::Allow {
+                notices.push(project_allow_notice(name, path, action_key, Some(pattern)));
+                continue;
+            }
+            parsed_children.push((pattern.to_owned(), effect));
+        }
+        // Stable ascending specificity: catch-alls first so a more specific
+        // pattern wins under engine last-match-wins evaluation.
+        parsed_children.sort_by_key(|(pattern, _)| pattern_specificity(pattern));
+        for (pattern, effect) in parsed_children {
+            rules.push(PermissionRule {
+                action,
+                pattern,
+                effect,
+                scope: rule_scope,
+            });
+        }
+    }
+    if rules.len() > CUSTOM_AGENT_PERMISSIONS_MAX_RULES {
+        return Err(format!(
+            "`{}`: `permission` expands to more than {CUSTOM_AGENT_PERMISSIONS_MAX_RULES} rules",
+            path.display()
+        ));
+    }
+    Ok(rules)
+}
+
+fn parse_permission_effect(
+    raw: &str,
+    action_key: &str,
+    path: &Path,
+) -> Result<PermissionEffect, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "allow" => Ok(PermissionEffect::Allow),
+        "ask" => Ok(PermissionEffect::Ask),
+        "deny" => Ok(PermissionEffect::Deny),
+        other => Err(format!(
+            "`{}`: invalid `permission.{action_key}` effect `{}`; expected `allow`, `ask` or `deny`",
+            path.display(),
+            truncate_chars(other, 40)
+        )),
+    }
+}
+
+fn project_allow_notice(
+    name: &str,
+    path: &Path,
+    action_key: &str,
+    pattern: Option<&str>,
+) -> String {
+    match pattern {
+        Some(pattern) => format!(
+            "custom agent `{name}` (`{}`): ignored project `permission.{action_key}` allow rule for `{pattern}` (project agents can only narrow; allow is available in global agents)",
+            path.display()
+        ),
+        None => format!(
+            "custom agent `{name}` (`{}`): ignored project `permission.{action_key}: allow` (project agents can only narrow; allow is available in global agents)",
+            path.display()
+        ),
+    }
+}
+
 fn first_body_line(body: &str) -> Option<String> {
     body.lines()
         .map(|line| line.trim().trim_start_matches('#').trim())
@@ -798,8 +1060,8 @@ pub struct CustomAgentFileEntry {
     /// True when the file has `hidden: true` or `disable: true`; the runtime
     /// loader skips it until the flag is removed.
     pub hidden: bool,
-    /// Other frontmatter keys (for example `permission`, `color`, `top_p`)
-    /// preserved verbatim when the file is edited.
+    /// Other frontmatter keys (for example `color`, `top_p`) preserved
+    /// verbatim when the file is edited. `permission` is managed since T85.
     pub extra_fields: Vec<String>,
 }
 
@@ -1056,6 +1318,11 @@ pub struct CustomAgentInput {
     pub temperature: Option<f32>,
     /// Optional step budget (`1..=100`).
     pub steps: Option<usize>,
+    /// Per-agent permission rules from the editor (T85). Rule scopes are
+    /// overwritten with `scope` on save; project-scoped `allow` entries are
+    /// dropped by the host (project agents can only narrow). Duplicate
+    /// action+pattern entries keep the last effect.
+    pub permissions: Vec<PermissionRule>,
     /// Required system prompt body (Markdown, ≤ 32 KiB including frontmatter).
     pub prompt: String,
     /// True writes `hidden: true` (the agent is listed but not loaded).
@@ -1300,6 +1567,7 @@ struct NormalizedAgent {
     mode: CustomAgentMode,
     model: Option<String>,
     tools: CustomAgentToolPolicy,
+    permissions: Vec<PermissionRule>,
     temperature: Option<f32>,
     steps: Option<usize>,
     prompt: String,
@@ -1332,6 +1600,8 @@ fn normalize_agent_input(input: &CustomAgentInput) -> Result<NormalizedAgent, Ag
     }
 
     let tools = normalize_tools(&input.tools).map_err(AgentStoreError::Invalid)?;
+    let permissions =
+        normalize_permissions(&input.permissions, input.scope).map_err(AgentStoreError::Invalid)?;
 
     let temperature = match input.temperature {
         Some(value)
@@ -1367,11 +1637,77 @@ fn normalize_agent_input(input: &CustomAgentInput) -> Result<NormalizedAgent, Ag
         mode: input.mode,
         model,
         tools,
+        permissions,
         temperature,
         steps,
         prompt,
         hidden: input.hidden,
     })
+}
+
+/// Normalize/validate the editor's permission rules (T85).
+///
+/// Rule scopes are overwritten with the saved definition's scope. Project
+/// agents can only narrow: any `allow` entry is dropped by the host (the UI
+/// disables Allow for project rows too). Duplicate action+pattern entries keep
+/// the last effect; the result is ordered by canonical action order and
+/// ascending pattern specificity so rendering is deterministic and the last
+/// matching rule is the most specific one.
+fn normalize_permissions(
+    rules: &[PermissionRule],
+    scope: ConfigScope,
+) -> Result<Vec<PermissionRule>, String> {
+    let is_project = scope == ConfigScope::Project;
+    let rule_scope = if is_project {
+        PermissionScope::Project
+    } else {
+        PermissionScope::Global
+    };
+    let mut normalized: Vec<PermissionRule> = Vec::new();
+    for raw in rules {
+        let pattern = raw.pattern.trim().to_owned();
+        if pattern.is_empty() {
+            return Err("Permission patterns cannot be empty.".to_owned());
+        }
+        if pattern.chars().count() > CUSTOM_AGENT_PERMISSION_PATTERN_MAX_CHARS {
+            return Err(format!(
+                "Permission patterns can be at most {CUSTOM_AGENT_PERMISSION_PATTERN_MAX_CHARS} characters."
+            ));
+        }
+        validate_permission_glob(&pattern)
+            .map_err(|error| format!("`{pattern}` is not a valid permission pattern: {error}"))?;
+        if is_project && raw.effect == PermissionEffect::Allow {
+            continue;
+        }
+        if let Some(existing) = normalized
+            .iter_mut()
+            .find(|candidate| candidate.action == raw.action && candidate.pattern == pattern)
+        {
+            existing.effect = raw.effect;
+        } else {
+            normalized.push(PermissionRule {
+                action: raw.action,
+                pattern,
+                effect: raw.effect,
+                scope: rule_scope,
+            });
+        }
+    }
+    if normalized.len() > CUSTOM_AGENT_PERMISSIONS_MAX_RULES {
+        return Err(format!(
+            "A permission map can contain at most {CUSTOM_AGENT_PERMISSIONS_MAX_RULES} rules."
+        ));
+    }
+    normalized.sort_by_key(|rule| {
+        (
+            PermissionAction::ALL
+                .iter()
+                .position(|candidate| *candidate == rule.action)
+                .unwrap_or(PermissionAction::ALL.len()),
+            pattern_specificity(&rule.pattern),
+        )
+    });
+    Ok(normalized)
 }
 
 /// Refuse a symlinked (or non-directory) project `.opencode`/agents or global
@@ -1434,7 +1770,92 @@ fn quote_frontmatter(value: &str) -> String {
     output
 }
 
-fn render_managed_agent_fields(agent: &NormalizedAgent) -> String {
+fn permission_effect_key(effect: PermissionEffect) -> &'static str {
+    match effect {
+        PermissionEffect::Allow => "allow",
+        PermissionEffect::Ask => "ask",
+        PermissionEffect::Deny => "deny",
+    }
+}
+
+/// Render the managed `permission:` block from the normalized rules plus any
+/// preserved raw lines of unknown actions from the existing file.
+fn render_permission_block(permissions: &[PermissionRule], preserved: &[String]) -> String {
+    let mut output = String::new();
+    let mut opened = false;
+    for action in PermissionAction::ALL {
+        let mut rules: Vec<&PermissionRule> = permissions
+            .iter()
+            .filter(|rule| rule.action == action)
+            .collect();
+        if rules.is_empty() {
+            continue;
+        }
+        rules.sort_by_key(|rule| pattern_specificity(&rule.pattern));
+        if !opened {
+            output.push_str("permission:\n");
+            opened = true;
+        }
+        // An action-level scalar is written as the compact `action: effect`
+        // form; anything with extra patterns becomes an indented pattern map
+        // (including `"*": effect` as the catch-all when the policy is set).
+        if rules.len() == 1 && rules[0].pattern == "*" {
+            output.push_str(&format!(
+                "  {}: {}\n",
+                action.as_str(),
+                permission_effect_key(rules[0].effect)
+            ));
+            continue;
+        }
+        output.push_str(&format!("  {}:\n", action.as_str()));
+        for rule in rules {
+            output.push_str(&format!(
+                "    {}: {}\n",
+                quote_frontmatter(&rule.pattern),
+                permission_effect_key(rule.effect)
+            ));
+        }
+    }
+    if !preserved.is_empty() {
+        if !opened {
+            output.push_str("permission:\n");
+        }
+        for line in preserved {
+            output.push_str(line.trim_end_matches(['\r', '\n']));
+            output.push('\n');
+        }
+    }
+    output
+}
+
+/// Raw lines of unknown `permission` action groups (for example OpenCode's
+/// `task` or `todowrite`) from an existing file, so rewriting the managed
+/// block never silently drops them. Known actions are rewritten from the
+/// editor; unknown groups keep their original lines and indentation.
+fn preserved_unknown_permission_lines(document: &frontmatter::Document) -> Vec<String> {
+    let Some(block) = document.get_block("permission") else {
+        return Vec::new();
+    };
+    let Some(top_indent) = block.lines.iter().map(|line| line.indent).min() else {
+        return Vec::new();
+    };
+    let mut kept: Vec<String> = Vec::new();
+    let mut keep_current = false;
+    for line in &block.lines {
+        if line.indent == top_indent {
+            keep_current = PermissionAction::from_key(&line.key).is_none();
+        }
+        if keep_current {
+            kept.push(line.raw.clone());
+        }
+    }
+    kept
+}
+
+fn render_managed_agent_fields(
+    agent: &NormalizedAgent,
+    preserved_permissions: &[String],
+) -> String {
     let mut output = String::new();
     output.push_str(&format!(
         "description: {}\n",
@@ -1458,6 +1879,10 @@ fn render_managed_agent_fields(agent: &NormalizedAgent) -> String {
             }
         }
     }
+    output.push_str(&render_permission_block(
+        &agent.permissions,
+        preserved_permissions,
+    ));
     if let Some(temperature) = agent.temperature {
         output.push_str(&format!("temperature: {temperature}\n"));
     }
@@ -1472,7 +1897,7 @@ fn render_managed_agent_fields(agent: &NormalizedAgent) -> String {
 
 fn render_new_agent(agent: &NormalizedAgent) -> String {
     let mut output = String::from("---\n");
-    output.push_str(&render_managed_agent_fields(agent));
+    output.push_str(&render_managed_agent_fields(agent, &[]));
     output.push_str("---\n\n");
     output.push_str(&agent.prompt);
     output.push('\n');
@@ -1480,23 +1905,26 @@ fn render_new_agent(agent: &NormalizedAgent) -> String {
 }
 
 /// Rewrite an existing agent file: the managed keys (`description`, `mode`,
-/// `model`, `tools`, `temperature`, `steps`, `hidden`, `disable`) are replaced,
-/// the body is replaced, and every other frontmatter line (unknown keys,
-/// ignored OpenCode fields, comments, maps, ordering) is kept verbatim. Returns
-/// a validation error when the existing frontmatter is malformed so the
-/// manager never clobbers a file it cannot parse.
+/// `model`, `tools`, `permission`, `temperature`, `steps`, `hidden`, `disable`)
+/// are replaced, the body is replaced, and every other frontmatter line
+/// (unknown keys, ignored OpenCode fields, comments, maps, ordering) is kept
+/// verbatim. Unknown `permission` action groups inside the managed block are
+/// preserved as raw lines. Returns a validation error when the existing
+/// frontmatter is malformed so the manager never clobbers a file it cannot
+/// parse.
 fn render_existing_agent(
     source: &str,
     target: &Path,
     agent: &NormalizedAgent,
 ) -> Result<String, String> {
-    frontmatter::parse(source).map_err(|message| {
+    let existing_document = frontmatter::parse(source).map_err(|message| {
         format!(
             "`{}` already exists but its frontmatter is malformed ({message}). Fix or remove that file before saving `{name}`.",
             target.display(),
             name = agent.name
         )
     })?;
+    let preserved_permissions = preserved_unknown_permission_lines(&existing_document);
 
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let mut kept: Vec<String> = Vec::new();
@@ -1545,7 +1973,7 @@ fn render_existing_agent(
             output.push('\n');
         }
     }
-    output.push_str(&render_managed_agent_fields(agent));
+    output.push_str(&render_managed_agent_fields(agent, &preserved_permissions));
     output.push_str("---\n\n");
     output.push_str(&agent.prompt);
     output.push('\n');

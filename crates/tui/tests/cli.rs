@@ -3176,3 +3176,252 @@ async fn runtime_custom_primary_model_override_falls_back_to_automatic_and_stays
     assert_eq!(keyless.config().model.id, TEST_MODEL);
     runtime.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// 17. Runtime wiring: per-agent permission maps (T85)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_custom_agent_permission_maps_apply_to_primary_and_custom_subagent_requesters() {
+    let env = TestEnv::new();
+    env.write_models("http://127.0.0.1:9");
+    let paths = ConfigPaths::from_roots(&env.config_home, &env.data_home, &env.workspace)
+        .with_model_catalog(&env.models_path);
+    paths
+        .auth_store()
+        .save_api_key("anthropic", TEST_API_KEY)
+        .expect("seed temp anthropic auth");
+
+    // Base engine: read/shell allowed, edit explicitly denied.
+    std::fs::create_dir_all(
+        env.global_config_path()
+            .parent()
+            .expect("global config parent"),
+    )
+    .expect("create global config dir");
+    std::fs::write(
+        env.global_config_path(),
+        format!(
+            "default_model = \"{TEST_MODEL}\"\n\n[permissions]\nread = \"allow\"\nedit = \"deny\"\nshell = \"allow\"\n"
+        ),
+    )
+    .expect("write global config with base permissions");
+
+    let project_agents = env.workspace.join(".opencode").join("agents");
+    let global_agents = env.config_home.join("opencode-rs").join("agents");
+
+    // Project primary: `edit: allow` and `echo *: allow` are widening attempts
+    // and must be dropped; `rm *: deny` and `*: ask` narrow the base engine.
+    write_agent_file(
+        &project_agents,
+        "narrow.md",
+        "---\ndescription: Narrow project agent\nmode: primary\ntools: read, write, bash\npermission:\n  edit: allow\n  bash:\n    \"echo *\": allow\n    \"rm *\": deny\n    \"*\": ask\n---\nNARROW PROMPT\n",
+    );
+    // Global custom subagent: trusted, may allow edit even though the parent
+    // primary's map denies edit.
+    write_agent_file(
+        &global_agents,
+        "helper.md",
+        "---\ndescription: Helper subagent\nmode: subagent\ntools: read, write\npermission:\n  edit: allow\n---\nHELPER PROMPT\n",
+    );
+    // Project custom subagent: edit deny (narrows the base deny further).
+    write_agent_file(
+        &project_agents,
+        "restricted.md",
+        "---\ndescription: Restricted subagent\nmode: subagent\ntools: read, write\npermission:\n  edit: deny\n---\nRESTRICTED PROMPT\n",
+    );
+
+    let runtime = Runtime::build(
+        RuntimeOptions::new(env.workspace.clone())
+            .with_paths(paths.clone())
+            .with_state_root(env.state_home.clone())
+            .with_permission_mode(PermissionMode::Interactive),
+    )
+    .await
+    .expect("build runtime with agent permission maps");
+    assert_eq!(
+        runtime.loaded.custom_agent_notices.len(),
+        2,
+        "only the two dropped project-allow notices are expected: {:?}",
+        runtime.loaded.custom_agent_notices
+    );
+    let narrow = runtime
+        .custom_agents
+        .iter()
+        .find(|custom| custom.definition.name == "narrow")
+        .expect("narrow resolved");
+    assert_eq!(
+        narrow
+            .definition
+            .permissions
+            .iter()
+            .filter(|rule| rule.effect == PermissionEffect::Allow)
+            .count(),
+        0,
+        "project allows are dropped at load"
+    );
+    assert!(runtime
+        .loaded
+        .custom_agent_notices
+        .iter()
+        .any(|notice| notice.contains("ignored project `permission.edit: allow`")));
+    assert!(
+        runtime
+            .loaded
+            .custom_agent_notices
+            .iter()
+            .any(|notice| notice
+                .contains("ignored project `permission.bash` allow rule for `echo *`"))
+    );
+
+    let session = runtime.create_session().expect("create session");
+    let request = |action: PermissionAction, target: &str| PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: session.id,
+        action,
+        target: target.to_owned(),
+        description: None,
+    };
+
+    // --- selected custom primary: own map on top of the base engine ---------
+    let runner = runtime.runner_for_agent(&session, Some("narrow"));
+    let primary_requester = Arc::clone(&runner.config().permission_requester);
+    assert!(!runtime.permission_tracker.is_denied(), "fresh tracker");
+
+    // Project `edit: allow` dropped -> base edit deny -> Deny, tracker records.
+    assert_eq!(
+        primary_requester
+            .request(request(PermissionAction::Edit, "src/lib.rs"))
+            .await
+            .expect("deny resolves"),
+        PermissionDecision::Deny
+    );
+    assert!(
+        runtime.permission_tracker.is_denied(),
+        "agent-caused denials reach the shared tracker"
+    );
+    // Project `rm *: deny` -> Deny without a prompt.
+    assert_eq!(
+        primary_requester
+            .request(request(PermissionAction::Shell, "rm -rf target"))
+            .await
+            .expect("deny resolves"),
+        PermissionDecision::Deny
+    );
+    // No project rule for read -> base allow, no prompt.
+    assert_eq!(
+        primary_requester
+            .request(request(PermissionAction::Read, "README.md"))
+            .await
+            .expect("allow resolves"),
+        PermissionDecision::Allow
+    );
+
+    // Project `echo *: allow` dropped, `*: ask` remains -> prompt even though
+    // the base shell rule allows. The prompt uses the shared engine queue and
+    // is answerable through `runtime.permission_engine.respond`.
+    let mut events = runtime.events.subscribe();
+    let echo = request(PermissionAction::Shell, "echo hi");
+    let echo_id = echo.id;
+    let pending = {
+        let requester = Arc::clone(&primary_requester);
+        tokio::spawn(async move { requester.request(echo).await })
+    };
+    let shown = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await.expect("event") {
+                AgentEvent::PermissionRequested { request } => return request,
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .expect("agent ask publishes PermissionRequested");
+    assert_eq!(shown.id, echo_id);
+    assert_eq!(shown.action, PermissionAction::Shell);
+    assert_eq!(shown.target, "echo hi");
+    assert!(
+        runtime
+            .permission_engine
+            .respond(echo_id, PermissionDecision::Allow)
+            .await,
+        "the shared engine accepts the answer"
+    );
+    assert_eq!(
+        pending.await.expect("join").expect("answered"),
+        PermissionDecision::Allow
+    );
+
+    // --- Build (non-custom) keeps the base requester -------------------------
+    let build = runtime.runner_for(&session);
+    let build_requester = Arc::clone(&build.config().permission_requester);
+    assert_eq!(
+        build_requester
+            .request(request(PermissionAction::Edit, "src/lib.rs"))
+            .await
+            .expect("base deny"),
+        PermissionDecision::Deny
+    );
+    assert_eq!(
+        build_requester
+            .request(request(PermissionAction::Shell, "echo base"))
+            .await
+            .expect("base shell allow"),
+        PermissionDecision::Allow,
+        "Build has no agent map: base shell allow stays silent"
+    );
+
+    // --- custom subagents carry their own requester --------------------------
+    let helper = runner
+        .config()
+        .custom_subagents
+        .iter()
+        .find(|custom| custom.name == "helper")
+        .expect("helper wired");
+    let helper_requester = helper
+        .permission_requester
+        .clone()
+        .expect("helper has its own per-agent requester");
+    // Parent `narrow` denies edit, but the child helper's own map allows edit:
+    // the child must use its own map, not the parent's.
+    assert_eq!(
+        helper_requester
+            .request(request(PermissionAction::Edit, "child.txt"))
+            .await
+            .expect("child allow"),
+        PermissionDecision::Allow
+    );
+    // No helper rule for shell -> base shell allow.
+    assert_eq!(
+        helper_requester
+            .request(request(PermissionAction::Shell, "echo child"))
+            .await
+            .expect("child base allow"),
+        PermissionDecision::Allow
+    );
+    let restricted = runner
+        .config()
+        .custom_subagents
+        .iter()
+        .find(|custom| custom.name == "restricted")
+        .expect("restricted wired");
+    let restricted_requester = restricted
+        .permission_requester
+        .clone()
+        .expect("restricted has its own per-agent requester");
+    assert_eq!(
+        restricted_requester
+            .request(request(PermissionAction::Edit, "child.txt"))
+            .await
+            .expect("child deny"),
+        PermissionDecision::Deny
+    );
+    // The child requesters are distinct from the parent's requester (not the
+    // selected primary's map).
+    assert!(
+        !Arc::ptr_eq(&helper_requester, &primary_requester),
+        "custom subagent requester is not the parent primary requester"
+    );
+
+    runtime.shutdown().await;
+}

@@ -24,9 +24,38 @@ pub(crate) struct Document {
     /// nested pattern rules still parse; consumers that do not understand a
     /// map simply ignore it.
     pub(crate) maps: Vec<(String, Vec<(String, String)>)>,
+    /// Indented map blocks with their original nesting retained (T85). Each
+    /// block is one `key:` block and its indented lines in declaration order,
+    /// with the key unquoted, the original indentation and the raw line kept.
+    /// Consumers that need one-level pattern maps under an action (custom
+    /// agent `permission`) group the lines by indentation; everything else can
+    /// keep using [`Document::get_map`].
+    pub(crate) blocks: Vec<MapBlock>,
     /// Markdown body after the frontmatter block, with surrounding whitespace
     /// trimmed. Equals the whole (trimmed) file when there is no frontmatter.
     pub(crate) body: String,
+}
+
+/// One `key:` block whose indented lines are retained with their indentation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MapBlock {
+    /// Unquoted top-level key that opened the block.
+    pub(crate) key: String,
+    /// Indented lines in declaration order (deeper nesting is not flattened).
+    pub(crate) lines: Vec<MapBlockLine>,
+}
+
+/// One indented line inside a [`MapBlock`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MapBlockLine {
+    /// Key with surrounding quotes removed and quoted escapes decoded.
+    pub(crate) key: String,
+    /// Parsed value (possibly empty when this line opens a nested map).
+    pub(crate) value: String,
+    /// Number of leading whitespace bytes (indentation depth).
+    pub(crate) indent: usize,
+    /// Original line without the trailing newline / carriage return.
+    pub(crate) raw: String,
 }
 
 impl Document {
@@ -53,6 +82,11 @@ impl Document {
             .map(|(_, entries)| entries.as_slice())
     }
 
+    /// Look up the last indented map block declared under `key`.
+    pub(crate) fn get_block(&self, key: &str) -> Option<&MapBlock> {
+        self.blocks.iter().rev().find(|block| block.key == key)
+    }
+
     /// Look up any non-empty inline value for `key` (ignoring empty values that
     /// opened a map), used to detect an ambiguous duplicate `tools` field.
     pub(crate) fn any_inline_value(&self, key: &str) -> Option<&str> {
@@ -72,6 +106,7 @@ pub(crate) fn parse(source: &str) -> Result<Document, String> {
         return Ok(Document {
             frontmatter: Vec::new(),
             maps: Vec::new(),
+            blocks: Vec::new(),
             body: source.trim().to_owned(),
         });
     };
@@ -80,6 +115,7 @@ pub(crate) fn parse(source: &str) -> Result<Document, String> {
         return Ok(Document {
             frontmatter: Vec::new(),
             maps: Vec::new(),
+            blocks: Vec::new(),
             body: source.trim().to_owned(),
         });
     }
@@ -106,8 +142,11 @@ pub(crate) fn parse(source: &str) -> Result<Document, String> {
     let body = rest[body_start..].trim().to_owned();
     let mut frontmatter = Vec::new();
     let mut maps: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    let mut blocks: Vec<MapBlock> = Vec::new();
     // Index into `maps` of the map currently accepting indented entries.
     let mut current_map: Option<usize> = None;
+    // Index into `blocks` of the block currently accepting indented lines.
+    let mut current_block: Option<usize> = None;
     for (index, raw_line) in frontmatter_source.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -121,7 +160,7 @@ pub(crate) fn parse(source: &str) -> Result<Document, String> {
                     index + 1
                 ));
             };
-            let Some((nested_key, nested_value)) = line.split_once(':') else {
+            let Some((nested_key, nested_value)) = split_mapping_line(line) else {
                 return Err(format!(
                     "frontmatter line {}: expected `key: value`, found `{line}`",
                     index + 1
@@ -136,12 +175,25 @@ pub(crate) fn parse(source: &str) -> Result<Document, String> {
             }
             let value = parse_value(nested_value.trim())
                 .map_err(|message| format!("frontmatter `{nested_key}`: {message}"))?;
+            let indent = raw_line.len() - raw_line.trim_start().len();
+            let unquoted = unquote_key(nested_key);
+            if let Some(block_index) = current_block {
+                if let Some(block) = blocks.get_mut(block_index) {
+                    block.lines.push(MapBlockLine {
+                        key: unquoted,
+                        value: value.clone(),
+                        indent,
+                        raw: raw_line.trim_end_matches('\r').to_owned(),
+                    });
+                }
+            }
             if let Some((_, entries)) = maps.get_mut(map_index) {
                 entries.push((nested_key.to_owned(), value));
             }
             continue;
         }
         current_map = None;
+        current_block = None;
         let Some((key, raw_value)) = line.split_once(':') else {
             return Err(format!(
                 "frontmatter line {}: expected `key: value`, found `{line}`",
@@ -166,6 +218,11 @@ pub(crate) fn parse(source: &str) -> Result<Document, String> {
             // lines that follow belong to it (possibly none).
             maps.push((key.to_owned(), Vec::new()));
             current_map = Some(maps.len() - 1);
+            blocks.push(MapBlock {
+                key: key.to_owned(),
+                lines: Vec::new(),
+            });
+            current_block = Some(blocks.len() - 1);
         }
         frontmatter.push((key.to_owned(), value));
     }
@@ -173,8 +230,71 @@ pub(crate) fn parse(source: &str) -> Result<Document, String> {
     Ok(Document {
         frontmatter,
         maps,
+        blocks,
         body,
     })
+}
+
+/// Split one indented `key: value` line.
+///
+/// A quoted key (`"git *": allow`, `"https://*": allow`) is scanned to its
+/// closing quote so `:` inside the key is not treated as the separator; the
+/// returned key keeps its quotes (callers unquote it). An unquoted key is split
+/// at the first colon followed by whitespace or end of line (so a bare
+/// `https://*: allow` pattern key still works), falling back to the first colon
+/// for tight `key:value` lines like the rest of this minimal parser.
+fn split_mapping_line(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    let mut characters = trimmed.chars();
+    let first = characters.next()?;
+    if first == '"' || first == '\'' {
+        let mut escaped = false;
+        for (offset, character) in trimmed.char_indices().skip(1) {
+            if first == '"' && escaped {
+                escaped = false;
+                continue;
+            }
+            if first == '"' && character == '\\' {
+                escaped = true;
+                continue;
+            }
+            if character != first {
+                continue;
+            }
+            let key_end = offset + character.len_utf8();
+            let after = trimmed[key_end..].trim_start();
+            return after
+                .strip_prefix(':')
+                .map(|rest| (&trimmed[..key_end], rest.trim()));
+        }
+        return None;
+    }
+    let mut fallback: Option<usize> = None;
+    for (offset, character) in trimmed.char_indices() {
+        if character != ':' {
+            continue;
+        }
+        if fallback.is_none() {
+            fallback = Some(offset);
+        }
+        let rest = &trimmed[offset + 1..];
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return Some((&trimmed[..offset], rest.trim()));
+        }
+    }
+    fallback.map(|offset| (&trimmed[..offset], trimmed[offset + 1..].trim()))
+}
+
+/// Remove surrounding quotes from a map key and decode escapes using the same
+/// rules as values (`"git *"` → `git *`, `'it''s'` → `it's`).
+pub(crate) fn unquote_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        return parse_value(trimmed).unwrap_or_else(|_| trimmed.to_owned());
+    }
+    trimmed.to_owned()
 }
 
 fn parse_value(value: &str) -> Result<String, String> {
@@ -310,5 +430,64 @@ mod tests {
     fn rejects_indented_lines_without_a_parent_map() {
         let error = parse("---\n  read: true\n---\nbody").expect_err("orphan indented line");
         assert!(error.contains("unexpected indented line"));
+    }
+
+    #[test]
+    fn map_blocks_keep_nesting_and_unquote_pattern_keys() {
+        let document = parse(
+            "---\npermission:\n  edit: deny\n  bash:\n    \"git *\": allow\n    \"https://*\": ask\n    '*': deny\n  webfetch: allow\n---\nBody",
+        )
+        .expect("parse permission block");
+        let block = document.get_block("permission").expect("permission block");
+        let summary: Vec<(&str, &str, usize)> = block
+            .lines
+            .iter()
+            .map(|line| (line.key.as_str(), line.value.as_str(), line.indent))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("edit", "deny", 2),
+                ("bash", "", 2),
+                ("git *", "allow", 4),
+                ("https://*", "ask", 4),
+                ("*", "deny", 4),
+                ("webfetch", "allow", 2),
+            ]
+        );
+        assert_eq!(block.lines[2].raw, "    \"git *\": allow");
+        assert_eq!(block.lines[3].key, "https://*");
+        // The flattened one-level map still exists for existing consumers.
+        let flattened = document.get_map("permission").expect("flattened map");
+        assert!(flattened.contains(&("\"git *\"".to_owned(), "allow".to_owned())));
+        assert!(flattened.contains(&("webfetch".to_owned(), "allow".to_owned())));
+    }
+
+    #[test]
+    fn unquoted_pattern_keys_with_colons_and_tight_values_parse() {
+        let document = parse(
+            "---\npermission:\n  webfetch:\n    https://docs.rs/*: allow\n  edit:deny\n---\nBody",
+        )
+        .expect("parse pattern keys");
+        let block = document.get_block("permission").expect("permission block");
+        let summary: Vec<(&str, &str)> = block
+            .lines
+            .iter()
+            .map(|line| (line.key.as_str(), line.value.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("webfetch", ""),
+                ("https://docs.rs/*", "allow"),
+                ("edit", "deny"),
+            ]
+        );
+    }
+
+    #[test]
+    fn top_level_colon_values_still_use_the_first_colon() {
+        let document = parse("---\ndescription: a: b: c\n---\nbody").expect("parse");
+        assert_eq!(document.get("description"), Some("a: b: c"));
     }
 }
