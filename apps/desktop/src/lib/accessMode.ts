@@ -251,10 +251,9 @@ export function permissionAutoApproved(mode: AccessMode, action: PermissionActio
   }
 }
 
-/** Existing T9 auto-accept toast copy, kept action-aware. */
-export function autoAcceptedPermissionToast(action: PermissionAction, target: string): string {
-  return `Auto-accepted ${action} permission for ${target}.`;
-}
-
-/** One toast for the modal's "Accept all in this chat" action. */
+/**
+ * One toast for the modal's user-chosen "Accept all in this chat" action.
+ * T74: auto-accepted actions themselves are silent (no per-action toast,
+ * chime or OS notification) — see `lib/permissionAutoAccept.ts`.
+ */
 export const ACCEPT_ALL_IN_CHAT_TOAST = 'Allowed once — Accept all is now on for this chat.';

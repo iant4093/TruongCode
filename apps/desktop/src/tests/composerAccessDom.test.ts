@@ -181,6 +181,18 @@ describe('Composer — per-chat access control (T60)', () => {
     expect(trigger()?.getAttribute('title')).toContain('Auto-allow all permission requests');
   });
 
+  it('keeps Accept edits as a quiet badge (label + shield-check icon, no warning tint/dot) (T74)', () => {
+    render({ accessMode: 'acceptEdits' });
+    expect(trigger()?.textContent).toContain('Accept edits');
+    expect(trigger()?.dataset.accessMode).toBe('acceptEdits');
+    expect(trigger()?.getAttribute('aria-label')).toBe('Access mode: Accept edits');
+    expect(trigger()?.closest('.composer-access')?.classList.contains('is-accept-all')).toBe(false);
+    expect(container.querySelector('.composer-access-dot')).toBeNull();
+    expect(trigger()?.getAttribute('title')).toContain('Auto-allow file edits');
+    // The badge itself is the quiet auto-accept status indicator (T74: no toast).
+    expect(trigger()?.querySelector('svg')).not.toBeNull();
+  });
+
   it('disables the control while the composer is locked (viewing another running session) and shows the T56 running note', () => {
     render({
       locked: true,
