@@ -1524,6 +1524,19 @@ impl AppRuntime {
         // T91: custom-command overrides (format only); resolved against the
         // fresh turn runtime below so freshly saved custom agents are seen.
         let command = normalize_command_overrides(overrides)?;
+        // T90: resume turns never carry user text. T91 command fields only
+        // arrive with a prompt, so they are rejected on an automatic resume.
+        if resume
+            && (command.agent.is_some()
+                || command.model.is_some()
+                || command.subtask
+                || command.title.is_some())
+        {
+            return Err("background auto-resume does not accept command overrides".to_owned());
+        }
+        // T91's subtask/child-title path uses the expanded command text; a
+        // resume turn never reaches it (subtask is rejected above).
+        let prompt_text = prompt.unwrap_or("");
 
         struct TurnPlan {
             existing: Option<SessionRecord>,
@@ -1795,7 +1808,7 @@ impl AppRuntime {
                 .command
                 .title
                 .clone()
-                .unwrap_or_else(|| command_child_title(prompt));
+                .unwrap_or_else(|| command_child_title(prompt_text));
             let child_new =
                 NewSession::new(turn_runtime.workspace_key.clone(), child_model_id.clone())
                     .with_parent_id(session.id)
@@ -1930,7 +1943,7 @@ impl AppRuntime {
             let repository = turn_runtime.repository.clone();
             let parent_id = session.id;
             let child_id = child_session.id;
-            let record_prompt = prompt.to_owned();
+            let record_prompt = prompt_text.to_owned();
             let record_agent = child_role.clone();
             let record_model = child_model_id.clone();
             let handle = tokio::spawn(async move {

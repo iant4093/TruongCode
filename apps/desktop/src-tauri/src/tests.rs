@@ -8450,8 +8450,7 @@ async fn export_review_patch_ipc_command_has_the_documented_wire_shape() {
     let app = crate::with_commands(mock_builder())
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
-    let runtime =
-        Arc::new(AppRuntime::start(fixture.options(), Arc::new(RecordingSink::new())).await);
+    let runtime = AppRuntime::start(fixture.options(), Arc::new(RecordingSink::new())).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
