@@ -1,15 +1,18 @@
 //! Streamable HTTP transport: POST JSON-RPC and accept JSON or SSE responses.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex as StdMutex, PoisonError};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE,
+};
 use reqwest::StatusCode;
 use serde_json::Value;
 
+use super::oauth::{HttpOAuth, OAuthError};
 use super::protocol::{self, SseDecoder};
 use super::transport::RpcTransport;
 use super::{McpError, McpServerConfig, MCP_PROTOCOL_VERSION};
@@ -25,6 +28,10 @@ pub(crate) struct HttpTransport {
     url: reqwest::Url,
     client: reqwest::Client,
     custom_headers: HeaderMap,
+    /// OAuth token provider for an OAuth-enabled server (T67). `None` means the
+    /// transport only sends the configured headers (stdio/`oauth = false`/plain
+    /// HTTP servers keep the pre-T67 behaviour).
+    oauth: Option<Arc<HttpOAuth>>,
     session_id: StdMutex<Option<String>>,
     protocol_version: StdMutex<Option<String>>,
     next_id: AtomicU64,
@@ -33,7 +40,15 @@ pub(crate) struct HttpTransport {
 
 impl HttpTransport {
     /// Validate `config.url`/`config.headers` and build the HTTP client.
-    pub(crate) fn new(server: &str, config: &McpServerConfig) -> Result<Self, McpError> {
+    ///
+    /// `oauth` is `Some` for an OAuth-enabled remote server (T67); the
+    /// transport then sends `Authorization: Bearer <access token>` and
+    /// refreshes/retries once on `401`.
+    pub(crate) fn new(
+        server: &str,
+        config: &McpServerConfig,
+        oauth: Option<Arc<HttpOAuth>>,
+    ) -> Result<Self, McpError> {
         let raw_url = config
             .url
             .as_deref()
@@ -88,11 +103,18 @@ impl HttpTransport {
             url,
             client,
             custom_headers,
+            oauth,
             session_id: StdMutex::new(None),
             protocol_version: StdMutex::new(None),
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
         })
+    }
+
+    /// Attach the OAuth token provider after URL validation (T67).
+    pub(crate) fn with_oauth(mut self, oauth: Arc<HttpOAuth>) -> Self {
+        self.oauth = Some(oauth);
+        self
     }
 
     fn session_id(&self) -> Option<String> {
@@ -218,6 +240,17 @@ impl HttpTransport {
         headers
     }
 
+    fn auth_required(&self, error: OAuthError) -> McpError {
+        McpError::AuthRequired {
+            server: self.server.clone(),
+            message: error.message().to_owned(),
+        }
+    }
+
+    /// POST one JSON-RPC message. For OAuth-enabled servers the bearer token is
+    /// attached; a `401` triggers exactly one refresh + retry of the original
+    /// request. A second `401` (or a failed refresh) becomes
+    /// [`McpError::AuthRequired`] and marks the server `needs_auth`.
     async fn send_post(
         &self,
         message: &Value,
@@ -226,13 +259,72 @@ impl HttpTransport {
         let body = serde_json::to_vec(message).map_err(|error| {
             McpError::Protocol(format!("failed to encode `{method}` request: {error}"))
         })?;
-        self.client
-            .post(self.url.clone())
-            .headers(self.base_headers())
-            .body(body)
-            .send()
-            .await
-            .map_err(|error| McpError::Http(format!("`{method}` request failed: {error}")))
+        let mut forced_token: Option<String> = None;
+        let mut refreshed_once = false;
+        loop {
+            let token = match forced_token.take() {
+                Some(token) => Some(token),
+                None => match &self.oauth {
+                    Some(oauth) => oauth
+                        .access_token()
+                        .await
+                        .map_err(|error| self.auth_required(error))?,
+                    None => None,
+                },
+            };
+            let mut headers = self.base_headers();
+            if let Some(token) = token.as_deref() {
+                let value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+                    McpError::AuthRequired {
+                        server: self.server.clone(),
+                        message: format!(
+                            "MCP server `{}` has an unusable OAuth access token. Sign in again from Settings → MCP servers.",
+                            self.server
+                        ),
+                    }
+                })?;
+                headers.insert(AUTHORIZATION, value);
+            }
+            let response = self
+                .client
+                .post(self.url.clone())
+                .headers(headers)
+                .body(body.clone())
+                .send()
+                .await
+                .map_err(|error| McpError::Http(format!("`{method}` request failed: {error}")))?;
+            if response.status() != StatusCode::UNAUTHORIZED {
+                return Ok(response);
+            }
+            let Some(oauth) = &self.oauth else {
+                // OAuth disabled: keep the pre-T67 plain HTTP error path.
+                return Ok(response);
+            };
+            if refreshed_once {
+                let _ = response.bytes().await;
+                let message = format!(
+                    "MCP server `{}` rejected the refreshed OAuth token. Sign in again from Settings → MCP servers.",
+                    self.server
+                );
+                oauth.mark_needs_auth(&message);
+                return Err(McpError::AuthRequired {
+                    server: self.server.clone(),
+                    message,
+                });
+            }
+            let hint = response
+                .headers()
+                .get(WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let _ = response.bytes().await;
+            refreshed_once = true;
+            let refreshed = oauth
+                .refresh_after_unauthorized(token.as_deref(), hint.as_deref())
+                .await
+                .map_err(|error| self.auth_required(error))?;
+            forced_token = Some(refreshed);
+        }
     }
 
     fn status_error(&self, method: &str, status: StatusCode, body: &str) -> McpError {
@@ -243,7 +335,13 @@ impl HttpTransport {
             message.push_str(&snippet);
         }
         if matches!(status.as_u16(), 401 | 403) {
-            message.push_str(" (check the server's configured `headers`)");
+            if self.oauth.is_some() {
+                message.push_str(
+                    " (OAuth authorization was rejected; sign in again from Settings → MCP servers)",
+                );
+            } else {
+                message.push_str(" (check the server's configured `headers`)");
+            }
         }
         McpError::Http(message)
     }
@@ -431,6 +529,15 @@ impl RpcTransport for HttpTransport {
             return;
         };
         let mut headers = self.custom_headers.clone();
+        if let Some(token) = self
+            .oauth
+            .as_ref()
+            .and_then(|oauth| oauth.peek_access_token())
+        {
+            if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
+                headers.insert(AUTHORIZATION, value);
+            }
+        }
         if let Ok(value) = HeaderValue::from_str(&session) {
             headers.insert(HeaderName::from_static(SESSION_HEADER), value);
         }

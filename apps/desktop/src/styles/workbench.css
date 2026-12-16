@@ -6367,6 +6367,86 @@ html[data-resolved-scheme='light'] .md-body th {
   overflow-wrap: anywhere;
 }
 
+/* T67: MCP OAuth status + actions on a server row and the add/edit OAuth block. */
+.mcp-auth-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-top: 5px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.mcp-auth-line .badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mcp-auth-label {
+  color: var(--text-secondary);
+}
+
+.mcp-auth-pending {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-primary);
+}
+
+.mcp-auth-error {
+  color: var(--danger-text);
+  overflow-wrap: anywhere;
+}
+
+.mcp-auth-action {
+  min-height: 24px;
+  padding: 2px 6px;
+  font-size: 11.5px;
+  gap: 4px;
+}
+
+.mcp-auth-signout {
+  color: var(--text-secondary);
+}
+
+.mcp-oauth-section .mcp-kv-head {
+  margin-bottom: 8px;
+}
+
+.mcp-oauth-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+}
+
+.mcp-oauth-fields {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px 14px;
+}
+
+.mcp-oauth-fields .mcp-field {
+  margin: 0;
+}
+
+.mcp-oauth-fields .mcp-field:nth-child(3) {
+  grid-column: 1 / -1;
+}
+
+.mcp-oauth-off {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+}
+
+@media (max-width: 720px) {
+  .mcp-oauth-fields {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 1100px) {
   .mcp-row-actions {
     width: 100%;

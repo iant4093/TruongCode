@@ -267,6 +267,17 @@ describe('MCP management helpers (T13)', () => {
     resource_count: 2,
     resource_template_count: 1,
     has_instructions: true,
+    auth: 'none',
+    auth_message: null,
+    oauth: {
+      enabled: true,
+      configured: false,
+      client_id: null,
+      has_client_secret: false,
+      scope: null,
+      redirect_uri: null,
+      auth_server_metadata_url: null,
+    },
   };
   const httpServer: McpServerSetting = {
     name: 'remote',
@@ -284,6 +295,17 @@ describe('MCP management helpers (T13)', () => {
     resource_count: 0,
     resource_template_count: 0,
     has_instructions: false,
+    auth: 'none',
+    auth_message: null,
+    oauth: {
+      enabled: true,
+      configured: false,
+      client_id: null,
+      has_client_secret: false,
+      scope: null,
+      redirect_uri: null,
+      auth_server_metadata_url: null,
+    },
   };
 
   it('builds a clean add form and prefills edit fields without any stored secret', () => {
@@ -416,6 +438,12 @@ describe('MCP management helpers (T13)', () => {
       removeEnvKeys: [],
       removeHeaderKeys: [],
       enabled: false,
+      oauth: {
+        auto: false,
+        clientId: '',
+        clientSecret: '',
+        scope: '',
+      },
     });
     http = mcpRemoveRow(http, 'header', 'header-configured-0-Authorization');
     expect(mcpServerInputFromForm(http).removeHeaderKeys).toEqual(['Authorization']);

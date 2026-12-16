@@ -11,6 +11,9 @@ import {
   Copy,
   FileJson,
   Keyboard,
+  KeyRound,
+  LogIn,
+  LogOut,
   Pencil,
   Plug,
   Plus,
@@ -51,6 +54,8 @@ import { emitToast } from '../lib/toastBus';
 import {
   PERMISSION_ACTION_META,
   PERMISSION_EFFECT_META,
+  mcpAuthLabel,
+  mcpOAuthSignInAvailable,
   mcpTransportLabel,
   permissionEffectLabel,
   permissionEffectMeta,
@@ -498,6 +503,9 @@ export function McpPanel({
   onDeleteServer,
   onSetServerEnabled,
   onApplyImport,
+  onStartMcpOAuth,
+  onSignOutMcp,
+  onRetryMcpAuth,
 }: {
   phase: ShellPhase;
   /** True while a turn is running; MCP changes are refused then. */
@@ -513,6 +521,12 @@ export function McpPanel({
   onSetServerEnabled: (name: string, enabled: boolean) => Promise<string | null>;
   /** Apply a reviewed OpenCode import selection; resolves with the host error or null. */
   onApplyImport: (path: string, names: string[]) => Promise<string | null>;
+  /** T67: start the browser OAuth sign-in; resolves with the host error or null. */
+  onStartMcpOAuth: (server: string) => Promise<string | null>;
+  /** T67: sign out (delete stored tokens); resolves with the host error or null. */
+  onSignOutMcp: (server: string) => Promise<string | null>;
+  /** T67: retry a failed sign-in / reconnect an authorized server. */
+  onRetryMcpAuth: (server: string) => Promise<string | null>;
 }) {
   const servers: McpServerSetting[] = overview?.mcp_servers ?? [];
   const [editing, setEditing] = useState<{ mode: 'add' } | { mode: 'edit'; name: string } | null>(
@@ -521,6 +535,10 @@ export function McpPanel({
   const [deleting, setDeleting] = useState<McpServerSetting | null>(null);
   const [pendingToggle, setPendingToggle] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  // T67 OAuth actions: local pending flag for the IPC call + inline action errors
+  // (flow errors arrive through the overview's `auth`/`auth_message`).
+  const [pendingAuth, setPendingAuth] = useState<string | null>(null);
+  const [authErrors, setAuthErrors] = useState<Record<string, string>>({});
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [importPreview, setImportPreview] = useState<McpImportPreview | null>(null);
@@ -544,6 +562,15 @@ export function McpPanel({
     editing?.mode === 'edit'
       ? servers.find((server) => server.name === editing.name) ?? null
       : null;
+  // One browser sign-in at a time; other dialogs/toggles block auth actions too.
+  const anyAuthPending = pendingAuth !== null || servers.some((server) => server.auth === 'pending');
+  const authActionBlocked =
+    mutationBlocked ||
+    anyAuthPending ||
+    editing !== null ||
+    deleting !== null ||
+    importPicking ||
+    importOpen;
 
   // A dialog target that disappeared after a refresh (for example removed in
   // another window) closes instead of editing a stale entry.
@@ -601,6 +628,49 @@ export function McpPanel({
       return;
     }
     setDeleting(null);
+  }
+
+  // --- T67 OAuth actions -----------------------------------------------------
+  function clearAuthError(name: string) {
+    setAuthErrors((previous) => {
+      if (!(name in previous)) return previous;
+      const next = { ...previous };
+      delete next[name];
+      return next;
+    });
+  }
+
+  async function startSignIn(server: McpServerSetting) {
+    if (authActionBlocked || pendingAuth !== null) return;
+    clearAuthError(server.name);
+    setPendingAuth(server.name);
+    const message = await onStartMcpOAuth(server.name);
+    setPendingAuth(null);
+    if (message !== null) {
+      setAuthErrors((previous) => ({ ...previous, [server.name]: message }));
+    }
+  }
+
+  async function retryAuth(server: McpServerSetting) {
+    if (authActionBlocked || pendingAuth !== null) return;
+    clearAuthError(server.name);
+    setPendingAuth(server.name);
+    const message = await onRetryMcpAuth(server.name);
+    setPendingAuth(null);
+    if (message !== null) {
+      setAuthErrors((previous) => ({ ...previous, [server.name]: message }));
+    }
+  }
+
+  async function signOut(server: McpServerSetting) {
+    if (authActionBlocked || pendingAuth !== null) return;
+    clearAuthError(server.name);
+    setPendingAuth(server.name);
+    const message = await onSignOutMcp(server.name);
+    setPendingAuth(null);
+    if (message !== null) {
+      setAuthErrors((previous) => ({ ...previous, [server.name]: message }));
+    }
   }
 
   function closeImport() {
@@ -835,6 +905,21 @@ export function McpPanel({
                             )}
                           </div>
                         )}
+                        {server.transport === 'http' &&
+                          server.auth !== 'none' &&
+                          (server.enabled || server.auth === 'authorized') && (
+                          <McpAuthLine
+                            server={server}
+                            label={mcpAuthLabel(server.auth)}
+                            actionError={authErrors[server.name] ?? null}
+                            canSignIn={mcpOAuthSignInAvailable(server)}
+                            busy={pendingAuth === server.name || server.auth === 'pending'}
+                            blocked={authActionBlocked}
+                            onSignIn={() => void startSignIn(server)}
+                            onRetry={() => void retryAuth(server)}
+                            onSignOut={() => void signOut(server)}
+                          />
+                        )}
                       </div>
                       <div className="mcp-row-actions">
                         <button
@@ -930,6 +1015,125 @@ export function McpPanel({
         </>
       )}
     </section>
+  );
+}
+
+/**
+ * T67: OAuth status + actions for one HTTP MCP server row.
+ *
+ * * `needs_auth` → `Sign-in required` + **Sign in**;
+ * * `pending` → spinner + `Signing in…` (finish in the browser);
+ * * `authorized` → **Authorized** badge + **Sign out** (+ **Reconnect** when the
+ *   server is not connected, for example a sign-in that completed while a turn
+ *   was running);
+ * * `error` → clean message + **Retry**.
+ *
+ * Tokens and the client secret never appear here — the host sends only
+ * `auth`/`auth_message`.
+ */
+function McpAuthLine({
+  server,
+  label,
+  actionError,
+  canSignIn,
+  busy,
+  blocked,
+  onSignIn,
+  onRetry,
+  onSignOut,
+}: {
+  server: McpServerSetting;
+  label: string | null;
+  actionError: string | null;
+  canSignIn: boolean;
+  busy: boolean;
+  blocked: boolean;
+  onSignIn: () => void;
+  onRetry: () => void;
+  onSignOut: () => void;
+}) {
+  const message = server.auth === 'error' ? (server.auth_message ?? actionError ?? 'Sign-in failed.') : null;
+  const inlineError = server.auth !== 'error' ? actionError : null;
+  return (
+    <div
+      className={`mcp-auth-line is-${server.auth}`}
+      data-testid={`mcp-auth-${server.name}`}
+      data-auth={server.auth}
+    >
+      {server.auth === 'authorized' && (
+        <Badge tone="ok">
+          <KeyRound size={11} aria-hidden="true" /> {label ?? 'Authorized'}
+        </Badge>
+      )}
+      {server.auth === 'pending' && (
+        <span className="mcp-auth-pending" role="status">
+          <Spinner size={12} />
+          {label ?? 'Signing in…'}
+          <span className="muted">Finish in your browser.</span>
+        </span>
+      )}
+      {server.auth === 'needs_auth' && <span className="mcp-auth-label">{label ?? 'Sign-in required'}</span>}
+      {message !== null && (
+        <span className="mcp-auth-error" role="alert">
+          {message}
+        </span>
+      )}
+      {inlineError !== null && (
+        <span className="mcp-auth-error" role="alert">
+          {inlineError}
+        </span>
+      )}
+      {server.auth === 'needs_auth' && (
+        <button
+          type="button"
+          className="button button-quiet mcp-auth-action"
+          onClick={onSignIn}
+          disabled={blocked || !canSignIn}
+          title={canSignIn ? `Sign in to ${server.name}` : 'OAuth is disabled for this server'}
+        >
+          {busy ? <Spinner size={12} /> : <LogIn size={13} aria-hidden="true" />}
+          Sign in
+        </button>
+      )}
+      {server.auth === 'error' && (
+        <button
+          type="button"
+          className="button button-quiet mcp-auth-action"
+          onClick={onRetry}
+          disabled={blocked || !canSignIn}
+          title={`Retry the sign-in for ${server.name}`}
+        >
+          {busy ? <Spinner size={12} /> : <RotateCcw size={13} aria-hidden="true" />}
+          Retry
+        </button>
+      )}
+      {server.auth === 'authorized' && (
+        <>
+          {!server.connected && server.enabled && (
+            <button
+              type="button"
+              className="button button-quiet mcp-auth-action"
+              onClick={onRetry}
+              disabled={blocked}
+              title={`Reconnect ${server.name} with the stored token`}
+            >
+              {busy ? <Spinner size={12} /> : <RefreshCw size={13} aria-hidden="true" />}
+              Reconnect
+            </button>
+          )}
+          <button
+            type="button"
+            className="button button-quiet mcp-auth-action mcp-auth-signout"
+            onClick={onSignOut}
+            disabled={blocked}
+            title={`Sign out of ${server.name} and delete its stored tokens`}
+          >
+            {busy ? <Spinner size={12} /> : <LogOut size={13} aria-hidden="true" />}
+            Sign out
+          </button>
+        </>
+      )}
+    </div>
   );
 }
 

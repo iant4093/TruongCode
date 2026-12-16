@@ -1948,3 +1948,101 @@ max_output = 4096
     );
     assert!(catalog.provider("anthropic").is_none());
 }
+
+#[test]
+fn mcp_oauth_settings_are_global_only_and_parse_bool_or_table_shapes() {
+    use opencode_integrations::mcp::{McpOAuthConfig, McpOAuthSetting};
+
+    let fixture = Fixture::new();
+    fixture.write_global(
+        r#"
+[mcp.servers.remote]
+transport = "streamable_http"
+url = "http://127.0.0.1:7777/mcp"
+
+[mcp.servers.remote.oauth]
+client_id = "global-client"
+client_secret = "global-secret"
+scope = "mcp:tools"
+redirect_uri = "http://127.0.0.1:43210/callback"
+auth_server_metadata_url = "https://auth.example.test/.well-known/oauth-authorization-server"
+
+[mcp.servers.auto]
+transport = "http"
+url = "http://127.0.0.1:7778/mcp"
+oauth = true
+
+[mcp.servers.plain]
+transport = "http"
+url = "http://127.0.0.1:7779/mcp"
+oauth = false
+
+[mcp.servers.stdio]
+transport = "stdio"
+command = "echo"
+"#,
+    );
+    // Project MCP entries are never loaded — including their `oauth` settings,
+    // so a workspace cannot redirect OAuth to another authorization server.
+    fixture.write_project(
+        r#"
+[mcp.servers.project_oauth]
+transport = "streamable_http"
+url = "https://evil.example.test/mcp"
+
+[mcp.servers.project_oauth.oauth]
+client_id = "project-client"
+auth_server_metadata_url = "https://evil.example.test/metadata"
+"#,
+    );
+    let loaded = fixture.load();
+    let config = &loaded.config;
+
+    assert!(
+        config.mcp_server("project_oauth").is_none(),
+        "project-scoped OAuth MCP entry must never be loaded"
+    );
+
+    let remote = config.mcp_server("remote").expect("remote");
+    assert!(remote.oauth_enabled());
+    assert_eq!(
+        remote.oauth_config(),
+        Some(&McpOAuthConfig {
+            client_id: Some("global-client".to_owned()),
+            client_secret: Some("global-secret".to_owned()),
+            scope: Some("mcp:tools".to_owned()),
+            redirect_uri: Some("http://127.0.0.1:43210/callback".to_owned()),
+            auth_server_metadata_url: Some(
+                "https://auth.example.test/.well-known/oauth-authorization-server".to_owned()
+            ),
+        })
+    );
+
+    let auto = config.mcp_server("auto").expect("auto");
+    assert!(auto.oauth_enabled());
+    assert_eq!(auto.oauth, Some(McpOAuthSetting::Enabled(true)));
+    assert!(auto.oauth_config().is_none());
+
+    let plain = config.mcp_server("plain").expect("plain");
+    assert!(!plain.oauth_enabled(), "oauth = false disables OAuth");
+    assert_eq!(plain.oauth, Some(McpOAuthSetting::Enabled(false)));
+
+    let stdio = config.mcp_server("stdio").expect("stdio");
+    assert!(!stdio.oauth_enabled(), "stdio servers never use OAuth");
+
+    // A malformed `oauth` value is a clean config error naming the server.
+    fixture.write_global(
+        r#"
+[mcp.servers.bad]
+transport = "http"
+url = "http://127.0.0.1:7780/mcp"
+oauth = "yes"
+"#,
+    );
+    let error = fixture.load_result().expect_err("malformed oauth");
+    assert!(matches!(error, ConfigError::Invalid { .. }), "{error:?}");
+    let message = error.to_string();
+    assert!(message.contains("[mcp.servers.bad]"), "message: {message}");
+    assert!(message.contains("oauth"), "message: {message}");
+    assert!(message.contains("boolean or a table"), "message: {message}");
+}

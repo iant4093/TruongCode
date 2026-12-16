@@ -111,6 +111,8 @@ qrcode = { version = "=0.15.0", features = ["svg"] }
 
 # Auth & logging
 keyring = "=4.2.0"
+# OAuth PKCE S256 (T67); already present in Cargo.lock via transitive deps
+sha2 = "=0.10.9"
 thiserror = "=2.0.21"
 anyhow = "=1.0.105"
 tracing = "=0.1.45"

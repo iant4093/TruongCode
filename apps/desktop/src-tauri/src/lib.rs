@@ -33,6 +33,7 @@ pub mod clipboard;
 pub mod commands;
 pub mod dto;
 pub mod export_file;
+pub mod mcp_auth;
 pub mod mcp_import;
 pub mod open_in;
 pub mod question_tools;
@@ -47,6 +48,8 @@ pub mod updater;
 pub mod workspace_files;
 pub mod worktrees;
 
+#[cfg(test)]
+mod mcp_auth_tests;
 #[cfg(test)]
 mod terminal_tests;
 #[cfg(test)]
@@ -65,23 +68,28 @@ pub use commands::{
     export_session_json, fork_session, fork_session_from_message, get_composer_menu,
     get_home_overview, get_settings_overview, get_setup_info, get_worktree_settings,
     import_session_file, invoke_mcp_prompt, list_models, list_projects, list_sessions,
-    list_workspace_tree, list_worktrees, load_session, new_session, open_in_editor,
-    open_in_editors, open_session_anywhere, open_workspace, pending_questions,
+    list_workspace_tree, list_worktrees, load_session, mcp_auth_status, new_session,
+    open_in_editor, open_in_editors, open_session_anywhere, open_workspace, pending_questions,
     preview_opencode_mcp_import, read_clipboard_text, read_image_attachment, read_workspace_file,
     read_workspace_media, redo_snapshot, remove_permission_rule, remove_worktree, rename_session,
-    reply_permission, reveal_in_file_manager, review_changes, review_session,
+    reply_permission, retry_mcp_auth, reveal_in_file_manager, review_changes, review_session,
     rewind_session_to_message, search_sessions, search_workspace_files, send_prompt, set_agent,
     set_general_model, set_mcp_server_enabled, set_model, set_permission, set_reasoning_effort,
-    set_subagent_model, set_title_model, set_worktree_startup, skip_question, steer_prompt,
-    switch_mode, undo_snapshot, upsert_mcp_server, workspace_relative_path, write_session_export,
+    set_subagent_model, set_title_model, set_worktree_startup, sign_out_mcp, skip_question,
+    start_mcp_oauth, steer_prompt, switch_mode, undo_snapshot, upsert_mcp_server,
+    workspace_relative_path, write_session_export,
 };
 pub use dto::{
     ComposerCommand, ComposerMcpPrompt, ComposerMcpPromptArgument, ComposerMenu, HomeOverview,
-    HomeSessionDto, McpImportApplyResult, McpImportPreview, McpImportServerPreview,
-    McpPromptMessageDto, McpPromptResultDto, McpServerSettingDto, MessageDto, ModelDto,
-    PermissionPatternDto, PermissionSettingDto, ProjectDto, ReasoningVariantDto, SendPromptResult,
-    SessionDetail, SessionDto, SessionExport, SettingsOverview, SteerPromptResult, UndoResult,
-    WorkspaceSnapshot,
+    HomeSessionDto, McpAuthStatusDto, McpImportApplyResult, McpImportPreview,
+    McpImportServerPreview, McpOAuthSettingDto, McpPromptMessageDto, McpPromptResultDto,
+    McpServerSettingDto, MessageDto, ModelDto, PermissionPatternDto, PermissionSettingDto,
+    ProjectDto, ReasoningVariantDto, SendPromptResult, SessionDetail, SessionDto, SessionExport,
+    SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
+};
+pub use mcp_auth::{
+    McpAuthChangedEvent, McpAuthEventSink, NullMcpAuthSink, TauriMcpAuthSink,
+    MCP_AUTH_CHANGED_EVENT,
 };
 pub use open_in::OpenInEditor;
 pub use question_tools::{QuestionTool, QUESTION_TOOL_NAME};
@@ -97,7 +105,7 @@ pub use remote::{
     RemoteBackend, RemoteContext, RemoteControl, RemoteStatus,
 };
 pub use session_search::{SearchHighlight, SearchSource, SessionSearchHit, SessionSearchSnippet};
-pub use settings::{McpKeyValueInput, McpServerInput};
+pub use settings::{McpKeyValueInput, McpOAuthInput, McpServerInput};
 pub use setup::CustomProviderInput;
 pub use setup::{KeySource, SetupInfo, SetupModel, SetupProvider};
 pub use terminal::{
@@ -141,13 +149,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let question_sink: Arc<dyn questions::QuestionEventSink> =
                 Arc::new(questions::TauriQuestionSink::new(handle.clone()));
             let questions = Arc::new(questions::QuestionBroker::new(question_sink));
+            // T67: MCP OAuth sign-in state changes go only to the `main` webview.
+            let mcp_auth_sink: Arc<dyn mcp_auth::McpAuthEventSink> =
+                Arc::new(mcp_auth::TauriMcpAuthSink::new(handle.clone()));
             // Build the in-process runtime before the window is shown so the
             // event bridge is subscribed before any session can be created.
             // Missing config/auth is stored as a clean startup error.
             let runtime = tauri::async_runtime::block_on(AppRuntime::start(
                 DesktopOptions::default()
                     .with_browser(Arc::clone(&browser))
-                    .with_questions(Arc::clone(&questions)),
+                    .with_questions(Arc::clone(&questions))
+                    .with_mcp_auth_sink(mcp_auth_sink),
                 sink,
             ));
             let runtime = Arc::new(runtime);
@@ -281,6 +293,10 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             upsert_mcp_server,
             delete_mcp_server,
             set_mcp_server_enabled,
+            mcp_auth_status,
+            start_mcp_oauth,
+            sign_out_mcp,
+            retry_mcp_auth,
             preview_opencode_mcp_import,
             apply_opencode_mcp_import,
             undo_snapshot,

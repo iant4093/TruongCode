@@ -20,9 +20,9 @@ use crate::attachments::{
     read_image_attachment as read_image_attachment_file, AttachmentInput, ReadImageAttachment,
 };
 use crate::dto::{
-    ComposerMenu, HomeOverview, McpImportApplyResult, McpImportPreview, McpPromptResultDto,
-    ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto, SessionReview,
-    SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
+    ComposerMenu, HomeOverview, McpAuthStatusDto, McpImportApplyResult, McpImportPreview,
+    McpPromptResultDto, ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto,
+    SessionReview, SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
 };
 use crate::open_in::OpenInEditor;
 use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionResolved};
@@ -268,6 +268,51 @@ pub async fn set_mcp_server_enabled(
     enabled: bool,
 ) -> Result<SettingsOverview, String> {
     state.inner().set_mcp_server_enabled(&name, enabled).await
+}
+
+/// T67: current OAuth auth state (`none` / `needs_auth` / `pending` /
+/// `authorized` / `error` + a clean message) for one global MCP server. Never
+/// returns tokens or client secrets.
+#[tauri::command]
+pub async fn mcp_auth_status(
+    state: State<'_, Arc<AppRuntime>>,
+    server: String,
+) -> Result<McpAuthStatusDto, String> {
+    state.inner().mcp_auth_status(&server).await
+}
+
+/// T67: start the interactive browser OAuth sign-in for one HTTP MCP server.
+/// Returns `{auth: "pending"}` immediately (the command never blocks on the
+/// browser); completion/error arrives as the `mcp-auth-changed` event and in
+/// `get_settings_overview`.
+#[tauri::command]
+pub async fn start_mcp_oauth(
+    state: State<'_, Arc<AppRuntime>>,
+    server: String,
+) -> Result<McpAuthStatusDto, String> {
+    state.inner().start_mcp_oauth(&server).await
+}
+
+/// T67: sign out of one remote MCP server (deletes its stored OAuth tokens and
+/// client registration, rebuilds the runtime so its tools disappear) and
+/// resolves with the refreshed overview.
+#[tauri::command]
+pub async fn sign_out_mcp(
+    state: State<'_, Arc<AppRuntime>>,
+    server: String,
+) -> Result<SettingsOverview, String> {
+    state.inner().sign_out_mcp(&server).await
+}
+
+/// T67: retry a failed sign-in or reconnect an already-authorized remote MCP
+/// server; returns the current auth status. With no stored tokens this starts
+/// a fresh sign-in (same as `start_mcp_oauth`).
+#[tauri::command]
+pub async fn retry_mcp_auth(
+    state: State<'_, Arc<AppRuntime>>,
+    server: String,
+) -> Result<McpAuthStatusDto, String> {
+    state.inner().retry_mcp_auth(&server).await
 }
 
 /// Preview an explicit OpenCode `opencode.json`/`.jsonc` MCP import (T29):

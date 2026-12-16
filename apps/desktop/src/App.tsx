@@ -63,6 +63,7 @@ import {
   listWorktrees,
   listenAgentEvents,
   listenBrowserShowPanel,
+  listenMcpAuthChanged,
   listenQuestionEvents,
   listenUpdateProgress,
   loadSession,
@@ -77,12 +78,14 @@ import {
   pickWorkspaceDirectory,
   replyPermission,
   removePermissionRule,
+  retryMcpAuth,
   removeWorktree,
   revealInFileManager,
   rewindSessionToMessage,
   redoSnapshot,
   sendPrompt,
   setAgent,
+  signOutMcp,
   setGeneralModel,
   setModel,
   setMcpServerEnabled,
@@ -92,6 +95,7 @@ import {
   setTitleModel,
   setWorktreeStartup,
   skipQuestion,
+  startMcpOAuth,
   steerPrompt,
   switchMode,
   undoSnapshot,
@@ -103,6 +107,8 @@ import {
   type ComposerSkill,
   type HomeOverview,
   type HomeSession,
+  type McpAuthChangedEvent,
+  type McpAuthState,
   type McpServerInput,
   type MessageDto,
   type OpenInEditor,
@@ -1228,6 +1234,7 @@ export function App() {
     handleAgentEvent,
     handleQuestionAsked,
     handleQuestionResolved,
+    handleMcpAuthEvent,
     handleWindowFocus,
     handleUpdateProgress,
     handleKeydown,
@@ -2843,6 +2850,115 @@ export function App() {
     } catch (reason) {
       const message = describeError(reason);
       pushToast('error', `Could not import MCP servers: ${message}`);
+      return message;
+    }
+  }
+
+  // --- T67: MCP OAuth sign-in / sign-out / retry ----------------------------
+  // The host validates and opens the system browser, then resolves
+  // `start_mcp_oauth` immediately with `{auth: 'pending'}`; completion or
+  // failure arrives on `mcp-auth-changed` (handleMcpAuthEvent) and in the
+  // refreshed overview. Tokens and client secrets never reach the webview.
+  function applyMcpAuthRow(server: string, auth: McpAuthState, authMessage: string | null) {
+    update((s) => {
+      if (s.settingsOverview === null) return s;
+      let changed = false;
+      const mcp_servers = s.settingsOverview.mcp_servers.map((row) => {
+        if (row.name !== server || (row.auth === auth && row.auth_message === authMessage)) {
+          return row;
+        }
+        changed = true;
+        return { ...row, auth, auth_message: authMessage };
+      });
+      return changed ? { ...s, settingsOverview: { ...s.settingsOverview, mcp_servers } } : s;
+    });
+  }
+
+  function handleMcpAuthEvent(event: McpAuthChangedEvent): void {
+    applyMcpAuthRow(event.server, event.auth, event.auth_message);
+    if (event.auth === 'authorized') {
+      pushToast('success', `Signed in to ${event.server}.`);
+      // The host reconnected the runtime before emitting, so the refresh picks
+      // up the live connection, tool counts and final auth state.
+      void refreshSettingsOverview();
+    } else if (event.auth === 'error') {
+      pushToast('error', event.auth_message ?? `MCP sign-in failed for ${event.server}.`);
+      void refreshSettingsOverview();
+    } else if (event.auth === 'pending') {
+      void refreshSettingsOverview();
+    }
+  }
+
+  function mcpAuthActionGuard(message: string): string | null {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) {
+      const blocked = 'Settings are read-only right now; try again in a moment.';
+      pushToast('error', blocked);
+      return blocked;
+    }
+    if (cur.board.busy) {
+      pushToast('error', message);
+      return message;
+    }
+    return null;
+  }
+
+  async function handleStartMcpOAuth(server: string): Promise<string | null> {
+    const blocked = mcpAuthActionGuard(
+      'A turn is running — stop it before signing in to MCP servers.',
+    );
+    if (blocked !== null) return blocked;
+    try {
+      const status = await startMcpOAuth(server);
+      applyMcpAuthRow(server, status.auth, status.auth_message);
+      pushToast('info', `Browser opened for ${server}. Finish signing in there.`);
+      return null;
+    } catch (reason) {
+      const message = describeError(reason);
+      pushToast('error', `Could not start MCP sign-in: ${message}`);
+      return message;
+    }
+  }
+
+  async function handleSignOutMcp(server: string): Promise<string | null> {
+    const blocked = mcpAuthActionGuard(
+      'A turn is running — stop it before signing out of MCP servers.',
+    );
+    if (blocked !== null) return blocked;
+    settingsSeqRef.current += 1;
+    try {
+      const overview = await signOutMcp(server);
+      update((s) => ({
+        ...s,
+        settingsOverview: overview,
+        settingsLoading: false,
+        settingsError: null,
+      }));
+      pushToast('success', `Signed out of ${server}.`);
+      return null;
+    } catch (reason) {
+      const message = describeError(reason);
+      pushToast('error', `Could not sign out of ${server}: ${message}`);
+      return message;
+    }
+  }
+
+  async function handleRetryMcpAuth(server: string): Promise<string | null> {
+    const blocked = mcpAuthActionGuard(
+      'A turn is running — stop it before reconnecting MCP servers.',
+    );
+    if (blocked !== null) return blocked;
+    try {
+      const status = await retryMcpAuth(server);
+      applyMcpAuthRow(server, status.auth, status.auth_message);
+      if (status.auth === 'pending') {
+        pushToast('info', `Browser opened for ${server}. Finish signing in there.`);
+      }
+      void refreshSettingsOverview();
+      return null;
+    } catch (reason) {
+      const message = describeError(reason);
+      pushToast('error', `Could not retry MCP sign-in: ${message}`);
       return message;
     }
   }
@@ -8912,6 +9028,7 @@ export function App() {
     handleAgentEvent,
     handleQuestionAsked,
     handleQuestionResolved,
+    handleMcpAuthEvent,
     handleWindowFocus,
     handleUpdateProgress,
     handleKeydown,
@@ -8927,6 +9044,7 @@ export function App() {
     let unlistenUpdates: (() => void) | null = null;
     let unlistenBrowserPanel: (() => void) | null = null;
     let unlistenQuestions: (() => void) | null = null;
+    let unlistenMcpAuth: (() => void) | null = null;
 
     reducedMotionRef.current = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -9024,6 +9142,18 @@ export function App() {
       })
       .catch(() => undefined);
 
+    // T67: MCP OAuth sign-in state changes (`pending` → `authorized`/`error`).
+    // Registered before `loadInitial` so a fast sign-in cannot be missed.
+    void listenMcpAuthChanged((payload) => actionsRef.current.handleMcpAuthEvent(payload))
+      .then((stop) => {
+        if (disposed) {
+          stop();
+        } else {
+          unlistenMcpAuth = stop;
+        }
+      })
+      .catch(() => undefined);
+
     void (async () => {
       try {
         // Subscribe before the first command so no runtime event can be missed.
@@ -9056,6 +9186,7 @@ export function App() {
       unlistenUpdates?.();
       unlistenBrowserPanel?.();
       unlistenQuestions?.();
+      unlistenMcpAuth?.();
       // Deliver the last buffered deltas before the shell unmounts, then stop.
       deltaCoalescerRef.current?.dispose();
       deltaCoalescerRef.current = null;
@@ -9433,6 +9564,9 @@ export function App() {
         onDeleteMcpServer={handleDeleteMcpServer}
         onSetMcpServerEnabled={handleSetMcpServerEnabled}
         onApplyOpencodeMcpImport={handleApplyOpencodeMcpImport}
+        onStartMcpOAuth={handleStartMcpOAuth}
+        onSignOutMcp={handleSignOutMcp}
+        onRetryMcpAuth={handleRetryMcpAuth}
         worktrees={state.worktrees}
         worktreesLoading={state.worktreesLoading}
         worktreesError={state.worktreesError}

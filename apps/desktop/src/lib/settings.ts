@@ -6,9 +6,11 @@
 // pages or shortcuts.
 
 import type {
+  McpAuthState,
   McpImportPreview,
   McpImportServerPreview,
   McpKeyValueInput,
+  McpOAuthInput,
   McpServerInput,
   McpServerSetting,
   McpTransport,
@@ -398,6 +400,10 @@ export const MCP_VALUE_MAX_CHARS = 16_384;
 export const MCP_URL_MAX_CHARS = 2048;
 export const MCP_COMMAND_MAX_CHARS = 1024;
 export const MCP_ARG_MAX_CHARS = 2048;
+/** T67 OAuth field limits mirrored from the Rust host (`settings.rs`). */
+export const MCP_OAUTH_CLIENT_ID_MAX_CHARS = 512;
+export const MCP_OAUTH_CLIENT_SECRET_MAX_CHARS = 4096;
+export const MCP_OAUTH_SCOPE_MAX_CHARS = 1024;
 
 /** One env/header key-value row in the MCP add/edit form. */
 export interface McpFormRow {
@@ -428,6 +434,16 @@ export interface McpServerFormState {
   removedHeaderKeys: string[];
   /** Config key being edited, or null when adding. */
   originalName: string | null;
+  /** T67: OAuth sign-in enabled for this HTTP server (false = `oauth = false`). */
+  oauthEnabled: boolean;
+  /** T67: true when the config already has an `oauth` key (`true`, `false` or table). */
+  oauthConfigured: boolean;
+  /** T67: pre-registered client id (not a secret; empty = dynamic registration). */
+  oauthClientId: string;
+  /** T67: write-only client secret; always empty when loaded (blank = keep stored). */
+  oauthClientSecret: string;
+  /** T67: requested OAuth scope (empty = none). */
+  oauthScope: string;
 }
 
 /** Field-level inline validation messages (null = valid). */
@@ -438,6 +454,9 @@ export interface McpFormErrors {
   args: string | null;
   env: string | null;
   headers: string | null;
+  oauthClientId: string | null;
+  oauthClientSecret: string | null;
+  oauthScope: string | null;
 }
 
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -476,6 +495,11 @@ export function mcpFormFromServer(server?: McpServerSetting | null): McpServerFo
       removedEnvKeys: [],
       removedHeaderKeys: [],
       originalName: null,
+      oauthEnabled: true,
+      oauthConfigured: false,
+      oauthClientId: '',
+      oauthClientSecret: '',
+      oauthScope: '',
     };
   }
   return {
@@ -500,6 +524,12 @@ export function mcpFormFromServer(server?: McpServerSetting | null): McpServerFo
     removedEnvKeys: [],
     removedHeaderKeys: [],
     originalName: server.name,
+    // T67: OAuth settings are prefilled except the write-only client secret.
+    oauthEnabled: server.oauth?.enabled ?? true,
+    oauthConfigured: server.oauth?.configured ?? false,
+    oauthClientId: server.oauth?.client_id ?? '',
+    oauthClientSecret: '',
+    oauthScope: server.oauth?.scope ?? '',
   };
 }
 
@@ -672,6 +702,9 @@ export function validateMcpServerForm(
     args: null,
     env: null,
     headers: null,
+    oauthClientId: null,
+    oauthClientSecret: null,
+    oauthScope: null,
   };
   if (form.transport === 'stdio') {
     const command = form.command.trim();
@@ -694,6 +727,25 @@ export function validateMcpServerForm(
   } else {
     errors.url = mcpUrlError(form.url);
     errors.headers = validateKeyValueRows(form.headerRows, 'header');
+    if (form.oauthEnabled) {
+      const clientId = form.oauthClientId.trim();
+      if (clientId.length > MCP_OAUTH_CLIENT_ID_MAX_CHARS) {
+        errors.oauthClientId = `Client ID must be ${MCP_OAUTH_CLIENT_ID_MAX_CHARS} characters or fewer.`;
+      } else if (CONTROL_CHARS.test(clientId)) {
+        errors.oauthClientId = 'Client ID cannot contain control characters.';
+      }
+      if (form.oauthClientSecret.length > MCP_OAUTH_CLIENT_SECRET_MAX_CHARS) {
+        errors.oauthClientSecret = `Client secret must be ${MCP_OAUTH_CLIENT_SECRET_MAX_CHARS} characters or fewer.`;
+      } else if (CONTROL_CHARS.test(form.oauthClientSecret)) {
+        errors.oauthClientSecret = 'Client secret cannot contain control characters or line breaks.';
+      }
+      const scope = form.oauthScope.trim();
+      if (scope.length > MCP_OAUTH_SCOPE_MAX_CHARS) {
+        errors.oauthScope = `Scope must be ${MCP_OAUTH_SCOPE_MAX_CHARS} characters or fewer.`;
+      } else if (CONTROL_CHARS.test(scope)) {
+        errors.oauthScope = 'Scope cannot contain control characters.';
+      }
+    }
   }
   return errors;
 }
@@ -716,6 +768,19 @@ function rowsToInput(rows: readonly McpFormRow[]): McpKeyValueInput[] {
  */
 export function mcpServerInputFromForm(form: McpServerFormState): McpServerInput {
   const stdio = form.transport === 'stdio';
+  const oauth: McpOAuthInput | undefined = stdio
+    ? undefined
+    : form.oauthEnabled
+      ? {
+          // `auto` keeps an existing `oauth = true` (or turns OAuth on with
+          // dynamic registration) when every table field stays empty; the
+          // write-only secret is blank unless the user typed a replacement.
+          auto: form.oauthConfigured,
+          clientId: form.oauthClientId.trim(),
+          clientSecret: form.oauthClientSecret,
+          scope: form.oauthScope.trim(),
+        }
+      : { disabled: true };
   return {
     name: form.name.trim(),
     originalName: form.originalName,
@@ -728,7 +793,35 @@ export function mcpServerInputFromForm(form: McpServerFormState): McpServerInput
     removeEnvKeys: stdio ? [...form.removedEnvKeys] : [],
     removeHeaderKeys: stdio ? [] : [...form.removedHeaderKeys],
     enabled: form.enabled,
+    ...(oauth === undefined ? {} : { oauth }),
   };
+}
+
+/**
+ * T67: whether the Sign in action is available for a server row. HTTP, enabled
+ * and OAuth not explicitly disabled (`oauth = false`).
+ */
+export function mcpOAuthSignInAvailable(
+  server: Pick<McpServerSetting, 'transport' | 'enabled' | 'oauth'>,
+): boolean {
+  return server.transport === 'http' && server.enabled && server.oauth?.enabled !== false;
+}
+
+/** T67: short auth state label for the MCP server row (null = no auth line). */
+export function mcpAuthLabel(state: McpAuthState): string | null {
+  switch (state) {
+    case 'needs_auth':
+      return 'Sign-in required';
+    case 'pending':
+      return 'Signing in…';
+    case 'authorized':
+      return 'Authorized';
+    case 'error':
+      return 'Sign-in failed';
+    case 'none':
+    default:
+      return null;
+  }
 }
 
 // ---------------------------------------------------------------------------

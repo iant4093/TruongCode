@@ -646,6 +646,12 @@ impl WorkspaceFixture {
             .with_state_root(&self.state_root)
     }
 
+    /// T67 OAuth tests: the injected config/data paths (data_dir holds
+    /// `mcp-oauth.json` when `XDG_DATA_HOME` points at its parent).
+    pub(crate) fn paths(&self) -> &ConfigPaths {
+        &self.paths
+    }
+
     fn add_workspace(&self, name: &str) -> PathBuf {
         let workspace = self
             .workspace
@@ -6201,6 +6207,7 @@ fn mcp_http_input(
         remove_header_keys: Vec::new(),
         enabled,
         cwd: None,
+        oauth: None,
     }
 }
 
@@ -10524,7 +10531,7 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let demo_keys = mcp[0].as_object().expect("mcp row object");
     assert_eq!(
         demo_keys.len(),
-        15,
+        18,
         "exact mcp row keys (no env/header values): {demo_keys:?}"
     );
     for key in [
@@ -10543,9 +10550,28 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
         "resource_count",
         "resource_template_count",
         "has_instructions",
+        // T67 OAuth auth state + secret-free settings.
+        "auth",
+        "auth_message",
+        "oauth",
     ] {
         assert!(demo_keys.contains_key(key), "missing mcp key `{key}`");
     }
+    assert_eq!(demo_keys["auth"], "none", "stdio server has no OAuth");
+    assert_eq!(demo_keys["auth_message"], serde_json::Value::Null);
+    assert_eq!(
+        demo_keys["oauth"],
+        json!({
+            "enabled": true,
+            "configured": false,
+            "client_id": null,
+            "has_client_secret": false,
+            "scope": null,
+            "redirect_uri": null,
+            "auth_server_metadata_url": null,
+        }),
+        "secret-free OAuth settings shape"
+    );
     assert_eq!(
         demo_keys["connected"], false,
         "fixture server is not connected"
@@ -15103,7 +15129,7 @@ enabled = false
         "type": "remote",
         "url": "{}?token=url-secret-value",
         "headers": {{ "Authorization": "Bearer import-secret-token" }},
-        "oauth": {{ "client_id": "oauth-secret-client" }},
+        "oauth": {{ "client_id": "oauth-client-id", "client_secret": "oauth-secret-value", "scope": "mcp:tools" }},
         "timeout": 5000,
         "codemode": false,
       }},
@@ -15153,8 +15179,10 @@ enabled = false
     assert!(existing_row.enabled);
     assert!(existing_row.importable);
     assert!(existing_row.replaces_existing);
+    // T67: OAuth is mapped now, so the preview row carries no "OAuth isn't
+    // supported" notice; the client id/secret still never reach the preview.
     assert!(
-        existing_row
+        !existing_row
             .notices
             .iter()
             .any(|notice| notice.contains("OAuth")),
@@ -15221,7 +15249,8 @@ enabled = false
         "import-secret-env",
         "import-secret-token",
         "url-secret-value",
-        "oauth-secret-client",
+        "oauth-client-id",
+        "oauth-secret-value",
         "old-secret-value",
         "project-evil-secret",
     ] {
@@ -15359,12 +15388,28 @@ enabled = false
         "the edit form still receives the exact URL"
     );
     assert_eq!(existing_overview.header_keys, vec!["Authorization"]);
+    // T67: the overview exposes the non-secret client id + scope and only says
+    // whether a client secret is stored; the secret value itself never appears.
+    assert_eq!(
+        existing_overview.oauth.client_id.as_deref(),
+        Some("oauth-client-id")
+    );
+    assert!(existing_overview.oauth.has_client_secret);
+    assert_eq!(existing_overview.oauth.scope.as_deref(), Some("mcp:tools"));
+    assert!(existing_overview.oauth.enabled && existing_overview.oauth.configured);
+    let overview_wire = serde_json::to_string(&overview_after).expect("overview json");
+    assert!(
+        !overview_wire.contains("oauth-secret-value"),
+        "overview leaked the OAuth client secret: {overview_wire}"
+    );
+    assert!(overview_wire.contains("oauth-client-id"));
     let result_wire = serde_json::to_string(&result).expect("result json");
     for secret in [
         "import-secret-env",
         "import-secret-token",
         "url-secret-value",
-        "oauth-secret-client",
+        "oauth-client-id",
+        "oauth-secret-value",
         "old-secret-value",
     ] {
         assert!(
@@ -15397,9 +15442,27 @@ enabled = false
         existing.get("timeout").is_none(),
         "unsupported timeout not written"
     );
-    assert!(
-        existing.get("oauth").is_none(),
-        "unsupported oauth not written"
+    // T67: the imported OAuth settings are written as an `[oauth]` table
+    // (client id + scope readable, client secret write-only in the config).
+    let imported_oauth = existing
+        .get("oauth")
+        .and_then(toml::Value::as_table)
+        .expect("imported oauth table");
+    assert_eq!(
+        imported_oauth
+            .get("client_id")
+            .and_then(toml::Value::as_str),
+        Some("oauth-client-id")
+    );
+    assert_eq!(
+        imported_oauth
+            .get("client_secret")
+            .and_then(toml::Value::as_str),
+        Some("oauth-secret-value")
+    );
+    assert_eq!(
+        imported_oauth.get("scope").and_then(toml::Value::as_str),
+        Some("mcp:tools")
     );
     assert_eq!(
         existing.get("enabled").and_then(toml::Value::as_bool),
@@ -15716,7 +15779,7 @@ enabled = false
         "type": "remote",
         "url": "http://127.0.0.1:9/mcp?token=ipc-url-secret",
         "headers": { "Authorization": "Bearer ipc-header-secret" },
-        "oauth": { "client_id": "ipc-oauth-secret" },
+        "oauth": { "client_id": "ipc-oauth-client", "client_secret": "ipc-oauth-secret" },
         "disabled": true,
       },
       "Bad Name": { "type": "local", "command": ["echo", "bad"] },
@@ -15796,7 +15859,8 @@ enabled = false
     assert_eq!(remote["header_keys"], json!(["Authorization"]));
     assert_eq!(remote["importable"], true);
     assert_eq!(remote["replaces_existing"], false);
-    assert!(remote["notices"]
+    // T67: OAuth is mapped, not noticed; the preview DTO stays secret-free.
+    assert!(!remote["notices"]
         .as_array()
         .expect("remote notices")
         .iter()
@@ -15830,6 +15894,7 @@ enabled = false
         "ipc-import-env-secret",
         "ipc-header-secret",
         "ipc-url-secret",
+        "ipc-oauth-client",
         "ipc-oauth-secret",
         "super-secret-env-value",
     ] {
@@ -15949,6 +16014,18 @@ enabled = false
         "the edit form still receives the exact URL"
     );
     assert_eq!(remote_row["header_keys"], json!(["Authorization"]));
+    // T67: non-secret OAuth fields appear in the overview; the client secret
+    // and tokens never do.
+    assert_eq!(remote_row["oauth"]["client_id"], "ipc-oauth-client");
+    assert_eq!(remote_row["oauth"]["has_client_secret"], true);
+    assert_eq!(remote_row["oauth"]["enabled"], true);
+    assert!(remote_row["oauth"].get("client_secret").is_none());
+    let overview_wire = overview.to_string();
+    assert!(
+        !overview_wire.contains("ipc-oauth-secret"),
+        "overview IPC leaked the OAuth client secret: {overview_wire}"
+    );
+    assert!(overview_wire.contains("ipc-oauth-client"));
     let applied_wire = applied.to_string();
     for secret in [
         "ipc-import-env-secret",
@@ -16022,7 +16099,21 @@ enabled = false
         mcp_header(&raw, "remote", "Authorization").as_deref(),
         Some("Bearer ipc-header-secret")
     );
-    assert!(remote_entry.get("oauth").is_none());
+    let remote_oauth = remote_entry
+        .get("oauth")
+        .and_then(toml::Value::as_table)
+        .expect("imported remote oauth table");
+    assert_eq!(
+        remote_oauth.get("client_id").and_then(toml::Value::as_str),
+        Some("ipc-oauth-client")
+    );
+    assert_eq!(
+        remote_oauth
+            .get("client_secret")
+            .and_then(toml::Value::as_str),
+        Some("ipc-oauth-secret"),
+        "client secret is persisted write-only in the global config"
+    );
     assert!(remote_entry.get("timeout").is_none());
     assert_eq!(
         raw.get("future_key").and_then(toml::Value::as_str),

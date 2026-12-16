@@ -20,6 +20,12 @@ export const QUESTION_RESOLVED_EVENT_NAME = 'question-resolved';
 /** Tauri event name carrying native updater download progress (T3.3). */
 export const UPDATE_PROGRESS_EVENT_NAME = 'desktop-update-progress';
 
+/**
+ * T67: Tauri event emitted (main webview only) when an MCP OAuth sign-in
+ * changes state (`pending` → `authorized` / `error`). Secret-free.
+ */
+export const MCP_AUTH_CHANGED_EVENT_NAME = 'mcp-auth-changed';
+
 // ---------------------------------------------------------------------------
 // Core serde values (snake_case, matching `opencode-core`)
 // ---------------------------------------------------------------------------
@@ -1062,8 +1068,35 @@ export interface PermissionSetting {
 export type McpTransport = 'stdio' | 'http';
 
 /**
- * One global MCP server entry (T13). `env` / `headers` **values** are never
- * sent to the webview — only the configured key names (`env_keys` /
+ * T67: OAuth state of one MCP server. `none` = no OAuth involved (stdio,
+ * `oauth = false`, or HTTP connected without a token), `needs_auth` = Sign in
+ * required, `pending` = browser sign-in running, `authorized` = tokens stored,
+ * `error` = last sign-in/refresh failed (see `auth_message`).
+ */
+export type McpAuthState = 'none' | 'needs_auth' | 'pending' | 'authorized' | 'error';
+
+/**
+ * T67: secret-free OAuth settings of one remote MCP server. The client
+ * **secret** is write-only — only `has_client_secret` says whether one is
+ * stored; access/refresh tokens never reach the webview.
+ */
+export interface McpOAuthSetting {
+  /** False only when the global config sets `oauth = false`. */
+  enabled: boolean;
+  /** True when an `oauth` key exists in the global config. */
+  configured: boolean;
+  /** Pre-registered client id (not a secret), or null for dynamic registration. */
+  client_id: string | null;
+  /** Whether a client secret is stored — never the secret value. */
+  has_client_secret: boolean;
+  scope: string | null;
+  redirect_uri: string | null;
+  auth_server_metadata_url: string | null;
+}
+
+/**
+ * One global MCP server entry (T13, OAuth in T67). `env` / `headers` **values**
+ * are never sent to the webview — only the configured key names (`env_keys` /
  * `header_keys`) so the edit form can leave a secret blank to keep it.
  */
 export interface McpServerSetting {
@@ -1095,6 +1128,43 @@ export interface McpServerSetting {
   resource_template_count: number;
   /** True when the connected server supplied non-empty `initialize` instructions (T57). */
   has_instructions: boolean;
+  /** T67: OAuth auth state (`none` / `needs_auth` / `pending` / `authorized` / `error`). */
+  auth: McpAuthState;
+  /** T67: clean auth detail (why sign-in is needed / what failed), if any. */
+  auth_message: string | null;
+  /** T67: secret-free OAuth settings of this remote server. */
+  oauth: McpOAuthSetting;
+}
+
+/**
+ * T67: OAuth fields accepted by `upsert_mcp_server` (camelCase JS keys).
+ * Omitted fields keep the stored setting; a blank `clientSecret` keeps the
+ * stored secret; `clientId: ""` / `scope: ""` clear those keys; `disabled`
+ * writes `oauth = false`; `auto` writes `oauth = true` when no table fields
+ * remain (OAuth on with dynamic client registration).
+ */
+export interface McpOAuthInput {
+  disabled?: boolean;
+  auto?: boolean;
+  clientId?: string;
+  /** Write-only: blank/omitted keeps the stored client secret. */
+  clientSecret?: string;
+  removeClientSecret?: boolean;
+  scope?: string;
+  redirectUri?: string;
+  authServerMetadataUrl?: string;
+}
+
+/** T67: auth state returned by `mcp_auth_status` / `start_mcp_oauth` / `retry_mcp_auth`. */
+export interface McpAuthStatus {
+  auth: McpAuthState;
+  auth_message: string | null;
+}
+
+/** T67: payload of the `mcp-auth-changed` event (never contains tokens). */
+export interface McpAuthChangedEvent extends McpAuthStatus {
+  /** Configured MCP server name. */
+  server: string;
 }
 
 /** One key/value row in the MCP add/edit form. */
@@ -1125,6 +1195,8 @@ export interface McpServerInput {
   enabled?: boolean;
   /** Optional stdio working directory. The add/edit form omits it; imports set it. */
   cwd?: string;
+  /** T67: OAuth settings for a remote server (omitted = preserve on edit). */
+  oauth?: McpOAuthInput;
 }
 
 /** Settings overview returned by `get_settings_overview` / `set_permission` / MCP mutations. */
@@ -1301,6 +1373,52 @@ export function setMcpServerEnabled(
   enabled: boolean,
 ): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_mcp_server_enabled', { name, enabled });
+}
+
+/**
+ * T67: current OAuth auth state for one configured MCP server. Never returns
+ * tokens or client secrets — only `{auth, auth_message}`.
+ */
+export function mcpAuthStatus(server: string): Promise<McpAuthStatus> {
+  return invoke<McpAuthStatus>('mcp_auth_status', { server });
+}
+
+/**
+ * T67: start the interactive browser OAuth sign-in for one HTTP MCP server.
+ * Resolves immediately with `{auth: 'pending'}`; completion/error arrives on
+ * `mcp-auth-changed` and in the settings overview (the host reconnects the
+ * runtime so the server's tools appear).
+ */
+export function startMcpOAuth(server: string): Promise<McpAuthStatus> {
+  return invoke<McpAuthStatus>('start_mcp_oauth', { server });
+}
+
+/**
+ * T67: sign out of one remote MCP server — the host deletes its stored tokens
+ * and client registration, reconnects the runtime and resolves with the
+ * refreshed overview.
+ */
+export function signOutMcp(server: string): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('sign_out_mcp', { server });
+}
+
+/**
+ * T67: retry a failed sign-in, or reconnect an already-authorized server.
+ * Returns the current status; with no stored tokens the host starts a fresh
+ * interactive sign-in.
+ */
+export function retryMcpAuth(server: string): Promise<McpAuthStatus> {
+  return invoke<McpAuthStatus>('retry_mcp_auth', { server });
+}
+
+/**
+ * T67: subscribe to `mcp-auth-changed` events (main webview only). Returns the
+ * unlisten function. The payload is secret-free (`{server, auth, auth_message}`).
+ */
+export function listenMcpAuthChanged(
+  handler: (event: McpAuthChangedEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<McpAuthChangedEvent>(MCP_AUTH_CHANGED_EVENT_NAME, (event) => handler(event.payload));
 }
 
 // ---------------------------------------------------------------------------
