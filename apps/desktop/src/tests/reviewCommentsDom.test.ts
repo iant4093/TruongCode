@@ -261,6 +261,22 @@ function selectTextNode(node: Node): void {
   });
 }
 
+/**
+ * T92: select a whole `.diff-text` line (token spans replace the single text
+ * node once syntax highlighting is ready, so select the element's contents).
+ */
+function selectDiffLine(node: Element): void {
+  const range = document.createRange();
+  range.selectNodeContents(node);
+  const selection = window.getSelection();
+  if (selection === null) throw new Error('jsdom selection unavailable');
+  selection.removeAllRanges();
+  selection.addRange(range);
+  act(() => {
+    document.dispatchEvent(new Event('selectionchange'));
+  });
+}
+
 async function openComposer(key: string): Promise<void> {
   click(lineButton(key));
   await settle();
@@ -745,8 +761,8 @@ describe('ReviewPanel — Send to chat + T49 selection quoting (T77)', () => {
     const diffText = Array.from(container.querySelectorAll('.review-diff .diff-text')).find(
       (node) => node.textContent === '  return `${prefix} ${name}`;',
     );
-    if (diffText?.firstChild == null) throw new Error('Missing diff text node');
-    selectTextNode(diffText.firstChild);
+    if (diffText == null) throw new Error('Missing diff text node');
+    selectDiffLine(diffText);
     expect(quoteAction().disabled).toBe(false);
     click(quoteAction());
     expect(onQuote).toHaveBeenCalledTimes(1);

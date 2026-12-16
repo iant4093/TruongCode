@@ -8264,6 +8264,301 @@ async fn review_changes_ipc_command_has_the_source_aware_wire_shape() {
     provider.shutdown().await;
 }
 
+// ---------------------------------------------------------------------------
+// T92 — review patch export: host re-read + assembly + atomic `.patch` write
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_review_patch_builds_from_the_live_review_and_guards_everything() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
+    let active = runtime.new_session().await.expect("active session");
+    let active_id = active.session.id;
+
+    fixture.write_workspace_file("app.txt", "v1\n");
+    fixture.write_workspace_file("old.txt", "old\n");
+    init_git_workspace(&fixture.workspace);
+    fixture.write_workspace_file("app.txt", "v2\n");
+    fixture.write_workspace_file("new.txt", "new\n");
+    std::fs::remove_file(fixture.workspace.join("old.txt")).expect("delete old.txt");
+
+    // The exported patch must equal the review's live per-file diffs assembled
+    // the same way the clipboard copy does (`lib/reviewPatch.ts`).
+    let review = runtime
+        .review_changes("uncommitted", None, Some(&active_id.to_string()))
+        .await
+        .expect("review");
+    let expected_patch = crate::review_patch::assemble_review_patch(&review.files, None)
+        .expect("assemble expected")
+        .text;
+    let out_dir = tempfile::tempdir().expect("temp dir");
+    let target = out_dir.path().join("review");
+    let status_before = t68_git(
+        &fixture.workspace,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    );
+    let index_before =
+        std::fs::read(fixture.workspace.join(".git/index")).expect("read index before");
+
+    let exported = runtime
+        .export_review_patch(
+            target.to_string_lossy().as_ref(),
+            Some("uncommitted"),
+            None,
+            Some(&active_id.to_string()),
+            None,
+        )
+        .await
+        .expect("export review patch");
+    // Missing `.patch` extension is appended; the final absolute path returns.
+    assert_eq!(
+        PathBuf::from(&exported.path),
+        target.with_extension("patch")
+    );
+    assert_eq!(exported.bytes, expected_patch.len());
+    assert_eq!(
+        (
+            exported.files,
+            exported.binary,
+            exported.truncated,
+            exported.skipped,
+        ),
+        (3, 0, 0, 0)
+    );
+    let written = std::fs::read_to_string(target.with_extension("patch")).expect("read patch");
+    assert_eq!(written, expected_patch);
+    assert!(written.contains("diff --git a/app.txt b/app.txt"));
+    assert!(written.contains("diff --git a/new.txt b/new.txt"));
+    assert!(written.contains("diff --git a/old.txt b/old.txt"));
+    assert!(written.contains("-v1") && written.contains("+v2"));
+    assert!(written.contains("--- /dev/null") && written.contains("+++ /dev/null"));
+    assert!(written.ends_with('\n'));
+    // Export re-reads the review; it never mutates the workspace or its index.
+    assert_eq!(
+        t68_git(
+            &fixture.workspace,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        ),
+        status_before
+    );
+    assert_eq!(
+        std::fs::read(fixture.workspace.join(".git/index")).expect("read index after"),
+        index_before
+    );
+
+    // Single-file export (selected file) includes only that file's exact diff.
+    let single = out_dir.path().join("app-only.patch");
+    let exported = runtime
+        .export_review_patch(
+            single.to_string_lossy().as_ref(),
+            Some("uncommitted"),
+            None,
+            Some(&active_id.to_string()),
+            Some("app.txt"),
+        )
+        .await
+        .expect("single-file export");
+    assert_eq!(exported.files, 1);
+    let app_diff = review
+        .files
+        .iter()
+        .find(|file| file.path == "app.txt")
+        .expect("app.txt row")
+        .diff
+        .clone();
+    assert_eq!(
+        std::fs::read_to_string(&single).expect("read single"),
+        app_diff
+    );
+    assert!(!app_diff.contains("new.txt"));
+
+    // Unknown file, invalid source, bad path and empty review are clean errors;
+    // an existing target is never truncated by a failed export.
+    let untouched = out_dir.path().join("existing.patch");
+    std::fs::write(&untouched, "keep me").expect("seed existing");
+    let error = runtime
+        .export_review_patch(
+            untouched.to_string_lossy().as_ref(),
+            Some("uncommitted"),
+            None,
+            None,
+            Some("missing.txt"),
+        )
+        .await
+        .expect_err("unknown file");
+    assert_eq!(error, "The selected file is not part of this review.");
+    assert_eq!(
+        std::fs::read_to_string(&untouched).expect("existing target"),
+        "keep me"
+    );
+    let error = runtime
+        .export_review_patch(
+            untouched.to_string_lossy().as_ref(),
+            Some("bogus"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("invalid source");
+    assert!(error.contains("invalid review source `bogus`"), "{error}");
+    let error = runtime
+        .export_review_patch("relative.patch", Some("uncommitted"), None, None, None)
+        .await
+        .expect_err("relative path");
+    assert!(error.contains("absolute path"), "{error}");
+    let error = runtime
+        .export_review_patch(
+            out_dir.path().join("notes.txt").to_string_lossy().as_ref(),
+            Some("uncommitted"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("wrong extension");
+    assert!(error.contains("Choose a .patch file"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(&untouched).expect("existing target after errors"),
+        "keep me"
+    );
+
+    // Session source with no snapshots has nothing to export; no file appears.
+    let empty_target = out_dir.path().join("empty.patch");
+    let error = runtime
+        .export_review_patch(
+            empty_target.to_string_lossy().as_ref(),
+            Some("session"),
+            None,
+            Some(&active_id.to_string()),
+            None,
+        )
+        .await
+        .expect_err("empty review");
+    assert_eq!(error, "There are no changes to export as a patch.");
+    assert!(!empty_target.exists());
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_review_patch_ipc_command_has_the_documented_wire_shape() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let runtime =
+        Arc::new(AppRuntime::start(fixture.options(), Arc::new(RecordingSink::new())).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+    runtime.new_session().await.expect("active session");
+
+    fixture.write_workspace_file("app.txt", "v1\n");
+    init_git_workspace(&fixture.workspace);
+    fixture.write_workspace_file("app.txt", "v2\n");
+    fixture.write_workspace_file("new.txt", "hi\n");
+    let out_dir = tempfile::tempdir().expect("temp dir");
+    let target = out_dir.path().join("review.patch");
+
+    let exported = invoke_ipc(
+        &webview,
+        "export_review_patch",
+        json!({
+            "path": target.to_string_lossy(),
+            "source": "uncommitted",
+            "base": null,
+            "sessionId": null,
+            "file": null,
+        }),
+    )
+    .expect("export_review_patch IPC");
+    assert_eq!(exported["path"], target.to_string_lossy().as_ref());
+    assert_eq!(exported["files"], 2);
+    assert_eq!(exported["binary"], 0);
+    assert_eq!(exported["truncated"], 0);
+    assert_eq!(exported["skipped"], 0);
+    let saved = std::fs::read_to_string(&target).expect("read IPC patch");
+    assert_eq!(exported["bytes"], saved.len());
+    assert!(saved.contains("diff --git a/app.txt b/app.txt"));
+    assert!(saved.contains("diff --git a/new.txt b/new.txt"));
+    assert!(saved.contains("-v1") && saved.contains("+v2"));
+    assert!(saved.contains("+hi"));
+
+    // Optional args omitted: `base`/`sessionId`/`file` default cleanly; the
+    // single-file export contains only that file's patch.
+    let single = out_dir.path().join("single.patch");
+    let one = invoke_ipc(
+        &webview,
+        "export_review_patch",
+        json!({"path": single.to_string_lossy(), "source": "uncommitted", "file": "new.txt"}),
+    )
+    .expect("single-file export IPC");
+    assert_eq!(one["files"], 1);
+    assert_eq!(one["binary"], 0);
+    let single_text = std::fs::read_to_string(&single).expect("read single IPC patch");
+    assert!(single_text.contains("diff --git a/new.txt b/new.txt"));
+    assert!(single_text.contains("+hi"));
+    assert!(!single_text.contains("app.txt"));
+
+    // Clean errors over IPC; the previously written patch is untouched.
+    let bad_source = invoke_ipc(
+        &webview,
+        "export_review_patch",
+        json!({"path": target.to_string_lossy(), "source": "everything"}),
+    )
+    .expect_err("invalid source rejected");
+    assert!(
+        bad_source
+            .to_string()
+            .contains("invalid review source `everything`"),
+        "{bad_source}"
+    );
+    let bad_file = invoke_ipc(
+        &webview,
+        "export_review_patch",
+        json!({"path": target.to_string_lossy(), "source": "uncommitted", "file": "nope.txt"}),
+    )
+    .expect_err("unknown file rejected");
+    assert!(
+        bad_file.to_string().contains("not part of this review"),
+        "{bad_file}"
+    );
+    let bad_path = invoke_ipc(
+        &webview,
+        "export_review_patch",
+        json!({"path": "relative.patch", "source": "uncommitted"}),
+    )
+    .expect_err("relative path rejected");
+    assert!(bad_path.to_string().contains("absolute path"), "{bad_path}");
+    let wrong_ext = invoke_ipc(
+        &webview,
+        "export_review_patch",
+        json!({
+            "path": out_dir.path().join("out.txt").to_string_lossy(),
+            "source": "uncommitted",
+        }),
+    )
+    .expect_err("wrong extension rejected");
+    assert!(
+        wrong_ext.to_string().contains("Choose a .patch file"),
+        "{wrong_ext}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("target unchanged"),
+        saved
+    );
+    assert!(!out_dir.path().join("out.txt").exists());
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_cancels_the_active_turn_and_makes_the_runtime_unavailable() {
     let provider = MockProvider::start(vec![ScriptedTurn::delayed(

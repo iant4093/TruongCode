@@ -8,13 +8,28 @@
 //   - a comment count marker on lines with comments;
 //   - a slot below each line for inline comment threads/composers.
 //
+// T92 adds lazy, theme-aware Shiki syntax highlighting:
+//   - the parsed diff stays the source of truth for text, anchors and copy;
+//     tokens are data rendered as React text spans, never HTML;
+//   - each hunk's old side (context + removed) and new side (context + added)
+//     are tokenized separately with the same path-derived language, so removed
+//     lines are highlighted too;
+//   - plain text renders first and is replaced by token spans only once the
+//     lazy highlighter is ready (same DOM structure, same textContent, stable
+//     row keys → no reflow/flash); appearance changes re-tokenize in place;
+//   - unknown languages and oversized diffs (>500 changed lines / >1 MiB) stay
+//     plain; every highlighted line is verified to reproduce the raw line
+//     exactly or it falls back to plain text.
+//
 // Each rendered line maps 1:1 to a real parsed diff line: `+` and context rows
 // anchor to the new-file line number, `-` rows anchor to the old-file line
 // number (context is anchored to the new side — there is one marker per row).
-import { Fragment, useMemo } from 'react';
-import type { ReactNode } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import { MessageSquare, MessageSquarePlus } from 'lucide-react';
 import { parseUnifiedDiff } from '../lib/diff';
+import { ensureHighlighter, isHighlighterReady } from '../lib/highlight';
+import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
 import {
   anchorForDiffLine,
   groupCommentsByAnchor,
@@ -22,12 +37,55 @@ import {
   type ResolvedReviewComment,
   type ReviewAnchorLine,
 } from '../lib/reviewComments';
+import {
+  buildReviewHighlight,
+  mergeHighlightSegments,
+  reviewHighlightFallbackReason,
+  reviewHighlightKey,
+  reviewLanguageForPath,
+  type ReviewHighlightSegment,
+} from '../lib/reviewHighlight';
 
 const SIGN = {
   context: ' ',
   add: '+',
   remove: '-',
 } as const;
+
+function tokenStyle(segment: ReviewHighlightSegment): CSSProperties | undefined {
+  const style: CSSProperties = {};
+  if (segment.color !== undefined) style.color = segment.color;
+  if (segment.italic) style.fontStyle = 'italic';
+  if (segment.bold) style.fontWeight = 700;
+  const decoration = [
+    segment.underline ? 'underline' : '',
+    segment.strike ? 'line-through' : '',
+  ]
+    .filter((part) => part.length > 0)
+    .join(' ');
+  if (decoration.length > 0) style.textDecoration = decoration;
+  return Object.keys(style).length > 0 ? style : undefined;
+}
+
+/** Token spans for one line; textContent equals the raw line (verified upstream). */
+function HighlightedLine({ segments }: { segments: readonly ReviewHighlightSegment[] }) {
+  const merged = mergeHighlightSegments(segments);
+  return (
+    <>
+      {merged.map((segment, index) => (
+        <span
+          // Token order is stable for a given line/theme; index keys keep the
+          // spans stable across comment/composer re-renders.
+          key={index}
+          className="diff-token"
+          style={tokenStyle(segment)}
+        >
+          {segment.text}
+        </span>
+      ))}
+    </>
+  );
+}
 
 export interface ReviewDiffProps {
   /** Review file path (the anchor's `path`). */
@@ -64,6 +122,55 @@ export function ReviewDiff({
   const files = useMemo(() => parseUnifiedDiff(diff), [diff]);
   const grouped = useMemo(() => groupCommentsByAnchor(comments), [comments]);
 
+  // T92: lazy highlighter readiness + appearance ticks. Highlighting only
+  // starts once a render has a diff there is something to highlight; unknown
+  // paths / oversized diffs never trigger the Shiki chunk download.
+  const language = useMemo(() => reviewLanguageForPath(path), [path]);
+  const fallbackReason = useMemo(
+    () => reviewHighlightFallbackReason(diff, path, files),
+    [diff, path, files],
+  );
+  const highlightable = fallbackReason === null && files.length > 0;
+  const [highlightReady, setHighlightReady] = useState<boolean>(() => isHighlighterReady());
+  const [highlightFailed, setHighlightFailed] = useState(false);
+  const [appearanceTick, setAppearanceTick] = useState(0);
+
+  useEffect(() => {
+    if (!highlightable || highlightReady) return undefined;
+    let cancelled = false;
+    void ensureHighlighter().then((ok) => {
+      if (cancelled) return;
+      if (ok) setHighlightReady(true);
+      else setHighlightFailed(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [highlightable, highlightReady]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onAppearanceChange = () => setAppearanceTick((tick) => tick + 1);
+    window.addEventListener(APPEARANCE_CHANGE_EVENT, onAppearanceChange);
+    return () => window.removeEventListener(APPEARANCE_CHANGE_EVENT, onAppearanceChange);
+  }, []);
+
+  // Synchronous tokenization once Shiki is ready; memoized on the diff/path/
+  // theme so comment/composer state changes never re-tokenize. On a theme
+  // switch the appearance tick recomputes colors in the same render (no
+  // intermediate plain state, no layout shift).
+  const highlight = useMemo(
+    () =>
+      highlightable
+        ? buildReviewHighlight(diff, path, { parsed: files, ready: highlightReady })
+        : null,
+    [highlightable, diff, path, files, highlightReady, appearanceTick],
+  );
+  const highlightState =
+    highlight !== null
+      ? 'shiki'
+      : fallbackReason ?? (highlightReady || highlightFailed ? 'unavailable' : 'loading');
+
   if (files.length === 0) {
     return (
       <pre className="diff-raw mono" aria-label="Raw diff">
@@ -73,7 +180,12 @@ export function ReviewDiff({
   }
 
   return (
-    <div className="diff-view review-diff-view" aria-label="Unified diff">
+    <div
+      className="diff-view review-diff-view"
+      aria-label="Unified diff"
+      data-review-highlight={highlightState}
+      data-review-language={language ?? undefined}
+    >
       {files.map((file, fileIndex) => (
         <section
           className="diff-file"
@@ -99,12 +211,36 @@ export function ReviewDiff({
                   const sideSuffix = anchor.side === 'old' ? ' (old)' : '';
                   const label = `Comment on line ${anchor.line}${sideSuffix}`;
                   const showSlot = active || (showComments && hasComments);
+                  // T92: accessible code-row label (kind + line number); the
+                  // code text itself stays the visible/selectable `.diff-text`.
+                  const rowLabel =
+                    line.kind === 'add'
+                      ? `Added line ${anchor.line}`
+                      : line.kind === 'remove'
+                        ? `Removed old line ${anchor.line}`
+                        : `Context line ${anchor.line}`;
+                  const segments = highlight?.get(
+                    reviewHighlightKey(fileIndex, hunkIndex, lineIndex),
+                  );
+                  const highlighted = line.text.length > 0 && (segments?.length ?? 0) > 0;
+                  let content: ReactNode;
+                  if (line.text.length === 0) {
+                    // Match the pre-T92 DOM: an empty code line is one space so
+                    // the row keeps its line height/selectable width.
+                    content = ' ';
+                  } else if (highlighted && segments !== undefined) {
+                    content = <HighlightedLine segments={segments} />;
+                  } else {
+                    content = line.text;
+                  }
                   return (
                     <Fragment key={lineIndex}>
                       <div
                         className={`diff-line diff-line-${line.kind}${
                           hasComments ? ' has-review-comments' : ''
                         }${active ? ' is-comment-target' : ''}`}
+                        role="group"
+                        aria-label={rowLabel}
                         data-review-anchor={anchor.key}
                         data-review-anchor-side={anchor.side}
                         data-review-anchor-line={anchor.line}
@@ -151,7 +287,12 @@ export function ReviewDiff({
                         <span className="diff-sign" aria-hidden="true">
                           {SIGN[line.kind]}
                         </span>
-                        <span className="diff-text">{line.text.length > 0 ? line.text : ' '}</span>
+                        <span
+                          className="diff-text"
+                          data-review-highlighted={highlighted ? 'true' : 'false'}
+                        >
+                          {content}
+                        </span>
                       </div>
                       {line.noNewline && (
                         <div className="diff-nonl mono">\ No newline at end of file</div>

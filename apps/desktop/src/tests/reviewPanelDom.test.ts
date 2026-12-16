@@ -147,10 +147,14 @@ function pressEscape(target: HTMLElement): void {
   });
 }
 
-function selectTextNode(node: Node): void {
+/**
+ * T92: select a whole `.diff-text` line. Highlighted lines render token
+ * `<span>` children instead of one text node, so select the element's
+ * contents rather than assuming `firstChild` is a text node.
+ */
+function selectDiffLine(node: Element): void {
   const range = document.createRange();
-  range.setStart(node, 0);
-  range.setEnd(node, (node.textContent ?? '').length);
+  range.selectNodeContents(node);
   const selection = window.getSelection();
   if (selection === null) throw new Error('jsdom selection unavailable');
   selection.removeAllRanges();
@@ -264,8 +268,8 @@ describe('ReviewPanel — contained drawer + Expand / Restore (T61)', () => {
     const line = Array.from(container.querySelectorAll('.review-diff .diff-text')).find(
       (node) => node.textContent === LONG_LINE,
     );
-    if (line?.firstChild == null) throw new Error('Missing diff text node');
-    selectTextNode(line.firstChild);
+    if (line == null) throw new Error('Missing diff text node');
+    selectDiffLine(line);
     expect(action('Quote selection').disabled).toBe(false);
 
     act(() => expandButton().click());
@@ -656,8 +660,8 @@ describe('ReviewPanel — review sources (T68)', () => {
     const line = Array.from(container.querySelectorAll('.review-diff .diff-text')).find(
       (node) => node.textContent === LONG_LINE,
     );
-    if (line?.firstChild == null) throw new Error('Missing diff text node');
-    selectTextNode(line.firstChild);
+    if (line == null) throw new Error('Missing diff text node');
+    selectDiffLine(line);
     expect(action('Quote selection').disabled).toBe(false);
     act(() => action('Quote selection').click());
     expect(onQuote).toHaveBeenCalledTimes(1);

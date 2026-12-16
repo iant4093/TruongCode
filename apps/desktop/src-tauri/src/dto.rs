@@ -1074,6 +1074,25 @@ pub use opencode_storage::review::{
     ReviewBaseline, ReviewFile, ReviewFileStatus, ReviewSource, ReviewTotals, SessionReview,
 };
 
+/// T92: result of `export_review_patch` — the final absolute `.patch` path plus
+/// honest counters for the saved patch (text sections, binary markers,
+/// truncated/omitted files). Field names stay `snake_case` on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewPatchExport {
+    /// Final absolute path actually written (`.patch` appended when omitted).
+    pub path: String,
+    /// Bytes written.
+    pub bytes: usize,
+    /// File sections written (text diffs + binary markers).
+    pub files: usize,
+    /// Binary files represented by a `Binary files … differ` marker.
+    pub binary: usize,
+    /// Files flagged truncated by the review bounds (patch may not apply).
+    pub truncated: usize,
+    /// Files with no textual diff and no binary marker (omitted).
+    pub skipped: usize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

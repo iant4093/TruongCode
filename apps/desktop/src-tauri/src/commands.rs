@@ -22,8 +22,8 @@ use crate::attachments::{
 use crate::dto::{
     ComposerMenu, CustomAgentInputDto, CustomCommandInputDto, CustomSkillInputDto, HomeOverview,
     McpAuthStatusDto, McpImportApplyResult, McpImportPreview, McpPromptResultDto, ModelDto,
-    MoveTargets, ProjectDto, SendPromptResult, SessionDetail, SessionDto, SessionReview,
-    SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
+    MoveTargets, ProjectDto, ReviewPatchExport, SendPromptResult, SessionDetail, SessionDto,
+    SessionReview, SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
 };
 use crate::open_in::OpenInEditor;
 use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionResolved};
@@ -731,6 +731,31 @@ pub async fn review_changes(
     state
         .inner()
         .review_changes(&source, base.as_deref(), session_id.as_deref())
+        .await
+}
+
+/// T92: re-read the selected review source (same validation as
+/// `review_changes`), assemble the unified patch — all files, or only the
+/// reviewed `file` path — and atomically write it to the `.patch` path chosen
+/// in the native save dialog. The frontend never sends patch content.
+#[tauri::command]
+pub async fn export_review_patch(
+    state: State<'_, Arc<AppRuntime>>,
+    path: String,
+    source: Option<String>,
+    base: Option<String>,
+    session_id: Option<String>,
+    file: Option<String>,
+) -> Result<ReviewPatchExport, String> {
+    state
+        .inner()
+        .export_review_patch(
+            &path,
+            source.as_deref(),
+            base.as_deref(),
+            session_id.as_deref(),
+            file.as_deref(),
+        )
         .await
 }
 
