@@ -7,12 +7,26 @@
 // `--font-mono` stack while curated families are not overridden by theme/code
 // font changes, and leave T103 search state/addon untouched. T96 font-size and
 // shell behaviour is exercised alongside.
+// T114 (same mock harness): curated palette themes reach every mounted xterm
+// and the visible `.terminal-panes` surface live with no reopen/fit/resize,
+// Follow app follows scheme + preset while explicit palettes stay pinned, new
+// tabs/hidden panes inherit, and the T103 search decorations follow the actual
+// palette (palette change + auto scheme switch restart; pinned palettes don't).
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TerminalShellInfo } from '../contract';
 import { TerminalPanel, type TerminalPanelProps } from '../components/TerminalPanel';
 import { TERMINAL_FONT_STACKS } from '../lib/terminalAppearance';
+import {
+  HIGH_CONTRAST_TERMINAL_THEME,
+  TERMINAL_PALETTE_DEFINITIONS,
+} from '../lib/terminalPalette';
+import {
+  terminalSearchDecorations,
+  terminalSearchDecorationsForPalette,
+} from '../lib/terminalSearch';
+import { LIGHT_TERMINAL_THEME, terminalThemeFor } from '../lib/themes';
 
 interface SearchCall {
   term: string;
@@ -226,6 +240,8 @@ afterEach(() => {
   delete (HTMLElement.prototype as { clientWidth?: unknown }).clientWidth;
   delete (HTMLElement.prototype as { clientHeight?: unknown }).clientHeight;
   document.documentElement.style.removeProperty('--font-mono');
+  delete document.documentElement.dataset.resolvedScheme;
+  delete document.documentElement.dataset.themePreset;
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -302,6 +318,18 @@ function panel(): HTMLElement {
   const element = byTestId('terminal-panel');
   if (element === null) throw new Error('Missing terminal panel');
   return element;
+}
+
+// T114: xterm's DOM renderer is transparent, so `.terminal-panes` carries the
+// palette background (the data attribute mirrors the resolved style value).
+function panes(): HTMLElement {
+  const element = container.querySelector<HTMLElement>('.terminal-panes');
+  if (element === null) throw new Error('Missing terminal panes');
+  return element;
+}
+
+function paneBackground(): string | null {
+  return panes().getAttribute('data-terminal-palette-bg');
 }
 
 function typeQuery(value: string): void {
@@ -660,4 +688,283 @@ describe('TerminalPanel — T109 terminal appearance', () => {
     // T96 shell + font-size props remain independent and intact.
     expect(contractMock.openTerminal.mock.calls[0][3]).toBe('default');
   });
+
+describe('TerminalPanel — T114 terminal palettes', () => {
+  it('mounts with the palette theme and applies palette changes live to the mounted xterm without reopening, refitting or resizing the PTY', async () => {
+    render();
+    await flush();
+    const term = terminal(0);
+    const openedAtMount = contractMock.openTerminal.mock.calls.length;
+    const resizedAtMount = contractMock.resizeTerminal.mock.calls.length;
+    const fitAtMount = xterm.fitCalls.length;
+    const scrollsAtMount = xterm.scrollCalls.length;
+    const fontOptionsAtMount = {
+      fontFamily: term.options.fontFamily,
+      fontSize: term.options.fontSize,
+      lineHeight: term.options.lineHeight,
+      cursorStyle: term.options.cursorStyle,
+      cursorBlink: term.options.cursorBlink,
+    };
+    // Follow app (default) = the pre-T114 dark theme on a dark app scheme.
+    expect(term.options.theme).toEqual(terminalThemeFor('dark', 'default'));
+    expect((term.options.theme as { background: string }).background).toBe('#0d0d0d');
+    expect((term.options.theme as { foreground: string }).foreground).toBe('#e8e8e8');
+    // The visible xterm background (DOM renderer is transparent) also follows.
+    expect(panel().getAttribute('data-terminal-palette')).toBe('auto');
+    expect(paneBackground()).toBe('#0d0d0d');
+
+    // Scrolled-up buffer: a palette repaint must never move the viewport.
+    term.buffer.active.baseY = 20;
+    term.buffer.active.viewportY = 4;
+
+    render({ terminalPalette: 'high-contrast' });
+    await flush();
+    // Same xterm instance and same shell: palette is an in-place repaint.
+    expect(xterm.instances.length).toBe(1);
+    expect(terminal(0)).toBe(term);
+    expect(term.disposed).toBe(false);
+    expect(term.options.theme).toEqual(HIGH_CONTRAST_TERMINAL_THEME);
+    expect(term.options.theme).toBe(HIGH_CONTRAST_TERMINAL_THEME);
+    expect((term.options.theme as { background: string }).background).toBe('#000000');
+    expect((term.options.theme as { foreground: string }).foreground).toBe('#ffffff');
+    expect((term.options.theme as { red: string }).red).toBe('#ff6b6b');
+    expect(panel().getAttribute('data-terminal-palette')).toBe('high-contrast');
+    expect(paneBackground()).toBe('#000000');
+    expect(term.buffer.active.viewportY).toBe(4);
+    expect(xterm.scrollCalls.length).toBe(scrollsAtMount);
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(openedAtMount);
+    expect(contractMock.resizeTerminal).toHaveBeenCalledTimes(resizedAtMount);
+    expect(xterm.fitCalls.length).toBe(fitAtMount);
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.closeAllTerminals).not.toHaveBeenCalled();
+    // T109 font/cursor options are untouched by a palette-only change.
+    expect({
+      fontFamily: term.options.fontFamily,
+      fontSize: term.options.fontSize,
+      lineHeight: term.options.lineHeight,
+      cursorStyle: term.options.cursorStyle,
+      cursorBlink: term.options.cursorBlink,
+    }).toEqual(fontOptionsAtMount);
+
+    render({ terminalPalette: 'light' });
+    await flush();
+    expect(xterm.instances.length).toBe(1);
+    expect(term.options.theme).toEqual(LIGHT_TERMINAL_THEME);
+    expect((term.options.theme as { background: string }).background).toBe('#fbfaf7');
+    expect((term.options.theme as { foreground: string }).foreground).toBe('#22211d');
+    expect(panel().getAttribute('data-terminal-palette')).toBe('light');
+    expect(paneBackground()).toBe('#fbfaf7');
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(openedAtMount);
+    expect(contractMock.resizeTerminal).toHaveBeenCalledTimes(resizedAtMount);
+    expect(xterm.fitCalls.length).toBe(fitAtMount);
+
+    render({ terminalPalette: 'dark' });
+    await flush();
+    expect(term.options.theme).toEqual(terminalThemeFor('dark', 'default'));
+    expect((term.options.theme as { background: string }).background).toBe('#0d0d0d');
+    expect(paneBackground()).toBe('#0d0d0d');
+    expect(xterm.fitCalls.length).toBe(fitAtMount);
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(openedAtMount);
+
+    // Corrupt palette values fall back to Follow app (dark on the dark scheme).
+    render({ terminalPalette: 'neon; background:red' as unknown as TerminalPanelProps['terminalPalette'] });
+    await flush();
+    expect((term.options.theme as { background: string }).background).toBe('#0d0d0d');
+    expect((term.options.theme as { foreground: string }).foreground).toBe('#e8e8e8');
+    expect(panel().getAttribute('data-terminal-palette')).toBe('auto');
+    expect(paneBackground()).toBe('#0d0d0d');
+    expect(xterm.fitCalls.length).toBe(fitAtMount);
+  });
+
+  it('keeps Follow app following scheme + preset changes while explicit palettes stay pinned', async () => {
+    render();
+    await flush();
+    const term = terminal(0);
+    expect((term.options.theme as { background: string }).background).toBe('#0d0d0d');
+
+    // auto + app scheme Light → Daylight theme (T40 behavior preserved).
+    document.documentElement.dataset.resolvedScheme = 'light';
+    await flush();
+    expect(term.options.theme).toEqual(LIGHT_TERMINAL_THEME);
+    expect((term.options.theme as { background: string }).background).toBe('#fbfaf7');
+    expect(paneBackground()).toBe('#fbfaf7');
+
+    // auto + dark scheme + Midnight preset → preset-tinted terminal theme.
+    document.documentElement.dataset.resolvedScheme = 'dark';
+    await flush();
+    document.documentElement.dataset.themePreset = 'midnight';
+    await flush();
+    expect(term.options.theme).toEqual(terminalThemeFor('dark', 'midnight'));
+    expect((term.options.theme as { background: string }).background).toBe('#080d17');
+    expect(term.options.theme).not.toEqual(terminalThemeFor('dark', 'default'));
+    expect(paneBackground()).toBe('#080d17');
+
+    // Pin Dark: the app scheme and theme preset no longer affect this terminal.
+    render({ terminalPalette: 'dark' });
+    await flush();
+    expect(term.options.theme).toEqual(terminalThemeFor('dark', 'default'));
+    document.documentElement.dataset.resolvedScheme = 'light';
+    document.documentElement.dataset.themePreset = 'warm';
+    await flush();
+    expect((term.options.theme as { background: string }).background).toBe('#0d0d0d');
+    expect((term.options.theme as { foreground: string }).foreground).toBe('#e8e8e8');
+    expect(term.options.theme).toBe(TERMINAL_PALETTE_DEFINITIONS.dark.theme);
+    expect(paneBackground()).toBe('#0d0d0d');
+
+    // Pin Light: stays Daylight even when the app returns to dark + Midnight.
+    render({ terminalPalette: 'light' });
+    await flush();
+    document.documentElement.dataset.resolvedScheme = 'dark';
+    document.documentElement.dataset.themePreset = 'midnight';
+    await flush();
+    expect(term.options.theme).toBe(LIGHT_TERMINAL_THEME);
+    expect((term.options.theme as { background: string }).background).toBe('#fbfaf7');
+    expect(paneBackground()).toBe('#fbfaf7');
+
+    // Pin High contrast: fixed black/white canvas across scheme + preset.
+    render({ terminalPalette: 'high-contrast' });
+    await flush();
+    document.documentElement.dataset.resolvedScheme = 'light';
+    await flush();
+    expect(term.options.theme).toBe(HIGH_CONTRAST_TERMINAL_THEME);
+    expect((term.options.theme as { background: string }).background).toBe('#000000');
+    expect((term.options.theme as { foreground: string }).foreground).toBe('#ffffff');
+    expect(paneBackground()).toBe('#000000');
+
+    // Back to Follow app on the light scheme → Daylight again, same runtime.
+    render({ terminalPalette: 'auto' });
+    await flush();
+    expect(term.options.theme).toEqual(LIGHT_TERMINAL_THEME);
+    expect(paneBackground()).toBe('#fbfaf7');
+    expect(xterm.instances.length).toBe(1);
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(1);
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.resizeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('mounts new tabs with the current palette and repaints hidden panes immediately', async () => {
+    // Start pinned to High contrast: the very first tab mounts with it.
+    render({ terminalPalette: 'high-contrast' });
+    await flush();
+    expect((terminal(0).options.theme as { background: string }).background).toBe('#000000');
+    expect(paneBackground()).toBe('#000000');
+
+    // New tab inherits the current palette (no prop change needed).
+    await newTab();
+    expect(xterm.instances.length).toBe(2);
+    expect(terminal(1).options.theme).toBe(HIGH_CONTRAST_TERMINAL_THEME);
+    expect(terminal(1).options.theme).toEqual(terminal(0).options.theme);
+
+    // Switch back to the first tab (the second pane is now hidden), then
+    // change the palette: every mounted xterm — visible and hidden — updates.
+    const tabs = tabButtons();
+    expect(tabs.length).toBe(2);
+    act(() => tabs[0]?.click());
+    await flush();
+    render({ terminalPalette: 'light' });
+    await flush();
+    expect((terminal(0).options.theme as { background: string }).background).toBe('#fbfaf7');
+    expect((terminal(1).options.theme as { background: string }).background).toBe('#fbfaf7');
+    expect(paneBackground()).toBe('#fbfaf7');
+    expect(xterm.instances.length).toBe(2);
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(2);
+    expect(contractMock.resizeTerminal).not.toHaveBeenCalled();
+
+    // Show the hidden pane again: its theme is already the updated palette.
+    act(() => tabButtons()[1]?.click());
+    await flush();
+    expect(terminal(1).options.theme).toEqual(LIGHT_TERMINAL_THEME);
+    // New tabs keep inheriting the pinned palette even on a light app scheme.
+    render({ terminalPalette: 'dark' });
+    await flush();
+    document.documentElement.dataset.resolvedScheme = 'light';
+    await flush();
+    await newTab();
+    expect(xterm.instances.length).toBe(3);
+    expect((terminal(2).options.theme as { background: string }).background).toBe('#0d0d0d');
+    expect(terminal(2).options.theme).toBe(TERMINAL_PALETTE_DEFINITIONS.dark.theme);
+    expect(terminal(2).options.theme).not.toEqual(LIGHT_TERMINAL_THEME);
+    expect(paneBackground()).toBe('#0d0d0d');
+  });
+
+  it('adapts T103 search highlight decorations to the actual palette live (palette switch + auto scheme switch + pinned override)', async () => {
+    render();
+    await flush();
+    clickTestId('terminal-search-button');
+    await flush();
+    typeQuery('needle');
+    await flush();
+    const addon = xterm.searchAddons[0];
+    if (addon === undefined) throw new Error('Missing search addon');
+    const darkDecorations = terminalSearchDecorations('dark');
+    const lightDecorations = terminalSearchDecorations('light');
+    const highContrastDecorations = terminalSearchDecorationsForPalette(
+      'high-contrast',
+      'dark',
+    );
+    expect(addon.findNextCalls.length).toBeGreaterThanOrEqual(1);
+    expect(addon.findNextCalls.at(-1)?.options?.decorations).toEqual(darkDecorations);
+    const searchesBeforePalette = addon.findNextCalls.length;
+
+    // Palette switch → search restarts on the same addon/query with the new
+    // palette's decorations; the bar, query, count and focus state survive.
+    render({ terminalPalette: 'high-contrast' });
+    await flush();
+    expect(terminal(0).options.theme).toBe(HIGH_CONTRAST_TERMINAL_THEME);
+    expect(byTestId('terminal-search')).not.toBeNull();
+    expect(byTestId<HTMLInputElement>('terminal-search-input')?.value).toBe('needle');
+    expect(byTestId('terminal-search-status')?.textContent).toBe('1 / 2');
+    expect(xterm.searchAddons.length).toBe(1);
+    expect(xterm.searchAddons[0]).toBe(addon);
+    expect(addon.disposed).toBe(false);
+    expect(addon.findNextCalls.length).toBeGreaterThan(searchesBeforePalette);
+    expect(addon.findNextCalls.at(-1)?.term).toBe('needle');
+    expect(addon.findNextCalls.at(-1)?.options?.decorations).toEqual(highContrastDecorations);
+    expect(addon.findNextCalls.at(-1)?.options?.decorations).not.toEqual(darkDecorations);
+
+    // Explicit Light stays on Light decorations even though the app is dark.
+    render({ terminalPalette: 'light' });
+    await flush();
+    expect(addon.findNextCalls.at(-1)?.options?.decorations).toEqual(lightDecorations);
+    expect(terminal(0).options.theme).toEqual(LIGHT_TERMINAL_THEME);
+
+    // Explicit Dark on a light app scheme uses the Dark decorations.
+    document.documentElement.dataset.resolvedScheme = 'light';
+    await flush();
+    render({ terminalPalette: 'dark' });
+    await flush();
+    expect(addon.findNextCalls.at(-1)?.options?.decorations).toEqual(darkDecorations);
+
+    // Follow app + live scheme switch → the observer restarts the open search
+    // with the new scheme's decorations (same addon/query).
+    render({ terminalPalette: 'auto' });
+    await flush();
+    expect(addon.findNextCalls.at(-1)?.options?.decorations).toEqual(lightDecorations);
+    const beforeSchemeSwitch = addon.findNextCalls.length;
+    document.documentElement.dataset.resolvedScheme = 'dark';
+    await flush();
+    expect(terminal(0).options.theme).toEqual(terminalThemeFor('dark', 'default'));
+    expect(addon.findNextCalls.length).toBeGreaterThan(beforeSchemeSwitch);
+    expect(addon.findNextCalls.at(-1)?.term).toBe('needle');
+    expect(addon.findNextCalls.at(-1)?.options?.decorations).toEqual(darkDecorations);
+    expect(byTestId<HTMLInputElement>('terminal-search-input')?.value).toBe('needle');
+    expect(byTestId('terminal-search-status')?.textContent).toBe('1 / 2');
+
+    // A pinned Dark search does NOT restart on an app scheme switch: its
+    // decorations and canvas are already independent of the scheme.
+    render({ terminalPalette: 'dark' });
+    await flush();
+    expect(addon.findNextCalls.at(-1)?.options?.decorations).toEqual(darkDecorations);
+    const beforePinnedSwitch = addon.findNextCalls.length;
+    document.documentElement.dataset.resolvedScheme = 'light';
+    await flush();
+    expect(addon.findNextCalls.length).toBe(beforePinnedSwitch);
+    expect(terminal(0).options.theme).toBe(TERMINAL_PALETTE_DEFINITIONS.dark.theme);
+    expect(xterm.searchAddons.length).toBe(1);
+    expect(addon.disposed).toBe(false);
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(1);
+    expect(contractMock.resizeTerminal).not.toHaveBeenCalled();
+  });
+});
+
 });

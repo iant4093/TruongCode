@@ -5,7 +5,7 @@
 // the composer picker, Projects reads the live Home overview, Providers reads
 // get_setup_info and opens the existing guided setup, About hosts the existing
 // Updates card and external links.
-import { useMemo, useState, type ReactNode } from 'react';
+import { useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 import { providerBlurb } from '../lib/onboarding';
 import { Check, ExternalLink, Folder, KeyRound, Play, Plus, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
 import type {
@@ -66,7 +66,7 @@ import {
   type SoundPackId,
   type SoundEventKind,
 } from '../lib/sounds';
-import { THEME_PRESETS } from '../lib/themes';
+import { THEME_PRESETS, currentResolvedScheme, currentThemePreset } from '../lib/themes';
 import {
   TERMINAL_FONT_SIZE_DEFAULT,
   TERMINAL_FONT_SIZE_MAX,
@@ -103,6 +103,14 @@ import {
   terminalFontStack,
   terminalLineHeightLabel,
 } from '../lib/terminalAppearance';
+import {
+  TERMINAL_PALETTE_OPTIONS,
+  TERMINAL_PALETTE_NOTE,
+  normalizeTerminalPalette,
+  terminalPaletteSummary,
+  terminalPaletteSwatches,
+  terminalPaletteTheme,
+} from '../lib/terminalPalette';
 import { useTerminalShells } from '../lib/useTerminalShells';
 import {
   filterSetupProviders,
@@ -197,9 +205,11 @@ function EndpointRetry({
  * host, unavailable options disabled, stale preferences fall back to Default
  * for new tabs), a live 11–20 px terminal font-size control, and the T109
  * appearance group (curated installed-font stacks, line height, cursor style +
- * blink) with a live `Aa 0123` preview and a Reset appearance button. Every
- * control saves immediately through the shared preferences handler; the T109
- * reset never touches the shell or font size.
+ * blink) with a live `Aa 0123` preview, plus the T114 Colors group (curated
+ * terminal palette select with a live `Aa` + ANSI swatch preview) and a Reset
+ * appearance button that resets the T109 fields + T114 palette. Every control
+ * saves immediately through the shared preferences handler; the reset never
+ * touches the shell or font size.
  */
 function TerminalPreferencesCard({
   preferences,
@@ -215,6 +225,15 @@ function TerminalPreferencesCard({
   const lineHeight = normalizeTerminalLineHeight(preferences.terminalLineHeight);
   const cursorStyle = normalizeTerminalCursorStyle(preferences.terminalCursorStyle);
   const cursorBlink = normalizeTerminalCursorBlink(preferences.terminalCursorBlink);
+  const palettePreference = normalizeTerminalPalette(preferences.terminalPalette);
+  const resolvedScheme = currentResolvedScheme();
+  const previewTheme = terminalPaletteTheme(
+    palettePreference,
+    resolvedScheme,
+    currentThemePreset(),
+  );
+  const paletteSwatches = terminalPaletteSwatches(palettePreference, resolvedScheme);
+  const paletteSummary = terminalPaletteSummary(palettePreference, resolvedScheme);
   // `system` follows the live app mono stack (`--font-mono`); curated families
   // use their fixed installed-font stack. Never user-controlled CSS.
   const fontStack = terminalFontStack(fontFamily, readTerminalSystemMono());
@@ -249,6 +268,8 @@ function TerminalPreferencesCard({
     onChangePreferences({ terminalCursorStyle: normalizeTerminalCursorStyle(value) });
   const setCursorBlink = (value: boolean) =>
     onChangePreferences({ terminalCursorBlink: normalizeTerminalCursorBlink(value) });
+  const setPalette = (value: string) =>
+    onChangePreferences({ terminalPalette: normalizeTerminalPalette(value) });
   const resetAppearance = () => onChangePreferences({ ...TERMINAL_APPEARANCE_RESET });
 
   return (
@@ -448,6 +469,74 @@ function TerminalPreferencesCard({
             />
           </div>
         </Row>
+      </div>
+      <div
+        className="terminal-appearance-group terminal-colors-group"
+        role="group"
+        aria-label="Terminal colors"
+        data-testid="terminal-colors-group"
+      >
+        <div
+          className="terminal-appearance-heading"
+          data-testid="terminal-colors-heading"
+        >
+          Colors
+        </div>
+        <Row title="Color palette" description={TERMINAL_PALETTE_NOTE}>
+          <select
+            className="settings-select terminal-appearance-select terminal-palette-select"
+            aria-label="Terminal color palette"
+            data-testid="terminal-palette-select"
+            value={palettePreference}
+            onChange={(event) => setPalette(event.target.value)}
+          >
+            {TERMINAL_PALETTE_OPTIONS.map(([id, label]) => (
+              <option key={id} value={id}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </Row>
+        <div
+          className="terminal-palette-preview-row"
+          data-testid="terminal-palette-preview-row"
+        >
+          <div
+            className="terminal-palette-preview"
+            data-testid="terminal-palette-preview"
+            data-palette={palettePreference}
+            aria-hidden="true"
+            style={
+              {
+                '--palette-bg': previewTheme.background ?? '#0d0d0d',
+                '--palette-fg': previewTheme.foreground ?? '#e8e8e8',
+              } as CSSProperties
+            }
+          >
+            <span className="terminal-palette-preview-aa">Aa</span>
+            <span
+              className="terminal-palette-preview-dots"
+              data-testid="terminal-palette-swatches"
+            >
+              {paletteSwatches.map((color, index) => (
+                <span
+                  key={`${color}-${index}`}
+                  className="terminal-palette-swatch"
+                  data-testid="terminal-palette-swatch"
+                  data-color={color}
+                  style={{ background: color }}
+                />
+              ))}
+            </span>
+          </div>
+          <span
+            className="muted settings-terminal-preview-copy"
+            data-testid="terminal-palette-summary"
+            aria-live="polite"
+          >
+            {paletteSummary}
+          </span>
+        </div>
       </div>
       <div className="settings-terminal-preview-row" data-testid="terminal-appearance-preview-row">
         <span

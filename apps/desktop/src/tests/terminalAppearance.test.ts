@@ -362,6 +362,10 @@ describe('T109 appearance normalization + xterm options merge', () => {
     expect(terminalAppearanceIsDefault({ terminalLineHeight: 1.5 })).toBe(false);
     expect(terminalAppearanceIsDefault({ terminalCursorStyle: 'block' })).toBe(false);
     expect(terminalAppearanceIsDefault({ terminalCursorBlink: false })).toBe(false);
+    // T114: the palette is part of the appearance reset/default check too.
+    expect(terminalAppearanceIsDefault({ terminalPalette: 'auto' })).toBe(true);
+    expect(terminalAppearanceIsDefault({ terminalPalette: 'high-contrast' })).toBe(false);
+    expect(terminalAppearanceIsDefault({ terminalPalette: 'neon' })).toBe(true);
     // T96 fields are not part of the appearance reset/default check.
     expect(terminalAppearanceIsDefault({ terminalFontFamily: 'system', terminalFontSize: 19 })).toBe(
       true,
@@ -377,20 +381,23 @@ describe('T109 appearance normalization + xterm options merge', () => {
     ).toBe(true);
   });
 
-  it('resets only font family, line height and cursor (never shell or font size)', () => {
+  it('resets font family, line height, cursor and palette (never shell or font size)', () => {
     expect(TERMINAL_APPEARANCE_RESET).toEqual({
       terminalFontFamily: 'system',
       terminalLineHeight: 1.2,
       terminalCursorStyle: 'bar',
       terminalCursorBlink: true,
+      terminalPalette: 'auto',
     });
     expect(Object.keys(TERMINAL_APPEARANCE_RESET).sort()).toEqual([
       'terminalCursorBlink',
       'terminalCursorStyle',
       'terminalFontFamily',
       'terminalLineHeight',
+      'terminalPalette',
     ]);
     expect(TERMINAL_APPEARANCE_RESET_NOTE).toContain('shell and font size stay as set');
+    expect(TERMINAL_APPEARANCE_RESET_NOTE).toContain('color palette');
     // Applying the reset patch over non-default T96 fields leaves them alone.
     const previous = {
       terminalShell: 'zsh',
@@ -399,6 +406,7 @@ describe('T109 appearance normalization + xterm options merge', () => {
       terminalLineHeight: 1.5,
       terminalCursorStyle: 'block',
       terminalCursorBlink: false,
+      terminalPalette: 'high-contrast',
     };
     expect({ ...previous, ...TERMINAL_APPEARANCE_RESET }).toEqual({
       terminalShell: 'zsh',
@@ -407,6 +415,7 @@ describe('T109 appearance normalization + xterm options merge', () => {
       terminalLineHeight: 1.2,
       terminalCursorStyle: 'bar',
       terminalCursorBlink: true,
+      terminalPalette: 'auto',
     });
   });
 });

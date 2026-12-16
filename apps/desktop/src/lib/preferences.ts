@@ -5,7 +5,7 @@
 // (Dark / Light / System), UI zoom (90–120%), reduce motion (System/On/Off),
 // UI & code font
 // stacks, terminal shell + font size (T96), terminal font family / line
-// height / cursor style + blink (T109), desktop notification toggles
+// height / cursor style + blink (T109), terminal color palette (T114), desktop notification toggles
 // (Agent/Permissions/Questions/Errors), per-event sound choices (Agent/
 // Permissions/Questions/Errors → pack/default/soft/crisp/none, T99) + the
 // Interface toggle, the
@@ -60,9 +60,15 @@ import {
   type TerminalCursorStyle,
   type TerminalFontFamilyId,
 } from './terminalAppearance';
+import {
+  DEFAULT_TERMINAL_PALETTE,
+  normalizeTerminalPalette,
+  type TerminalPalettePreference,
+} from './terminalPalette';
 
 export type { TerminalShellId } from './terminalSettings';
 export type { TerminalCursorStyle, TerminalFontFamilyId } from './terminalAppearance';
+export type { TerminalPalettePreference } from './terminalPalette';
 
 export type ColorSchemePref = 'dark' | 'light' | 'system';
 export type ReduceMotionPref = 'system' | 'on' | 'off';
@@ -129,6 +135,8 @@ export interface UiPreferences {
   terminalCursorStyle: TerminalCursorStyle;
   /** T109: blink the xterm cursor (default true = previous value). */
   terminalCursorBlink: boolean;
+  /** T114: curated terminal color palette (`auto` = follow the app scheme/preset). */
+  terminalPalette: TerminalPalettePreference;
   /** Desktop notification toggles — only fire while the app is unfocused/hidden. */
   notifyAgent: boolean;
   notifyPermissions: boolean;
@@ -194,6 +202,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   terminalLineHeight: TERMINAL_LINE_HEIGHT_DEFAULT,
   terminalCursorStyle: DEFAULT_TERMINAL_CURSOR_STYLE,
   terminalCursorBlink: DEFAULT_TERMINAL_CURSOR_BLINK,
+  terminalPalette: DEFAULT_TERMINAL_PALETTE,
   notifyAgent: true,
   notifyPermissions: true,
   notifyQuestions: true,
@@ -429,6 +438,8 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     terminalLineHeight: normalizeTerminalLineHeight(raw.terminalLineHeight),
     terminalCursorStyle: normalizeTerminalCursorStyle(raw.terminalCursorStyle),
     terminalCursorBlink: normalizeTerminalCursorBlink(raw.terminalCursorBlink),
+    // T114: only curated palette ids round-trip; missing/corrupt → `auto`.
+    terminalPalette: normalizeTerminalPalette(raw.terminalPalette),
     notifyAgent: boolOr(raw.notifyAgent, DEFAULT_PREFERENCES.notifyAgent),
     notifyPermissions: boolOr(raw.notifyPermissions, DEFAULT_PREFERENCES.notifyPermissions),
     notifyQuestions: boolOr(raw.notifyQuestions, DEFAULT_PREFERENCES.notifyQuestions),
