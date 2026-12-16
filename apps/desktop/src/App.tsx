@@ -7851,7 +7851,6 @@ export function App() {
                           onSelectTool={handleSelectTool}
                           onForkHere={handleForkHere}
                           onRewindHere={handleRewindHere}
-AD
                           sessionLinks={sessionLinkIndex}
                           onOpenSessionLink={handleOpenSessionLink}
                           onQuote={handleAddQuote}

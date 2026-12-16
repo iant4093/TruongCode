@@ -100,7 +100,6 @@ import {
 import { caretOnFirstLine, caretOnLastLine, type HistoryDirection } from '../lib/drafts';
 import { describeError } from '../lib/format';
 import { MAX_QUEUE_ITEMS, resolveComposerSubmitAction } from '../lib/followups';
-AD
 import { homeSessionTitle } from '../lib/home';
 import {
   isMentionableSessionId,

@@ -301,7 +301,6 @@ function TurnCardImpl({
   onSelectTool,
   onForkHere,
   onRewindHere,
-AD
   sessionLinks,
   onOpenSessionLink,
   onQuote,
@@ -313,7 +312,6 @@ AD
   onForkHere: (messageId: string) => void;
   /** T36: ask to rewind to the start of this turn (opens the confirm modal). */
   onRewindHere: (messageId: string) => void;
-AD
   /** T44: known session titles/workspaces for `@session:` chip labels. */
   sessionLinks: ReadonlyMap<string, SessionLinkTarget>;
   /** T44: open a session from a chip (stable; App switches cross-workspace). */
