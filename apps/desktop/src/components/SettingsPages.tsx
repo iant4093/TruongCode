@@ -7,7 +7,7 @@
 // Updates card and external links.
 import { useMemo, useState, type ReactNode } from 'react';
 import { providerBlurb } from '../lib/onboarding';
-import { Check, ExternalLink, Folder, KeyRound, Play, Plus, RefreshCw, Search, X } from 'lucide-react';
+import { Check, ExternalLink, Folder, KeyRound, Play, Plus, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
 import type {
   CustomAgentSetting,
   HomeOverview,
@@ -82,6 +82,27 @@ import {
   terminalShellFallbackNote,
   terminalShellOptionLabel,
 } from '../lib/terminalSettings';
+import {
+  TERMINAL_APPEARANCE_RESET,
+  TERMINAL_APPEARANCE_RESET_NOTE,
+  TERMINAL_CURSOR_BLINK_NOTE,
+  TERMINAL_CURSOR_STYLE_NOTE,
+  TERMINAL_CURSOR_STYLE_OPTIONS,
+  TERMINAL_FONT_FAMILY_NOTE,
+  TERMINAL_FONT_FAMILY_OPTIONS,
+  TERMINAL_LINE_HEIGHT_NOTE,
+  TERMINAL_LINE_HEIGHT_OPTIONS,
+  normalizeTerminalCursorBlink,
+  normalizeTerminalCursorStyle,
+  normalizeTerminalFontFamily,
+  normalizeTerminalLineHeight,
+  readTerminalSystemMono,
+  terminalAppearanceIsDefault,
+  terminalCursorStyleLabel,
+  terminalFontFamilyLabel,
+  terminalFontStack,
+  terminalLineHeightLabel,
+} from '../lib/terminalAppearance';
 import { useTerminalShells } from '../lib/useTerminalShells';
 import {
   filterSetupProviders,
@@ -172,10 +193,13 @@ function EndpointRetry({
 // ---------------------------------------------------------------------------
 
 /**
- * T96 — Preferences → Terminal: curated shell choice (loaded from the host,
- * unavailable options disabled, stale preferences fall back to Default for new
- * tabs) and a live 11–20 px terminal font-size control with preview + reset.
- * Both controls save immediately through the shared preferences handler.
+ * T96 + T109 — Preferences → Terminal: curated shell choice (loaded from the
+ * host, unavailable options disabled, stale preferences fall back to Default
+ * for new tabs), a live 11–20 px terminal font-size control, and the T109
+ * appearance group (curated installed-font stacks, line height, cursor style +
+ * blink) with a live `Aa 0123` preview and a Reset appearance button. Every
+ * control saves immediately through the shared preferences handler; the T109
+ * reset never touches the shell or font size.
  */
 function TerminalPreferencesCard({
   preferences,
@@ -187,6 +211,14 @@ function TerminalPreferencesCard({
   const { shells, loading, error, retry } = useTerminalShells();
   const shell = normalizeTerminalShell(preferences.terminalShell);
   const fontSize = clampTerminalFontSize(preferences.terminalFontSize);
+  const fontFamily = normalizeTerminalFontFamily(preferences.terminalFontFamily);
+  const lineHeight = normalizeTerminalLineHeight(preferences.terminalLineHeight);
+  const cursorStyle = normalizeTerminalCursorStyle(preferences.terminalCursorStyle);
+  const cursorBlink = normalizeTerminalCursorBlink(preferences.terminalCursorBlink);
+  // `system` follows the live app mono stack (`--font-mono`); curated families
+  // use their fixed installed-font stack. Never user-controlled CSS.
+  const fontStack = terminalFontStack(fontFamily, readTerminalSystemMono());
+  const appearanceIsDefault = terminalAppearanceIsDefault(preferences);
   const loaded = shells !== null;
   const known = loaded && shells.some((row) => row.id === shell);
   const options = loaded
@@ -209,6 +241,15 @@ function TerminalPreferencesCard({
     onChangePreferences({ terminalShell: normalizeTerminalShell(value) });
   const setFont = (value: number) =>
     onChangePreferences({ terminalFontSize: clampTerminalFontSize(value) });
+  const setFontFamily = (value: string) =>
+    onChangePreferences({ terminalFontFamily: normalizeTerminalFontFamily(value) });
+  const setLineHeight = (value: number) =>
+    onChangePreferences({ terminalLineHeight: normalizeTerminalLineHeight(value) });
+  const setCursorStyle = (value: string) =>
+    onChangePreferences({ terminalCursorStyle: normalizeTerminalCursorStyle(value) });
+  const setCursorBlink = (value: boolean) =>
+    onChangePreferences({ terminalCursorBlink: normalizeTerminalCursorBlink(value) });
+  const resetAppearance = () => onChangePreferences({ ...TERMINAL_APPEARANCE_RESET });
 
   return (
     <div
@@ -328,17 +369,108 @@ function TerminalPreferencesCard({
           </button>
         </div>
       </Row>
-      <div className="settings-terminal-preview-row">
+      <div
+        className="terminal-appearance-group"
+        role="group"
+        aria-label="Terminal appearance"
+        data-testid="terminal-appearance-group"
+      >
+        <div
+          className="terminal-appearance-heading"
+          data-testid="terminal-appearance-heading"
+        >
+          Appearance
+        </div>
+        <Row title="Font family" description={TERMINAL_FONT_FAMILY_NOTE}>
+          <select
+            className="settings-select terminal-appearance-select"
+            aria-label="Terminal font family"
+            data-testid="terminal-font-family-select"
+            value={fontFamily}
+            onChange={(event) => setFontFamily(event.target.value)}
+          >
+            {TERMINAL_FONT_FAMILY_OPTIONS.map(([id, label]) => (
+              <option key={id} value={id}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </Row>
+        <Row title="Line height" description={TERMINAL_LINE_HEIGHT_NOTE}>
+          <div
+            className="terminal-lineheight-control"
+            role="group"
+            aria-label="Terminal line height"
+          >
+            <select
+              className="settings-select terminal-lineheight-select"
+              aria-label="Terminal line height"
+              data-testid="terminal-line-height-select"
+              value={lineHeight.toFixed(1)}
+              onChange={(event) => setLineHeight(Number(event.target.value))}
+            >
+              {TERMINAL_LINE_HEIGHT_OPTIONS.map((option) => (
+                <option key={option} value={option.toFixed(1)}>
+                  {option.toFixed(1)}
+                </option>
+              ))}
+            </select>
+            <span
+              className="terminal-appearance-value"
+              data-testid="terminal-line-height-value"
+              aria-hidden="true"
+            >
+              {terminalLineHeightLabel(lineHeight)}
+            </span>
+          </div>
+        </Row>
+        <Row title="Cursor style" description={TERMINAL_CURSOR_STYLE_NOTE}>
+          <select
+            className="settings-select terminal-appearance-select terminal-cursor-select"
+            aria-label="Terminal cursor style"
+            data-testid="terminal-cursor-style-select"
+            value={cursorStyle}
+            onChange={(event) => setCursorStyle(event.target.value)}
+          >
+            {TERMINAL_CURSOR_STYLE_OPTIONS.map(([id, label]) => (
+              <option key={id} value={id}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </Row>
+        <Row title="Cursor blink" description={TERMINAL_CURSOR_BLINK_NOTE}>
+          <div data-testid="terminal-cursor-blink-control">
+            <ToggleSwitch
+              checked={cursorBlink}
+              onChange={setCursorBlink}
+              label="Cursor blink"
+            />
+          </div>
+        </Row>
+      </div>
+      <div className="settings-terminal-preview-row" data-testid="terminal-appearance-preview-row">
         <span
           className="terminal-font-preview"
           data-testid="terminal-font-preview"
           aria-hidden="true"
-          style={{ fontSize: `${fontSize}px` }}
+          data-font-family={fontFamily}
+          style={{
+            fontSize: `${fontSize}px`,
+            fontFamily: fontStack,
+            lineHeight: String(lineHeight),
+          }}
         >
-          Aa
+          Aa 0123
         </span>
-        <span className="muted settings-terminal-preview-copy">
-          Sample size · {terminalFontSizeLabel(fontSize)}
+        <span
+          className="muted settings-terminal-preview-copy"
+          data-testid="terminal-appearance-summary"
+        >
+          Sample size · {terminalFontSizeLabel(fontSize)} ·{' '}
+          {terminalFontFamilyLabel(fontFamily)} · line height{' '}
+          {terminalLineHeightLabel(lineHeight)} · {terminalCursorStyleLabel(cursorStyle)} cursor
+          {cursorBlink ? ' · blink on' : ' · blink off'}
         </span>
         <button
           type="button"
@@ -349,6 +481,22 @@ function TerminalPreferencesCard({
           onClick={() => setFont(TERMINAL_FONT_SIZE_DEFAULT)}
         >
           Reset
+        </button>
+      </div>
+      <div className="settings-terminal-appearance-foot" data-testid="terminal-appearance-foot">
+        <span className="muted settings-terminal-appearance-note">
+          {TERMINAL_APPEARANCE_RESET_NOTE}
+        </span>
+        <button
+          type="button"
+          className="button button-quiet terminal-appearance-reset"
+          aria-label="Reset terminal appearance"
+          data-testid="terminal-appearance-reset"
+          disabled={appearanceIsDefault}
+          onClick={resetAppearance}
+        >
+          <RotateCcw size={12} strokeWidth={2} aria-hidden="true" />
+          Reset appearance
         </button>
       </div>
     </div>

@@ -4,7 +4,8 @@
 // spellcheck, the default auto-accept fallback for chats, colour scheme
 // (Dark / Light / System), UI zoom (90–120%), reduce motion (System/On/Off),
 // UI & code font
-// stacks, terminal shell + font size (T96), desktop notification toggles
+// stacks, terminal shell + font size (T96), terminal font family / line
+// height / cursor style + blink (T109), desktop notification toggles
 // (Agent/Permissions/Questions/Errors), per-event sound choices (Agent/
 // Permissions/Questions/Errors → pack/default/soft/crisp/none, T99) + the
 // Interface toggle, the
@@ -47,8 +48,21 @@ import {
   normalizeTerminalShell,
   type TerminalShellId,
 } from './terminalSettings';
+import {
+  DEFAULT_TERMINAL_CURSOR_BLINK,
+  DEFAULT_TERMINAL_CURSOR_STYLE,
+  DEFAULT_TERMINAL_FONT_FAMILY,
+  TERMINAL_LINE_HEIGHT_DEFAULT,
+  normalizeTerminalCursorBlink,
+  normalizeTerminalCursorStyle,
+  normalizeTerminalFontFamily,
+  normalizeTerminalLineHeight,
+  type TerminalCursorStyle,
+  type TerminalFontFamilyId,
+} from './terminalAppearance';
 
 export type { TerminalShellId } from './terminalSettings';
+export type { TerminalCursorStyle, TerminalFontFamilyId } from './terminalAppearance';
 
 export type ColorSchemePref = 'dark' | 'light' | 'system';
 export type ReduceMotionPref = 'system' | 'on' | 'off';
@@ -107,6 +121,14 @@ export interface UiPreferences {
   terminalShell: TerminalShellId;
   /** T96: xterm font size in px (11–20; applied live to open terminals). */
   terminalFontSize: number;
+  /** T109: curated terminal font family id (`system` keeps the current mono stack). */
+  terminalFontFamily: TerminalFontFamilyId;
+  /** T109: xterm line-height multiplier (1.0–1.6, default 1.2 = previous value). */
+  terminalLineHeight: number;
+  /** T109: xterm cursor style (bar default = previous value; block/underline). */
+  terminalCursorStyle: TerminalCursorStyle;
+  /** T109: blink the xterm cursor (default true = previous value). */
+  terminalCursorBlink: boolean;
   /** Desktop notification toggles — only fire while the app is unfocused/hidden. */
   notifyAgent: boolean;
   notifyPermissions: boolean;
@@ -168,6 +190,10 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   codeFont: 'system',
   terminalShell: DEFAULT_TERMINAL_SHELL,
   terminalFontSize: TERMINAL_FONT_SIZE_DEFAULT,
+  terminalFontFamily: DEFAULT_TERMINAL_FONT_FAMILY,
+  terminalLineHeight: TERMINAL_LINE_HEIGHT_DEFAULT,
+  terminalCursorStyle: DEFAULT_TERMINAL_CURSOR_STYLE,
+  terminalCursorBlink: DEFAULT_TERMINAL_CURSOR_BLINK,
   notifyAgent: true,
   notifyPermissions: true,
   notifyQuestions: true,
@@ -397,6 +423,12 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     // T96: unknown shells fall back to Default ($SHELL); font sizes clamp to 11–20.
     terminalShell: normalizeTerminalShell(raw.terminalShell),
     terminalFontSize: normalizeTerminalFontSize(raw.terminalFontSize),
+    // T109: curated font ids, clamped/quantized 1.0–1.6 line height, validated
+    // cursor style and strict boolean blink; missing/corrupt → current defaults.
+    terminalFontFamily: normalizeTerminalFontFamily(raw.terminalFontFamily),
+    terminalLineHeight: normalizeTerminalLineHeight(raw.terminalLineHeight),
+    terminalCursorStyle: normalizeTerminalCursorStyle(raw.terminalCursorStyle),
+    terminalCursorBlink: normalizeTerminalCursorBlink(raw.terminalCursorBlink),
     notifyAgent: boolOr(raw.notifyAgent, DEFAULT_PREFERENCES.notifyAgent),
     notifyPermissions: boolOr(raw.notifyPermissions, DEFAULT_PREFERENCES.notifyPermissions),
     notifyQuestions: boolOr(raw.notifyQuestions, DEFAULT_PREFERENCES.notifyQuestions),

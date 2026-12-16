@@ -12025,6 +12025,10 @@ export function App() {
               toggleChords={terminalToggleChords}
               terminalShell={state.preferences.terminalShell}
               terminalFontSize={state.preferences.terminalFontSize}
+              terminalFontFamily={state.preferences.terminalFontFamily}
+              terminalLineHeight={state.preferences.terminalLineHeight}
+              terminalCursorStyle={state.preferences.terminalCursorStyle}
+              terminalCursorBlink={state.preferences.terminalCursorBlink}
               onQuote={handleAddQuote}
               onClosePanel={onCloseTerminalPanelStable}
             />
