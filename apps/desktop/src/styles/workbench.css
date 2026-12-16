@@ -12097,3 +12097,303 @@ html[data-resolved-scheme='light'] .composer-terminal.is-active {
   background: rgba(0, 0, 0, 0.07);
   color: #1f1e1b;
 }
+
+/* ==========================================================================
+   T32 — Workspace Files tree + Open-in / Reveal controls
+   ========================================================================== */
+
+.workspace-body {
+  --files-width: 248px;
+}
+
+/* Left drawer: a real layout column at ≥1260px (the workbench shell is pushed
+   right) and an overlay drawer on narrow 940×640-style windows so the
+   transcript/composer never get squeezed. */
+.files-slot {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: min(var(--files-width), 100%);
+  z-index: 9;
+  visibility: hidden;
+  opacity: 0;
+  transform: translateX(-12px);
+  transition:
+    opacity 160ms ease-out,
+    transform 190ms ease-out,
+    visibility 0s 190ms;
+  box-shadow: 8px 0 26px rgba(0, 0, 0, 0.45);
+}
+
+.with-files .files-slot {
+  visibility: visible;
+  opacity: 1;
+  transform: translateX(0);
+  transition-delay: 0s;
+}
+
+.files-drawer {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  border-right: 1px solid var(--border);
+  background: var(--surface-inspector);
+}
+
+@media (min-width: 1260px) {
+  .with-files .workbench-shell {
+    margin-left: var(--files-width);
+  }
+  .files-slot {
+    box-shadow: none;
+  }
+}
+
+.files-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 42px;
+  padding: 7px 8px 7px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.files-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+
+.files-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.files-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  flex: none;
+}
+
+.files-action {
+  width: 27px;
+  height: 27px;
+  min-height: 27px;
+}
+
+.files-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.files-tree {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 6px 0 12px;
+  outline: none;
+}
+
+.files-row {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: 27px;
+  margin: 1px 6px;
+  padding-right: 8px;
+  border-radius: 5px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.25;
+  cursor: default;
+  user-select: none;
+  outline: none;
+}
+
+.files-row:hover {
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text-primary);
+}
+
+.files-row.is-active {
+  background: rgba(255, 255, 255, 0.065);
+  color: var(--text-primary);
+}
+
+.files-row.is-open {
+  color: var(--text-primary);
+}
+
+.files-row.is-open .files-row-icon {
+  color: var(--text-primary);
+}
+
+.files-row:focus-visible {
+  outline: 1px solid var(--border-strong);
+  outline-offset: -1px;
+}
+
+.files-row-chevron {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  color: var(--text-muted);
+}
+
+.files-row-chevron svg {
+  transition: transform 110ms ease-out;
+}
+
+.files-row-chevron svg.is-open {
+  transform: rotate(90deg);
+}
+
+.files-row-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  color: var(--text-muted);
+}
+
+.files-row.is-dir .files-row-icon {
+  color: var(--text-secondary);
+}
+
+.files-row-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.files-notice {
+  flex: none;
+  margin: 6px 10px 2px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--warn-bg, rgba(230, 180, 80, 0.12));
+  color: var(--warn-text, #e6b450);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.files-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 26px 16px;
+  color: var(--text-muted);
+  text-align: center;
+  font-size: 12px;
+}
+
+.files-state-title {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.files-state-detail {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.files-state.is-error .files-state-detail {
+  color: var(--danger-text, #e3b1b1);
+}
+
+.files-retry {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  gap: 5px;
+}
+
+.files-empty svg {
+  color: var(--text-muted);
+}
+
+html[data-resolved-scheme='light'] .files-slot {
+  box-shadow: 8px 0 24px rgba(40, 35, 25, 0.16);
+}
+
+@media (min-width: 1260px) {
+  html[data-resolved-scheme='light'] .files-slot {
+    box-shadow: none;
+  }
+}
+
+html[data-resolved-scheme='light'] .files-row:hover {
+  background: rgba(0, 0, 0, 0.045);
+}
+
+html[data-resolved-scheme='light'] .files-row.is-active {
+  background: rgba(0, 0, 0, 0.065);
+}
+
+html[data-resolved-scheme='light'] .files-row.is-open {
+  background: rgba(0, 0, 0, 0.055);
+  color: #1f1e1b;
+}
+
+html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
+  color: #1f1e1b;
+}
+
+/* File viewer header: quiet Open in editor + overflow + Reveal controls. */
+.file-viewer-open-in {
+  height: 28px;
+  padding: 0 9px;
+  gap: 5px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.file-viewer-open-more,
+.file-viewer-reveal {
+  width: 28px;
+  height: 28px;
+}
+
+.file-viewer-actions {
+  gap: 3px;
+}
+
+@media (max-width: 760px) {
+  .file-viewer-open-in span {
+    display: none;
+  }
+  .file-viewer-open-in {
+    width: 28px;
+    padding: 0;
+    justify-content: center;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .files-slot,
+  .files-row-chevron svg {
+    transition: none !important;
+  }
+}

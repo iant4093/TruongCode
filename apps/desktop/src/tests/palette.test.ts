@@ -58,6 +58,7 @@ describe('paletteCommands', () => {
       'search-sessions',
       'find-in-session',
       'open-file',
+      'toggle-files',
       'previous-session',
       'next-session',
       'open-project',
@@ -76,7 +77,7 @@ describe('paletteCommands', () => {
       'cycle-variant',
       'focus-composer',
     ]);
-    expect(commands).toHaveLength(22);
+    expect(commands).toHaveLength(23);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -86,6 +87,9 @@ describe('paletteCommands', () => {
     expect(byId['find-in-session']?.shortcut).toBe('⌘F');
     expect(byId['open-file']?.label).toBe('Open file…');
     expect(byId['open-file']?.shortcut).toBe('⌘P');
+    expect(byId['toggle-files']?.label).toBe('Toggle file tree');
+    expect(byId['toggle-files']?.shortcut).toBe('⌘\\');
+    expect(byId['toggle-files']?.disabled).toBeFalsy();
     expect(byId['previous-session']?.shortcut).toBe('⌥↑');
     expect(byId['next-session']?.shortcut).toBe('⌥↓');
     expect(byId['open-project']?.shortcut).toBe('⌘O');
@@ -117,6 +121,7 @@ describe('paletteCommands', () => {
     expect(win.find((c) => c.id === 'cycle-variant')?.shortcut).toBe('Ctrl+Shift+D');
     expect(win.find((c) => c.id === 'find-in-session')?.shortcut).toBe('Ctrl+F');
     expect(win.find((c) => c.id === 'open-file')?.shortcut).toBe('Ctrl+P');
+    expect(win.find((c) => c.id === 'toggle-files')?.shortcut).toBe('Ctrl+\\');
   });
 
   it('disables session-only commands when there is no active session, but keeps them visible', () => {
@@ -146,6 +151,7 @@ describe('paletteCommands', () => {
       'cycle-variant',
       'focus-composer',
       'toggle-terminal',
+      'toggle-files',
     ]) {
       expect(byId[id]?.disabled, id).toBeFalsy();
     }
@@ -342,13 +348,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(22);
+    expect(all.commands).toHaveLength(23);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(24);
+    expect(all.entries).toHaveLength(25);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[22]?.kind).toBe('session');
+    expect(all.entries[23]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[22] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[23] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([
@@ -388,16 +394,18 @@ describe('paletteResults + keyboard navigation', () => {
   it('skips disabled commands while moving and wraps at both ends', () => {
     const all = paletteResults(commands, sessions, '');
     // Layout: 0 new, 1 home, 2 search-sessions, 3 find-in-session, 4 open-file,
-    // 5 previous (disabled), 6 next.
-    expect(isPaletteEntrySelectable(all.entries[5] as PaletteEntry)).toBe(false);
+    // 5 toggle-files, 6 previous (disabled), 7 next.
+    expect(isPaletteEntrySelectable(all.entries[6] as PaletteEntry)).toBe(false);
     expect(firstSelectableIndex(all.entries)).toBe(0);
     expect(movePaletteIndex(all.entries, 0, 1)).toBe(1);
     // From Search sessions (2) down lands Find in session (3).
     expect(movePaletteIndex(all.entries, 2, 1)).toBe(3);
-    // From Open file… (4) down skips Previous session (5), lands Next (6).
-    expect(movePaletteIndex(all.entries, 4, 1)).toBe(6);
-    // Up from Next session (6) skips Previous session (5), lands Open file… (4).
-    expect(movePaletteIndex(all.entries, 6, -1)).toBe(4);
+    // From Open file… (4) down lands Toggle file tree (5); from there down
+    // skips Previous session (6), lands Next (7).
+    expect(movePaletteIndex(all.entries, 4, 1)).toBe(5);
+    expect(movePaletteIndex(all.entries, 5, 1)).toBe(7);
+    // Up from Next session (7) skips Previous session (6), lands Toggle file tree (5).
+    expect(movePaletteIndex(all.entries, 7, -1)).toBe(5);
     // Wrapping: up from the first entry lands on the last session; down from
     // the last lands on the first entry.
     expect(movePaletteIndex(all.entries, 0, -1)).toBe(all.entries.length - 1);

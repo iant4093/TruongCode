@@ -9111,6 +9111,133 @@ async fn workspace_file_ipc_commands_search_and_read_are_registered_and_guarded(
 }
 
 // ===========================================================================
+// T32 — Open-in + workspace Files tree IPC wire
+// ===========================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_in_and_tree_ipc_commands_are_registered_and_guard_paths() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    std::fs::create_dir_all(fixture.workspace.join("src")).expect("create src dir");
+    fixture.write_workspace_file("src/App.tsx", "export function App() {}\n");
+    fixture.write_workspace_file("src/main.tsx", "import './App';\n");
+    fixture.write_workspace_file("README.md", "# Demo\n");
+    fixture.write_workspace_file(".gitignore", "ignored.txt\n");
+    fixture.write_workspace_file("ignored.txt", "ignored\n");
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // `list_workspace_tree` is registered, uses camelCase args and returns a
+    // bounded, sorted, `.gitignore`-aware `{files, limit, truncated}` listing.
+    let tree = invoke_ipc(&webview, "list_workspace_tree", json!({"limit": 50}))
+        .expect("list_workspace_tree IPC");
+    let files = tree["files"].as_array().expect("files array");
+    let paths: Vec<&str> = files
+        .iter()
+        .map(|row| row["path"].as_str().expect("path string"))
+        .collect();
+    assert_eq!(
+        paths,
+        vec!["README.md", "opencode.toml", "src/App.tsx", "src/main.tsx"]
+    );
+    let app_row = files
+        .iter()
+        .find(|row| row["path"] == "src/App.tsx")
+        .expect("App row");
+    assert_eq!(app_row["name"], "App.tsx");
+    assert_eq!(app_row["dir"], "src");
+    assert!(
+        !paths.iter().any(|path| path.contains("ignored")),
+        "{paths:?}"
+    );
+    assert_eq!(tree["limit"], 50);
+    assert_eq!(tree["truncated"], false);
+    // A small limit reports truncation honestly.
+    let capped = invoke_ipc(&webview, "list_workspace_tree", json!({"limit": 1}))
+        .expect("capped list_workspace_tree IPC");
+    assert_eq!(capped["files"].as_array().expect("files").len(), 1);
+    assert_eq!(capped["truncated"], true);
+    // Default limit is 2000.
+    let defaulted = invoke_ipc(&webview, "list_workspace_tree", json!({}))
+        .expect("default list_workspace_tree IPC");
+    assert_eq!(defaulted["limit"], 2000);
+
+    // `open_in_editors` reports the fixed allowlist without launching anything:
+    // the system default is always available and unknown ids never appear.
+    let editors = invoke_ipc(&webview, "open_in_editors", json!({})).expect("open_in_editors IPC");
+    let editors = editors.as_array().expect("editors array");
+    let ids: Vec<&str> = editors
+        .iter()
+        .map(|row| row["id"].as_str().expect("editor id"))
+        .collect();
+    assert_eq!(ids, vec!["system", "vscode", "cursor", "zed", "sublime"]);
+    let system = editors
+        .iter()
+        .find(|row| row["id"] == "system")
+        .expect("system editor");
+    assert_eq!(system["available"], true);
+    assert_eq!(system["label"], "System default");
+    assert!(editors
+        .iter()
+        .all(|row| row["available"].is_boolean() && row["label"].is_string()));
+
+    // Paths escaping the workspace are rejected over IPC before any spawn.
+    let error = invoke_ipc(
+        &webview,
+        "reveal_in_file_manager",
+        json!({"path": "../outside.txt"}),
+    )
+    .expect_err("traversal rejected over IPC");
+    assert!(
+        error.to_string().contains("outside the workspace"),
+        "unexpected IPC error: {error}"
+    );
+    let error = invoke_ipc(
+        &webview,
+        "reveal_in_file_manager",
+        json!({"path": "/etc/passwd"}),
+    )
+    .expect_err("absolute path rejected over IPC");
+    assert!(
+        error.to_string().contains("outside the workspace"),
+        "unexpected IPC error: {error}"
+    );
+    // A missing target is a clean error and never reaches a spawn.
+    let error = invoke_ipc(
+        &webview,
+        "open_in_editor",
+        json!({"path": "src/missing.ts", "editor": null}),
+    )
+    .expect_err("missing target rejected over IPC");
+    assert!(
+        error.to_string().contains("was not found"),
+        "unexpected IPC error: {error}"
+    );
+    // Arbitrary editor ids are rejected by the fixed allowlist; the value is
+    // not reflected back and no program is started.
+    let error = invoke_ipc(
+        &webview,
+        "open_in_editor",
+        json!({"path": "README.md", "editor": "rm -rf /"}),
+    )
+    .expect_err("unknown editor rejected over IPC");
+    let message = error.to_string();
+    assert!(message.contains("Unknown editor"), "unexpected: {message}");
+    assert!(!message.contains("rm -rf"), "editor id echoed: {message}");
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ===========================================================================
 // T24 — full-text session search (runtime + IPC wire)
 // ===========================================================================
 

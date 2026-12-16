@@ -1,0 +1,200 @@
+// T32 open-in helpers: pure editor selection, menu models, labels and status
+// copy shared by the file viewer, Quick Open and the project context menus.
+// No React/DOM/Tauri here so every decision is unit-testable.
+
+import type { OpenInEditor } from '../contract';
+import type { MenuItemSpec, MenuSectionSpec } from './contextMenu';
+
+/** The system default handler id; always available and always the fallback. */
+export const SYSTEM_EDITOR_ID = 'system';
+
+/** Editor ids this build can open a workspace file/folder in (matches `open_in.rs`). */
+export const OPEN_IN_EDITOR_IDS = ['system', 'vscode', 'cursor', 'zed', 'sublime'] as const;
+
+/**
+ * Shown until `open_in_editors` resolves (or when the host call fails): the
+ * system default is always available, so the Open in editor button still works
+ * through the backend's own default selection.
+ */
+export const FALLBACK_OPEN_IN_EDITORS: readonly OpenInEditor[] = [
+  { id: SYSTEM_EDITOR_ID, label: 'System default', available: true },
+];
+
+/** Editors offered in allowlist order (system first), unavailable ones last. */
+export function offeredEditors(editors: readonly OpenInEditor[]): OpenInEditor[] {
+  const available = editors.filter((editor) => editor.available);
+  return available.length > 0 ? available : [...FALLBACK_OPEN_IN_EDITORS];
+}
+
+/**
+ * Default editor for the primary "Open in editor" action: the first installed
+ * IDE in allowlist order (VS Code → Cursor → Zed → Sublime Text), falling back
+ * to the system default handler, then to any available entry.
+ */
+export function defaultOpenInEditor(editors: readonly OpenInEditor[]): string {
+  for (const id of ['vscode', 'cursor', 'zed', 'sublime'] as const) {
+    if (editors.some((editor) => editor.id === id && editor.available)) return id;
+  }
+  if (editors.some((editor) => editor.id === SYSTEM_EDITOR_ID && editor.available)) {
+    return SYSTEM_EDITOR_ID;
+  }
+  return editors.find((editor) => editor.available)?.id ?? SYSTEM_EDITOR_ID;
+}
+
+/** Human label for an editor id (`VS Code`, `System default`, …). */
+export function editorLabel(editors: readonly OpenInEditor[], id: string): string {
+  const found = editors.find((editor) => editor.id === id);
+  if (found) return found.label;
+  if (id === SYSTEM_EDITOR_ID) return 'System default';
+  return id;
+}
+
+/** Visible text for the viewer's primary button: "Open in VS Code" / "Open in editor". */
+export function openInButtonLabel(editors: readonly OpenInEditor[]): string {
+  const id = defaultOpenInEditor(editors);
+  return id === SYSTEM_EDITOR_ID ? 'Open in editor' : `Open in ${editorLabel(editors, id)}`;
+}
+
+/** Accessible name/tooltip for the primary button, always naming the action. */
+export function openInButtonTitle(editors: readonly OpenInEditor[]): string {
+  const id = defaultOpenInEditor(editors);
+  return id === SYSTEM_EDITOR_ID
+    ? 'Open in the system default editor'
+    : `Open in editor — ${editorLabel(editors, id)}`;
+}
+
+/** Text for the "Open in editor" row in the Quick Open context menu. */
+export function quickOpenEditorLabel(editors: readonly OpenInEditor[]): string {
+  return openInButtonLabel(editors);
+}
+
+export function editorMenuId(id: string): string {
+  return `editor:${id}`;
+}
+
+/** Map a menu item id back to an editor id, or null for non-editor items. */
+export function editorIdFromMenuId(itemId: string): string | null {
+  if (!itemId.startsWith('editor:')) return null;
+  const id = itemId.slice('editor:'.length);
+  return (OPEN_IN_EDITOR_IDS as readonly string[]).includes(id) ? id : null;
+}
+
+export type PlatformKind = 'mac' | 'windows' | 'other';
+
+/** Platform bucket from a user agent (macOS / Windows / everything else). */
+export function platformKind(userAgent?: string | null): PlatformKind {
+  const ua =
+    userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent || '' : '');
+  if (/Mac/i.test(ua)) return 'mac';
+  if (/Win/i.test(ua)) return 'windows';
+  return 'other';
+}
+
+/** Platform-specific wording for the reveal action. */
+export function revealLabel(kind: PlatformKind): string {
+  if (kind === 'mac') return 'Reveal in Finder';
+  if (kind === 'windows') return 'Show in File Explorer';
+  return 'Reveal in file manager';
+}
+
+/** Short error toast when the file manager could not be opened. */
+export function revealFailureToast(kind: PlatformKind): string {
+  if (kind === 'mac') return 'Could not reveal in Finder.';
+  if (kind === 'windows') return 'Could not show in File Explorer.';
+  return 'Could not reveal in the file manager.';
+}
+
+/** Short error toast when the editor could not be opened. */
+export function openInFailureToast(editorId: string): string {
+  if (editorId === SYSTEM_EDITOR_ID) return 'Could not open in the default editor.';
+  return 'Could not open in the selected editor.';
+}
+
+/** Toast for an invalid editor id returned by the host (defensive). */
+export const OPEN_IN_INVALID_EDITOR_TOAST = 'That editor is no longer available.';
+
+export interface OpenInMenuOptions {
+  editors: readonly OpenInEditor[];
+  defaultEditorId: string;
+  revealLabel: string;
+}
+
+/**
+ * Overflow menu for the viewer's Open in editor button: every available editor
+ * (system default included) plus the reveal action. Pure descriptors; the
+ * component attaches icons and handlers.
+ */
+export function openInMenuSections(options: OpenInMenuOptions): MenuSectionSpec[] {
+  const available = offeredEditors(options.editors);
+  const editorItems: MenuItemSpec[] = available.map((editor) => ({
+    id: editorMenuId(editor.id),
+    label:
+      editor.id === SYSTEM_EDITOR_ID ? 'Open in default app' : `Open in ${editor.label}`,
+    description:
+      editor.id === options.defaultEditorId
+        ? 'Default editor for Open in editor'
+        : `Open in ${editor.label}`,
+    enabled: true,
+  }));
+  return [
+    { id: 'editors', label: 'Open in', items: editorItems },
+    {
+      id: 'system',
+      items: [
+        {
+          id: 'reveal',
+          label: options.revealLabel,
+          description: 'Show in the system file manager',
+          enabled: true,
+        },
+      ],
+    },
+  ];
+}
+
+export interface QuickOpenMenuOptions {
+  editors: readonly OpenInEditor[];
+  revealLabel: string;
+}
+
+/**
+ * Quick Open row context menu: `Open` (viewer), `Open in editor` (the default
+ * editor) and the reveal action. No submenus, so the compact menu stays
+ * keyboard-friendly; the viewer overflow lists every installed editor.
+ */
+export function quickOpenMenuSections(options: QuickOpenMenuOptions): MenuSectionSpec[] {
+  const defaultId = defaultOpenInEditor(options.editors);
+  return [
+    {
+      id: 'open',
+      items: [
+        {
+          id: 'file-open',
+          label: 'Open',
+          description: 'Open in the read-only viewer',
+          enabled: true,
+        },
+        {
+          id: 'file-open-editor',
+          label: 'Open in editor',
+          description:
+            defaultId === SYSTEM_EDITOR_ID
+              ? 'Open in the system default editor'
+              : `Open in ${editorLabel(options.editors, defaultId)}`,
+          enabled: true,
+        },
+      ],
+    },
+    {
+      id: 'system',
+      items: [
+        {
+          id: 'file-reveal',
+          label: options.revealLabel,
+          description: 'Show in the system file manager',
+          enabled: true,
+        },
+      ],
+    },
+  ];
+}

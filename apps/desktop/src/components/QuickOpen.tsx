@@ -3,9 +3,19 @@
 // Debounced as-you-type search, empty-query workspace listing, keyboard
 // navigation (↑/↓/Enter/Esc), focus trap, mouse selection and clean errors.
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { FileText, Loader2, Search, X } from 'lucide-react';
+import type { MouseEvent as ReactMouseEvent } from 'react';
+import {
+  ExternalLink,
+  Eye,
+  FileText,
+  FolderOpen,
+  Loader2,
+  Search,
+  X,
+} from 'lucide-react';
 import {
   searchWorkspaceFiles,
+  type OpenInEditor,
   type WorkspaceFileMatch,
 } from '../contract';
 import {
@@ -14,6 +24,19 @@ import {
   quickOpenEmptyLabel,
   quickOpenOptionId,
 } from '../lib/files';
+import { quickOpenMenuSections } from '../lib/openIn';
+import {
+  getContextMenuRequest,
+  showContextMenu,
+  toContextSections,
+  type ContextMenuIcon,
+} from './ContextMenu';
+
+const QUICK_OPEN_MENU_ICONS: Record<string, ContextMenuIcon> = {
+  'file-open': Eye,
+  'file-open-editor': ExternalLink,
+  'file-reveal': FolderOpen,
+};
 
 function errorText(reason: unknown): string {
   if (typeof reason === 'string' && reason.trim().length > 0) return reason;
@@ -24,9 +47,19 @@ function errorText(reason: unknown): string {
 export function QuickOpen({
   onDismiss,
   onChoose,
+  editors,
+  revealLabel,
+  onOpenInEditor,
+  onReveal,
 }: {
   onDismiss: () => void;
   onChoose: (match: WorkspaceFileMatch) => void;
+  /** Installed editors for the row context menu's Open in editor action. */
+  editors: readonly OpenInEditor[];
+  /** Platform wording for the reveal action (`Reveal in Finder`, …). */
+  revealLabel: string;
+  onOpenInEditor: (path: string, editorId: string | null) => void;
+  onReveal: (path: string) => void;
 }) {
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<WorkspaceFileMatch[]>([]);
@@ -65,6 +98,10 @@ export function QuickOpen({
   // the shell shortcuts never fire behind Quick Open.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      // While a T32 row context menu is open it owns Escape/Tab/arrows and
+      // restores focus to the search field itself; never dismiss Quick Open
+      // out from under the menu.
+      if (getContextMenuRequest() !== null) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -131,6 +168,41 @@ export function QuickOpen({
 
   const activeDescendant =
     results.length > 0 && activeIndex >= 0 ? quickOpenOptionId(activeIndex) : undefined;
+
+  function openRowMenu(
+    event: ReactMouseEvent<HTMLDivElement>,
+    match: WorkspaceFileMatch,
+  ) {
+    event.preventDefault();
+    event.stopPropagation();
+    const at = { x: event.clientX, y: event.clientY };
+    const specs = quickOpenMenuSections({ editors, revealLabel });
+    showContextMenu({
+      x: at.x,
+      y: at.y,
+      label: `File actions for ${match.name}`,
+      menuId: 'quick-open-context-menu',
+      testId: 'context-menu-quick-open',
+      width: 236,
+      estimatedHeight: 170,
+      anchor: inputRef.current,
+      fallbackFocus: inputRef.current,
+      header: { title: match.name, meta: match.path },
+      sections: toContextSections(specs, QUICK_OPEN_MENU_ICONS, {
+        'file-open': {
+          onSelect: () => chooseRef.current(match),
+        },
+        'file-open-editor': {
+          restoreFocusOnSelect: true,
+          onSelect: () => onOpenInEditor(match.path, null),
+        },
+        'file-reveal': {
+          restoreFocusOnSelect: true,
+          onSelect: () => onReveal(match.path),
+        },
+      }),
+    });
+  }
 
   return (
     <div
@@ -248,6 +320,7 @@ export function QuickOpen({
                   className={`palette-row quick-open-row${active ? ' is-active' : ''}`}
                   onMouseMove={() => setActiveIndex(index)}
                   onClick={() => choose(match)}
+                  onContextMenu={(event) => openRowMenu(event, match)}
                 >
                   <span className="palette-row-icon quick-open-row-icon" aria-hidden="true">
                     <FileText size={15} strokeWidth={1.7} />

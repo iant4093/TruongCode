@@ -793,6 +793,10 @@ export function shortcutGroups(isMac: boolean): ShortcutGroup[] {
           description: 'Quick Open a workspace file in the read-only viewer',
         },
         {
+          keys: [chord('⌘\\', 'Ctrl+\\')],
+          description: 'Toggle the workspace Files tree',
+        },
+        {
           keys: [chord('⌘B', 'Ctrl+B')],
           description: 'Toggle Home ↔ workbench',
         },
@@ -810,7 +814,7 @@ export function shortcutGroups(isMac: boolean): ShortcutGroup[] {
         },
         {
           keys: ['Esc', 'Ctrl+G'],
-          description: 'Esc closes find, Quick Open, the file viewer, the palette or a menu first; Ctrl+G (outside find) or Esc stops a running turn',
+          description: 'Esc closes find, Quick Open, the file viewer, the Files tree, the palette or a menu first; Ctrl+G (outside find) or Esc stops a running turn',
         },
       ],
     },

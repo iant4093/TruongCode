@@ -20,11 +20,12 @@ use crate::dto::{
     ComposerMenu, HomeOverview, McpImportApplyResult, McpImportPreview, ModelDto, ProjectDto,
     SendPromptResult, SessionDetail, SessionDto, SettingsOverview, UndoResult, WorkspaceSnapshot,
 };
+use crate::open_in::OpenInEditor;
 use crate::session_search::SessionSearchHit;
 use crate::settings::McpServerInput;
 use crate::setup::CustomProviderInput;
 use crate::setup::SetupInfo;
-use crate::workspace_files::{WorkspaceFileContent, WorkspaceFileMatch};
+use crate::workspace_files::{WorkspaceFileContent, WorkspaceFileMatch, WorkspaceTreeListing};
 
 /// Runtime snapshot for initial load and for recovering from a startup error.
 #[tauri::command]
@@ -416,6 +417,48 @@ pub async fn read_workspace_file(
     path: String,
 ) -> Result<WorkspaceFileContent, String> {
     state.inner().read_workspace_file(&path).await
+}
+
+/// T32: workspace Files tree listing (bounded ≤2000, sorted, `.gitignore`-aware).
+#[tauri::command]
+pub async fn list_workspace_tree(
+    state: State<'_, Arc<AppRuntime>>,
+    limit: Option<usize>,
+) -> Result<WorkspaceTreeListing, String> {
+    state.inner().list_workspace_tree(limit).await
+}
+
+/// T32: installed editors for the Open in editor menu (`system` is always
+/// available; VS Code / Cursor / Zed / Sublime Text only when detected).
+#[tauri::command]
+pub fn open_in_editors() -> Vec<OpenInEditor> {
+    crate::open_in::list_open_in_editors()
+}
+
+/// T32: reveal a workspace-relative file/folder (or the workspace root when
+/// `path` is omitted) in Finder / File Explorer / the Linux file manager.
+/// Path-guarded, argv-only; blocks on a worker thread.
+#[tauri::command]
+pub async fn reveal_in_file_manager(
+    state: State<'_, Arc<AppRuntime>>,
+    path: Option<String>,
+) -> Result<(), String> {
+    state.inner().reveal_in_file_manager(path.as_deref()).await
+}
+
+/// T32: open a workspace-relative file/folder (or the workspace root) in an
+/// allowlisted installed editor, or the system default handler when `editor`
+/// is omitted. Path-guarded, argv-only; blocks on a worker thread.
+#[tauri::command]
+pub async fn open_in_editor(
+    state: State<'_, Arc<AppRuntime>>,
+    path: Option<String>,
+    editor: Option<String>,
+) -> Result<(), String> {
+    state
+        .inner()
+        .open_in_editor(path.as_deref(), editor.as_deref())
+        .await
 }
 
 /// T27: read the system clipboard as text for the right-click **Paste** action.

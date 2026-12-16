@@ -20,6 +20,7 @@ import {
   Copy,
   Folder,
   FolderOpen,
+  FolderTree,
   Info,
   ListX,
   Loader2,
@@ -47,11 +48,13 @@ import {
   getSettingsOverview,
   getSetupInfo,
   installNativeUpdate,
+  listOpenInEditors,
   listProjects,
   listenAgentEvents,
   listenUpdateProgress,
   loadSession,
   newSession,
+  openInEditor,
   openSessionAnywhere,
   openWorkspace,
   pickSessionExportPath,
@@ -59,6 +62,7 @@ import {
   pickWorkspaceDirectory,
   replyPermission,
   removePermissionRule,
+  revealInFileManager,
   sendPrompt,
   setModel,
   setMcpServerEnabled,
@@ -76,6 +80,7 @@ import {
   type HomeOverview,
   type HomeSession,
   type McpServerInput,
+  type OpenInEditor,
   type PermissionDecision,
   type PermissionRequest,
   type PermissionEffect,
@@ -111,6 +116,7 @@ import {
 import { Composer } from './components/Composer';
 import { DeleteSessionModal } from './components/DeleteSessionModal';
 import { FileViewer } from './components/FileViewer';
+import { FilesPanel } from './components/FilesPanel';
 import { FindBar } from './components/FindBar';
 import { HomeView } from './components/HomeView';
 import { Inspector } from './components/Inspector';
@@ -254,6 +260,14 @@ import { composerFallback, pointFromElement } from './lib/fieldEdit';
 import { subscribeToasts } from './lib/toastBus';
 import { isTauri } from './lib/tauri';
 import { isTerminalFocusTarget, isTerminalToggleShortcut } from './lib/terminal';
+import {
+  FALLBACK_OPEN_IN_EDITORS,
+  OPEN_IN_INVALID_EDITOR_TOAST,
+  openInFailureToast,
+  platformKind,
+  revealFailureToast,
+  revealLabel,
+} from './lib/openIn';
 import { providerLabel, shortcutHints, workspaceBasename, type AppView } from './lib/view';
 import {
   canCheckForUpdates,
@@ -411,6 +425,10 @@ interface AppState {
   findRects: FindOverlayRect[];
   /** T28 integrated terminal panel visibility (shells persist while hidden). */
   terminalOpen: boolean;
+  /** T32 workspace Files tree drawer visibility. */
+  filesOpen: boolean;
+  /** T32 installed open-in editors (`system` fallback until the host answers). */
+  openInEditors: OpenInEditor[];
   /** T17 Quick Open file picker (⌘P). */
   quickOpenOpen: boolean;
   /** T17 read-only workspace file viewer (opened from Quick Open). */
@@ -446,6 +464,7 @@ const PROJECT_MENU_ICONS: Record<string, ContextMenuIcon> = {
   'project-open': FolderOpen,
   'project-switch': ChevronsUpDown,
   'project-copy-path': Copy,
+  'project-reveal': FolderOpen,
 };
 
 /** Stable empty `@` file list while the composer menu is loading. */
@@ -461,7 +480,7 @@ const NO_SESSIONS: readonly HomeSession[] = [];
  * ⌘W close …). Native text/OS chords (⌘C/V, ⌘Q, ⌘←) are never intercepted.
  */
 const SUSPENDED_TERMINAL_KEYS = new Set([
-  'k', 'f', 'p', 'w', 'r', 't', 'n', 'o', 'b', ',', '.', '=', '+', '-', '_', '0', "'",
+  'k', 'f', 'p', 'w', 'r', 't', 'n', 'o', 'b', ',', '.', '=', '+', '-', '_', '0', "'", '\\',
   '1', '2', '3', '4', '5', '6', '7', '8', '9',
 ]);
 
@@ -469,6 +488,10 @@ const SUSPENDED_TERMINAL_KEYS = new Set([
 const SHORTCUTS = shortcutHints(
   typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent),
 );
+
+/** T32: platform wording for reveal/open-in actions (Reveal in Finder, …). */
+const PLATFORM = platformKind();
+const REVEAL_LABEL = revealLabel(PLATFORM);
 
 function initialNarrow(): boolean {
   return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -555,6 +578,8 @@ function initialAppState(): AppState {
     findTotal: 0,
     findRects: [],
     terminalOpen: false,
+    filesOpen: false,
+    openInEditors: [...FALLBACK_OPEN_IN_EDITORS],
     quickOpenOpen: false,
     fileViewerOpen: false,
     fileViewerPath: '',
@@ -681,6 +706,7 @@ export function App() {
   const quickOpenReturnFocusRef = useRef<HTMLElement | null>(null);
   const fileViewerReturnFocusRef = useRef<HTMLElement | null>(null);
   const fileViewerRequestRef = useRef(0);
+  const filesButtonRef = useRef<HTMLButtonElement | null>(null);
   const reducedMotionRef = useRef(false);
   const lastTurnCountRef = useRef(0);
   const lastSessionKeyRef = useRef<string | null>(null);
@@ -704,6 +730,22 @@ export function App() {
     handleUpdateProgress,
     handleKeydown,
   });
+
+  // T32: load installed editors once the runtime is ready. The system-default
+  // fallback keeps Open in editor working if the host call fails.
+  useEffect(() => {
+    if (state.phase !== 'ready') return;
+    let cancelled = false;
+    void listOpenInEditors()
+      .then((editors) => {
+        if (cancelled || editors.length === 0) return;
+        update((current) => ({ ...current, openInEditors: editors }));
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [state.phase, update]);
 
   // --- Toasts --------------------------------------------------------------
   function pushToast(kind: ToastKind, text: string) {
@@ -3482,7 +3524,12 @@ export function App() {
       !cur.resyncing &&
       !cur.workspaceBusy &&
       !isUpdateInFlight(cur.update.phase);
-    const specs = projectMenuSections({ path: project.path, isCurrent, canOpen });
+    const specs = projectMenuSections({
+      path: project.path,
+      isCurrent,
+      canOpen,
+      revealLabel: REVEAL_LABEL,
+    });
     const sections = toContextSections(specs, PROJECT_MENU_ICONS, {
       'project-open': {
         onSelect: () => {
@@ -3497,6 +3544,13 @@ export function App() {
             ok ? 'success' : 'error',
             ok ? 'Project path copied.' : 'Could not copy the project path.',
           );
+        },
+      },
+      'project-reveal': {
+        onSelect: () => {
+          // The host reveals the active workspace root only; never send an
+          // absolute project path (non-current rows have this item disabled).
+          void handleRevealInFiles(null);
         },
       },
     });
@@ -3529,7 +3583,7 @@ export function App() {
       cur.pendingSessionId === null &&
       !cur.resyncing &&
       !isUpdateInFlight(cur.update.phase);
-    const specs = projectSwitcherMenuSections({ path, canOpen });
+    const specs = projectSwitcherMenuSections({ path, canOpen, revealLabel: REVEAL_LABEL });
     const sections = toContextSections(specs, PROJECT_MENU_ICONS, {
       'project-switch': {
         onSelect: () => {
@@ -3544,6 +3598,12 @@ export function App() {
             ok ? 'success' : 'error',
             ok ? 'Project path copied.' : 'Could not copy the project path.',
           );
+        },
+      },
+      'project-reveal': {
+        restoreFocusOnSelect: true,
+        onSelect: () => {
+          void handleRevealInFiles(null);
         },
       },
     });
@@ -3888,6 +3948,9 @@ export function App() {
         return;
       case 'toggle-inspector':
         update((s) => ({ ...s, view: 'workbench', inspectorOpen: !s.inspectorOpen }));
+        return;
+      case 'toggle-files':
+        update((s) => ({ ...s, view: 'workbench', filesOpen: !s.filesOpen }));
         return;
       case 'toggle-terminal':
         toggleTerminalPanel();
@@ -4627,6 +4690,60 @@ export function App() {
     update((s) => ({ ...s, terminalOpen: !s.terminalOpen }));
   }
 
+  /** T32: close the Files drawer and return focus to its header toggle. */
+  function closeFilesPanel(restoreFocus = true) {
+    if (!ref.current.filesOpen) return;
+    update((s) => (s.filesOpen ? { ...s, filesOpen: false } : s));
+    if (restoreFocus) {
+      window.requestAnimationFrame(() => {
+        const button = filesButtonRef.current;
+        if (button && button.isConnected) button.focus();
+      });
+    }
+  }
+
+  /** T32: toggle the workspace Files tree (header button, ⌘\, palette). */
+  function toggleFilesPanel() {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    if (cur.view !== 'workbench') {
+      update((s) => ({ ...s, view: 'workbench', filesOpen: true }));
+      return;
+    }
+    if (cur.filesOpen) {
+      closeFilesPanel(true);
+      return;
+    }
+    update((s) => ({ ...s, filesOpen: true }));
+  }
+
+  /** T32: Open in editor with a short error toast; never throws. */
+  async function handleOpenInEditor(path: string | null, editorId: string | null) {
+    try {
+      await openInEditor(path, editorId);
+    } catch (reason: unknown) {
+      const message = describeError(reason);
+      if (message.includes('Unknown editor')) {
+        update((s) => ({
+          ...s,
+          openInEditors: [...FALLBACK_OPEN_IN_EDITORS],
+        }));
+        pushToast('error', OPEN_IN_INVALID_EDITOR_TOAST);
+      } else {
+        pushToast('error', `${openInFailureToast(editorId ?? '')} ${message}`.trim());
+      }
+    }
+  }
+
+  /** T32: reveal a workspace file/folder (or the root when path is null). */
+  async function handleRevealInFiles(path: string | null) {
+    try {
+      await revealInFileManager(path);
+    } catch (reason: unknown) {
+      pushToast('error', `${revealFailureToast(PLATFORM)} ${describeError(reason)}`.trim());
+    }
+  }
+
   // --- Global shortcuts (OpenCode keymap) ----------------------------------
   // OpenCode keymap: mod+k (and source-compat mod+') model picker · mod+shift+p
   // command palette · mod+shift+f Search sessions · mod+b Home toggle · mod+t /
@@ -4956,6 +5073,13 @@ export function App() {
         event.preventDefault();
         openQuickOpen();
       }
+      return;
+    }
+    // T32: ⌘\ / Ctrl+\ toggles the workspace Files tree (OpenCode's
+    // `fileTree.toggle`, hidden there; listed in Settings → Shortcuts here).
+    if (key === '\\' && !event.shiftKey) {
+      event.preventDefault();
+      toggleFilesPanel();
       return;
     }
 
@@ -5692,6 +5816,22 @@ export function App() {
         {workbenchActionsVisible && (
           <div className="session-header-actions-group" role="group" aria-label="Session actions">
             <button
+              ref={filesButtonRef}
+              type="button"
+              className={`icon-button topbar-action${state.filesOpen ? ' is-active' : ''}`}
+              aria-label={state.filesOpen ? 'Hide files' : 'Show files'}
+              aria-pressed={state.filesOpen}
+              title={
+                state.filesOpen
+                  ? 'Hide files'
+                  : `Show files (${SHORTCUTS.files})`
+              }
+              onClick={toggleFilesPanel}
+              data-files-toggle
+            >
+              <FolderTree size={15} aria-hidden="true" />
+            </button>
+            <button
               type="button"
               className="icon-button topbar-action"
               aria-label={state.undoing ? 'Undoing…' : 'Undo'}
@@ -5923,7 +6063,11 @@ export function App() {
   );
 
   const workbenchView = (
-    <div className={`workspace-body${state.inspectorOpen ? ' with-inspector' : ''}`}>
+    <div
+      className={`workspace-body${state.inspectorOpen ? ' with-inspector' : ''}${
+        state.filesOpen ? ' with-files' : ''
+      }`}
+    >
       <div className="content-viewport workbench-viewport">
         <div className={`workbench-shell${emptyThread ? ' is-empty' : ''}`}>
           {board.alerts.length > 0 && (
@@ -6041,6 +6185,27 @@ export function App() {
           )}
         </div>
       </div>
+
+      <FilesPanel
+        open={state.filesOpen}
+        workspacePath={board.workspacePath}
+        activePath={state.fileViewerOpen ? state.fileViewerPath : null}
+        editors={state.openInEditors}
+        revealLabel={REVEAL_LABEL}
+        onClose={() => closeFilesPanel(true)}
+        onOpenFile={(path) => {
+          const anchor =
+            document.activeElement instanceof HTMLElement ? document.activeElement : null;
+          fileViewerReturnFocusRef.current = anchor;
+          void loadFileViewer(path);
+        }}
+        onOpenInEditor={(path, editorId) => {
+          void handleOpenInEditor(path, editorId);
+        }}
+        onReveal={(path) => {
+          void handleRevealInFiles(path);
+        }}
+      />
 
       <Inspector
         open={state.inspectorOpen}
@@ -6207,8 +6372,16 @@ export function App() {
               file={state.fileViewerFile}
               loading={state.fileViewerLoading}
               error={state.fileViewerError}
+              editors={state.openInEditors}
+              revealLabel={REVEAL_LABEL}
               onClose={closeFileViewer}
               onRetry={retryFileViewer}
+              onOpenInEditor={(path, editorId) => {
+                void handleOpenInEditor(path, editorId);
+              }}
+              onReveal={(path) => {
+                void handleRevealInFiles(path);
+              }}
             />
           )}
         </main>
@@ -6275,6 +6448,14 @@ export function App() {
         <QuickOpen
           onDismiss={() => closeQuickOpen(true)}
           onChoose={handleQuickOpenChoose}
+          editors={state.openInEditors}
+          revealLabel={REVEAL_LABEL}
+          onOpenInEditor={(path, editorId) => {
+            void handleOpenInEditor(path, editorId);
+          }}
+          onReveal={(path) => {
+            void handleRevealInFiles(path);
+          }}
         />
       )}
 

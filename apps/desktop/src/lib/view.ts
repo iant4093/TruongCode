@@ -56,6 +56,8 @@ export interface ShortcutHints {
   quickOpen: string;
   /** mod+j — show/hide the integrated terminal panel (T28). */
   terminal: string;
+  /** mod+\ — show/hide the workspace Files tree (T32, OpenCode `fileTree.toggle`). */
+  files: string;
 }
 
 /**
@@ -84,6 +86,7 @@ export function shortcutHints(isMac: boolean): ShortcutHints {
       findPrevious: '⇧⌘G',
       quickOpen: '⌘P',
       terminal: '⌘J',
+      files: '⌘\\',
     };
   }
   return {
@@ -105,6 +108,7 @@ export function shortcutHints(isMac: boolean): ShortcutHints {
     findPrevious: 'Ctrl+Shift+G',
     quickOpen: 'Ctrl+P',
     terminal: 'Ctrl+J',
+    files: 'Ctrl+\\',
   };
 }
 

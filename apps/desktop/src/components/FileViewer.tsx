@@ -4,37 +4,78 @@
 // content with preserved whitespace and horizontal scroll. Binary, truncated
 // and error states are explicit. Esc closes; focus is trapped while open.
 import { useEffect, useRef, useState } from 'react';
-import { Check, Copy, FileText, Loader2, RefreshCw, X } from 'lucide-react';
-import type { WorkspaceFileContent } from '../contract';
+import {
+  Check,
+  ChevronDown,
+  Copy,
+  ExternalLink,
+  FileText,
+  FolderOpen,
+  Loader2,
+  RefreshCw,
+  X,
+} from 'lucide-react';
+import type { OpenInEditor, WorkspaceFileContent } from '../contract';
 import {
   formatFileSize,
   splitFileLines,
   viewerLanguageLabel,
 } from '../lib/files';
+import {
+  defaultOpenInEditor,
+  editorIdFromMenuId,
+  editorMenuId,
+  openInButtonLabel,
+  openInButtonTitle,
+  openInMenuSections,
+} from '../lib/openIn';
+import {
+  getContextMenuRequest,
+  showContextMenu,
+  toContextSections,
+  type ContextMenuIcon,
+} from './ContextMenu';
 
 export function FileViewer({
   path,
   file,
   loading,
   error,
+  editors,
+  revealLabel,
   onClose,
   onRetry,
+  onOpenInEditor,
+  onReveal,
 }: {
   /** Requested workspace-relative path (shown while loading / on error). */
   path: string;
   file: WorkspaceFileContent | null;
   loading: boolean;
   error: string | null;
+  /** Installed editors from `open_in_editors` (system default always present). */
+  editors: readonly OpenInEditor[];
+  /** Platform wording for the reveal action (`Reveal in Finder`, …). */
+  revealLabel: string;
   onClose: () => void;
   onRetry: () => void;
+  /** Open the loaded file in an editor (`null` = the host's default choice). */
+  onOpenInEditor: (path: string, editorId: string | null) => void;
+  /** Reveal the loaded file in Finder / File Explorer / the file manager. */
+  onReveal: (path: string) => void;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
+  const moreRef = useRef<HTMLButtonElement>(null);
   const [copied, setCopied] = useState(false);
   const closeRefCallback = useRef(onClose);
   closeRefCallback.current = onClose;
   const displayPath = file?.path ?? path;
   const displayName = file?.name ?? (path.split('/').pop() || path);
+  const targetReady = !loading && error === null && displayPath.trim().length > 0;
+  const defaultEditorId = defaultOpenInEditor(editors);
+  const primaryLabel = openInButtonLabel(editors);
+  const primaryTitle = openInButtonTitle(editors);
 
   useEffect(() => {
     closeRef.current?.focus();
@@ -42,6 +83,9 @@ export function FileViewer({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      // The T32 Open-in overflow uses the shared T27 context menu: while that
+      // menu is open it owns Escape/Tab/arrows and restores focus itself.
+      if (getContextMenuRequest() !== null) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -74,6 +118,48 @@ export function FileViewer({
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, []);
+
+  function openMoreOptions() {
+    const anchor = moreRef.current;
+    if (!anchor || !targetReady) return;
+    const rect = anchor.getBoundingClientRect();
+    const specs = openInMenuSections({ editors, defaultEditorId, revealLabel });
+    const icons: Record<string, ContextMenuIcon> = {
+      reveal: FolderOpen,
+    };
+    const handlers: Record<
+      string,
+      { onSelect: () => void; restoreFocusOnSelect?: boolean }
+    > = {
+      reveal: {
+        restoreFocusOnSelect: true,
+        onSelect: () => onReveal(displayPath),
+      },
+    };
+    for (const editor of editors) {
+      if (!editor.available) continue;
+      icons[editorMenuId(editor.id)] = ExternalLink;
+      handlers[editorMenuId(editor.id)] = {
+        restoreFocusOnSelect: true,
+        onSelect: () => {
+          const id = editorIdFromMenuId(editorMenuId(editor.id));
+          if (id !== null) onOpenInEditor(displayPath, id);
+        },
+      };
+    }
+    showContextMenu({
+      x: Math.round(rect.right - 220),
+      y: Math.round(rect.bottom + 4),
+      label: 'Open in options',
+      menuId: 'file-viewer-open-in-menu',
+      testId: 'context-menu-open-in',
+      width: 236,
+      estimatedHeight: 220,
+      anchor,
+      fallbackFocus: closeRef.current,
+      sections: toContextSections(specs, icons, handlers),
+    });
+  }
 
   async function copyPath() {
     try {
@@ -118,6 +204,42 @@ export function FileViewer({
             </div>
           </div>
           <div className="file-viewer-actions">
+            <button
+              type="button"
+              className="button button-quiet file-viewer-open-in"
+              onClick={() => onOpenInEditor(displayPath, defaultEditorId)}
+              disabled={!targetReady}
+              title={primaryTitle}
+              aria-label={primaryTitle}
+              data-open-in-editor
+            >
+              <ExternalLink size={13} aria-hidden="true" />
+              <span>{primaryLabel}</span>
+            </button>
+            <button
+              ref={moreRef}
+              type="button"
+              className="icon-button file-viewer-open-more"
+              onClick={openMoreOptions}
+              disabled={!targetReady}
+              aria-label="More open-in options"
+              aria-haspopup="menu"
+              title="More open-in options"
+              data-open-in-menu
+            >
+              <ChevronDown size={14} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="icon-button file-viewer-reveal"
+              onClick={() => onReveal(displayPath)}
+              disabled={!targetReady}
+              aria-label={revealLabel}
+              title={revealLabel}
+              data-reveal-file
+            >
+              <FolderOpen size={15} strokeWidth={1.7} aria-hidden="true" />
+            </button>
             <button
               type="button"
               className="button button-quiet file-viewer-copy"
