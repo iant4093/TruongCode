@@ -76,8 +76,8 @@ use crate::bridge::{
 use crate::dto::{
     project_name, reasoning_variants, ComposerCommand, ComposerMenu, ComposerSkill, HomeOverview,
     HomeSessionDto, McpImportApplyResult, McpImportPreview, MessageDto, ModelDto, ProjectDto,
-    SendPromptResult, SessionDetail, SessionDto, SessionExport, SettingsOverview, UndoResult,
-    WorkspaceSnapshot,
+    SendPromptResult, SessionDetail, SessionDto, SessionExport, SettingsOverview,
+    SteerPromptResult, UndoResult, WorkspaceSnapshot,
 };
 use crate::export_file::write_session_export_file;
 use crate::mcp_import::{
@@ -480,6 +480,45 @@ impl AppRuntime {
         state.turn_task = Some(handle);
         Ok(SendPromptResult {
             session_id: session.id,
+        })
+    }
+
+    /// T55: steer the running turn with a follow-up prompt injected at the
+    /// next step boundary.
+    ///
+    /// The prompt is accepted immediately (before the current step's tool
+    /// results are followed by the next provider call) and the returned
+    /// `message_id` is the id the persisted `Role::User` message will carry.
+    /// The runner emits `steer_injected` when it actually saves that message,
+    /// so the UI can place the optimistic bubble immediately, keep it in the
+    /// right transcript position, and de-duplicate by id after resync/reload.
+    ///
+    /// Only the active session's running turn is steerable; text-only in v1
+    /// (the desktop composer blocks staged images before calling this). The
+    /// error strings are the clean messages from
+    /// [`opencode_core::agent::SteerError`]: `No turn is running.` when idle or
+    /// when the turn just ended (the frontend then falls back to its follow-up
+    /// queue without losing text), `The turn is already stopping.` during Stop,
+    /// `No steps remain in this turn; queue this prompt as a follow-up instead.`
+    /// at the step budget, plus `Prompt cannot be empty.`,
+    /// `Prompt is too long to steer.` and
+    /// `Too many steers are already waiting for the next step (max 5).`.
+    pub async fn steer_prompt(&self, prompt: &str) -> Result<SteerPromptResult, String> {
+        let state = self.inner.lock().await;
+        if state.retired {
+            return Err("the TruongCode runtime has been shut down".to_owned());
+        }
+        if state.transitioning {
+            return Err("the workspace is being updated; try again in a moment".to_owned());
+        }
+        let runner = match &state.runner {
+            Some(runner) if state.busy => runner,
+            _ => return Err("No turn is running.".to_owned()),
+        };
+        let receipt = runner.steer(prompt).map_err(|error| error.to_string())?;
+        Ok(SteerPromptResult {
+            session_id: receipt.session_id,
+            message_id: receipt.message_id,
         })
     }
 

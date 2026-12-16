@@ -1086,6 +1086,14 @@ impl AppState {
                 };
                 self.push_notice(kind, text);
             }
+            // T55: a mid-turn steer injected at a step boundary. The CLI/TUI
+            // does not expose a steering control yet; if an embedder steers a
+            // running turn, show the steered prompt in transcript order like
+            // any other user input.
+            AgentEvent::SteerInjected { text, .. } => {
+                self.transcript
+                    .push(TranscriptEntry::User { text: text.clone() });
+            }
         }
     }
 
@@ -1599,6 +1607,7 @@ fn event_session(event: &AgentEvent) -> Option<Uuid> {
         | AgentEvent::DiagnosticsUpdated { session_id, .. }
         | AgentEvent::ContextCompacted { session_id, .. }
         | AgentEvent::TodoListUpdated { session_id, .. }
+        | AgentEvent::SteerInjected { session_id, .. }
         | AgentEvent::StepFinished { session_id, .. }
         | AgentEvent::TurnFinished { session_id, .. } => Some(*session_id),
         AgentEvent::PermissionRequested { request } => Some(request.session_id),

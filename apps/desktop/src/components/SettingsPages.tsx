@@ -24,6 +24,8 @@ import { openExternalUrl } from '../lib/tauri';
 import {
   CODE_FONT_OPTIONS,
   COLOR_SCHEME_NOTE,
+  FOLLOW_UP_BEHAVIOR_NOTE,
+  FOLLOW_UP_BEHAVIOR_OPTIONS,
   INTERFACE_LAYOUT_OPTIONS,
   COLOR_SCHEME_OPTIONS,
   REDUCE_MOTION_OPTIONS,
@@ -33,6 +35,7 @@ import {
   providerVisibilitySummary,
   reduceMotionDescription,
   type CodeFontId,
+  type FollowUpBehavior,
   type InterfaceLayout,
   type UiFontId,
   type UiPreferences,
@@ -201,6 +204,16 @@ export function PreferencesPanel({
       </div>
 
       <div className="card settings-pref-card" role="group" aria-label="Composer and permission preferences">
+        <Row title="Follow-up behavior" description={FOLLOW_UP_BEHAVIOR_NOTE}>
+          <SegmentedControl
+            label="Follow-up behavior"
+            value={preferences.followUpBehavior}
+            options={FOLLOW_UP_BEHAVIOR_OPTIONS}
+            onChange={(next) =>
+              onChangePreferences({ followUpBehavior: next as FollowUpBehavior })
+            }
+          />
+        </Row>
         <Row
           title="Show agent"
           description="Compact Build / Plan control in the composer."

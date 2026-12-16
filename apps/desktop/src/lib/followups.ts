@@ -51,7 +51,7 @@ const SCHEMA_VERSION = 1;
 export type QueueDirection = 'up' | 'down';
 export type EnqueueFailure = 'empty' | 'too-long' | 'full';
 export type QueueEditFailure = 'empty' | 'too-long' | 'missing';
-export type ComposerSubmitAction = 'newline' | 'queue' | 'send' | 'ignore';
+export type ComposerSubmitAction = 'newline' | 'queue' | 'send' | 'steer' | 'ignore';
 
 export interface EnqueueOptions {
   /** Deterministic id (tests / callers that already own an id). */
@@ -437,21 +437,59 @@ export interface ComposerSubmitInput {
   busy: boolean;
   locked: boolean;
   hasText: boolean;
+  /**
+   * T55 Follow-up behavior preference: `steer` (default) makes Enter while
+   * busy steer the running turn and Alt+Enter queue; `queue` swaps them. The
+   * preference never changes idle Enter (send) or Alt+Enter idle (queue).
+   */
+  followUpBehavior?: 'steer' | 'queue';
 }
 
 /**
- * Resolve what an Enter keypress in the composer means (T23):
+ * Resolve what an Enter keypress in the composer means (T23 + T55):
  *  * Shift+Enter (no Alt/Cmd/Ctrl) keeps its newline meaning.
- *  * While a turn is running — or with Alt+Enter, the queue-first chord — a
- *    non-empty draft is queued instead of dropped. Alt+Enter queues even when
- *    idle (the caller drains immediately when no turn is running).
- *  * While idle, plain Enter / Cmd+Ctrl+Enter sends directly as before.
+ *  * While a turn is running the Follow-up behavior preference decides what
+ *    Enter (and Cmd/Ctrl+Enter) does: **Steer** (default) steers the running
+ *    turn at the next step boundary; **Queue** parks the draft as a follow-up.
+ *    Alt+Enter always does the other one, so both bare Enter and Alt+Enter
+ *    work under either preference without changing the preference.
+ *  * While idle, plain Enter / Cmd+Ctrl+Enter sends directly as before and
+ *    Alt+Enter queues first (the caller drains immediately when no turn is
+ *    running, so Alt+Enter idle behaves like a send).
  *  * Locked composers and empty drafts are ignored (normal newline/no-op).
  */
 export function resolveComposerSubmitAction(input: ComposerSubmitInput): ComposerSubmitAction {
   if (input.key !== 'Enter') return 'ignore';
   if (input.shiftKey && !input.altKey && !input.metaOrCtrl) return 'newline';
   if (input.locked || !input.hasText) return 'ignore';
-  if (input.altKey || input.busy) return 'queue';
-  return 'send';
+  if (!input.busy) return input.altKey ? 'queue' : 'send';
+  const behavior = input.followUpBehavior ?? 'steer';
+  if (input.altKey) return behavior === 'steer' ? 'queue' : 'steer';
+  return behavior === 'steer' ? 'steer' : 'queue';
+}
+
+/** T55: what a rejected `steer_prompt` should make the composer do. */
+export type SteerFailureKind = 'defer' | 'reject';
+
+/**
+ * Classify a `steer_prompt` rejection (T55).
+ *
+ * `defer` means the steer could not be admitted because the turn just ended,
+ * is already stopping, has no step budget left or the pending-steer cap is
+ * full. The prompt is not lost: the caller falls back to the follow-up queue
+ * (or a direct send when the workspace is already idle). `reject` means the
+ * prompt itself was refused (empty, too long, malformed) so the draft stays
+ * exactly as typed and a short error is shown.
+ */
+export function classifySteerFailure(message: string): SteerFailureKind {
+  const normalized = message.toLowerCase();
+  if (
+    normalized.includes('no turn is running') ||
+    normalized.includes('already stopping') ||
+    normalized.includes('no steps remain') ||
+    normalized.includes('too many steers')
+  ) {
+    return 'defer';
+  }
+  return 'reject';
 }

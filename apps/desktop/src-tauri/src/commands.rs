@@ -21,8 +21,8 @@ use crate::attachments::{
 };
 use crate::dto::{
     ComposerMenu, HomeOverview, McpImportApplyResult, McpImportPreview, ModelDto, ProjectDto,
-    SendPromptResult, SessionDetail, SessionDto, SessionReview, SettingsOverview, UndoResult,
-    WorkspaceSnapshot,
+    SendPromptResult, SessionDetail, SessionDto, SessionReview, SettingsOverview,
+    SteerPromptResult, UndoResult, WorkspaceSnapshot,
 };
 use crate::open_in::OpenInEditor;
 use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionResolved};
@@ -72,6 +72,18 @@ pub async fn read_image_attachment(path: String) -> Result<ReadImageAttachment, 
 #[tauri::command]
 pub async fn cancel_turn(state: State<'_, Arc<AppRuntime>>) -> Result<bool, String> {
     state.inner().cancel_turn().await
+}
+
+/// T55: steer the running turn. The prompt is injected at the next step
+/// boundary and persisted as a normal user message carrying `message_id`;
+/// the runner emits `steer_injected` when it is saved. Refused cleanly when no
+/// turn is running (the frontend falls back to its follow-up queue).
+#[tauri::command]
+pub async fn steer_prompt(
+    state: State<'_, Arc<AppRuntime>>,
+    prompt: String,
+) -> Result<SteerPromptResult, String> {
+    state.inner().steer_prompt(&prompt).await
 }
 
 /// Answer a pending permission request with `allow`, `allow_always` or `deny`.

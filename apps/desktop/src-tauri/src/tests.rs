@@ -6283,6 +6283,22 @@ async fn tauri_ipc_commands_and_agent_event_channel_work_end_to_end() {
         .to_owned();
     assert_eq!(fixture.read_workspace_file("ipc.txt"), "before\n");
 
+    // T55: `steer_prompt` is registered over IPC and returns the snake_case
+    // `{session_id, message_id}` receipt while the turn is busy (the tool is
+    // waiting on its permission answer, so the steer waits for the boundary).
+    let steer_text = "After the tool finishes, reply with exactly IPC_STEER_OK";
+    let steered = invoke_ipc(&webview, "steer_prompt", json!({"prompt": steer_text}))
+        .expect("steer_prompt IPC ok");
+    assert_eq!(steered["session_id"], session_id.as_str());
+    let steer_message_id = steered["message_id"]
+        .as_str()
+        .expect("steer message_id string")
+        .to_owned();
+    assert!(
+        Uuid::parse_str(&steer_message_id).is_ok(),
+        "steer receipt carries a UUID message id: {steered}"
+    );
+
     // JS camelCase key `requestId` maps to Rust `request_id`.
     let replied = invoke_ipc(
         &webview,
@@ -6291,6 +6307,21 @@ async fn tauri_ipc_commands_and_agent_event_channel_work_end_to_end() {
     )
     .expect("reply_permission IPC ok");
     assert_eq!(replied, json!(true));
+
+    // The steer is announced at the step boundary with the receipt's id.
+    let injected = wait_for_captured_event(
+        &captured,
+        |event| {
+            event["type"] == "steer_injected"
+                && event["message_id"] == steer_message_id.as_str()
+                && event["text"] == steer_text
+                && event["session_id"] == session_id.as_str()
+        },
+        EVENT_TIMEOUT,
+    )
+    .await;
+    assert_eq!(injected["message_id"], steer_message_id.as_str());
+    assert_eq!(injected["text"], steer_text);
 
     let finished = wait_for_captured_event(
         &captured,
@@ -6321,6 +6352,7 @@ async fn tauri_ipc_commands_and_agent_event_channel_work_end_to_end() {
             "permission_requested",
             "permission_resolved",
             "tool_call_completed",
+            "steer_injected",
             "text_delta",
             "step_finished",
             "turn_finished",
@@ -6331,6 +6363,11 @@ async fn tauri_ipc_commands_and_agent_event_channel_work_end_to_end() {
             );
         }
     }
+
+    // T55: a steer after the turn ended is a clean rejection, not a crash.
+    let late = invoke_ipc(&webview, "steer_prompt", json!({"prompt": "late steer"}))
+        .expect_err("idle steer_prompt must reject");
+    assert_eq!(late.as_str(), Some("No turn is running."));
 
     // `list_sessions` returns DTOs with the documented fields only.
     let listed = invoke_ipc(&webview, "list_sessions", json!({})).expect("list_sessions IPC ok");
@@ -16715,6 +16752,573 @@ async fn question_ipc_commands_and_events_round_trip_through_the_mock_tauri_runt
     assert!(requests[1].contains(r#"\"Which framework should we use?\"=\"Svelte\""#));
     assert!(requests[3].contains("The user declined to answer your questions"));
     assert!(requests[3].contains("Continue with the next step?"));
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T55 — mid-turn steer (`steer_prompt`)
+// ---------------------------------------------------------------------------
+
+/// T55: a steer accepted while a tool is waiting on permission is injected at
+/// the next step boundary: persisted as a normal user message between the tool
+/// result and the continuation assistant message, visible in the next provider
+/// request, announced with `steer_injected`, and reported before the turn ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_prompt_is_injected_at_the_next_step_boundary_and_persisted_in_order() {
+    let steer = "After the tool finishes, reply with exactly STEER_OK";
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("note.txt", "after\n")),
+        ScriptedTurn::new(text_turn("STEER_OK")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    // Clean error before any turn exists.
+    let idle = runtime
+        .steer_prompt("nothing is running")
+        .await
+        .expect_err("idle steer is refused");
+    assert_eq!(idle, "No turn is running.");
+
+    let accepted = runtime
+        .send_prompt("please write note.txt")
+        .await
+        .expect("prompt accepted");
+    let session_id = accepted.session_id;
+
+    // The write tool asks for permission: the turn is busy and blocked inside
+    // the step, so the steer waits for the next step boundary.
+    let requested = wait_for_event(
+        &sink,
+        |event| matches!(event, AgentEvent::PermissionRequested { .. }),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("permission_requested forwarded");
+    let request_id = match requested {
+        AgentEvent::PermissionRequested { request } => request.id.to_string(),
+        other => panic!("unexpected event: {other:?}"),
+    };
+
+    let steered = runtime
+        .steer_prompt(steer)
+        .await
+        .expect("steer accepted while busy");
+    assert_eq!(steered.session_id, session_id);
+    assert_ne!(steered.message_id, Uuid::nil());
+
+    // Nothing is persisted or announced before the step boundary: the tool is
+    // still waiting on its permission answer.
+    let during = runtime.bootstrap().await.expect("bootstrap while busy");
+    assert!(
+        !during.messages.iter().any(|message| {
+            message
+                .parts
+                .iter()
+                .any(|part| matches!(part, MessagePart::Text { text } if text == steer))
+        }),
+        "steer is not persisted before the boundary"
+    );
+    assert!(
+        !sink
+            .events()
+            .iter()
+            .any(|event| matches!(event, AgentEvent::SteerInjected { .. })),
+        "steer_injected is emitted only when the message is saved"
+    );
+
+    let delivered = runtime
+        .reply_permission(&request_id, PermissionDecision::Allow)
+        .await
+        .expect("permission reply accepted");
+    assert!(delivered);
+
+    let finished = wait_for_turn_finished(&sink, session_id, EVENT_TIMEOUT).await;
+    match finished {
+        AgentEvent::TurnFinished { steps, reason, .. } => {
+            assert_eq!(steps, 2, "tool step + steered continuation step");
+            assert_eq!(reason, TurnStopReason::Completed);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(!snapshot.busy);
+
+    // Persisted order: prompt, tool call, tool result, steer, steered answer.
+    let roles: Vec<Role> = snapshot
+        .messages
+        .iter()
+        .map(|message| message.role)
+        .collect();
+    assert_eq!(
+        roles,
+        vec![
+            Role::User,
+            Role::Assistant,
+            Role::Tool,
+            Role::User,
+            Role::Assistant
+        ]
+    );
+    let persisted_steer = &snapshot.messages[3];
+    assert_eq!(persisted_steer.id, steered.message_id);
+    assert!(persisted_steer.created_at > 0);
+    assert!(
+        persisted_steer
+            .parts
+            .iter()
+            .any(|part| matches!(part, MessagePart::Text { text } if text == steer)),
+        "steer persisted as a normal user message"
+    );
+    let final_text: String = snapshot
+        .messages
+        .last()
+        .expect("final assistant message")
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            MessagePart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(final_text, "STEER_OK");
+
+    // The second provider request contains the steer after the tool result and
+    // still pairs the tool call with its result.
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 2, "one steered continuation provider call");
+    assert!(
+        !requests[0].contains(steer),
+        "the first step cannot contain a steer submitted later"
+    );
+    let body: Value = serde_json::from_str(&requests[1]).expect("request JSON");
+    let wire = body["messages"].as_array().expect("wire messages");
+    assert_eq!(
+        wire.len(),
+        3,
+        "user, assistant tool call, user tool result + steer"
+    );
+    assert_eq!(wire[0]["role"], "user");
+    assert_eq!(wire[1]["role"], "assistant");
+    assert_eq!(wire[2]["role"], "user");
+    let blocks = wire[2]["content"]
+        .as_array()
+        .expect("last user content blocks");
+    let tool_result_at = blocks
+        .iter()
+        .position(|block| block["type"] == "tool_result")
+        .expect("tool result block present");
+    let steer_at = blocks
+        .iter()
+        .position(|block| {
+            block["type"] == "text" && block["text"].as_str().is_some_and(|text| text == steer)
+        })
+        .expect("steer text block present");
+    assert!(
+        tool_result_at < steer_at,
+        "the steer follows the tool results on the wire"
+    );
+    let tool_call_id = wire[1]["content"]
+        .as_array()
+        .and_then(|content| {
+            content
+                .iter()
+                .find(|block| block["type"] == "tool_use")
+                .map(|block| block["id"].clone())
+        })
+        .expect("tool_use block in the assistant step");
+    assert_eq!(
+        blocks[tool_result_at]["tool_use_id"], tool_call_id,
+        "the tool call/result pairing stays valid with a steer between steps"
+    );
+
+    // Event order: tool completed -> steer injected -> steered text -> finished.
+    let events = sink.events();
+    let tool_completed_at = event_index(
+        &events,
+        |event| matches!(event, AgentEvent::ToolCallCompleted { name, .. } if name == "write"),
+    )
+    .expect("tool_call_completed recorded");
+    let injected_at = event_index(&events, |event| {
+        matches!(
+            event,
+            AgentEvent::SteerInjected { session_id: id, message_id, text }
+                if *id == session_id && *message_id == steered.message_id && text == steer
+        )
+    })
+    .expect("steer_injected recorded with the receipt id");
+    let finished_at = event_index(&events, |event| {
+        matches!(event, AgentEvent::TurnFinished { session_id: id, .. } if *id == session_id)
+    })
+    .expect("turn_finished recorded");
+    let final_delta_at = event_index(
+        &events,
+        |event| matches!(event, AgentEvent::TextDelta { delta, .. } if delta.contains("STEER")),
+    );
+    assert!(tool_completed_at < injected_at);
+    assert!(injected_at < finished_at);
+    if let Some(delta_at) = final_delta_at {
+        assert!(
+            injected_at < delta_at,
+            "steer is announced before the answer streams"
+        );
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::SteerInjected { .. }))
+            .count(),
+        1,
+        "a steer is injected exactly once"
+    );
+
+    // Reload keeps the same ordered transcript, with no duplicate user row.
+    let reloaded = runtime.bootstrap().await.expect("reload");
+    let user_texts: Vec<&str> = reloaded
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            MessagePart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(user_texts, vec!["please write note.txt", steer]);
+
+    // After the turn the channel is closed: a late steer is refused cleanly and
+    // nothing is persisted.
+    let late = runtime
+        .steer_prompt("too late")
+        .await
+        .expect_err("idle steer after completion is refused");
+    assert_eq!(late, "No turn is running.");
+    let after = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap after late steer");
+    assert_eq!(after.messages.len(), reloaded.messages.len());
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+/// T55: validation and pending cap are clean errors; a burst of steers is
+/// delivered FIFO in one continuation step and never extends `max_steps`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_prompt_validates_and_batches_multiple_steers_fifo() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::delayed(text_turn("draft answer"), Duration::from_millis(900)),
+        ScriptedTurn::new(text_turn("STEER_OK")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let accepted = runtime
+        .send_prompt("first prompt")
+        .await
+        .expect("first prompt accepted");
+    let session_id = accepted.session_id;
+    wait_for_requests(&provider, 1, EVENT_TIMEOUT).await;
+
+    // Validation while busy: whitespace-only and over-long prompts are refused
+    // by the prompt itself (not deferred), and nothing is queued or persisted.
+    let empty = runtime
+        .steer_prompt("   \n\t ")
+        .await
+        .expect_err("whitespace-only steer refused");
+    assert_eq!(empty, "Prompt cannot be empty.");
+    let too_long = format!("{}x", "x".repeat(50_000));
+    let long = runtime
+        .steer_prompt(&too_long)
+        .await
+        .expect_err("over-long steer refused");
+    assert_eq!(long, "Prompt is too long to steer.");
+
+    let texts = [
+        "alpha steer",
+        "bravo steer",
+        "charlie steer",
+        "delta steer",
+        "echo steer",
+    ];
+    let mut ids = Vec::new();
+    for text in texts {
+        let receipt = runtime
+            .steer_prompt(text)
+            .await
+            .unwrap_or_else(|error| panic!("steer `{text}` accepted: {error}"));
+        assert_eq!(receipt.session_id, session_id);
+        ids.push(receipt.message_id);
+    }
+    let full = runtime
+        .steer_prompt("foxtrot steer")
+        .await
+        .expect_err("pending cap reached");
+    assert!(
+        full.contains("Too many steers are already waiting"),
+        "clean cap error: {full}"
+    );
+    assert_eq!(
+        full,
+        "Too many steers are already waiting for the next step (max 5)."
+    );
+
+    let finished = wait_for_turn_finished(&sink, session_id, EVENT_TIMEOUT).await;
+    match finished {
+        AgentEvent::TurnFinished { steps, reason, .. } => {
+            assert_eq!(
+                steps, 2,
+                "five steers are batched into one continuation step"
+            );
+            assert_eq!(reason, TurnStopReason::Completed);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    // Persisted FIFO after the original prompt and the draft assistant step.
+    let user_texts: Vec<String> = snapshot
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            MessagePart::Text { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        user_texts,
+        vec![
+            "first prompt".to_owned(),
+            "alpha steer".to_owned(),
+            "bravo steer".to_owned(),
+            "charlie steer".to_owned(),
+            "delta steer".to_owned(),
+            "echo steer".to_owned(),
+        ]
+    );
+    let persisted_ids: Vec<Uuid> = snapshot
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .skip(1)
+        .map(|message| message.id)
+        .collect();
+    assert_eq!(
+        persisted_ids, ids,
+        "receipt ids are the persisted message ids"
+    );
+
+    let requests = non_title_requests(&provider);
+    assert_eq!(
+        requests.len(),
+        2,
+        "all steers share one continuation provider call"
+    );
+    let body = &requests[1];
+    let mut last = 0usize;
+    for text in texts {
+        let at = body
+            .find(text)
+            .unwrap_or_else(|| panic!("steer `{text}` visible in the next provider request"));
+        assert!(at >= last, "steers are visible to the model in FIFO order");
+        last = at;
+    }
+
+    let injected: Vec<(Uuid, String)> = sink
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::SteerInjected {
+                message_id, text, ..
+            } => Some((*message_id, text.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        injected,
+        ids.iter()
+            .copied()
+            .zip(texts.iter().map(|text| (*text).to_owned()))
+            .collect::<Vec<_>>()
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+/// T55: Stop/cancel clears pending un-injected steers (nothing persisted, no
+/// `steer_injected`), refuses new steers while stopping, and the next turn is
+/// unaffected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_on_a_cancelled_turn_clears_pending_steers_and_never_persists_them() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::delayed(text_turn("never delivered"), Duration::from_secs(2)),
+        ScriptedTurn::new(text_turn("after cancel")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let accepted = runtime
+        .send_prompt("cancel me")
+        .await
+        .expect("prompt accepted");
+    let session_id = accepted.session_id;
+    wait_for_requests(&provider, 1, EVENT_TIMEOUT).await;
+
+    let receipt = runtime
+        .steer_prompt("pending before stop")
+        .await
+        .expect("steer accepted while running");
+    assert_eq!(receipt.session_id, session_id);
+
+    let signalled = runtime.cancel_turn().await.expect("cancel signalled");
+    assert!(signalled);
+    // While the cancellation drains, a steer is refused with the stopping
+    // message (or the idle message once the turn task already exited); both
+    // make the frontend fall back to its follow-up queue.
+    let during_cancel = runtime
+        .steer_prompt("steer while stopping")
+        .await
+        .expect_err("a stopping turn cannot be steered");
+    assert!(
+        during_cancel == "The turn is already stopping." || during_cancel == "No turn is running.",
+        "clean stopping error: {during_cancel}"
+    );
+
+    let finished = wait_for_turn_finished(&sink, session_id, EVENT_TIMEOUT).await;
+    match finished {
+        AgentEvent::TurnFinished { reason, .. } => {
+            assert_eq!(reason, TurnStopReason::Cancelled);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(!idle.busy);
+
+    // Neither the accepted pending steer nor the refused one was persisted or
+    // announced.
+    assert!(
+        !idle.messages.iter().any(|message| {
+            message.parts.iter().any(|part| {
+                matches!(part, MessagePart::Text { text } if text.contains("steer") || text.contains("pending before stop"))
+            })
+        }),
+        "un-injected steers never reach persisted history"
+    );
+    assert!(
+        !sink
+            .events()
+            .iter()
+            .any(|event| matches!(event, AgentEvent::SteerInjected { .. })),
+        "no steer_injected for a steer dropped by Stop"
+    );
+    let late = runtime
+        .steer_prompt("after cancel")
+        .await
+        .expect_err("cancelled turn is over");
+    assert_eq!(late, "No turn is running.");
+
+    // The next turn rebuilds the runner with a fresh cancellation token; no
+    // pending steer leaks into it.
+    runtime
+        .send_prompt("try again")
+        .await
+        .expect("follow-up accepted");
+    let completed = wait_for_event(
+        &sink,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::TurnFinished {
+                    reason: TurnStopReason::Completed,
+                    ..
+                }
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("follow-up turn completed");
+    assert!(matches!(completed, AgentEvent::TurnFinished { .. }));
+    let after = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let user_texts: Vec<String> = after
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            MessagePart::Text { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        user_texts,
+        vec!["cancel me".to_owned(), "try again".to_owned()]
+    );
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 2);
+    assert!(
+        !requests[1].contains("pending before stop"),
+        "the cleared steer never reaches a later provider request"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+/// T55: a steer racing the end of a turn is refused cleanly, persists nothing
+/// and emits no `steer_injected`; the workspace stays usable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_prompt_after_the_turn_ended_is_clean_and_never_persisted() {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(text_turn("done"))]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let accepted = runtime.send_prompt("hello").await.expect("prompt accepted");
+    let finished = wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let before = snapshot.messages.len();
+
+    let late = runtime
+        .steer_prompt("late steer")
+        .await
+        .expect_err("a finished turn cannot be steered");
+    assert_eq!(late, "No turn is running.");
+
+    let after = runtime.bootstrap().await.expect("bootstrap");
+    assert_eq!(
+        after.messages.len(),
+        before,
+        "a refused steer persists nothing"
+    );
+    assert!(
+        !sink
+            .events()
+            .iter()
+            .any(|event| matches!(event, AgentEvent::SteerInjected { .. })),
+        "no steer_injected event for a refused steer"
+    );
+    let user_messages = after
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .count();
+    assert_eq!(user_messages, 1);
 
     runtime.shutdown().await;
     provider.shutdown().await;

@@ -480,6 +480,18 @@ pub struct SendPromptResult {
     pub session_id: Uuid,
 }
 
+/// Result of `steer_prompt` (T55): the prompt was accepted by the running turn
+/// and will be persisted at the next step boundary as a `Role::User` message
+/// carrying `message_id`. The frontend uses that id for its optimistic
+/// transcript entry and de-duplicates the later `steer_injected` event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteerPromptResult {
+    /// Session whose running turn accepted the steer.
+    pub session_id: Uuid,
+    /// Id the persisted steered user message will carry.
+    pub message_id: Uuid,
+}
+
 /// Result of `undo_snapshot`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UndoResult {

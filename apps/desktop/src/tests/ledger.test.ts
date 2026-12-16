@@ -393,6 +393,70 @@ describe('buildTurnsFromMessages', () => {
     expect(turn.tools[0].diff).toBe(previous[0].diff);
     expect(turn.tools[0].messageId).toBe(MESSAGE_ID);
   });
+
+  it('T55: rebuilds a steered user message as its own Steered turn after a tool step', () => {
+    const messages = [
+      userMessage('u1', 'Run the check'),
+      assistantMessage(MESSAGE_ID, [
+        toolCallPart('call_1', 'bash', { command: 'sleep 3' }),
+        stepMetaPart(),
+      ]),
+      toolMessage('t1', [toolResultPart('call_1', 'bash', 'done')]),
+      userMessage('u2', 'After the tool finishes, reply with exactly STEER_OK', 2_000),
+      assistantMessage(MESSAGE_ID_2, [textPart('STEER_OK'), stepMetaPart()]),
+    ];
+    const turns = buildTurnsFromMessages(messages);
+    expect(turns).toHaveLength(2);
+    expect(turns[0].request).toMatchObject({ id: 'u1', text: 'Run the check' });
+    expect(turns[0].request?.steered).toBeUndefined();
+    expect(turns[1].request).toMatchObject({
+      id: 'u2',
+      text: 'After the tool finishes, reply with exactly STEER_OK',
+      steered: true,
+    });
+    expect(turns[1].blocks.map((block) => block.kind)).toEqual(['text']);
+    expect(turnCopyText(turns[1])).toBe('STEER_OK');
+    // The steer is its own request card, not merged into the tool step.
+    expect(turns[0].blocks).toEqual([]);
+    expect(turns[0].tools).toHaveLength(1);
+  });
+
+  it('T55: keeps a normal next-turn user message after a final answer unsteeered', () => {
+    const messages = [
+      userMessage('u1', 'first'),
+      assistantMessage(MESSAGE_ID, [textPart('first answer'), stepMetaPart()]),
+      userMessage('u2', 'second'),
+      assistantMessage(MESSAGE_ID_2, [textPart('second answer'), stepMetaPart()]),
+    ];
+    const turns = buildTurnsFromMessages(messages);
+    expect(turns).toHaveLength(2);
+    expect(turns[0].request?.steered).toBeUndefined();
+    expect(turns[1].request?.steered).toBeUndefined();
+  });
+
+  it('T55: a compaction row between tool results and the steer does not break steer detection', () => {
+    const messages = [
+      userMessage('u1', 'Run the check'),
+      assistantMessage(MESSAGE_ID, [
+        toolCallPart('call_1', 'bash', { command: 'sleep 3' }),
+        stepMetaPart(),
+      ]),
+      toolMessage('t1', [toolResultPart('call_1', 'bash', 'done')]),
+      {
+        id: 'c1',
+        session_id: SESSION_ID,
+        role: 'user' as const,
+        parts: [compactionPart('summary', MESSAGE_ID)],
+        created_at: 1_500,
+      },
+      userMessage('u2', 'steer after compaction', 2_000),
+      assistantMessage(MESSAGE_ID_2, [textPart('after tools')]),
+    ];
+    const turns = buildTurnsFromMessages(messages);
+    expect(turns).toHaveLength(2);
+    expect(turns[0].blocks.map((block) => block.kind)).toEqual(['compaction']);
+    expect(turns[1].request).toMatchObject({ id: 'u2', steered: true });
+  });
 });
 
 describe('telemetry and notice helpers', () => {

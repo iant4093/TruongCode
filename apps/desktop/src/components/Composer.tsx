@@ -1,8 +1,10 @@
 // Composer docked at the bottom of the workbench column: auto-growing textarea,
-// Send / Queue / Stop buttons, keyboard conventions (Enter sends, Shift+Enter
-// newline, Cmd/Ctrl+Enter sends, Alt+Enter queues first; while a turn is
-// running Enter/Alt+Enter queue the prompt for auto-send after the turn —
-// T23), opencode-style `/` command and `@` workspace-file
+// Send / Queue / Steer / Stop buttons, keyboard conventions (Enter sends,
+// Shift+Enter newline, Cmd/Ctrl+Enter sends, Alt+Enter queues first; while a
+// turn is running the Follow-up behavior preference decides Enter — T55:
+// Steer (default) injects the prompt into the running turn at the next step
+// boundary; Queue (T23) parks it for auto-send after the turn; Alt+Enter always
+// does the other one), opencode-style `/` command and `@` workspace-file
 // popups, focus handling driven by `focusSignal`, and the composer-centric
 // toolbar: the optional Build/Plan agent dropdown, the model trigger (opens
 // the App-owned searchable model picker dialog) and the reasoning-variant
@@ -13,8 +15,8 @@
 // movement is never hijacked. Keyboard hints live in the textarea tooltip/aria
 // instead of persistent footer chatter; the footer's right side appears only
 // while a turn is busy or the view is syncing. While busy it also carries a
-// short `Enter queues · Shift+Enter newline` hint and a quiet Queue button next
-// to Stop, so queueing is discoverable without confusing it with Send.
+// short `Enter steers · Alt+Enter queues` (or the Queue-preference equivalent)
+// hint and a quiet Steer/Queue button next to Stop.
 import {
   memo,
   useCallback,
@@ -37,6 +39,7 @@ import {
   Check,
   ChevronDown,
   ChevronsUpDown,
+  CornerDownRight,
   FileText,
   Folder,
   GitBranch,
@@ -82,6 +85,7 @@ import {
 import {
   COMPOSER_PLACEHOLDER,
   COMPOSER_QUEUE_PLACEHOLDER,
+  COMPOSER_STEER_PLACEHOLDER,
   MAX_COMPOSER_ITEMS,
   MAX_SESSION_ITEMS,
   MAX_SKILL_ITEMS,
@@ -109,12 +113,14 @@ import {
 import {
   COMPOSER_QUOTE_PLACEHOLDER,
   COMPOSER_QUOTE_QUEUE_PLACEHOLDER,
+  COMPOSER_QUOTE_STEER_PLACEHOLDER,
   MAX_QUOTES,
   QUOTE_COPY,
   hasSendablePrompt,
   quoteSourceLabel,
   type MessageQuote,
 } from '../lib/messageQuotes';
+import type { FollowUpBehavior } from '../lib/preferences';
 import { isTauri } from '../lib/tauri';
 import { modelDisplayLabel, workspaceBasename, type ShortcutAria } from '../lib/view';
 import { Dropdown } from './Dropdown';
@@ -184,6 +190,8 @@ function ComposerImpl({
   ariaShortcuts,
   onSend,
   onQueue,
+  onSteer,
+  followUpBehavior = 'steer',
   queuedCount,
   onCancel,
   showProjectRow = false,
@@ -278,6 +286,16 @@ function ComposerImpl({
   onSend: () => void;
   /** Queue the current draft as a follow-up (busy Enter / Alt+Enter / Queue). */
   onQueue: () => void;
+  /**
+   * T55: steer the running turn with the current draft (busy Enter under the
+   * default Steer preference, or Alt+Enter under the Queue preference).
+   */
+  onSteer: () => void;
+  /**
+   * T55: Follow-up behavior preference — what Enter does while a turn runs
+   * (`steer`, the default, or `queue`). Alt+Enter always does the other one.
+   */
+  followUpBehavior?: FollowUpBehavior;
   /** Number of prompts already queued for the active session (T23). */
   queuedCount: number;
   onCancel: () => void;
@@ -344,12 +362,18 @@ function ComposerImpl({
   const hasText = hasSendablePrompt(value, images.length);
   const hasQuotes = quotes.length > 0;
   const quoteWaitingForPrompt = hasQuotes && value.trim().length === 0;
+  // T55: the busy Enter behavior follows the Follow-up behavior preference.
+  const steerBehavior = followUpBehavior !== 'queue';
   const placeholder = busy
     ? images.length > 0
-      ? IMAGE_ERRORS.busy.replace(/\.$/, '…')
+      ? (steerBehavior ? IMAGE_ERRORS.steer : IMAGE_ERRORS.busy).replace(/\.$/, '…')
       : quoteWaitingForPrompt
-        ? COMPOSER_QUOTE_QUEUE_PLACEHOLDER
-        : COMPOSER_QUEUE_PLACEHOLDER
+        ? steerBehavior
+          ? COMPOSER_QUOTE_STEER_PLACEHOLDER
+          : COMPOSER_QUOTE_QUEUE_PLACEHOLDER
+        : steerBehavior
+          ? COMPOSER_STEER_PLACEHOLDER
+          : COMPOSER_QUEUE_PLACEHOLDER
     : quoteWaitingForPrompt
       ? COMPOSER_QUOTE_PLACEHOLDER
       : COMPOSER_PLACEHOLDER;
@@ -959,12 +983,14 @@ function ComposerImpl({
 
     if (event.key !== 'Enter') return;
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-    // T23 queue semantics (pure + tested in lib/followups):
+    // T23 + T55 submit semantics (pure + tested in lib/followups):
     //  * Shift+Enter keeps its newline meaning (even while busy).
-    //  * While busy, Enter / Cmd/Ctrl+Enter / Alt+Enter queue the draft; the
-    //    send guard never drops it. Alt+Enter is the queue-first chord even
-    //    when idle (App enqueues and drains it immediately while idle).
-    //  * While idle, plain Enter / Cmd/Ctrl+Enter still sends directly.
+    //  * While busy, Enter / Cmd/Ctrl+Enter follow the Follow-up behavior
+    //    preference: Steer (default) injects the draft into the running turn at
+    //    the next step boundary; Queue parks it as a follow-up. Alt+Enter always
+    //    does the other one, so both chords work under either preference.
+    //  * Alt+Enter while idle queues first (App drains immediately); plain Enter
+    //    / Cmd/Ctrl+Enter while idle still sends directly.
     const action = resolveComposerSubmitAction({
       key: event.key,
       shiftKey: event.shiftKey,
@@ -973,8 +999,21 @@ function ComposerImpl({
       busy,
       locked,
       hasText,
+      followUpBehavior,
     });
     if (action === 'newline' || action === 'ignore') return;
+    if (action === 'steer') {
+      event.preventDefault();
+      // T55: steering is text-only in v1. Staged images are never silently
+      // dropped: block the steer with a short toast; the images and the draft
+      // stay in the composer until the turn finishes (Enter then sends them).
+      if (images.length > 0) {
+        onAttachError(IMAGE_ERRORS.steer);
+        return;
+      }
+      onSteer();
+      return;
+    }
     if (action === 'queue') {
       event.preventDefault();
       // T23's queue is text-only. With images staged we never silently drop
@@ -1297,7 +1336,9 @@ function ComposerImpl({
           aria-keyshortcuts="Enter Meta+Enter Control+Enter Alt+Enter"
           title={
             busy
-              ? 'Enter queues · Shift+Enter newline'
+              ? steerBehavior
+                ? 'Enter steers · Alt+Enter queues · Shift+Enter newline'
+                : 'Enter queues · Alt+Enter steers · Shift+Enter newline'
               : 'Enter sends · Shift+Enter newline'
           }
           spellCheck={spellcheck}
@@ -1459,23 +1500,41 @@ function ComposerImpl({
           <div className="composer-actions">
             {busy ? (
               <>
-                <button
-                  type="button"
-                  className="button composer-queue"
-                  onClick={onQueue}
-                  disabled={locked || !hasText || queueFull}
-                  aria-label={queueFull ? 'Queue full' : 'Queue follow-up'}
-                  title={
-                    queueFull
-                      ? `Queue is full (${MAX_QUEUE_ITEMS})`
-                      : images.length > 0
-                        ? IMAGE_ERRORS.busy
-                      : 'Queue follow-up · Enter'
-                  }
-                >
-                  <ListPlus size={14} strokeWidth={1.8} aria-hidden="true" />
-                  <span>Queue</span>
-                </button>
+                {steerBehavior ? (
+                  <button
+                    type="button"
+                    className="button composer-queue composer-steer"
+                    onClick={onSteer}
+                    disabled={locked || !hasText}
+                    aria-label="Steer the running turn"
+                    title={
+                      images.length > 0
+                        ? IMAGE_ERRORS.steer
+                        : 'Steer the running turn · Enter · Alt+Enter queues'
+                    }
+                  >
+                    <CornerDownRight size={14} strokeWidth={1.8} aria-hidden="true" />
+                    <span>Steer</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="button composer-queue"
+                    onClick={onQueue}
+                    disabled={locked || !hasText || queueFull}
+                    aria-label={queueFull ? 'Queue full' : 'Queue follow-up'}
+                    title={
+                      queueFull
+                        ? `Queue is full (${MAX_QUEUE_ITEMS})`
+                        : images.length > 0
+                          ? IMAGE_ERRORS.busy
+                          : 'Queue follow-up · Enter · Alt+Enter steers'
+                    }
+                  >
+                    <ListPlus size={14} strokeWidth={1.8} aria-hidden="true" />
+                    <span>Queue</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="button button-danger-quiet composer-stop"
@@ -1556,7 +1615,9 @@ function ComposerImpl({
             </div>
           )}
           {busy && !locked && (
-            <span className="composer-hint">Enter queues · Shift+Enter newline</span>
+            <span className="composer-hint">
+              {steerBehavior ? 'Enter steers · Alt+Enter queues' : 'Enter queues · Alt+Enter steers'}
+            </span>
           )}
           {(busy || locked) && (
             <span className="composer-status" role="status" aria-live="polite">

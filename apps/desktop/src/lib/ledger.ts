@@ -120,6 +120,14 @@ export interface TurnRequest {
   text: string;
   createdAt: number | null;
   /**
+   * T55: this user message steered a turn already in progress rather than
+   * starting a new turn. Set optimistically when `steer_prompt` accepts the
+   * prompt and re-derived on reload for a user message that follows a tool
+   * result or a tool-calling assistant step (the only positions a steer is
+   * injected in). Drives the subtle "Steered" marker in the transcript.
+   */
+  steered?: boolean;
+  /**
    * User image parts attached to this request (T34), in message order.
    * Omitted for text-only turns so existing request shapes stay unchanged.
    * Optimistic turns carry the staged images and the resynced turn carries
@@ -142,6 +150,12 @@ export interface TurnView {
   finishedAt: number | null;
   /** Next value to hand out for `block.seq` / `tool.seq`. */
   sequence: number;
+  /**
+   * T55: an optimistic steer accepted by `steer_prompt` that has not yet been
+   * confirmed by `steer_injected`. Pending steers are dropped/re-queued if the
+   * turn ends before injection. Absent on persisted turns.
+   */
+  steerPending?: boolean;
 }
 
 /** Ordered feed inside a turn: individual blocks or a grouped tool strip. */
@@ -488,6 +502,11 @@ export function buildTurnsFromMessages(
 
   const turns: TurnView[] = [];
   let current: TurnView | null = null;
+  // T55: the last message that can precede a mid-turn steer. A steered user
+  // message is injected at a step boundary, so it follows either the tool
+  // results of the prior step or an assistant step that requested tools.
+  // Compaction/StepMeta-only user rows and system rows do not break the chain.
+  let lastMeaningful: MessageDto | null = null;
   const startTurn = (
     id: string,
     request: TurnRequest | null,
@@ -503,6 +522,9 @@ export function buildTurnsFromMessages(
   for (const message of messages) {
     if (message.role === 'system') {
       continue;
+    }
+    if (message.role === 'assistant') {
+      lastMeaningful = message;
     }
     if (message.role === 'user') {
       const texts = message.parts.filter(
@@ -526,10 +548,12 @@ export function buildTurnsFromMessages(
           part.media_type.length > 0,
       );
       if (texts.length > 0 || images.length > 0) {
+        const steered = lastMeaningful !== null && isMidTurnSteerPredecessor(lastMeaningful);
         const request: TurnRequest = {
           id: message.id,
           text: texts.map((part) => part.text).join('\n\n'),
           createdAt: message.created_at,
+          ...(steered ? { steered: true } : {}),
           ...(images.length > 0
             ? {
                 images: images.map((image) => ({
@@ -547,6 +571,7 @@ export function buildTurnsFromMessages(
         for (const meta of stepMetas) {
           addStepMetaDraft(turn, meta);
         }
+        lastMeaningful = message;
       } else if (compactions.length > 0 || stepMetas.length > 0) {
         const turn = current ?? startTurn(`turn-${message.id}`, null, message.created_at);
         for (const compaction of compactions) {
@@ -598,6 +623,7 @@ export function buildTurnsFromMessages(
     }
     // Role::Tool — results and (rarely) step metadata for the current turn.
     if (message.parts.length > 0) {
+      lastMeaningful = message;
       const turn = current ?? startTurn(`turn-${message.id}`, null, message.created_at);
       for (const part of message.parts) {
         switch (part.type) {
@@ -620,6 +646,19 @@ export function buildTurnsFromMessages(
   }
 
   return turns;
+}
+
+/**
+ * T55: whether `message` is a position a mid-turn steer can be injected
+ * after. A steered user row follows the previous step's tool result(s) or an
+ * assistant message that requested tools; anything else is a new user turn.
+ */
+function isMidTurnSteerPredecessor(message: MessageDto): boolean {
+  if (message.role === 'tool') return true;
+  if (message.role === 'assistant') {
+    return message.parts.some((part) => part.type === 'tool_call');
+  }
+  return false;
 }
 
 /** Diagnostic counters for the header chip and inspector section. */

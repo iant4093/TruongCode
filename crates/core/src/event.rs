@@ -96,6 +96,17 @@ pub enum AgentEvent {
         session_id: Uuid,
         todos: Vec<TodoItem>,
     },
+    /// T55: a mid-turn steer was admitted at a step boundary and persisted as
+    /// a normal `Role::User` message. Emitted immediately after the user
+    /// message is saved and before the next provider call, so listeners can
+    /// place the steer in the transcript in the exact order the model sees it.
+    /// `message_id` is the id the persisted user message carries (the same id
+    /// returned by `steer_prompt` / [`crate::agent::SteerReceipt`]).
+    SteerInjected {
+        session_id: Uuid,
+        message_id: Uuid,
+        text: String,
+    },
     StepFinished {
         session_id: Uuid,
         message_id: Uuid,

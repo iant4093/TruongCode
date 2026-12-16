@@ -168,6 +168,7 @@ use super::call::ParsedCall;
 use super::compaction::{CompactionAttempt, DEFAULT_COMPACTION_THRESHOLD};
 use super::dispatch::MutationLocks;
 use super::request::{build_completion_request, compute_cost_usd};
+use super::steer::{SteerChannel, SteerError, SteerMessage, SteerReceipt, SteerTurnGuard};
 use super::store::MessageStore;
 use super::stream::{consume_provider_stream, StepAccumulator, StreamStop};
 use super::subagent::{
@@ -658,6 +659,8 @@ pub struct AgentRunner {
     pub(crate) todos: Arc<std::sync::Mutex<Option<Vec<TodoItem>>>>,
     /// One-shot guard: titling is attempted at most once per runner.
     pub(crate) title_attempted: Arc<AtomicBool>,
+    /// T55: mid-turn steering channel shared by clones of this runner.
+    pub(crate) steer: Arc<SteerChannel>,
 }
 
 impl fmt::Debug for AgentRunner {
@@ -763,6 +766,7 @@ impl AgentRunner {
             mode: Arc::new(RwLock::new(mode)),
             todos: Arc::new(std::sync::Mutex::new(None)),
             title_attempted: Arc::new(AtomicBool::new(false)),
+            steer: Arc::new(SteerChannel::new()),
         }
     }
 
@@ -866,6 +870,52 @@ impl AgentRunner {
         self.config.cancel.is_cancelled()
     }
 
+    /// Submit a mid-turn steer prompt for the running turn.
+    ///
+    /// The prompt is **not** persisted here: it is queued on the runner and
+    /// injected at the next step boundary (after the current step's tool
+    /// results, or after a step that produced no tool calls) where it becomes
+    /// a normal `Role::User` message in the session history and the next
+    /// provider request. The returned [`SteerReceipt::message_id`] is the id
+    /// that message will carry; the runner emits
+    /// [`crate::AgentEvent::SteerInjected`] when it is actually persisted.
+    ///
+    /// # Errors
+    ///
+    /// * [`SteerError::NotRunning`] — no turn is running (idle, already
+    ///   finished, or the turn is between the final boundary and its task
+    ///   exit). Callers can queue the prompt as a follow-up without loss.
+    /// * [`SteerError::Stopping`] — the running turn has been cancelled.
+    /// * [`SteerError::Empty`] — the prompt is empty or whitespace-only.
+    /// * [`SteerError::TooLong`] — the prompt exceeds
+    ///   [`super::MAX_STEER_PROMPT_LENGTH`] characters.
+    /// * [`SteerError::TooMany`] — [`super::MAX_PENDING_STEERS`] steers are
+    ///   already waiting for the next step boundary.
+    /// * [`SteerError::NoStepsRemaining`] — the turn's step budget is spent, so
+    ///   the steer could never be carried by a provider call.
+    ///
+    /// Steers are text-only; images are not accepted by this channel.
+    pub fn steer(&self, prompt: &str) -> Result<SteerReceipt, SteerError> {
+        if self.config.cancel.is_cancelled() {
+            let accepting = self.steer.with(|state| state.is_accepting());
+            return Err(if accepting {
+                SteerError::Stopping
+            } else {
+                SteerError::NotRunning
+            });
+        }
+        let message = self.steer.with(|state| state.submit(prompt))?;
+        Ok(SteerReceipt {
+            session_id: self.config.session_id,
+            message_id: message.id,
+        })
+    }
+
+    /// Number of accepted steers still waiting for the next step boundary.
+    pub fn pending_steers(&self) -> usize {
+        self.steer.with(|state| state.pending())
+    }
+
     /// Run one user turn: persist `prompt`, loop provider ↔ tools until the
     /// model answers without tool calls, the step budget is exhausted, the turn
     /// is cancelled, or a provider/store failure aborts it.
@@ -928,6 +978,12 @@ impl AgentRunner {
             return Err(self.abort_turn(0, error));
         }
 
+        let max_steps = u32::try_from(config.max_steps_per_turn).unwrap_or(u32::MAX);
+        // T55: open the steering channel for this turn. The RAII guard closes
+        // it (and drops any un-injected steer) on every exit path: completion,
+        // MaxSteps, cancellation, provider/store failure or panic.
+        let _steer_guard = SteerTurnGuard::begin(Arc::clone(&self.steer), max_steps);
+
         let mut history = match config.store.load_messages(session_id) {
             Ok(messages) => messages,
             Err(error) => return Err(self.abort_turn(0, error)),
@@ -954,7 +1010,6 @@ impl AgentRunner {
 
         // First user prompt of the session, used for the title fallback.
         let first_user_prompt = first_user_prompt(&history);
-        let max_steps = u32::try_from(config.max_steps_per_turn).unwrap_or(u32::MAX);
         let mut steps: u32 = 0;
         let mut last_assistant: Option<Message> = None;
         // After a summarizer failure, automatic compaction is attempted at most
@@ -977,6 +1032,17 @@ impl AgentRunner {
                 ));
             }
 
+            // T55: step boundary. Inject steers that were accepted while the
+            // previous step ran (after its tool results / compaction were
+            // persisted, and before this step's provider request is built) so
+            // they are normal user messages in history and visible to the
+            // model. The first iteration covers a steer submitted before the
+            // very first provider call.
+            let pending = self.steer.with(|state| state.take_pending());
+            if let Err(error) = self.persist_steers(&mut history, session_id, pending) {
+                return Err(self.abort_turn(steps, error));
+            }
+
             // Snapshot the live mode and the tool list for this step. A runtime
             // `set_mode` (even one issued by a tool of the previous step) takes
             // effect here, on the next step's request and tool contexts.
@@ -986,6 +1052,9 @@ impl AgentRunner {
                 active_tools.iter().map(|tool| tool.definition()).collect();
 
             steps = steps.saturating_add(1);
+            // Mirror the provider-call counter so a steer is refused when no
+            // step remains to carry it (`max_steps` is never extended).
+            self.steer.with(|state| state.set_steps_used(steps));
             let step_number = steps;
             let assistant_id = Uuid::new_v4();
             let request = build_completion_request(config, &tool_definitions, &history);
@@ -1141,6 +1210,29 @@ impl AgentRunner {
                                         last_assistant.as_ref(),
                                     ));
                                 }
+                            }
+                        }
+                        // T55: final step boundary. A steer accepted during this
+                        // step keeps the turn alive for one more provider call
+                        // (the prior step had no tool calls, so without this the
+                        // final answer could not incorporate it). `take_or_close`
+                        // is atomic: when no steer is waiting the channel closes
+                        // here so a steer racing the finish is refused cleanly
+                        // instead of being stranded. Steers never extend
+                        // `max_steps`: acceptance is refused once `steps` has
+                        // reached the budget, so `continue` can only happen
+                        // while another provider call is still allowed.
+                        if let Some(pending) = self.steer.with(|state| state.take_or_close()) {
+                            match self.persist_steers(&mut history, session_id, pending) {
+                                Ok(0) => {
+                                    return Ok(self.finish_turn(
+                                        steps,
+                                        TurnStopReason::Cancelled,
+                                        last_assistant.as_ref(),
+                                    ));
+                                }
+                                Ok(_) => continue,
+                                Err(error) => return Err(self.abort_turn(steps, error)),
                             }
                         }
                         let outcome = self.finish_turn(
@@ -1322,6 +1414,45 @@ impl AgentRunner {
     /// Publish an event on the configured bus.
     pub(crate) fn emit(&self, event: AgentEvent) {
         self.config.events.publish(event);
+    }
+
+    /// T55: persist steers drained from the steering channel as normal
+    /// `Role::User` messages, in FIFO order.
+    ///
+    /// Each message keeps the id generated when the steer was accepted (the
+    /// one returned by [`AgentRunner::steer`]), gets a fresh `created_at`, is
+    /// appended to `history` and is announced with `SteerInjected` before the
+    /// next provider request is built. If cancellation fires while draining,
+    /// the remaining steers are not persisted; they are dropped like any other
+    /// pending steer cleared by Stop. Returns the number persisted.
+    fn persist_steers(
+        &self,
+        history: &mut Vec<Message>,
+        session_id: Uuid,
+        steers: Vec<SteerMessage>,
+    ) -> Result<usize, AgentError> {
+        let mut injected = 0;
+        for steer in steers {
+            if self.config.cancel.is_cancelled() {
+                break;
+            }
+            let message = Message {
+                id: steer.id,
+                session_id,
+                role: Role::User,
+                parts: vec![MessagePart::text(steer.text.clone())],
+                created_at: now_millis(),
+            };
+            self.config.store.save_message(&message)?;
+            history.push(message);
+            self.emit(AgentEvent::SteerInjected {
+                session_id,
+                message_id: steer.id,
+                text: steer.text,
+            });
+            injected += 1;
+        }
+        Ok(injected)
     }
 
     /// Build an outcome, emit the single `TurnFinished` event, and return.

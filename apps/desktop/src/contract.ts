@@ -398,6 +398,16 @@ export interface SendPromptResult {
   session_id: string;
 }
 
+/**
+ * T55: returned by `steer_prompt`; the prompt is queued on the running turn
+ * and injected at the next step boundary. `message_id` is the id the persisted
+ * user message will carry (also emitted on `steer_injected` when it is saved).
+ */
+export interface SteerPromptResult {
+  session_id: string;
+  message_id: string;
+}
+
 /** Returned by `undo_snapshot`. */
 export interface UndoResult {
   session_id: string;
@@ -672,6 +682,12 @@ export type AgentEvent =
     }
   | { type: 'todo_list_updated'; session_id: string; todos: TodoItem[] }
   | {
+      type: 'steer_injected';
+      session_id: string;
+      message_id: string;
+      text: string;
+    }
+  | {
       type: 'step_finished';
       session_id: string;
       message_id: string;
@@ -768,6 +784,17 @@ export function sendPrompt(
     'send_prompt',
     attachments && attachments.length > 0 ? { prompt, attachments } : { prompt },
   );
+}
+
+/**
+ * T55: steer the running turn. Resolves with the id the steered user message
+ * will carry once injected at the next step boundary; rejects with a clean
+ * message (`No turn is running.`, `The turn is already stopping.`,
+ * `No steps remain in this turn; queue this prompt as a follow-up instead.`,
+ * or a validation error) when the prompt could not be steered. Text-only.
+ */
+export function steerPrompt(prompt: string): Promise<SteerPromptResult> {
+  return invoke<SteerPromptResult>('steer_prompt', { prompt });
 }
 
 /** Cancel the active turn. Resolves to false when no turn was running. */

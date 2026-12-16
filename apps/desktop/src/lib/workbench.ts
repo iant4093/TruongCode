@@ -512,6 +512,38 @@ export function rollbackOptimisticTurn(state: WorkbenchState, turnId: string): W
 }
 
 /**
+ * T55: add the optimistic transcript entry for a steer accepted by
+ * `steer_prompt` while a turn is running.
+ *
+ * The steered user message is shown immediately as its own request card marked
+ * `Steered` (it is **not** a queued follow-up). It does not take over
+ * `streamingTurnId` yet: the current step's remaining text/tool events still
+ * belong to the running turn. `steer_injected` (which carries the same
+ * message id) later confirms the entry and moves the streaming target to it;
+ * a snapshot rebuild produces the same turn (with `steered` re-derived), so
+ * nothing is duplicated on resync/reload.
+ */
+export function beginSteerTurn(
+  state: WorkbenchState,
+  steer: { messageId: string; text: string },
+  now: number = Date.now(),
+): WorkbenchState {
+  const id = `turn-${steer.messageId}`;
+  if (state.turns.some((turn) => turn.id === id || turn.request?.id === steer.messageId)) {
+    return state;
+  }
+  const turn: TurnView = {
+    ...createTurn(
+      id,
+      { id: steer.messageId, text: steer.text, createdAt: now, steered: true },
+      now,
+    ),
+    steerPending: true,
+  };
+  return { ...state, turns: [...state.turns, turn], announcement: 'Steered the running turn.' };
+}
+
+/**
  * Adopt the session returned by `send_prompt` when no session was active yet.
  * Never overrides a session the user has already switched to.
  */
@@ -790,6 +822,13 @@ function applyTurnFinished(
 ): WorkbenchState {
   const turnId = activeTurnId(state);
   const notice = turnStopNotice(event.reason, event.steps);
+  // T55: a steer accepted while the turn was running shows as its own
+  // streaming request card, so the finished event must settle every streaming
+  // card (not only the last one) — the prior request card would otherwise stay
+  // in its streaming state until the post-turn resync replaces the transcript.
+  const streaming = new Set(
+    state.turns.filter((turn) => turn.status === 'streaming').map((turn) => turn.id),
+  );
   let next: WorkbenchState = {
     ...state,
     busy: false,
@@ -800,6 +839,20 @@ function applyTurnFinished(
     // is stale.
     permissions: [],
   };
+  if (turnId !== null && streaming.size > 0) {
+    next = {
+      ...next,
+      turns: state.turns.map((turn) => {
+        if (turn.id !== turnId && !streaming.has(turn.id)) return turn;
+        return {
+          ...turn,
+          status: event.reason,
+          steps: turn.id === turnId ? Math.max(turn.steps, event.steps) : turn.steps,
+          finishedAt: turn.id === turnId ? now : (turn.finishedAt ?? now),
+        };
+      }),
+    };
+  }
   if (turnId) {
     next = updateTurn(next, turnId, (turn) => ({
       ...turn,
@@ -816,6 +869,58 @@ function applyTurnFinished(
   // Screen readers still get a completion announcement; only the visible
   // transcript stays quiet for normal completed turns.
   return { ...next, announcement: notice?.text ?? 'Turn complete.' };
+}
+
+/**
+ * T55: a steer was admitted at a step boundary and persisted as a normal user
+ * message. Confirm the optimistic entry (or create it if the event raced ahead
+ * of the `steer_prompt` response) and move the streaming target to it so the
+ * continuation step's text and tools land after the steered message.
+ */
+function applySteerInjected(
+  state: WorkbenchState,
+  event: Extract<AgentEvent, { type: 'steer_injected' }>,
+  now: number,
+): WorkbenchState {
+  const id = `turn-${event.message_id}`;
+  const existing = state.turns.findIndex(
+    (turn) => turn.id === id || turn.request?.id === event.message_id,
+  );
+  let turns: TurnView[];
+  let targetId: string;
+  if (existing >= 0) {
+    const current = state.turns[existing];
+    targetId = current.id;
+    turns = state.turns.map((turn, index) =>
+      index === existing
+        ? {
+            ...turn,
+            steerPending: false,
+            status: 'streaming' as const,
+            request: turn.request
+              ? { ...turn.request, steered: true }
+              : { id: event.message_id, text: event.text, createdAt: now, steered: true },
+          }
+        : turn,
+    );
+  } else {
+    targetId = id;
+    turns = [
+      ...state.turns,
+      createTurn(
+        id,
+        { id: event.message_id, text: event.text, createdAt: now, steered: true },
+        now,
+      ),
+    ];
+  }
+  return {
+    ...state,
+    turns,
+    busy: true,
+    streamingTurnId: targetId,
+    announcement: 'Steered the running turn.',
+  };
 }
 
 /**
@@ -909,6 +1014,8 @@ export function applyAgentEvent(
     }
     case 'todo_list_updated':
       return { ...scoped, todos: event.todos };
+    case 'steer_injected':
+      return applySteerInjected(scoped, event, now);
     case 'step_finished': {
       if (!acceptsStreamingEvents(scoped)) {
         return scoped;

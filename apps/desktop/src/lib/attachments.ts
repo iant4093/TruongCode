@@ -43,6 +43,8 @@ export const IMAGE_ERRORS = {
   unreadable: 'Could not read the image.',
   /** Busy + staged images: text-only queueing must never drop the images. */
   busy: 'Wait for the turn to finish to send images.',
+  /** T55: steering is text-only in v1; staged images stay put until the turn ends. */
+  steer: 'Wait for the turn to finish to steer images.',
   /** Alt+Enter while idle with images staged (queue is text-only). */
   notQueueable: 'Images can’t be queued — press Enter to send.',
 } as const;

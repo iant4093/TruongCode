@@ -861,6 +861,32 @@
   justify-content: flex-end;
 }
 
+/* T55: a steered user message injected into a running turn. The quiet tag sits
+   inside the normal user bubble so the transcript reads like any other user
+   request while still showing it steered the turn rather than starting one. */
+.turn-steered-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 4px;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  line-height: 1.2;
+  text-transform: uppercase;
+  user-select: none;
+}
+
+.steer-pending-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 .turn-bubble {
   max-width: min(78%, 620px);
   padding: 9px 13px;

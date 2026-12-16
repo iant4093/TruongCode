@@ -141,6 +141,7 @@ mod dispatch;
 mod error;
 mod request;
 mod runner;
+mod steer;
 mod store;
 mod stream;
 mod subagent;
@@ -156,6 +157,9 @@ pub use error::AgentError;
 pub use request::compute_cost_usd;
 pub use runner::{
     AgentRunner, AgentRunnerConfig, ImageAttachment, TurnOutcome, DEFAULT_MAX_STEPS_PER_TURN,
+};
+pub use steer::{
+    SteerError, SteerMessage, SteerReceipt, MAX_PENDING_STEERS, MAX_STEER_PROMPT_LENGTH,
 };
 pub use store::{InMemoryMessageStore, MessageStore, SessionInfo, SessionSpec};
 pub use subagent::{
