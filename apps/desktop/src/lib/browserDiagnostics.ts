@@ -1,0 +1,212 @@
+// T76 — pure helpers for the Browser dock's Console/Network diagnostics panel.
+//
+// Captured page diagnostics are UNTRUSTED data: everything here only formats
+// strings for React text nodes; nothing is ever interpreted as HTML or code.
+// The host parser (`browser_diag.rs`) already redacts URLs, escapes control
+// characters and bounds every field — these helpers add UI filtering, stable
+// clocks/durations/sizes and status tones.
+import type {
+  BrowserConsoleDiagnostics,
+  BrowserConsoleEntry,
+  BrowserConsoleLevel,
+  BrowserNetworkDiagnostics,
+  BrowserNetworkEntry,
+} from '../contract';
+
+/** Console filter: everything, errors+exceptions, or one exact level. */
+export type BrowserConsoleFilter = 'all' | 'errors' | BrowserConsoleLevel;
+
+/** Network filter: everything (pending included) or settled failures only. */
+export type BrowserNetworkFilter = 'all' | 'failed';
+
+/** Selectable console levels, in display order (matches `CONSOLE_LEVELS`). */
+export const BROWSER_CONSOLE_LEVELS: readonly BrowserConsoleLevel[] = [
+  'log',
+  'info',
+  'warn',
+  'error',
+  'debug',
+  'exception',
+];
+
+/** Console `<select>` options (the All/Errors buttons cover the first two). */
+export const BROWSER_CONSOLE_FILTER_OPTIONS: readonly {
+  value: BrowserConsoleFilter;
+  label: string;
+}[] = [
+  { value: 'all', label: 'All levels' },
+  { value: 'errors', label: 'Errors & exceptions' },
+  { value: 'log', label: 'Logs (log)' },
+  { value: 'info', label: 'Info' },
+  { value: 'warn', label: 'Warnings (warn)' },
+  { value: 'error', label: 'Errors (error)' },
+  { value: 'debug', label: 'Debug' },
+  { value: 'exception', label: 'Exceptions' },
+];
+
+/** True for error + exception console entries (the "Errors" filter/badge). */
+export function consoleEntryIsError(entry: BrowserConsoleEntry): boolean {
+  return entry.level === 'error' || entry.level === 'exception';
+}
+
+/** Filter console entries client-side (the host already bounds the buffer). */
+export function filterConsoleEntries(
+  entries: readonly BrowserConsoleEntry[],
+  filter: BrowserConsoleFilter,
+): BrowserConsoleEntry[] {
+  if (filter === 'all') return [...entries];
+  if (filter === 'errors') return entries.filter(consoleEntryIsError);
+  return entries.filter((entry) => entry.level === filter);
+}
+
+/** True for a settled failed network request (network error, timeout, non-2xx).
+ * Pending requests are never "failed" yet; opaque/0-status settled entries are. */
+export function networkEntryFailed(entry: BrowserNetworkEntry): boolean {
+  return !entry.pending && !entry.ok;
+}
+
+/** Filter network entries client-side. Failed = settled & !ok (not pending). */
+export function filterNetworkEntries(
+  entries: readonly BrowserNetworkEntry[],
+  filter: BrowserNetworkFilter,
+): BrowserNetworkEntry[] {
+  if (filter === 'all') return [...entries];
+  return entries.filter(networkEntryFailed);
+}
+
+/** Counts for the Dock toggle badge: any error in either stream shows a dot/count. */
+export function diagnosticsErrorCount(
+  consoleData: BrowserConsoleDiagnostics | null,
+  networkData: BrowserNetworkDiagnostics | null,
+): number {
+  return (consoleData?.errors ?? 0) + (networkData?.errors ?? 0);
+}
+
+/** Human label for a console level (font-independent uppercase tag). */
+export function consoleLevelLabel(level: BrowserConsoleLevel): string {
+  return level.toUpperCase();
+}
+
+/** Compact tooltip/title for a console entry. */
+export function consoleLevelTitle(level: BrowserConsoleLevel): string {
+  switch (level) {
+    case 'log':
+      return 'Log';
+    case 'info':
+      return 'Info';
+    case 'warn':
+      return 'Warning';
+    case 'error':
+      return 'Error';
+    case 'debug':
+      return 'Debug';
+    case 'exception':
+      return 'Uncaught exception / rejection';
+  }
+}
+
+/** Local wall-clock label `HH:MM:SS` from an epoch-ms timestamp. */
+export function formatDiagClock(timestamp: number): string {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return '—';
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return '—';
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+/** Short duration: `12 ms`, `1.20 s`, `12.3 s`. */
+export function formatDiagDuration(durationMs: number): string {
+  if (!Number.isFinite(durationMs) || durationMs < 0) return '—';
+  if (durationMs < 1000) return `${Math.round(durationMs)} ms`;
+  const seconds = durationMs / 1000;
+  return seconds < 10 ? `${seconds.toFixed(2)} s` : `${seconds.toFixed(1)} s`;
+}
+
+/** Short byte size: `512 B`, `1.2 kB`, `3.4 MB`; `+` marks a capped read. */
+export function formatDiagBytes(sizeBytes: number, capped = false): string {
+  if (!Number.isFinite(sizeBytes) || sizeBytes < 0) return '—';
+  let text: string;
+  if (sizeBytes < 1024) text = `${Math.round(sizeBytes)} B`;
+  else if (sizeBytes < 1024 * 1024) {
+    const kb = sizeBytes / 1024;
+    text = `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} kB`;
+  } else {
+    text = `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return capped ? `${text}+` : text;
+}
+
+/** Size cell text: empty when no size was measured (avoid a noisy "0 B"). */
+export function formatNetworkSize(entry: BrowserNetworkEntry): string {
+  if (entry.sizeBytes <= 0 && !entry.sizeCapped) return '';
+  return formatDiagBytes(entry.sizeBytes, Boolean(entry.sizeCapped));
+}
+
+/** Semantic status tone for colouring the network status/row. */
+export type NetworkStatusTone = 'ok' | 'warn' | 'error' | 'pending';
+
+/** 2xx = ok (green); 3xx/4xx = warn (amber); 0/5xx/failed = error (red). */
+export function networkStatusTone(entry: BrowserNetworkEntry): NetworkStatusTone {
+  if (entry.pending) return 'pending';
+  if (entry.ok) return 'ok';
+  if (entry.status === 0 || entry.status >= 500) return 'error';
+  return 'warn';
+}
+
+/** Status cell text: the HTTP code, `failed` for status 0, `pending` in flight. */
+export function networkStatusLabel(entry: BrowserNetworkEntry): string {
+  if (entry.pending) return 'pending';
+  if (entry.status === 0) return 'failed';
+  return String(entry.status);
+}
+
+/** Source location shown after a console message (`url:line`, bounded by CSS). */
+export function consoleSourceLabel(entry: BrowserConsoleEntry): string {
+  if (!entry.source) return '';
+  return entry.line ? `${entry.source}:${entry.line}` : entry.source;
+}
+
+/** Kind badge text for a network row (`fetch`, `xhr`, `resource/image`, …). */
+export function networkKindLabel(entry: BrowserNetworkEntry): string {
+  return entry.kind === 'resource' && entry.resourceType
+    ? `resource/${entry.resourceType}`
+    : entry.kind;
+}
+
+/** Empty-state copy for the active console filter. `total === 0` means the
+ * buffer itself is empty (fresh page / after Clear). */
+export function consoleEmptyCopy(
+  total: number,
+  filter: BrowserConsoleFilter,
+): string {
+  if (total === 0) return 'No console messages yet.';
+  if (filter === 'all') return 'No console messages yet.';
+  return 'No console messages match this filter.';
+}
+
+/** Empty-state copy for the active network filter. */
+export function networkEmptyCopy(
+  total: number,
+  filter: BrowserNetworkFilter,
+): string {
+  if (total === 0 || filter === 'all') return 'No network requests yet.';
+  return 'No failed network requests.';
+}
+
+/** One-line summary for the diagnostics footer ("3 messages · 1 error"). */
+export function consoleSummary(data: BrowserConsoleDiagnostics | null): string {
+  if (data === null) return '';
+  const messages = `${data.total} message${data.total === 1 ? '' : 's'}`;
+  const errors = data.errors > 0 ? ` · ${data.errors} error${data.errors === 1 ? '' : 's'}` : '';
+  const dropped = data.dropped > 0 ? ` · ${data.dropped} dropped` : '';
+  return `${messages}${errors}${dropped}`;
+}
+
+/** One-line summary for the diagnostics footer ("6 requests · 2 failed"). */
+export function networkSummary(data: BrowserNetworkDiagnostics | null): string {
+  if (data === null) return '';
+  const requests = `${data.total} request${data.total === 1 ? '' : 's'}`;
+  const failed = data.errors > 0 ? ` · ${data.errors} failed` : '';
+  const dropped = data.dropped > 0 ? ` · ${data.dropped} dropped` : '';
+  return `${requests}${failed}${dropped}`;
+}

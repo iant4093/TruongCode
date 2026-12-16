@@ -28,6 +28,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import {
+  Activity,
   AlertTriangle,
   ArrowDown,
   ArrowLeft,
@@ -65,7 +66,11 @@ import {
   openBrowserExternal,
   openBrowserTab,
   readBrowserSelection,
+  readBrowserConsole,
+  readBrowserNetwork,
   setBrowserBounds,
+  type BrowserConsoleDiagnostics,
+  type BrowserNetworkDiagnostics,
   type BrowserState,
 } from '../contract';
 import {
@@ -89,6 +94,11 @@ import {
 } from '../lib/browser';
 import type { QuoteDraft } from '../lib/messageQuotes';
 import { isTauri } from '../lib/tauri';
+import { diagnosticsErrorCount } from '../lib/browserDiagnostics';
+import {
+  BrowserDiagnostics,
+  type BrowserDiagnosticsTab,
+} from './BrowserDiagnostics';
 
 export interface BrowserPanelProps {
   /** Tab visibility (the Browser tab is open in the Workspace dock). */
@@ -115,6 +125,13 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
   const [findCount, setFindCount] = useState(0);
   const [findIndex, setFindIndex] = useState(0);
   const [notice, setNotice] = useState('');
+  // T76: Console/Network diagnostics sheet (docked below the native page;
+  // BrowserPanel owns polling + clearing, BrowserDiagnostics is presentational).
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [consoleData, setConsoleData] = useState<BrowserConsoleDiagnostics | null>(null);
+  const [networkData, setNetworkData] = useState<BrowserNetworkDiagnostics | null>(null);
+  const [diagLoading, setDiagLoading] = useState(false);
+  const [diagError, setDiagError] = useState('');
 
   const browserRef = useRef<BrowserState>(EMPTY_BROWSER_STATE);
   const autoOpenRef = useRef(false);
@@ -123,6 +140,13 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
   const findTimerRef = useRef<number | null>(null);
   const findOpenRef = useRef(false);
   findOpenRef.current = findOpen;
+  const diagnosticsOpenRef = useRef(false);
+  diagnosticsOpenRef.current = diagnosticsOpen;
+  const diagToggleRef = useRef<HTMLButtonElement | null>(null);
+  // Monotonic token: a stale read/clear response is dropped after a tab switch
+  // or a newer request (the in-flight token also prevents overlapping polls).
+  const diagSeqRef = useRef(0);
+  const diagBusySeqRef = useRef(0);
   const editingRef = useRef(false);
   const activeRef = useRef(active);
   const domBlockedRef = useRef(false);
@@ -248,6 +272,104 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
     },
     [],
   );
+
+  // T76: diagnostics polling. Reads both streams (console + network counts are
+  // needed for the tab badges) only while the Browser tab is visible, the
+  // sheet is open and the active page is settled; 1 s cadence, no overlapping
+  // polls, stale answers dropped on tab/page change. Stops when closed/hidden.
+  const refreshDiagnostics = useCallback(async () => {
+    if (!isTauri()) return;
+    const current = browserRef.current;
+    if (!current.page_open || current.loading) return;
+    if (diagBusySeqRef.current !== 0) return;
+    const seq = diagSeqRef.current + 1;
+    diagSeqRef.current = seq;
+    diagBusySeqRef.current = seq;
+    const activeId = current.active_tab_id;
+    setDiagLoading(true);
+    try {
+      const [nextConsole, nextNetwork] = await Promise.all([
+        readBrowserConsole({ limit: 400 }),
+        readBrowserNetwork({ limit: 250 }),
+      ]);
+      if (diagSeqRef.current !== seq) return;
+      if (browserRef.current.active_tab_id !== activeId) return;
+      setConsoleData(nextConsole);
+      setNetworkData(nextNetwork);
+      setDiagError('');
+    } catch (reason: unknown) {
+      if (diagSeqRef.current === seq) setDiagError(describeBrowserError(reason));
+    } finally {
+      if (diagBusySeqRef.current === seq) {
+        diagBusySeqRef.current = 0;
+        setDiagLoading(false);
+      }
+    }
+  }, []);
+
+  const clearDiagnostics = useCallback(async (kind: BrowserDiagnosticsTab) => {
+    if (!isTauri()) return;
+    if (!browserRef.current.page_open) return;
+    const seq = diagSeqRef.current + 1;
+    diagSeqRef.current = seq;
+    diagBusySeqRef.current = seq;
+    setDiagLoading(true);
+    try {
+      if (kind === 'console') {
+        const next = await readBrowserConsole({ clear: true, limit: 400 });
+        if (diagSeqRef.current !== seq) return;
+        setConsoleData(next);
+      } else {
+        const next = await readBrowserNetwork({ clear: true, limit: 250 });
+        if (diagSeqRef.current !== seq) return;
+        setNetworkData(next);
+      }
+      if (diagSeqRef.current === seq) setDiagError('');
+    } catch (reason: unknown) {
+      if (diagSeqRef.current === seq) setDiagError(describeBrowserError(reason));
+    } finally {
+      if (diagBusySeqRef.current === seq) {
+        diagBusySeqRef.current = 0;
+        setDiagLoading(false);
+      }
+    }
+  }, []);
+
+  // Per-tab/per-document state: switching tabs or navigating drops the old
+  // sheet contents immediately (the page buffer itself is per-document and
+  // starts empty on a full navigation); the poll effect below re-reads.
+  useEffect(() => {
+    diagSeqRef.current += 1;
+    diagBusySeqRef.current = 0;
+    setConsoleData(null);
+    setNetworkData(null);
+    setDiagError('');
+    setDiagLoading(false);
+  }, [browser.active_tab_id, browser.url]);
+
+  useEffect(() => {
+    if (!open || !active || !diagnosticsOpen || !isTauri()) return;
+    if (!browser.page_open) return;
+    void refreshDiagnostics();
+    const timer = window.setInterval(() => {
+      void refreshDiagnostics();
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [
+    open,
+    active,
+    diagnosticsOpen,
+    browser.page_open,
+    browser.active_tab_id,
+    browser.loading,
+    refreshDiagnostics,
+  ]);
+
+  const closeDiagnostics = useCallback(() => {
+    setDiagnosticsOpen(false);
+    setDiagError('');
+    diagToggleRef.current?.focus();
+  }, []);
 
   // Native-webview frame sync. Runs one rAF loop while the panel is open:
   //   * hides the native view whenever App state (`active`) or a transient DOM
@@ -591,6 +713,14 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
         closeFind();
         return;
       }
+      if (diagnosticsOpenRef.current) {
+        event.preventDefault();
+        event.stopPropagation();
+        setDiagnosticsOpen(false);
+        setDiagError('');
+        diagToggleRef.current?.focus();
+        return;
+      }
       if (inField) return; // the URL input handles its own Escape (revert + blur)
       event.preventDefault();
       event.stopPropagation();
@@ -852,6 +982,37 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
             <Search size={13} aria-hidden="true" />
             <span>Find</span>
           </button>
+          <button
+            ref={diagToggleRef}
+            type="button"
+            className={`browser-tool-button${diagnosticsOpen ? ' is-active' : ''}`}
+            aria-label="Diagnostics"
+            aria-expanded={diagnosticsOpen}
+            aria-controls="browser-diagnostics"
+            aria-pressed={diagnosticsOpen}
+            title="Console & network diagnostics for this page (errors, fetch/XHR, failed resources)"
+            disabled={!browser.page_open}
+            onClick={() => {
+              setDiagError('');
+              setDiagnosticsOpen((value) => !value);
+            }}
+            data-browser-diagnostics-toggle
+          >
+            <Activity size={13} aria-hidden="true" />
+            <span>Diagnostics</span>
+            {(() => {
+              const count = diagnosticsErrorCount(consoleData, networkData);
+              return count > 0 ? (
+                <span
+                  className="browser-tool-badge is-error"
+                  title={`${count} page error${count === 1 ? '' : 's'} captured`}
+                  data-browser-diagnostics-badge
+                >
+                  {count}
+                </span>
+              ) : null;
+            })()}
+          </button>
           <span className="browser-tools-spacer" />
           <div className="browser-zoom" role="group" aria-label="Page zoom" data-browser-zoom>
             <button
@@ -1012,6 +1173,18 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
             </div>
           ) : null}
         </div>
+
+        {diagnosticsOpen && browser.page_open && (
+          <BrowserDiagnostics
+            consoleData={consoleData}
+            networkData={networkData}
+            loading={diagLoading}
+            error={diagError}
+            onRefresh={() => void refreshDiagnostics()}
+            onClear={(kind) => void clearDiagnostics(kind)}
+            onClose={closeDiagnostics}
+          />
+        )}
     </section>
   );
 }
