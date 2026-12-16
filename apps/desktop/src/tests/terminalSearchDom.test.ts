@@ -1,0 +1,1188 @@
+// @vitest-environment jsdom
+// T103 — TerminalPanel in-panel search with a mocked xterm + mocked
+// SearchAddon. Verifies real integration points: the addon is created per
+// terminal and receives query/options/decorations, live query changes call
+// findNext (and Enter/Shift+Enter/↑/↓ step next/prev), onDidChangeResults
+// drives the count, toggles pass caseSensitive/regex/wholeWord, invalid regex
+// is reported without calling the addon, ⌘F/Ctrl+F is intercepted before the
+// PTY while normal keys still reach it, Esc/X restore terminal focus, tab
+// switches re-target the search, clear/restart reset matches, hiding the panel
+// closes the search, and addons/listeners are disposed with their terminal.
+
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { TerminalShellInfo } from '../contract';
+import { TerminalPanel, type TerminalPanelProps } from '../components/TerminalPanel';
+import { terminalSearchDecorations } from '../lib/terminalSearch';
+
+interface SearchCall {
+  term: string;
+  options?: {
+    caseSensitive?: boolean;
+    regex?: boolean;
+    wholeWord?: boolean;
+    decorations?: Record<string, string>;
+  };
+}
+
+interface SearchResultEvent {
+  resultIndex: number;
+  resultCount: number;
+}
+
+const xterm = vi.hoisted(() => {
+  const instances: MockTerminal[] = [];
+  const searchAddons: MockSearchAddon[] = [];
+  const fitCalls: number[] = [];
+  const scrollCalls: number[] = [];
+  const autoResults = new Map<string, SearchResultEvent>();
+
+  class MockTerminal {
+    options: Record<string, unknown>;
+    cols = 80;
+    rows = 24;
+    buffer = { active: { viewportY: 0, baseY: 0 } };
+    resizeCb: ((size: { cols: number; rows: number }) => void) | null = null;
+    dataCb: ((data: string) => void) | null = null;
+    keyHandler: ((event: KeyboardEvent) => boolean) | null = null;
+    disposed = false;
+    focusCalls = 0;
+    clearSelectionCalls = 0;
+    clearCalls = 0;
+    resetCalls = 0;
+    selectAllCalls = 0;
+    addons: unknown[] = [];
+    selection: string | null = null;
+    constructor(options: Record<string, unknown>) {
+      this.options = { ...options };
+      instances.push(this);
+    }
+    loadAddon(addon: unknown): void {
+      this.addons.push(addon);
+      const candidate = addon as { attach?: (terminal: MockTerminal) => void };
+      candidate.attach?.(this);
+    }
+    open(): void {}
+    onData(callback: (data: string) => void): void {
+      this.dataCb = callback;
+    }
+    onResize(callback: (size: { cols: number; rows: number }) => void): void {
+      this.resizeCb = callback;
+    }
+    attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean): void {
+      this.keyHandler = handler;
+    }
+    write(): void {}
+    dispose(): void {
+      this.disposed = true;
+    }
+    focus(): void {
+      this.focusCalls += 1;
+    }
+    reset(): void {
+      this.resetCalls += 1;
+    }
+    hasSelection(): boolean {
+      return this.selection !== null && this.selection.length > 0;
+    }
+    getSelection(): string {
+      return this.selection ?? '';
+    }
+    clearSelection(): void {
+      this.clearSelectionCalls += 1;
+      this.selection = null;
+    }
+    selectAll(): void {
+      this.selectAllCalls += 1;
+      this.selection = 'all';
+    }
+    clear(): void {
+      this.clearCalls += 1;
+    }
+    paste(): void {}
+    scrollToLine(line: number): void {
+      scrollCalls.push(line);
+      this.buffer.active.viewportY = line;
+    }
+  }
+
+  class MockSearchAddon {
+    findNextCalls: SearchCall[] = [];
+    findPreviousCalls: SearchCall[] = [];
+    clearCalls = 0;
+    disposed = false;
+    resultCb: ((event: SearchResultEvent) => void) | null = null;
+    /** Overrides the auto result for this instance (per-tab counts). */
+    autoResult: SearchResultEvent | null = null;
+    attachedTo: MockTerminal | null = null;
+    constructor(_options?: unknown) {
+      searchAddons.push(this);
+    }
+    attach(terminal: MockTerminal): void {
+      this.attachedTo = terminal;
+    }
+    onDidChangeResults(callback: (event: SearchResultEvent) => void): { dispose(): void } {
+      this.resultCb = callback;
+      return {
+        dispose: () => {
+          if (this.resultCb === callback) this.resultCb = null;
+        },
+      };
+    }
+    emit(resultIndex: number, resultCount: number): void {
+      this.resultCb?.({ resultIndex, resultCount });
+    }
+    private resultFor(term: string): SearchResultEvent {
+      if (term.length === 0) return { resultIndex: -1, resultCount: 0 };
+      if (this.autoResult !== null) return this.autoResult;
+      return autoResults.get(term) ?? { resultIndex: 0, resultCount: 1 };
+    }
+    findNext(term: string, options?: SearchCall['options']): boolean {
+      this.findNextCalls.push({ term, options });
+      const result = this.resultFor(term);
+      this.emit(result.resultIndex, result.resultCount);
+      return result.resultCount > 0;
+    }
+    findPrevious(term: string, options?: SearchCall['options']): boolean {
+      this.findPreviousCalls.push({ term, options });
+      const result = this.resultFor(term);
+      this.emit(result.resultIndex, result.resultCount);
+      return result.resultCount > 0;
+    }
+    clearDecorations(): void {
+      this.clearCalls += 1;
+    }
+    dispose(): void {
+      this.disposed = true;
+    }
+  }
+
+  class MockFitAddon {
+    fit(): void {
+      fitCalls.push(1);
+    }
+  }
+  class MockWebLinksAddon {
+    constructor(_handler: unknown) {}
+  }
+
+  return {
+    instances,
+    searchAddons,
+    autoResults,
+    fitCalls,
+    scrollCalls,
+    MockTerminal,
+    MockSearchAddon,
+    MockFitAddon,
+    MockWebLinksAddon,
+  };
+});
+
+const contractMock = vi.hoisted(() => ({
+  openTerminal: vi.fn(),
+  resizeTerminal: vi.fn(),
+  writeTerminal: vi.fn(),
+  closeTerminal: vi.fn(),
+  closeAllTerminals: vi.fn(),
+  listenTerminalOutput: vi.fn(),
+  listenTerminalExit: vi.fn(),
+  listTerminalShells: vi.fn(),
+}));
+
+const listeners = vi.hoisted(() => ({
+  exit: null as ((event: { id: string; code: number | null; signal: string | null }) => void) | null,
+  output: null as ((event: { id: string; data_base64: string }) => void) | null,
+}));
+
+vi.mock('@xterm/xterm', () => ({ Terminal: xterm.MockTerminal }));
+vi.mock('@xterm/addon-fit', () => ({ FitAddon: xterm.MockFitAddon }));
+vi.mock('@xterm/addon-search', () => ({ SearchAddon: xterm.MockSearchAddon }));
+vi.mock('@xterm/addon-web-links', () => ({ WebLinksAddon: xterm.MockWebLinksAddon }));
+vi.mock('../contract', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../contract')>();
+  return { ...actual, ...contractMock };
+});
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const SHELLS: TerminalShellInfo[] = [
+  { id: 'default', label: 'Default ($SHELL: /bin/zsh)', available: true, path: '/bin/zsh' },
+  { id: 'zsh', label: 'zsh', available: true, path: '/bin/zsh' },
+  { id: 'sh', label: 'sh', available: true, path: '/bin/sh' },
+];
+
+let container: HTMLDivElement;
+let root: Root;
+
+function defaultOpen(
+  _cols: number,
+  _rows: number,
+  _cwd: string | null,
+  shell: string | null,
+): Promise<{ id: string; title: string; cwd: string; shell: string }> {
+  const index = xterm.instances.length;
+  return Promise.resolve({
+    id: `term-${index}`,
+    title: `Terminal ${index}`,
+    cwd: '/work/project',
+    shell: shell === null || shell === 'default' ? 'zsh' : shell,
+  });
+}
+
+beforeEach(() => {
+  xterm.instances.length = 0;
+  xterm.searchAddons.length = 0;
+  xterm.fitCalls.length = 0;
+  xterm.scrollCalls.length = 0;
+  xterm.autoResults.clear();
+  listeners.exit = null;
+  listeners.output = null;
+  for (const mock of Object.values(contractMock)) mock.mockReset();
+  contractMock.openTerminal.mockImplementation(defaultOpen);
+  contractMock.resizeTerminal.mockResolvedValue(undefined);
+  contractMock.writeTerminal.mockResolvedValue(undefined);
+  contractMock.closeTerminal.mockResolvedValue(true);
+  contractMock.closeAllTerminals.mockResolvedValue(0);
+  contractMock.listenTerminalOutput.mockImplementation(async (callback) => {
+    listeners.output = callback;
+    return () => {
+      listeners.output = null;
+    };
+  });
+  contractMock.listenTerminalExit.mockImplementation(async (callback) => {
+    listeners.exit = callback;
+    return () => {
+      listeners.exit = null;
+    };
+  });
+  contractMock.listTerminalShells.mockResolvedValue(SHELLS);
+
+  // Deterministic platform: these tests run the Windows/Linux Ctrl+F path
+  // unless a test overrides navigator.platform to MacIntel.
+  Object.defineProperty(window.navigator, 'platform', {
+    value: 'Linux x86_64',
+    configurable: true,
+  });
+
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    callback(0);
+    return 1;
+  });
+  vi.stubGlobal('cancelAnimationFrame', () => undefined);
+  Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+    configurable: true,
+    get: () => 640,
+  });
+  Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+    configurable: true,
+    get: () => 320,
+  });
+
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  delete (HTMLElement.prototype as { clientWidth?: unknown }).clientWidth;
+  delete (HTMLElement.prototype as { clientHeight?: unknown }).clientHeight;
+  delete (window.navigator as { platform?: unknown }).platform;
+  delete document.documentElement.dataset.resolvedScheme;
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+async function flush(times = 10): Promise<void> {
+  await act(async () => {
+    for (let index = 0; index < times; index += 1) {
+      await Promise.resolve();
+    }
+  });
+}
+
+function render(overrides: Partial<TerminalPanelProps> = {}): void {
+  const props: TerminalPanelProps = {
+    open: true,
+    visible: true,
+    workspacePath: '/work/project',
+    shortcut: '⌘J',
+    onClosePanel: vi.fn(),
+    terminalShell: 'default',
+    terminalFontSize: 13,
+    ...overrides,
+  };
+  act(() => {
+    root.render(createElement(TerminalPanel, props));
+  });
+}
+
+function byTestId<T extends HTMLElement = HTMLElement>(id: string): T | null {
+  return container.querySelector<T>(`[data-testid="${id}"]`);
+}
+
+function searchInput(): HTMLInputElement | null {
+  return byTestId<HTMLInputElement>('terminal-search-input');
+}
+
+function statusText(): string {
+  return byTestId('terminal-search-status')?.textContent ?? '';
+}
+
+function statusTone(): string | null {
+  return byTestId('terminal-search-status')?.getAttribute('data-tone') ?? null;
+}
+
+function clickTestId(id: string): void {
+  const element = byTestId(id);
+  if (element === null) throw new Error(`Missing [data-testid="${id}"]`);
+  act(() => {
+    element.click();
+  });
+}
+
+function dispatchKey(target: EventTarget, init: KeyboardEventInit): KeyboardEvent {
+  const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
+  act(() => {
+    target.dispatchEvent(event);
+  });
+  return event;
+}
+
+function pressInput(init: KeyboardEventInit): KeyboardEvent {
+  const input = searchInput();
+  if (input === null) throw new Error('Search input is not open');
+  return dispatchKey(input, init);
+}
+
+function typeQuery(value: string): void {
+  const input = searchInput();
+  if (input === null) throw new Error('Search input is not open');
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  act(() => {
+    setter?.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+function tabButtons(): HTMLButtonElement[] {
+  return Array.from(
+    container.querySelectorAll<HTMLButtonElement>('[data-testid="terminal-tab"] .terminal-tab-main'),
+  );
+}
+
+function searchAddon(index = 0) {
+  const addon = xterm.searchAddons[index];
+  if (addon === undefined) throw new Error(`Missing search addon ${index}`);
+  return addon;
+}
+
+function terminal(index = 0) {
+  const instance = xterm.instances[index];
+  if (instance === undefined) throw new Error(`Missing terminal instance ${index}`);
+  return instance;
+}
+
+async function openSearchViaButton(): Promise<void> {
+  clickTestId('terminal-search-button');
+  await flush();
+}
+
+describe('TerminalPanel — T103 terminal search', () => {
+  it('opens from the toolbar button with accessible controls and starts idle', async () => {
+    render();
+    await flush();
+    expect(xterm.instances.length).toBe(1);
+    expect(xterm.searchAddons.length).toBe(1);
+    expect(searchAddon().attachedTo).toBe(terminal());
+    // SearchAddon 0.16 needs xterm's proposed API (decorations/selection
+    // position); the terminal must keep it enabled for search to work.
+    expect(terminal().options.allowProposedApi).toBe(true);
+    // The addon is loaded on the xterm instance (fit + web links + search).
+    expect(terminal().addons).toContain(searchAddon());
+
+    const button = byTestId<HTMLButtonElement>('terminal-search-button');
+    expect(button).not.toBeNull();
+    expect(button?.getAttribute('aria-label')).toBe('Find in terminal');
+    expect(button?.getAttribute('aria-pressed')).toBe('false');
+    expect(byTestId('terminal-search')).toBeNull();
+
+    await openSearchViaButton();
+
+    const bar = byTestId('terminal-search');
+    expect(bar?.getAttribute('role')).toBe('search');
+    expect(bar?.getAttribute('aria-label')).toBe('Find in terminal');
+    expect(button?.getAttribute('aria-pressed')).toBe('true');
+    const input = searchInput();
+    expect(input?.getAttribute('placeholder')).toBe('Find in terminal');
+    expect(input?.getAttribute('aria-label')).toBe('Find in terminal');
+    expect(input?.value).toBe('');
+    expect(document.activeElement).toBe(input);
+    expect(statusText()).toBe('Type to search');
+    expect(statusTone()).toBe('idle');
+    expect(byTestId('terminal-search-status')?.getAttribute('role')).toBe('status');
+    expect(byTestId('terminal-search-status')?.getAttribute('aria-live')).toBe('polite');
+
+    // Toggle labels + pressed states, prev/next disabled without a query.
+    expect(byTestId('terminal-search-case')?.getAttribute('aria-label')).toBe('Case sensitive');
+    expect(byTestId('terminal-search-regex')?.getAttribute('aria-label')).toBe('Regular expression');
+    expect(byTestId('terminal-search-whole-word')?.getAttribute('aria-label')).toBe('Whole word');
+    for (const id of [
+      'terminal-search-case',
+      'terminal-search-regex',
+      'terminal-search-whole-word',
+    ]) {
+      expect(byTestId(id)?.getAttribute('aria-pressed')).toBe('false');
+    }
+    expect(byTestId<HTMLButtonElement>('terminal-search-previous')?.disabled).toBe(true);
+    expect(byTestId<HTMLButtonElement>('terminal-search-next')?.disabled).toBe(true);
+    // Opening the bar alone does not call the addon.
+    expect(searchAddon().findNextCalls).toHaveLength(0);
+    expect(searchAddon().findPreviousCalls).toHaveLength(0);
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('runs a live search, shows the addon count, and steps next/previous with Enter/Shift+Enter/↑/↓ and buttons', async () => {
+    xterm.autoResults.set('error', { resultIndex: 1, resultCount: 3 });
+    render();
+    await flush();
+    await openSearchViaButton();
+    typeQuery('error');
+    await flush();
+
+    const addon = searchAddon();
+    expect(addon.findNextCalls).toHaveLength(1);
+    expect(addon.findNextCalls[0]?.term).toBe('error');
+    expect(addon.findNextCalls[0]?.options).toEqual({
+      caseSensitive: false,
+      regex: false,
+      wholeWord: false,
+      decorations: terminalSearchDecorations('dark'),
+    });
+    expect(statusText()).toBe('2 / 3');
+    expect(statusTone()).toBe('match');
+    expect(byTestId<HTMLButtonElement>('terminal-search-previous')?.disabled).toBe(false);
+    expect(byTestId<HTMLButtonElement>('terminal-search-next')?.disabled).toBe(false);
+    // Typing into the search field never reaches the PTY.
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+
+    // Enter → findNext (synchronous onDidChangeResults updates the count).
+    xterm.autoResults.set('error', { resultIndex: 2, resultCount: 3 });
+    const enter = pressInput({ key: 'Enter' });
+    await flush();
+    expect(enter.defaultPrevented).toBe(true);
+    expect(addon.findNextCalls).toHaveLength(2);
+    expect(addon.findNextCalls[1]?.term).toBe('error');
+    expect(statusText()).toBe('3 / 3');
+
+    // Shift+Enter → findPrevious.
+    xterm.autoResults.set('error', { resultIndex: 1, resultCount: 3 });
+    const shiftEnter = pressInput({ key: 'Enter', shiftKey: true });
+    await flush();
+    expect(shiftEnter.defaultPrevented).toBe(true);
+    expect(addon.findPreviousCalls).toHaveLength(1);
+    expect(addon.findPreviousCalls[0]?.term).toBe('error');
+    expect(statusText()).toBe('2 / 3');
+
+    // ArrowDown → next; ArrowUp → previous.
+    pressInput({ key: 'ArrowDown' });
+    await flush();
+    expect(addon.findNextCalls).toHaveLength(3);
+    pressInput({ key: 'ArrowUp' });
+    await flush();
+    expect(addon.findPreviousCalls).toHaveLength(2);
+
+    // Buttons call the same addon direction.
+    clickTestId('terminal-search-next');
+    await flush();
+    expect(addon.findNextCalls).toHaveLength(4);
+    clickTestId('terminal-search-previous');
+    await flush();
+    expect(addon.findPreviousCalls).toHaveLength(3);
+
+    // Options are re-sent on every step (so decorations/toggles always apply).
+    expect(addon.findPreviousCalls[2]?.options?.caseSensitive).toBe(false);
+    expect(addon.findPreviousCalls[2]?.options?.decorations).toEqual(
+      terminalSearchDecorations('dark'),
+    );
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    expect(terminal().disposed).toBe(false);
+  });
+
+  it('keeps the current match while typing and updates the count from streaming onDidChangeResults events', async () => {
+    xterm.autoResults.set('err', { resultIndex: 0, resultCount: 1 });
+    xterm.autoResults.set('error', { resultIndex: 0, resultCount: 2 });
+    render();
+    await flush();
+    await openSearchViaButton();
+    const addon = searchAddon();
+    // Opening the bar with an empty query clears any previous decorations once.
+    const clearsAfterOpen = addon.clearCalls;
+    const selectionClearsAfterOpen = terminal().clearSelectionCalls;
+
+    typeQuery('err');
+    await flush();
+    expect(addon.findNextCalls).toHaveLength(1);
+    expect(statusText()).toBe('1 / 1');
+    // Extending the query does not clear decorations first (the addon keeps
+    // the current match when it still matches the extended term).
+    expect(addon.clearCalls).toBe(clearsAfterOpen);
+    expect(terminal().clearSelectionCalls).toBe(selectionClearsAfterOpen);
+
+    typeQuery('error');
+    await flush();
+    expect(addon.findNextCalls).toHaveLength(2);
+    expect(addon.findNextCalls[1]?.term).toBe('error');
+    expect(addon.clearCalls).toBe(clearsAfterOpen);
+    expect(statusText()).toBe('1 / 2');
+
+    // Output streams in: the addon re-runs its search and fires new results.
+    act(() => addon.emit(1, 2));
+    expect(statusText()).toBe('2 / 2');
+    act(() => addon.emit(2, 5));
+    expect(statusText()).toBe('3 / 5');
+    act(() => addon.emit(-1, 3));
+    expect(statusText()).toBe('3 matches');
+    expect(statusTone()).toBe('match');
+    act(() => addon.emit(-1, 0));
+    expect(statusText()).toBe('No matches');
+    expect(statusTone()).toBe('no-match');
+    // Previous/next are disabled again while there are no matches.
+    expect(byTestId<HTMLButtonElement>('terminal-search-next')?.disabled).toBe(true);
+    expect(byTestId<HTMLButtonElement>('terminal-search-previous')?.disabled).toBe(true);
+
+    act(() => addon.emit(0, 4));
+    expect(statusText()).toBe('1 / 4');
+    expect(byTestId<HTMLButtonElement>('terminal-search-next')?.disabled).toBe(false);
+  });
+
+  it('passes Case sensitive / Regex / Whole word toggles as addon options and restarts the search from the top', async () => {
+    xterm.autoResults.set('Error', { resultIndex: 0, resultCount: 2 });
+    render();
+    await flush();
+    await openSearchViaButton();
+    typeQuery('Error');
+    await flush();
+    const addon = searchAddon();
+    expect(addon.findNextCalls).toHaveLength(1);
+
+    clickTestId('terminal-search-case');
+    await flush();
+    expect(byTestId('terminal-search-case')?.getAttribute('aria-pressed')).toBe('true');
+    expect(addon.findNextCalls).toHaveLength(2);
+    expect(addon.findNextCalls[1]?.options?.caseSensitive).toBe(true);
+    expect(addon.findNextCalls[1]?.options?.regex).toBe(false);
+    expect(addon.findNextCalls[1]?.options?.wholeWord).toBe(false);
+    // A toggle change clears decorations + selection so the search restarts at
+    // the top instead of skipping the current match.
+    expect(addon.clearCalls).toBeGreaterThanOrEqual(1);
+    expect(terminal().clearSelectionCalls).toBeGreaterThanOrEqual(1);
+    expect(statusText()).toBe('1 / 2');
+
+    clickTestId('terminal-search-regex');
+    await flush();
+    expect(byTestId('terminal-search-regex')?.getAttribute('aria-pressed')).toBe('true');
+    expect(addon.findNextCalls[2]?.options).toMatchObject({
+      caseSensitive: true,
+      regex: true,
+      wholeWord: false,
+    });
+
+    clickTestId('terminal-search-whole-word');
+    await flush();
+    expect(byTestId('terminal-search-whole-word')?.getAttribute('aria-pressed')).toBe('true');
+    expect(addon.findNextCalls[3]?.options).toMatchObject({
+      caseSensitive: true,
+      regex: true,
+      wholeWord: true,
+    });
+
+    // Toggling one flag off keeps the other flags intact.
+    clickTestId('terminal-search-case');
+    await flush();
+    expect(addon.findNextCalls[4]?.options).toMatchObject({
+      caseSensitive: false,
+      regex: true,
+      wholeWord: true,
+    });
+    expect(byTestId('terminal-search-case')?.getAttribute('aria-pressed')).toBe('false');
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+
+    // Light scheme → Light highlight decorations (resolved on each search).
+    document.documentElement.dataset.resolvedScheme = 'light';
+    clickTestId('terminal-search-regex');
+    clickTestId('terminal-search-whole-word');
+    await flush();
+    expect(addon.findNextCalls[5]?.options?.decorations).toEqual(
+      terminalSearchDecorations('light'),
+    );
+    expect(addon.findNextCalls[5]?.options?.decorations).not.toEqual(
+      terminalSearchDecorations('dark'),
+    );
+  });
+
+  it('reports an invalid regex without calling the addon and recovers when the pattern is valid', async () => {
+    xterm.autoResults.set('error', { resultIndex: 0, resultCount: 3 });
+    render();
+    await flush();
+    await openSearchViaButton();
+    typeQuery('error');
+    await flush();
+    const addon = searchAddon();
+    expect(addon.findNextCalls).toHaveLength(1);
+    expect(statusText()).toBe('1 / 3');
+
+    clickTestId('terminal-search-regex');
+    await flush();
+    expect(addon.findNextCalls).toHaveLength(2);
+    expect(addon.findNextCalls[1]?.options?.regex).toBe(true);
+
+    const callsBefore = addon.findNextCalls.length;
+    const clearsBefore = addon.clearCalls;
+    typeQuery('[');
+    await flush();
+    expect(addon.findNextCalls).toHaveLength(callsBefore);
+    expect(addon.clearCalls).toBeGreaterThan(clearsBefore);
+    expect(statusText()).toBe('Invalid regex');
+    expect(statusTone()).toBe('error');
+    expect(byTestId('terminal-search-status')?.classList.contains('is-error')).toBe(true);
+    expect(byTestId('terminal-search-status')?.getAttribute('title')).toBe(
+      'Invalid regular expression',
+    );
+    expect(byTestId<HTMLButtonElement>('terminal-search-next')?.disabled).toBe(true);
+    expect(byTestId<HTMLButtonElement>('terminal-search-previous')?.disabled).toBe(true);
+
+    // Fixing the pattern resumes the live search and clears the error.
+    xterm.autoResults.set('foo|bar', { resultIndex: 1, resultCount: 2 });
+    typeQuery('foo|bar');
+    await flush();
+    expect(addon.findNextCalls).toHaveLength(callsBefore + 1);
+    expect(addon.findNextCalls[callsBefore]?.term).toBe('foo|bar');
+    expect(addon.findNextCalls[callsBefore]?.options?.regex).toBe(true);
+    expect(statusText()).toBe('2 / 2');
+    expect(statusTone()).toBe('match');
+    expect(byTestId('terminal-search-status')?.getAttribute('title')).toBeNull();
+
+    // Turning regex off makes the same bracketed text a plain literal query.
+    typeQuery('[');
+    await flush();
+    expect(statusText()).toBe('Invalid regex');
+    clickTestId('terminal-search-regex');
+    await flush();
+    expect(statusTone()).not.toBe('error');
+    expect(addon.findNextCalls.at(-1)?.term).toBe('[');
+    expect(addon.findNextCalls.at(-1)?.options?.regex).toBe(false);
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('Esc closes the bar, clears decorations + selection, restores terminal focus and remembers the query; reopening restarts from the top', async () => {
+    xterm.autoResults.set('error', { resultIndex: 0, resultCount: 3 });
+    render();
+    await flush();
+    await openSearchViaButton();
+    typeQuery('error');
+    await flush();
+    const addon = searchAddon();
+    const terminalInstance = terminal();
+    const clearsBefore = addon.clearCalls;
+    const selectionClearsBefore = terminalInstance.clearSelectionCalls;
+    const focusBefore = terminalInstance.focusCalls;
+
+    const escape = pressInput({ key: 'Escape' });
+    await flush();
+    expect(escape.defaultPrevented).toBe(true);
+    expect(byTestId('terminal-search')).toBeNull();
+    expect(searchInput()).toBeNull();
+    expect(addon.clearCalls).toBeGreaterThan(clearsBefore);
+    expect(terminalInstance.clearSelectionCalls).toBeGreaterThan(selectionClearsBefore);
+    expect(terminalInstance.focusCalls).toBeGreaterThan(focusBefore);
+    expect(byTestId('terminal-search-button')?.getAttribute('aria-pressed')).toBe('false');
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+
+    // Reopen: the query + toggles are remembered and the search is re-run from
+    // the top (decorations/selection cleared first), with the query selected.
+    xterm.autoResults.set('error', { resultIndex: 0, resultCount: 3 });
+    const nextCallsBefore = addon.findNextCalls.length;
+    const clearsBeforeReopen = addon.clearCalls;
+    const selectionClearsBeforeReopen = terminalInstance.clearSelectionCalls;
+    await openSearchViaButton();
+    const reopened = searchInput();
+    expect(reopened?.value).toBe('error');
+    expect(document.activeElement).toBe(reopened);
+    expect(reopened?.selectionStart).toBe(0);
+    expect(reopened?.selectionEnd).toBe('error'.length);
+    expect(addon.findNextCalls).toHaveLength(nextCallsBefore + 1);
+    expect(addon.findNextCalls.at(-1)?.term).toBe('error');
+    expect(addon.clearCalls).toBeGreaterThan(clearsBeforeReopen);
+    expect(terminalInstance.clearSelectionCalls).toBeGreaterThan(selectionClearsBeforeReopen);
+    expect(statusText()).toBe('1 / 3');
+
+    // The X button closes and restores terminal focus too.
+    const focusBeforeX = terminalInstance.focusCalls;
+    clickTestId('terminal-search-close');
+    await flush();
+    expect(byTestId('terminal-search')).toBeNull();
+    expect(terminalInstance.focusCalls).toBeGreaterThan(focusBeforeX);
+
+    // Esc from a (non-input) toggle button also closes + focuses the terminal.
+    await openSearchViaButton();
+    clickTestId('terminal-search-regex');
+    await flush();
+    const regexButton = byTestId<HTMLButtonElement>('terminal-search-regex');
+    regexButton?.focus();
+    const focusBeforeButtonEsc = terminalInstance.focusCalls;
+    dispatchKey(regexButton as HTMLElement, { key: 'Escape' });
+    await flush();
+    expect(byTestId('terminal-search')).toBeNull();
+    expect(terminalInstance.focusCalls).toBeGreaterThan(focusBeforeButtonEsc);
+    // Toggle state survived (regex is still on) even though the bar closed.
+    await openSearchViaButton();
+    expect(byTestId('terminal-search-regex')?.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('Ctrl+F in xterm opens the search without sending ^F to the shell; normal keys and existing chords are unchanged', async () => {
+    render();
+    await flush();
+    const terminalInstance = terminal();
+    const addon = searchAddon();
+    const callsBefore = addon.findNextCalls.length;
+
+    // Ctrl+F while the terminal has focus → handled here, never onData/PTY.
+    const findEvent = new KeyboardEvent('keydown', {
+      key: 'f',
+      code: 'KeyF',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    let handled = true;
+    act(() => {
+      handled = terminalInstance.keyHandler?.(findEvent) ?? true;
+    });
+    await flush();
+    expect(handled).toBe(false);
+    expect(findEvent.defaultPrevented).toBe(true);
+    expect(byTestId('terminal-search')).not.toBeNull();
+    expect(document.activeElement).toBe(searchInput());
+    expect(terminalInstance.dataCb).toBeTypeOf('function');
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+
+    // Typing in the query still never reaches onData/terminal_write.
+    typeQuery('needle');
+    await flush();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    expect(addon.findNextCalls).toHaveLength(callsBefore + 1);
+
+    // Esc closes and normal typing goes back to the shell (onData → terminal_write).
+    pressInput({ key: 'Escape' });
+    await flush();
+    const plain = new KeyboardEvent('keydown', {
+      key: 'a',
+      code: 'KeyA',
+      bubbles: true,
+      cancelable: true,
+    });
+    let plainHandled = false;
+    act(() => {
+      plainHandled = terminalInstance.keyHandler?.(plain) ?? false;
+    });
+    expect(plainHandled).toBe(true);
+    expect(plain.defaultPrevented).toBe(false);
+    act(() => terminalInstance.dataCb?.('a'));
+    expect(contractMock.writeTerminal).toHaveBeenCalledWith('term-1', 'a');
+
+    // Existing toggle chord (Ctrl+J) is still passed up to App and does not
+    // open the terminal search.
+    const toggle = new KeyboardEvent('keydown', {
+      key: 'j',
+      code: 'KeyJ',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    let toggleHandled = true;
+    act(() => {
+      toggleHandled = terminalInstance.keyHandler?.(toggle) ?? true;
+    });
+    await flush();
+    expect(toggleHandled).toBe(false);
+    expect(byTestId('terminal-search')).toBeNull();
+
+    // Ctrl+F on a panel control (tab button) opens it via the panel handler;
+    // the same chord outside the panel (e.g. composer focus) does nothing here.
+    const tab = tabButtons()[0];
+    const controlEvent = dispatchKey(tab as HTMLElement, {
+      key: 'f',
+      code: 'KeyF',
+      ctrlKey: true,
+    });
+    await flush();
+    expect(controlEvent.defaultPrevented).toBe(true);
+    expect(byTestId('terminal-search')).not.toBeNull();
+    expect(document.activeElement).toBe(searchInput());
+    pressInput({ key: 'Escape' });
+    await flush();
+
+    const outside = dispatchKey(document.body, { key: 'f', code: 'KeyF', ctrlKey: true });
+    await flush();
+    expect(outside.defaultPrevented).toBe(false);
+    expect(byTestId('terminal-search')).toBeNull();
+  });
+
+  it('uses ⌘F on macOS and leaves Ctrl+F for the shell', async () => {
+    Object.defineProperty(window.navigator, 'platform', {
+      value: 'MacIntel',
+      configurable: true,
+    });
+    render();
+    await flush();
+    const terminalInstance = terminal();
+
+    const ctrlF = new KeyboardEvent('keydown', {
+      key: 'f',
+      code: 'KeyF',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    let ctrlHandled = false;
+    act(() => {
+      ctrlHandled = terminalInstance.keyHandler?.(ctrlF) ?? false;
+    });
+    await flush();
+    expect(ctrlHandled).toBe(true);
+    expect(ctrlF.defaultPrevented).toBe(false);
+    expect(byTestId('terminal-search')).toBeNull();
+
+    const metaF = new KeyboardEvent('keydown', {
+      key: 'f',
+      code: 'KeyF',
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    let metaHandled = true;
+    act(() => {
+      metaHandled = terminalInstance.keyHandler?.(metaF) ?? true;
+    });
+    await flush();
+    expect(metaHandled).toBe(false);
+    expect(metaF.defaultPrevented).toBe(true);
+    expect(byTestId('terminal-search')).not.toBeNull();
+    expect(document.activeElement).toBe(searchInput());
+    // Toolbar tooltip + menu kbd use the macOS label.
+    expect(byTestId('terminal-search-button')?.getAttribute('title')).toContain('⌘F');
+    // ⌘F inside the query selects the existing query (browser-find style).
+    typeQuery('needle');
+    await flush();
+    const input = searchInput() as HTMLInputElement;
+    input.setSelectionRange(1, 3);
+    const again = dispatchKey(input, { key: 'f', code: 'KeyF', metaKey: true });
+    expect(again.defaultPrevented).toBe(true);
+    expect(input.selectionStart).toBe(0);
+    expect(input.selectionEnd).toBe('needle'.length);
+    expect(byTestId('terminal-search')).not.toBeNull();
+  });
+
+  it('opens from the right-click menu (Find in terminal · shortcut hint) and closes on Esc from a toggle', async () => {
+    render();
+    await flush();
+    const pane = byTestId('terminal-pane');
+    if (pane === null) throw new Error('Missing terminal pane');
+    act(() => {
+      pane.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 120 }),
+      );
+    });
+    await flush();
+    expect(byTestId('terminal-context-menu')).not.toBeNull();
+    const findItem = byTestId<HTMLButtonElement>('terminal-menu-find');
+    expect(findItem?.textContent).toContain('Find in terminal');
+    expect(findItem?.querySelector('kbd')?.textContent).toBe('Ctrl+F');
+
+    clickTestId('terminal-menu-find');
+    await flush();
+    expect(byTestId('terminal-context-menu')).toBeNull();
+    expect(byTestId('terminal-search')).not.toBeNull();
+    expect(document.activeElement).toBe(searchInput());
+    expect(searchAddon().findNextCalls).toHaveLength(0);
+
+    // Toggle button mousedown keeps focus in the input.
+    typeQuery('error');
+    await flush();
+    const caseButton = byTestId<HTMLButtonElement>('terminal-search-case');
+    const mouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    act(() => {
+      caseButton?.dispatchEvent(mouseDown);
+    });
+    expect(mouseDown.defaultPrevented).toBe(true);
+    // The toolbar button is now pressed; clicking it toggles the bar closed and
+    // restores terminal focus.
+    expect(byTestId('terminal-search-button')?.getAttribute('aria-pressed')).toBe('true');
+    const focusBefore = terminal().focusCalls;
+    clickTestId('terminal-search-button');
+    await flush();
+    expect(byTestId('terminal-search')).toBeNull();
+    expect(terminal().focusCalls).toBeGreaterThan(focusBefore);
+  });
+
+  it('re-targets the active tab on tab switch, ignores inactive addon events, and closes when the last tab closes', async () => {
+    const onClosePanel = vi.fn();
+    render({ onClosePanel });
+    await flush();
+    // Create a second terminal (becomes active).
+    clickTestId('terminal-new-tab');
+    await flush();
+    expect(xterm.instances).toHaveLength(2);
+    expect(xterm.searchAddons).toHaveLength(2);
+    const [addonA, addonB] = [searchAddon(0), searchAddon(1)];
+    addonA.autoResult = { resultIndex: 1, resultCount: 4 };
+    addonB.autoResult = { resultIndex: 0, resultCount: 2 };
+
+    // Switch to tab 1, open the search there and type 'alpha' → 2 / 4 in A.
+    act(() => tabButtons()[0]?.click());
+    await flush();
+    await openSearchViaButton();
+    typeQuery('alpha');
+    await flush();
+    expect(addonA.findNextCalls).toHaveLength(1);
+    expect(statusText()).toBe('2 / 4');
+
+    // An event from the inactive tab's addon must not change the count.
+    act(() => addonB.emit(0, 99));
+    expect(statusText()).toBe('2 / 4');
+
+    // Switch to tab 2: the search is retargeted to B's terminal, A's
+    // decorations/selection cleared, B searched from its top and the input
+    // keeps focus.
+    const clearsA = addonA.clearCalls;
+    const clearsB = addonB.clearCalls;
+    const selectionsA = terminal(0).clearSelectionCalls;
+    act(() => tabButtons()[1]?.click());
+    await flush();
+    expect(addonA.clearCalls).toBeGreaterThan(clearsA);
+    expect(terminal(0).clearSelectionCalls).toBeGreaterThan(selectionsA);
+    expect(addonB.clearCalls).toBeGreaterThan(clearsB);
+    expect(addonB.findNextCalls).toHaveLength(1);
+    expect(addonB.findNextCalls[0]?.term).toBe('alpha');
+    expect(statusText()).toBe('1 / 2');
+    expect(document.activeElement).toBe(searchInput());
+    // A late event from the now-inactive A addon is ignored as well.
+    act(() => addonA.emit(0, 50));
+    expect(statusText()).toBe('1 / 2');
+
+    // Switch back to tab 1 → A re-searched, count comes from A again.
+    act(() => tabButtons()[0]?.click());
+    await flush();
+    expect(addonA.findNextCalls).toHaveLength(2);
+    expect(statusText()).toBe('2 / 4');
+
+    // Close the active tab: B becomes active, is searched, and A's addon +
+    // result listener are disposed with its terminal.
+    const closeButtons = () =>
+      Array.from(
+        container.querySelectorAll<HTMLButtonElement>('[data-testid="terminal-tab-close"]'),
+      );
+    act(() => closeButtons()[0]?.click());
+    await flush();
+    expect(addonA.disposed).toBe(true);
+    expect(addonA.resultCb).toBeNull();
+    expect(terminal(0).disposed).toBe(true);
+    expect(addonB.findNextCalls).toHaveLength(2);
+    expect(statusText()).toBe('1 / 2');
+    expect(byTestId('terminal-search')).not.toBeNull();
+    expect(document.activeElement).toBe(searchInput());
+
+    // Closing the last tab closes the panel + search bar and disposes its addon.
+    act(() => closeButtons()[0]?.click());
+    await flush();
+    expect(onClosePanel).toHaveBeenCalledTimes(1);
+    expect(addonB.disposed).toBe(true);
+    expect(addonB.resultCb).toBeNull();
+    expect(byTestId('terminal-search')).toBeNull();
+
+    // Reopening the panel (App flips open false → true) mounts a fresh
+    // terminal with the search still closed.
+    render({ onClosePanel, open: false });
+    await flush();
+    render({ onClosePanel });
+    await flush();
+    expect(xterm.instances).toHaveLength(3);
+    expect(xterm.searchAddons).toHaveLength(3);
+    expect(byTestId('terminal-search')).toBeNull();
+    expect(searchAddon(2).findNextCalls).toHaveLength(0);
+    expect(searchAddon(2).clearCalls).toBe(0);
+  });
+
+  it('replaces the SearchAddon after Clear and Restart so stale cached matches/highlights reset', async () => {
+    xterm.autoResults.set('alpha', { resultIndex: 0, resultCount: 2 });
+    render();
+    await flush();
+    await openSearchViaButton();
+    typeQuery('alpha');
+    await flush();
+    const firstAddon = searchAddon();
+    expect(statusText()).toBe('1 / 2');
+    expect(firstAddon.findNextCalls).toHaveLength(1);
+    expect(xterm.searchAddons).toHaveLength(1);
+
+    // Clear via the right-click menu → term.clear(), then a fresh SearchAddon
+    // (the old one's line cache would still hold the pre-clear rows) and a
+    // fresh search on the cleared buffer (mock reports no matches afterwards).
+    const pane = byTestId('terminal-pane');
+    if (pane === null) throw new Error('Missing terminal pane');
+    act(() => {
+      pane.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 100, clientY: 100 }),
+      );
+    });
+    await flush();
+    xterm.autoResults.set('alpha', { resultIndex: -1, resultCount: 0 });
+    const selectionClearsBefore = terminal().clearSelectionCalls;
+    clickTestId('terminal-menu-clear');
+    await flush();
+    expect(terminal().clearCalls).toBe(1);
+    expect(xterm.searchAddons).toHaveLength(2);
+    const clearedAddon = searchAddon(1);
+    expect(clearedAddon).not.toBe(firstAddon);
+    expect(firstAddon.disposed).toBe(true);
+    expect(firstAddon.resultCb).toBeNull();
+    // The old addon is not reused for the cleared buffer.
+    expect(firstAddon.findNextCalls).toHaveLength(1);
+    expect(clearedAddon.findNextCalls).toHaveLength(1);
+    expect(clearedAddon.findNextCalls[0]?.term).toBe('alpha');
+    expect(clearedAddon.clearCalls).toBeGreaterThanOrEqual(1);
+    expect(terminal().clearSelectionCalls).toBeGreaterThan(selectionClearsBefore);
+    expect(statusText()).toBe('No matches');
+    expect(statusTone()).toBe('no-match');
+    expect(byTestId('terminal-search')).not.toBeNull();
+
+    // Exit the shell and Restart: reset() wipes the buffer; the same terminal
+    // stays mounted with another fresh addon and the query is re-run.
+    act(() => listeners.exit?.({ id: 'term-1', code: 0, signal: null }));
+    await flush();
+    expect(byTestId('terminal-exit-overlay')).not.toBeNull();
+    xterm.autoResults.set('alpha', { resultIndex: 0, resultCount: 1 });
+    clickTestId('terminal-restart-button');
+    await flush();
+    expect(terminal().resetCalls).toBe(1);
+    expect(xterm.searchAddons).toHaveLength(3);
+    const restartedAddon = searchAddon(2);
+    expect(clearedAddon.disposed).toBe(true);
+    expect(clearedAddon.resultCb).toBeNull();
+    expect(restartedAddon.findNextCalls).toHaveLength(1);
+    expect(restartedAddon.findNextCalls[0]?.term).toBe('alpha');
+    expect(statusText()).toBe('1 / 1');
+    expect(byTestId('terminal-search')).not.toBeNull();
+    expect(firstAddon.disposed).toBe(true);
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(2);
+    // The restarted shell must not steal focus from the open search field.
+    expect(document.activeElement).toBe(searchInput());
+  });
+
+  it('closes the search when the panel is hidden or the workspace changes, and never searches while closed', async () => {
+    render({ open: false, visible: false });
+    await flush();
+    // No terminal/xterm is mounted while the panel is closed.
+    expect(xterm.instances).toHaveLength(0);
+    expect(xterm.searchAddons).toHaveLength(0);
+    expect(byTestId('terminal-search')).toBeNull();
+
+    render();
+    await flush();
+    expect(xterm.instances).toHaveLength(1);
+    await openSearchViaButton();
+    xterm.autoResults.set('alpha', { resultIndex: 0, resultCount: 1 });
+    typeQuery('alpha');
+    await flush();
+    const addon = searchAddon();
+    const callsBefore = addon.findNextCalls.length;
+
+    // Hide/close the panel (⌘J / X): bar closes, decorations cleared, shells stay.
+    const clearsBeforeHide = addon.clearCalls;
+    render({ open: false });
+    await flush();
+    expect(byTestId('terminal-search')).toBeNull();
+    expect(addon.clearCalls).toBeGreaterThan(clearsBeforeHide);
+    expect(addon.findNextCalls).toHaveLength(callsBefore);
+    expect(xterm.instances).toHaveLength(1);
+    expect(terminal().disposed).toBe(false);
+
+    // Reopen: same shell/runtime (no respawn), search stays closed, no new search.
+    render();
+    await flush();
+    expect(xterm.instances).toHaveLength(1);
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(1);
+    expect(byTestId('terminal-search')).toBeNull();
+    expect(addon.findNextCalls).toHaveLength(callsBefore);
+
+    // Visible=false (Home/Search/Settings) behaves the same and marks the bar
+    // hidden immediately; returning to the workbench keeps the search closed.
+    await openSearchViaButton();
+    await flush();
+    const clearsBeforeVisible = addon.clearCalls;
+    render({ visible: false });
+    await flush();
+    expect(byTestId('terminal-search')).toBeNull();
+    expect(addon.clearCalls).toBeGreaterThan(clearsBeforeVisible);
+    render();
+    await flush();
+    expect(byTestId('terminal-search')).toBeNull();
+    expect(xterm.instances).toHaveLength(1);
+
+    // Workspace switch: search state (query + toggles) resets with the shells.
+    await openSearchViaButton();
+    clickTestId('terminal-search-regex');
+    await flush();
+    typeQuery('alpha');
+    await flush();
+    expect(searchInput()?.value).toBe('alpha');
+    const oldAddon = searchAddon();
+    render({ workspacePath: '/work/other' });
+    await flush();
+    expect(oldAddon.disposed).toBe(true);
+    expect(xterm.instances).toHaveLength(2);
+    expect(byTestId('terminal-search')).toBeNull();
+    await openSearchViaButton();
+    expect(searchInput()?.value).toBe('');
+    expect(byTestId('terminal-search-regex')?.getAttribute('aria-pressed')).toBe('false');
+    expect(statusText()).toBe('Type to search');
+  });
+
+  it('keeps the search open across font-size changes and disposes the addon + listener on unmount', async () => {
+    xterm.autoResults.set('alpha', { resultIndex: 0, resultCount: 2 });
+    render();
+    await flush();
+    await openSearchViaButton();
+    typeQuery('alpha');
+    await flush();
+    const addon = searchAddon();
+    expect(statusText()).toBe('1 / 2');
+    const callsBefore = addon.findNextCalls.length;
+
+    // T96 live font-size change: the search UI/state + addon are untouched.
+    render({ terminalFontSize: 18 });
+    await flush();
+    expect(terminal().options.fontSize).toBe(18);
+    expect(byTestId('terminal-search')).not.toBeNull();
+    expect(searchInput()?.value).toBe('alpha');
+    expect(statusText()).toBe('1 / 2');
+    expect(xterm.searchAddons).toHaveLength(1);
+    expect(addon.disposed).toBe(false);
+    expect(addon.findNextCalls).toHaveLength(callsBefore);
+    expect(searchAddon()).toBe(addon);
+
+    // Unmount while the search is open: addon + results listener are disposed
+    // together with the terminal, and all PTYs are closed.
+    act(() => root.unmount());
+    expect(addon.disposed).toBe(true);
+    expect(addon.resultCb).toBeNull();
+    expect(terminal().disposed).toBe(true);
+    expect(contractMock.closeAllTerminals).toHaveBeenCalled();
+    // Recreate a root so the shared afterEach unmount is a clean no-op.
+    root = createRoot(container);
+  });
+});
