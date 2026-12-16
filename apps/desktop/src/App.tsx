@@ -9230,6 +9230,42 @@ export function App() {
     state.overview?.sessions,
   ]);
 
+  // T73/T71: persisted tabs can outlive their sessions (empty sessions pruned
+  // by T71, deleted in another window, or rows from an older install). Once
+  // the global overview is available, silently drop tabs whose session is no
+  // longer known anywhere — never active, running or pinned tabs, and never
+  // while the lists themselves are still loading.
+  useEffect(() => {
+    if (state.phase !== 'ready' || state.setupReconfigure || state.overview === null) return;
+    const cur = ref.current;
+    const known = new Set<string>();
+    for (const session of cur.board.sessions) known.add(session.id);
+    for (const session of cur.overview?.sessions ?? []) known.add(session.id);
+    if (cur.board.activeSessionId !== null) known.add(cur.board.activeSessionId);
+    const running = runningSessionIdsForTabs(cur.board);
+    const pinned = new Set(cur.sessionUi.pinned);
+    const prefs = cur.preferences;
+    const { tabs: nextTabs, closed } = pruneTabs(
+      prefs.openTabs,
+      cur.board.activeSessionId,
+      (sessionId) => !known.has(sessionId) && !pinned.has(sessionId) && !running.has(sessionId),
+    );
+    if (closed.length === 0) return;
+    const activeStillOpen = nextTabs.some((tab) => tab.id === prefs.activeTabId);
+    updatePreferences({
+      openTabs: nextTabs,
+      ...(activeStillOpen ? null : { activeTabId: null }),
+    });
+  }, [
+    state.phase,
+    state.setupReconfigure,
+    state.overview,
+    state.board.sessions,
+    state.board.activeSessionId,
+    state.sessionUi.pinned,
+    tabRunningKey,
+  ]);
+
   // --- Derived view state --------------------------------------------------
   const board = state.board;
   // T23: queued follow-ups for the active session (the `new` bucket before any
