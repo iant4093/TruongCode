@@ -29,6 +29,7 @@ const BASE: PaletteCommandInput = {
   inspectorOpen: false,
   canPrevious: true,
   canNext: true,
+  canUnseen: true,
   canCycleVariant: true,
 };
 const commandInput = (overrides: Partial<PaletteCommandInput> = {}) => ({ ...BASE, ...overrides });
@@ -63,6 +64,8 @@ describe('paletteCommands', () => {
       'toggle-files',
       'previous-session',
       'next-session',
+      'previous-unseen',
+      'next-unseen',
       'open-project',
       'settings',
       'rename-session',
@@ -82,7 +85,7 @@ describe('paletteCommands', () => {
       'cycle-variant',
       'focus-composer',
     ]);
-    expect(commands).toHaveLength(26);
+    expect(commands).toHaveLength(28);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -97,6 +100,12 @@ describe('paletteCommands', () => {
     expect(byId['toggle-files']?.disabled).toBeFalsy();
     expect(byId['previous-session']?.shortcut).toBe('⌥↑');
     expect(byId['next-session']?.shortcut).toBe('⌥↓');
+    expect(byId['previous-unseen']?.label).toBe('Previous unread session');
+    expect(byId['previous-unseen']?.shortcut).toBe('⌥⇧↑');
+    expect(byId['next-unseen']?.label).toBe('Next unread session');
+    expect(byId['next-unseen']?.shortcut).toBe('⌥⇧↓');
+    expect(byId['previous-unseen']?.disabled).toBeFalsy();
+    expect(byId['next-unseen']?.disabled).toBeFalsy();
     expect(byId['open-project']?.shortcut).toBe('⌘O');
     expect(byId.settings?.shortcut).toBe('⌘,');
     expect(byId['rename-session']?.shortcut).toBe('⌃R');
@@ -231,6 +240,19 @@ describe('paletteCommands', () => {
     expect(byId['previous-session']?.disabledReason).toBe('No previous session');
     expect(byId['next-session']?.disabled).toBe(true);
     expect(byId['next-session']?.disabledReason).toBe('No next session');
+  });
+
+  it('disables previous/next unread session when no unseen session exists', () => {
+    const none = Object.fromEntries(
+      paletteCommands(commandInput({ canUnseen: false })).map((c) => [c.id, c]),
+    );
+    expect(none['previous-unseen']?.disabled).toBe(true);
+    expect(none['previous-unseen']?.disabledReason).toBe('No unseen sessions');
+    expect(none['next-unseen']?.disabled).toBe(true);
+    expect(none['next-unseen']?.disabledReason).toBe('No unseen sessions');
+    // The stateful commands stay independent from the unseen list.
+    expect(none['previous-session']?.disabled).toBeFalsy();
+    expect(none['next-session']?.disabled).toBeFalsy();
   });
 });
 
@@ -443,13 +465,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(26);
+    expect(all.commands).toHaveLength(28);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(28);
+    expect(all.entries).toHaveLength(30);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[26]?.kind).toBe('session');
+    expect(all.entries[28]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[26] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[28] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([
@@ -459,6 +481,8 @@ describe('paletteResults + keyboard navigation', () => {
       'find-in-session',
       'previous-session',
       'next-session',
+      'previous-unseen',
+      'next-unseen',
       'rename-session',
       'export-session',
       'save-session-export',
@@ -467,9 +491,9 @@ describe('paletteResults + keyboard navigation', () => {
       'delete-session',
     ]);
     expect(filtered.sessions.map((s) => s.id)).toEqual(['aurora-1']);
-    expect(filtered.entries).toHaveLength(13);
+    expect(filtered.entries).toHaveLength(15);
     // Commands come before recent sessions in keyboard order.
-    expect(filtered.entries[12]?.kind).toBe('session');
+    expect(filtered.entries[14]?.kind).toBe('session');
   });
 
   it('orders pinned recent sessions first in palette results', () => {

@@ -202,6 +202,8 @@ describe('shortcutHints', () => {
       cycleVariant: '⇧⌘D',
       previousSession: '⌥↑',
       nextSession: '⌥↓',
+      previousUnseen: '⌥⇧↑',
+      nextUnseen: '⌥⇧↓',
       rename: '⌃R',
       find: '⌘F',
       findNext: '⌘G',
@@ -229,6 +231,8 @@ describe('shortcutHints', () => {
       cycleVariant: 'Ctrl+Shift+D',
       previousSession: 'Alt+↑',
       nextSession: 'Alt+↓',
+      previousUnseen: 'Alt+Shift+↑',
+      nextUnseen: 'Alt+Shift+↓',
       rename: 'Ctrl+R',
       find: 'Ctrl+F',
       findNext: 'Ctrl+G',
@@ -302,6 +306,8 @@ describe('shortcutAria (T50)', () => {
     expect(mac.openSettings).toBe('Meta+,');
     expect(mac.renameSession).toBe('Control+R');
     expect(mac.previousSession).toBe('Alt+ArrowUp');
+    expect(mac.previousUnseen).toBe('Alt+Shift+ArrowUp');
+    expect(mac.nextUnseen).toBe('Alt+Shift+ArrowDown');
 
     const win = shortcutAria(false);
     expect(win.toggleHome).toBe('Control+B');
@@ -314,6 +320,8 @@ describe('shortcutAria (T50)', () => {
     expect(win.toggleTerminal).toBe('Control+J Control+`');
     expect(win.renameSession).toBe('Control+R');
     expect(win.previousSession).toBe('Alt+ArrowUp');
+    expect(win.previousUnseen).toBe('Alt+Shift+ArrowUp');
+    expect(win.nextUnseen).toBe('Alt+Shift+ArrowDown');
   });
 
   it('follows overrides (including four chords), drops unbound entries and falls back on invalid data', () => {

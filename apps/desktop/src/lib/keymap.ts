@@ -70,6 +70,8 @@ export type KeymapActionId =
   | 'toggleSidebar'
   | 'previousSession'
   | 'nextSession'
+  | 'previousUnseen'
+  | 'nextUnseen'
   | 'renameSession'
   | 'archiveSession'
   | 'toggleAutoAccept'
@@ -249,6 +251,24 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     label: 'Next session',
     description: 'Open the next session in this workspace',
     defaults: { mac: ['Alt+ArrowDown'], other: ['Alt+ArrowDown'] },
+  },
+  {
+    id: 'previousUnseen',
+    group: 'sessions',
+    label: 'Previous unread session',
+    description:
+      'Open the previous unseen session that needs attention; wraps across every visible project',
+    // OpenCode `session.previous.unseen`: shift+alt+up.
+    defaults: { mac: ['Alt+Shift+ArrowUp'], other: ['Alt+Shift+ArrowUp'] },
+  },
+  {
+    id: 'nextUnseen',
+    group: 'sessions',
+    label: 'Next unread session',
+    description:
+      'Open the next unseen session that needs attention; wraps across every visible project',
+    // OpenCode `session.next.unseen`: shift+alt+down.
+    defaults: { mac: ['Alt+Shift+ArrowDown'], other: ['Alt+Shift+ArrowDown'] },
   },
   {
     id: 'renameSession',
@@ -1213,7 +1233,16 @@ const DEFAULT_SWALLOW: { mac: Set<string>; other: Set<string> } = {
 function buildDefaultSwallow(isMac: boolean): Set<string> {
   const chords = new Set<string>();
   for (const action of KEYMAP_ACTIONS) {
-    if (action.id === 'previousSession' || action.id === 'nextSession') continue;
+    // Arrow navigation defaults stay native when unbound so text selection and
+    // caret movement keep working in inputs.
+    if (
+      action.id === 'previousSession' ||
+      action.id === 'nextSession' ||
+      action.id === 'previousUnseen' ||
+      action.id === 'nextUnseen'
+    ) {
+      continue;
+    }
     for (const chord of defaultsFor(action.id, isMac)) chords.add(chord);
   }
   return chords;

@@ -33,6 +33,7 @@ import {
   FOLLOW_UP_BEHAVIOR_NOTE,
   FOLLOW_UP_BEHAVIOR_OPTIONS,
   INTERFACE_LAYOUT_OPTIONS,
+  INTERFACE_LAYOUT_NOTE,
   questionSubmitKeyNote,
   questionSubmitKeyOptions,
   COLOR_SCHEME_OPTIONS,
@@ -190,7 +191,7 @@ export function PreferencesPanel({
 
       <SectionTitle>Interface</SectionTitle>
       <div className="card settings-pref-card" role="group" aria-label="Interface layout">
-        <Row title="Interface layout" description="Side tabs or top tabs.">
+        <Row title="Interface layout" description={INTERFACE_LAYOUT_NOTE}>
           <SegmentedControl
             label="Interface layout"
             value={preferences.interfaceLayout}
@@ -212,6 +213,16 @@ export function PreferencesPanel({
               onChange={(next) => onChangePreferences({ sidebarVisible: next })}
               label="Show sidebar"
             />
+          </Row>
+        )}
+        {preferences.interfaceLayout === 'inbox' && (
+          <Row
+            title="Sidebar"
+            description="Inbox always keeps the sidebar open. Top tabs are hidden while Inbox is active; your open tabs are kept for switching back."
+          >
+            <span data-testid="inbox-layout-note">
+              <Badge tone="muted">Always on</Badge>
+            </span>
           </Row>
         )}
       </div>

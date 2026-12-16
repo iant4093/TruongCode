@@ -40,8 +40,11 @@ export type ReduceMotionPref = 'system' | 'on' | 'off';
 export type ZoomPercent = 90 | 100 | 110 | 120;
 export type UiFontId = 'system' | 'sans' | 'serif';
 export type CodeFontId = 'system' | 'menlo' | 'sfmono' | 'consolas' | 'courier';
-/** T22 interface layout: current sidebar + tabs (default) or OpenCode-style Top tabs. */
-export type InterfaceLayout = 'side' | 'top';
+/**
+ * T22 + T66 interface layout: current sidebar + tabs (default), OpenCode-style
+ * Top tabs, or Inbox — the sidebar sorts sessions by what needs you.
+ */
+export type InterfaceLayout = 'side' | 'top' | 'inbox';
 /**
  * T55 follow-up behavior while the agent works: **Steer** (default, OpenCode's
  * default) injects the prompt into the running turn at the next step boundary;
@@ -104,9 +107,9 @@ export interface UiPreferences {
   hiddenModels: string[];
   /** Model ids starred in the searchable model picker (T18); shown as a Favourites section. */
   favouriteModels: string[];
-  /** T22 interface layout: Side tabs (default, sidebar) or Top tabs (no sidebar, top tab bar). */
+  /** T22/T66 interface layout: Side tabs (default), Top tabs (no sidebar) or Inbox (status-sorted sidebar). */
   interfaceLayout: InterfaceLayout;
-  /** T22 sidebar visibility in Side tabs (toggled with ⇧⌘B; persists). */
+  /** T22 sidebar visibility in Side tabs (toggled with ⇧⌘B; persists). Inbox always keeps its sidebar. */
   sidebarVisible: boolean;
   /** T22 open session tabs (id + sessionId; duplicates share a sessionId), max 15. */
   openTabs: OpenTab[];
@@ -156,7 +159,17 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
 export const INTERFACE_LAYOUT_OPTIONS: ReadonlyArray<readonly [InterfaceLayout, string]> = [
   ['side', 'Side tabs'],
   ['top', 'Top tabs'],
+  ['inbox', 'Inbox'],
 ];
+
+/** T66 Preferences copy: OpenCode's Inbox description, covering all three layouts. */
+export const INTERFACE_LAYOUT_NOTE =
+  'Side tabs, top tabs, or Inbox — the sidebar sorts sessions by what needs you.';
+
+/** True for layouts that render the sidebar (Side tabs and Inbox). */
+export function interfaceLayoutHasSidebar(layout: InterfaceLayout): boolean {
+  return layout !== 'top';
+}
 
 /** T55 Preferences → Follow-up behavior options (Steer first = default). */
 export const FOLLOW_UP_BEHAVIOR_OPTIONS: ReadonlyArray<readonly [FollowUpBehavior, string]> = [
@@ -283,7 +296,10 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
   const schemeOk = raw.colorScheme === 'dark' || raw.colorScheme === 'light' || raw.colorScheme === 'system';
   const uiFontOk = UI_FONT_OPTIONS.some(([value]) => value === raw.uiFont);
   const codeFontOk = CODE_FONT_OPTIONS.some(([value]) => value === raw.codeFont);
-  const layoutOk = raw.interfaceLayout === 'side' || raw.interfaceLayout === 'top';
+  const layoutOk =
+    raw.interfaceLayout === 'side' ||
+    raw.interfaceLayout === 'top' ||
+    raw.interfaceLayout === 'inbox';
   const followUpOk = raw.followUpBehavior === 'steer' || raw.followUpBehavior === 'queue';
   const submitKeyOk = raw.questionSubmitKey === 'enter' || raw.questionSubmitKey === 'modEnter';
   const openTabs = normalizeOpenTabs(raw.openTabs).slice(0, MAX_OPEN_TABS);

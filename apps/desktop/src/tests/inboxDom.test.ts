@@ -1,0 +1,526 @@
+// @vitest-environment jsdom
+// T66 DOM tests: the Inbox sidebar layout — group order/counts, project lines,
+// draft cards + new-thread draft, Needs attention (unread + approval/question),
+// Working, Pinned, Recent Show more, Archived toggle + active peek, row menu
+// callbacks, empty/loading/error/truncation states, and no tab strip / project
+// groups while Inbox is active.
+import { act, createElement, type ComponentProps } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { HomeOverview, HomeSession, ProjectDto, SessionDto } from '../contract';
+import { Sidebar } from '../components/Sidebar';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const NOW = 1_800_000_000_000;
+const MIN = 60_000;
+const AURORA = '/work/aurora';
+const BOREALIS = '/work/borealis';
+
+type SidebarProps = ComponentProps<typeof Sidebar>;
+
+const PROJECTS: ProjectDto[] = [
+  { path: AURORA, name: 'aurora', session_count: 12, updated_at: NOW },
+  { path: BOREALIS, name: 'borealis', session_count: 4, updated_at: NOW - 5 * MIN },
+];
+
+function session(overrides: Partial<SessionDto> = {}): SessionDto {
+  return {
+    id: 'a-1',
+    parent_id: null,
+    title: 'Aurora thread',
+    mode: 'build',
+    model_id: 'muse-ember-1.1',
+    created_at: NOW - 60 * MIN,
+    updated_at: NOW - MIN,
+    ...overrides,
+  };
+}
+
+function home(path: string, overrides: Partial<HomeSession> = {}): HomeSession {
+  return { ...session(overrides), workspace_path: path };
+}
+
+const BOARD: SessionDto[] = [
+  session({ id: 'needs-unread', title: 'Unread thread', updated_at: NOW - 1 * MIN }),
+  session({ id: 'needs-approval', title: 'Approval thread', updated_at: NOW - 2 * MIN }),
+  session({ id: 'needs-question', title: 'Question thread', updated_at: NOW - 3 * MIN }),
+  session({ id: 'working', title: 'Working thread', updated_at: NOW - 4 * MIN }),
+  session({ id: 'pinned', title: 'Pinned thread', updated_at: NOW - 5 * MIN }),
+  session({ id: 'recent-1', title: 'Recent one', updated_at: NOW - 6 * MIN }),
+  session({ id: 'draft-session', title: 'Drafted thread', updated_at: NOW - 7 * MIN }),
+  session({ id: 'archived-1', title: 'Archived thread', updated_at: NOW - 8 * MIN }),
+  session({ id: 'child', parent_id: 'recent-1', title: 'Child thread', updated_at: NOW - 9 * MIN }),
+];
+
+const OVERVIEW: HomeOverview = {
+  workspace_path: AURORA,
+  projects: PROJECTS,
+  sessions: [
+    home(AURORA, { id: 'needs-unread', title: 'Unread thread', updated_at: NOW - 1 * MIN }),
+    home(BOREALIS, { id: 'b-unread', title: 'Borealis unread', updated_at: NOW - 10 * MIN }),
+    home(BOREALIS, { id: 'b-recent', title: 'Borealis recent', updated_at: NOW - 20 * MIN }),
+  ],
+};
+
+let container: HTMLDivElement;
+let root: Root;
+let rafSpy: ReturnType<typeof vi.spyOn>;
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(NOW);
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
+    callback(0);
+    return 1;
+  });
+  void rafSpy;
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+function baseProps(overrides: Partial<SidebarProps> = {}): SidebarProps {
+  return {
+    layout: 'inbox',
+    view: 'workbench',
+    phase: 'ready',
+    sessions: BOARD.filter((s) => s.id !== 'archived-1'),
+    allSessions: BOARD,
+    overview: OVERVIEW,
+    overviewLoading: false,
+    overviewError: null,
+    projects: PROJECTS,
+    drafts: { 'session:draft-session': 'Finish the release notes\nwith a second line' },
+    waitingSignals: [
+      { sessionId: 'needs-approval', kind: 'approval' },
+      { sessionId: 'needs-question', kind: 'question' },
+    ],
+    pinnedIds: ['pinned'],
+    archivedIds: ['archived-1'],
+    unreadIds: ['needs-unread', 'b-unread', 'draft-session'],
+    mutedIds: [],
+    hiddenIds: [],
+    pendingDeletedIds: [],
+    activeSessionId: 'needs-unread',
+    runningSessionId: 'working',
+    workspacePath: AURORA,
+    pendingSessionId: null,
+    resyncing: false,
+    locked: false,
+    projectMenuOpen: false,
+    projectDisabled: false,
+    onOpenHome: vi.fn(),
+    onOpenSearch: vi.fn(),
+    onNewSession: vi.fn(),
+    onOpenNewThreadDraft: vi.fn(),
+    onSelectSession: vi.fn(),
+    onOpenProjectMenu: vi.fn(),
+    onOpenSettings: vi.fn(),
+    sessionMenuId: null,
+    onOpenSessionMenu: vi.fn(),
+    onRetryOverview: vi.fn(),
+    tabs: [
+      {
+        id: 'tab-1',
+        sessionId: 'needs-unread',
+        title: 'Unread thread',
+        active: true,
+        busy: false,
+        unread: false,
+      },
+    ],
+    canReopenTab: false,
+    onSelectTab: vi.fn(),
+    onCloseTab: vi.fn(),
+    onReopenTab: vi.fn(),
+    onDuplicateTab: vi.fn(),
+    ...overrides,
+  };
+}
+
+function render(overrides: Partial<SidebarProps> = {}) {
+  const props = baseProps(overrides);
+  act(() => {
+    root.render(createElement(Sidebar, props));
+  });
+  return props;
+}
+
+const section = (id: string) =>
+  container.querySelector<HTMLElement>(`[data-inbox-section="${id}"]`);
+const sectionIds = () =>
+  Array.from(container.querySelectorAll<HTMLElement>('.inbox-group')).map(
+    (el) => el.getAttribute('data-inbox-section') ?? '',
+  );
+const rowIds = (id: string) =>
+  Array.from(
+    container.querySelectorAll<HTMLElement>(`[data-inbox-section="${id}"] .inbox-row`),
+  ).map((el) => el.getAttribute('data-session-id') ?? '');
+const groupCount = (id: string) =>
+  section(id)?.querySelector('.inbox-group-count')?.textContent ?? '';
+const inboxRow = (id: string) =>
+  container.querySelector<HTMLButtonElement>(`[data-testid="inbox-row-${id}"]`);
+
+describe('Sidebar — Inbox layout (T66)', () => {
+  it('renders the six groups in OpenCode order with counts, project lines and no tabs/project groups', () => {
+    render();
+    const aside = container.querySelector('.app-sidebar');
+    expect(aside?.getAttribute('data-layout')).toBe('inbox');
+    expect(aside?.getAttribute('data-inbox-layout')).toBe('true');
+    expect(container.querySelector('[data-testid="sidebar-inbox"]')).not.toBeNull();
+    // Existing rail furniture is gone: no project groups, no "Session" label, no Open tabs section.
+    expect(container.querySelectorAll('[data-testid="sidebar-project-group"]')).toHaveLength(0);
+    expect(container.querySelector('.session-section-label')).toBeNull();
+    expect(container.querySelector('.sidebar-tabs')).toBeNull();
+    // Sections in order: Drafts, Needs attention, Working, Pinned, Recent, Archived.
+    expect(sectionIds()).toEqual(['drafts', 'needs', 'working', 'pinned', 'recent', 'archived']);
+    expect(
+      Array.from(container.querySelectorAll('.inbox-group-name')).map((el) => el.textContent),
+    ).toEqual(['Drafts', 'Needs attention', 'Working', 'Pinned', 'Recent', 'Archived']);
+    expect(groupCount('drafts')).toBe('1');
+    expect(groupCount('needs')).toBe('4');
+    expect(groupCount('working')).toBe('1');
+    expect(groupCount('pinned')).toBe('1');
+    expect(groupCount('recent')).toBe('2');
+    expect(groupCount('archived')).toBe('1');
+    // Each session appears exactly once (children excluded, archived not in Recent).
+    const allRows = Array.from(container.querySelectorAll<HTMLElement>('.inbox-row'));
+    const ids = allRows.map((el) => el.getAttribute('data-session-id'));
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).not.toContain('child');
+    const recent = inboxRow('recent-1');
+    expect(recent?.querySelector('.inbox-row-project')?.textContent).toBe('aurora');
+    expect(recent?.querySelector('.inbox-row-age')?.textContent).toBe('6m ago');
+    // Cross-project rows carry the right project line.
+    expect(inboxRow('b-recent')?.querySelector('.inbox-row-project')?.textContent).toBe('borealis');
+    expect(inboxRow('b-recent')?.getAttribute('data-project-path')).toBe(BOREALIS);
+    // Header nav + New session stay present; the project switcher is the workspace switcher.
+    expect(container.querySelector('.new-session-item')).not.toBeNull();
+    expect(container.querySelector('[data-testid="project-scope-label"]')?.textContent).toBe(
+      'aurora',
+    );
+    expect(container.querySelector('.sidebar-project-switcher')?.getAttribute('data-project-scope')).toBe(
+      'current',
+    );
+  });
+
+  it('renders Needs attention flags: unread dot, approval/question labels, active row; children hidden', () => {
+    render({ activeSessionId: 'needs-unread' });
+    // Waiting threads lead, longest-waiting first (question then approval here),
+    // followed by unread threads newest first.
+    expect(rowIds('needs')).toEqual([
+      'needs-question',
+      'needs-approval',
+      'needs-unread',
+      'b-unread',
+    ]);
+    const unread = inboxRow('needs-unread')!;
+    expect(unread.getAttribute('aria-current')).toBe('true');
+    expect(unread.classList.contains('is-active')).toBe(true);
+    expect(unread.getAttribute('data-unread')).toBe('true');
+    expect(unread.querySelector('[data-testid="inbox-unread-dot-needs-unread"]')).not.toBeNull();
+    const approval = inboxRow('needs-approval')!;
+    expect(approval.getAttribute('data-waiting')).toBe('approval');
+    expect(approval.querySelector('[data-testid="inbox-waiting-needs-approval"]')?.textContent).toBe(
+      'Approval',
+    );
+    const question = inboxRow('needs-question')!;
+    expect(question.getAttribute('data-waiting')).toBe('question');
+    expect(question.querySelector('[data-testid="inbox-waiting-needs-question"]')?.textContent).toBe(
+      'Question',
+    );
+    // The unread cross-project row is here too, even though scope is current.
+    expect(inboxRow('b-unread')?.getAttribute('data-unread')).toBe('true');
+    // No row lost its unread dot when muted would hide it: muted cases are separate.
+    expect(container.querySelector('[data-testid="inbox-row-child"]')).toBeNull();
+  });
+
+  it('mutes the unread signal (row stays in Recent) while a waiting muted thread remains in Needs attention', () => {
+    render({
+      unreadIds: ['recent-1'],
+      mutedIds: ['recent-1', 'needs-question'],
+      waitingSignals: [{ sessionId: 'needs-question', kind: 'question' }],
+    });
+    expect(rowIds('needs')).toEqual(['needs-question']);
+    const recent = inboxRow('recent-1')!;
+    expect(recent.getAttribute('data-unread')).toBeNull();
+    expect(recent.getAttribute('data-muted')).toBe('true');
+    expect(recent.querySelector('[data-testid="inbox-muted-icon-recent-1"]')).not.toBeNull();
+    expect(recent.querySelector('[data-testid="inbox-unread-dot-recent-1"]')).toBeNull();
+  });
+
+  it('shows the running thread in Working with a spinner when nothing needs attention', () => {
+    render({
+      runningSessionId: 'recent-1',
+      unreadIds: [],
+      waitingSignals: [],
+    });
+    expect(rowIds('working')).toEqual(['recent-1']);
+    const row = inboxRow('recent-1')!;
+    expect(row.getAttribute('data-running')).toBe('true');
+    expect(row.querySelector('[data-testid="inbox-running-recent-1"]')).not.toBeNull();
+    expect(row.querySelector('.inbox-row-running .spin')).not.toBeNull();
+    // Working takes priority over Pinned/Recent; the session is not repeated there.
+    expect(rowIds('recent')).not.toContain('recent-1');
+    expect(rowIds('pinned')).toEqual(['pinned']);
+  });
+
+  it('leads Working with the running thread and hides it from Pinned when it is pinned', () => {
+    render({ runningSessionId: 'pinned', pinnedIds: ['pinned'] });
+    expect(rowIds('working')).toEqual(['pinned']);
+    expect(rowIds('pinned')).toEqual([]);
+  });
+
+  it('renders Drafts with snippet, project and draft markers; clicking opens the session or new-thread draft', () => {
+    const props = render({
+      drafts: {
+        'session:draft-session': 'Finish the release notes\nwith a second line',
+        new: 'Start from the inbox\nnext line',
+      },
+      activeSessionId: null,
+    });
+    const drafts = section('drafts')!;
+    const buttons = Array.from(drafts.querySelectorAll<HTMLButtonElement>('.inbox-row'));
+    expect(buttons).toHaveLength(2);
+    // New-thread draft leads with the active project's name.
+    const newDraft = container.querySelector<HTMLButtonElement>(
+      '[data-testid="inbox-draft-row-new"]',
+    )!;
+    expect(newDraft.getAttribute('data-draft-key')).toBe('new');
+    expect(newDraft.querySelector('.inbox-row-title')?.textContent).toBe('Start from the inbox');
+    expect(newDraft.querySelector('.inbox-row-project')?.textContent).toBe('aurora');
+    expect(newDraft.querySelector('.inbox-row-draft-tag')?.textContent).toBe('Draft');
+    act(() => newDraft.click());
+    expect(props.onOpenNewThreadDraft).toHaveBeenCalledTimes(1);
+    expect(props.onSelectSession).not.toHaveBeenCalled();
+    // Session draft: snippet, project, Draft tag, age, unread dot; no menu for the bare new draft.
+    const sessionDraft = container.querySelector<HTMLButtonElement>(
+      '[data-testid="inbox-draft-row-draft-session"]',
+    )!;
+    expect(sessionDraft.querySelector('.inbox-row-title')?.textContent).toBe(
+      'Finish the release notes',
+    );
+    expect(sessionDraft.querySelector('.inbox-row-project')?.textContent).toBe('aurora');
+    expect(sessionDraft.querySelector('.inbox-row-age')?.textContent).toBe('7m ago');
+    expect(sessionDraft.getAttribute('data-unread')).toBe('true');
+    expect(
+      sessionDraft.querySelector('[data-testid="inbox-draft-unread-dot-draft-session"]'),
+    ).not.toBeNull();
+    expect(newDraft.closest('.inbox-row-wrap')?.querySelector('.inbox-row-actions')).toBeNull();
+    const actions = sessionDraft
+      .closest('.inbox-row-wrap')!
+      .querySelector<HTMLButtonElement>('.inbox-row-actions')!;
+    act(() => actions.click());
+    expect(props.onOpenSessionMenu).toHaveBeenCalledWith('draft-session', actions);
+    act(() => sessionDraft.click());
+    expect(props.onSelectSession).toHaveBeenCalledWith('draft-session');
+    // Drafted session is not repeated in Needs/Recent.
+    expect(rowIds('needs')).not.toContain('draft-session');
+    expect(rowIds('recent')).not.toContain('draft-session');
+  });
+
+  it('collapses Recent at 8 rows with Show more / Show less', () => {
+    const many = Array.from({ length: 11 }, (_, index) =>
+      session({
+        id: `r-${String(index).padStart(2, '0')}`,
+        title: `Recent ${index}`,
+        updated_at: NOW - (index + 1) * MIN,
+      }),
+    );
+    render({
+      sessions: many,
+      allSessions: many,
+      overview: { workspace_path: AURORA, projects: PROJECTS, sessions: [] },
+      drafts: {},
+      waitingSignals: [],
+      unreadIds: [],
+      pinnedIds: [],
+      archivedIds: [],
+      runningSessionId: null,
+      activeSessionId: 'r-00',
+    });
+    expect(groupCount('recent')).toBe('11');
+    expect(rowIds('recent')).toHaveLength(8);
+    const more = container.querySelector<HTMLButtonElement>('[data-testid="inbox-show-more"]')!;
+    expect(more.textContent).toContain('Show more');
+    expect(more.textContent).toContain('3');
+    expect(more.getAttribute('aria-expanded')).toBe('false');
+    act(() => more.click());
+    expect(rowIds('recent')).toHaveLength(11);
+    expect(more.getAttribute('aria-expanded')).toBe('true');
+    expect(more.textContent).toContain('Show less');
+    act(() => more.click());
+    expect(rowIds('recent')).toHaveLength(8);
+  });
+
+  it('starts Archived collapsed, expands on toggle, and peeks the open archived thread when collapsed', () => {
+    render();
+    expect(section('archived')?.querySelector('.inbox-group-toggle')?.textContent).toContain(
+      'Archived',
+    );
+    expect(container.querySelector('[data-testid="inbox-archived-toggle"]')?.getAttribute('aria-expanded')).toBe(
+      'false',
+    );
+    expect(rowIds('archived')).toEqual([]);
+    const toggle = container.querySelector<HTMLButtonElement>('[data-testid="inbox-archived-toggle"]')!;
+    act(() => toggle.click());
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(rowIds('archived')).toEqual(['archived-1']);
+    act(() => toggle.click());
+    expect(rowIds('archived')).toEqual([]);
+
+    // Opening an archived thread keeps it visible as a collapsed peek.
+    act(() => root.unmount());
+    root = createRoot(container);
+    const peekProps = render({ activeSessionId: 'archived-1' });
+    expect(rowIds('archived')).toEqual(['archived-1']);
+    const peekRow = inboxRow('archived-1')!;
+    expect(peekRow.getAttribute('aria-current')).toBe('true');
+    expect(peekRow.getAttribute('data-archived')).toBe('true');
+    expect(section('archived')?.textContent).toContain('Showing the open archived session');
+    act(() => peekRow.click());
+    expect(peekProps.onSelectSession).toHaveBeenCalledWith('archived-1');
+  });
+
+  it('wires the row ⋯ button, keyboard menu key and right-click to onOpenSessionMenu', () => {
+    const props = render();
+    const row = inboxRow('b-recent')!;
+    const wrap = row.closest('.inbox-row-wrap') as HTMLElement;
+    const actions = wrap.querySelector<HTMLButtonElement>('.inbox-row-actions')!;
+    act(() => actions.click());
+    expect(props.onOpenSessionMenu).toHaveBeenCalledWith('b-recent', actions);
+    act(() => {
+      row.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 42, clientY: 84 }),
+      );
+    });
+    expect(props.onOpenSessionMenu).toHaveBeenLastCalledWith('b-recent', row, {
+      x: 42,
+      y: 84,
+    });
+    act(() => {
+      row.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ContextMenu', bubbles: true, cancelable: true }),
+      );
+    });
+    expect(props.onOpenSessionMenu).toHaveBeenCalledTimes(3);
+    // Cross-project row click goes through the same onSelectSession policy.
+    act(() => row.click());
+    expect(props.onSelectSession).toHaveBeenCalledWith('b-recent');
+    // The active row menu state is reflected.
+    act(() => root.unmount());
+    root = createRoot(container);
+    render({ sessionMenuId: 'b-recent' });
+    expect(
+      inboxRow('b-recent')?.closest('.inbox-row-wrap')?.classList.contains('is-menu-open'),
+    ).toBe(true);
+  });
+
+  it('shows the empty all-caught-up state and a quiet caught-up hint when only Recent exists', () => {
+    render({
+      sessions: [],
+      allSessions: [],
+      overview: { workspace_path: AURORA, projects: PROJECTS, sessions: [] },
+      drafts: {},
+      waitingSignals: [],
+      unreadIds: [],
+      pinnedIds: [],
+      archivedIds: [],
+      runningSessionId: null,
+      activeSessionId: null,
+    });
+    const empty = container.querySelector('[data-testid="inbox-empty"]')!;
+    expect(empty.textContent).toContain('You’re all caught up.');
+    expect(empty.textContent).toContain('Sessions you work on will appear here.');
+    expect(container.querySelector('[data-testid="inbox-caught-up"]')).toBeNull();
+
+    act(() => root.unmount());
+    root = createRoot(container);
+    render({
+      sessions: [session({ id: 'only', title: 'Only thread' })],
+      allSessions: [session({ id: 'only', title: 'Only thread' })],
+      overview: { workspace_path: AURORA, projects: PROJECTS, sessions: [] },
+      drafts: {},
+      waitingSignals: [],
+      unreadIds: [],
+      pinnedIds: [],
+      archivedIds: [],
+      runningSessionId: null,
+      activeSessionId: null,
+      tabs: [],
+    });
+    expect(container.querySelector('[data-testid="inbox-caught-up"]')?.textContent).toBe(
+      'You’re all caught up.',
+    );
+    expect(container.querySelector('[data-testid="inbox-empty"]')).toBeNull();
+    expect(rowIds('recent')).toEqual(['only']);
+  });
+
+  it('shows loading, error + retry and the 200-cap note around the Inbox rows', () => {
+    render({ overview: null, overviewLoading: true });
+    expect(container.querySelector('.sidebar-overview-status')?.textContent).toContain(
+      'Loading projects…',
+    );
+    expect(container.querySelector('.sidebar-overview-error')).toBeNull();
+
+    act(() => root.unmount());
+    root = createRoot(container);
+    const errorProps = render({ overviewError: 'overview exploded' });
+    const alert = container.querySelector('.sidebar-overview-error');
+    expect(alert?.textContent).toContain('Couldn’t load other projects.');
+    const retry = alert?.querySelector<HTMLButtonElement>('.sidebar-overview-retry')!;
+    act(() => retry.click());
+    expect(errorProps.onRetryOverview).toHaveBeenCalledTimes(1);
+
+    act(() => root.unmount());
+    root = createRoot(container);
+    const capped = Array.from({ length: 200 }, (_, index) =>
+      home(BOREALIS, {
+        id: `cap-${String(index).padStart(3, '0')}`,
+        title: `Cap ${index}`,
+        updated_at: NOW - index * MIN,
+      }),
+    );
+    render({
+      sessions: [],
+      allSessions: [],
+      overview: { workspace_path: AURORA, projects: PROJECTS, sessions: capped },
+      drafts: {},
+      waitingSignals: [],
+      unreadIds: [],
+      pinnedIds: [],
+      archivedIds: [],
+      runningSessionId: null,
+      activeSessionId: null,
+    });
+    expect(container.querySelector('.sidebar-overview-note')?.textContent).toContain(
+      'Showing the 200 most recent sessions across projects.',
+    );
+    // The Inbox is not capped at 8 in the model: Recent header shows all 200 and
+    // Show more reveals the rest.
+    expect(groupCount('recent')).toBe('200');
+    expect(rowIds('recent')).toHaveLength(8);
+  });
+
+  it('keeps Side tabs grouped rail and Top tabs behaviour intact when layout is side/top', () => {
+    act(() => root.unmount());
+    root = createRoot(container);
+    render({ layout: 'side', scope: 'all' });
+    expect(container.querySelector('.app-sidebar')?.getAttribute('data-layout')).toBe('side');
+    expect(container.querySelectorAll('[data-testid="sidebar-project-group"]').length).toBeGreaterThan(0);
+    expect(container.querySelector('[data-testid="sidebar-inbox"]')).toBeNull();
+    expect(container.querySelector('.sidebar-tabs')).not.toBeNull();
+    act(() => root.unmount());
+    root = createRoot(container);
+    render({ layout: 'side', scope: 'all', tabs: [] });
+    expect(container.querySelector('.session-section-label')?.textContent).toBe('Session');
+  });
+});

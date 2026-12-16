@@ -7,7 +7,10 @@ import {
   DEFAULT_PREFERENCES,
   FOLLOW_UP_BEHAVIOR_NOTE,
   FOLLOW_UP_BEHAVIOR_OPTIONS,
+  INTERFACE_LAYOUT_NOTE,
+  INTERFACE_LAYOUT_OPTIONS,
   PREFS_STORAGE_KEY,
+  interfaceLayoutHasSidebar,
   ZOOM_OPTIONS,
   applyPreferencesToDocument,
   filterVisibleModels,
@@ -611,6 +614,26 @@ describe('model visibility helpers', () => {
 // ---------------------------------------------------------------------------
 
 describe('T22 layout and tabs preferences', () => {
+  it('offers Side tabs, Top tabs and Inbox in that order with OpenCode Inbox copy (T66)', () => {
+    expect(INTERFACE_LAYOUT_OPTIONS).toEqual([
+      ['side', 'Side tabs'],
+      ['top', 'Top tabs'],
+      ['inbox', 'Inbox'],
+    ]);
+    expect(INTERFACE_LAYOUT_NOTE).toContain('Inbox — the sidebar sorts sessions by what needs you.');
+    expect(interfaceLayoutHasSidebar('side')).toBe(true);
+    expect(interfaceLayoutHasSidebar('inbox')).toBe(true);
+    expect(interfaceLayoutHasSidebar('top')).toBe(false);
+    // Inbox persists and survives a save/load round trip; unknown layouts still fall back.
+    const stored = memoryStorage();
+    savePreferences({ ...DEFAULT_PREFERENCES, interfaceLayout: 'inbox' }, stored);
+    expect(loadPreferences(stored).interfaceLayout).toBe('inbox');
+    expect(parsePreferences({ interfaceLayout: 'inbox', sidebarVisible: false }, true).interfaceLayout).toBe(
+      'inbox',
+    );
+    expect(parsePreferences({ interfaceLayout: 'gallery' }, true).interfaceLayout).toBe('side');
+  });
+
   it('defaults to Side tabs with the sidebar visible and no open tabs', () => {
     expect(DEFAULT_PREFERENCES.interfaceLayout).toBe('side');
     expect(DEFAULT_PREFERENCES.sidebarVisible).toBe(true);
@@ -621,7 +644,8 @@ describe('T22 layout and tabs preferences', () => {
   it('validates interfaceLayout / sidebarVisible and tab records field by field', () => {
     expect(parsePreferences({ interfaceLayout: 'top', sidebarVisible: false }).interfaceLayout).toBe('top');
     expect(parsePreferences({ interfaceLayout: 'top', sidebarVisible: false }).sidebarVisible).toBe(false);
-    expect(parsePreferences({ interfaceLayout: 'inbox' }).interfaceLayout).toBe('side');
+    expect(parsePreferences({ interfaceLayout: 'inbox' }).interfaceLayout).toBe('inbox');
+    expect(parsePreferences({ interfaceLayout: 'diagonal' }).interfaceLayout).toBe('side');
     expect(parsePreferences({ interfaceLayout: 5 }).interfaceLayout).toBe('side');
     expect(parsePreferences({ sidebarVisible: 'no' }).sidebarVisible).toBe(true);
     const parsed = parsePreferences({

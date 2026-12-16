@@ -136,6 +136,8 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   toggleSidebar: ['⇧⌘B'],
   previousSession: ['⌥↑'],
   nextSession: ['⌥↓'],
+  previousUnseen: ['⌥⇧↑'],
+  nextUnseen: ['⌥⇧↓'],
   renameSession: ['⌃R'],
   archiveSession: ['⇧⌘S'],
   toggleAutoAccept: ['⇧⌘A'],
@@ -164,6 +166,8 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   toggleSidebar: ['Ctrl+Shift+B'],
   previousSession: ['Alt+↑'],
   nextSession: ['Alt+↓'],
+  previousUnseen: ['Alt+Shift+↑'],
+  nextUnseen: ['Alt+Shift+↓'],
   renameSession: ['Ctrl+R'],
   archiveSession: ['Ctrl+Shift+S'],
   toggleAutoAccept: ['Ctrl+Shift+A'],
@@ -201,6 +205,8 @@ describe('action registry', () => {
       'toggleAutoAccept',
       'previousSession',
       'nextSession',
+      'previousUnseen',
+      'nextUnseen',
       'renameSession',
       'archiveSession',
       'focusComposer',
@@ -209,7 +215,8 @@ describe('action registry', () => {
     }
     // T54: +2 editable actions (Archive session ⇧⌘S, Focus composer ⌃L).
     // T60: -1 (Toggle Build / Plan removed — no artificial mode switch).
-    expect(ACTION_IDS).toHaveLength(25);
+    // T66: +2 editable actions (Previous / Next unread session ⌥⇧↑ / ⌥⇧↓).
+    expect(ACTION_IDS).toHaveLength(27);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',
@@ -880,12 +887,25 @@ describe('effective keymap: overrides, defaults and corruption fallback', () => 
     expect(resolveKeymapAction(eventFor('Mod+Alt+B', true), mac, true)).toBe('toggleReview');
     expect(resolveKeymapAction(eventFor('Mod+Shift+R', true), mac, true)).toBe('toggleReview');
     expect(resolveKeymapAction(eventFor('Alt+ArrowUp', true), mac, true)).toBe('previousSession');
+    // T66: OpenCode `session.previous.unseen` / `session.next.unseen` defaults.
+    expect(resolveKeymapAction(eventFor('Alt+Shift+ArrowUp', true), mac, true)).toBe(
+      'previousUnseen',
+    );
+    expect(resolveKeymapAction(eventFor('Alt+Shift+ArrowDown', true), mac, true)).toBe(
+      'nextUnseen',
+    );
     expect(resolveKeymapAction(eventFor('Ctrl+R', true), mac, true)).toBe('renameSession');
     expect(resolveKeymapAction(eventFor('Mod+N', true), mac, true)).toBe('newSession');
     expect(resolveKeymapAction(eventFor("Mod+'", true), mac, true)).toBe('pickModel');
     expect(resolveKeymapAction(eventFor('Ctrl+Tab', true), mac, true)).toBe('nextTab');
     const other = effectiveKeymap({}, false);
     expect(resolveKeymapAction(eventFor('Mod+Shift+P', false), other, false)).toBe('commandPalette');
+    expect(resolveKeymapAction(eventFor('Alt+Shift+ArrowUp', false), other, false)).toBe(
+      'previousUnseen',
+    );
+    expect(resolveKeymapAction(eventFor('Alt+Shift+ArrowDown', false), other, false)).toBe(
+      'nextUnseen',
+    );
     expect(resolveKeymapAction(eventFor('Ctrl+R', false), other, false)).toBe('renameSession');
     expect(resolveKeymapAction(eventFor('Ctrl+Shift+R', false), other, false)).toBe(
       'toggleReview',
@@ -1205,11 +1225,16 @@ describe('fixed shortcut helpers (hardcoded in App, never editable)', () => {
     expect(matchesFixedReloadSwallow(eventFor('Mod+R', false), false)).toBe(false);
   });
 
-  it('leaves the previous/next-session chords out of the swallowed defaults', () => {
+  it('leaves the previous/next-session and unseen arrow chords out of the swallowed defaults', () => {
     for (const isMac of [true, false]) {
       const swallow = defaultSwallowChords(isMac);
       for (const action of KEYMAP_ACTIONS) {
-        if (action.id === 'previousSession' || action.id === 'nextSession') {
+        if (
+          action.id === 'previousSession' ||
+          action.id === 'nextSession' ||
+          action.id === 'previousUnseen' ||
+          action.id === 'nextUnseen'
+        ) {
           for (const chord of defaultBindings(action.id, isMac)) {
             expect(swallow.has(chord), `${action.id} ${chord}`).toBe(false);
           }
@@ -1306,7 +1331,7 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 25, fixed: 14 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 27, fixed: 14 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
@@ -1320,7 +1345,7 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 25, fixed: 14 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 27, fixed: 14 });
     for (const group of other) {
       for (const row of group.rows) {
         if (row.kind === 'action') expect(row.keys, row.action.id).toEqual(OTHER_KEYS[row.action.id]);
@@ -1559,5 +1584,66 @@ describe('T54 — OpenCode keymap truth (palette ⌘K, model ⌘\', browser ⌃�
     expect(resolveKeymapAction(eventFor('Mod+Alt+S', true), rebound, true)).toBe('archiveSession');
     expect(resolveKeymapAction(eventFor('Mod+Shift+S', true), rebound, true)).toBeNull();
     expect(resolveKeymapAction(eventFor('Ctrl+L', true), rebound, true)).toBeNull();
+  });
+});
+
+describe('T66 unseen-navigation keymap actions', () => {
+  it('rebinds, validates and falls back the previous/next unread actions', () => {
+    const mac = effectiveKeymap({}, true);
+    // Defaults are OpenCode's shift+alt+up / shift+alt+down, one chord each.
+    expect(mac.bindings.previousUnseen).toEqual(['Alt+Shift+ArrowUp']);
+    expect(mac.bindings.nextUnseen).toEqual(['Alt+Shift+ArrowDown']);
+    expect(mac.bindings.previousUnseen).toHaveLength(1);
+    expect(mac.bindings.nextUnseen).toHaveLength(1);
+
+    // Valid custom chords replace the defaults for both actions.
+    const custom = effectiveKeymap(
+      { previousUnseen: ['Alt+Shift+P'], nextUnseen: ['Alt+Shift+N'] },
+      true,
+    );
+    expect(custom.bindings.previousUnseen).toEqual(['Alt+Shift+P']);
+    expect(custom.bindings.nextUnseen).toEqual(['Alt+Shift+N']);
+    expect(resolveKeymapAction(eventFor('Alt+Shift+P', true), custom, true)).toBe('previousUnseen');
+    expect(resolveKeymapAction(eventFor('Alt+Shift+ArrowUp', true), custom, true)).toBeNull();
+    expect(resolveKeymapAction(eventFor('Alt+Shift+N', true), custom, true)).toBe('nextUnseen');
+
+    // Unbinding removes resolution (and does not swallow the native arrow chord).
+    const unbound = effectiveKeymap({ previousUnseen: [], nextUnseen: [] }, true);
+    expect(resolveKeymapAction(eventFor('Alt+Shift+ArrowUp', true), unbound, true)).toBeNull();
+    expect(resolveKeymapAction(eventFor('Alt+Shift+ArrowDown', true), unbound, true)).toBeNull();
+    expect(defaultSwallowChords(true).has('Alt+Shift+ArrowUp')).toBe(false);
+    expect(defaultSwallowChords(true).has('Alt+Shift+ArrowDown')).toBe(false);
+
+    // An override colliding with another action's default falls back to the default.
+    const conflict = effectiveKeymap({ previousUnseen: ['Alt+ArrowDown'] }, true);
+    expect(conflict.bindings.previousUnseen).toEqual(['Alt+Shift+ArrowUp']);
+    expect(conflict.bindings.nextSession).toEqual(['Alt+ArrowDown']);
+
+    // Malformed / reserved / over-cap overrides fall back per action.
+    const malformed = effectiveKeymap(
+      {
+        previousUnseen: ['NotAKey'],
+        nextUnseen: ['Mod+Q'],
+      },
+      true,
+    );
+    expect(malformed.bindings.previousUnseen).toEqual(['Alt+Shift+ArrowUp']);
+    expect(malformed.bindings.nextUnseen).toEqual(['Alt+Shift+ArrowDown']);
+    const tooMany = effectiveKeymap(
+      {
+        nextUnseen: ['Alt+Shift+1', 'Alt+Shift+2', 'Alt+Shift+3', 'Alt+Shift+4', 'Alt+Shift+5'],
+      },
+      true,
+    );
+    expect(tooMany.bindings.nextUnseen).toEqual(['Alt+Shift+ArrowDown']);
+    expect(MAX_CHORDS_PER_ACTION).toBe(4);
+
+    // sanitizeKeymapOverrides keeps a valid unseen override and rejects bad data.
+    expect(
+      sanitizeKeymapOverrides({ previousUnseen: ['Alt+Shift+U'], nextUnseen: [] }, true),
+    ).toEqual({ previousUnseen: ['Alt+Shift+U'], nextUnseen: [] });
+    expect(sanitizeKeymapOverrides({ previousUnseen: ['Alt+Shift+U'] }, false)).toEqual({
+      previousUnseen: ['Alt+Shift+U'],
+    });
   });
 });

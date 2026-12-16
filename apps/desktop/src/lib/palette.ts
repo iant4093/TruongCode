@@ -30,6 +30,8 @@ export type PaletteCommandId =
   | 'toggle-files'
   | 'previous-session'
   | 'next-session'
+  | 'previous-unseen'
+  | 'next-unseen'
   | 'open-project'
   | 'settings'
   | 'rename-session'
@@ -75,6 +77,8 @@ export interface PaletteCommandInput {
   /** True when alt+up / alt+down has a target session. */
   canPrevious: boolean;
   canNext: boolean;
+  /** T66: true when at least one unread/waiting session is unseen. */
+  canUnseen: boolean;
   /** True when the active model exposes more than Default (mod+shift+d has a target). */
   canCycleVariant: boolean;
 }
@@ -85,7 +89,8 @@ export interface PaletteCommandInput {
  * jump around and keyboard navigation can skip them.
  */
 export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
-  const { hints, hasSession, busy, inspectorOpen, canPrevious, canNext, canCycleVariant } = input;
+  const { hints, hasSession, busy, inspectorOpen, canPrevious, canNext, canUnseen, canCycleVariant } =
+    input;
   const noSession = hasSession ? undefined : 'No active session';
   const busyReason = busy ? 'Unavailable while a turn is running' : undefined;
   const commands: PaletteCommand[] = [
@@ -148,6 +153,24 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       shortcut: hints.nextSession,
       disabled: !canNext,
       disabledReason: canNext ? undefined : 'No next session',
+    },
+    {
+      id: 'previous-unseen',
+      label: 'Previous unread session',
+      description: 'Previous unseen session needing attention',
+      keywords: ['unseen', 'unread', 'attention', 'needs', 'back', 'wrap'],
+      shortcut: hints.previousUnseen,
+      disabled: !canUnseen,
+      disabledReason: canUnseen ? undefined : 'No unseen sessions',
+    },
+    {
+      id: 'next-unseen',
+      label: 'Next unread session',
+      description: 'Next unseen session needing attention',
+      keywords: ['unseen', 'unread', 'attention', 'needs', 'forward', 'wrap'],
+      shortcut: hints.nextUnseen,
+      disabled: !canUnseen,
+      disabledReason: canUnseen ? undefined : 'No unseen sessions',
     },
     {
       id: 'open-project',
