@@ -53,7 +53,7 @@
 //! `NonInteractive` `Ask` → `Deny` and explicit `Deny` rules) so the CLI can
 //! exit `2` even when the agent turn itself completed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -106,6 +106,7 @@ use opencode_tools::apply_patch::ApplyPatchTool;
 use opencode_tools::background::{BashKillTool, BashOutputTool, BashWaitTool};
 use opencode_tools::bash::BashTool;
 use opencode_tools::edit::EditTool;
+use opencode_tools::env_secrets::{EnvSecretProvider, RedactingTool};
 use opencode_tools::file_tracker::InMemoryFileTracker;
 use opencode_tools::glob::GlobTool;
 use opencode_tools::grep::GrepTool;
@@ -118,6 +119,34 @@ use opencode_tools::write::WriteTool;
 use crate::model_prompt::optimize_system_prompt;
 use crate::questions::{QuestionBroker, QuestionTool, QUESTION_TOOL_NAME};
 use crate::skills::{compose_system_prompt_with_skills, LiveSkillTool};
+
+/// T107: per-workspace env-secret resolver backed by the shared
+/// `opencode_integrations::env_secrets::EnvSecretStore`.
+///
+/// The store is re-read on every `resolve`/`redaction_values` call, so a secret
+/// added or rotated in Settings → Secrets (or by the `opencode-rs secrets`
+/// CLI) applies to the next shell spawn / tool call without rebuilding the
+/// runtime. The store path comes from the runtime's `ConfigPaths`
+/// (`<data_dir>/secrets.json`), so injected test roots and relocations work.
+#[derive(Debug, Clone)]
+struct StoreEnvSecretProvider {
+    store: opencode_integrations::env_secrets::EnvSecretStore,
+    workspace_root: PathBuf,
+}
+
+impl EnvSecretProvider for StoreEnvSecretProvider {
+    fn resolve(&self) -> Result<BTreeMap<String, String>, String> {
+        self.store
+            .resolve(&self.workspace_root)
+            .map_err(|error| error.to_string())
+    }
+
+    fn redaction_values(&self) -> Result<Vec<String>, String> {
+        self.store
+            .redaction_values(&self.workspace_root)
+            .map_err(|error| error.to_string())
+    }
+}
 
 /// Environment variable naming an alternate model catalog TOML file.
 ///
@@ -485,6 +514,11 @@ pub struct Runtime {
     /// without a runtime rebuild.
     mcp_managed_tool_names: BTreeSet<String>,
     tool_output_dir: PathBuf,
+    /// T107: env-secret resolver bound to this runtime's workspace. Shell tools
+    /// receive it at build; [`Runtime::live_tools`] wraps every tool in a
+    /// [`RedactingTool`] with the same provider so tool results are scrubbed
+    /// before they reach the model.
+    env_secret_provider: Option<Arc<dyn EnvSecretProvider>>,
 }
 
 impl Runtime {
@@ -696,9 +730,18 @@ impl Runtime {
             .clone()
             .or_else(opencode_storage::snapshots::default_state_root)
             .map(|state_root| opencode_core::background_shells::background_log_root(&state_root));
+        // T107: env-secret store for this workspace (global + project scope).
+        // The provider re-reads the store at every spawn/call so rotations apply
+        // to the next command without a runtime rebuild.
+        let env_secret_provider: Arc<dyn EnvSecretProvider> = Arc::new(StoreEnvSecretProvider {
+            store: opencode_integrations::env_secrets::EnvSecretStore::from_paths(&loaded.paths),
+            workspace_root: workspace_root.clone(),
+        });
         let bash_tool = match background_log_root {
-            Some(root) => BashTool::with_log_root(root),
-            None => BashTool::new(),
+            Some(root) => {
+                BashTool::with_log_root(root).with_env_secrets(Arc::clone(&env_secret_provider))
+            }
+            None => BashTool::new().with_env_secrets(Arc::clone(&env_secret_provider)),
         };
         let events = EventBus::new(EventBus::DEFAULT_CAPACITY);
         let permission_tracker = PermissionTracker::new();
@@ -834,6 +877,7 @@ impl Runtime {
             mcp_outcomes,
             mcp_managed_tool_names,
             tool_output_dir,
+            env_secret_provider: Some(env_secret_provider),
         })
     }
 
@@ -883,7 +927,20 @@ impl Runtime {
             tools.push(Arc::new(SubscribeMcpResourceTool::new(self.mcp.clone())));
             tools.push(Arc::new(UnsubscribeMcpResourceTool::new(self.mcp.clone())));
         }
-        tools
+        // T107: scrub configured env-secret values from **every** tool result
+        // (built-ins, skill, MCP, browser, question) before it reaches the
+        // model. Resolution is per call, so rotations apply immediately. The
+        // wrap is transparent: names, definitions, permissions, read-only
+        // flags and affected paths are delegated unchanged.
+        match &self.env_secret_provider {
+            Some(provider) => tools
+                .into_iter()
+                .map(|tool| {
+                    Arc::new(RedactingTool::new(tool, Arc::clone(provider))) as Arc<dyn Tool>
+                })
+                .collect(),
+            None => tools,
+        }
     }
 
     /// Publish the `SessionCreated` event for an already-persisted session

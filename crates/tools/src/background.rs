@@ -34,6 +34,12 @@
 //! be read later, and are removed on eviction, session deletion, workspace
 //! switch and app shutdown; a hard crash leaves them under the state dir.
 //!
+//! T107: resolved env secrets are injected into the background shell after
+//! provider `*_API_KEY` scrubbing. Configured values are redacted to `***` in
+//! the in-memory tail, completion notices and the full log — the log is
+//! written through a streaming redactor so a value split across pipe chunks is
+//! still replaced, and the tool text labels it `Full log (redacted):`.
+//!
 //! # Lifecycle
 //!
 //! A supervisor task owns the child and awaits its exit. A second task watches
@@ -64,6 +70,7 @@
 //! without a user prompt; inline `bash_wait`/`bash_kill` still suppress it
 //! because they claim the notice before the resume turn starts.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -78,6 +85,7 @@ use opencode_core::background_shells::{
     BACKGROUND_LOG_TRUNCATION_MARKER, BACKGROUND_OUTPUT_CAPACITY,
 };
 use opencode_core::permission::PermissionAction;
+use opencode_core::secret_redaction::{Redactor, StreamingRedactor};
 use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -124,6 +132,16 @@ const OUTPUT_POLL_MS: u64 = 50;
 // Spawn + supervision
 // ---------------------------------------------------------------------------
 
+/// T107: the resolved env-secret state for one background spawn — the values
+/// injected into the child environment and the matching redactor used for the
+/// in-memory tail, full log and completion notice.
+pub(crate) struct ShellSecrets<'a> {
+    /// Effective `NAME → value` map (global with project overrides).
+    pub env: &'a BTreeMap<String, String>,
+    /// Redactor over every configured value for this workspace.
+    pub redactor: &'a Redactor,
+}
+
 /// Spawn `command` as a detached background shell and return immediately.
 ///
 /// Called by [`crate::bash::BashTool`] after the workdir guard, permission
@@ -131,6 +149,8 @@ const OUTPUT_POLL_MS: u64 = 50;
 /// timeout (already clamped by the caller); `None` means no timeout.
 /// `log_root` is the optional full-log root directory (T90); `None` disables
 /// log files (direct tool callers and tests without an explicit state root).
+/// T107: the resolved env secrets and the matching redactor travel together in
+/// [`ShellSecrets`].
 pub(crate) async fn spawn_background(
     command: &str,
     workdir: &Path,
@@ -138,7 +158,9 @@ pub(crate) async fn spawn_background(
     session_id: Uuid,
     timeout_ms: Option<u64>,
     log_root: Option<&Path>,
+    secrets: ShellSecrets<'_>,
 ) -> Result<ToolOutput, ToolError> {
+    let ShellSecrets { env, redactor } = secrets;
     let registry = BackgroundShells::global();
     registry
         .ensure_capacity(session_id)
@@ -153,6 +175,11 @@ pub(crate) async fn spawn_background(
     command_builder.stderr(Stdio::piped());
     command_builder.kill_on_drop(false);
     scrub_command_env(&mut command_builder);
+    // T107: inject the resolved env secrets after provider API-key scrubbing
+    // so a user-defined `*_API_KEY`/token is available to the background shell.
+    for (name, value) in env {
+        command_builder.env(name, value);
+    }
     // Own process group (and thus its own kill target) so termination reaches
     // the shell and every child it started.
     #[cfg(unix)]
@@ -174,19 +201,23 @@ pub(crate) async fn spawn_background(
         command.to_owned(),
         pid,
     ));
+    // T107: snapshot the redactor on the entry (tail, notices) before any
+    // output can arrive. The same snapshot feeds the full-log stream below.
+    entry.set_redactor(redactor.clone());
     // T90: create the private full log file before supervision starts. A
     // failure is non-fatal: the shell runs without a full log (no `Full log:`
     // line, no path in metadata/output).
-    let log = log_root.and_then(
-        |root| match create_shell_log(root, session_id, entry.id()) {
-            Ok((path, log)) => {
-                entry.set_log_path(path);
-                Some(log)
-            }
-            // Graceful: the shell runs without a full log and no path is reported.
-            Err(_error) => None,
-        },
-    );
+    let log =
+        log_root.and_then(
+            |root| match create_shell_log(root, session_id, entry.id(), redactor) {
+                Ok((path, log)) => {
+                    entry.set_log_path(path);
+                    Some(log)
+                }
+                // Graceful: the shell runs without a full log and no path is reported.
+                Err(_error) => None,
+            },
+        );
     if let Err(error) = registry.register(Arc::clone(&entry)) {
         // The slot was taken between the capacity check and registration:
         // stop the just-spawned child so no unregistered process leaks, and
@@ -217,6 +248,11 @@ struct ShellLogState {
     file: Option<File>,
     written: u64,
     truncated: bool,
+    /// T107: streaming redactor over the env-secret values injected into this
+    /// shell. Output is redacted **before** it is written, so the on-disk full
+    /// log never contains an injected secret value (it is no longer a
+    /// byte-exact raw capture; `Full log (redacted):` labels it in tool text).
+    redactor: StreamingRedactor,
 }
 
 /// Shared full-log writer used by both pipe readers (stdout and stderr append
@@ -242,6 +278,13 @@ impl ShellLog {
         if state.file.is_none() {
             return;
         }
+        // T107: redact across chunk boundaries first; the cap applies to the
+        // bytes written to the log.
+        let redacted = state.redactor.push_bytes(bytes);
+        let bytes: &[u8] = &redacted;
+        if bytes.is_empty() {
+            return;
+        }
         let remaining = BACKGROUND_LOG_CAP_BYTES.saturating_sub(state.written as usize);
         let take = remaining.min(bytes.len());
         if take > 0 {
@@ -261,6 +304,42 @@ impl ShellLog {
                 let _ = file.flush();
             }
             state.file = None;
+        }
+    }
+
+    /// T107: flush the streaming redactor's held-back suffix at shell exit.
+    /// A held-back suffix that never completed a secret is emitted unchanged
+    /// (still subject to the log cap). Missing file/cap-reached is a no-op.
+    fn finish(&self) {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let redactor = std::mem::take(&mut state.redactor);
+        let flushed = redactor.finish();
+        if flushed.is_empty() || state.file.is_none() {
+            return;
+        }
+        let remaining = BACKGROUND_LOG_CAP_BYTES.saturating_sub(state.written as usize);
+        let take = remaining.min(flushed.len());
+        if take > 0 {
+            if let Some(file) = state.file.as_mut() {
+                if file.write_all(&flushed[..take]).is_err() {
+                    state.file = None;
+                    return;
+                }
+                state.written = state.written.saturating_add(take as u64);
+            }
+        }
+        if take < flushed.len() && !state.truncated {
+            state.truncated = true;
+            if let Some(file) = state.file.as_mut() {
+                let _ = file.write_all(BACKGROUND_LOG_TRUNCATION_MARKER.as_bytes());
+                let _ = file.flush();
+            }
+            state.file = None;
+        } else if let Some(file) = state.file.as_mut() {
+            let _ = file.flush();
         }
     }
 }
@@ -338,6 +417,7 @@ fn create_shell_log(
     log_root: &Path,
     session_id: Uuid,
     shell_id: &str,
+    redactor: &Redactor,
 ) -> Result<(PathBuf, Arc<ShellLog>), String> {
     let path = shell_log_path(log_root, session_id, shell_id)
         .ok_or_else(|| format!("invalid shell id `{shell_id}` for a log path"))?;
@@ -373,6 +453,7 @@ fn create_shell_log(
                 file: Some(file),
                 written: 0,
                 truncated: false,
+                redactor: redactor.streaming(),
             }),
         }),
     ))
@@ -405,7 +486,7 @@ async fn supervise(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let mut stdout_reader = tokio::spawn(read_pipe(stdout, Arc::clone(&entry), log.clone()));
-    let mut stderr_reader = tokio::spawn(read_pipe(stderr, Arc::clone(&entry), log));
+    let mut stderr_reader = tokio::spawn(read_pipe(stderr, Arc::clone(&entry), log.clone()));
 
     let kill_task = tokio::spawn(handle_kill_requests(Arc::clone(&entry)));
     let timeout_task = timeout_ms.map(|timeout_ms| {
@@ -440,6 +521,11 @@ async fn supervise(
         stderr_reader.abort();
         let _ = stdout_reader.await;
         let _ = stderr_reader.await;
+    }
+    // T107: readers are done; flush any bytes the log's streaming redactor
+    // held back for a possible secret split across the final chunks.
+    if let Some(log) = &log {
+        log.finish();
     }
 
     let completion = classify_completion(wait_result, entry.kill_reason(), entry.started_at());
@@ -591,8 +677,15 @@ fn render_spawn(entry: &Arc<ShellEntry>, workdir: &Path, timeout_ms: Option<u64>
         Some(pid) => format!("PID: {pid}"),
         None => "PID: unknown".to_owned(),
     };
+    // T107: when env-secret values are redacted from this shell's output the
+    // full log is redacted too, so the label says so explicitly.
+    let log_redacted = entry.redaction_active();
     let log_line = match entry.log_path() {
-        Some(path) => format!("Full log: {}\n", opencode_core::normalize_path(path)),
+        Some(path) => format!(
+            "{}: {}\n",
+            full_log_label(log_redacted),
+            opencode_core::normalize_path(path)
+        ),
         None => String::new(),
     };
     let capacity = BACKGROUND_OUTPUT_CAPACITY;
@@ -638,6 +731,7 @@ You will be notified automatically when this shell exits; the notice includes it
             "output_buffer_bytes": BACKGROUND_OUTPUT_CAPACITY,
             "log_path": entry.log_path().map(opencode_core::normalize_path),
             "log_cap_bytes": entry.log_path().map(|_| BACKGROUND_LOG_CAP_BYTES),
+            "log_redacted": entry.log_path().is_some() && log_redacted,
         }),
         truncated: false,
         images: Vec::new(),
@@ -690,13 +784,21 @@ fn render_shell(
         "Command: {}\n",
         command_preview(entry.command(), 200)
     ));
+    let log_redacted = entry.redaction_active();
     if let Some(path) = entry.log_path() {
         content.push_str(&format!(
-            "Full log: {}\n",
+            "{}: {}\n",
+            full_log_label(log_redacted),
             opencode_core::normalize_path(path)
         ));
     }
-    push_output_tail(&mut content, &output, entry.log_path().is_some());
+    push_output_tail(
+        &mut content,
+        &output,
+        entry.log_path().is_some(),
+        entry,
+        log_redacted,
+    );
     if !footer.is_empty() {
         content.push('\n');
         content.push_str(footer);
@@ -724,13 +826,30 @@ fn render_shell(
             "truncated": output.truncated,
             "log_path": entry.log_path().map(opencode_core::normalize_path),
             "log_cap_bytes": entry.log_path().map(|_| BACKGROUND_LOG_CAP_BYTES),
+            "log_redacted": entry.log_path().is_some() && log_redacted,
         }),
         truncated: output.truncated,
         images: Vec::new(),
     }
 }
 
-fn push_output_tail(content: &mut String, output: &ShellOutput, has_full_log: bool) {
+/// Label for the full-log path line. With env-secret redaction active the log
+/// is scrubbed as it is written, so it is no longer a raw byte capture.
+fn full_log_label(redacted: bool) -> &'static str {
+    if redacted {
+        "Full log (redacted)"
+    } else {
+        "Full log"
+    }
+}
+
+fn push_output_tail(
+    content: &mut String,
+    output: &ShellOutput,
+    has_full_log: bool,
+    entry: &Arc<ShellEntry>,
+    log_redacted: bool,
+) {
     if output.total_bytes == 0 {
         content.push_str("Output: (no output yet)\n");
         return;
@@ -738,8 +857,11 @@ fn push_output_tail(content: &mut String, output: &ShellOutput, has_full_log: bo
     if output.truncated {
         if has_full_log {
             content.push_str(&format!(
-                "Output tail (last {} of {} retained bytes; {} bytes total; truncated — earlier output is in the full log file):\n",
-                output.returned_bytes, output.retained_bytes, output.total_bytes
+                "Output tail (last {} of {} retained bytes; {} bytes total; truncated — earlier output is in the {}full log file):\n",
+                output.returned_bytes,
+                output.retained_bytes,
+                output.total_bytes,
+                if log_redacted { "redacted " } else { "" },
             ));
         } else {
             content.push_str(&format!(
@@ -750,7 +872,9 @@ fn push_output_tail(content: &mut String, output: &ShellOutput, has_full_log: bo
     } else {
         content.push_str(&format!("Output tail ({} bytes):\n", output.returned_bytes));
     }
-    let decoded = decode_output(&output.bytes);
+    // T107: never hand an injected env-secret value to the model through the
+    // output tail (bash_output / bash_wait / bash_kill all render here).
+    let decoded = entry.redact_text(&decode_output(&output.bytes));
     content.push_str(decoded.trim_end_matches('\n'));
     content.push('\n');
 }
@@ -821,7 +945,10 @@ impl Tool for BashOutputTool {
              `bash { background: true }`. Returns status (running/exited/killed/timed_out), exit \
              code when finished, PID, command and the tail of the bounded in-memory output buffer \
              (last 64 KiB retained); when a full log file exists the result also shows \
-             `Full log: <path>` (raw output up to 8 MiB, kept until session shutdown). \
+             `Full log: <path>` (output up to 8 MiB, kept until session shutdown; when env secrets \
+             are configured for the workspace, configured secret values are redacted to `***` in \
+             the tail, the log file and completion notices and the line reads \
+             `Full log (redacted): <path>`). \
              Repeated calls return the current tail, not only new output \
              since the previous call. Use `bash_wait` to block until the shell exits; do not poll \
              in a loop. Reading output does not suppress the automatic completion notice.",

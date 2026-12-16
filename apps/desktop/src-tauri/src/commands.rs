@@ -21,10 +21,10 @@ use crate::attachments::{
 };
 use crate::dto::{
     CommandOverridesDto, ComposerMenu, CustomAgentInputDto, CustomCommandInputDto,
-    CustomSkillInputDto, HomeOverview, McpAuthStatusDto, McpImportApplyResult, McpImportPreview,
-    McpPromptResultDto, ModelDto, MoveTargets, ProjectDto, ReviewPatchExport, SendPromptResult,
-    SessionDetail, SessionDto, SessionReview, SettingsOverview, SteerPromptResult, UndoResult,
-    WorkspaceSnapshot,
+    CustomSkillInputDto, EnvSecretInputDto, EnvSecretsOverview, HomeOverview, McpAuthStatusDto,
+    McpImportApplyResult, McpImportPreview, McpPromptResultDto, ModelDto, MoveTargets, ProjectDto,
+    ReviewPatchExport, SendPromptResult, SessionDetail, SessionDto, SessionReview,
+    SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
 };
 use crate::open_in::OpenInEditor;
 use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionResolved};
@@ -250,6 +250,57 @@ pub async fn get_settings_overview(
     state: State<'_, Arc<AppRuntime>>,
 ) -> Result<SettingsOverview, String> {
     state.inner().settings_overview().await
+}
+
+/// T107: Settings → Secrets metadata for the active workspace (global +
+/// project scopes). Metadata only: name, scope and `updated_at` — secret
+/// values, lengths and hashes never cross IPC.
+#[tauri::command]
+pub async fn list_env_secrets(
+    state: State<'_, Arc<AppRuntime>>,
+) -> Result<EnvSecretsOverview, String> {
+    state.inner().list_env_secrets().await
+}
+
+/// T107: create or rotate one env secret (`scope`: `project` | `global`).
+/// `value` is write-only: it is stored in the `0600` secrets file and never
+/// echoed in the response or an error. `workspacePath` is an optional
+/// active-workspace guard (must canonicalize to the workspace the host is
+/// displaying). Resolves with refreshed metadata.
+#[tauri::command]
+pub async fn set_env_secret(
+    state: State<'_, Arc<AppRuntime>>,
+    name: String,
+    value: String,
+    scope: String,
+    workspace_path: Option<String>,
+) -> Result<EnvSecretsOverview, String> {
+    state
+        .inner()
+        .set_env_secret(EnvSecretInputDto {
+            name,
+            value,
+            scope,
+            workspace_path,
+        })
+        .await
+}
+
+/// T107: remove one env secret (`scope`: `project` | `global`) and resolve
+/// with refreshed metadata. `workspacePath` is the same optional
+/// active-workspace guard as `set_env_secret`. Removing a missing name is an
+/// idempotent success.
+#[tauri::command]
+pub async fn remove_env_secret(
+    state: State<'_, Arc<AppRuntime>>,
+    name: String,
+    scope: String,
+    workspace_path: Option<String>,
+) -> Result<EnvSecretsOverview, String> {
+    state
+        .inner()
+        .remove_env_secret(&name, &scope, workspace_path.as_deref())
+        .await
 }
 
 /// Set one global permission action to allow/ask/deny; persists to the global

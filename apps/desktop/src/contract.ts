@@ -3632,3 +3632,87 @@ export function listenBrowserDownload(
 ): Promise<UnlistenFn> {
   return listen<BrowserDownload>(BROWSER_DOWNLOAD_EVENT, (event) => handler(event.payload));
 }
+
+// ---------------------------------------------------------------------------
+// T107: env secrets (Settings → Secrets)
+// ---------------------------------------------------------------------------
+
+/** T107: scope an env secret lives in (`project` overrides `global`). */
+export type EnvSecretScope = 'project' | 'global';
+
+/**
+ * T107: write-only metadata for one stored env secret. Never carries the
+ * value, its length or a hash — the host only ever returns these three fields.
+ */
+export interface EnvSecretDto {
+  /** Environment variable name (`[A-Z][A-Z0-9_]{0,63}`). */
+  name: string;
+  /** `global` or `project`. */
+  scope: EnvSecretScope;
+  /** Unix epoch milliseconds when the value was last set or rotated. */
+  updated_at: number;
+}
+
+/**
+ * T107: Settings → Secrets overview for the active workspace: metadata only,
+ * split by scope. Values never appear in any IPC response.
+ */
+export interface EnvSecretsOverview {
+  /** Canonical workspace root that project secrets are keyed by. */
+  workspace_path: string;
+  /** Basename shown in the Project section. */
+  workspace_name: string;
+  /** Global-scope secrets, sorted by name. */
+  global: EnvSecretDto[];
+  /** Project-scope secrets for the active workspace, sorted by name. */
+  project: EnvSecretDto[];
+  /** Maximum number of secrets allowed per scope. */
+  max_per_scope: number;
+}
+
+/** T107: create or rotate one env secret. `value` is write-only: sent only in `set_env_secret`, never shown again, never logged. */
+export interface EnvSecretInput {
+  /** Environment variable name (`[A-Z][A-Z0-9_]{0,63}`). */
+  name: string;
+  /** Secret value (write-only). */
+  value: string;
+  /** `project` (default in the UI) or `global`. */
+  scope: EnvSecretScope;
+  /** Optional active-workspace guard: must match the host's displayed workspace. */
+  workspace_path?: string | null;
+}
+
+/**
+ * T107: list env-secret metadata (global + project for the active workspace).
+ * Values, lengths and hashes are never returned.
+ */
+export function listEnvSecrets(): Promise<EnvSecretsOverview> {
+  return invoke<EnvSecretsOverview>('list_env_secrets');
+}
+
+/**
+ * T107: create or rotate one env secret in the active workspace's project
+ * scope or in the global scope. The value travels only in this request, is
+ * stored in the host's `0600` secrets file and is never echoed. Resolves with
+ * refreshed metadata.
+ */
+export function setEnvSecret(input: EnvSecretInput): Promise<EnvSecretsOverview> {
+  return invoke<EnvSecretsOverview>('set_env_secret', {
+    name: input.name,
+    value: input.value,
+    scope: input.scope,
+    workspacePath: input.workspace_path ?? null,
+  });
+}
+
+/**
+ * T107: remove one env secret from the project or global scope and resolve
+ * with refreshed metadata. Removing a missing name is an idempotent success.
+ */
+export function removeEnvSecret(
+  name: string,
+  scope: EnvSecretScope,
+  workspacePath: string | null = null,
+): Promise<EnvSecretsOverview> {
+  return invoke<EnvSecretsOverview>('remove_env_secret', { name, scope, workspacePath });
+}

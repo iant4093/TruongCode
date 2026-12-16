@@ -207,6 +207,13 @@ impl ConfigPaths {
     pub fn auth_store(&self) -> AuthStore {
         AuthStore::new(self.auth_file.clone())
     }
+
+    /// T107: path of the write-only env-secret store inside the app data
+    /// directory: `<data_dir>/secrets.json` (for example
+    /// `~/.local/share/opencode-rs/secrets.json`).
+    pub fn secrets_file(&self) -> PathBuf {
+        self.data_dir.join(crate::env_secrets::SECRETS_FILE_NAME)
+    }
 }
 
 fn env_path<F>(lookup: &F, name: &str) -> Option<PathBuf>

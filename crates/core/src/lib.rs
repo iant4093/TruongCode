@@ -32,6 +32,7 @@ pub mod model;
 pub mod path_util;
 pub mod permission;
 pub mod provider;
+pub mod secret_redaction;
 pub mod snapshot;
 pub mod todo;
 pub mod tool;

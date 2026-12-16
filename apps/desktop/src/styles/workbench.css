@@ -23902,3 +23902,178 @@ html[data-resolved-scheme='light'] .browser-dl-notice.is-error {
 .browser-tools > [data-browser-quote] {
   margin-left: auto;
 }
+
+/* ---------------------------------------------------- T107 Secrets page -- */
+.secrets-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.secrets-section-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.secrets-section-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.secrets-section-title h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.secrets-section-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.secrets-workspace {
+  padding: 1px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--surface-input);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.secrets-row {
+  align-items: center;
+}
+
+.secrets-name {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.secrets-value-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.secrets-mask {
+  color: var(--text-secondary);
+  font-size: 13px;
+  letter-spacing: 0.16em;
+  user-select: none;
+  line-height: 1;
+}
+
+.secrets-write-only {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.secrets-row-actions {
+  flex-wrap: wrap;
+}
+
+.secrets-empty {
+  margin-top: 2px;
+}
+
+.secrets-footnote {
+  display: block;
+  margin: 14px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.secrets-footnote > svg {
+  vertical-align: -2px;
+  margin-right: 5px;
+}
+
+.secrets-value-input {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+
+.secrets-value-input .secrets-value-field {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.secrets-reveal {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 4px 9px;
+  font-size: 12px;
+}
+
+.secrets-reveal[aria-pressed='true'] {
+  border-color: var(--border-strong, var(--border-subtle));
+}
+
+.secrets-helper {
+  font-size: 12px;
+}
+
+.secrets-byte-count {
+  font-variant-numeric: tabular-nums;
+}
+
+.secrets-rotate-note,
+.secrets-cap-note {
+  display: block;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--warn-text);
+}
+
+.secrets-rotate-note > svg,
+.secrets-cap-note > svg {
+  vertical-align: -2px;
+  margin-right: 4px;
+}
+
+.secrets-rotate-note code {
+  font-size: 11.5px;
+}
+
+.secrets-dialog-note {
+  display: block;
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.secrets-dialog-note > svg {
+  vertical-align: -2px;
+  margin-right: 5px;
+}
+
+.secrets-delete-dialog .delete-dialog-heading {
+  align-items: flex-start;
+}
+
+.secrets-delete-dialog code {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 720px) {
+  .secrets-row-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}

@@ -37,7 +37,8 @@ export type SettingsTabId =
   | 'about'
   | 'server'
   | 'permissions'
-  | 'mcp';
+  | 'mcp'
+  | 'secrets';
 
 export interface SettingsTab {
   id: SettingsTabId;
@@ -50,7 +51,8 @@ export interface SettingsTab {
  * advanced Permissions and MCP servers pages (T6.3); T37 adds the real
  * Worktrees page after Projects; T79 adds the real Commands manager after
  * Models; T82 adds the real Agents manager right after Commands; T86 adds the
- * real Skills manager right after Agents. Unimplemented OpenCode categories
+ * real Skills manager right after Agents; T107 adds the real Secrets manager
+ * (write-only env secrets) as the 16th tab after MCP servers. Unimplemented OpenCode categories
  * (Extensions, Pairing, Browser, Experimental) are omitted rather than faked;
  * Notifications only exposes real controls for this app's events (desktop
  * toggles for Agent/Permissions/Questions/Errors + T99 per-event sound
@@ -72,6 +74,7 @@ export const SETTINGS_TABS: readonly SettingsTab[] = [
   { id: 'server', label: 'Server' },
   { id: 'permissions', label: 'Permissions' },
   { id: 'mcp', label: 'MCP servers' },
+  { id: 'secrets', label: 'Secrets' },
 ];
 
 // ---------------------------------------------------------------------------

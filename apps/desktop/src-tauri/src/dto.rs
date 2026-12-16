@@ -602,6 +602,67 @@ pub fn default_agent_id() -> String {
     "build".to_owned()
 }
 
+// ---------------------------------------------------------------------------
+// T107: env secrets (Settings → Secrets)
+// ---------------------------------------------------------------------------
+
+/// Write-only metadata for one stored env secret. **Never** carries the value,
+/// its length or a hash of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvSecretDto {
+    /// Environment variable name (`[A-Z][A-Z0-9_]{0,63}`).
+    pub name: String,
+    /// `global` or `project`.
+    pub scope: String,
+    /// Unix epoch milliseconds when the value was last set or rotated.
+    pub updated_at: i64,
+}
+
+/// T107: Settings → Secrets overview for the active workspace: metadata only,
+/// split by scope. Values never appear in any IPC response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvSecretsOverview {
+    /// Canonical workspace root that project secrets are keyed by.
+    pub workspace_path: String,
+    /// Basename shown in the Project section.
+    pub workspace_name: String,
+    /// Global-scope secrets, sorted by name.
+    pub global: Vec<EnvSecretDto>,
+    /// Project-scope secrets for the active workspace, sorted by name.
+    pub project: Vec<EnvSecretDto>,
+    /// Maximum number of secrets allowed per scope.
+    pub max_per_scope: usize,
+}
+
+/// T107: input for `set_env_secret`. `value` is write-only: it is never logged,
+/// echoed in errors or returned in any response, and the custom `Debug` below
+/// redacts it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct EnvSecretInputDto {
+    /// Environment variable name (`[A-Z][A-Z0-9_]{0,63}`).
+    pub name: String,
+    /// Secret value (write-only; never echoed).
+    pub value: String,
+    /// `project` (default in the UI) or `global`.
+    pub scope: String,
+    /// Optional active-workspace guard: when present it must canonicalize to
+    /// the workspace the host is currently displaying.
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+}
+
+impl std::fmt::Debug for EnvSecretInputDto {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EnvSecretInputDto")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .field("scope", &self.scope)
+            .field("workspace_path", &self.workspace_path)
+            .finish()
+    }
+}
+
 /// T90: default for [`SettingsOverview::auto_resume`] (on when absent).
 pub fn default_auto_resume() -> bool {
     true
