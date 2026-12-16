@@ -21,6 +21,12 @@
 //!   (`opencode.toml`) MCP entries are ignored entirely: an untrusted workspace
 //!   must never be able to spawn or override an MCP server (or any other
 //!   config-driven process) when it is opened;
+//! * `[worktree] startup` is project-scoped only (T48): the project config's
+//!   one-shot worktree startup script is loaded tolerance-first (malformed /
+//!   over-long / control-character values are ignored instead of failing the
+//!   config) and the global `[worktree]` table is ignored. Worktree creation
+//!   reads the base repository's `opencode.toml` directly (see
+//!   [`super::worktree`]), so a linked worktree cannot override the script;
 //! * permission rules are **added**, with project rules being **narrowing-only**:
 //!   all global rules (tagged [`PermissionScope::Global`]) come first, then the
 //!   project rules (tagged [`PermissionScope::Project`]) that are not `Allow`.
@@ -75,6 +81,7 @@ use super::error::ConfigError;
 use super::fs_util::read_optional_text;
 use super::model::{resolve_model, ResolvedModel};
 use super::paths::ConfigPaths;
+use super::worktree::{worktree_config_from_value, WorktreeConfig};
 
 /// Per-agent model overrides for the three built-in modes.
 ///
@@ -141,6 +148,11 @@ pub struct Config {
     pub permissions: Vec<PermissionRule>,
     /// MCP servers keyed by config name; `name` inside each value equals the map key.
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    /// T48: project-level worktree preferences. Only the project
+    /// (`opencode.toml`) `[worktree] startup` value is loaded; the global
+    /// `[worktree]` table is ignored (worktree startup is per project, like
+    /// OpenCode). `None` means no startup script (missing, blank or invalid).
+    pub worktree: WorktreeConfig,
 }
 
 impl Default for Config {
@@ -154,6 +166,7 @@ impl Default for Config {
             agents: AgentModels::default(),
             permissions: Vec::new(),
             mcp_servers: BTreeMap::new(),
+            worktree: WorktreeConfig::default(),
         }
     }
 }
@@ -235,6 +248,9 @@ struct RawConfig {
     agents: BTreeMap<String, RawAgent>,
     permissions: Option<toml::Table>,
     mcp: Option<toml::Value>,
+    /// Raw value so a non-table `worktree` or non-string `startup` is ignored
+    /// tolerantly instead of failing the whole config load.
+    worktree: Option<toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -271,6 +287,7 @@ struct ConfigLayer {
     agents: AgentModels,
     permissions: Vec<PermissionRule>,
     mcp_servers: BTreeMap<String, RawMcpServer>,
+    worktree: WorktreeConfig,
 }
 
 fn load_layer(path: &Path, scope: PermissionScope) -> Result<ConfigLayer, ConfigError> {
@@ -284,6 +301,7 @@ fn load_layer(path: &Path, scope: PermissionScope) -> Result<ConfigLayer, Config
             agents: AgentModels::default(),
             permissions: Vec::new(),
             mcp_servers: BTreeMap::new(),
+            worktree: WorktreeConfig::default(),
         });
     };
     parse_layer(&source, path, scope)
@@ -349,6 +367,19 @@ fn parse_layer(
         None => Vec::new(),
     };
 
+    // T48: worktree startup is project-scoped. Tolerant: a non-table
+    // `worktree`, a non-string `startup` or an invalid script is ignored (no
+    // startup) rather than failing the load; unknown keys are preserved by the
+    // config writer. The global `[worktree]` table is ignored by design.
+    let worktree = if scope == PermissionScope::Project {
+        raw.worktree
+            .as_ref()
+            .map(worktree_config_from_value)
+            .unwrap_or_default()
+    } else {
+        WorktreeConfig::default()
+    };
+
     // MCP servers are global-only trust: project-scoped entries are ignored
     // (and never validated or surfaced) so a workspace cannot spawn or override
     // a process when it is opened. See the module docs.
@@ -387,6 +418,7 @@ fn parse_layer(
         agents,
         permissions,
         mcp_servers,
+        worktree,
     })
 }
 
@@ -544,6 +576,8 @@ fn merge_layers(
         plan: project.agents.plan.or(global.agents.plan),
         explore: project.agents.explore.or(global.agents.explore),
     };
+    // T48: project-only; `global.worktree` is always default (see parse_layer).
+    let worktree = project.worktree;
 
     // Project permission rules are narrowing-only: `Allow` from an untrusted
     // workspace is dropped; project `Ask`/`Deny` remain so a repository can
@@ -573,6 +607,7 @@ fn merge_layers(
         agents,
         permissions,
         mcp_servers,
+        worktree,
     })
 }
 
@@ -597,5 +632,62 @@ impl RawMcpServer {
             headers: self.headers.unwrap_or_default(),
             enabled: self.enabled.unwrap_or(true),
         })
+    }
+}
+
+#[cfg(test)]
+mod worktree_config_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn load(global: &str, project: &str) -> Config {
+        let root = TempDir::new().expect("temp dir");
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config-home"),
+            root.path().join("data-home"),
+            root.path().join("workspace"),
+        );
+        std::fs::create_dir_all(&paths.global_config_dir).expect("global config dir");
+        std::fs::create_dir_all(&paths.workspace_root).expect("workspace dir");
+        std::fs::write(&paths.global_config, global).expect("write global config");
+        std::fs::write(&paths.project_config, project).expect("write project config");
+        load_config(&paths).expect("config loads")
+    }
+
+    #[test]
+    fn project_worktree_startup_is_loaded_and_global_is_ignored() {
+        let loaded = load(
+            "[worktree]\nstartup = \"echo global\"\n",
+            "default_model = \"m\"\n[worktree]\nstartup = \"npm install\"\nother = 1\n",
+        );
+        assert_eq!(
+            loaded.worktree.startup_script(),
+            Some("npm install"),
+            "project startup wins; global worktree table is ignored"
+        );
+        assert_eq!(loaded.default_model.as_deref(), Some("m"));
+
+        let global_only = load("[worktree]\nstartup = \"echo global\"\n", "");
+        assert_eq!(global_only.worktree, WorktreeConfig::default());
+    }
+
+    #[test]
+    fn invalid_or_malformed_worktree_tables_are_tolerated_without_failing_load() {
+        let too_long = format!("[worktree]\nstartup = \"{}\"\n", "x".repeat(2001));
+        let loaded = load("", &too_long);
+        assert_eq!(loaded.worktree, WorktreeConfig::default());
+
+        let loaded = load("", "[worktree]\nstartup = \"echo\\u0000bad\"\n");
+        assert_eq!(loaded.worktree, WorktreeConfig::default());
+
+        let loaded = load("", "worktree = \"not a table\"\ndefault_model = \"m\"\n");
+        assert_eq!(loaded.worktree, WorktreeConfig::default());
+        assert_eq!(loaded.default_model.as_deref(), Some("m"));
+
+        let loaded = load("", "[worktree]\nstartup = [1, 2]\n");
+        assert_eq!(loaded.worktree, WorktreeConfig::default());
+
+        let blank = load("", "[worktree]\nstartup = \"   \\n \"\n");
+        assert_eq!(blank.worktree, WorktreeConfig::default());
     }
 }

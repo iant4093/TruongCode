@@ -4,7 +4,12 @@
 // backend and both surfaces (Settings → Worktrees and the new-thread worktree
 // picker) render the same labels. No Tauri access here.
 
-import type { WorktreeInfo, WorktreeList } from '../contract';
+import type {
+  WorktreeInfo,
+  WorktreeList,
+  WorktreeStartupResult,
+  WorktreeStartupStatus,
+} from '../contract';
 
 /** Largest accepted worktree name (mirrors the Rust host). */
 export const WORKTREE_NAME_MAX_CHARS = 64;
@@ -223,4 +228,192 @@ export function composerWorktreeControl(
     return { label: 'Worktrees', title: 'Worktrees — Not a git repository.', active: false };
   }
   return { label: 'Worktrees', title: 'Worktrees', active: false };
+}
+
+// ---------------------------------------------------------------------------
+// T48: project-level worktree startup script helpers
+// ---------------------------------------------------------------------------
+
+/** Largest accepted startup script length (mirrors the Rust host / OpenCode). */
+export const WORKTREE_STARTUP_MAX_CHARS = 2000;
+/** Minimal hint under the Settings → Worktrees startup field. */
+export const WORKTREE_STARTUP_HINT = 'Runs once after creating a worktree.';
+/** Env vars exposed to the script (also set under OpenCode's names). */
+export const WORKTREE_STARTUP_ENV_HINT =
+  'Use $TRUONGCODE_WORKTREE_PATH for the new worktree and $TRUONGCODE_WORKTREE_BASE for the base repository.';
+/** Placeholder example for the startup textarea. */
+export const WORKTREE_STARTUP_PLACEHOLDER = 'e.g. npm install';
+/** Default script timeout in milliseconds (mirrors the Rust host). */
+export const WORKTREE_STARTUP_TIMEOUT_MS = 180_000;
+/** Max startup output tail bytes kept by the host (mirrors Rust). */
+export const WORKTREE_STARTUP_OUTPUT_MAX_BYTES = 64 * 1024;
+
+/**
+ * Validate a startup script exactly like the Rust host: ≤ 2000 characters
+ * (Unicode scalar values) and no control characters other than newlines (`\n`,
+ * `\r`) and tabs. Blank is valid and means "no startup script". Returns a
+ * user-facing message or `null`.
+ */
+export function validateWorktreeStartup(raw: string): string | null {
+  if (Array.from(raw).length > WORKTREE_STARTUP_MAX_CHARS) {
+    return `Startup scripts must be ${WORKTREE_STARTUP_MAX_CHARS} characters or fewer.`;
+  }
+  for (const character of raw) {
+    const code = character.codePointAt(0) ?? 0;
+    const isControl = code < 0x20 || (code >= 0x7f && code <= 0x9f);
+    if (isControl && character !== '\n' && character !== '\r' && character !== '\t') {
+      return 'Startup scripts cannot contain control characters other than newlines and tabs.';
+    }
+  }
+  return null;
+}
+
+/** Character count used for the live `x / 2000` counter. */
+export function worktreeStartupLength(raw: string): number {
+  return Array.from(raw).length;
+}
+
+/**
+ * Short duration label for startup runs: `0ms`, `450ms`, `1.2s`, `180.0s`.
+ * Values below one second are rounded milliseconds; longer runs show one
+ * decimal second.
+ */
+export function formatWorktreeDuration(durationMs: number): string {
+  if (!Number.isFinite(durationMs) || durationMs <= 0) {
+    return '0ms';
+  }
+  if (durationMs < 1000) {
+    return `${Math.round(durationMs)}ms`;
+  }
+  return `${(durationMs / 1000).toFixed(1)}s`;
+}
+
+/** True when a startup run finished with an error/timeout the user should see. */
+export function worktreeStartupFailed(
+  result: Pick<WorktreeStartupResult, 'status'>,
+): boolean {
+  return result.status === 'failed' || result.status === 'timeout';
+}
+
+/**
+ * Concise one-line summary of a startup run, used in Settings → Worktrees
+ * (the full output tail sits behind a details disclosure):
+ * `Startup script failed (exit 1).`, `Startup script timed out after 180.0s.`,
+ * `Startup script finished.`, `No startup script configured.`.
+ */
+export function worktreeStartupSummary(
+  result: Pick<WorktreeStartupResult, 'status' | 'exit_code' | 'duration_ms'>,
+): string {
+  switch (result.status) {
+    case 'skipped':
+      return 'No startup script configured.';
+    case 'ok':
+      return 'Startup script finished.';
+    case 'timeout':
+      return `Startup script timed out after ${formatWorktreeDuration(result.duration_ms)}.`;
+    case 'failed': {
+      const exit = result.exit_code;
+      return typeof exit === 'number' && Number.isFinite(exit)
+        ? `Startup script failed (exit ${exit}).`
+        : 'Startup script failed.';
+    }
+    default:
+      return 'Startup script finished.';
+  }
+}
+
+/**
+ * Metadata line for one startup run: status token + duration + truncated note.
+ * Kept short so the report stays compact at 940 px.
+ */
+export function worktreeStartupMeta(
+  result: Pick<WorktreeStartupResult, 'status' | 'duration_ms' | 'truncated' | 'output'>,
+): string {
+  const parts: string[] = [];
+  if (result.status !== 'skipped') {
+    parts.push(`Ran for ${formatWorktreeDuration(result.duration_ms)}`);
+  }
+  if (result.status === 'ok') {
+    parts.push('exited 0');
+  }
+  if (result.status === 'failed') {
+    parts.push('non-zero exit');
+  }
+  if (result.status === 'timeout') {
+    parts.push('process group killed');
+  }
+  if (result.truncated) {
+    parts.push(`output truncated to last ${Math.round(WORKTREE_STARTUP_OUTPUT_MAX_BYTES / 1024)} KiB`);
+  }
+  if (result.output.length === 0 && result.status !== 'skipped') {
+    parts.push('no output');
+  }
+  return parts.join(' · ');
+}
+
+/** Toast outcome for a completed create (kind + short copy). */
+export interface WorktreeCreatedToast {
+  kind: 'success' | 'error';
+  text: string;
+}
+
+/** Exact success copy required by the worktree create flow. */
+export const WORKTREE_CREATED_TOAST = 'Worktree created.';
+export const WORKTREE_CREATED_STARTUP_OK_TOAST = 'Worktree created; startup finished.';
+
+/**
+ * Toast for a completed create based on the startup outcome:
+ * - skipped → `Worktree created.` (success)
+ * - ok → `Worktree created; startup finished.` (success)
+ * - failed/timeout → concise attention message explaining the worktree still
+ *   exists (error), with the full output available in Settings → Worktrees.
+ */
+export function worktreeCreatedToast(
+  result: Pick<WorktreeStartupResult, 'status' | 'exit_code'>,
+): WorktreeCreatedToast {
+  if (result.status === 'skipped') {
+    return { kind: 'success', text: WORKTREE_CREATED_TOAST };
+  }
+  if (result.status === 'ok') {
+    return { kind: 'success', text: WORKTREE_CREATED_STARTUP_OK_TOAST };
+  }
+  if (result.status === 'timeout') {
+    return {
+      kind: 'error',
+      text: 'Worktree created, but the startup script timed out.',
+    };
+  }
+  const exit = typeof result.exit_code === 'number' ? ` (exit ${result.exit_code})` : '';
+  return {
+    kind: 'error',
+    text: `Worktree created, but the startup script failed${exit}.`,
+  };
+}
+
+/** Frontend-only state shape for the last startup run shown in Settings. */
+export interface WorktreeStartupReport {
+  /** Name of the worktree the script ran in. */
+  worktree: string;
+  /** Worktree path, kept for the report tooltip. */
+  path: string;
+  /** Base repository root the report belongs to (hides stale reports on switch). */
+  repoRoot: string;
+  /** Startup outcome returned by `create_worktree`. */
+  result: WorktreeStartupResult;
+}
+
+/** Status token shown on the compact startup report badge. */
+export function worktreeStartupStatusLabel(status: WorktreeStartupStatus): string {
+  switch (status) {
+    case 'skipped':
+      return 'Skipped';
+    case 'ok':
+      return 'Finished';
+    case 'failed':
+      return 'Failed';
+    case 'timeout':
+      return 'Timed out';
+    default:
+      return 'Unknown';
+  }
 }

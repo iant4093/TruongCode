@@ -286,6 +286,48 @@ export interface WorktreeList {
   worktrees: WorktreeInfo[];
 }
 
+/** T48: outcome token of the one-shot worktree startup script run. */
+export type WorktreeStartupStatus = 'skipped' | 'ok' | 'failed' | 'timeout';
+
+/**
+ * T48: result of the one-shot startup script that runs inside a new worktree
+ * right after `git worktree add`. A failed/timed-out script never removes the
+ * worktree, so this is reported alongside the created row instead of as an error.
+ */
+export interface WorktreeStartupResult {
+  /** `skipped` when no valid non-empty script is configured. */
+  status: WorktreeStartupStatus;
+  /** Shell exit code when available (`null` when skipped, timed out or signalled). */
+  exit_code: number | null;
+  /** Wall time of the script run in milliseconds (`0` when skipped). */
+  duration_ms: number;
+  /** Tail of combined stdout/stderr, capped by the host (64 KiB). */
+  output: string;
+  /** True when earlier output was dropped to keep the tail bounded. */
+  truncated: boolean;
+}
+
+/**
+ * T48: `create_worktree` response — the new worktree row (unchanged T37 shape)
+ * plus the startup script outcome.
+ */
+export interface WorktreeCreateResult {
+  worktree: WorktreeInfo;
+  startup: WorktreeStartupResult;
+}
+
+/**
+ * T48: project-level worktree settings for the active repository. Stored as
+ * `[worktree] startup` in the primary checkout's `opencode.toml`; the base
+ * repository is used even when the active workspace is a linked worktree.
+ */
+export interface WorktreeSettings {
+  /** Stored startup script, exactly as saved; empty when none is configured. */
+  startup: string;
+  /** Project config file that stores it (base repository's `opencode.toml`). */
+  config_path: string;
+}
+
 export interface MessageDto {
   id: string;
   session_id: string;
@@ -1286,10 +1328,15 @@ export function listWorktrees(): Promise<WorktreeList> {
 /**
  * Create worktree `name` (branch `truongcode/<name>`) in the app data folder.
  * `base` is `null`/blank for the active checkout's HEAD or an existing local
- * branch name. Resolves with the new row; switch to it with `openWorkspace`.
+ * branch name. Resolves with the new row and the one-shot startup script
+ * outcome (the script runs server-side before this resolves; failures never
+ * undo the worktree). Switch to it with `openWorkspace`.
  */
-export function createWorktree(name: string, base: string | null = null): Promise<WorktreeInfo> {
-  return invoke<WorktreeInfo>('create_worktree', { name, base });
+export function createWorktree(
+  name: string,
+  base: string | null = null,
+): Promise<WorktreeCreateResult> {
+  return invoke<WorktreeCreateResult>('create_worktree', { name, base });
 }
 
 /**
@@ -1300,6 +1347,23 @@ export function createWorktree(name: string, base: string | null = null): Promis
  */
 export function removeWorktree(path: string): Promise<WorktreeList> {
   return invoke<WorktreeList>('remove_worktree', { path });
+}
+
+/**
+ * T48: project-level worktree settings (startup script) for the active
+ * repository. Rejects with `Not a git repository.` for a plain folder.
+ */
+export function getWorktreeSettings(): Promise<WorktreeSettings> {
+  return invoke<WorktreeSettings>('get_worktree_settings');
+}
+
+/**
+ * T48: save the project-level worktree startup script for the active
+ * repository (blank clears it). Preserves every other `opencode.toml` key;
+ * invalid scripts reject with clean validation copy.
+ */
+export function setWorktreeStartup(script: string): Promise<WorktreeSettings> {
+  return invoke<WorktreeSettings>('set_worktree_startup', { script });
 }
 
 // ---------------------------------------------------------------------------

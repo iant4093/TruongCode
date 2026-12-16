@@ -53,6 +53,7 @@ import {
   getHomeOverview,
   getSettingsOverview,
   getSetupInfo,
+  getWorktreeSettings,
   installNativeUpdate,
   listOpenInEditors,
   listProjects,
@@ -82,6 +83,7 @@ import {
   setReasoningEffort,
   setSubagentModel,
   setTitleModel,
+  setWorktreeStartup,
   skipQuestion,
   switchMode,
   undoSnapshot,
@@ -109,8 +111,10 @@ import {
   type SetupInfo,
   type UpdateProgress,
   type WorkspaceSnapshot,
+  type WorktreeCreateResult,
   type WorktreeInfo,
   type WorktreeList,
+  type WorktreeSettings,
 } from './contract';
 import {
   disableRemoteTailscale,
@@ -367,7 +371,13 @@ import {
   matchesFixedStopTurn,
   resolveKeymapAction,
 } from './lib/keymap';
-import { composerWorktreeControl, worktreeNameFromPath } from './lib/worktrees';
+import {
+  composerWorktreeControl,
+  worktreeCreatedToast,
+  worktreeNameFromPath,
+  worktreeStartupFailed,
+  type WorktreeStartupReport,
+} from './lib/worktrees';
 import {
   canCheckForUpdates,
   canInstallUpdate,
@@ -517,6 +527,14 @@ interface AppState {
   worktreeActionError: string | null;
   /** Settings → Worktrees: worktree path awaiting remove confirmation. */
   worktreeConfirmPath: string | null;
+  /** T48: project-level worktree settings (startup script) for the active repo. */
+  worktreeSettings: WorktreeSettings | null;
+  worktreeSettingsLoading: boolean;
+  worktreeSettingsError: string | null;
+  worktreeSettingsSaving: boolean;
+  worktreeSettingsSaveError: string | null;
+  /** T48: latest startup run, shown inline in Settings → Worktrees. */
+  worktreeStartupReport: WorktreeStartupReport | null;
   /** Searchable model picker dialog (T18): composer button, ⌘K/⌘' or palette. */
   modelPickerOpen: boolean;
   /** Active Settings tab (controlled by App so the picker can deep-link Models/Providers). */
@@ -717,6 +735,12 @@ function initialAppState(): AppState {
     worktreeCreateError: null,
     worktreeActionError: null,
     worktreeConfirmPath: null,
+    worktreeSettings: null,
+    worktreeSettingsLoading: false,
+    worktreeSettingsError: null,
+    worktreeSettingsSaving: false,
+    worktreeSettingsSaveError: null,
+    worktreeStartupReport: null,
     modelPickerOpen: false,
     settingsTab: 'preferences',
     compacting: false,
@@ -1543,6 +1567,9 @@ export function App() {
   // resolves with `Not a git repository.` and is rendered as a quiet empty
   // state (not a generic error). `reset` clears stale action/confirm state
   // when the workspace or Settings tab changes.
+  // T48: each load also reads the project-level startup script settings from
+  // the base repo's `opencode.toml` (`get_worktree_settings`), in parallel with
+  // the inventory so the startup card is ready with the list.
   const worktreesSeqRef = useRef(0);
   async function refreshWorktrees(reset = false): Promise<void> {
     if (ref.current.phase !== 'ready') return;
@@ -1559,28 +1586,52 @@ export function App() {
                   worktrees: null,
                   worktreesError: null,
                   worktreeCreateError: null,
+                  worktreeSettings: null,
+                  worktreeSettingsError: null,
+                  worktreeSettingsLoading: true,
+                  worktreeSettingsSaveError: null,
                 }
               : {}),
           }
         : s,
     );
-    try {
-      const list = await listWorktrees();
-      if (seq !== worktreesSeqRef.current) return;
+    const [listResult, settingsResult] = await Promise.allSettled([
+      listWorktrees(),
+      getWorktreeSettings(),
+    ]);
+    if (seq !== worktreesSeqRef.current) return;
+    if (listResult.status === 'fulfilled') {
+      const list = listResult.value;
+      const settings = settingsResult.status === 'fulfilled' ? settingsResult.value : null;
+      const settingsError =
+        settingsResult.status === 'rejected' ? describeError(settingsResult.reason) : null;
       update((s) =>
         s.phase === 'ready'
-          ? { ...s, worktrees: list, worktreesLoading: false, worktreesError: null }
+          ? {
+              ...s,
+              worktrees: list,
+              worktreesLoading: false,
+              worktreesError: null,
+              worktreeSettings: settings,
+              worktreeSettingsLoading: false,
+              worktreeSettingsError: settingsError,
+              ...(settings !== null ? { worktreeSettingsSaveError: null } : {}),
+            }
           : s,
       );
-    } catch (reason) {
-      if (seq !== worktreesSeqRef.current) return;
+    } else {
       update((s) =>
         s.phase === 'ready'
           ? {
               ...s,
               worktrees: null,
               worktreesLoading: false,
-              worktreesError: describeError(reason),
+              worktreesError: describeError(listResult.reason),
+              // Non-git (or a failed list): no startup settings to show; the
+              // non-git empty state renders instead of the startup card.
+              worktreeSettings: null,
+              worktreeSettingsLoading: false,
+              worktreeSettingsError: null,
             }
           : s,
       );
@@ -4094,6 +4145,7 @@ export function App() {
       cur.pendingSessionId !== null ||
       cur.resyncing ||
       cur.worktreeBusy !== null ||
+      cur.worktreeSettingsSaving ||
       isUpdateInFlight(cur.update.phase)
     );
   }
@@ -4114,6 +4166,12 @@ export function App() {
    * Create a worktree from the new-thread picker (`menu`: create + open the
    * new worktree) or Settings (`settings`: create and stay, the row's Open
    * button switches). Resolves true when the surface should clear its form.
+   *
+   * T48: the host runs the project-level startup script after `git worktree
+   * add` and returns `{ worktree, startup }`. Success toasts are exactly
+   * `Worktree created.` / `Worktree created; startup finished.`; a failed or
+   * timed-out script still opens the worktree and reports a concise error toast
+   * (with a View output action) plus the Settings report.
    */
   async function handleCreateWorktree(
     name: string,
@@ -4129,9 +4187,12 @@ export function App() {
       return false;
     }
     update((s) => ({ ...s, worktreeBusy: 'create', worktreeCreateError: null }));
-    let info: WorktreeInfo;
+    let created: WorktreeCreateResult;
     try {
-      info = await createWorktree(name.trim(), base.trim().length > 0 ? base.trim() : null);
+      created = await createWorktree(
+        name.trim(),
+        base.trim().length > 0 ? base.trim() : null,
+      );
     } catch (reason) {
       update((s) => ({
         ...s,
@@ -4140,10 +4201,35 @@ export function App() {
       }));
       return false;
     }
+    const info: WorktreeInfo = created.worktree;
+    const { startup } = created;
+    const startupFailed = worktreeStartupFailed(startup);
+    const toast = worktreeCreatedToast(startup);
+    const report: WorktreeStartupReport | null =
+      startup.status === 'skipped'
+        ? null
+        : { worktree: info.name, path: info.path, repoRoot: '', result: startup };
     await refreshWorktrees(false);
+    // The report is scoped to the repository that ran the script (the base
+    // repo stays the same when opening the new worktree). A skipped run clears
+    // any older report so it never looks current.
+    const repoRoot = ref.current.worktrees?.repo_root ?? '';
+    update((s) => ({
+      ...s,
+      worktreeStartupReport: report === null ? null : { ...report, repoRoot },
+    }));
+    const toastExtras: { action?: ToastAction } = startupFailed
+      ? {
+          action: {
+            label: 'View output',
+            ariaLabel: 'View startup script output in Settings',
+            onClick: () => openSettingsView('worktrees'),
+          },
+        }
+      : {};
     if (surface === 'settings') {
       update((s) => ({ ...s, worktreeBusy: null, worktreeCreateError: null }));
-      pushToast('success', `Created worktree ${info.name}.`);
+      pushToast(toast.kind, toast.text, toastExtras);
       return true;
     }
     // Keep the picker open (and its inline error visible) when the new
@@ -4151,8 +4237,9 @@ export function App() {
     // to the composer — a focus move would dismiss the popover.
     const opened = await submitWorkspace(
       info.path,
-      `Created and opened worktree ${info.name}.`,
+      toast.text,
       true,
+      { kind: toast.kind, ...toastExtras },
     );
     if (opened) {
       update((s) => ({
@@ -4171,6 +4258,58 @@ export function App() {
       }`,
     }));
     return false;
+  }
+
+  /**
+   * T48: save (or clear with a blank script) the project-level worktree
+   * startup script for the active repo. The control is disabled while an
+   * in-flight switch/action runs; a running turn does not block this because
+   * the script only affects future worktree creates (no runtime rebuild).
+   */
+  async function handleSaveWorktreeStartup(script: string): Promise<boolean> {
+    const cur = ref.current;
+    if (
+      worktreeSwitchBlocked() ||
+      cur.worktreeSettings === null ||
+      cur.worktreeSettingsSaving
+    ) {
+      return false;
+    }
+    update((s) => ({
+      ...s,
+      worktreeSettingsSaving: true,
+      worktreeSettingsSaveError: null,
+    }));
+    try {
+      const saved = await setWorktreeStartup(script);
+      update((s) => ({
+        ...s,
+        worktreeSettings: saved,
+        worktreeSettingsLoading: false,
+        worktreeSettingsError: null,
+        worktreeSettingsSaving: false,
+        worktreeSettingsSaveError: null,
+      }));
+      pushToast(
+        'success',
+        saved.startup.trim().length > 0 ? 'Startup script saved.' : 'Startup script cleared.',
+      );
+      return true;
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        worktreeSettingsSaving: false,
+        worktreeSettingsSaveError: describeError(reason),
+      }));
+      return false;
+    }
+  }
+
+  /** T48: dismiss the inline last-startup-run report in Settings → Worktrees. */
+  function dismissWorktreeStartupReport() {
+    update((s) =>
+      s.worktreeStartupReport === null ? s : { ...s, worktreeStartupReport: null },
+    );
   }
 
   function requestRemoveWorktree(path: string) {
@@ -5487,6 +5626,8 @@ export function App() {
     path: string,
     successToast?: string,
     keepPopoverOnError = false,
+    /** T48: worktree creates pass their own toast kind/action (e.g. failed startup). */
+    successToastOptions: { kind?: ToastKind; action?: ToastAction } = {},
   ): Promise<boolean> {
     flushPendingDeltas();
     if (ref.current.workspaceBusy) return false;
@@ -5526,8 +5667,11 @@ export function App() {
       void refreshProjects(true);
       void refreshHomeOverview(true);
       pushToast(
-        'success',
+        successToastOptions.kind ?? 'success',
         successToast ?? `Opened ${workspaceBasename(snapshot.workspace_path)}.`,
+        successToastOptions.action !== undefined
+          ? { action: successToastOptions.action }
+          : {},
       );
       return true;
     } catch (reason) {
@@ -7861,12 +8005,20 @@ export function App() {
         worktreeConfirmPath={state.worktreeConfirmPath}
         worktreeSwitchLocked={worktreeSwitchLocked}
         worktreeMutateLocked={worktreeMutateLocked}
+        worktreeSettings={state.worktreeSettings}
+        worktreeSettingsLoading={state.worktreeSettingsLoading}
+        worktreeSettingsError={state.worktreeSettingsError}
+        worktreeSettingsSaving={state.worktreeSettingsSaving}
+        worktreeSettingsSaveError={state.worktreeSettingsSaveError}
+        worktreeStartupReport={state.worktreeStartupReport}
         onRefreshWorktrees={() => void refreshWorktrees(true)}
         onOpenWorktree={handleSelectWorktree}
         onCreateWorktree={(name, base) => handleCreateWorktree(name, base, 'settings')}
         onRequestRemoveWorktree={requestRemoveWorktree}
         onCancelRemoveWorktree={cancelRemoveWorktree}
         onConfirmRemoveWorktree={(path) => void confirmRemoveWorktree(path)}
+        onSaveWorktreeStartup={handleSaveWorktreeStartup}
+        onDismissWorktreeStartupReport={dismissWorktreeStartupReport}
       />
     </div>
   );
@@ -8387,6 +8539,10 @@ export function App() {
             createError={state.worktreeCreateError}
             switchLocked={worktreeSwitchLocked}
             createLocked={worktreeMutateLocked}
+            startupConfigured={
+              state.worktreeSettings !== null &&
+              state.worktreeSettings.startup.trim().length > 0
+            }
             onRefresh={() => void refreshWorktrees(false)}
             onOpen={handleSelectWorktree}
             onCreate={(name, base) => handleCreateWorktree(name, base, 'menu')}

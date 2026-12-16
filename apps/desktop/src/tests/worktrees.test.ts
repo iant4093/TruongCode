@@ -5,6 +5,12 @@
 import { describe, expect, it } from 'vitest';
 import type { WorktreeInfo, WorktreeList } from '../contract';
 import {
+  WORKTREE_CREATED_STARTUP_OK_TOAST,
+  WORKTREE_CREATED_TOAST,
+  WORKTREE_STARTUP_HINT,
+  WORKTREE_STARTUP_MAX_CHARS,
+  WORKTREE_STARTUP_OUTPUT_MAX_BYTES,
+  WORKTREE_STARTUP_TIMEOUT_MS,
   WORKTREE_BRANCH_PREFIX,
   WORKTREE_DETACHED_LABEL,
   WORKTREE_DIRTY_PREFIX,
@@ -13,9 +19,11 @@ import {
   compactWorktreePath,
   composerWorktreeControl,
   currentWorktree,
+  formatWorktreeDuration,
   isDirtyWorktreeError,
   isNotGitRepository,
   validateWorktreeName,
+  validateWorktreeStartup,
   worktreeBadges,
   worktreeBaseLabel,
   worktreeBaseOptions,
@@ -25,8 +33,15 @@ import {
   worktreeCanRemove,
   worktreeCountLabel,
   worktreeCreateHint,
+  worktreeCreatedToast,
   worktreeNameFromPath,
+  worktreeStartupFailed,
+  worktreeStartupLength,
+  worktreeStartupMeta,
+  worktreeStartupStatusLabel,
+  worktreeStartupSummary,
 } from '../lib/worktrees';
+import type { WorktreeStartupResult } from '../contract';
 
 function worktree(name: string, overrides: Partial<WorktreeInfo> = {}): WorktreeInfo {
   return {
@@ -281,5 +296,145 @@ describe('worktree error and path copy', () => {
     expect(worktreeNameFromPath('/data/worktrees/hash/fix-login/')).toBe('fix-login');
     expect(worktreeNameFromPath('C:\\data\\worktrees\\hash\\fix-login')).toBe('fix-login');
     expect(worktreeNameFromPath('')).toBe('worktree');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T48: worktree startup script helpers
+// ---------------------------------------------------------------------------
+
+function startupResult(overrides: Partial<WorktreeStartupResult> = {}): WorktreeStartupResult {
+  return {
+    status: 'ok',
+    exit_code: 0,
+    duration_ms: 1234,
+    output: 'startup complete\n',
+    truncated: false,
+    ...overrides,
+  };
+}
+
+describe('worktree startup validation and constants', () => {
+  it('mirrors the Rust limits and copy', () => {
+    expect(WORKTREE_STARTUP_MAX_CHARS).toBe(2000);
+    expect(WORKTREE_STARTUP_TIMEOUT_MS).toBe(180_000);
+    expect(WORKTREE_STARTUP_OUTPUT_MAX_BYTES).toBe(64 * 1024);
+    expect(WORKTREE_STARTUP_HINT).toBe('Runs once after creating a worktree.');
+  });
+
+  it('accepts multiline scripts, tabs and CRLF up to exactly 2000 characters', () => {
+    for (const valid of [
+      '',
+      '   \n\t ',
+      'npm install',
+      'npm ci\r\nnpm run build\n\techo ok',
+      'x'.repeat(WORKTREE_STARTUP_MAX_CHARS),
+      'é'.repeat(WORKTREE_STARTUP_MAX_CHARS),
+    ]) {
+      expect(validateWorktreeStartup(valid), JSON.stringify(valid.slice(0, 24))).toBeNull();
+    }
+    // The limit counts Unicode scalar values, like Rust `chars().count()`.
+    expect(worktreeStartupLength('€€')).toBe(2);
+    expect(worktreeStartupLength('😀')).toBe(1);
+    expect(validateWorktreeStartup('😀'.repeat(2000))).toBeNull();
+    expect(validateWorktreeStartup('😀'.repeat(2001))).toBe(
+      'Startup scripts must be 2000 characters or fewer.',
+    );
+  });
+
+  it('rejects over-long and control-character scripts with the host copy', () => {
+    expect(validateWorktreeStartup('x'.repeat(2001))).toBe(
+      'Startup scripts must be 2000 characters or fewer.',
+    );
+    for (const bad of ['echo\0hi', 'echo\u0007hi', 'echo\u001b[31m', 'a\u0085b']) {
+      expect(validateWorktreeStartup(bad), JSON.stringify(bad)).toBe(
+        'Startup scripts cannot contain control characters other than newlines and tabs.',
+      );
+    }
+  });
+});
+
+describe('worktree startup summaries, metadata and toasts', () => {
+  it('formats durations for compact report metadata', () => {
+    expect(formatWorktreeDuration(0)).toBe('0ms');
+    expect(formatWorktreeDuration(-3)).toBe('0ms');
+    expect(formatWorktreeDuration(450)).toBe('450ms');
+    expect(formatWorktreeDuration(1000)).toBe('1.0s');
+    expect(formatWorktreeDuration(180_000)).toBe('180.0s');
+  });
+
+  it('summarises skipped / ok / failed / timeout runs', () => {
+    expect(worktreeStartupSummary(startupResult({ status: 'skipped', exit_code: null, duration_ms: 0, output: '' }))).toBe(
+      'No startup script configured.',
+    );
+    expect(worktreeStartupSummary(startupResult())).toBe('Startup script finished.');
+    expect(
+      worktreeStartupSummary(startupResult({ status: 'failed', exit_code: 1, output: 'boom\n' })),
+    ).toBe('Startup script failed (exit 1).');
+    expect(
+      worktreeStartupSummary(startupResult({ status: 'failed', exit_code: null, output: '' })),
+    ).toBe('Startup script failed.');
+    expect(
+      worktreeStartupSummary(startupResult({ status: 'timeout', exit_code: null, duration_ms: 180_000 })),
+    ).toBe('Startup script timed out after 180.0s.');
+    expect(worktreeStartupFailed({ status: 'failed' })).toBe(true);
+    expect(worktreeStartupFailed({ status: 'timeout' })).toBe(true);
+    expect(worktreeStartupFailed({ status: 'ok' })).toBe(false);
+    expect(worktreeStartupFailed({ status: 'skipped' })).toBe(false);
+  });
+
+  it('builds the metadata line with duration, exit and truncation notes', () => {
+    expect(worktreeStartupMeta(startupResult())).toBe('Ran for 1.2s · exited 0');
+    expect(
+      worktreeStartupMeta(startupResult({ status: 'failed', exit_code: 2, output: 'boom' })),
+    ).toBe('Ran for 1.2s · non-zero exit');
+    expect(
+      worktreeStartupMeta(startupResult({ status: 'timeout', exit_code: null, duration_ms: 180_000, output: 'waiting' })),
+    ).toBe('Ran for 180.0s · process group killed');
+    expect(
+      worktreeStartupMeta(startupResult({ truncated: true, output: 'tail' })),
+    ).toBe('Ran for 1.2s · exited 0 · output truncated to last 64 KiB');
+    expect(
+      worktreeStartupMeta(startupResult({ status: 'skipped', duration_ms: 0, exit_code: null, output: '' })),
+    ).toBe('');
+    expect(worktreeStartupMeta(startupResult({ output: '' }))).toBe('Ran for 1.2s · exited 0 · no output');
+  });
+
+  it('maps statuses to compact labels', () => {
+    expect(worktreeStartupStatusLabel('skipped')).toBe('Skipped');
+    expect(worktreeStartupStatusLabel('ok')).toBe('Finished');
+    expect(worktreeStartupStatusLabel('failed')).toBe('Failed');
+    expect(worktreeStartupStatusLabel('timeout')).toBe('Timed out');
+  });
+
+  it('uses the exact success toast copy and concise failure/timeout messages', () => {
+    expect(WORKTREE_CREATED_TOAST).toBe('Worktree created.');
+    expect(WORKTREE_CREATED_STARTUP_OK_TOAST).toBe('Worktree created; startup finished.');
+    expect(worktreeCreatedToast(startupResult({ status: 'skipped', exit_code: null, duration_ms: 0, output: '' }))).toEqual({
+      kind: 'success',
+      text: 'Worktree created.',
+    });
+    expect(worktreeCreatedToast(startupResult())).toEqual({
+      kind: 'success',
+      text: 'Worktree created; startup finished.',
+    });
+    expect(worktreeCreatedToast(startupResult({ status: 'failed', exit_code: 1 }))).toEqual({
+      kind: 'error',
+      text: 'Worktree created, but the startup script failed (exit 1).',
+    });
+    expect(worktreeCreatedToast(startupResult({ status: 'failed', exit_code: null }))).toEqual({
+      kind: 'error',
+      text: 'Worktree created, but the startup script failed.',
+    });
+    expect(worktreeCreatedToast(startupResult({ status: 'timeout', exit_code: null, duration_ms: 180_000 }))).toEqual({
+      kind: 'error',
+      text: 'Worktree created, but the startup script timed out.',
+    });
+    // The toast never dumps the script output tail.
+    const noisy = worktreeCreatedToast(
+      startupResult({ status: 'failed', exit_code: 3, output: 'secret-ish noise\n'.repeat(500) }),
+    );
+    expect(noisy.text).not.toContain('secret-ish noise');
+    expect(noisy.text.length).toBeLessThan(120);
   });
 });

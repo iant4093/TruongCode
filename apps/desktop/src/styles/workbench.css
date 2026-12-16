@@ -13675,6 +13675,191 @@ html[data-resolved-scheme='light'] .composer-worktree-switcher.is-worktree-activ
   gap: 6px;
 }
 
+/* T48: project-level worktree startup script card + last-run report. */
+.settings-worktree-startup {
+  margin-top: 12px;
+}
+
+.settings-worktree-startup-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-worktree-startup-field {
+  margin-bottom: 0;
+}
+
+.settings-worktree-startup-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.settings-worktree-startup-count {
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.settings-worktree-startup-count.is-over {
+  color: var(--danger-text);
+}
+
+.settings-worktree-startup-input {
+  min-height: 66px;
+  padding: 7px 9px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.settings-worktree-startup-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-top: 8px;
+}
+
+.settings-worktree-startup-hint {
+  flex: 1 1 240px;
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.settings-worktree-startup-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-worktree-startup-saved,
+.settings-worktree-startup-saving {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.settings-worktree-startup-saved svg {
+  color: var(--ok);
+}
+
+.settings-worktree-startup-save {
+  min-height: 28px;
+  padding: 4px 12px;
+  font-size: 12px;
+}
+
+.settings-worktree-startup-report {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.settings-worktree-startup-report.is-failed {
+  border-color: #654040;
+  background: var(--danger-bg);
+}
+
+.settings-worktree-startup-report-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.settings-worktree-startup-report-icon {
+  flex: none;
+  display: inline-flex;
+  margin-top: 1px;
+  color: var(--text-secondary);
+}
+
+.settings-worktree-startup-report.is-failed .settings-worktree-startup-report-icon {
+  color: var(--danger-text);
+}
+
+.settings-worktree-startup-report-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.settings-worktree-startup-report-title {
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.settings-worktree-startup-report-meta {
+  margin-top: 1px;
+  overflow-wrap: anywhere;
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.settings-worktree-startup-report-dismiss {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  margin: -2px -3px 0 0;
+}
+
+.settings-worktree-startup-output {
+  font-size: 11px;
+}
+
+.settings-worktree-startup-output > summary {
+  width: fit-content;
+  padding: 2px 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.settings-worktree-startup-output > summary:hover {
+  color: var(--text-primary);
+}
+
+.settings-worktree-startup-output > summary:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.settings-worktree-startup-output > pre {
+  max-height: 168px;
+  margin: 5px 0 0;
+  padding: 8px 9px;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.3);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.settings-worktree-startup-output > pre:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 1px;
+}
+
 .worktree-delete-dialog code {
   overflow-wrap: anywhere;
 }
@@ -13705,6 +13890,22 @@ html[data-resolved-scheme='light'] .worktree-menu-badge {
 html[data-resolved-scheme='light'] .settings-worktree-branch,
 html[data-resolved-scheme='light'] .worktree-menu-branch {
   color: #55524b;
+}
+
+html[data-resolved-scheme='light'] .settings-worktree-startup-report {
+  background: #f7f5f0;
+  border-color: #d3cec4;
+}
+
+html[data-resolved-scheme='light'] .settings-worktree-startup-report.is-failed {
+  background: #f8e6e3;
+  border-color: #dfb3ad;
+}
+
+html[data-resolved-scheme='light'] .settings-worktree-startup-output > pre {
+  background: #f3f1ec;
+  border-color: #d3cec4;
+  color: #4a473f;
 }
 
 /* ===== T34 attachments additions ===== */

@@ -1,4 +1,5 @@
-//! T37 Git worktrees for the active workspace: list, create and remove.
+//! T37/T48 Git worktrees for the active workspace: list, create, remove and
+//! the project-level worktree startup script.
 //!
 //! The module talks to the user's real Git repositories only through argv
 //! arrays passed to `git` (never a shell), with `--` guarding positional paths.
@@ -30,18 +31,54 @@
 //!   pruned cleanly. The branch (`truongcode/<name>`) is intentionally kept so
 //!   removal can never lose commits; delete it with Git when no longer needed.
 //!
-//! No network, no shell, no writes outside the app data directory and normal
-//! Git worktree metadata.
+//! ## T48 — worktree startup script
+//!
+//! The startup script is stored **per project** under `[worktree] startup` in
+//! the **primary checkout's** `opencode.toml` (parsed and written with the
+//! integrations config helper, re-exported as
+//! [`opencode_integrations::config::WorktreeConfig`]). `get_worktree_settings`
+//! / `set_worktree_startup` read and write that file for the active
+//! repository's base checkout — when the active workspace is a linked
+//! worktree, the main worktree resolved from `git worktree list` is used, so a
+//! linked worktree's own `opencode.toml` can never change the script. Writes
+//! are atomic (temp file + rename), preserve every other key and never touch a
+//! malformed `opencode.toml`; validation is ≤ 2000 characters and no control
+//! characters other than newlines/tabs/CR, with a blank script clearing the
+//! setting.
+//!
+//! After `git worktree add` succeeds, `create_worktree` runs the script **once**
+//! with the user's shell (`bash -lc`, falling back to `/bin/sh -lc`; Windows
+//! `cmd.exe /D /S /C`) in the new worktree, stdin closed, with argv-only
+//! invocation. The child inherits the normal environment **minus provider
+//! `*_API_KEY` variables** plus `TRUONGCODE_WORKTREE_PATH` /
+//! `TRUONGCODE_WORKTREE_BASE` and OpenCode's `OPENCODE_WORKTREE_PATH` /
+//! `OPENCODE_WORKTREE_BASE`. The combined stdout/stderr tail is capped at
+//! [`WORKTREE_STARTUP_OUTPUT_MAX_BYTES`]; a 180 s timeout kills the whole
+//! process group and reaps the shell. A non-zero exit, timeout or spawn
+//! failure never removes the worktree (unlike OpenCode's rollback) and never
+//! fails the create; the outcome is returned as [`WorktreeStartupResult`].
+//!
+//! No network and no writes outside the app data directory, normal Git
+//! worktree metadata and the target project's `opencode.toml`.
 
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use opencode_core::normalize_path;
 use opencode_core::path_util::normalize_lexical;
+use opencode_integrations::config::{
+    apply_worktree_startup, raw_worktree_startup, validate_worktree_startup,
+    worktree_config_from_table, WorktreeConfigError, WorktreeStartupError,
+};
 use opencode_storage::snapshots::workspace_hash;
 
 /// Largest accepted worktree name (Unicode scalar values; the slug is ASCII).
@@ -58,6 +95,18 @@ pub const REPO_LOCATION_MESSAGE: &str =
 /// Copy when a symlink makes the worktrees folder escape the app data dir.
 pub const UNSAFE_LOCATION_MESSAGE: &str =
     "The worktrees folder is not safe to use. Check the app data folder and try again.";
+/// T48: default timeout for one worktree startup script run (3 minutes).
+pub const WORKTREE_STARTUP_TIMEOUT: Duration = Duration::from_secs(180);
+/// T48: how much combined stdout/stderr tail is kept for one startup run.
+pub const WORKTREE_STARTUP_OUTPUT_MAX_BYTES: usize = 64 * 1024;
+/// Grace period for pipe readers to drain after the shell exits or is killed.
+const STARTUP_READER_GRACE: Duration = Duration::from_millis(500);
+/// Unix reader poll interval so the stop flag is observed promptly.
+#[cfg(unix)]
+const STARTUP_READER_POLL_MS: libc::c_int = 50;
+/// Maximum bounded reads a Unix reader does after the stop flag is set.
+#[cfg(unix)]
+const STARTUP_FINAL_DRAIN_READS: usize = 64;
 
 /// Environment variables that would redirect Git away from the `-C` directory.
 const GIT_ENV_SCRUB: [&str; 6] = [
@@ -108,6 +157,87 @@ pub struct WorktreeList {
     pub worktrees: Vec<WorktreeInfo>,
 }
 
+/// T48: outcome of the one-shot startup script run reported by
+/// `create_worktree`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeStartupStatus {
+    /// No non-empty, valid startup script is configured for the base repository.
+    Skipped,
+    /// The script ran and exited with status 0.
+    Ok,
+    /// The script exited non-zero, was killed by a signal, failed to spawn or
+    /// could not be waited for.
+    Failed,
+    /// The script exceeded the startup timeout; its process group was killed.
+    Timeout,
+}
+
+impl WorktreeStartupStatus {
+    /// Stable wire token: `skipped`, `ok`, `failed` or `timeout`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Skipped => "skipped",
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+            Self::Timeout => "timeout",
+        }
+    }
+}
+
+/// T48: result of the one-shot startup script run after `git worktree add`.
+///
+/// A failure or timeout is a normal value here (never a `WorktreeError`): the
+/// worktree stays created and listed, and the UI reports the outcome concisely.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeStartupResult {
+    /// `skipped` when no script ran, otherwise `ok`, `failed` or `timeout`.
+    pub status: WorktreeStartupStatus,
+    /// Shell exit code when available (`None` when skipped, timed out, killed
+    /// by a signal or when the shell could not be started).
+    pub exit_code: Option<i32>,
+    /// Wall time of the script run in milliseconds (`0` when skipped).
+    pub duration_ms: u64,
+    /// Tail of the combined stdout/stderr, capped at
+    /// [`WORKTREE_STARTUP_OUTPUT_MAX_BYTES`] bytes.
+    pub output: String,
+    /// True when earlier output was dropped to keep the tail bounded.
+    pub truncated: bool,
+}
+
+impl WorktreeStartupResult {
+    /// No script was configured (or the config could not be read tolerantly).
+    fn skipped() -> Self {
+        Self {
+            status: WorktreeStartupStatus::Skipped,
+            exit_code: None,
+            duration_ms: 0,
+            output: String::new(),
+            truncated: false,
+        }
+    }
+}
+
+/// T48: `create_worktree` response — the new worktree row plus the startup
+/// script outcome. The T37 `worktree` object keeps its exact shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCreateResult {
+    /// The freshly created worktree row.
+    pub worktree: WorktreeInfo,
+    /// The one-shot startup run; failures never undo the worktree.
+    pub startup: WorktreeStartupResult,
+}
+
+/// T48: project-level worktree settings for the active repository, backed by
+/// the primary checkout's `opencode.toml` (`[worktree] startup`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeSettings {
+    /// The stored startup script (empty when none), exactly as stored.
+    pub startup: String,
+    /// The project config file that stores it (main checkout's `opencode.toml`).
+    pub config_path: String,
+}
+
 /// Typed failures; `Display` is the exact clean copy shown by the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorktreeError {
@@ -132,6 +262,10 @@ pub enum WorktreeError {
     DirtyWorktree,
     CreateFailed(String),
     RemoveFailed(String),
+    /// T48: startup script rejected by validation (length / control characters).
+    StartupScript(WorktreeStartupError),
+    /// T48: unreadable, malformed or unwritable project `opencode.toml`.
+    ProjectConfig(String),
 }
 
 impl fmt::Display for WorktreeError {
@@ -183,6 +317,8 @@ impl fmt::Display for WorktreeError {
             ),
             Self::CreateFailed(detail) => write!(f, "Could not create the worktree: {detail}"),
             Self::RemoveFailed(detail) => write!(f, "Could not remove the worktree: {detail}"),
+            Self::StartupScript(error) => error.fmt(f),
+            Self::ProjectConfig(detail) => f.write_str(detail),
         }
     }
 }
@@ -260,15 +396,9 @@ pub fn list_worktrees(
     // workspace — which may itself be a linked worktree. The primary checkout
     // is always the first `git worktree list` row, so use that as the repo
     // identity (and storage key) for every linked worktree of the same repo.
-    let current_root = discover_repository(active_workspace)?;
-    let raw = read_worktrees(&current_root)?;
-    if raw.is_empty() {
-        return Err(WorktreeError::NotGitRepository);
-    }
-    if raw.iter().any(|entry| entry.bare) {
-        return Err(WorktreeError::BareRepository);
-    }
-    let main_root = fs::canonicalize(&raw[0].path).unwrap_or_else(|_| PathBuf::from(&raw[0].path));
+    let repo = resolve_repository(active_workspace)?;
+    let raw = repo.raw;
+    let main_root = repo.main_root;
     let branches = local_branches(&main_root)?;
     let active =
         fs::canonicalize(active_workspace).unwrap_or_else(|_| active_workspace.to_path_buf());
@@ -326,23 +456,40 @@ pub fn list_worktrees(
 ///
 /// `base` is `None`/blank for the active checkout's `HEAD`, `"HEAD"`, or one of
 /// the local branch names; anything else is rejected before Git runs.
+///
+/// T48: after the checkout exists, the base repository's project-level
+/// `[worktree] startup` script (if any) is run once in the new worktree. The
+/// response carries both the worktree and the startup outcome; a script
+/// failure/timeout never removes the worktree or turns into an `Err`.
 pub fn create_worktree(
     active_workspace: &Path,
     data_dir: &Path,
     name: &str,
     base: Option<&str>,
-) -> Result<WorktreeInfo, WorktreeError> {
+) -> Result<WorktreeCreateResult, WorktreeError> {
+    create_worktree_with_timeout(
+        active_workspace,
+        data_dir,
+        name,
+        base,
+        WORKTREE_STARTUP_TIMEOUT,
+    )
+}
+
+/// T48: [`create_worktree`] with an explicit startup-script timeout (tests and
+/// embedders; the app always uses [`WORKTREE_STARTUP_TIMEOUT`]).
+pub fn create_worktree_with_timeout(
+    active_workspace: &Path,
+    data_dir: &Path,
+    name: &str,
+    base: Option<&str>,
+    startup_timeout: Duration,
+) -> Result<WorktreeCreateResult, WorktreeError> {
     let name = name.trim();
     validate_worktree_name(name)?;
-    let current_root = discover_repository(active_workspace)?;
-    let raw = read_worktrees(&current_root)?;
-    if raw.is_empty() {
-        return Err(WorktreeError::NotGitRepository);
-    }
-    if raw.iter().any(|entry| entry.bare) {
-        return Err(WorktreeError::BareRepository);
-    }
-    let main_root = fs::canonicalize(&raw[0].path).unwrap_or_else(|_| PathBuf::from(&raw[0].path));
+    let repo = resolve_repository(active_workspace)?;
+    let raw = repo.raw;
+    let main_root = repo.main_root;
     let branches = local_branches(&main_root)?;
     let base_ref = resolve_base(base, &branches)?;
     let branch = worktree_branch_name(name);
@@ -403,7 +550,7 @@ pub fn create_worktree(
     })?;
     let listed = list_worktrees(active_workspace, data_dir)?;
     let dest_key = resolve_display_path(&canonical_dest);
-    listed
+    let worktree = listed
         .worktrees
         .into_iter()
         .find(|entry| entry.path == dest_key)
@@ -411,7 +558,11 @@ pub fn create_worktree(
             WorktreeError::CreateFailed(
                 "git reported success but the new worktree was not listed".to_owned(),
             )
-        })
+        })?;
+    // T48: the worktree now exists. Run the base repository's startup script
+    // once inside it; never let that outcome undo or fail the create.
+    let startup = run_worktree_startup(&main_root, &canonical_dest, startup_timeout);
+    Ok(WorktreeCreateResult { worktree, startup })
 }
 
 /// Remove one worktree of the active repository, never with `--force`.
@@ -480,6 +631,152 @@ pub fn remove_worktree(
     }
 
     list_worktrees(active_workspace, data_dir)
+}
+
+/// Resolved repository facts shared by list/create/settings: the primary
+/// checkout root (repository identity and home of the project-level worktree
+/// settings) and the raw `git worktree list` rows.
+struct RepositoryContext {
+    raw: Vec<RawWorktree>,
+    main_root: PathBuf,
+}
+
+/// Discover the repository for `active_workspace` and resolve its primary
+/// checkout from `git worktree list` (first row), distinguishing a plain
+/// folder from a bare repository.
+fn resolve_repository(active_workspace: &Path) -> Result<RepositoryContext, WorktreeError> {
+    let current_root = discover_repository(active_workspace)?;
+    let raw = read_worktrees(&current_root)?;
+    if raw.is_empty() {
+        return Err(WorktreeError::NotGitRepository);
+    }
+    if raw.iter().any(|entry| entry.bare) {
+        return Err(WorktreeError::BareRepository);
+    }
+    let main_root = fs::canonicalize(&raw[0].path).unwrap_or_else(|_| PathBuf::from(&raw[0].path));
+    Ok(RepositoryContext { raw, main_root })
+}
+
+// ---------------------------------------------------------------------------
+// T48: project-level startup script settings (`[worktree] startup`)
+// ---------------------------------------------------------------------------
+
+/// Project config file inside the **primary checkout** that stores
+/// `[worktree] startup`. Linked worktrees deliberately share the base repo's
+/// setting: their own checked-out `opencode.toml` can never change it.
+fn project_config_path(main_root: &Path) -> PathBuf {
+    main_root.join("opencode.toml")
+}
+
+/// Read the base repository's parsed `opencode.toml`. A missing file is an
+/// empty table; malformed TOML is a clean error so an existing file is never
+/// overwritten or destroyed.
+fn read_project_config_table(path: &Path) -> Result<toml::Table, WorktreeError> {
+    match fs::read_to_string(path) {
+        Ok(source) => source.parse::<toml::Table>().map_err(|error| {
+            WorktreeError::ProjectConfig(format!(
+                "Your existing project config at `{}` could not be read: {error}. Fix or remove the file, then retry.",
+                resolve_display_path(path)
+            ))
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
+        Err(error) => Err(WorktreeError::ProjectConfig(format!(
+            "Could not read the project config at `{}`: {error}",
+            resolve_display_path(path)
+        ))),
+    }
+}
+
+/// Write the serialized project config atomically: a temporary sibling file is
+/// written and renamed over the target, so an interrupted write never leaves a
+/// half-written `opencode.toml`.
+fn write_project_config(path: &Path, serialized: &str) -> Result<(), WorktreeError> {
+    let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return Err(WorktreeError::ProjectConfig(format!(
+            "Could not write the project config at `{}`: the path has no parent folder.",
+            resolve_display_path(path)
+        )));
+    };
+    fs::create_dir_all(parent).map_err(|error| {
+        WorktreeError::ProjectConfig(format!(
+            "Could not create the project folder `{}`: {error}",
+            resolve_display_path(parent)
+        ))
+    })?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "opencode.toml".to_owned());
+    let temporary = path.with_file_name(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
+    let result = fs::write(&temporary, serialized).and_then(|()| fs::rename(&temporary, path));
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temporary);
+        return Err(WorktreeError::ProjectConfig(format!(
+            "Could not write the project config at `{}`: {error}",
+            resolve_display_path(path)
+        )));
+    }
+    Ok(())
+}
+
+/// Read the project-level worktree settings for the active repository.
+///
+/// The base repository is discovered from `active_workspace` (the live runtime
+/// workspace, never a frontend path). When the active workspace is a linked
+/// worktree, the **primary checkout's** `opencode.toml` is read. A non-git
+/// workspace is [`WorktreeError::NotGitRepository`]; malformed TOML is a clean
+/// error; missing config / wrong shapes are tolerated (empty script).
+pub fn get_worktree_settings(active_workspace: &Path) -> Result<WorktreeSettings, WorktreeError> {
+    let repo = resolve_repository(active_workspace)?;
+    let path = project_config_path(&repo.main_root);
+    let table = read_project_config_table(&path)?;
+    let startup = raw_worktree_startup(&table).unwrap_or_default();
+    Ok(WorktreeSettings {
+        startup,
+        config_path: resolve_display_path(&path),
+    })
+}
+
+/// Save (or clear) the project-level worktree startup script for the base repo.
+///
+/// `script` is validated first (≤ `WORKTREE_STARTUP_MAX_CHARS` (2000)
+/// characters,
+/// no control characters other than `\n`/`\r`/`\t`). A blank script removes
+/// the key; otherwise the script is stored exactly as given under
+/// `[worktree] startup` in the primary checkout's `opencode.toml`. Every other
+/// key is preserved. A malformed existing `opencode.toml` is a clean error and
+/// is never overwritten.
+pub fn set_worktree_startup(
+    active_workspace: &Path,
+    script: &str,
+) -> Result<WorktreeSettings, WorktreeError> {
+    validate_worktree_startup(script).map_err(WorktreeError::StartupScript)?;
+    let repo = resolve_repository(active_workspace)?;
+    let path = project_config_path(&repo.main_root);
+    let mut table = read_project_config_table(&path)?;
+    apply_worktree_startup(&mut table, script).map_err(|error| match error {
+        WorktreeConfigError::Startup(error) => WorktreeError::StartupScript(error),
+        WorktreeConfigError::WorktreeNotTable => WorktreeError::ProjectConfig(
+            "`worktree` in the project config is not a table; fix or remove it before editing the startup script."
+                .to_owned(),
+        ),
+    })?;
+    let serialized = toml::to_string_pretty(&table).map_err(|error| {
+        WorktreeError::ProjectConfig(format!("Could not serialize the project config: {error}"))
+    })?;
+    write_project_config(&path, &serialized)?;
+    let startup = if script.trim().is_empty() {
+        String::new()
+    } else {
+        script.to_owned()
+    };
+    Ok(WorktreeSettings {
+        startup,
+        config_path: resolve_display_path(&path),
+    })
 }
 
 /// Match a frontend path against the listed worktrees only. Relative paths and
@@ -860,6 +1157,463 @@ fn spawn_error(error: &std::io::Error) -> WorktreeError {
     }
 }
 
+// ---------------------------------------------------------------------------
+// T48: one-shot startup script execution
+// ---------------------------------------------------------------------------
+
+/// Read the effective startup script from the base repository's project config
+/// and run it once in the new worktree.
+///
+/// Best-effort and non-fatal: a missing/unreadable/malformed config or an
+/// invalid script simply skips the script, and a spawn/exit/timeout outcome is
+/// reported through the returned [`WorktreeStartupResult`] — never as an error
+/// and never by removing the worktree.
+fn run_worktree_startup(
+    main_root: &Path,
+    worktree: &Path,
+    timeout: Duration,
+) -> WorktreeStartupResult {
+    let path = project_config_path(main_root);
+    let table = match read_project_config_table(&path) {
+        Ok(table) => table,
+        Err(_) => return WorktreeStartupResult::skipped(),
+    };
+    let config = worktree_config_from_table(&table);
+    let Some(script) = config.startup else {
+        return WorktreeStartupResult::skipped();
+    };
+    let script = script.trim();
+    if script.is_empty() {
+        return WorktreeStartupResult::skipped();
+    }
+    execute_startup_script(script, worktree, main_root, timeout)
+}
+
+/// Run the user-authored startup script once inside `worktree`.
+///
+/// * argv only: `bash -lc <script>` (falling back to `/bin/sh -lc`) on Unix;
+///   `cmd.exe /D /S /C "<script>"` on Windows (Node/OpenCode `shell: true`
+///   shape) — the script is one argument, never interpolated into another
+///   command;
+/// * cwd is the new worktree and stdin is closed (`Stdio::null()`);
+/// * the normal environment is inherited **minus provider `*_API_KEY`
+///   variables**, plus `TRUONGCODE_WORKTREE_PATH` / `TRUONGCODE_WORKTREE_BASE`
+///   and OpenCode's `OPENCODE_WORKTREE_PATH` / `OPENCODE_WORKTREE_BASE`;
+/// * combined stdout/stderr is drained concurrently (no pipe deadlock) and only
+///   the last [`WORKTREE_STARTUP_OUTPUT_MAX_BYTES`] bytes are kept;
+/// * on timeout the child's process group is killed (Unix `killpg(SIGKILL)`,
+///   Windows `taskkill /T /F` + `Child::kill`) and the shell is reaped.
+fn execute_startup_script(
+    script: &str,
+    worktree: &Path,
+    base: &Path,
+    timeout: Duration,
+) -> WorktreeStartupResult {
+    let started = Instant::now();
+    let mut command = startup_command(script);
+    command
+        .current_dir(worktree)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("TRUONGCODE_WORKTREE_PATH", worktree)
+        .env("TRUONGCODE_WORKTREE_BASE", base)
+        .env("OPENCODE_WORKTREE_PATH", worktree)
+        .env("OPENCODE_WORKTREE_BASE", base);
+    scrub_provider_env(&mut command);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own session/process group so a timeout can kill the shell *and* every
+        // descendant (including children that inherited our pipes).
+        command.process_group(0);
+    }
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return WorktreeStartupResult {
+                status: WorktreeStartupStatus::Failed,
+                exit_code: None,
+                duration_ms: elapsed_ms(started),
+                output: format!("Could not start the startup script: {error}\n"),
+                truncated: false,
+            };
+        }
+    };
+    let process_group = process_group_of(child.id());
+    let output = Arc::new(Mutex::new(TailBuffer::new(
+        WORKTREE_STARTUP_OUTPUT_MAX_BYTES,
+    )));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut readers: Vec<JoinHandle<()>> = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        readers.push(spawn_output_reader(
+            stdout,
+            Arc::clone(&output),
+            Arc::clone(&stop),
+        ));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        readers.push(spawn_output_reader(
+            stderr,
+            Arc::clone(&output),
+            Arc::clone(&stop),
+        ));
+    }
+
+    let deadline = started + timeout;
+    let mut timed_out = false;
+    let mut wait_error: Option<String> = None;
+    let mut exit: Option<ExitStatus> = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit = Some(status);
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    kill_process_tree(&mut child, process_group);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                wait_error = Some(error.to_string());
+                kill_process_tree(&mut child, process_group);
+                break;
+            }
+        }
+    }
+    if timed_out || wait_error.is_some() {
+        // Reap the killed shell so no zombie is left behind.
+        let _ = child.wait();
+    }
+    let duration_ms = elapsed_ms(started);
+    wait_for_readers(&readers, &stop);
+    let (text, truncated) = finish_output(&output);
+
+    if let Some(error) = wait_error {
+        let note = if text.is_empty() || text.ends_with('\n') {
+            format!("Could not wait for the startup script: {error}\n")
+        } else {
+            format!("\nCould not wait for the startup script: {error}\n")
+        };
+        let mut bounded = TailBuffer::new(WORKTREE_STARTUP_OUTPUT_MAX_BYTES);
+        bounded.push(text.as_bytes());
+        bounded.push(note.as_bytes());
+        let truncated = truncated || bounded.truncated;
+        return WorktreeStartupResult {
+            status: WorktreeStartupStatus::Failed,
+            exit_code: None,
+            duration_ms,
+            output: decode_output_tail(&bounded.data),
+            truncated,
+        };
+    }
+
+    let exit_code = exit.and_then(|status| status.code());
+    let (status, exit_code) = if timed_out {
+        (WorktreeStartupStatus::Timeout, None)
+    } else if exit_code == Some(0) {
+        (WorktreeStartupStatus::Ok, Some(0))
+    } else {
+        (WorktreeStartupStatus::Failed, exit_code)
+    };
+    WorktreeStartupResult {
+        status,
+        exit_code,
+        duration_ms,
+        output: text,
+        truncated,
+    }
+}
+
+/// T48: the shell invocation for one startup script (argv only).
+#[cfg(unix)]
+fn startup_command(script: &str) -> Command {
+    // OpenCode parity: `bash -lc <script>` (a login shell so the user's PATH and
+    // profile exports are available). Fall back to `/bin/sh -lc` only when bash
+    // is absent; `/bin/sh` exists on every Unix we target.
+    let shell = if Path::new("/bin/bash").is_file() {
+        "/bin/bash"
+    } else {
+        "/bin/sh"
+    };
+    let mut command = Command::new(shell);
+    command.arg("-lc").arg(script);
+    command
+}
+
+/// T48: Windows uses `cmd.exe /D /S /C "<script>"`, mirroring Node/OpenCode's
+/// `shell: true` invocation. The script is passed as a single raw argument.
+#[cfg(windows)]
+fn startup_command(script: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+
+    let shell = std::env::var_os("COMSPEC")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from("cmd.exe"));
+    let mut command = Command::new(shell);
+    command.arg("/D").arg("/S").arg("/C");
+    command.raw_arg(format!("\"{script}\""));
+    command
+}
+
+/// Remove provider API-key variables from the startup script's environment.
+///
+/// Mirrors the `bash` tool, MCP child and terminal scrubbers: every variable
+/// ending in `_API_KEY` plus the known provider key names is removed; the rest
+/// of the environment (`PATH`, `HOME`, locale, ...) is inherited unchanged.
+fn scrub_provider_env(command: &mut Command) {
+    for (name, _value) in std::env::vars_os() {
+        let text = name.to_string_lossy();
+        let is_provider_key = text.ends_with("_API_KEY")
+            || matches!(
+                text.as_ref(),
+                "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" | "META_API_KEY"
+            );
+        if is_provider_key {
+            command.env_remove(&name);
+        }
+    }
+}
+
+#[cfg(unix)]
+type ProcessGroup = libc::pid_t;
+#[cfg(not(unix))]
+type ProcessGroup = ();
+
+#[cfg(unix)]
+fn process_group_of(pid: u32) -> Option<ProcessGroup> {
+    let group = libc::pid_t::try_from(pid).ok()?;
+    (group > 0).then_some(group)
+}
+
+#[cfg(not(unix))]
+fn process_group_of(_pid: u32) -> Option<ProcessGroup> {
+    None
+}
+
+/// Kill the startup script and its descendants, then reap the shell.
+#[cfg(unix)]
+fn kill_process_tree(child: &mut Child, process_group: Option<ProcessGroup>) {
+    if let Some(group) = process_group {
+        // SAFETY: `group` is the positive process-group id created for the
+        // child via `process_group(0)`; `killpg` only signals that group.
+        let _ = unsafe { libc::killpg(group, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+}
+
+/// Windows best-effort tree kill: `taskkill /T /F` walks the process tree, then
+/// `Child::kill` makes sure the direct shell is gone.
+#[cfg(not(unix))]
+fn kill_process_tree(child: &mut Child, _process_group: Option<ProcessGroup>) {
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &child.id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+}
+
+/// Bounded tail buffer: keeps only the last `limit` bytes and records whether
+/// any earlier bytes were dropped.
+struct TailBuffer {
+    limit: usize,
+    data: Vec<u8>,
+    truncated: bool,
+}
+
+impl TailBuffer {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            data: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        if chunk.len() >= self.limit {
+            let dropped_earlier = !self.data.is_empty() || chunk.len() > self.limit;
+            self.data.clear();
+            self.data
+                .extend_from_slice(&chunk[chunk.len() - self.limit..]);
+            self.truncated |= dropped_earlier;
+            return;
+        }
+        let overflow = (self.data.len() + chunk.len()).saturating_sub(self.limit);
+        if overflow > 0 {
+            self.data.drain(..overflow);
+            self.truncated = true;
+        }
+        self.data.extend_from_slice(chunk);
+    }
+}
+
+/// Decode captured bytes, dropping a partial UTF-8 sequence at the tail start
+/// and normalizing CRLF for display.
+fn decode_output_tail(bytes: &[u8]) -> String {
+    let mut start = 0;
+    while start < bytes.len() && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    if text.contains("\r\n") {
+        text.replace("\r\n", "\n")
+    } else {
+        text.into_owned()
+    }
+}
+
+fn finish_output(output: &Arc<Mutex<TailBuffer>>) -> (String, bool) {
+    let guard = match output.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    (decode_output_tail(&guard.data), guard.truncated)
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Wait briefly for the pipe readers to observe EOF after the shell exits or is
+/// killed, then signal them to stop. The handles are never joined
+/// indefinitely: a background process left behind by the script (`sleep 100 &`)
+/// can keep a pipe open. The Unix reader stops at the flag after its final
+/// non-blocking drain; a reader still blocked on another platform is detached.
+fn wait_for_readers(readers: &[JoinHandle<()>], stop: &AtomicBool) {
+    let deadline = Instant::now() + STARTUP_READER_GRACE;
+    while !readers.iter().all(JoinHandle::is_finished) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    stop.store(true, Ordering::SeqCst);
+    let settle = Instant::now() + Duration::from_millis(250);
+    while !readers.iter().all(JoinHandle::is_finished) && Instant::now() < settle {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(unix)]
+fn spawn_output_reader<R: Read + Send + std::os::unix::io::AsRawFd + 'static>(
+    mut reader: R,
+    output: Arc<Mutex<TailBuffer>>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || read_output(&mut reader, &output, &stop))
+}
+
+#[cfg(not(unix))]
+fn spawn_output_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    output: Arc<Mutex<TailBuffer>>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || read_output(&mut reader, &output, &stop))
+}
+
+/// Drain one pipe into the shared tail buffer. Unix uses `poll` so the reader
+/// can stop at the flag without blocking forever; other platforms use a plain
+/// blocking read (the handle is detached after the grace period if a stray
+/// process keeps the pipe open).
+#[cfg(unix)]
+fn read_output<R: Read + std::os::unix::io::AsRawFd>(
+    reader: &mut R,
+    output: &Arc<Mutex<TailBuffer>>,
+    stop: &AtomicBool,
+) {
+    let fd = reader.as_raw_fd();
+    let mut buffer = [0u8; 8192];
+    let mut drained_after_stop = 0usize;
+    loop {
+        let stopping = stop.load(Ordering::Relaxed);
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `descriptor` is a valid pollfd for the call; `fd` is owned by
+        // `reader` and stays open until this function returns.
+        let ready = unsafe {
+            libc::poll(
+                &mut descriptor,
+                1,
+                if stopping { 0 } else { STARTUP_READER_POLL_MS },
+            )
+        };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        if ready == 0 {
+            if stopping {
+                return;
+            }
+            continue;
+        }
+        if descriptor.revents & libc::POLLNVAL != 0 {
+            return;
+        }
+        if descriptor.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+            if stopping {
+                return;
+            }
+            continue;
+        }
+        match reader.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(count) => {
+                push_output(output, &buffer[..count]);
+                if stopping {
+                    drained_after_stop += 1;
+                    // Bound the final drain: a background process that keeps
+                    // writing must not hold the collector open.
+                    if drained_after_stop >= STARTUP_FINAL_DRAIN_READS {
+                        return;
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn read_output<R: Read>(reader: &mut R, output: &Arc<Mutex<TailBuffer>>, stop: &AtomicBool) {
+    let mut buffer = [0u8; 8192];
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        match reader.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(count) => push_output(output, &buffer[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+fn push_output(output: &Arc<Mutex<TailBuffer>>, chunk: &[u8]) {
+    let mut guard = match output.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.push(chunk);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1019,8 +1773,9 @@ mod tests {
     fn create_makes_a_branch_and_clean_checkout_at_head_outside_the_repo() {
         let repo = init_repo();
         let head = git_ok(&repo.repo, &["rev-parse", "HEAD"]);
-        let created =
-            create_worktree(&repo.active, &repo.data, "fix-login", None).expect("create worktree");
+        let created = create_worktree(&repo.active, &repo.data, "fix-login", None)
+            .expect("create worktree")
+            .worktree;
 
         let expected_dir = worktree_base_dir(&repo.data, &repo.repo).join("fix-login");
         assert_eq!(created.name, "fix-login");
@@ -1070,33 +1825,39 @@ mod tests {
 
         let from_feature =
             create_worktree(&repo.active, &repo.data, "from-feature", Some("feature"))
-                .expect("create from feature");
+                .expect("create from feature")
+                .worktree;
         assert_eq!(from_feature.head.as_deref(), Some(feature_head.as_str()));
         let feature_checkout = Path::new(&from_feature.path);
         assert!(feature_checkout.join("feature.txt").exists());
         assert!(!feature_checkout.join("main-only.txt").exists());
 
-        let from_head =
-            create_worktree(&repo.active, &repo.data, "from-head", None).expect("create from HEAD");
+        let from_head = create_worktree(&repo.active, &repo.data, "from-head", None)
+            .expect("create from HEAD")
+            .worktree;
         assert_eq!(from_head.head.as_deref(), Some(main_head.as_str()));
         let head_checkout = Path::new(&from_head.path);
         assert!(head_checkout.join("main-only.txt").exists());
         assert!(!head_checkout.join("feature.txt").exists());
 
         let explicit = create_worktree(&repo.active, &repo.data, "from-main", Some("main"))
-            .expect("from main");
+            .expect("from main")
+            .worktree;
         assert_eq!(explicit.head.as_deref(), Some(main_head.as_str()));
 
         let explicit_head =
             create_worktree(&repo.active, &repo.data, "from-head-ref", Some("HEAD"))
-                .expect("from explicit HEAD");
+                .expect("from explicit HEAD")
+                .worktree;
         assert_eq!(explicit_head.head.as_deref(), Some(main_head.as_str()));
     }
 
     #[test]
     fn duplicate_worktrees_and_preexisting_branches_or_folders_are_rejected() {
         let repo = init_repo();
-        let first = create_worktree(&repo.active, &repo.data, "alpha", None).expect("first create");
+        let first = create_worktree(&repo.active, &repo.data, "alpha", None)
+            .expect("first create")
+            .worktree;
         assert_eq!(first.name, "alpha");
 
         let duplicate = create_worktree(&repo.active, &repo.data, "alpha", None).unwrap_err();
@@ -1177,11 +1938,13 @@ mod tests {
 
         // Surrounding whitespace is trimmed; 64 chars is the exact upper bound.
         let trimmed = create_worktree(&repo.active, &repo.data, "  spaced-ok  ", None)
-            .expect("trimmed valid name");
+            .expect("trimmed valid name")
+            .worktree;
         assert_eq!(trimmed.name, "spaced-ok");
         let max_name = "b".repeat(WORKTREE_NAME_MAX_CHARS);
         let max = create_worktree(&repo.active, &repo.data, &max_name, None)
-            .expect("64-char name is valid");
+            .expect("64-char name is valid")
+            .worktree;
         assert_eq!(max.name, max_name);
     }
 
@@ -1215,14 +1978,17 @@ mod tests {
         assert!(!repo.repo.join("pwned").exists());
 
         let created = create_worktree(&repo.active, &repo.data, "base-check", Some("HEAD"))
-            .expect("HEAD is an accepted base");
+            .expect("HEAD is an accepted base")
+            .worktree;
         assert_eq!(created.branch.as_deref(), Some("truongcode/base-check"));
     }
 
     #[test]
     fn remove_refuses_main_active_unknown_and_arbitrary_paths() {
         let repo = init_repo();
-        let created = create_worktree(&repo.active, &repo.data, "alpha", None).expect("create");
+        let created = create_worktree(&repo.active, &repo.data, "alpha", None)
+            .expect("create")
+            .worktree;
         let checkout = PathBuf::from(&created.path);
         let main_path = normalize_path(&repo.repo);
         let outside = repo.root.path().join("outside");
@@ -1284,7 +2050,9 @@ mod tests {
     #[test]
     fn remove_refuses_dirty_and_locked_worktrees_then_succeeds_when_clean() {
         let repo = init_repo();
-        let created = create_worktree(&repo.active, &repo.data, "dirty", None).expect("create");
+        let created = create_worktree(&repo.active, &repo.data, "dirty", None)
+            .expect("create")
+            .worktree;
         let checkout = PathBuf::from(&created.path);
 
         fs::write(checkout.join("untracked.txt"), "new\n").expect("write untracked");
@@ -1327,7 +2095,9 @@ mod tests {
     #[test]
     fn remove_handles_a_missing_prunable_worktree() {
         let repo = init_repo();
-        let created = create_worktree(&repo.active, &repo.data, "gone", None).expect("create");
+        let created = create_worktree(&repo.active, &repo.data, "gone", None)
+            .expect("create")
+            .worktree;
         fs::remove_dir_all(&created.path).expect("delete worktree folder externally");
 
         let listed = list_worktrees(&repo.active, &repo.data).expect("list prunable");
@@ -1351,7 +2121,9 @@ mod tests {
     #[test]
     fn linked_worktree_is_current_uses_the_same_repo_and_creates_from_its_own_head() {
         let repo = init_repo();
-        let first = create_worktree(&repo.active, &repo.data, "first", None).expect("first");
+        let first = create_worktree(&repo.active, &repo.data, "first", None)
+            .expect("first")
+            .worktree;
         let linked = PathBuf::from(&first.path);
         let main_path = normalize_path(&repo.repo);
 
@@ -1373,8 +2145,9 @@ mod tests {
         // worktree created while that linked worktree is the active workspace.
         fs::write(linked.join("linked-only.txt"), "linked\n").expect("write linked-only");
         git_commit(&linked, "linked work");
-        let second =
-            create_worktree(&linked, &repo.data, "second", None).expect("second from linked");
+        let second = create_worktree(&linked, &repo.data, "second", None)
+            .expect("second from linked")
+            .worktree;
         assert!(Path::new(&second.path).join("linked-only.txt").exists());
         assert!(!repo.repo.join("linked-only.txt").exists());
         assert_eq!(
@@ -1412,8 +2185,9 @@ mod tests {
         assert!(listed.worktrees[0].is_main);
         assert!(listed.worktrees[0].is_current);
 
-        let created =
-            create_worktree(&subdir, &repo.data, "from-subdir", None).expect("create from subdir");
+        let created = create_worktree(&subdir, &repo.data, "from-subdir", None)
+            .expect("create from subdir")
+            .worktree;
         assert!(Path::new(&created.path).join("README.md").exists());
     }
 
@@ -1521,5 +2295,688 @@ worktree /work/gone\0HEAD 1111111111111111\0branch refs/heads/truongcode/gone\0p
             resolve_base(Some("--upload-pack=x"), &branches),
             Err(WorktreeError::InvalidBase(_))
         ));
+    }
+
+    // -----------------------------------------------------------------------
+    // T48: project-level startup script settings + one-shot execution
+    // -----------------------------------------------------------------------
+
+    fn read_trimmed(path: &Path) -> String {
+        fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+            .trim()
+            .to_owned()
+    }
+
+    fn parse_config(repo: &Path) -> toml::Table {
+        fs::read_to_string(repo.join("opencode.toml"))
+            .expect("read opencode.toml")
+            .parse::<toml::Table>()
+            .expect("opencode.toml is valid TOML")
+    }
+
+    #[cfg(unix)]
+    fn wait_for_pid_exit(pid: i32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            // A zombie is already dead for our purposes (launchd/init reaps it).
+            let stat = Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .ok()
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned());
+            if let Some(stat) = stat {
+                if stat.is_empty() || stat.starts_with('Z') {
+                    return true;
+                }
+            }
+            // SAFETY: signal 0 only probes whether the PID exists.
+            let alive = unsafe { libc::kill(pid, 0) } == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+            if !alive {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn startup_settings_load_save_validate_and_clear_preserving_other_keys() {
+        let repo = init_repo();
+        assert_eq!(
+            opencode_integrations::config::WORKTREE_STARTUP_MAX_CHARS,
+            2000,
+            "frontend mirrors the 2000-character limit"
+        );
+        assert_eq!(WORKTREE_STARTUP_OUTPUT_MAX_BYTES, 64 * 1024);
+        assert_eq!(WORKTREE_STARTUP_TIMEOUT, Duration::from_secs(180));
+        let config_path = repo.repo.join("opencode.toml");
+
+        // Missing opencode.toml: a tolerant empty script and the base config path.
+        let empty = get_worktree_settings(&repo.active).expect("get settings, no config");
+        assert_eq!(empty.startup, "");
+        assert_eq!(empty.config_path, normalize_path(&config_path));
+
+        // Save into a missing file: creates [worktree] startup only, atomically.
+        let saved = set_worktree_startup(&repo.active, "npm ci\nnpm run build")
+            .expect("save startup into a new config");
+        assert_eq!(saved.startup, "npm ci\nnpm run build");
+        assert_eq!(saved.config_path, normalize_path(&config_path));
+        assert_eq!(
+            parse_config(&repo.repo)
+                .get("worktree")
+                .and_then(toml::Value::as_table)
+                .and_then(|worktree| worktree.get("startup"))
+                .and_then(toml::Value::as_str),
+            Some("npm ci\nnpm run build")
+        );
+        assert_eq!(
+            get_worktree_settings(&repo.active)
+                .expect("get saved")
+                .startup,
+            "npm ci\nnpm run build"
+        );
+        let leftovers: Vec<String> = fs::read_dir(&repo.repo)
+            .expect("read repo dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "atomic write leaves no temp files: {leftovers:?}"
+        );
+
+        // Preserve every other project key (including unknown worktree siblings).
+        fs::write(
+            &config_path,
+            "default_model = \"m\"\n\n[permissions]\nread = \"allow\"\n\n[worktree]\nkeep = \"yes\"\n\n[agents.build]\nmodel = \"m\"\n\n[unknown]\nvalue = 1\n",
+        )
+        .expect("write rich project config");
+        let settings = set_worktree_startup(&repo.active, "pnpm install")
+            .expect("save startup into existing config");
+        assert_eq!(settings.startup, "pnpm install");
+        let parsed = parse_config(&repo.repo);
+        assert_eq!(
+            parsed.get("default_model").and_then(toml::Value::as_str),
+            Some("m")
+        );
+        assert_eq!(
+            parsed
+                .get("permissions")
+                .and_then(toml::Value::as_table)
+                .and_then(|permissions| permissions.get("read"))
+                .and_then(toml::Value::as_str),
+            Some("allow")
+        );
+        assert_eq!(
+            parsed
+                .get("agents")
+                .and_then(toml::Value::as_table)
+                .and_then(|agents| agents.get("build"))
+                .and_then(toml::Value::as_table)
+                .and_then(|build| build.get("model"))
+                .and_then(toml::Value::as_str),
+            Some("m")
+        );
+        assert_eq!(
+            parsed
+                .get("unknown")
+                .and_then(toml::Value::as_table)
+                .and_then(|unknown| unknown.get("value"))
+                .and_then(toml::Value::as_integer),
+            Some(1)
+        );
+        assert_eq!(
+            parsed
+                .get("worktree")
+                .and_then(toml::Value::as_table)
+                .and_then(|worktree| worktree.get("keep"))
+                .and_then(toml::Value::as_str),
+            Some("yes")
+        );
+
+        // Validation: too long / control characters are clean errors and the
+        // file is never rewritten (exact bytes preserved).
+        let before = fs::read_to_string(&config_path).expect("read before invalid");
+        let too_long = "x".repeat(2001);
+        let error = set_worktree_startup(&repo.active, &too_long).unwrap_err();
+        assert!(matches!(
+            error,
+            WorktreeError::StartupScript(
+                opencode_integrations::config::WorktreeStartupError::TooLong
+            )
+        ));
+        assert_eq!(
+            error.to_string(),
+            "Startup scripts must be 2000 characters or fewer."
+        );
+        let control = set_worktree_startup(&repo.active, "echo\u{7}bad").unwrap_err();
+        assert_eq!(
+            control.to_string(),
+            "Startup scripts cannot contain control characters other than newlines and tabs."
+        );
+        assert_eq!(
+            fs::read_to_string(&config_path).expect("read after invalid"),
+            before
+        );
+
+        // A 2000-character script is accepted.
+        let max = "y".repeat(2000);
+        assert_eq!(
+            set_worktree_startup(&repo.active, &max)
+                .expect("2000 chars is accepted")
+                .startup,
+            max
+        );
+
+        // A blank script clears only startup; the sibling key stays.
+        let cleared = set_worktree_startup(&repo.active, "  \n\t ").expect("clear startup");
+        assert_eq!(cleared.startup, "");
+        let parsed = parse_config(&repo.repo);
+        assert_eq!(
+            parsed
+                .get("worktree")
+                .and_then(toml::Value::as_table)
+                .and_then(|worktree| worktree.get("startup")),
+            None
+        );
+        assert_eq!(
+            parsed
+                .get("worktree")
+                .and_then(toml::Value::as_table)
+                .and_then(|worktree| worktree.get("keep"))
+                .and_then(toml::Value::as_str),
+            Some("yes")
+        );
+        assert_eq!(
+            get_worktree_settings(&repo.active)
+                .expect("get cleared")
+                .startup,
+            ""
+        );
+
+        // Clearing the only startup removes the empty [worktree] table.
+        let fresh = init_repo();
+        set_worktree_startup(&fresh.active, "npm install").expect("save fresh");
+        set_worktree_startup(&fresh.active, "").expect("clear fresh");
+        assert!(parse_config(&fresh.repo).get("worktree").is_none());
+
+        // Non-git workspace: the same clean error as the other worktree commands.
+        let plain_root = TempDir::new().expect("plain root");
+        let plain = plain_root.path().join("plain");
+        fs::create_dir_all(&plain).expect("plain dir");
+        assert_eq!(
+            get_worktree_settings(&plain).unwrap_err(),
+            WorktreeError::NotGitRepository
+        );
+        assert_eq!(
+            set_worktree_startup(&plain, "npm install").unwrap_err(),
+            WorktreeError::NotGitRepository
+        );
+    }
+
+    #[test]
+    fn startup_settings_refuse_malformed_or_non_table_config_without_overwriting() {
+        let repo = init_repo();
+        let config_path = repo.repo.join("opencode.toml");
+
+        let malformed = "default_model = [not valid\n";
+        fs::write(&config_path, malformed).expect("write malformed config");
+        let read_error = get_worktree_settings(&repo.active).unwrap_err();
+        assert!(matches!(read_error, WorktreeError::ProjectConfig(_)));
+        assert!(
+            read_error.to_string().contains("could not be read"),
+            "{read_error}"
+        );
+        let write_error = set_worktree_startup(&repo.active, "npm install").unwrap_err();
+        assert!(matches!(write_error, WorktreeError::ProjectConfig(_)));
+        assert_eq!(
+            fs::read_to_string(&config_path).expect("malformed file intact"),
+            malformed,
+            "a malformed opencode.toml must never be overwritten"
+        );
+
+        // Non-table worktree: tolerant read (no script), clean refusal to write.
+        let conflict = "worktree = \"oops\"\ndefault_model = \"m\"\n";
+        fs::write(&config_path, conflict).expect("write conflict config");
+        assert_eq!(
+            get_worktree_settings(&repo.active)
+                .expect("tolerant read")
+                .startup,
+            ""
+        );
+        let conflict_error = set_worktree_startup(&repo.active, "npm install").unwrap_err();
+        assert!(matches!(conflict_error, WorktreeError::ProjectConfig(_)));
+        assert!(
+            conflict_error.to_string().contains("not a table"),
+            "{conflict_error}"
+        );
+        assert_eq!(
+            set_worktree_startup(&repo.active, "")
+                .unwrap_err()
+                .to_string(),
+            conflict_error.to_string()
+        );
+        assert_eq!(
+            fs::read_to_string(&config_path).expect("conflict file intact"),
+            conflict
+        );
+    }
+
+    #[test]
+    fn linked_worktrees_read_and_write_the_base_repo_project_config() {
+        let repo = init_repo();
+        let first =
+            create_worktree(&repo.active, &repo.data, "first", None).expect("create linked");
+        assert_eq!(first.startup.status, WorktreeStartupStatus::Skipped);
+        let linked = PathBuf::from(&first.worktree.path);
+
+        // A linked worktree's own opencode.toml is ignored by settings and create.
+        fs::write(
+            linked.join("opencode.toml"),
+            "[worktree]\nstartup = \"echo linked > linked-run.txt\"\n",
+        )
+        .expect("write linked config");
+        assert_eq!(
+            get_worktree_settings(&linked)
+                .expect("settings from linked")
+                .startup,
+            "",
+            "linked worktree config does not define the base repo startup script"
+        );
+
+        // Saving from the linked worktree writes the primary checkout's file.
+        let saved = set_worktree_startup(
+            &linked,
+            "echo base > \"$TRUONGCODE_WORKTREE_PATH/base-run.txt\"",
+        )
+        .expect("save from linked");
+        assert_eq!(
+            saved.config_path,
+            normalize_path(&repo.repo.join("opencode.toml"))
+        );
+        assert!(repo.repo.join("opencode.toml").is_file());
+        assert_eq!(
+            fs::read_to_string(linked.join("opencode.toml")).expect("linked config intact"),
+            "[worktree]\nstartup = \"echo linked > linked-run.txt\"\n",
+            "the linked worktree's own config is never rewritten"
+        );
+        assert_eq!(
+            get_worktree_settings(&linked)
+                .expect("settings after save from linked")
+                .startup,
+            saved.startup
+        );
+
+        // Creating from the linked worktree runs the BASE config's script, not
+        // the linked worktree's conflicting checked-out config.
+        let second = create_worktree(&linked, &repo.data, "second", None)
+            .expect("create from linked with startup");
+        assert_eq!(second.startup.status, WorktreeStartupStatus::Ok);
+        let second_path = PathBuf::from(&second.worktree.path);
+        assert_eq!(
+            read_trimmed(&second_path.join("base-run.txt")),
+            "base",
+            "the base repo startup script ran in the new worktree"
+        );
+        assert!(!second_path.join("linked-run.txt").exists());
+        assert!(!linked.join("base-run.txt").exists());
+    }
+
+    #[test]
+    fn create_runs_startup_once_in_the_new_worktree_with_env_and_cwd() {
+        let repo = init_repo();
+        let script = r#"echo "run" >> "$TRUONGCODE_WORKTREE_PATH/runs.txt"
+printf '%s\n' "$PWD" > "$TRUONGCODE_WORKTREE_PATH/pwd.txt"
+printf '%s\n' "$TRUONGCODE_WORKTREE_PATH" > "$TRUONGCODE_WORKTREE_PATH/env-path.txt"
+printf '%s\n' "$TRUONGCODE_WORKTREE_BASE" > "$TRUONGCODE_WORKTREE_PATH/env-base.txt"
+printf '%s|%s\n' "$OPENCODE_WORKTREE_PATH" "$OPENCODE_WORKTREE_BASE" > "$TRUONGCODE_WORKTREE_PATH/env-opencode.txt"
+echo "startup complete""#;
+        set_worktree_startup(&repo.active, script).expect("set startup");
+
+        let result =
+            create_worktree(&repo.active, &repo.data, "started", None).expect("create worktree");
+        let created = result.worktree;
+        assert_eq!(result.startup.status, WorktreeStartupStatus::Ok);
+        assert_eq!(result.startup.exit_code, Some(0));
+        assert!(!result.startup.truncated);
+        assert!(
+            result.startup.output.contains("startup complete"),
+            "stdout is captured: {:?}",
+            result.startup.output
+        );
+        assert!(result.startup.duration_ms < 30_000);
+        let checkout = PathBuf::from(&created.path);
+
+        // Once: one run, and reads/lists do not re-run the script.
+        assert_eq!(read_trimmed(&checkout.join("runs.txt")), "run");
+        let _ = get_worktree_settings(&repo.active).expect("settings read");
+        let _ = list_worktrees(&repo.active, &repo.data).expect("list read");
+        assert_eq!(
+            fs::read_to_string(checkout.join("runs.txt")).expect("read runs"),
+            "run\n",
+            "startup runs exactly once per create"
+        );
+
+        // cwd is the new worktree; env paths are the canonical worktree and
+        // base repository, mirrored under OpenCode's env names too.
+        assert_eq!(read_trimmed(&checkout.join("pwd.txt")), created.path);
+        assert_eq!(read_trimmed(&checkout.join("env-path.txt")), created.path);
+        assert_eq!(
+            read_trimmed(&checkout.join("env-base.txt")),
+            normalize_path(&repo.repo)
+        );
+        assert_eq!(
+            read_trimmed(&checkout.join("env-opencode.txt")),
+            format!("{}|{}", created.path, normalize_path(&repo.repo))
+        );
+
+        // Marker files exist only in the new worktree, never in the base repo.
+        for name in [
+            "runs.txt",
+            "pwd.txt",
+            "env-path.txt",
+            "env-base.txt",
+            "env-opencode.txt",
+        ] {
+            assert!(checkout.join(name).is_file(), "{name} in new worktree");
+            assert!(!repo.repo.join(name).exists(), "{name} must not be in base");
+        }
+        assert!(
+            !repo.repo.join("opencode.toml").exists() || {
+                // The uncommitted startup config is only in the base repo; the new
+                // checkout was created from committed HEAD and has no such file.
+                !checkout.join("opencode.toml").exists()
+            }
+        );
+    }
+
+    #[test]
+    fn failed_startup_is_reported_keeps_the_worktree_and_never_runs_on_remove() {
+        let repo = init_repo();
+        let script = r#"echo "run" >> "$TRUONGCODE_WORKTREE_BASE/startup-runs.log"
+echo "boom detail" >&2
+exit 7"#;
+        set_worktree_startup(&repo.active, script).expect("set failing startup");
+
+        let result = create_worktree(&repo.active, &repo.data, "broken", None)
+            .expect("a failing startup script never fails the create");
+        assert_eq!(result.startup.status, WorktreeStartupStatus::Failed);
+        assert_eq!(result.startup.exit_code, Some(7));
+        assert!(
+            result.startup.output.contains("boom detail"),
+            "stderr is captured: {:?}",
+            result.startup.output
+        );
+        assert!(!result.startup.truncated);
+        let checkout = PathBuf::from(&result.worktree.path);
+        assert!(
+            checkout.is_dir(),
+            "the worktree is kept after a failed startup"
+        );
+        let listed = list_worktrees(&repo.active, &repo.data).expect("list after failure");
+        assert!(listed
+            .worktrees
+            .iter()
+            .any(|row| row.path == result.worktree.path));
+
+        let runs_log = repo.repo.join("startup-runs.log");
+        assert_eq!(
+            fs::read_to_string(&runs_log)
+                .expect("read base runs log")
+                .lines()
+                .count(),
+            1,
+            "startup ran once on create"
+        );
+
+        let after = remove_worktree(&repo.active, &repo.data, &result.worktree.path)
+            .expect("remove the kept worktree");
+        assert_eq!(after.worktrees.len(), 1);
+        assert!(!checkout.exists());
+        assert_eq!(
+            fs::read_to_string(&runs_log)
+                .expect("read base runs log after remove")
+                .lines()
+                .count(),
+            1,
+            "removing a worktree never runs the startup script"
+        );
+    }
+
+    #[test]
+    fn timeout_kills_the_process_group_reaps_and_keeps_the_worktree() {
+        let repo = init_repo();
+        let script = r#"echo $$ > "$TRUONGCODE_WORKTREE_PATH/shell.pid"
+sleep 30 &
+echo $! > "$TRUONGCODE_WORKTREE_PATH/child.pid"
+echo "waiting for sleep"
+sleep 30"#;
+        set_worktree_startup(&repo.active, script).expect("set slow startup");
+
+        let started = Instant::now();
+        let result = create_worktree_with_timeout(
+            &repo.active,
+            &repo.data,
+            "slow",
+            None,
+            Duration::from_millis(450),
+        )
+        .expect("timeout is a normal startup result");
+        let elapsed = started.elapsed();
+
+        assert_eq!(result.startup.status, WorktreeStartupStatus::Timeout);
+        assert_eq!(result.startup.exit_code, None);
+        assert!(
+            result.startup.output.contains("waiting for sleep"),
+            "partial output is captured before the kill: {:?}",
+            result.startup.output
+        );
+        assert!(
+            result.startup.duration_ms >= 350,
+            "timeout waited for the configured window: {} ms",
+            result.startup.duration_ms
+        );
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "create must not wait for `sleep 30`: {elapsed:?}"
+        );
+        let checkout = PathBuf::from(&result.worktree.path);
+        assert!(checkout.is_dir(), "the worktree is kept after a timeout");
+        assert!(list_worktrees(&repo.active, &repo.data)
+            .expect("list after timeout")
+            .worktrees
+            .iter()
+            .any(|row| row.path == result.worktree.path));
+
+        // Both the shell and the background `sleep 30` (same process group)
+        // are gone: no orphan is left behind.
+        #[cfg(unix)]
+        {
+            let shell_pid = read_trimmed(&checkout.join("shell.pid"))
+                .parse::<i32>()
+                .expect("shell pid");
+            let child_pid = read_trimmed(&checkout.join("child.pid"))
+                .parse::<i32>()
+                .expect("child pid");
+            assert_ne!(shell_pid, child_pid);
+            assert!(
+                wait_for_pid_exit(shell_pid),
+                "the timed-out shell (pid {shell_pid}) must be reaped/killed"
+            );
+            assert!(
+                wait_for_pid_exit(child_pid),
+                "background child pid {child_pid} must be killed with the process group"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_output_keeps_a_bounded_tail_and_marks_truncation() {
+        let repo = init_repo();
+        let script = r#"i=0
+while [ $i -lt 3000 ]; do
+  printf 'line-%04d abcdefghijklmnopqrstuvwxyz\n' "$i"
+  i=$((i+1))
+done
+echo "FINAL-TAIL-MARKER""#;
+        set_worktree_startup(&repo.active, script).expect("set verbose startup");
+        let result = create_worktree(&repo.active, &repo.data, "verbose", None)
+            .expect("create with verbose startup");
+        assert_eq!(result.startup.status, WorktreeStartupStatus::Ok);
+        assert!(result.startup.truncated, "earlier output was dropped");
+        assert!(
+            result.startup.output.len() <= WORKTREE_STARTUP_OUTPUT_MAX_BYTES,
+            "output is capped: {} bytes",
+            result.startup.output.len()
+        );
+        assert!(
+            result.startup.output.ends_with("FINAL-TAIL-MARKER\n"),
+            "the tail keeps the final line: {:?}",
+            result
+                .startup
+                .output
+                .chars()
+                .rev()
+                .take(40)
+                .collect::<String>()
+        );
+        assert!(result.startup.output.contains("line-2999"));
+        assert!(
+            !result.startup.output.contains("line-0000"),
+            "the head is dropped to keep the tail bounded"
+        );
+        assert!(
+            result.startup.output.len() > WORKTREE_STARTUP_OUTPUT_MAX_BYTES - 128,
+            "the tail is filled up to the cap"
+        );
+
+        // A quiet script is not marked truncated.
+        set_worktree_startup(&repo.active, "echo tiny").expect("set tiny startup");
+        let tiny = create_worktree(&repo.active, &repo.data, "tiny", None).expect("create tiny");
+        assert_eq!(tiny.startup.status, WorktreeStartupStatus::Ok);
+        assert!(!tiny.startup.truncated);
+        assert_eq!(tiny.startup.output, "tiny\n");
+    }
+
+    #[test]
+    fn startup_env_scrubs_provider_api_keys_and_keeps_other_variables() {
+        let repo = init_repo();
+        let script = r#"echo "key=${T48_TEST_PROVIDER_API_KEY:-unset}" > "$TRUONGCODE_WORKTREE_PATH/env-key.txt"
+echo "keep=${T48_TEST_KEEP_ME:-unset}" > "$TRUONGCODE_WORKTREE_PATH/env-keep.txt"
+echo "secret=${T48_TEST_PROVIDER_API_KEY:-none}""#;
+        set_worktree_startup(&repo.active, script).expect("set env startup");
+
+        std::env::set_var("T48_TEST_PROVIDER_API_KEY", "sk-t48-super-secret");
+        std::env::set_var("T48_TEST_KEEP_ME", "kept-value");
+        let result = create_worktree(&repo.active, &repo.data, "env-check", None)
+            .expect("create with env probe");
+        std::env::remove_var("T48_TEST_PROVIDER_API_KEY");
+        std::env::remove_var("T48_TEST_KEEP_ME");
+
+        assert_eq!(result.startup.status, WorktreeStartupStatus::Ok);
+        let checkout = PathBuf::from(&result.worktree.path);
+        assert_eq!(
+            read_trimmed(&checkout.join("env-key.txt")),
+            "key=unset",
+            "provider *_API_KEY variables are removed from the script environment"
+        );
+        assert_eq!(
+            read_trimmed(&checkout.join("env-keep.txt")),
+            "keep=kept-value",
+            "normal environment variables are inherited"
+        );
+        assert!(
+            !result.startup.output.contains("sk-t48-super-secret"),
+            "the secret value never appears in captured output: {:?}",
+            result.startup.output
+        );
+        assert!(result.startup.output.contains("secret=none"));
+    }
+
+    #[test]
+    fn empty_invalid_or_unreadable_startup_config_is_skipped_tolerantly() {
+        let repo = init_repo();
+        let plain = create_worktree(&repo.active, &repo.data, "no-script", None)
+            .expect("create without config");
+        assert_eq!(plain.startup, WorktreeStartupResult::skipped());
+        assert_eq!(plain.startup.status.as_str(), "skipped");
+
+        fs::write(
+            repo.repo.join("opencode.toml"),
+            "[worktree]\nstartup = \"   \\n \"\n",
+        )
+        .expect("write blank startup");
+        let blank = create_worktree(&repo.active, &repo.data, "blank-script", None)
+            .expect("create with blank startup");
+        assert_eq!(blank.startup.status, WorktreeStartupStatus::Skipped);
+
+        fs::write(
+            repo.repo.join("opencode.toml"),
+            format!("[worktree]\nstartup = \"{}\"\n", "x".repeat(2001)),
+        )
+        .expect("write oversized startup");
+        let oversized = create_worktree(&repo.active, &repo.data, "oversized-script", None)
+            .expect("create with invalid startup");
+        assert_eq!(oversized.startup.status, WorktreeStartupStatus::Skipped);
+
+        fs::write(
+            repo.repo.join("opencode.toml"),
+            "[worktree]\nstartup = \"echo\\u0000bad\"\n",
+        )
+        .expect("write control-char startup");
+        let control = create_worktree(&repo.active, &repo.data, "control-script", None)
+            .expect("create with control-char startup");
+        assert_eq!(control.startup.status, WorktreeStartupStatus::Skipped);
+
+        fs::write(repo.repo.join("opencode.toml"), "not valid = [\n")
+            .expect("write malformed config");
+        let malformed = create_worktree(&repo.active, &repo.data, "malformed-config", None)
+            .expect("a malformed project config never blocks create");
+        assert_eq!(malformed.startup.status, WorktreeStartupStatus::Skipped);
+        assert!(Path::new(&malformed.worktree.path).is_dir());
+        assert_eq!(
+            fs::read_to_string(repo.repo.join("opencode.toml")).expect("malformed stays"),
+            "not valid = [\n"
+        );
+    }
+
+    #[test]
+    fn tail_buffer_and_utf8_tail_decoding_are_bounded_and_safe() {
+        let mut buffer = TailBuffer::new(8);
+        buffer.push(b"abc");
+        assert_eq!(buffer.data, b"abc");
+        assert!(!buffer.truncated);
+        buffer.push(b"defghi");
+        assert_eq!(buffer.data, b"bcdefghi");
+        assert!(buffer.truncated);
+        buffer.push(b"XY");
+        assert_eq!(buffer.data, b"defghiXY");
+        assert!(buffer.truncated);
+        buffer.push(b"0123456789");
+        assert_eq!(buffer.data, b"23456789");
+        assert!(buffer.truncated);
+
+        let mut exact = TailBuffer::new(4);
+        exact.push(b"abcd");
+        assert_eq!(exact.data, b"abcd");
+        assert!(!exact.truncated, "an exactly-full buffer drops nothing");
+        exact.push(b"ef");
+        assert_eq!(exact.data, b"cdef");
+        assert!(exact.truncated);
+
+        assert_eq!(decode_output_tail("€!".as_bytes()), "€!");
+        assert_eq!(decode_output_tail(&[0xE2, 0x82, 0xAC, b'!']), "€!");
+        assert_eq!(
+            decode_output_tail(&[0x82, 0xAC, b'!']),
+            "!",
+            "a partial leading UTF-8 sequence is dropped, not replaced"
+        );
+        assert_eq!(decode_output_tail(b"a\r\nb"), "a\nb");
+        assert_eq!(decode_output_tail(b""), "");
     }
 }
