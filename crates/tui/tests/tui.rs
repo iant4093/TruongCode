@@ -1686,6 +1686,100 @@ fn read_tool_result_images_render_as_markers_with_the_read_output() {
     );
 }
 
+#[test]
+fn read_tool_result_pdf_text_renders_page_markers_in_the_tool_card() {
+    // T108: a persisted `read` of a PDF is a text-only tool result. Expanding
+    // the card shows the extracted page text with `--- Page N ---` markers;
+    // there is no image marker and no raw PDF/binary payload.
+    use opencode_core::message::{Message, MessagePart, Role};
+
+    let expected_output =
+        "--- Page 1 ---\nT108_PDF_MARKER_7Q\n\n--- Page 2 ---\nT108_PAGE_TWO_MARKER_9X\n";
+    let mut state = dashboard_state();
+    let session = state.session_id.expect("session");
+    state.load_messages(&[
+        Message::new(
+            session,
+            Role::Assistant,
+            vec![MessagePart::tool_call(
+                "c-read-pdf",
+                "read",
+                serde_json::json!({"path": "report.pdf"}),
+            )],
+            1,
+        ),
+        Message::new(
+            session,
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                "c-read-pdf",
+                "read",
+                expected_output,
+                false,
+                false,
+            )],
+            2,
+        ),
+    ]);
+    let card = state.tool_card(0).expect("read PDF tool card");
+    assert_eq!(card.name, "read");
+    assert!(card.images.is_empty(), "PDF reads are text, not images");
+    assert!(!card.expanded, "text tool cards start collapsed");
+    assert!(state.toggle_tool_card(0), "expand the read card");
+    let text = buffer_text(&render_at(&state, 120, 30));
+    assert_contains(
+        &text,
+        &[
+            "read",
+            "--- Page 1 ---",
+            "T108_PDF_MARKER_7Q",
+            "--- Page 2 ---",
+            "T108_PAGE_TWO_MARKER_9X",
+        ],
+        "read PDF page markers in the tool card",
+    );
+    assert!(!text.contains("[image"), "a PDF read has no image marker");
+    assert!(!text.contains("%PDF-"), "raw PDF bytes are never shown");
+
+    // Live event path: the same extracted text lands on the card when
+    // `tool_call_completed` arrives (no images attached).
+    let mut live = dashboard_state();
+    let live_session = live.session_id.expect("session");
+    live.apply_event(&AgentEvent::ToolCallStarted {
+        session_id: live_session,
+        message_id: Uuid::new_v4(),
+        call_id: "live-read-pdf".to_owned(),
+        name: "read".to_owned(),
+        arguments: serde_json::json!({"path": "report.pdf"}),
+    });
+    live.apply_event(&AgentEvent::ToolCallCompleted {
+        session_id: live_session,
+        message_id: Uuid::new_v4(),
+        call_id: "live-read-pdf".to_owned(),
+        name: "read".to_owned(),
+        output: expected_output.to_owned(),
+        is_error: false,
+        truncated: false,
+        diff: None,
+        images: Vec::new(),
+    });
+    let live_card = live.tool_card(0).expect("live read PDF card");
+    assert!(live_card.images.is_empty());
+    assert!(!live_card.expanded);
+    assert!(live.toggle_tool_card(0));
+    let live_text = buffer_text(&render_at(&live, 120, 30));
+    assert_contains(
+        &live_text,
+        &[
+            "--- Page 1 ---",
+            "T108_PDF_MARKER_7Q",
+            "--- Page 2 ---",
+            "T108_PAGE_TWO_MARKER_9X",
+        ],
+        "live read PDF page markers",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 8. Composer layout + cursor
 // ---------------------------------------------------------------------------
