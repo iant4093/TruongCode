@@ -479,6 +479,35 @@ impl AppRuntime {
         home_overview_for(&runtime)
     }
 
+    /// T24: full-text search across top-level session titles and stored
+    /// transcripts in every visible project.
+    ///
+    /// Candidates use the same project set as `home_overview` (active
+    /// workspace plus existing workspace directories from session history), so
+    /// every row returned can be opened with `open_session_anywhere`. Subagent
+    /// child sessions are excluded; archived sessions are included (archive
+    /// state is a frontend overlay). Ranking, matching, snippets and the scan
+    /// budgets live in [`crate::session_search`]. Queries shorter than two
+    /// characters return no hits; `limit` defaults to 50 and clamps to 100.
+    pub async fn search_sessions(
+        &self,
+        query: &str,
+        limit: Option<u32>,
+    ) -> Result<Vec<crate::session_search::SessionSearchHit>, String> {
+        let runtime = self.require_runtime().await?;
+        let sessions = runtime
+            .repository
+            .list_sessions()
+            .map_err(|error| format!("failed to list sessions: {error}"))?;
+        let projects = projects_from_sessions(&sessions, &runtime.workspace_key);
+        let visible: BTreeSet<String> = projects.into_iter().map(|project| project.path).collect();
+        let candidates: Vec<SessionRecord> = sessions
+            .into_iter()
+            .filter(|session| visible.contains(&session.workspace_path))
+            .collect();
+        crate::session_search::search_sessions(&runtime.repository, &candidates, query, limit)
+    }
+
     /// Open a session from any workspace and make it active.
     ///
     /// The frontend uses this from Home / global Search: when the session

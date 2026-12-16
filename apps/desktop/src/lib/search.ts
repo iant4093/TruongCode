@@ -1,0 +1,169 @@
+// Pure helpers for T24 full-text session search: query state/min-length rules,
+// safe snippet highlight splitting (host-provided UTF-16 offsets), labels, and
+// archived/pinned ordering over ranked hits. No DOM or Tauri access.
+
+import type { SearchHighlight, SearchSource, SessionSearchHit } from '../contract';
+import { excludeArchived, orderPinnedFirst } from './sessionState';
+
+/** Shortest trimmed query (Unicode characters) that runs a host search. */
+export const SEARCH_MIN_QUERY_CHARS = 2;
+/** Longest query sent to the host; the backend applies the same clamp. */
+export const SEARCH_QUERY_MAX_CHARS = 200;
+/** Number of ranked session hits requested from `search_sessions`. */
+export const SEARCH_RESULT_LIMIT = 50;
+/** Debounce before a keystroke becomes a host search request. */
+export const SEARCH_DEBOUNCE_MS = 180;
+
+/** `empty` → recents, `too-short` → min-length hint, `ready` → search. */
+export type SearchQueryState = 'empty' | 'too-short' | 'ready';
+
+/** Count Unicode scalar values so one emoji is one character, not two. */
+export function searchCharCount(text: string): number {
+  return Array.from(text).length;
+}
+
+/**
+ * Decide what the Search view should show for a raw query: an empty query
+ * keeps the recent list, a one-character query shows the min-length hint, and
+ * two or more characters run the full-text search.
+ */
+export function searchQueryState(query: string): SearchQueryState {
+  const count = searchCharCount(query.trim());
+  if (count === 0) return 'empty';
+  return count < SEARCH_MIN_QUERY_CHARS ? 'too-short' : 'ready';
+}
+
+/** Trim the query for display and for the `query` wire argument. */
+export function normalizeSearchQuery(query: string): string {
+  return query.trim();
+}
+
+/** One plain-text run of a snippet; `match` runs render inside `<mark>`. */
+export interface HighlightSegment {
+  text: string;
+  match: boolean;
+}
+
+function isLowSurrogate(codeUnit: number): boolean {
+  return codeUnit >= 0xdc00 && codeUnit <= 0xdfff;
+}
+
+/** Nudge an offset so a highlight never splits a surrogate pair. */
+function snapStart(text: string, offset: number): number {
+  if (offset <= 0 || offset >= text.length) return offset;
+  return isLowSurrogate(text.charCodeAt(offset)) ? offset - 1 : offset;
+}
+
+function snapEnd(text: string, offset: number): number {
+  if (offset <= 0 || offset >= text.length) return offset;
+  return isLowSurrogate(text.charCodeAt(offset)) ? offset + 1 : offset;
+}
+
+/**
+ * Split `text` into React-safe plain-text segments from the host's highlight
+ * ranges (UTF-16 code-unit offsets, the units `String.prototype.slice` uses).
+ *
+ * Offsets are clamped to the string, malformed/non-finite/empty ranges are
+ * ignored, unsorted/overlapping ranges are merged, and a range that would cut
+ * a surrogate pair is widened to include both halves. Joining the returned
+ * segments always reproduces `text` exactly, so text is only ever rendered as
+ * React text children — never parsed as HTML.
+ */
+export function highlightSegments(
+  text: string,
+  highlights: readonly SearchHighlight[],
+): HighlightSegment[] {
+  if (text.length === 0) return [];
+  const length = text.length;
+  const ranges: { start: number; end: number }[] = [];
+  for (const highlight of highlights) {
+    if (!Number.isFinite(highlight.start) || !Number.isFinite(highlight.end)) continue;
+    let start = Math.min(length, Math.max(0, Math.trunc(highlight.start)));
+    let end = Math.min(length, Math.max(0, Math.trunc(highlight.end)));
+    start = snapStart(text, start);
+    end = snapEnd(text, end);
+    if (end > start) ranges.push({ start, end });
+  }
+  ranges.sort((left, right) => left.start - right.start || left.end - right.end);
+  const merged: { start: number; end: number }[] = [];
+  for (const range of ranges) {
+    const last = merged[merged.length - 1];
+    if (last !== undefined && range.start <= last.end) {
+      if (range.end > last.end) last.end = range.end;
+    } else {
+      merged.push({ ...range });
+    }
+  }
+  const segments: HighlightSegment[] = [];
+  let cursor = 0;
+  for (const range of merged) {
+    if (range.start > cursor) {
+      segments.push({ text: text.slice(cursor, range.start), match: false });
+    }
+    segments.push({ text: text.slice(range.start, range.end), match: true });
+    cursor = range.end;
+  }
+  if (cursor < length) {
+    segments.push({ text: text.slice(cursor), match: false });
+  }
+  return segments;
+}
+
+/** `1 match` / `3 matches` label for a hit (counts are clamped to >= 0). */
+export function matchCountLabel(count: number): string {
+  const value = Number.isFinite(count) ? Math.max(0, Math.trunc(count)) : 0;
+  return `${value} ${value === 1 ? 'match' : 'matches'}`;
+}
+
+/** `1 session` / `3 sessions` terse summary/count label. */
+export function sessionCountLabel(count: number): string {
+  const value = Number.isFinite(count) ? Math.max(0, Math.trunc(count)) : 0;
+  return `${value} ${value === 1 ? 'session' : 'sessions'}`;
+}
+
+const SOURCE_LABELS: Record<SearchSource, string> = {
+  title: 'title',
+  message: 'message',
+  tool: 'tool',
+};
+
+/** Quiet source badge label (`title` / `message` / `tool`). */
+export function sourceLabel(source: SearchSource): string {
+  return SOURCE_LABELS[source] ?? source;
+}
+
+/** Filtering/order options for search hits, mirroring the T20 overlay. */
+export interface SearchHitFilterOptions {
+  archivedIds: readonly string[];
+  /** Pinned session ids (T20): pinned hits sort first, stable. */
+  pinnedIds?: readonly string[];
+  /** Include archived hits (the "Show archived" toggle). */
+  showArchived: boolean;
+}
+
+/**
+ * Archived hits are hidden unless "Show archived" is on; within the visible
+ * set the host's relevance order is preserved and pinned sessions sort first
+ * (T20) via a stable sort. Inputs are never mutated.
+ */
+export function visibleSearchHits(
+  hits: readonly SessionSearchHit[],
+  options: SearchHitFilterOptions,
+): SessionSearchHit[] {
+  const kept = options.showArchived ? [...hits] : excludeArchived(hits, options.archivedIds);
+  return orderPinnedFirst(kept, options.pinnedIds ?? []);
+}
+
+/** How many of these hits are archived (the "Show archived (N)" count). */
+export function archivedSearchHitCount(
+  hits: readonly SessionSearchHit[],
+  archivedIds: readonly string[],
+): number {
+  if (hits.length === 0 || archivedIds.length === 0) return 0;
+  const archived = new Set(archivedIds);
+  let count = 0;
+  for (const hit of hits) {
+    if (archived.has(hit.id)) count += 1;
+  }
+  return count;
+}

@@ -148,6 +148,51 @@ export interface HomeOverview {
 }
 
 /**
+ * T24 full-text session search (`search_sessions`): matching title and
+ * transcript content across every visible project.
+ */
+export type SearchSource = 'title' | 'message' | 'tool';
+
+/**
+ * One highlight span inside a snippet `text`. Offsets are half-open **UTF-16
+ * code units** (what `String.prototype.slice` uses), always on character
+ * boundaries, so rendering can split the plain text safely with React text
+ * segments — never HTML.
+ */
+export interface SearchHighlight {
+  start: number;
+  end: number;
+}
+
+/** Plain-text match context for a session search hit. */
+export interface SessionSearchSnippet {
+  /** Which content matched: the title, message text or tool content. */
+  source: SearchSource;
+  /** Sanitized plain text (markdown markers/control chars stripped, ≤160 chars). */
+  text: string;
+  /** Query highlights in `text` (UTF-16 offsets, ascending, disjoint). */
+  highlights: SearchHighlight[];
+}
+
+/**
+ * One ranked session hit from `search_sessions`. Flat on the wire
+ * (`#[serde(flatten)]`), so it is directly usable as a `HomeSession` row.
+ * `match_count`/source counts are capped at 999 by the host; matches include
+ * archived sessions (the view applies its own pin/archive overlay).
+ */
+export interface SessionSearchHit extends HomeSession {
+  /** Total non-overlapping matches across title, message and tool content. */
+  match_count: number;
+  title_matches: number;
+  message_matches: number;
+  tool_matches: number;
+  /** Up to two best snippets (title match first, then transcript order). */
+  snippets: SessionSearchSnippet[];
+  /** Ranking score consistent with the host order (title tier > match count > recency). */
+  score: number;
+}
+
+/**
  * One recent project (workspace) in the project switcher (T4.1).
  *
  * Derived by the host from every persisted session grouped by workspace path,
@@ -511,6 +556,21 @@ export function listProjects(): Promise<ProjectDto[]> {
  */
 export function getHomeOverview(): Promise<HomeOverview> {
   return invoke<HomeOverview>('get_home_overview');
+}
+
+/**
+ * T24 full-text search across session titles and stored transcripts in every
+ * visible project. Literal case-insensitive substring matching; queries shorter
+ * than 2 characters resolve to `[]`; `limit` defaults to 50 (clamped to 1..100).
+ * Hits carry match counts and up to two sanitized plain-text snippets with
+ * UTF-16 highlight offsets; archived sessions are included and filtered by the
+ * Search view's own overlay.
+ */
+export function searchSessionTranscripts(
+  query: string,
+  limit = 50,
+): Promise<SessionSearchHit[]> {
+  return invoke<SessionSearchHit[]>('search_sessions', { query, limit });
 }
 
 /**
