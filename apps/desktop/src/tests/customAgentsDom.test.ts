@@ -55,7 +55,7 @@ const CUSTOM_AGENTS: CustomAgentSetting[] = [
 ];
 
 const NOTICES = [
-  'custom agent `writer` (`/tmp/agents/writer.md`): `permission` frontmatter is ignored; TruongCode permissions come from the global permission engine',
+  'custom agent `writer` (`/tmp/agents/writer.md`): ignored unknown `permission` action `task` (supported: read, edit, glob, grep, shell/bash, webfetch, subagent, mcp, browser)',
 ];
 
 function renderPanel(options?: {
@@ -166,7 +166,7 @@ describe('Settings → Models — Custom agents list (T52/T65)', () => {
       '.settings-custom-agents-notices',
     ) as HTMLElement | null;
     expect(notices?.getAttribute('aria-label')).toBe('Custom agent notices');
-    expect(notices?.textContent).toContain('`permission` frontmatter is ignored');
+    expect(notices?.textContent).toContain('ignored unknown `permission` action `task`');
     expect(notices?.querySelectorAll('li')).toHaveLength(1);
     expect(mounted.container.querySelector('[data-testid="settings-custom-agents"]')?.textContent)
       .not.toContain('mode `primary` custom agents are not supported yet');

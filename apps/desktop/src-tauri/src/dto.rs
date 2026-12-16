@@ -495,6 +495,26 @@ pub struct CustomAgentRowDto {
     pub hidden: bool,
     /// Names of other frontmatter keys preserved verbatim on edit.
     pub extra_fields: Vec<String>,
+    /// Parsed per-agent permission rules (T85), in evaluation order (canonical
+    /// action order, then ascending pattern specificity). Project rows never
+    /// contain `allow` entries: project agents can only narrow. The editor
+    /// rebuilds its per-action policy selects and pattern rows from this list.
+    pub permissions: Vec<AgentPermissionRuleDto>,
+}
+
+/// One parsed per-agent permission rule (T85) for the Settings → Agents
+/// editor. `pattern` is `*` for an action-level policy or the glob pattern of
+/// one pattern-map entry. `effect` is `allow`, `ask` or `deny`; `action` is the
+/// canonical key (`shell` for the `bash` alias, also `mcp` and `browser`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPermissionRuleDto {
+    /// Canonical action key: `read`, `edit`, `glob`, `grep`, `shell`,
+    /// `webfetch`, `subagent`, `mcp` or `browser`.
+    pub action: String,
+    /// `*` for an action-level policy, otherwise the glob pattern.
+    pub pattern: String,
+    /// `allow`, `ask` or `deny`.
+    pub effect: String,
 }
 
 /// Editor input for `save_custom_agent` (T82): the validated fields of one
@@ -526,6 +546,13 @@ pub struct CustomAgentInputDto {
     /// True writes `hidden: true` so the runtime skips the agent.
     #[serde(default)]
     pub hidden: bool,
+    /// Per-agent permission rules from the editor (T85). Rule scopes are
+    /// assigned from `scope` on save; project rows can only narrow, so any
+    /// `allow` entry is dropped by the host. `pattern: "*"` is the action-level
+    /// policy; other patterns are pattern-map entries. Omitted by older
+    /// callers = no permission rules.
+    #[serde(default)]
+    pub permissions: Vec<AgentPermissionRuleDto>,
     /// `project` or `global`.
     pub scope: String,
 }

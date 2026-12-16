@@ -1409,6 +1409,16 @@ export type CustomAgentScope = 'project' | 'global';
 /** T82: managed `tools` policy kind (`inherit` = full toolset except subagent). */
 export type CustomAgentToolsMode = 'inherit' | 'allow' | 'except';
 
+/** T85: one parsed per-agent permission rule (the `permission` frontmatter map). */
+export interface AgentPermissionRule {
+  /** Canonical action key: read, edit, glob, grep, shell, webfetch, subagent, mcp, browser. */
+  action: PermissionAction;
+  /** `*` for an action-level policy, otherwise a glob pattern (`git *`). */
+  pattern: string;
+  /** Effect for matching targets: allow, ask or deny. */
+  effect: PermissionEffect;
+}
+
 /**
  * T82: one custom agent file row for Settings → Agents. Unlike the effective
  * `custom_agents` list, both scopes stay visible (a global definition shadowed
@@ -1450,6 +1460,13 @@ export interface CustomAgentRow {
   hidden: boolean;
   /** Names of other frontmatter keys preserved verbatim on edit. */
   extra_fields: string[];
+  /**
+   * T85: parsed per-agent permission rules in evaluation order (canonical
+   * action order, then ascending pattern specificity). `pattern: "*"` is the
+   * action-level policy; other patterns are pattern-map entries. Project rows
+   * never contain `allow` entries: project agents can only narrow.
+   */
+  permissions: AgentPermissionRule[];
 }
 
 /** T82: editor input for `save_custom_agent`. */
@@ -1474,6 +1491,13 @@ export interface CustomAgentInput {
   prompt: string;
   /** True writes `hidden: true` so the runtime skips the agent. */
   hidden?: boolean;
+  /**
+   * T85: per-agent permission rules from the editor. `pattern: "*"` is the
+   * action-level policy; other patterns are pattern-map entries. Rule scopes
+   * are assigned from `scope`; project rows can only narrow (the host drops
+   * any `allow` entry). Omitted = no rules.
+   */
+  permissions?: AgentPermissionRule[];
   /** `project` or `global`. */
   scope: CustomAgentScope;
 }

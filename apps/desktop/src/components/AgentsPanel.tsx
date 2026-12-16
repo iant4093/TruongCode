@@ -24,6 +24,7 @@ import type {
   CustomAgentScope,
   CustomAgentToolsMode,
   ModelDto,
+  PermissionEffect,
   SettingsOverview,
 } from '../contract';
 import {
@@ -31,6 +32,9 @@ import {
   AGENT_DESCRIPTION_MAX_CHARS,
   AGENT_MODEL_MAX_CHARS,
   AGENT_NAME_MAX_CHARS,
+  AGENT_PERMISSION_ACTIONS,
+  AGENT_PERMISSION_POLICY_OPTIONS,
+  PROJECT_AGENT_PERMISSION_HINT,
   agentNameFormatError,
   agentPromptByteLength,
   customAgentDeletable,
@@ -41,16 +45,22 @@ import {
   customAgentInputFromForm,
   customAgentModeHelp,
   customAgentModeLabel,
+  customAgentPermissionBadge,
+  customAgentPermissionSummary,
   customAgentPromptPreview,
   customAgentSamplingSummary,
   customAgentScopeLabel,
   isReservedAgentName,
+  narrowPermissionsForProject,
   validateCustomAgentForm,
+  type AgentPermissionPatternRow,
+  type AgentPermissionPolicy,
   type CustomAgentFormErrors,
   type CustomAgentFormState,
   type CustomAgentModeValue,
 } from '../lib/agents';
 import { describeError } from '../lib/format';
+import { permissionActionLabel } from '../lib/permission';
 import { modelDisplayLabel } from '../lib/view';
 import type { ShellPhase } from './Sidebar';
 import { useDialogKeyboard } from './McpServerModal';
@@ -88,6 +98,8 @@ const TOOLS_MODE_OPTIONS: readonly { value: CustomAgentToolsMode; label: string 
   { value: 'except', label: 'Exclude — all except these tools' },
 ];
 
+const PERMISSION_EFFECT_OPTIONS: readonly PermissionEffect[] = ['allow', 'ask', 'deny'];
+
 /**
  * Add (`row` null) or edit one custom agent. `onSave` resolves with the clean
  * host error string, or `null` on success (the parent closes the dialog).
@@ -121,6 +133,7 @@ export function CustomAgentModal({
   const toolsRef = useRef<HTMLInputElement>(null);
   const temperatureRef = useRef<HTMLInputElement>(null);
   const stepsRef = useRef<HTMLInputElement>(null);
+  const permissionsRef = useRef<HTMLDivElement>(null);
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const savingRef = useRef(false);
   const blockedRef = useRef(false);
@@ -143,6 +156,31 @@ export function CustomAgentModal({
     setServerError(null);
   }
 
+  function setPermissionPolicy(action: (typeof AGENT_PERMISSION_ACTIONS)[number], policy: AgentPermissionPolicy) {
+    patch({ permissionPolicies: { ...form.permissionPolicies, [action]: policy } });
+  }
+
+  function addPermissionPattern() {
+    patch({
+      permissionPatterns: [
+        ...form.permissionPatterns,
+        { action: 'shell', pattern: '', effect: 'ask' } as AgentPermissionPatternRow,
+      ],
+    });
+  }
+
+  function updatePermissionPattern(index: number, next: Partial<AgentPermissionPatternRow>) {
+    patch({
+      permissionPatterns: form.permissionPatterns.map((row, rowIndex) =>
+        rowIndex === index ? { ...row, ...next } : row,
+      ),
+    });
+  }
+
+  function removePermissionPattern(index: number) {
+    patch({ permissionPatterns: form.permissionPatterns.filter((_, rowIndex) => rowIndex !== index) });
+  }
+
   async function save() {
     if (savingRef.current || disabled) return;
     const nextErrors = validateCustomAgentForm(form, originalName);
@@ -154,6 +192,7 @@ export function CustomAgentModal({
       else if (nextErrors.tools !== undefined) toolsRef.current?.focus();
       else if (nextErrors.temperature !== undefined) temperatureRef.current?.focus();
       else if (nextErrors.steps !== undefined) stepsRef.current?.focus();
+      else if (nextErrors.permissions !== undefined) permissionsRef.current?.focus();
       else promptRef.current?.focus();
       return;
     }
@@ -212,7 +251,23 @@ export function CustomAgentModal({
           name="agent-scope"
           value={scope}
           checked={selected}
-          onChange={() => patch({ scope })}
+          onChange={() => {
+            if (scope === 'project') {
+              // T85: project agents can only narrow; reset Allow choices so
+              // the form never displays an option the host would drop.
+              const narrowed = narrowPermissionsForProject(
+                form.permissionPolicies,
+                form.permissionPatterns,
+              );
+              patch({
+                scope,
+                permissionPolicies: narrowed.policies,
+                permissionPatterns: narrowed.patterns,
+              });
+            } else {
+              patch({ scope });
+            }
+          }}
           disabled={!scopeEditable}
         />
         <span className="commands-scope-copy">
@@ -481,6 +536,170 @@ export function CustomAgentModal({
             <FieldError id="agent-tools-error" message={errors?.tools} />
           </div>
 
+          <div
+            ref={permissionsRef}
+            className="settings-field commands-field agents-permissions"
+            tabIndex={-1}
+            data-agent-permissions
+          >
+            <span id="agent-permissions-label">Permissions</span>
+            <span id="agent-permissions-hint" className="muted commands-hint">
+              Per-agent permission map applied to this agent&apos;s tool calls. Inherit uses the global
+              permission engine; Allow / Ask / Deny override it for matching actions and targets (a global
+              agent map may widen, a project agent map can only narrow). Shell prefix allows still prompt
+              for compound commands.
+            </span>
+            {form.scope === 'project' && (
+              <p
+                className="agents-narrow-hint"
+                id="agent-permissions-narrow-hint"
+                role="note"
+                data-agent-permissions-narrow-hint
+              >
+                {PROJECT_AGENT_PERMISSION_HINT}
+              </p>
+            )}
+            <div
+              className="agents-permission-grid"
+              role="group"
+              aria-labelledby="agent-permissions-label"
+            >
+              {AGENT_PERMISSION_ACTIONS.map((action) => {
+                const label = permissionActionLabel(action);
+                const policy = form.permissionPolicies[action] ?? 'inherit';
+                return (
+                  <label
+                    key={action}
+                    className="agents-permission-action-row"
+                    data-agent-permission-action={action}
+                  >
+                    <span className="agents-permission-action-label">{label}</span>
+                    <select
+                      className="text-input agents-select agents-permission-select"
+                      value={policy}
+                      onChange={(event) =>
+                        setPermissionPolicy(action, event.target.value as AgentPermissionPolicy)
+                      }
+                      disabled={saving || disabled}
+                      aria-label={`${label} permission`}
+                      aria-describedby="agent-permissions-hint"
+                      data-agent-permission-policy={action}
+                    >
+                      {AGENT_PERMISSION_POLICY_OPTIONS.map((option) => (
+                        <option
+                          key={option.value}
+                          value={option.value}
+                          disabled={form.scope === 'project' && option.value === 'allow'}
+                        >
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                );
+              })}
+            </div>
+
+            <div className="agents-permission-patterns">
+              <div className="agents-permission-patterns-head">
+                <span className="agents-permission-patterns-title">Pattern rules</span>
+                <button
+                  type="button"
+                  className="button button-quiet agents-permission-add"
+                  onClick={addPermissionPattern}
+                  disabled={saving || disabled}
+                  data-agent-permission-add
+                  aria-label="Add permission pattern rule"
+                >
+                  <Plus size={13} aria-hidden="true" />
+                  Add pattern rule
+                </button>
+              </div>
+              {form.permissionPatterns.length === 0 ? (
+                <p className="muted commands-hint" data-agent-permission-empty>
+                  No pattern rules. Add one to target specific paths, commands, URLs or prompts — for
+                  example Shell <code>git *</code> → Allow with a <code>*</code> → Ask catch-all.
+                </p>
+              ) : (
+                <ul className="agents-permission-pattern-list" aria-label="Permission pattern rules">
+                  {form.permissionPatterns.map((row, index) => (
+                    <li
+                      key={`${index}-${row.action}`}
+                      className="agents-permission-pattern-row"
+                      data-agent-permission-row={index}
+                    >
+                      <select
+                        className="text-input agents-select agents-permission-pattern-action"
+                        value={row.action}
+                        onChange={(event) =>
+                          updatePermissionPattern(index, {
+                            action: event.target.value as AgentPermissionPatternRow['action'],
+                          })
+                        }
+                        disabled={saving || disabled}
+                        aria-label={`Pattern rule ${index + 1} action`}
+                      >
+                        {AGENT_PERMISSION_ACTIONS.map((action) => (
+                          <option key={action} value={action}>
+                            {permissionActionLabel(action)}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        className="text-input mono agents-permission-pattern-input"
+                        type="text"
+                        value={row.pattern}
+                        onChange={(event) =>
+                          updatePermissionPattern(index, { pattern: event.target.value })
+                        }
+                        placeholder={row.action === 'shell' ? 'e.g. git *' : 'e.g. src/**'}
+                        spellCheck={false}
+                        autoComplete="off"
+                        autoCapitalize="off"
+                        disabled={saving || disabled}
+                        aria-label={`Pattern rule ${index + 1} pattern`}
+                        aria-invalid={errors?.permissions ? 'true' : undefined}
+                        aria-describedby="agent-permissions-error"
+                      />
+                      <select
+                        className="text-input agents-select agents-permission-pattern-effect"
+                        value={row.effect}
+                        onChange={(event) =>
+                          updatePermissionPattern(index, {
+                            effect: event.target.value as PermissionEffect,
+                          })
+                        }
+                        disabled={saving || disabled}
+                        aria-label={`Pattern rule ${index + 1} effect`}
+                      >
+                        {PERMISSION_EFFECT_OPTIONS.map((effect) => (
+                          <option
+                            key={effect}
+                            value={effect}
+                            disabled={form.scope === 'project' && effect === 'allow'}
+                          >
+                            {effect}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="button button-quiet agents-permission-remove"
+                        onClick={() => removePermissionPattern(index)}
+                        disabled={saving || disabled}
+                        aria-label={`Remove permission pattern rule ${index + 1}`}
+                        title="Remove pattern rule"
+                      >
+                        <X size={13} aria-hidden="true" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <FieldError id="agent-permissions-error" message={errors?.permissions} />
+            </div>
+          </div>
+
           <div className="agents-field-row">
             <label className="settings-field commands-field" htmlFor="agent-temperature">
               <span className="commands-label-row">
@@ -587,14 +806,7 @@ export function CustomAgentModal({
             <p className="commands-extra-note" id="agent-extra-note">
               <span className="commands-extra-label">Preserved frontmatter</span>{' '}
               <code>{row.extra_fields.join(', ')}</code> — other keys in <code>{row.path}</code> are kept
-              as-is when you save.{' '}
-              {row.extra_fields.includes('permission') && (
-                <>
-                  <code>permission</code> is not editable here and stays ignored by the global
-                  permission engine.{' '}
-                </>
-              )}
-              Edit the file directly to change them.
+              as-is when you save. Edit the file directly to change them.
             </p>
           )}
           {editing && row !== null && (
@@ -948,6 +1160,8 @@ export function AgentsPanel({
                       ? `${row.name} is not a valid agent name; delete the file and recreate it with a slug name.`
                       : `Edit agent ${row.name}`;
                 const sampling = customAgentSamplingSummary(row);
+                const permissionBadge = customAgentPermissionBadge(row.permissions);
+                const permissionSummary = customAgentPermissionSummary(row.permissions);
                 const deleteTitle = row.alias
                   ? `Alias-folder files are read-only here; move ${row.path} to agents/ to delete it in Settings.`
                   : `Delete agent ${row.name} (${customAgentScopeLabel(row.scope)})`;
@@ -1022,6 +1236,14 @@ export function AgentsPanel({
                             Preserves: {row.extra_fields.join(', ')}
                           </Badge>
                         )}
+                        {permissionBadge !== null && (
+                          <Badge
+                            tone="info"
+                            title={`Per-agent permission map: ${permissionSummary}`}
+                          >
+                            {permissionBadge}
+                          </Badge>
+                        )}
                       </div>
                       <p className="commands-row-description">
                         {customAgentDescription(row)}
@@ -1038,6 +1260,9 @@ export function AgentsPanel({
                           Model: <strong>{row.model === null ? 'Automatic' : modelDisplayLabel(models, row.model)}</strong>
                         </span>
                         <span>Tools: {row.tools}</span>
+                        {permissionSummary.length > 0 && (
+                          <span data-agent-permission-summary>Permissions: {permissionSummary}</span>
+                        )}
                         {sampling.length > 0 && <span>{sampling}</span>}
                         {row.hidden ? (
                           <span>not loaded (hidden)</span>
@@ -1091,8 +1316,9 @@ export function AgentsPanel({
             picker/schema refresh is deferred until the turn finishes. The active chat is preserved;
             deleting the selected primary falls back to Build. Agents are Markdown files, the{' '}
             <code>agent/</code> alias folder is read-only here (writes target <code>agents/</code>), and{' '}
-            <code>permission</code> frontmatter is preserved but ignored by the global permission
-            engine.
+            per-agent <code>permission</code> maps are edited above and enforced for primary and custom
+            subagent tool calls (project agents can only narrow; Explore/General and Build stay on the
+            global engine).
           </p>
         </>
       )}

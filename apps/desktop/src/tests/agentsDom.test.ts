@@ -64,6 +64,7 @@ function agent(overrides: Partial<CustomAgentRow> = {}): CustomAgentRow {
     alias: false,
     hidden: false,
     extra_fields: [],
+    permissions: [],
     ...overrides,
   };
 }
@@ -174,7 +175,12 @@ describe('AgentsPanel — custom agents list (T82)', () => {
           agent({
             overrides_global: true,
             model: 'claude-sonnet-4-5',
-            extra_fields: ['permission', 'color'],
+            extra_fields: ['color'],
+            permissions: [
+              { action: 'edit', pattern: '*', effect: 'deny' },
+              { action: 'shell', pattern: '*', effect: 'ask' },
+              { action: 'shell', pattern: 'git *', effect: 'ask' },
+            ],
           }),
           agent({
             scope: 'global',
@@ -253,7 +259,9 @@ describe('AgentsPanel — custom agents list (T82)', () => {
     expect(coach.textContent).toContain('Primary');
     expect(coach.textContent).toContain('Project');
     expect(coach.textContent).toContain('Overrides global');
-    expect(coach.textContent).toContain('Preserves: permission, color');
+    expect(coach.textContent).toContain('Preserves: color');
+    expect(coach.textContent).toContain('Permissions: 3 rules');
+    expect(coach.textContent).toContain('Permissions: Edit deny · Shell * ask + 1 pattern');
     expect(coach.textContent).toContain('Coaches replies with a custom prompt');
     expect(coach.textContent).toContain('COACH_PROMPT Always end replies with COACH_MARKER.');
     expect(coach.textContent).toContain(`Model: ${modelDisplayLabel(MODELS, 'claude-sonnet-4-5')}`);
@@ -554,6 +562,7 @@ describe('AgentsPanel — custom agents list (T82)', () => {
       model: 'claude-sonnet-4-5',
       tools_mode: 'allow',
       tools: ['read', 'glob', 'grep'],
+      permissions: [],
       temperature: 0.7,
       steps: 9,
       prompt: 'You are a careful reviewer.\n\nReport findings with file paths.',
@@ -597,7 +606,12 @@ describe('AgentsPanel — custom agents list (T82)', () => {
       overview: overview([
         agent({
           overrides_global: true,
-          extra_fields: ['permission', 'color'],
+          extra_fields: ['color', 'top_p'],
+          permissions: [
+            { action: 'edit', pattern: '*', effect: 'deny' },
+            { action: 'shell', pattern: '*', effect: 'ask' },
+            { action: 'shell', pattern: 'git *', effect: 'deny' },
+          ],
           model: 'claude-sonnet-4-5',
           hidden: true,
         }),
@@ -621,6 +635,22 @@ describe('AgentsPanel — custom agents list (T82)', () => {
     expect(input(container, 'agent-steps').value).toBe('9');
     expect(input(container, 'agent-hidden').checked).toBe(true);
     expect(textarea(container, 'agent-prompt').value).toContain('COACH_PROMPT');
+    // T85: permission map prefilled from the row (policy selects + patterns).
+    expect(
+      (container.querySelector('[data-agent-permission-policy="edit"]') as HTMLSelectElement).value,
+    ).toBe('deny');
+    expect(
+      (container.querySelector('[data-agent-permission-policy="shell"]') as HTMLSelectElement).value,
+    ).toBe('ask');
+    expect(container.querySelectorAll('[data-agent-permission-row]')).toHaveLength(1);
+    expect(
+      (container.querySelector('[data-agent-permission-row="0"] .agents-permission-pattern-input') as HTMLInputElement)
+        .value,
+    ).toBe('git *');
+    // Project rows show the narrowing hint.
+    expect(container.querySelector('[data-agent-permissions-narrow-hint]')?.textContent).toContain(
+      'Project agents can only add Ask or Deny rules',
+    );
     expect((container.querySelector('input[name="agent-scope"][value="project"]') as HTMLInputElement).disabled).toBe(true);
     expect((container.querySelector('input[name="agent-scope"][value="global"]') as HTMLInputElement).disabled).toBe(true);
     expect((container.querySelector('input[name="agent-scope"][value="project"]') as HTMLInputElement).checked).toBe(true);
@@ -629,8 +659,8 @@ describe('AgentsPanel — custom agents list (T82)', () => {
     // Preserved frontmatter + exact file path disclosed honestly.
     const note = container.querySelector('#agent-extra-note')?.textContent ?? '';
     expect(note).toContain('Preserved frontmatter');
-    expect(note).toContain('permission, color');
-    expect(note).toContain('permission is not editable here');
+    expect(note).toContain('color, top_p');
+    expect(note).not.toContain('permission is not editable here');
     expect(container.querySelector('.commands-file-note')?.textContent).toContain(
       '/work/.opencode/agents/coach.md',
     );
@@ -653,6 +683,11 @@ describe('AgentsPanel — custom agents list (T82)', () => {
       model: 'claude-sonnet-4-5',
       tools_mode: 'allow',
       tools: ['read', 'glob', 'subagent'],
+      permissions: [
+        { action: 'edit', pattern: '*', effect: 'deny' },
+        { action: 'shell', pattern: '*', effect: 'ask' },
+        { action: 'shell', pattern: 'git *', effect: 'deny' },
+      ],
       temperature: 0.7,
       steps: 9,
       prompt: 'EDITED_PROMPT\nSecond line.',

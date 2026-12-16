@@ -8,7 +8,16 @@ import {
   AGENT_DESCRIPTION_MAX_CHARS,
   AGENT_MODEL_MAX_CHARS,
   AGENT_NAME_MAX_CHARS,
+  AGENT_PERMISSION_ACTIONS,
+  AGENT_PERMISSION_PATTERN_MAX_CHARS,
+  PROJECT_AGENT_PERMISSION_HINT,
   RESERVED_AGENT_NAMES,
+  agentPermissionsFromForm,
+  agentPermissionsToForm,
+  canonicalAgentPermissionAction,
+  customAgentPermissionBadge,
+  customAgentPermissionSummary,
+  emptyAgentPermissionPolicies,
   agentNameFormatError,
   agentPromptByteLength,
   customAgentDeletable,
@@ -24,7 +33,10 @@ import {
   customAgentScopeLabel,
   emptyCustomAgentForm,
   isReservedAgentName,
+  narrowPermissionsForProject,
   parseAgentToolList,
+  validateAgentPermissionPattern,
+  validateAgentPermissions,
   validateAgentDescription,
   validateAgentModel,
   validateAgentName,
@@ -53,6 +65,12 @@ const ROW: CustomAgentRow = {
   alias: false,
   hidden: false,
   extra_fields: ['color'],
+  permissions: [
+    { action: 'edit', pattern: '*', effect: 'deny' },
+    { action: 'shell', pattern: '*', effect: 'ask' },
+    { action: 'shell', pattern: 'rm *', effect: 'deny' },
+    { action: 'read', pattern: '**/*.env', effect: 'ask' },
+  ],
 };
 
 function validForm(overrides: Partial<CustomAgentFormState> = {}): CustomAgentFormState {
@@ -80,6 +98,8 @@ describe('custom agent form state (T82)', () => {
       toolsText: '',
       temperature: '',
       steps: '',
+      permissionPolicies: emptyAgentPermissionPolicies(),
+      permissionPatterns: [],
       prompt: '',
       hidden: false,
       scope: 'project',
@@ -98,6 +118,15 @@ describe('custom agent form state (T82)', () => {
       toolsText: 'read, glob, grep',
       temperature: '0.3',
       steps: '9',
+      permissionPolicies: {
+        ...emptyAgentPermissionPolicies(),
+        edit: 'deny',
+        shell: 'ask',
+      },
+      permissionPatterns: [
+        { action: 'shell', pattern: 'rm *', effect: 'deny' },
+        { action: 'read', pattern: '**/*.env', effect: 'ask' },
+      ],
       prompt: 'IPC_REVIEWER2_PROMPT\nReview carefully.',
       hidden: false,
       scope: 'project',
@@ -141,6 +170,7 @@ describe('custom agent form state (T82)', () => {
       model: 'claude-sonnet-4-5',
       tools_mode: 'allow',
       tools: ['read', 'glob', 'grep'],
+      permissions: [],
       temperature: 0.7,
       steps: 9,
       prompt: 'Review carefully.',
@@ -312,5 +342,209 @@ describe('custom agent list helpers (T82)', () => {
     expect(customAgentEditable({ name: 'BadName', alias: false })).toBe(false);
     expect(customAgentDeletable({ alias: false })).toBe(true);
     expect(customAgentDeletable({ alias: true })).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T85 — per-agent permission map helpers (policy selects, pattern rows,
+// bash alias, project narrowing, validation, list summary)
+// ---------------------------------------------------------------------------
+
+describe('custom agent permissions (T85)', () => {
+  it('canonicalizes the bash alias to shell and splits parsed rules into policies + pattern rows', () => {
+    expect(AGENT_PERMISSION_ACTIONS).toEqual([
+      'read',
+      'edit',
+      'glob',
+      'grep',
+      'shell',
+      'webfetch',
+      'subagent',
+      'mcp',
+      'browser',
+    ]);
+    expect(canonicalAgentPermissionAction('bash')).toBe('shell');
+    expect(canonicalAgentPermissionAction('  SHELL ')).toBe('shell');
+    expect(canonicalAgentPermissionAction('edit')).toBe('edit');
+    expect(canonicalAgentPermissionAction('todoread')).toBeNull();
+
+    const parsed = agentPermissionsToForm([
+      { action: 'shell', pattern: '*', effect: 'allow' },
+      { action: 'shell', pattern: 'git *', effect: 'allow' },
+      { action: 'webfetch', pattern: 'https://docs.rs/**', effect: 'deny' },
+      { action: 'edit', pattern: '*', effect: 'ask' },
+    ]);
+    expect(parsed.policies.shell).toBe('allow');
+    expect(parsed.policies.edit).toBe('ask');
+    expect(parsed.policies.webfetch).toBe('inherit');
+    expect(parsed.patterns).toEqual([
+      { action: 'shell', pattern: 'git *', effect: 'allow' },
+      { action: 'webfetch', pattern: 'https://docs.rs/**', effect: 'deny' },
+    ]);
+  });
+
+  it('builds the payload from policy selects and pattern rows in canonical action order', () => {
+    const form = validForm({
+      scope: 'global',
+      permissionPolicies: {
+        ...emptyAgentPermissionPolicies(),
+        read: 'allow',
+        shell: 'ask',
+      },
+      permissionPatterns: [
+        { action: 'read', pattern: '*.md', effect: 'deny' },
+        { action: 'shell', pattern: 'git *', effect: 'allow' },
+      ],
+    });
+    const rules = agentPermissionsFromForm(form);
+    expect(rules).toEqual([
+      { action: 'read', pattern: '*', effect: 'allow' },
+      { action: 'read', pattern: '*.md', effect: 'deny' },
+      { action: 'shell', pattern: '*', effect: 'ask' },
+      { action: 'shell', pattern: 'git *', effect: 'allow' },
+    ]);
+    // The payload maps back to the same selects and pattern rows.
+    const back = agentPermissionsToForm(rules);
+    expect(back.policies.read).toBe('allow');
+    expect(back.policies.shell).toBe('ask');
+    expect(back.patterns).toEqual([
+      { action: 'read', pattern: '*.md', effect: 'deny' },
+      { action: 'shell', pattern: 'git *', effect: 'allow' },
+    ]);
+
+    // A scalar-only policy becomes one `*` rule; Inherit emits nothing.
+    expect(
+      agentPermissionsFromForm(
+        validForm({
+          scope: 'global',
+          permissionPolicies: { ...emptyAgentPermissionPolicies(), edit: 'deny' },
+        }),
+      ),
+    ).toEqual([{ action: 'edit', pattern: '*', effect: 'deny' }]);
+    expect(
+      agentPermissionsFromForm(
+        validForm({ scope: 'project', permissionPolicies: emptyAgentPermissionPolicies() }),
+      ),
+    ).toEqual([]);
+    const input = customAgentInputFromForm(validForm({ scope: 'global', permissionPatterns: [] }));
+    expect(input.permissions).toEqual([]);
+  });
+
+  it('project scope is narrowing only: allow is dropped from payloads and reset when switching scope', () => {
+    const form = validForm({
+      scope: 'project',
+      permissionPolicies: { ...emptyAgentPermissionPolicies(), read: 'deny', edit: 'allow' },
+      permissionPatterns: [
+        { action: 'shell', pattern: 'git *', effect: 'allow' },
+        { action: 'shell', pattern: '*', effect: 'deny' },
+        { action: 'read', pattern: '**/*.env', effect: 'ask' },
+      ],
+    });
+    // Project allow entries (policy and pattern rows) are dropped; deny/ask stay.
+    expect(agentPermissionsFromForm(form)).toEqual([
+      { action: 'read', pattern: '*', effect: 'deny' },
+      { action: 'read', pattern: '**/*.env', effect: 'ask' },
+      { action: 'shell', pattern: '*', effect: 'deny' },
+    ]);
+    // Inline validation flags the Allow choices the host would have to drop.
+    expect(validateAgentPermissions(form)).toBe(PROJECT_AGENT_PERMISSION_HINT);
+    expect(
+      validateAgentPermissions(
+        validForm({
+          scope: 'project',
+          permissionPolicies: { ...emptyAgentPermissionPolicies(), read: 'deny', shell: 'ask' },
+          permissionPatterns: [{ action: 'shell', pattern: 'rm *', effect: 'deny' }],
+        }),
+      ),
+    ).toBeNull();
+
+    // A project payload can never contain allow.
+    const withPolicyAllow = validForm({
+      scope: 'project',
+      permissionPolicies: { ...emptyAgentPermissionPolicies(), edit: 'allow' },
+      permissionPatterns: [{ action: 'shell', pattern: 'git *', effect: 'allow' }],
+    });
+    expect(agentPermissionsFromForm(withPolicyAllow)).toEqual([]);
+    expect(validateAgentPermissions(withPolicyAllow)).toBe(PROJECT_AGENT_PERMISSION_HINT);
+
+    // Switching a new agent to Project resets Allow selects to Inherit and
+    // drops Allow pattern rows while keeping Ask/Deny choices.
+    const narrowed = narrowPermissionsForProject(
+      { ...emptyAgentPermissionPolicies(), edit: 'allow', read: 'deny', shell: 'ask' },
+      [
+        { action: 'shell', pattern: 'git *', effect: 'allow' },
+        { action: 'shell', pattern: 'rm *', effect: 'deny' },
+      ],
+    );
+    expect(narrowed.policies.edit).toBe('inherit');
+    expect(narrowed.policies.read).toBe('deny');
+    expect(narrowed.policies.shell).toBe('ask');
+    expect(narrowed.patterns).toEqual([{ action: 'shell', pattern: 'rm *', effect: 'deny' }]);
+  });
+
+  it('validates permission patterns and rule caps inline', () => {
+    expect(validateAgentPermissionPattern('git *')).toBeNull();
+    expect(validateAgentPermissionPattern('*')).toBeNull();
+    expect(validateAgentPermissionPattern('https://docs.rs/**')).toBeNull();
+    expect(validateAgentPermissionPattern('**/*.env')).toBeNull();
+    expect(validateAgentPermissionPattern('')).toContain('Enter a pattern');
+    expect(validateAgentPermissionPattern('   ')).toContain('Enter a pattern');
+    expect(validateAgentPermissionPattern('[unclosed')).toContain('not a valid permission pattern');
+    expect(validateAgentPermissionPattern('{a,b')).toContain('not a valid permission pattern');
+    expect(validateAgentPermissionPattern('x'.repeat(AGENT_PERMISSION_PATTERN_MAX_CHARS + 1))).toContain(
+      'at most 256',
+    );
+    expect(validateAgentPermissionPattern('bad\u0007pattern')).toContain('control characters');
+    expect(validateAgentPermissionPattern('x'.repeat(AGENT_PERMISSION_PATTERN_MAX_CHARS))).toBeNull();
+
+    const blankRow = validForm({
+      scope: 'project',
+      permissionPatterns: [{ action: 'shell', pattern: '  ', effect: 'ask' }],
+    });
+    const errors = validateCustomAgentForm(blankRow);
+    expect(errors.permissions).toContain('Rule 1');
+    expect(errors.permissions).toContain('Enter a pattern');
+    expect(customAgentFormHasErrors(errors)).toBe(true);
+    expect(validateCustomAgentForm(validForm())).toEqual({});
+    expect(
+      validateCustomAgentForm(
+        validForm({
+          scope: 'global',
+          permissionPatterns: [{ action: 'shell', pattern: 'git *', effect: 'allow' }],
+        }),
+      ),
+    ).toEqual({});
+    // The rule cap counts action policies + pattern rows (128 max).
+    const tooMany = validForm({
+      scope: 'global',
+      permissionPolicies: { ...emptyAgentPermissionPolicies(), read: 'ask' },
+      permissionPatterns: Array.from({ length: 128 }, (_, index) => ({
+        action: 'shell' as const,
+        pattern: `cmd-${index} *`,
+        effect: 'ask' as const,
+      })),
+    });
+    expect(validateAgentPermissions(tooMany)).toContain('at most 128');
+  });
+
+  it('summarizes permission maps for list rows and badge counts', () => {
+    expect(customAgentPermissionSummary([])).toBe('');
+    expect(customAgentPermissionSummary(undefined)).toBe('');
+    expect(customAgentPermissionBadge([])).toBeNull();
+    expect(customAgentPermissionBadge(undefined)).toBeNull();
+    expect(customAgentPermissionSummary(ROW.permissions)).toBe(
+      'Read 1 pattern · Edit deny · Shell * ask + 1 pattern',
+    );
+    expect(customAgentPermissionBadge(ROW.permissions)).toBe('Permissions: 4 rules');
+    expect(
+      customAgentPermissionSummary([
+        { action: 'edit', pattern: '*', effect: 'deny' },
+        { action: 'webfetch', pattern: 'https://*', effect: 'allow' },
+        { action: 'webfetch', pattern: 'https://docs.rs/**', effect: 'allow' },
+      ]),
+    ).toBe('Edit deny · Web fetch 2 patterns');
+    expect(customAgentPermissionBadge([{ action: 'edit', pattern: '*', effect: 'deny' }])).toBe(
+      'Permissions: 1 rule',
+    );
   });
 });

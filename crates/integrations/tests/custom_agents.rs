@@ -215,8 +215,9 @@ fn frontmatter_fields_policies_fallback_description_and_ignored_fields() {
         "---\ndescription: Read-only map\nmodel: provider/model-v1\ntools:\n  write: false\n  edit: false\n  bash: false\n  read: true\nhidden: false\ndisable: false\n---\nDo not change anything.\n",
     );
     // No description: falls back to the first non-empty body line (heading
-    // marker stripped). Unknown keys are ignored. `permission` is ignored with
-    // a notice, and so are unsupported OpenCode fields + a frontmatter name.
+    // marker stripped). Unknown keys are ignored. T85: `permission` is parsed
+    // (project agents keep ask/deny rules only); unsupported OpenCode fields
+    // and a frontmatter name are still ignored with notices.
     fixture.write(
         &fixture.paths.project_agents_dir.join("fallback.md"),
         "---\nname: fallback-display\npermission:\n  edit: deny\n  bash: ask\ntop_p: 0.9\nunknown_key: kept-quiet\n---\n# Fallback title\nFallback prompt.\n",
@@ -269,13 +270,35 @@ fn frontmatter_fields_policies_fallback_description_and_ignored_fields() {
     );
     assert_eq!(fallback.body, "# Fallback title\nFallback prompt.");
     assert_eq!(fallback.mode, CustomAgentMode::All);
+    assert_eq!(
+        fallback.permissions,
+        [
+            opencode_core::permission::PermissionRule {
+                action: opencode_core::permission::PermissionAction::Edit,
+                pattern: "*".to_owned(),
+                effect: opencode_core::permission::PermissionEffect::Deny,
+                scope: opencode_core::permission::PermissionScope::Project,
+            },
+            opencode_core::permission::PermissionRule {
+                action: opencode_core::permission::PermissionAction::Shell,
+                pattern: "*".to_owned(),
+                effect: opencode_core::permission::PermissionEffect::Ask,
+                scope: opencode_core::permission::PermissionScope::Project,
+            },
+        ],
+        "project `permission` map is parsed and bash maps to shell"
+    );
 
     let emptymap = &loaded.custom_agents["emptymap"];
     assert_eq!(emptymap.tools, CustomAgentToolPolicy::Inherit);
 
     let notices = loaded.custom_agent_notices.join("\n");
     assert!(
-        notices.contains("`permission` frontmatter is ignored"),
+        !notices.contains("`permission` frontmatter is ignored"),
+        "T85 parses `permission` instead of ignoring it: {notices}"
+    );
+    assert!(
+        !notices.contains("ignored unknown `permission` action"),
         "{notices}"
     );
     assert!(

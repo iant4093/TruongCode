@@ -20310,10 +20310,121 @@ html[data-resolved-scheme='light'] .topbar-action-sep {
   width: min(520px, calc(100vw - 32px));
 }
 
+/* T85 — per-agent permission map editor */
+.agents-permissions {
+  outline: none;
+}
+
+.agents-narrow-hint {
+  margin: 7px 0 4px;
+  padding: 7px 9px;
+  border: 1px solid #594b34;
+  border-radius: 7px;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.agents-permission-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+  margin-top: 7px;
+}
+
+.agents-permission-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.agents-permission-action-label {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.agents-permission-select {
+  flex: none;
+  width: 118px;
+}
+
+.agents-permission-patterns {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.agents-permission-patterns-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.agents-permission-patterns-title {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.agents-permission-add {
+  min-height: 26px;
+  padding: 3px 8px;
+  gap: 4px;
+  font-size: 11.5px;
+}
+
+.agents-permission-pattern-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agents-permission-pattern-row {
+  display: grid;
+  grid-template-columns: 104px minmax(0, 1fr) 88px 28px;
+  gap: 6px;
+  align-items: center;
+}
+
+.agents-permission-pattern-row .text-input {
+  min-width: 0;
+}
+
+.agents-permission-pattern-effect {
+  text-transform: capitalize;
+}
+
+.agents-permission-remove {
+  width: 28px;
+  min-height: 28px;
+  padding: 0;
+  justify-content: center;
+}
+
 @media (max-width: 720px) {
   .agents-mode-group,
   .agents-field-row {
     grid-template-columns: 1fr;
+  }
+
+  .agents-permission-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .agents-permission-pattern-row {
+    grid-template-columns: 1fr 1fr 28px;
+  }
+
+  .agents-permission-pattern-row .agents-permission-pattern-input {
+    grid-column: 1 / -1;
+    order: -1;
   }
 }
 

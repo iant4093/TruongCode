@@ -26679,6 +26679,7 @@ fn custom_agent_input(name: &str, scope: &str) -> crate::dto::CustomAgentInputDt
             "grep".to_owned(),
             "subagent".to_owned(),
         ],
+        permissions: Vec::new(),
         temperature: Some(0.3),
         steps: Some(6),
         prompt: "COACH_PROMPT_V1\nAlways end replies with COACH_MARKER.".to_owned(),
@@ -27171,6 +27172,7 @@ async fn custom_agent_ipc_save_edit_delete_round_trip_and_overview_wire_shape() 
             "name",
             "overrides_global",
             "path",
+            "permissions",
             "prompt",
             "scope",
             "shadowed",
@@ -27201,6 +27203,7 @@ async fn custom_agent_ipc_save_edit_delete_round_trip_and_overview_wire_shape() 
     assert_eq!(rows[0]["shadowed"], false);
     assert_eq!(rows[0]["overrides_global"], false);
     assert_eq!(rows[0]["extra_fields"], json!([]));
+    assert_eq!(rows[0]["permissions"], json!([]));
     let path = rows[0]["path"].as_str().expect("row path");
     assert!(
         path.ends_with("/.opencode/agents/reviewer2.md"),
@@ -27252,6 +27255,11 @@ async fn custom_agent_ipc_save_edit_delete_round_trip_and_overview_wire_shape() 
                 "tools_mode": "inherit",
                 "tools": [],
                 "prompt": "GLOBAL_REVIEWER2_PROMPT",
+                "permissions": [
+                    {"action": "edit", "pattern": "*", "effect": "deny"},
+                    {"action": "bash", "pattern": "git *", "effect": "allow"},
+                    {"action": "shell", "pattern": "*", "effect": "ask"}
+                ],
                 "scope": "global"
             }
         }),
@@ -27272,6 +27280,21 @@ async fn custom_agent_ipc_save_edit_delete_round_trip_and_overview_wire_shape() 
     assert_eq!(rows[1]["tools_mode"], "inherit");
     assert_eq!(rows[1]["tools_list"], json!([]));
     assert_eq!(rows[1]["prompt"], "GLOBAL_REVIEWER2_PROMPT");
+    // T85: wire rules round-trip; `bash` is normalized to canonical `shell`;
+    // the stored order is canonical action order + ascending specificity.
+    assert_eq!(
+        rows[1]["permissions"],
+        json!([
+            {"action": "edit", "pattern": "*", "effect": "deny"},
+            {"action": "shell", "pattern": "*", "effect": "ask"},
+            {"action": "shell", "pattern": "git *", "effect": "allow"}
+        ])
+    );
+    assert_eq!(
+        rows[0]["permissions"],
+        json!([]),
+        "the shadowed project row keeps its own (empty) map"
+    );
     assert_eq!(
         saved_global["custom_agents"]
             .as_array()
@@ -28015,6 +28038,495 @@ async fn deleting_a_session_kills_its_background_shells() {
         "deleting the session removes its background shells"
     );
     wait_until_test_process_dead(pid).await;
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T85 — custom-agent `permission` maps: real AppRuntime turns
+// ---------------------------------------------------------------------------
+
+fn t85_tool_results(snapshot: &WorkspaceSnapshot) -> Vec<(String, bool)> {
+    snapshot
+        .messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            MessagePart::ToolResult {
+                output, is_error, ..
+            } => Some((output.clone(), *is_error)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn t85_permission_prompt_count(sink: &RecordingSink) -> usize {
+    sink.events()
+        .iter()
+        .filter(|event| matches!(event, AgentEvent::PermissionRequested { .. }))
+        .count()
+}
+
+fn t85_rule(action: &str, pattern: &str, effect: &str) -> crate::dto::AgentPermissionRuleDto {
+    crate::dto::AgentPermissionRuleDto {
+        action: action.to_owned(),
+        pattern: pattern.to_owned(),
+        effect: effect.to_owned(),
+    }
+}
+
+fn t85_write_global_agent(fixture: &WorkspaceFixture, name: &str, markdown: &str) {
+    let dir = fixture.paths.global_agents_dir.clone();
+    std::fs::create_dir_all(&dir).expect("create global agents dir");
+    std::fs::write(dir.join(format!("{name}.md")), markdown).expect("write global custom agent");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_primary_global_permission_map_allows_denies_and_forces_prompts_in_real_turns() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(tool_use_turn(
+            "toolu_t85_read",
+            "read",
+            &json!({"path": "note.txt"}),
+        )),
+        ScriptedTurn::new(text_turn("READ_DONE")),
+        ScriptedTurn::new(write_tool_turn("blocked.txt", "blocked\n")),
+        ScriptedTurn::new(text_turn("WRITE_DONE")),
+        ScriptedTurn::new(bash_tool_turn("git --version")),
+        ScriptedTurn::new(text_turn("GIT_DONE")),
+        ScriptedTurn::new(bash_tool_turn("echo should-ask")),
+        ScriptedTurn::new(text_turn("ASK_DONE")),
+        ScriptedTurn::new(bash_tool_turn("echo should-deny")),
+        ScriptedTurn::new(text_turn("DENY_DONE")),
+        ScriptedTurn::new(bash_tool_turn("echo after-save")),
+        ScriptedTurn::new(text_turn("AFTER_SAVE_DONE")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    fixture.write_workspace_file("note.txt", "NOTE_CONTENT\n");
+    std::fs::create_dir_all(fixture.paths.global_config.parent().expect("config parent"))
+        .expect("config dir");
+    // Base engine: everything allowed silently, so agent overrides are observable.
+    std::fs::write(
+        &fixture.paths.global_config,
+        "[permissions]\nread = \"allow\"\nshell = \"allow\"\nedit = \"allow\"\n",
+    )
+    .expect("seed base permissions");
+    t85_write_global_agent(
+        &fixture,
+        "globalguard",
+        "---\ndescription: Global permission guard\nmode: primary\ntools: read, write, bash\npermission:\n  edit: deny\n  bash:\n    \"git *\": allow\n    \"*\": ask\n---\nGLOBALGUARD_PROMPT\n",
+    );
+    let (runtime, sink) = start_runtime(&fixture).await;
+    runtime.new_session().await.expect("new session");
+    let selected = runtime
+        .set_agent("globalguard")
+        .await
+        .expect("select guard");
+    assert_eq!(selected.agent, "globalguard");
+
+    // 1) read: base allow, no agent rule -> allowed silently.
+    runtime
+        .send_prompt("read the note")
+        .await
+        .expect("send read");
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let results = t85_tool_results(&snapshot);
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].1, "read succeeds: {results:?}");
+    assert!(results[0].0.contains("NOTE_CONTENT"), "{results:?}");
+    assert_eq!(t85_permission_prompt_count(&sink), 0, "read is silent");
+
+    // 2) edit: global agent deny overrides the base allow without a prompt.
+    runtime
+        .send_prompt("write the blocked file")
+        .await
+        .expect("send write");
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let results = t85_tool_results(&snapshot);
+    assert_eq!(results.len(), 2);
+    assert!(results[1].1, "edit is denied: {results:?}");
+    assert!(
+        results[1].0.to_lowercase().contains("permission denied"),
+        "clean denial: {results:?}"
+    );
+    assert!(
+        !fixture.workspace.join("blocked.txt").exists(),
+        "denied write creates no file"
+    );
+    assert_eq!(
+        t85_permission_prompt_count(&sink),
+        0,
+        "agent deny resolves without a prompt"
+    );
+
+    // 3) shell `git *` allow: overrides the base allow, silent and executes.
+    runtime.send_prompt("check git").await.expect("send git");
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let results = t85_tool_results(&snapshot);
+    assert_eq!(results.len(), 3);
+    assert!(!results[2].1, "git is allowed: {results:?}");
+    assert_eq!(t85_permission_prompt_count(&sink), 0);
+
+    // 4) shell `*` ask: prompts even though the base engine allows shell.
+    runtime
+        .send_prompt("echo asks first")
+        .await
+        .expect("send ask");
+    let request = wait_for_pending_permission(&runtime).await;
+    assert_eq!(request.action, PermissionAction::Shell);
+    assert_eq!(request.target, "echo should-ask");
+    let delivered = runtime
+        .reply_permission(&request.id.to_string(), PermissionDecision::Allow)
+        .await
+        .expect("reply allow");
+    assert!(delivered);
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let results = t85_tool_results(&snapshot);
+    assert_eq!(results.len(), 4);
+    assert!(!results[3].1, "allowed echo succeeds: {results:?}");
+    assert!(results[3].0.contains("should-ask"), "{results:?}");
+    assert_eq!(t85_permission_prompt_count(&sink), 1);
+
+    // 5) agent ask -> user Deny: blocked, same prompt count +1.
+    runtime.send_prompt("echo denies").await.expect("send deny");
+    let request = wait_for_pending_permission(&runtime).await;
+    assert_eq!(request.action, PermissionAction::Shell);
+    assert_eq!(request.target, "echo should-deny");
+    let delivered = runtime
+        .reply_permission(&request.id.to_string(), PermissionDecision::Deny)
+        .await
+        .expect("reply deny");
+    assert!(delivered);
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let results = t85_tool_results(&snapshot);
+    assert_eq!(results.len(), 5);
+    assert!(results[4].1, "denied echo is an error: {results:?}");
+    assert!(
+        results[4].0.to_lowercase().contains("denied")
+            || results[4].0.to_lowercase().contains("permission"),
+        "clean denial: {results:?}"
+    );
+    assert_eq!(t85_permission_prompt_count(&sink), 2);
+
+    // 6) Editing the permission map through Settings → Agents refreshes the
+    //    runtime (T82 policy): `*` becomes allow, so the next turn is silent.
+    let saved = runtime
+        .save_custom_agent(crate::dto::CustomAgentInputDto {
+            name: "globalguard".to_owned(),
+            description: "Global permission guard".to_owned(),
+            mode: "primary".to_owned(),
+            model: None,
+            tools_mode: "allow".to_owned(),
+            tools: vec!["read".to_owned(), "write".to_owned(), "bash".to_owned()],
+            permissions: vec![
+                t85_rule("edit", "*", "deny"),
+                t85_rule("shell", "*", "allow"),
+            ],
+            temperature: None,
+            steps: None,
+            prompt: "GLOBALGUARD_PROMPT".to_owned(),
+            hidden: false,
+            scope: "global".to_owned(),
+        })
+        .await
+        .expect("save edited permission map");
+    let row = saved
+        .custom_agent_rows
+        .iter()
+        .find(|row| row.name == "globalguard" && row.scope == "global")
+        .expect("saved row");
+    assert_eq!(
+        row.permissions,
+        vec![
+            t85_rule("edit", "*", "deny"),
+            t85_rule("shell", "*", "allow")
+        ],
+        "overview exposes the edited map"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.paths.global_agents_dir.join("globalguard.md"))
+            .expect("read saved file")
+            .matches("permission:")
+            .count(),
+        1
+    );
+    runtime
+        .send_prompt("echo after save")
+        .await
+        .expect("send after-save");
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let results = t85_tool_results(&snapshot);
+    assert_eq!(results.len(), 6);
+    assert!(
+        !results[5].1,
+        "the refreshed map allows shell silently: {results:?}"
+    );
+    assert!(results[5].0.contains("after-save"), "{results:?}");
+    assert_eq!(
+        t85_permission_prompt_count(&sink),
+        2,
+        "the refreshed `shell: allow` agent map does not prompt"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_primary_project_permission_map_can_only_narrow_in_real_turns() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("blocked.txt", "blocked\n")),
+        ScriptedTurn::new(text_turn("WRITE_DONE")),
+        ScriptedTurn::new(bash_tool_turn("echo project-ask")),
+        ScriptedTurn::new(text_turn("ECHO_DONE")),
+        ScriptedTurn::new(bash_tool_turn("rm -rf target")),
+        ScriptedTurn::new(text_turn("RM_DONE")),
+        ScriptedTurn::new(tool_use_turn(
+            "toolu_t85_read",
+            "read",
+            &json!({"path": "note.txt"}),
+        )),
+        ScriptedTurn::new(text_turn("READ_DONE")),
+        ScriptedTurn::new(bash_tool_turn("echo after-project-save")),
+        ScriptedTurn::new(text_turn("AFTER_SAVE_DONE")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    fixture.write_workspace_file("note.txt", "PROJECT_NOTE\n");
+    std::fs::create_dir_all(fixture.paths.global_config.parent().expect("config parent"))
+        .expect("config dir");
+    // Base: read/shell allow, edit DENY. The project agent tries `edit: allow`
+    // and `echo *: allow`; both must be dropped, so edit stays denied and echo
+    // falls through to the project `*: ask` catch-all (never auto-allowed).
+    std::fs::write(
+        &fixture.paths.global_config,
+        "[permissions]\nread = \"allow\"\nshell = \"allow\"\nedit = \"deny\"\n",
+    )
+    .expect("seed base permissions");
+    write_custom_agent(
+        &fixture,
+        "projectguard",
+        "---\ndescription: Project permission guard\nmode: primary\ntools: read, write, bash\npermission:\n  edit: allow\n  bash:\n    \"echo *\": allow\n    \"rm *\": deny\n    \"*\": ask\n---\nPROJECTGUARD_PROMPT\n",
+    );
+    let (runtime, sink) = start_runtime(&fixture).await;
+    runtime.new_session().await.expect("new session");
+    runtime
+        .set_agent("projectguard")
+        .await
+        .expect("select project guard");
+
+    // 1) project `edit: allow` is dropped -> base deny blocks the write silently.
+    runtime
+        .send_prompt("write blocked")
+        .await
+        .expect("send write");
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let results = t85_tool_results(&snapshot);
+    assert_eq!(results.len(), 1);
+    assert!(
+        results[0].1,
+        "project allow cannot widen base deny: {results:?}"
+    );
+    assert!(results[0].0.to_lowercase().contains("permission denied"));
+    assert!(!fixture.workspace.join("blocked.txt").exists());
+    assert_eq!(t85_permission_prompt_count(&sink), 0);
+
+    // 2) `echo *: allow` is dropped; the `*: ask` catch-all prompts even though
+    //    the base shell rule allows. Allow executes the command.
+    runtime.send_prompt("echo asks").await.expect("send echo");
+    let request = wait_for_pending_permission(&runtime).await;
+    assert_eq!(request.action, PermissionAction::Shell);
+    assert_eq!(request.target, "echo project-ask");
+    assert!(runtime
+        .reply_permission(&request.id.to_string(), PermissionDecision::Allow)
+        .await
+        .expect("reply allow"));
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let results = t85_tool_results(&snapshot);
+    assert_eq!(results.len(), 2);
+    assert!(!results[1].1, "allowed echo succeeds: {results:?}");
+    assert!(results[1].0.contains("project-ask"), "{results:?}");
+    assert_eq!(t85_permission_prompt_count(&sink), 1);
+
+    // 3) project `rm *: deny` narrows the base allow without prompting.
+    runtime.send_prompt("rm target").await.expect("send rm");
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let results = t85_tool_results(&snapshot);
+    assert_eq!(results.len(), 3);
+    assert!(results[2].1, "project deny blocks rm: {results:?}");
+    assert!(results[2].0.to_lowercase().contains("permission denied"));
+    assert_eq!(
+        t85_permission_prompt_count(&sink),
+        1,
+        "deny resolves without a prompt"
+    );
+
+    // 4) no project rule for read -> base allow, silent.
+    runtime.send_prompt("read note").await.expect("send read");
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let results = t85_tool_results(&snapshot);
+    assert_eq!(results.len(), 4);
+    assert!(!results[3].1, "read allowed: {results:?}");
+    assert!(results[3].0.contains("PROJECT_NOTE"), "{results:?}");
+    assert_eq!(t85_permission_prompt_count(&sink), 1);
+
+    // 5) Saving again through Settings with an `allow` entry: the host drops it
+    //    from the payload/file/overview; only `rm *: deny` remains.
+    let saved = runtime
+        .save_custom_agent(crate::dto::CustomAgentInputDto {
+            name: "projectguard".to_owned(),
+            description: "Project permission guard".to_owned(),
+            mode: "primary".to_owned(),
+            model: None,
+            tools_mode: "allow".to_owned(),
+            tools: vec!["read".to_owned(), "write".to_owned(), "bash".to_owned()],
+            permissions: vec![
+                t85_rule("edit", "*", "allow"),
+                t85_rule("shell", "*", "allow"),
+                t85_rule("shell", "rm *", "deny"),
+            ],
+            temperature: None,
+            steps: None,
+            prompt: "PROJECTGUARD_PROMPT".to_owned(),
+            hidden: false,
+            scope: "project".to_owned(),
+        })
+        .await
+        .expect("save project permission map");
+    let row = saved
+        .custom_agent_rows
+        .iter()
+        .find(|row| row.name == "projectguard")
+        .expect("project row");
+    assert_eq!(
+        row.permissions,
+        vec![t85_rule("shell", "rm *", "deny")],
+        "project allow entries are dropped before the row is returned"
+    );
+    let text = std::fs::read_to_string(fixture.workspace.join(".opencode/agents/projectguard.md"))
+        .expect("read saved project agent");
+    assert!(
+        !text.contains("allow"),
+        "no allow written for a project agent:\n{text}"
+    );
+    runtime
+        .send_prompt("echo after project save")
+        .await
+        .expect("send after-save");
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let results = t85_tool_results(&snapshot);
+    assert_eq!(results.len(), 5);
+    assert!(
+        !results[4].1,
+        "echo has no project rule and falls back to the base allow: {results:?}"
+    );
+    assert!(results[4].0.contains("after-project-save"), "{results:?}");
+    assert_eq!(t85_permission_prompt_count(&sink), 1);
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_subagent_applies_its_own_permission_map_not_the_parents() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(named_subagent_tool_turn("helper", "write child.txt")),
+        ScriptedTurn::new(write_tool_turn("child.txt", "child-ok\n")),
+        ScriptedTurn::new(text_turn("CHILD_DONE")),
+        ScriptedTurn::new(text_turn("PARENT_DONE")),
+        ScriptedTurn::new(write_tool_turn("parent-blocked.txt", "no\n")),
+        ScriptedTurn::new(text_turn("PARENT_BLOCKED_DONE")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    std::fs::create_dir_all(fixture.paths.global_config.parent().expect("config parent"))
+        .expect("config dir");
+    std::fs::write(
+        &fixture.paths.global_config,
+        "[permissions]\nread = \"allow\"\nedit = \"allow\"\nshell = \"allow\"\nsubagent = \"allow\"\n",
+    )
+    .expect("seed base permissions");
+    // Parent primary denies edit. The custom subagent's own map allows edit:
+    // the child's tool calls must apply the CHILD's map, not the parent's.
+    t85_write_global_agent(
+        &fixture,
+        "lead",
+        "---\ndescription: Lead agent\nmode: primary\ntools: read, write, subagent\npermission:\n  edit: deny\n---\nLEAD_PROMPT\n",
+    );
+    t85_write_global_agent(
+        &fixture,
+        "helper",
+        "---\ndescription: Helper subagent\nmode: subagent\ntools: read, write\npermission:\n  edit: allow\n---\nHELPER_PROMPT\n",
+    );
+    let (runtime, sink) = start_runtime(&fixture).await;
+    runtime.new_session().await.expect("new session");
+    runtime.set_agent("lead").await.expect("select lead agent");
+
+    runtime
+        .send_prompt("delegate the child write")
+        .await
+        .expect("send delegate");
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(
+        fixture.read_workspace_file("child.txt"),
+        "child-ok\n",
+        "the custom child's `edit: allow` overrides the parent's `edit: deny`"
+    );
+    assert!(
+        !fixture.workspace.join("parent-blocked.txt").exists(),
+        "the parent's own map still denies its edit"
+    );
+    let results = t85_tool_results(&snapshot);
+    assert_eq!(results.len(), 1, "only the parent subagent result so far");
+    assert!(
+        !results[0].1 && results[0].0.contains("CHILD_DONE"),
+        "the child's summary is returned: {results:?}"
+    );
+
+    // Second prompt: the parent itself tries to write -> its own map denies edit.
+    runtime
+        .send_prompt("write directly as the parent")
+        .await
+        .expect("send parent write");
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(
+        !fixture.workspace.join("parent-blocked.txt").exists(),
+        "the parent write is denied by the parent's map"
+    );
+    let results = t85_tool_results(&snapshot);
+    assert_eq!(
+        results.len(),
+        2,
+        "parent subagent result + parent write result"
+    );
+    assert!(results[1].1, "the parent write is denied: {results:?}");
+    assert!(results[1].0.to_lowercase().contains("permission denied"));
+    assert_eq!(
+        t85_permission_prompt_count(&sink),
+        0,
+        "no prompts: base subagent allow, child edit allow, parent edit deny"
+    );
+
+    // The child really ran with the helper definition (its own prompt/model),
+    // and a child session was created under the parent session.
+    let requests = non_title_requests(&provider);
+    assert!(
+        requests.iter().any(|body| body.contains("HELPER_PROMPT")),
+        "the custom child ran with its own prompt"
+    );
+    assert!(
+        requests.iter().any(|body| body.contains("LEAD_PROMPT")),
+        "the parent ran with the lead prompt"
+    );
+    assert!(sink.events().iter().any(|event| matches!(
+        event,
+        AgentEvent::SessionCreated {
+            parent_id: Some(_),
+            ..
+        }
+    )));
+
     runtime.shutdown().await;
     provider.shutdown().await;
 }

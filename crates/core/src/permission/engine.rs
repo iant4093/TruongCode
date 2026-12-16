@@ -109,6 +109,9 @@ use crate::permission::{
     PermissionRequester, PermissionRule, PermissionScope,
 };
 
+pub mod agent;
+pub use agent::{AgentPermissionPolicy, AgentPermissionRequester};
+
 /// How the engine settles `Ask` outcomes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PermissionMode {
@@ -410,6 +413,28 @@ impl PermissionEngine {
         Ok(())
     }
 
+    /// Resolve a request that has already been classified as
+    /// [`PermissionEffect::Ask`], using the engine's prompt mode and FIFO
+    /// queue.
+    ///
+    /// This is the prompt half of [`PermissionRequester::request`] without the
+    /// rule evaluation. It lets an agent-aware requester (T85) force a user
+    /// prompt when an agent's `permission` map says `ask` even though the base
+    /// rules would allow the call. `AutoApprove` and `NonInteractive` behave
+    /// exactly as for a base-rules `Ask` (allow without prompting / deny
+    /// without prompting), and `AllowAlways` installs its project allow rule
+    /// and calls the approval hook as usual.
+    pub async fn prompt(
+        &self,
+        request: PermissionRequest,
+    ) -> Result<PermissionDecision, PermissionError> {
+        match self.mode {
+            PermissionMode::Interactive => self.enqueue_and_wait(request).await,
+            PermissionMode::AutoApprove => Ok(PermissionDecision::Allow),
+            PermissionMode::NonInteractive => Ok(PermissionDecision::Deny),
+        }
+    }
+
     /// Answer the currently presented prompt.
     ///
     /// Returns `true` when `request_id` names the presented request and
@@ -569,11 +594,7 @@ impl PermissionRequester for PermissionEngine {
         match self.evaluate(request.action, &request.target) {
             PermissionEffect::Allow => Ok(PermissionDecision::Allow),
             PermissionEffect::Deny => Ok(PermissionDecision::Deny),
-            PermissionEffect::Ask => match self.mode {
-                PermissionMode::Interactive => self.enqueue_and_wait(request).await,
-                PermissionMode::AutoApprove => Ok(PermissionDecision::Allow),
-                PermissionMode::NonInteractive => Ok(PermissionDecision::Deny),
-            },
+            PermissionEffect::Ask => self.prompt(request).await,
         }
     }
 }
@@ -584,6 +605,26 @@ fn compile_pattern(pattern: &str) -> Result<GlobMatcher, PermissionError> {
         .map_err(|error| {
             PermissionError::Other(format!("invalid permission pattern `{pattern}`: {error}"))
         })
+}
+
+/// Validate one permission glob pattern (`[permissions]` config or a custom
+/// agent `permission` pattern map), returning the same readable
+/// [`PermissionError::Other`] the engine would produce when constructing rules.
+pub fn validate_permission_glob(pattern: &str) -> Result<(), PermissionError> {
+    compile_pattern(pattern).map(|_| ())
+}
+
+/// Literal (non-wildcard, non-separator) character count of a permission glob.
+///
+/// Pattern maps for one action are ordered by ascending specificity so a
+/// catch-all (`*`, `**`) never shadows a more specific glob under the
+/// last-match-wins evaluation used by both `[permissions]` and custom-agent
+/// `permission` maps.
+pub fn pattern_specificity(pattern: &str) -> usize {
+    pattern
+        .chars()
+        .filter(|character| !matches!(character, '*' | '?' | '[' | ']' | '{' | '}' | '/'))
+        .count()
 }
 
 /// Normalize a permission target for matching: `\` becomes `/` on every OS.

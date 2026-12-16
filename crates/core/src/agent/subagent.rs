@@ -47,10 +47,16 @@
 //!      `subagent`), the definition's temperature when set, and
 //!      [`AgentMode::Explore`] when every resulting child tool is read-only or
 //!      [`AgentMode::Build`] otherwise; the session title is the first-prompt
-//!      label;
+//!      label. T85: a custom agent's own `permission` map is applied through
+//!      [`CustomSubagentConfig::with_permission_requester`] — when wired, the
+//!      child uses **its own** agent-aware requester (not the parent's), so a
+//!      parent's permissions never leak into a custom child and vice versa;
+//!      without one it keeps the parent's requester (pre-T85 behavior);
 //!    * all derive a child [`CancellationToken`] from `ctx.cancel.child_token()`
-//!      (parent cancellation propagates) and share the event bus, permission
-//!      requester, snapshots, file tracker, store and workspace;
+//!      (parent cancellation propagates) and share the event bus, snapshots,
+//!      file tracker, store and workspace. Explore/General keep the parent's
+//!      permission requester; a custom child gets the per-agent requester
+//!      above when configured;
 //! 6. returns **only** the child's final assistant text as
 //!    [`ToolOutput::content`] — never the child transcript. A child
 //!    [`TurnStopReason::Cancelled`] becomes [`ToolError::Cancelled`]; any other
@@ -219,6 +225,15 @@ pub struct CustomSubagentConfig {
     /// Optional sampling temperature for the child; `None` inherits the
     /// parent runner's configured temperature.
     pub temperature: Option<f32>,
+    /// Optional per-agent permission requester for this child (T85).
+    ///
+    /// The runtime builds it from the custom agent definition's `permission`
+    /// map on top of the base permission engine (and the shared denial
+    /// tracker). When `Some`, the child uses it instead of the parent runner's
+    /// requester, so the child's own map — not the parent agent's — governs
+    /// its tool calls. `None` keeps the parent's requester (existing behavior
+    /// for callers that do not wire per-agent permissions).
+    pub permission_requester: Option<Arc<dyn PermissionRequester>>,
 }
 
 impl CustomSubagentConfig {
@@ -240,6 +255,7 @@ impl CustomSubagentConfig {
             tools: CustomSubagentTools::All,
             max_steps_per_turn: None,
             temperature: None,
+            permission_requester: None,
         }
     }
 
@@ -260,6 +276,12 @@ impl CustomSubagentConfig {
         self.temperature = Some(temperature);
         self
     }
+
+    /// Use `requester` for the child's tool-call permissions (T85).
+    pub fn with_permission_requester(mut self, requester: Arc<dyn PermissionRequester>) -> Self {
+        self.permission_requester = Some(requester);
+        self
+    }
 }
 
 impl fmt::Debug for CustomSubagentConfig {
@@ -274,6 +296,7 @@ impl fmt::Debug for CustomSubagentConfig {
             .field("tools", &self.tools)
             .field("max_steps_per_turn", &self.max_steps_per_turn)
             .field("temperature", &self.temperature)
+            .field("permission_requester", &self.permission_requester.is_some())
             .finish()
     }
 }
@@ -328,6 +351,9 @@ pub(crate) struct CustomRuntime {
     /// True only when every resulting child tool reports `is_read_only()`.
     /// Read-only custom agents may run from a Plan parent and use Explore mode.
     pub(crate) read_only: bool,
+    /// Per-agent permission requester for this child (T85); `None` inherits the
+    /// parent runner's requester.
+    pub(crate) permission_requester: Option<Arc<dyn PermissionRequester>>,
 }
 
 /// Everything the built-in `subagent` tool needs to spawn Explore/General/custom
@@ -463,6 +489,17 @@ impl SubagentTool {
                 }
             };
         let agent_name = agent.name();
+        // T85: a custom child applies its own agent permission map (not the
+        // parent's) when the runtime wired a per-agent requester for it.
+        // Explore/General keep the parent's requester (current behavior).
+        let agent_permission_requester = match agent {
+            AgentTarget::Custom(name) => runtime
+                .custom
+                .iter()
+                .find(|entry| entry.name == *name)
+                .and_then(|custom| custom.permission_requester.clone()),
+            AgentTarget::Explore | AgentTarget::General => None,
+        };
         let workspace_path = crate::normalize_path(&ctx.workspace_root);
         let spec = SessionSpec::new(workspace_path.clone(), model.id.clone())
             .with_parent_id(ctx.session_id)
@@ -504,7 +541,8 @@ impl SubagentTool {
             file_tracker: Arc::clone(&runtime.file_tracker),
             snapshots: Arc::clone(&runtime.snapshots),
             lsp_client: runtime.lsp_client.clone(),
-            permission_requester: Arc::clone(&runtime.permission_requester),
+            permission_requester: agent_permission_requester
+                .unwrap_or_else(|| Arc::clone(&runtime.permission_requester)),
             store: Arc::clone(&runtime.store),
             temperature,
             reasoning_effort: runtime.reasoning_effort,

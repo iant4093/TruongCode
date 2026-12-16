@@ -8,6 +8,9 @@
 use std::fs;
 use std::path::Path;
 
+use opencode_core::permission::{
+    PermissionAction, PermissionEffect, PermissionRule, PermissionScope,
+};
 use opencode_integrations::config::{
     delete_custom_agent, load_custom_agent_manager, load_custom_agents, save_custom_agent,
     validate_agent_description, validate_agent_name, validate_agent_name_format,
@@ -57,6 +60,7 @@ fn input(name: &str, scope: ConfigScope) -> CustomAgentInput {
         mode: CustomAgentMode::All,
         model: None,
         tools: CustomAgentToolPolicy::Inherit,
+        permissions: Vec::new(),
         temperature: None,
         steps: None,
         prompt: "You are a careful reviewer. Report findings with file paths.".to_owned(),
@@ -164,7 +168,26 @@ fn manager_lists_project_global_rows_with_shadowing_alias_hidden_and_extra_field
     assert_eq!(reviewer.definition.temperature, Some(0.2));
     assert_eq!(reviewer.definition.max_steps_per_turn, Some(7));
     assert_eq!(reviewer.definition.body, "Project reviewer prompt.");
-    assert_eq!(reviewer.extra_fields, ["color", "permission"]);
+    // T85: `permission` is managed now, so only truly unknown keys are extra.
+    assert_eq!(reviewer.extra_fields, ["color"]);
+    assert_eq!(
+        reviewer.definition.permissions,
+        [
+            PermissionRule {
+                action: PermissionAction::Edit,
+                pattern: "*".to_owned(),
+                effect: PermissionEffect::Ask,
+                scope: PermissionScope::Project,
+            },
+            PermissionRule {
+                action: PermissionAction::Shell,
+                pattern: "*".to_owned(),
+                effect: PermissionEffect::Deny,
+                scope: PermissionScope::Project,
+            },
+        ],
+        "bash is normalized to canonical shell; project rules keep their order"
+    );
     assert!(reviewer.definition.path.ends_with("agents/reviewer.md"));
     assert!(reviewer.overrides_global);
     assert!(!reviewer.shadowed);
@@ -199,12 +222,12 @@ fn manager_lists_project_global_rows_with_shadowing_alias_hidden_and_extra_field
         "{:?}",
         loaded.notices
     );
-    // `permission` keeps its loader notice.
+    // `permission` is supported since T85: no "ignored" notice.
     assert!(
-        loaded
+        !loaded
             .notices
             .iter()
-            .any(|notice| notice.contains("`permission` frontmatter is ignored")),
+            .any(|notice| notice.contains("permission") && notice.contains("ignored")),
         "{:?}",
         loaded.notices
     );
@@ -443,6 +466,22 @@ fn save_preserves_unknown_frontmatter_maps_comments_and_rewrites_managed_keys() 
     edit.tools = CustomAgentToolPolicy::Allow(vec!["read".to_owned(), "grep".to_owned()]);
     edit.temperature = Some(0.7);
     edit.steps = Some(4);
+    // T85: the editor sends back the parsed permission rules (prefilled from
+    // the row); `edit: ask` and `bash: deny` round-trip in canonical form.
+    edit.permissions = vec![
+        PermissionRule {
+            action: PermissionAction::Edit,
+            pattern: "*".to_owned(),
+            effect: PermissionEffect::Ask,
+            scope: PermissionScope::Project,
+        },
+        PermissionRule {
+            action: PermissionAction::Shell,
+            pattern: "*".to_owned(),
+            effect: PermissionEffect::Deny,
+            scope: PermissionScope::Project,
+        },
+    ];
     edit.prompt = "New prompt body.".to_owned();
     edit.hidden = false;
     save_custom_agent(&fixture.paths, &edit).expect("edit preserving fields");
@@ -450,8 +489,10 @@ fn save_preserves_unknown_frontmatter_maps_comments_and_rewrites_managed_keys() 
     let text = fs::read_to_string(fixture.project("keeper")).expect("read edited");
     // Unknown lines, comments, maps and ignored fields survive verbatim.
     assert!(text.contains("# keep this comment\n"), "{text}");
+    // T85: `permission` is a managed key now; `bash` renders as canonical
+    // `shell`, still semantically identical.
     assert!(
-        text.contains("permission:\n  edit: ask\n  bash: deny\n"),
+        text.contains("permission:\n  edit: ask\n  shell: deny\n"),
         "{text}"
     );
     assert!(text.contains("color: \"#ff0000\"\n"), "{text}");
@@ -471,7 +512,7 @@ fn save_preserves_unknown_frontmatter_maps_comments_and_rewrites_managed_keys() 
     assert!(text.contains("steps: 4\n"), "{text}");
     assert!(text.contains("temperature: 0.7\n"), "{text}");
     assert!(text.ends_with("New prompt body.\n"), "{text}");
-    // The rewritten file loads with the preserved `permission` notice.
+    // The rewritten file loads with the managed permission rules intact.
     let runtime = load_custom_agents(&fixture.paths).expect("runtime loader");
     let keeper = &runtime.agents["keeper"];
     assert_eq!(keeper.description, "New \"quoted\" description");
@@ -483,16 +524,34 @@ fn save_preserves_unknown_frontmatter_maps_comments_and_rewrites_managed_keys() 
     );
     assert_eq!(keeper.max_steps_per_turn, Some(4));
     assert_eq!(keeper.temperature, Some(0.7));
-    assert!(runtime
-        .notices
-        .iter()
-        .any(|notice| notice.contains("`permission` frontmatter is ignored")));
+    assert_eq!(
+        keeper.permissions,
+        [
+            PermissionRule {
+                action: PermissionAction::Edit,
+                pattern: "*".to_owned(),
+                effect: PermissionEffect::Ask,
+                scope: PermissionScope::Project,
+            },
+            PermissionRule {
+                action: PermissionAction::Shell,
+                pattern: "*".to_owned(),
+                effect: PermissionEffect::Deny,
+                scope: PermissionScope::Project,
+            },
+        ]
+    );
+    assert!(
+        !runtime
+            .notices
+            .iter()
+            .any(|notice| notice.contains("permission") && notice.contains("ignored")),
+        "{:?}",
+        runtime.notices
+    );
     // The manager still reports the preserved keys as extra fields.
     let manager = load_custom_agent_manager(&fixture.paths).expect("manager load");
-    assert_eq!(
-        manager.entries[0].extra_fields,
-        ["permission", "color", "name"]
-    );
+    assert_eq!(manager.entries[0].extra_fields, ["color", "name"]);
 }
 
 #[test]
