@@ -6097,16 +6097,18 @@ export function App() {
    * `Up to 3 quotes.`; a re-quoted passage toasts `Already quoted.`. The live
    * selection is always cleared after the attempt — the card is the capture,
    * and leaving the selection would keep the floating Quote button visible.
-   * Quotes captured from the Terminal menu or Review diff always focus the
-   * composer (even with an existing draft) so focus never strands on the
-   * menu/diff after the capture; transcript quotes keep the T46 rule (only
-   * focus when the prompt is empty). Returns whether a card was added.
+   * Quotes captured from the Terminal menu, Review diff or Browser page
+   * always focus the composer (even with an existing draft) so focus never
+   * strands on the menu/diff/page after the capture; transcript quotes keep
+   * the T46 rule (only focus when the prompt is empty). Returns whether a
+   * card was added.
    * Quotes are in-memory only and never written to localStorage.
    */
   const handleAddQuote = useCallback((draft: QuoteDraft) => {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return false;
-    const fromSurface = draft.role === 'terminal' || draft.role === 'review';
+    const fromSurface =
+      draft.role === 'terminal' || draft.role === 'review' || draft.role === 'browser';
     quoteSeqRef.current += 1;
     const result = addMessageQuote(cur.quotes, draft, { id: `quote-${quoteSeqRef.current}` });
     if (!result.added) {
@@ -8425,6 +8427,7 @@ export function App() {
         open={state.browserOpen}
         active={browserActive}
         shortcut={shortcuts.browser}
+        onQuote={handleAddQuote}
         onClose={() => closeBrowser(true)}
       />
     </div>

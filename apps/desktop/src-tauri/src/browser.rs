@@ -100,6 +100,69 @@ pub const TOO_MANY_TABS_ERROR: &str =
 pub const UNKNOWN_TAB_ERROR: &str =
     "Unknown browser tab. Use browser_tabs_list (or the tab strip) to see the open tabs.";
 
+/// T53: page zoom bounds and discrete steps. Zoom is applied to the active
+/// tab's native webview through Tauri's `Webview::set_zoom` (WKWebView
+/// `pageZoom` on macOS), so it scales the real rendered page, not just CSS.
+pub const BROWSER_MIN_ZOOM: f64 = 0.5;
+pub const BROWSER_MAX_ZOOM: f64 = 2.0;
+pub const BROWSER_ZOOM_STEPS: [f64; 11] =
+    [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+
+/// Maximum characters accepted for an in-page find query.
+pub const MAX_FIND_QUERY_CHARS: usize = 200;
+/// Maximum occurrences tracked/highlighted by one find pass (counts are capped
+/// at this many matches).
+pub const MAX_FIND_MATCHES: usize = 500;
+/// Maximum characters a page selection may contribute to a quote (including
+/// the trailing ellipsis when truncated).
+pub const MAX_SELECTION_CHARS: usize = 1200;
+
+fn default_zoom() -> f64 {
+    1.0
+}
+
+/// Next zoom stop from `current`: `direction > 0` zooms in, `< 0` zooms out,
+/// `0` resets to 100%. Always returns one of [`BROWSER_ZOOM_STEPS`] clamped to
+/// [`BROWSER_MIN_ZOOM`]..=[`BROWSER_MAX_ZOOM`]; non-finite input resets to 1.0.
+pub fn next_browser_zoom(current: f64, direction: i32) -> f64 {
+    let current = if current.is_finite() {
+        current.clamp(BROWSER_MIN_ZOOM, BROWSER_MAX_ZOOM)
+    } else {
+        1.0
+    };
+    if direction > 0 {
+        BROWSER_ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|step| *step > current + 1e-6)
+            .unwrap_or(BROWSER_MAX_ZOOM)
+    } else if direction < 0 {
+        BROWSER_ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|step| *step < current - 1e-6)
+            .unwrap_or(BROWSER_MIN_ZOOM)
+    } else {
+        1.0
+    }
+}
+
+/// Cap a page-selection string at [`MAX_SELECTION_CHARS`] characters, adding
+/// `…` when truncated (and trimming the trailing whitespace left by the cut).
+fn cap_selection_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= MAX_SELECTION_CHARS {
+        return trimmed.to_owned();
+    }
+    let mut out: String = chars[..MAX_SELECTION_CHARS.saturating_sub(1)]
+        .iter()
+        .collect();
+    out.push('…');
+    out.trim_end().to_owned()
+}
+
 /// Webview label for the `seq`-th created browser webview (`browser-1`, …).
 /// Sequence numbers are monotonic for the manager's lifetime, so a closed
 /// webview's label is never reused.
@@ -311,7 +374,7 @@ pub fn clamp_bounds(bounds: BrowserBounds) -> BrowserBounds {
 
 /// One open browser tab as exposed to the frontend tab strip and
 /// `browser_tabs_list`. Titles/URLs are page-derived, untrusted data.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct BrowserTabInfo {
     /// Stable id `tab_<uuid>`; accepted by `browser_tabs_focus` /
@@ -327,6 +390,9 @@ pub struct BrowserTabInfo {
     pub page_open: bool,
     /// True for the single active tab.
     pub active: bool,
+    /// T53: this tab's page zoom scale (1.0 = 100%, 0.5..=2.0).
+    #[serde(default = "default_zoom")]
+    pub zoom: f64,
 }
 
 /// Everything the Browser panel chrome + tab strip need to render; serialized
@@ -336,7 +402,7 @@ pub struct BrowserTabInfo {
 /// fields are the projection of the **active tab** (kept so T38 callers and the
 /// toolbar logic keep working); `tabs` + `active_tab_id` describe the full tab
 /// inventory.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrowserState {
     /// True once the active tab has a native child webview (a page was opened).
@@ -352,14 +418,58 @@ pub struct BrowserState {
     /// Active tab's last blocked navigation / pop-up / download / load error,
     /// clearable by the next accepted navigation. `None` when healthy.
     pub error: Option<String>,
+    /// T53: active tab's page zoom scale (1.0 = 100%, 0.5..=2.0).
+    #[serde(default = "default_zoom")]
+    pub zoom: f64,
     /// All open tabs in creation order (0..=MAX_BROWSER_TABS).
     pub tabs: Vec<BrowserTabInfo>,
     /// Active tab id; `None` only when no tab exists (fresh manager).
     pub active_tab_id: Option<String>,
 }
 
+impl Default for BrowserState {
+    fn default() -> Self {
+        Self {
+            page_open: false,
+            url: String::new(),
+            title: String::new(),
+            loading: false,
+            can_go_back: false,
+            can_go_forward: false,
+            error: None,
+            zoom: default_zoom(),
+            tabs: Vec::new(),
+            active_tab_id: None,
+        }
+    }
+}
+
+/// T53: result of an in-page find pass over the active tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct BrowserFindResult {
+    /// Total occurrences of the query in the page's visible text nodes (capped
+    /// at [`MAX_FIND_MATCHES`]).
+    pub count: usize,
+    /// 1-based index of the currently highlighted match; 0 when `count == 0`.
+    pub index: usize,
+    /// Page URL/title at the time of the search (for stale-result detection).
+    pub url: String,
+    pub title: String,
+}
+
+/// T53: selected page text read from the active tab (`window.getSelection`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct BrowserSelection {
+    /// Selected text, trimmed and capped at [`MAX_SELECTION_CHARS`].
+    pub text: String,
+    pub url: String,
+    pub title: String,
+}
+
 /// Per-tab state; the top-level [`BrowserState`] projects the active one.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 struct TabState {
     page_open: bool,
     url: String,
@@ -368,6 +478,24 @@ struct TabState {
     can_go_back: bool,
     can_go_forward: bool,
     error: Option<String>,
+    /// T53: page zoom for this tab (1.0 = 100%). Applied natively on navigation
+    /// creation; kept per tab across tab switches and navigations.
+    zoom: f64,
+}
+
+impl Default for TabState {
+    fn default() -> Self {
+        Self {
+            page_open: false,
+            url: String::new(),
+            title: String::new(),
+            loading: false,
+            can_go_back: false,
+            can_go_forward: false,
+            error: None,
+            zoom: default_zoom(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -531,6 +659,7 @@ impl BrowserInner {
             can_go_back: active.map(|tab| tab.state.can_go_back).unwrap_or(false),
             can_go_forward: active.map(|tab| tab.state.can_go_forward).unwrap_or(false),
             error: active.and_then(|tab| tab.state.error.clone()),
+            zoom: active.map(|tab| tab.state.zoom).unwrap_or(1.0),
             tabs: self
                 .tabs
                 .iter()
@@ -542,6 +671,7 @@ impl BrowserInner {
                     loading: tab.state.loading,
                     page_open: tab.state.page_open,
                     active: index == self.active,
+                    zoom: tab.state.zoom,
                 })
                 .collect(),
             active_tab_id: active.map(|tab| tab.id.clone()),
@@ -859,6 +989,7 @@ impl BrowserManager {
                 state.can_go_back = tab.state.can_go_back;
                 state.can_go_forward = tab.state.can_go_forward;
                 state.error = tab.state.error.clone();
+                state.zoom = tab.state.zoom;
             }
         }
         state
@@ -1049,17 +1180,205 @@ impl BrowserManager {
 
     /// Make `tab_id` the active tab: hide the previous tab's webview, show the
     /// new active tab's page if it has one, and return the new state.
+    ///
+    /// T53: switching tabs clears the in-page find highlight/selection on the
+    /// tab being left (find state is per-page; the frontend also resets its bar).
     pub fn focus_tab(&self, tab_id: &str) -> Result<BrowserState, String> {
-        {
+        let previous_webview = {
             let mut inner = lock_inner(&self.inner);
             let Some(index) = inner.tab_index(tab_id) else {
                 return Err(UNKNOWN_TAB_ERROR.to_owned());
             };
+            let changed = inner.active != index;
+            let previous = if changed {
+                inner.active_tab().and_then(|tab| tab.webview.clone())
+            } else {
+                None
+            };
             inner.active = index;
+            previous
+        };
+        if let Some(webview) = previous_webview {
+            let _ = webview.eval(CLEAR_BROWSER_FIND_SCRIPT);
         }
         self.sync_webviews();
         self.publish();
         Ok(self.state())
+    }
+
+    /// T53: zoom the active tab's page using the native webview zoom. `action`
+    /// is `in`, `out` or `reset`; steps are browser-style stops in
+    /// [`BROWSER_ZOOM_STEPS`]. Returns the new state (tab `zoom` included).
+    pub fn zoom(&self, action: &str) -> Result<BrowserState, String> {
+        let action = action.trim();
+        let direction = match action {
+            "in" => 1,
+            "out" => -1,
+            "reset" => 0,
+            other => {
+                return Err(format!(
+                    "Unknown zoom action `{other}`. Use in, out or reset."
+                ))
+            }
+        };
+        let (webview, tab_id, new_zoom) = {
+            let inner = lock_inner(&self.inner);
+            let index = resolve_page_index(&inner, None)?;
+            let tab = &inner.tabs[index];
+            let new_zoom = next_browser_zoom(tab.state.zoom, direction);
+            let Some(webview) = tab.webview.clone() else {
+                return Err(NO_PAGE_ERROR.to_owned());
+            };
+            (webview, tab.id.clone(), new_zoom)
+        };
+        if let Err(error) = webview.set_zoom(new_zoom) {
+            let detail = format!("Could not zoom the page: {error}");
+            let mut inner = lock_inner(&self.inner);
+            if let Some(index) = inner.tab_index(&tab_id) {
+                inner.tabs[index].set_error(detail.clone());
+            }
+            drop(inner);
+            self.publish();
+            return Err(detail);
+        }
+        {
+            let mut inner = lock_inner(&self.inner);
+            if let Some(index) = inner.tab_index(&tab_id) {
+                inner.tabs[index].state.zoom = new_zoom;
+            }
+        }
+        self.publish();
+        Ok(self.state())
+    }
+
+    /// T53: run an in-page find pass over the active tab's visible text.
+    ///
+    /// `step` is `new` (default: start at the first match of `query`),
+    /// `next` (next occurrence, wrapping) or `prev` (previous, wrapping). The
+    /// match is highlighted with a native DOM `Range` selection and scrolled
+    /// into view. No DOM nodes are modified or wrapped, so closing/clearing the
+    /// find cannot leave markup behind. Only text nodes are searched (no
+    /// shadow DOM, iframes or input/textarea values) and the count is capped at
+    /// [`MAX_FIND_MATCHES`].
+    pub async fn find_in_page(
+        &self,
+        query: &str,
+        step: Option<&str>,
+    ) -> Result<BrowserFindResult, String> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err("Enter text to find.".to_owned());
+        }
+        if query.chars().count() > MAX_FIND_QUERY_CHARS {
+            return Err(format!(
+                "Search text is too long (max {MAX_FIND_QUERY_CHARS} characters)."
+            ));
+        }
+        let step = match step.map(str::trim).filter(|value| !value.is_empty()) {
+            None => "new",
+            Some(value) if matches!(value, "new" | "next" | "prev") => value,
+            Some(other) => {
+                return Err(format!(
+                    "Unknown find step `{other}`. Use new, next or prev."
+                ))
+            }
+        };
+        {
+            let inner = lock_inner(&self.inner);
+            resolve_page_index(&inner, None)?;
+        }
+        let query_json = serde_json::to_string(query).map_err(|error| error.to_string())?;
+        let step_json = serde_json::to_string(step).map_err(|error| error.to_string())?;
+        let script = FIND_IN_PAGE_SCRIPT
+            .replace("__QUERY__", &query_json)
+            .replace("__STEP__", &step_json);
+        let value = self
+            .eval_json_in(None, &script)
+            .await
+            .map_err(|error| error.to_string())?;
+        let number = |key: &str| -> usize {
+            value
+                .get(key)
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(0)
+        };
+        let text = |key: &str| -> String {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        Ok(BrowserFindResult {
+            count: number("count"),
+            index: number("index"),
+            url: text("url"),
+            title: text("title"),
+        })
+    }
+
+    /// T53: clear the in-page find highlight/selection on the active tab (and
+    /// forget its find cursor). A no-op when no page is loaded.
+    pub async fn clear_find(&self) -> Result<(), String> {
+        let webview = {
+            let inner = lock_inner(&self.inner);
+            match inner.active_tab() {
+                Some(tab) if tab.state.page_open => tab.webview.clone(),
+                _ => None,
+            }
+        };
+        if let Some(webview) = webview {
+            let _ = webview.eval(CLEAR_BROWSER_FIND_SCRIPT);
+        }
+        Ok(())
+    }
+
+    /// T53: read the active page's current text selection (`window.getSelection`)
+    /// for the "Quote selection" action. Text is trimmed and capped at
+    /// [`MAX_SELECTION_CHARS`]; an empty selection returns an empty `text`.
+    pub async fn read_selection(&self) -> Result<BrowserSelection, String> {
+        {
+            let inner = lock_inner(&self.inner);
+            resolve_page_index(&inner, None)?;
+        }
+        let value = self
+            .eval_json_in(None, READ_SELECTION_SCRIPT)
+            .await
+            .map_err(|error| error.to_string())?;
+        let text = value
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        Ok(BrowserSelection {
+            text: cap_selection_text(text),
+            url: value
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            title: value
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        })
+    }
+
+    /// T53: clear the active page's text selection after a quote capture (or
+    /// when the user dismisses it). A no-op when no page is loaded.
+    pub async fn clear_selection(&self) -> Result<(), String> {
+        let webview = {
+            let inner = lock_inner(&self.inner);
+            match inner.active_tab() {
+                Some(tab) if tab.state.page_open => tab.webview.clone(),
+                _ => None,
+            }
+        };
+        if let Some(webview) = webview {
+            let _ = webview.eval(CLEAR_SELECTION_SCRIPT);
+        }
+        Ok(())
     }
 
     /// Close `tab_id`, destroying its webview. The active tab becomes its right
@@ -1200,6 +1519,10 @@ impl BrowserManager {
                 "navigate existing [{tab_id}] {}",
                 short_url(url.as_str(), 140)
             ));
+            // T53: a navigation ends any in-page find; clear its highlight in
+            // the outgoing document (same-document/hash navigations keep it
+            // otherwise). A new document has no find state at all.
+            let _ = webview.eval(CLEAR_BROWSER_FIND_SCRIPT);
             if let Err(error) = webview.navigate(url) {
                 {
                     let mut inner = lock_inner(&self.inner);
@@ -1254,6 +1577,8 @@ impl BrowserManager {
                     can_go_back: false,
                     can_go_forward: false,
                     error: None,
+                    // A freshly created webview starts at 100%.
+                    zoom: 1.0,
                 };
                 tab.nav_generation = tab.nav_generation.wrapping_add(1);
                 (tab.label.clone(), inner.bounds, false)
@@ -1780,6 +2105,53 @@ pub async fn browser_close_all(
     Ok(manager.state())
 }
 
+/// T53: in-page find over the active tab's visible text. `step` is `new`
+/// (default), `next` or `prev`; returns the match count and 1-based current
+/// index. The current match is highlighted via a native selection and scrolled
+/// into view; no DOM markup is modified.
+#[tauri::command]
+pub async fn browser_find(
+    manager: State<'_, Arc<BrowserManager>>,
+    query: String,
+    step: Option<String>,
+) -> Result<BrowserFindResult, String> {
+    manager.find_in_page(&query, step.as_deref()).await
+}
+
+/// T53: clear the in-page find highlight/selection and find cursor (closing the
+/// find bar, navigating, switching tabs). No-op without a page.
+#[tauri::command]
+pub async fn browser_find_clear(manager: State<'_, Arc<BrowserManager>>) -> Result<(), String> {
+    manager.clear_find().await
+}
+
+/// T53: zoom the active tab's page natively (`in` / `out` / `reset`; browser
+/// style steps 50%..=200%). Returns the updated state including `zoom`.
+#[tauri::command]
+pub async fn browser_zoom(
+    manager: State<'_, Arc<BrowserManager>>,
+    action: String,
+) -> Result<BrowserState, String> {
+    manager.zoom(&action)
+}
+
+/// T53: read the active page's selected text (window.getSelection) plus its
+/// URL/title for the "Quote selection" composer card.
+#[tauri::command]
+pub async fn browser_selection(
+    manager: State<'_, Arc<BrowserManager>>,
+) -> Result<BrowserSelection, String> {
+    manager.read_selection().await
+}
+
+/// T53: clear the active page's text selection (after a quote capture).
+#[tauri::command]
+pub async fn browser_clear_selection(
+    manager: State<'_, Arc<BrowserManager>>,
+) -> Result<(), String> {
+    manager.clear_selection().await
+}
+
 // ---------------------------------------------------------------------------
 // Browser tools bridge helpers
 // ---------------------------------------------------------------------------
@@ -1813,6 +2185,92 @@ impl std::error::Error for BrowserToolError {}
 
 /// Maximum time a page script may take before the tool gives up.
 pub const BROWSER_EVAL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// T53 in-page find: walk visible text nodes, count case-insensitive
+/// occurrences, move a native selection `Range` to the current match and scroll
+/// it into view. Returns `{count, index, url, title}`; `index` is 1-based.
+/// Nothing in the DOM is wrapped or mutated (`window.__truongcodeFind` only
+/// stores the current query/index cursor).
+const FIND_IN_PAGE_SCRIPT: &str = r#"(() => {
+  const query = __QUERY__;
+  const step = __STEP__;
+  const MAX_MATCHES = 500;
+  const url = String(location.href);
+  const title = String(document.title || '');
+  const state = window.__truongcodeFind || (window.__truongcodeFind = { query: '', index: -1 });
+  const clearSelection = () => { try { const sel = window.getSelection(); if (sel) sel.removeAllRanges(); } catch (_) {} };
+  const matches = [];
+  const root = document.body || document.documentElement;
+  if (root && query) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const parent = node.parentElement;
+        if (!parent) return NodeFilter.FILTER_REJECT;
+        const tag = parent.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE' || tag === 'TEXTAREA') return NodeFilter.FILTER_REJECT;
+        if (parent.closest('[hidden], [aria-hidden="true"]')) return NodeFilter.FILTER_REJECT;
+        return node.nodeValue && node.nodeValue.trim().length > 0 ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+      }
+    });
+    const needle = query.toLowerCase();
+    let node;
+    while ((node = walker.nextNode()) && matches.length < MAX_MATCHES) {
+      const text = node.nodeValue.toLowerCase();
+      let from = 0;
+      while (matches.length < MAX_MATCHES) {
+        const at = text.indexOf(needle, from);
+        if (at < 0) break;
+        matches.push({ node, start: at, end: at + needle.length });
+        from = at + Math.max(1, needle.length);
+      }
+    }
+  }
+  if (matches.length === 0) {
+    clearSelection();
+    state.query = query;
+    state.index = -1;
+    return JSON.stringify({ count: 0, index: 0, url, title });
+  }
+  let index = 0;
+  const sameQuery = state.query === query && state.index >= 0 && state.index < matches.length;
+  if (sameQuery && step === 'next') index = (state.index + 1) % matches.length;
+  else if (sameQuery && step === 'prev') index = (state.index - 1 + matches.length) % matches.length;
+  else if (step === 'prev') index = matches.length - 1;
+  state.query = query;
+  state.index = index;
+  const match = matches[index];
+  try {
+    const range = document.createRange();
+    range.setStart(match.node, match.start);
+    range.setEnd(match.node, match.end);
+    const sel = window.getSelection();
+    if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+    const parent = match.node.parentElement;
+    if (parent) parent.scrollIntoView({ block: 'center', inline: 'nearest' });
+  } catch (_) {}
+  return JSON.stringify({ count: matches.length, index: index + 1, url, title });
+})()"#;
+
+/// T53: drop the find cursor and the current page selection (closing the find
+/// bar, switching tabs, navigating). Safe if the page never had a find.
+const CLEAR_BROWSER_FIND_SCRIPT: &str = r#"(() => {
+  try { const state = window.__truongcodeFind; if (state) { state.query = ''; state.index = -1; } } catch (_) {}
+  try { const sel = window.getSelection(); if (sel) sel.removeAllRanges(); } catch (_) {}
+  return 'ok';
+})()"#;
+
+/// T53: read the current page text selection + page identity for quoting.
+const READ_SELECTION_SCRIPT: &str = r#"(() => {
+  let text = '';
+  try { text = window.getSelection ? String(window.getSelection().toString()) : ''; } catch (_) {}
+  return JSON.stringify({ text: text, url: String(location.href), title: String(document.title || '') });
+})()"#;
+
+/// T53: clear the current page text selection (after a quote capture).
+const CLEAR_SELECTION_SCRIPT: &str = r#"(() => {
+  try { const sel = window.getSelection(); if (sel) sel.removeAllRanges(); } catch (_) {}
+  return 'ok';
+})()"#;
 
 impl BrowserManager {
     /// Evaluate `script` in the tab's page (`tab_id` or the active tab) and
@@ -2543,5 +3001,188 @@ mod tests {
         let wrapped = parse_eval_value("\"{\\\"title\\\":\\\"B\\\"}\"").expect("wrapped json");
         assert_eq!(wrapped["title"], "B");
         assert!(parse_eval_value("not json").is_none());
+    }
+
+    #[test]
+    fn zoom_steps_clamp_to_browser_stops_and_reset_to_100_percent() {
+        assert_eq!(next_browser_zoom(1.0, 1), 1.1);
+        assert_eq!(next_browser_zoom(1.1, 1), 1.25);
+        assert_eq!(next_browser_zoom(1.25, 1), 1.5);
+        assert_eq!(next_browser_zoom(1.0, -1), 0.9);
+        assert_eq!(next_browser_zoom(0.9, -1), 0.8);
+        assert_eq!(next_browser_zoom(0.75, -1), 0.67);
+        assert_eq!(next_browser_zoom(0.67, -1), 0.5);
+        assert_eq!(next_browser_zoom(0.5, -1), BROWSER_MIN_ZOOM);
+        assert_eq!(next_browser_zoom(2.0, 1), BROWSER_MAX_ZOOM);
+        assert_eq!(next_browser_zoom(1.75, 1), 2.0);
+        // Reset always lands on exactly 100%, regardless of the current stop.
+        for current in [0.5, 0.67, 1.1, 2.0] {
+            assert_eq!(next_browser_zoom(current, 0), 1.0);
+        }
+        // Unknown/dirty values are clamped/treated as 100%.
+        assert_eq!(next_browser_zoom(99.0, 1), 2.0);
+        assert_eq!(next_browser_zoom(0.01, -1), 0.5);
+        assert_eq!(next_browser_zoom(f64::NAN, 0), 1.0);
+        // Non-finite input is treated as 100%, so in steps to the next stop.
+        assert_eq!(next_browser_zoom(f64::INFINITY, 1), 1.1);
+        // Every returned stop is within range and part of the public step table.
+        let mut current = BROWSER_MIN_ZOOM;
+        for _ in 0..20 {
+            assert!((BROWSER_MIN_ZOOM..=BROWSER_MAX_ZOOM).contains(&current));
+            assert!(BROWSER_ZOOM_STEPS.contains(&current), "{current}");
+            current = next_browser_zoom(current, 1);
+        }
+        assert_eq!(current, BROWSER_MAX_ZOOM);
+        // Zoom state is per tab and starts at 100%.
+        let manager = BrowserManager::detached();
+        let state = manager.open_tab(None).expect("blank tab");
+        assert_eq!(state.zoom, 1.0);
+        assert_eq!(state.tabs[0].zoom, 1.0);
+        let state = manager.open_tab(None).expect("second blank tab");
+        assert_eq!(state.zoom, 1.0);
+        assert!(state.tabs.iter().all(|tab| tab.zoom == 1.0));
+    }
+
+    #[tokio::test]
+    async fn find_zoom_selection_reject_bad_inputs_and_need_a_page() {
+        let manager = BrowserManager::detached();
+        // No page: clean NO_PAGE errors, never a panic.
+        assert_eq!(
+            manager
+                .find_in_page("hello", None)
+                .await
+                .expect_err("no page"),
+            NO_PAGE_ERROR
+        );
+        assert_eq!(manager.zoom("in").expect_err("no page zoom"), NO_PAGE_ERROR);
+        assert_eq!(
+            manager
+                .read_selection()
+                .await
+                .expect_err("no page selection"),
+            NO_PAGE_ERROR
+        );
+        // Clear helpers are no-ops without a page.
+        manager.clear_find().await.expect("clear find no page");
+        manager
+            .clear_selection()
+            .await
+            .expect("clear selection no page");
+
+        // Input validation precedes the page lookup.
+        assert_eq!(
+            manager
+                .find_in_page("   ", None)
+                .await
+                .expect_err("empty query"),
+            "Enter text to find."
+        );
+        let too_long = "x".repeat(MAX_FIND_QUERY_CHARS + 1);
+        assert!(manager
+            .find_in_page(&too_long, None)
+            .await
+            .expect_err("long query")
+            .contains("Search text is too long"));
+        assert!(manager
+            .find_in_page("hello", Some("sideways"))
+            .await
+            .expect_err("bad step")
+            .contains("Unknown find step"));
+        assert!(manager
+            .zoom("sideways")
+            .expect_err("bad zoom")
+            .contains("Unknown zoom action"));
+
+        // A blank tab exists but has no native page: still clean, no mutation.
+        manager.open_tab(None).expect("blank tab");
+        for error in [
+            manager
+                .find_in_page("hello", Some("new"))
+                .await
+                .expect_err("blank find"),
+            manager.zoom("in").expect_err("blank zoom"),
+            manager.read_selection().await.expect_err("blank selection"),
+        ] {
+            assert_eq!(error, NO_PAGE_ERROR);
+        }
+        manager.clear_find().await.expect("clear find blank");
+        manager
+            .clear_selection()
+            .await
+            .expect("clear selection blank");
+        let state = manager.state();
+        assert_eq!(state.zoom, 1.0);
+        assert!(!state.page_open);
+    }
+
+    #[test]
+    fn selection_cap_trims_and_bounds_quoted_page_text() {
+        assert_eq!(cap_selection_text("  hello\n world  "), "hello\n world");
+        let exact = "a".repeat(MAX_SELECTION_CHARS);
+        assert_eq!(cap_selection_text(&exact), exact);
+        let over = format!("{}   tail", "b".repeat(MAX_SELECTION_CHARS + 50));
+        let capped = cap_selection_text(&over);
+        assert_eq!(capped.chars().count(), MAX_SELECTION_CHARS);
+        assert!(capped.ends_with('…'), "{capped}");
+        // Multi-byte characters are capped by codepoints, never split.
+        let unicode = "é".repeat(MAX_SELECTION_CHARS + 10);
+        assert_eq!(
+            cap_selection_text(&unicode).chars().count(),
+            MAX_SELECTION_CHARS
+        );
+        // The find scripts embed page-derived values only as JSON/quoted data.
+        let query_json = serde_json::to_string("'); alert(1); //").expect("json");
+        assert_eq!(query_json, "\"'); alert(1); //\"");
+        let script = FIND_IN_PAGE_SCRIPT
+            .replace("__QUERY__", &query_json)
+            .replace("__STEP__", "\"new\"");
+        assert!(script.contains(&query_json));
+        assert!(!script.contains("const query = ''); alert(1)"));
+    }
+
+    #[test]
+    fn find_and_selection_result_shapes_round_trip_from_page_json() {
+        let find = parse_eval_value(
+            "{\"count\":7,\"index\":2,\"url\":\"http://127.0.0.1:9/p.html\",\"title\":\"P\"}",
+        )
+        .expect("find json");
+        assert_eq!(find["count"], 7);
+        assert_eq!(find["index"], 2);
+        assert_eq!(find["title"], "P");
+        let empty = parse_eval_value("{\"count\":0,\"index\":0,\"url\":\"\",\"title\":\"\"}")
+            .expect("empty find json");
+        assert_eq!(empty["count"], 0);
+        let selection = parse_eval_value(
+            "{\"text\":\"Selected page text\",\"url\":\"https://example.com/a\",\"title\":\"Example\"}",
+        )
+        .expect("selection json");
+        assert_eq!(selection["text"], "Selected page text");
+        assert_eq!(selection["url"], "https://example.com/a");
+        // T53 result types serialize with the frontend's snake_case keys.
+        let result = BrowserFindResult {
+            count: 7,
+            index: 2,
+            url: "https://example.com/".to_owned(),
+            title: "Example".to_owned(),
+        };
+        let value = serde_json::to_value(&result).expect("serialize find result");
+        assert_eq!(value["count"], 7);
+        assert_eq!(value["index"], 2);
+        let selection = BrowserSelection {
+            text: "hello".to_owned(),
+            url: "https://example.com/".to_owned(),
+            title: "Example".to_owned(),
+        };
+        let value = serde_json::to_value(&selection).expect("serialize selection");
+        assert_eq!(value["text"], "hello");
+        // Older frontend payloads without `zoom` still deserialize (default 100%).
+        let legacy: BrowserState = serde_json::from_value(
+            serde_json::json!({"page_open": false, "tabs": [], "active_tab_id": null}),
+        )
+        .expect("legacy state");
+        assert_eq!(legacy.zoom, 1.0);
+        let legacy_tab: BrowserTabInfo =
+            serde_json::from_value(serde_json::json!({"id": "tab_x"})).expect("legacy tab");
+        assert_eq!(legacy_tab.zoom, 1.0);
     }
 }

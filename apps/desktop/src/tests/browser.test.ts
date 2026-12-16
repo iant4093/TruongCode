@@ -7,15 +7,25 @@
 import { describe, expect, it } from 'vitest';
 import {
   BROWSER_DOM_OVERLAY_SELECTOR,
+  BROWSER_EMPTY_SELECTION_NOTICE,
+  BROWSER_MAX_ZOOM,
+  BROWSER_MIN_ZOOM,
+  BROWSER_ZOOM_STEPS,
   activeBrowserTab,
+  browserFindCountLabel,
   browserPageTitle,
-  browserTabLabel,
+  browserQuoteHost,
   browserSecurity,
+  browserSelectionQuote,
   browserStatusLabel,
+  browserTabLabel,
+  canZoomBrowser,
+  clampBrowserZoom,
   computeBrowserFrame,
   describeBrowserError,
   domOverlayOpen,
   externalBrowserUrl,
+  formatBrowserZoom,
   framesEqual,
   hasExplicitScheme,
   hiddenBrowserFrame,
@@ -336,5 +346,77 @@ describe('chrome copy + shortcut', () => {
     expect(describeBrowserError(new Error('boom'))).toBe('boom');
     expect(describeBrowserError(null)).toBe('The in-app browser request failed.');
     expect(describeBrowserError('   ')).toBe('The in-app browser request failed.');
+  });
+});
+
+describe('T53 page zoom helpers', () => {
+  it('formats zoom as a clamped whole percentage', () => {
+    expect(formatBrowserZoom(1)).toBe('100%');
+    expect(formatBrowserZoom(0.67)).toBe('67%');
+    expect(formatBrowserZoom(1.25)).toBe('125%');
+    expect(formatBrowserZoom(0.5)).toBe('50%');
+    expect(formatBrowserZoom(2)).toBe('200%');
+    expect(formatBrowserZoom(0.01)).toBe('50%');
+    expect(formatBrowserZoom(9)).toBe('200%');
+    expect(formatBrowserZoom(Number.NaN)).toBe('100%');
+    expect(formatBrowserZoom(Number.POSITIVE_INFINITY)).toBe('100%');
+  });
+
+  it('clamps to 50–200% and knows when zoom in/out can still move', () => {
+    expect(clampBrowserZoom(1.3)).toBe(1.3);
+    expect(clampBrowserZoom(0.2)).toBe(BROWSER_MIN_ZOOM);
+    expect(clampBrowserZoom(4)).toBe(BROWSER_MAX_ZOOM);
+    expect(canZoomBrowser(1, 'in')).toBe(true);
+    expect(canZoomBrowser(1, 'out')).toBe(true);
+    expect(canZoomBrowser(2, 'in')).toBe(false);
+    expect(canZoomBrowser(2, 'out')).toBe(true);
+    expect(canZoomBrowser(0.5, 'out')).toBe(false);
+    expect(canZoomBrowser(0.5, 'in')).toBe(true);
+    expect(BROWSER_ZOOM_STEPS[0]).toBe(BROWSER_MIN_ZOOM);
+    expect(BROWSER_ZOOM_STEPS[BROWSER_ZOOM_STEPS.length - 1]).toBe(BROWSER_MAX_ZOOM);
+    expect(BROWSER_ZOOM_STEPS).toContain(1);
+  });
+});
+
+describe('T53 in-page find count label', () => {
+  it('shows "2 of 7", "No matches" and nothing for an empty query', () => {
+    expect(browserFindCountLabel('', 0, 0)).toBe('');
+    expect(browserFindCountLabel('   ', 3, 1)).toBe('');
+    expect(browserFindCountLabel('tabs', 0, 0)).toBe('No matches');
+    expect(browserFindCountLabel('tabs', 7, 2)).toBe('2 of 7');
+    expect(browserFindCountLabel('tabs', 1, 1)).toBe('1 of 1');
+    expect(browserFindCountLabel('tabs', 3, 0)).toBe('1 of 3');
+    expect(browserFindCountLabel('tabs', 3, 99)).toBe('3 of 3');
+  });
+});
+
+describe('T53 browser selection → quote draft', () => {
+  it('derives the Browser source host from the page URL', () => {
+    expect(browserQuoteHost('https://www.example.com/docs?q=1')).toBe('example.com');
+    expect(browserQuoteHost('http://127.0.0.1:8766/clean.html')).toBe('127.0.0.1');
+    expect(browserQuoteHost('https://docs.example.org:8443/a')).toBe('docs.example.org');
+    expect(browserQuoteHost('about:blank')).toBe('page');
+    expect(browserQuoteHost('not a url')).toBe('page');
+    expect(browserQuoteHost('')).toBe('page');
+  });
+
+  it('builds a browser quote draft (host detail, no turn/message anchor)', () => {
+    const draft = browserSelectionQuote({
+      text: '  Browse without leaving the workbench.  ',
+      url: 'http://127.0.0.1:8766/clean.html',
+      title: 'TruongCode — In-app browser',
+    });
+    expect(draft).toEqual({
+      role: 'browser',
+      text: '  Browse without leaving the workbench.  ',
+      turnId: '',
+      messageId: null,
+      detail: '127.0.0.1',
+    });
+    expect(
+      browserSelectionQuote({ text: '   \n\t ', url: 'https://example.com', title: '' }),
+    ).toBeNull();
+    expect(browserSelectionQuote({ text: '', url: '', title: '' })).toBeNull();
+    expect(BROWSER_EMPTY_SELECTION_NOTICE).toBe('Select text in the page first.');
   });
 });

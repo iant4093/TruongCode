@@ -364,3 +364,92 @@ describe('T49 compose prompt with Terminal + Review quotes', () => {
     );
   });
 });
+
+describe('T53 browser page quotes', () => {
+  it('labels Browser with the page host after a middle dot', () => {
+    expect(quoteRoleLabel('browser')).toBe('Browser');
+    expect(quoteSourceName('browser')).toBe('Browser');
+    expect(quoteSourceName('browser', 'example.com')).toBe('Browser · example.com');
+    expect(quoteSourceLabel('browser', 'example.com')).toBe('Quoted from Browser · example.com');
+    expect(quoteSourceLabel('browser', '  ')).toBe('Quoted from Browser');
+  });
+
+  it('adds a browser quote, caps it at 1200 chars, and dedupes per host+text', () => {
+    const result = addMessageQuote(
+      [],
+      {
+        role: 'browser',
+        text: '  Browse   without\nleaving the workbench.  ',
+        turnId: '',
+        messageId: null,
+        detail: '127.0.0.1',
+      },
+      { id: 'q-browser' },
+    );
+    expect(result.added).toBe(true);
+    expect(result.quote).toEqual({
+      id: 'q-browser',
+      role: 'browser',
+      text: 'Browse without\nleaving the workbench.',
+      turnId: '',
+      messageId: null,
+      detail: '127.0.0.1',
+    });
+    // Same text from another host stays a distinct quote; same host+text dedupes.
+    const same = addMessageQuote(
+      result.quotes,
+      {
+        role: 'browser',
+        text: 'Browse without\nleaving the workbench.',
+        turnId: '',
+        messageId: null,
+        detail: '127.0.0.1',
+      },
+      { id: 'q-2' },
+    );
+    expect(same.added).toBe(false);
+    expect(same.reason).toBe('duplicate');
+    const otherHost = addMessageQuote(
+      result.quotes,
+      {
+        role: 'browser',
+        text: 'Browse without\nleaving the workbench.',
+        turnId: '',
+        messageId: null,
+        detail: 'example.com',
+      },
+      { id: 'q-3' },
+    );
+    expect(otherHost.added).toBe(true);
+    const huge = addMessageQuote(
+      [],
+      {
+        role: 'browser',
+        text: 'word '.repeat(1000),
+        turnId: '',
+        messageId: null,
+        detail: 'example.com',
+      },
+      { id: 'q-huge' },
+    );
+    expect(huge.quote?.text.length).toBeLessThanOrEqual(MAX_QUOTE_CHARS);
+    expect(huge.quote?.text.endsWith(QUOTE_ELLIPSIS)).toBe(true);
+  });
+
+  it('composes the `[Browser · host]` marker into the prompt', () => {
+    const browserQuote: MessageQuote = quote('q-browser', {
+      role: 'browser',
+      detail: 'example.com',
+      text: 'Selected page text',
+    });
+    const composed = composePromptWithQuotes('Explain this', [browserQuote]);
+    expect(composed).toBe(
+      'Quoted context:\n> [Browser · example.com] Selected page text\n\nExplain this',
+    );
+    expect(formatQuoteBlock('browser', 'Plain page text', 'example.com')).toBe(
+      '> [Browser · example.com] Plain page text',
+    );
+    // A browser quote without a detail (unknown URL) composes without a dot.
+    expect(formatQuoteBlock('browser', 'Plain page text')).toBe('> [Browser] Plain page text');
+  });
+});

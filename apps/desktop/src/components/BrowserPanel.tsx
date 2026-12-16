@@ -28,23 +28,33 @@ import {
 } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
   ExternalLink,
   Globe2,
+  Info,
   Loader2,
   Lock,
+  Minus,
   Plus,
+  Quote,
   RotateCw,
+  Search,
   Square,
   X,
 } from 'lucide-react';
 import {
   EMPTY_BROWSER_STATE,
   browserBack,
+  browserFind,
   browserForward,
   browserReload,
   browserStop,
+  browserZoom,
+  clearBrowserFind,
+  clearBrowserSelection,
   closeBrowserTab,
   focusBrowser,
   focusBrowserTab,
@@ -53,23 +63,30 @@ import {
   navigateBrowser,
   openBrowserExternal,
   openBrowserTab,
+  readBrowserSelection,
   setBrowserBounds,
   type BrowserState,
 } from '../contract';
 import {
+  BROWSER_EMPTY_SELECTION_NOTICE,
+  browserFindCountLabel,
   browserPageTitle,
   browserSecurity,
+  browserSelectionQuote,
   browserStatusLabel,
   browserTabLabel,
+  canZoomBrowser,
   computeBrowserFrame,
   describeBrowserError,
   domOverlayOpen,
   externalBrowserUrl,
+  formatBrowserZoom,
   framesEqual,
   hiddenBrowserFrame,
   normalizeBrowserUrl,
   type BrowserFrame,
 } from '../lib/browser';
+import type { QuoteDraft } from '../lib/messageQuotes';
 import { isTauri } from '../lib/tauri';
 
 export interface BrowserPanelProps {
@@ -79,10 +96,13 @@ export interface BrowserPanelProps {
   active: boolean;
   /** Platform shortcut label shown in the close tooltip. */
   shortcut: string;
+  /** T53: add a selected-page-text quote card to the composer (App's
+   * `handleAddQuote`: normalize/cap/dedupe/limit + focus the composer). */
+  onQuote?: (draft: QuoteDraft) => void;
   onClose: () => void;
 }
 
-export function BrowserPanel({ open, active, shortcut, onClose }: BrowserPanelProps) {
+export function BrowserPanel({ open, active, shortcut, onQuote, onClose }: BrowserPanelProps) {
   const [browser, setBrowser] = useState<BrowserState>(EMPTY_BROWSER_STATE);
   const [draft, setDraft] = useState('');
   const [editing, setEditing] = useState(false);
@@ -90,9 +110,20 @@ export function BrowserPanel({ open, active, shortcut, onClose }: BrowserPanelPr
   const [dismissedError, setDismissedError] = useState<string | null>(null);
   const [domBlocked, setDomBlocked] = useState(false);
   const [tabsLoaded, setTabsLoaded] = useState(false);
+  // T53: in-page find bar, transient notice (empty selection / zoom error).
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findCount, setFindCount] = useState(0);
+  const [findIndex, setFindIndex] = useState(0);
+  const [notice, setNotice] = useState('');
 
   const browserRef = useRef<BrowserState>(EMPTY_BROWSER_STATE);
   const autoOpenRef = useRef(false);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const findSeqRef = useRef(0);
+  const findTimerRef = useRef<number | null>(null);
+  const findOpenRef = useRef(false);
+  findOpenRef.current = findOpen;
   const editingRef = useRef(false);
   const activeRef = useRef(active);
   const domBlockedRef = useRef(false);
@@ -162,6 +193,62 @@ export function BrowserPanel({ open, active, shortcut, onClose }: BrowserPanelPr
         setError(describeBrowserError(reason));
       });
   }, [open, tabsLoaded, browser.tabs.length, commit]);
+
+  // T53: the find bar belongs to one page. Switching tabs, navigating (URL
+  // change / a document load starting) or closing the drawer resets it. The
+  // backend clears the previous tab's highlight on focus/navigation; here we
+  // also clear the active page's highlight when a find was open and the page
+  // or panel changes underneath it.
+  const resetFindState = useCallback(() => {
+    if (findTimerRef.current !== null) {
+      window.clearTimeout(findTimerRef.current);
+      findTimerRef.current = null;
+    }
+    findSeqRef.current += 1;
+    setFindOpen(false);
+    setFindQuery('');
+    setFindCount(0);
+    setFindIndex(0);
+  }, []);
+
+  useEffect(() => {
+    const hadFind = findOpenRef.current;
+    resetFindState();
+    if (hadFind && isTauri() && browserRef.current.page_open) {
+      void clearBrowserFind().catch(() => undefined);
+    }
+  }, [browser.active_tab_id, browser.url, open, resetFindState]);
+
+  // Any loading transition (a new document starts, or a load — including one
+  // that began before the find bar opened — finishes/commits) ends the find
+  // pass: its matches belonged to the document that was on screen when it ran.
+  useEffect(() => {
+    const hadFind = findOpenRef.current;
+    resetFindState();
+    if (hadFind && isTauri() && browserRef.current.page_open) {
+      void clearBrowserFind().catch(() => undefined);
+    }
+  }, [browser.loading, resetFindState]);
+
+  useEffect(() => {
+    if (findOpen) {
+      findInputRef.current?.focus();
+      findInputRef.current?.select();
+    }
+  }, [findOpen]);
+
+  useEffect(() => {
+    if (notice === '') return;
+    const timer = window.setTimeout(() => setNotice(''), 3200);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  useEffect(
+    () => () => {
+      if (findTimerRef.current !== null) window.clearTimeout(findTimerRef.current);
+    },
+    [],
+  );
 
   // Native-webview frame sync. Runs one rAF loop while the panel is open:
   //   * hides the native view whenever App state (`active`) or a transient DOM
@@ -341,6 +428,122 @@ export function BrowserPanel({ open, active, shortcut, onClose }: BrowserPanelPr
     }
   }, [commit]);
 
+  // T53: native page zoom on the active tab (backend steps 50%..=200% via
+  // Tauri's `Webview::set_zoom`; the tab keeps its own zoom across switches).
+  const runZoom = useCallback(
+    async (action: 'in' | 'out' | 'reset') => {
+      setNotice('');
+      try {
+        const next = await browserZoom(action);
+        commit(next);
+      } catch (reason: unknown) {
+        setNotice(describeBrowserError(reason));
+      }
+    },
+    [commit],
+  );
+
+  // T53: quote the page's current selection. Empty → short inline notice
+  // (`Select text in the page first.`); otherwise App's `handleAddQuote` adds a
+  // `Browser · <host>` card, caps at 1200 chars, and focuses the composer.
+  const quoteSelection = useCallback(async () => {
+    if (!isTauri() || !browserRef.current.page_open) return;
+    setNotice('');
+    try {
+      const selection = await readBrowserSelection();
+      const draft = browserSelectionQuote(selection);
+      if (draft === null) {
+        setNotice(BROWSER_EMPTY_SELECTION_NOTICE);
+        return;
+      }
+      onQuote?.(draft);
+      // The card is the capture: drop the page selection so the page returns
+      // to its normal look (the find bar, if open, keeps its cursor).
+      void clearBrowserSelection().catch(() => undefined);
+    } catch (reason: unknown) {
+      setNotice(describeBrowserError(reason));
+    }
+  }, [onQuote]);
+
+  // T53: in-page find actions. A query change is debounced into a `new` pass;
+  // Enter / Shift+Enter (and the ▲/▼ buttons) step with wrap-around; closing
+  // the bar (X / Escape / toggle) clears the highlight and returns focus to the
+  // page. A stale response (newer query/step or another tab) is ignored.
+  const cancelFindTimer = useCallback(() => {
+    if (findTimerRef.current !== null) {
+      window.clearTimeout(findTimerRef.current);
+      findTimerRef.current = null;
+    }
+  }, []);
+
+  const openFind = useCallback(() => {
+    if (!isTauri() || !browserRef.current.page_open) return;
+    setNotice('');
+    setFindOpen(true);
+  }, []);
+
+  const closeFind = useCallback(
+    (refocus = true) => {
+      resetFindState();
+      if (isTauri() && browserRef.current.page_open) {
+        void clearBrowserFind().catch(() => undefined);
+        if (refocus) void focusBrowser().catch(() => undefined);
+      }
+    },
+    [resetFindState],
+  );
+
+  const runFind = useCallback(async (query: string, step: 'new' | 'next' | 'prev') => {
+    if (query.trim().length === 0) {
+      setFindCount(0);
+      setFindIndex(0);
+      return;
+    }
+    const seq = findSeqRef.current + 1;
+    findSeqRef.current = seq;
+    try {
+      const result = await browserFind(query, step);
+      if (findSeqRef.current !== seq) return;
+      setFindCount(result.count);
+      setFindIndex(result.index);
+    } catch (reason: unknown) {
+      if (findSeqRef.current !== seq) return;
+      setFindCount(0);
+      setFindIndex(0);
+      setNotice(describeBrowserError(reason));
+    }
+  }, []);
+
+  const stepFind = useCallback(
+    (step: 'next' | 'prev') => {
+      cancelFindTimer();
+      void runFind(findQuery, step);
+    },
+    [cancelFindTimer, findQuery, runFind],
+  );
+
+  const onFindQueryChange = useCallback(
+    (value: string) => {
+      setFindQuery(value);
+      setNotice('');
+      cancelFindTimer();
+      if (value.trim().length === 0) {
+        findSeqRef.current += 1;
+        setFindCount(0);
+        setFindIndex(0);
+        if (isTauri() && browserRef.current.page_open) {
+          void clearBrowserFind().catch(() => undefined);
+        }
+        return;
+      }
+      findTimerRef.current = window.setTimeout(() => {
+        findTimerRef.current = null;
+        void runFind(value, 'new');
+      }, 120);
+    },
+    [cancelFindTimer, runFind],
+  );
+
   const onInputFocus = useCallback(() => {
     editingRef.current = true;
     setEditing(true);
@@ -356,19 +559,45 @@ export function BrowserPanel({ open, active, shortcut, onClose }: BrowserPanelPr
 
   const onPanelKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLElement>) => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
       const target = event.target;
-      if (
+      const inField =
         target instanceof HTMLElement &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+      // T53: browser-local ⌘F / Ctrl+F while focus is in the Browser HTML chrome
+      // opens the in-page find bar. Stopping propagation keeps App's transcript
+      // find (⌘F on the window) from opening at the same time.
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.shiftKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === 'f'
       ) {
-        return; // the URL input handles its own Escape (revert + blur)
+        event.preventDefault();
+        event.stopPropagation();
+        if (findOpenRef.current) {
+          const input = findInputRef.current;
+          if (input) {
+            input.focus();
+            input.select();
+          }
+        } else {
+          openFind();
+        }
+        return;
       }
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (findOpenRef.current) {
+        event.preventDefault();
+        event.stopPropagation();
+        closeFind();
+        return;
+      }
+      if (inField) return; // the URL input handles its own Escape (revert + blur)
       event.preventDefault();
       event.stopPropagation();
       onClose();
     },
-    [onClose],
+    [closeFind, onClose, openFind],
   );
 
   const title = browserPageTitle({
@@ -621,6 +850,156 @@ export function BrowserPanel({ open, active, shortcut, onClose }: BrowserPanelPr
                 <X size={12} aria-hidden="true" />
               </button>
             )}
+          </div>
+        )}
+
+        <div
+          className="browser-tools"
+          role="toolbar"
+          aria-label="Page tools"
+          data-browser-tools
+        >
+          <button
+            type="button"
+            className={`browser-tool-button${findOpen ? ' is-active' : ''}`}
+            aria-label="Find in page"
+            aria-pressed={findOpen}
+            title="Find in page (⌘F while the browser bar is focused)"
+            disabled={!browser.page_open}
+            onClick={() => (findOpen ? closeFind() : openFind())}
+            data-browser-find-toggle
+          >
+            <Search size={13} aria-hidden="true" />
+            <span>Find</span>
+          </button>
+          <span className="browser-tools-spacer" />
+          <div className="browser-zoom" role="group" aria-label="Page zoom" data-browser-zoom>
+            <button
+              type="button"
+              className="browser-tool-icon"
+              aria-label="Zoom out"
+              title="Zoom out"
+              disabled={!browser.page_open || !canZoomBrowser(browser.zoom, 'out')}
+              onClick={() => void runZoom('out')}
+              data-browser-zoom-out
+            >
+              <Minus size={13} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="browser-zoom-value"
+              aria-label={`Page zoom ${formatBrowserZoom(browser.zoom)}${
+                Math.abs(browser.zoom - 1) < 1e-6 ? '' : ' — reset to 100%'
+              }`}
+              title={Math.abs(browser.zoom - 1) < 1e-6 ? 'Zoom is 100%' : 'Reset zoom to 100%'}
+              disabled={!browser.page_open || Math.abs(browser.zoom - 1) < 1e-6}
+              onClick={() => void runZoom('reset')}
+              data-browser-zoom-value
+            >
+              {formatBrowserZoom(browser.zoom)}
+            </button>
+            <button
+              type="button"
+              className="browser-tool-icon"
+              aria-label="Zoom in"
+              title="Zoom in"
+              disabled={!browser.page_open || !canZoomBrowser(browser.zoom, 'in')}
+              onClick={() => void runZoom('in')}
+              data-browser-zoom-in
+            >
+              <Plus size={13} aria-hidden="true" />
+            </button>
+          </div>
+          <button
+            type="button"
+            className="browser-tool-button"
+            aria-label="Quote selection"
+            title="Quote the selected page text into the composer"
+            disabled={!browser.page_open}
+            onClick={() => void quoteSelection()}
+            data-browser-quote
+          >
+            <Quote size={13} aria-hidden="true" />
+            <span>Quote selection</span>
+          </button>
+        </div>
+
+        {findOpen && (
+          <div className="browser-find" role="search" aria-label="Find in page" data-browser-find>
+            <Search size={13} className="browser-find-icon" aria-hidden="true" />
+            <input
+              ref={findInputRef}
+              type="text"
+              className="browser-find-input"
+              value={findQuery}
+              placeholder="Find in page"
+              aria-label="Find in page"
+              spellCheck={false}
+              autoComplete="off"
+              autoCapitalize="off"
+              autoCorrect="off"
+              onChange={(event) => onFindQueryChange(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  closeFind();
+                  return;
+                }
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  stepFind(event.shiftKey ? 'prev' : 'next');
+                }
+              }}
+              data-browser-find-input
+            />
+            <span
+              className={`browser-find-count${findCount === 0 && findQuery.trim().length > 0 ? ' is-empty' : ''}`}
+              role="status"
+              aria-live="polite"
+              data-browser-find-count
+            >
+              {browserFindCountLabel(findQuery, findCount, findIndex)}
+            </span>
+            <button
+              type="button"
+              className="icon-button browser-find-action"
+              aria-label="Previous match"
+              title="Previous match (Shift+Enter)"
+              disabled={findQuery.trim().length === 0}
+              onClick={() => stepFind('prev')}
+              data-browser-find-prev
+            >
+              <ArrowUp size={14} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="icon-button browser-find-action"
+              aria-label="Next match"
+              title="Next match (Enter)"
+              disabled={findQuery.trim().length === 0}
+              onClick={() => stepFind('next')}
+              data-browser-find-next
+            >
+              <ArrowDown size={14} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="icon-button browser-find-action"
+              aria-label="Close find"
+              title="Close find (Esc)"
+              onClick={() => closeFind()}
+              data-browser-find-close
+            >
+              <X size={13} aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
+        {notice.length > 0 && (
+          <div className="browser-notice" role="status" data-browser-notice>
+            <Info size={13} aria-hidden="true" />
+            <span>{notice}</span>
           </div>
         )}
 

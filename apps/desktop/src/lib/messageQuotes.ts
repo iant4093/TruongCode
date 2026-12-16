@@ -3,6 +3,8 @@
 // selections: a quote's source (`role`) is now User / Assistant / Terminal /
 // Review, with an optional detail (a Review file path; a terminal label) shown
 // after a `·` in the card label and the composed prompt marker.
+// T53 adds the `browser` source: selected in-app browser page text quotes as
+// `Browser · <host>` (the detail is the page host).
 //
 // A quote is a small in-memory record of a passage the user selected (or a
 // whole message they picked from the message context menu): its role, the
@@ -19,10 +21,11 @@ import type { TurnView } from './ledger';
 
 /**
  * Where a quote was captured from: the T46 transcript roles plus T49 Terminal
- * and Review. The field keeps its T46 name (`role`) on `QuoteDraft` /
- * `MessageQuote` for compatibility; `QuoteSource` is the clearer alias.
+ * and Review and T53 Browser. The field keeps its T46 name (`role`) on
+ * `QuoteDraft` / `MessageQuote` for compatibility; `QuoteSource` is the clearer
+ * alias.
  */
-export type QuoteRole = 'user' | 'assistant' | 'terminal' | 'review';
+export type QuoteRole = 'user' | 'assistant' | 'terminal' | 'review' | 'browser';
 export type QuoteSource = QuoteRole;
 /** Transcript roles only: a message has an owning turn/message anchor. */
 export type TranscriptQuoteRole = 'user' | 'assistant';
@@ -36,9 +39,10 @@ export interface QuoteDraft {
   /** Persisted message id when known; null for optimistic/streaming turns and terminal/review. */
   messageId: string | null;
   /**
-   * Optional source detail (a Review file path / terminal label) rendered after
-   * a `·`: `Review · src/foo.ts`. Normalized/capped when added; transcript
-   * sources ignore it so the T46 draft shapes stay unchanged.
+   * Optional source detail (a Review file path / terminal label / Browser page
+   * host) rendered after a `·`: `Review · src/foo.ts`, `Browser · example.com`.
+   * Normalized/capped when added; transcript sources ignore it so the T46 draft
+   * shapes stay unchanged.
    */
   detail?: string;
 }
@@ -153,12 +157,13 @@ const QUOTE_SOURCE_NAMES: Record<string, string> = {
   assistant: 'Assistant',
   terminal: 'Terminal',
   review: 'Review',
+  browser: 'Browser',
 };
 
 /**
  * Base display label for a quote's source (`User` / `Assistant` / `Terminal`
- * / `Review`). Unknown sources fall back to `Selection` rather than
- * mislabelling a passage as a transcript role.
+ * / `Review` / `Browser`). Unknown sources fall back to `Selection` rather
+ * than mislabelling a passage as a transcript role.
  */
 export function quoteRoleLabel(role: QuoteRole): string {
   return QUOTE_SOURCE_NAMES[role] ?? 'Selection';
@@ -189,7 +194,7 @@ export function quoteSourceName(role: QuoteRole, detail?: string | null): string
 
 /**
  * Card source copy (`Quoted from User`, `Quoted from Terminal`,
- * `Quoted from Review · src/foo.ts`).
+ * `Quoted from Review · src/foo.ts`, `Quoted from Browser · example.com`).
  */
 export function quoteSourceLabel(role: QuoteRole, detail?: string | null): string {
   return `Quoted from ${quoteSourceName(role, detail)}`;
