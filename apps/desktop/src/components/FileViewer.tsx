@@ -46,6 +46,17 @@
 // source with a notice. Markdown previews opt into ```mermaid fences for
 // `.md`/`.markdown` only (not `.mdx`, not truncated files); the raw Source
 // view is unchanged for both.
+//
+// T113 adds zoom / pan / fullscreen to the image preview (T59) through
+// `ImageZoomViewer` + the pure math in `lib/imageViewer.ts`: toolbar zoom
+// out/percentage/in, curated 25–400% steps, Fit and 1:1, Ctrl/⌘ + wheel zoom
+// around the pointer, plain-wheel + drag + arrow-key pan only when the image
+// overflows the stage, double-click Fit↔1:1, and a fullscreen overlay (Esc /
+// backdrop / close button, focus restored to the expand button). Zoom/pan
+// state lives here so Preview↔Source keeps it; a file switch, Refresh, Retry
+// or media error resets it to Fit (and closes fullscreen). Audio/video/PDF,
+// Markdown/table/HTML/Mermaid, Source and T83/T105 live-refresh behavior are
+// unchanged; image previews still never auto-replace on a stale badge.
 import { useEffect, useRef, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent, SyntheticEvent } from 'react';
 import {
@@ -120,6 +131,11 @@ import {
   openInMenuSections,
 } from '../lib/openIn';
 import { openExternalUrl } from '../lib/tauri';
+import {
+  initialImageZoom,
+  type ImageZoomState,
+} from '../lib/imageViewer';
+import { ImageZoomViewer } from './ImageZoomViewer';
 import { MarkdownView } from './MarkdownView';
 import { MermaidDiagram } from './MermaidDiagram';
 import {
@@ -213,6 +229,12 @@ export function FileViewer({
   const [duration, setDuration] = useState<number | null>(null);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [pdfLoaded, setPdfLoaded] = useState(false);
+  // T113 image viewer state. Kept in FileViewer (not ImageZoomViewer) so the
+  // Preview↔Source toggle keeps the zoom/pan; reset on file/refresh/retry.
+  const [imageZoom, setImageZoom] = useState<ImageZoomState>(() => initialImageZoom());
+  const [imageFullscreen, setImageFullscreen] = useState(false);
+  const imageFullscreenRef = useRef(false);
+  imageFullscreenRef.current = imageFullscreen;
   // T83 live refresh state.
   const [freshness, setFreshness] = useState<FileFreshness>('current');
   const [refreshing, setRefreshing] = useState(false);
@@ -230,6 +252,10 @@ export function FileViewer({
     file !== null && !loading && error === null ? statBaselineFromFile(file) : null;
   const baselineKey =
     statBaseline !== null ? `${statBaseline.size}:${statBaseline.mtime_ms ?? 'x'}` : '';
+  // T113: identifies the loaded image payload + file; a change (file switch,
+  // Refresh bumping mediaRefreshKey, Retry bumping mediaAttempt) resets the
+  // zoom/pan to Fit.
+  const imageResetKey = `${displayPath}:${mediaRefreshKey}:${mediaAttempt}`;
 
   // Refs read by async callbacks so the poll interval never needs to restart
   // for a changing callback identity; the baseline is rebased synchronously
@@ -256,7 +282,41 @@ export function FileViewer({
     setJustUpdated(false);
     setRefreshing(false);
     setMediaRefreshKey(0);
+    setImageZoom(initialImageZoom());
+    setImageFullscreen(false);
   }, [path]);
+
+  // T113 reset policy: a fresh image payload (file switch, Refresh, Retry)
+  // starts at Fit with no pan. Preview↔Source does not change this key, so the
+  // zoom state survives a Source round-trip while the viewer stays mounted.
+  useEffect(() => {
+    setImageZoom(initialImageZoom());
+  }, [imageResetKey]);
+
+  // A media error drops the image; reset the view so a later Retry starts at
+  // Fit instead of reviving a pan/zoom from the failed preview. While the
+  // image is not ready, the fullscreen overlay cannot stay up either (the
+  // T83 refresh path briefly enters `loading`).
+  useEffect(() => {
+    if (mediaState.status === 'error') {
+      setImageZoom(initialImageZoom());
+      setImageFullscreen(false);
+    }
+  }, [mediaState.status]);
+
+  // A file-level error or retry (for example a manual Refresh whose file read
+  // failed, then Retry) also starts the recovered image at Fit instead of
+  // reviving the old zoom/pan from before the failure.
+  useEffect(() => {
+    if (loading || error !== null) {
+      setImageZoom(initialImageZoom());
+      setImageFullscreen(false);
+    }
+  }, [loading, error]);
+
+  useEffect(() => {
+    if (!wantsMedia || mediaState.status !== 'ready') setImageFullscreen(false);
+  }, [wantsMedia, mediaState.status]);
 
   // Clear the `Updated just now` timer when the viewer closes.
   useEffect(
@@ -492,14 +552,27 @@ export function FileViewer({
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
+        // T113: the fullscreen image overlay is the topmost layer; Esc closes
+        // only that overlay and restores focus to the expand button. A second
+        // Esc closes the FileViewer as before.
+        if (imageFullscreenRef.current) {
+          setImageFullscreen(false);
+          return;
+        }
         closeRefCallback.current();
         return;
       }
       if (event.key !== 'Tab') return;
-      const panel = panelRef.current;
-      if (!panel) return;
+      // T113: while the image is fullscreen (a portal outside the panel), Tab
+      // is trapped inside the fullscreen dialog instead of the panel behind it.
+      const scope = imageFullscreenRef.current
+        ? document.querySelector<HTMLElement>('[data-image-fullscreen]')
+        : panelRef.current;
+      if (!scope) return;
       const focusables = Array.from(
-        panel.querySelectorAll<HTMLElement>('button:not([disabled]), a[href], input:not([disabled]), [tabindex="0"]'),
+        scope.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), a[href], input:not([disabled]), [tabindex="0"]',
+        ),
       ).filter((element) => element.offsetParent !== null);
       if (focusables.length === 0) {
         event.preventDefault();
@@ -509,11 +582,11 @@ export function FileViewer({
       const last = focusables[focusables.length - 1]!;
       const active = document.activeElement;
       if (event.shiftKey) {
-        if (active === first || !panel.contains(active)) {
+        if (active === first || !scope.contains(active)) {
           event.preventDefault();
           last.focus();
         }
-      } else if (active === last || !panel.contains(active)) {
+      } else if (active === last || !scope.contains(active)) {
         event.preventDefault();
         first.focus();
       }
@@ -598,11 +671,6 @@ export function FileViewer({
     } else if (action.kind === 'file') {
       onOpenFile(action.path);
     }
-  }
-
-  function handleImageLoad(event: SyntheticEvent<HTMLImageElement>) {
-    const image = event.currentTarget;
-    setDimensions({ width: image.naturalWidth, height: image.naturalHeight });
   }
 
   function handleLoadedMetadata(event: SyntheticEvent<HTMLMediaElement>) {
@@ -847,22 +915,23 @@ export function FileViewer({
             SVG previews render as an image — scripts inside the file do not run.
           </div>
         )}
-        <div className="file-preview-scroll file-preview-image-scroll">
-          <figure className="file-preview-image-figure">
-            <div className="file-preview-image-stage">
-              <img
-                className="file-preview-image"
-                src={dataUrl}
-                alt={loaded.name}
-                onLoad={handleImageLoad}
-                data-image-preview
-              />
-            </div>
-            <figcaption className="file-preview-image-meta mono" data-image-meta>
-              {imagePreviewMeta(readyMedia, dimensions)}
-            </figcaption>
-          </figure>
-        </div>
+        <figure className="file-preview-image-figure">
+          <ImageZoomViewer
+            src={dataUrl}
+            alt={loaded.name}
+            name={loaded.name}
+            meta={imagePreviewMeta(readyMedia, dimensions)}
+            natural={dimensions}
+            zoom={imageZoom}
+            onZoomChange={setImageZoom}
+            onNaturalSize={setDimensions}
+            fullscreen={imageFullscreen}
+            onFullscreenChange={setImageFullscreen}
+          />
+          <figcaption className="file-preview-image-meta mono" data-image-meta>
+            {imagePreviewMeta(readyMedia, dimensions)}
+          </figcaption>
+        </figure>
       </div>
     );
   }
