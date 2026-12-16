@@ -2529,7 +2529,256 @@ fn capabilities_grant_open_and_save_dialogs_only() {
             .any(|permission| permission.starts_with("fs:")),
         "no generic fs plugin capability may be granted: {permissions:?}"
     );
-    assert_eq!(parsed["windows"], json!(["main"]));
+    // T38 capability hardening: scope the capability to the *main webview*
+    // only. `windows: ["main"]` would also match every child webview inside
+    // the main window (including the in-app browser), handing page content the
+    // shell/dialog/IPC grants. `webviews` matches labels, so only the app
+    // webview (label `main`) qualifies; the child `browser` webview matches
+    // nothing.
+    assert!(
+        parsed.get("windows").is_none(),
+        "capabilities must scope by `webviews`, never `windows`: {parsed}"
+    );
+    assert_eq!(parsed["webviews"], json!(["main"]));
+}
+
+/// T38: prove the capability scoping through Tauri's real ACL resolver, not
+/// just by reading the JSON. The main app webview keeps its app/plugin
+/// commands; a child webview labelled `browser` inside the same `main` window
+/// resolves to *nothing* — so page JavaScript in the in-app browser cannot
+/// invoke `bootstrap`, open dialogs/shell URLs or drag the window.
+#[test]
+fn capability_webview_scope_keeps_main_and_excludes_child_browser_webviews() {
+    use std::collections::BTreeMap;
+
+    use tauri::utils::acl::capability::Capability;
+    use tauri::utils::acl::manifest::Manifest;
+    use tauri::utils::acl::resolved::Resolved;
+    use tauri::utils::platform::Target;
+
+    // Reconstruct exactly what `tauri::generate_context!()` embeds (build.rs
+    // wrote these two files next to the build output): the plugin/app ACL
+    // manifests and the resolved capabilities. (`generate_context!()` cannot
+    // be invoked a second time in this crate — it would define the embedded
+    // Info.plist symbol twice — so we resolve the same inputs the macro does
+    // and hand them to the same `RuntimeAuthority` the real app uses.)
+    let acl: BTreeMap<String, Manifest> = serde_json::from_str(include_str!(concat!(
+        env!("OUT_DIR"),
+        "/acl-manifests.json"
+    )))
+    .expect("parse generated acl-manifests.json");
+    let capabilities: BTreeMap<String, Capability> =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/capabilities.json")))
+            .expect("parse generated capabilities.json");
+    let resolved = Resolved::resolve(&acl, capabilities, Target::current()).expect("resolve ACL");
+    let authority = tauri::ipc::RuntimeAuthority::new(acl, resolved);
+    let local = tauri::ipc::Origin::Local;
+    // Plugin/core commands are the capability-gated surface. App commands
+    // (`bootstrap`, `send_prompt`, …) are not part of the ACL at all — Tauri
+    // allows those to a webview only when its current URL is a *local* app
+    // origin. The in-app browser child webview only ever loads remote
+    // http(s)/about:blank pages (the URL policy rejects `tauri://`), so Tauri's
+    // `!is_local` check rejects every app command from it too, and the
+    // `webviews: ["main"]` scope below rejects the plugin/core commands.
+    let scoped_commands = [
+        "plugin:dialog|open",
+        "plugin:dialog|save",
+        "plugin:shell|open",
+        "plugin:window|start_dragging",
+        "plugin:notification|is_permission_granted",
+    ];
+    for command in scoped_commands {
+        assert!(
+            authority
+                .resolve_access(command, "main", "main", &local)
+                .is_some(),
+            "main webview must keep `{command}`"
+        );
+        assert!(
+            authority
+                .resolve_access(
+                    command,
+                    "main",
+                    crate::browser::BROWSER_WEBVIEW_LABEL,
+                    &local,
+                )
+                .is_none(),
+            "child browser webview must not inherit `{command}`"
+        );
+    }
+    // Capabilities not granted to `main` stay denied (no accidental widening):
+    // the updater/process plugin commands are never reachable from any webview.
+    for command in ["plugin:updater|check", "plugin:process|restart"] {
+        assert!(
+            authority
+                .resolve_access(command, "main", "main", &local)
+                .is_none(),
+            "`{command}` must not be granted"
+        );
+    }
+}
+
+/// T38: browser agent tools are appended to every runtime built with a
+/// BrowserManager attached (so model/mode/workspace rebuilds keep them live),
+/// and runtimes without one keep the pre-T38 tool list unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_tools_are_registered_on_the_desktop_runtime() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let sink = Arc::new(RecordingSink::new());
+    let event_sink: Arc<dyn EventSink> = sink.clone();
+    let browser = Arc::new(crate::browser::BrowserManager::detached());
+    let runtime = AppRuntime::start(
+        fixture.options().with_browser(Arc::clone(&browser)),
+        event_sink,
+    )
+    .await;
+    let names = runtime.active_tool_names().await;
+    let expected = [
+        "browser_navigate",
+        "browser_back",
+        "browser_forward",
+        "browser_reload",
+        "browser_snapshot",
+        "browser_find",
+        "browser_evaluate",
+        "browser_wait",
+        "browser_click",
+        "browser_fill",
+        "browser_press",
+        "browser_scroll",
+    ];
+    for tool in expected {
+        assert!(
+            names.iter().any(|name| name == tool),
+            "{tool} missing from {names:?}"
+        );
+    }
+    // Built-in tools are still present alongside the browser set.
+    for builtin in ["read", "write", "webfetch", "todowrite"] {
+        assert!(
+            names.iter().any(|name| name == builtin),
+            "{builtin} missing"
+        );
+    }
+    runtime.shutdown().await;
+
+    // Without a browser manager a runtime must not advertise browser tools.
+    let (plain, _plain_sink) = start_runtime(&fixture).await;
+    let plain_names = plain.active_tool_names().await;
+    assert!(
+        !plain_names.iter().any(|name| name.starts_with("browser_")),
+        "no browser manager -> no browser tools: {plain_names:?}"
+    );
+    plain.shutdown().await;
+}
+
+/// T38: the browser IPC commands are registered with the documented wire
+/// shape and fail cleanly (never panic) before any native webview exists.
+/// Real child-webview creation is verified by the live Tauri app QA; this
+/// test locks the JS ↔ Rust contract (camelCase args, snake_case state,
+/// policy rejection, bounds clamping, no-page errors).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_ipc_validates_policy_bounds_and_clean_errors_before_a_page_exists() {
+    let app = crate::with_commands(mock_builder())
+        .manage(Arc::new(crate::browser::BrowserManager::detached()))
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    let initial = invoke_ipc(&webview, "browser_state", json!({})).expect("browser_state");
+    assert_eq!(
+        initial,
+        json!({
+            "page_open": false,
+            "url": "",
+            "title": "",
+            "loading": false,
+            "can_go_back": false,
+            "can_go_forward": false,
+            "error": null
+        })
+    );
+
+    // Unsafe schemes/credentials are rejected before any webview is created or
+    // any state changes.
+    for blocked in [
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "data:text/html,<h1>x</h1>",
+        "blob:https://example.com/x",
+        "https://user:pass@example.com/",
+        "http://example.com/",
+    ] {
+        let error = invoke_ipc(&webview, "browser_navigate", json!({"url": blocked}))
+            .expect_err("blocked URL must be rejected");
+        let text = error.as_str().unwrap_or_default();
+        assert!(
+            text.contains("Only https://")
+                || text.contains("embedded username or password")
+                || text.contains("Plain http://"),
+            "{blocked}: {error}"
+        );
+    }
+    assert_eq!(
+        invoke_ipc(&webview, "browser_state", json!({})).expect("state")["page_open"],
+        false,
+        "rejected URLs never create a page"
+    );
+
+    // Valid URL: the detached/mock host has no real window, so the command
+    // returns the stable clean error instead of panicking.
+    let error = invoke_ipc(
+        &webview,
+        "browser_navigate",
+        json!({"url": "https://example.com"}),
+    )
+    .expect_err("no window in test host");
+    assert_eq!(error, json!(crate::browser::NO_WINDOW_ERROR));
+    assert_eq!(
+        invoke_ipc(&webview, "browser_state", json!({})).expect("state")["page_open"],
+        false
+    );
+
+    for command in [
+        "browser_back",
+        "browser_forward",
+        "browser_reload",
+        "browser_stop",
+    ] {
+        let error = invoke_ipc(&webview, command, json!({})).expect_err(command);
+        let text = error.as_str().unwrap_or_default();
+        assert!(text.contains("No page is loaded"), "{command}: {error}");
+    }
+
+    // Bounds + visibility are accepted (clamped) before any page exists; the
+    // state stays page-less and the call never fails.
+    let state = invoke_ipc(
+        &webview,
+        "browser_set_bounds",
+        json!({"visible": true, "x": -10, "y": 20, "w": 0, "h": 600}),
+    )
+    .expect("browser_set_bounds");
+    assert_eq!(state["page_open"], false);
+    invoke_ipc(
+        &webview,
+        "browser_set_bounds",
+        json!({"visible": false, "x": 0, "y": 0, "w": 1, "h": 1}),
+    )
+    .expect("hide bounds");
+
+    // Focus without a page is a harmless no-op.
+    invoke_ipc(&webview, "browser_focus", json!({})).expect("focus no-op");
+
+    // External open uses the same hardened URL policy (no shell/JS/file).
+    for blocked in ["javascript:alert(1)", "file:///etc/passwd", "about:blank"] {
+        let error = invoke_ipc(&webview, "browser_open_external", json!({"url": blocked}))
+            .expect_err("blocked external URL");
+        let text = error.as_str().unwrap_or_default();
+        assert!(text.contains("Only https://"), "{blocked}: {error}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

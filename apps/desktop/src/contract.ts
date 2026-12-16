@@ -44,7 +44,8 @@ export type PermissionAction =
   | 'shell'
   | 'webfetch'
   | 'subagent'
-  | 'mcp';
+  | 'mcp'
+  | 'browser';
 export type PermissionDecision = 'allow' | 'allow_always' | 'deny';
 export type TurnStopReason = 'completed' | 'max_steps' | 'cancelled' | 'error';
 export type DiagnosticSeverity = 'error' | 'warning' | 'information' | 'hint';
@@ -1670,4 +1671,111 @@ export function listenTerminalExit(
   handler: (event: TerminalExitEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<TerminalExitEvent>(TERMINAL_EXIT_EVENT_NAME, (event) => handler(event.payload));
+}
+
+// ---------------------------------------------------------------------------
+// T38 in-app browser (native child webview + Browser panel)
+// ---------------------------------------------------------------------------
+
+/** Tauri event name carrying every `BrowserState` change. */
+export const BROWSER_STATE_EVENT = 'browser-state';
+
+/** Snapshot of the in-app browser owned by the Rust `BrowserManager`. */
+export interface BrowserState {
+  /** True once a native child webview exists (a page has been opened). */
+  page_open: boolean;
+  url: string;
+  title: string;
+  loading: boolean;
+  can_go_back: boolean;
+  can_go_forward: boolean;
+  /** Last blocked navigation / pop-up / download / load error. */
+  error: string | null;
+}
+
+/** State before the first navigation. */
+export const EMPTY_BROWSER_STATE: BrowserState = {
+  page_open: false,
+  url: '',
+  title: '',
+  loading: false,
+  can_go_back: false,
+  can_go_forward: false,
+  error: null,
+};
+
+/** Logical-pixel frame + visibility for the native child webview. */
+export interface BrowserFrameInput {
+  visible: boolean;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** Current browser state (called when the panel mounts). */
+export function getBrowserState(): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_state');
+}
+
+/**
+ * Sync the native webview's logical-pixel frame and show/hide it. The
+ * frontend owns visibility: `visible: false` whenever an HTML overlay could
+ * cover the panel, the panel is closed, or the app left the workbench.
+ */
+export function setBrowserBounds(frame: BrowserFrameInput): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_set_bounds', {
+    visible: frame.visible,
+    x: frame.x,
+    y: frame.y,
+    w: frame.w,
+    h: frame.h,
+  });
+}
+
+/** Validate + navigate the in-app browser (creates the native view on first call). */
+export function navigateBrowser(url: string): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_navigate', { url });
+}
+
+export function browserBack(): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_back');
+}
+
+export function browserForward(): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_forward');
+}
+
+export function browserReload(): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_reload');
+}
+
+export function browserStop(): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_stop');
+}
+
+/** Give the native page keyboard focus (user-driven toolbar/URL-bar navigation
+ * only; agent tools never call this, so they cannot steal composer focus). */
+export function focusBrowser(): Promise<void> {
+  return invoke<void>('browser_focus');
+}
+
+/** Open the current page in the system default browser via the backend's
+ * validated, shell-free OS launcher. */
+export function openBrowserExternal(url: string): Promise<void> {
+  return invoke<void>('browser_open_external', { url });
+}
+
+/** Subscribe to `browser-state`; resolves to the unlisten function. */
+export function listenBrowserState(handler: (state: BrowserState) => void): Promise<UnlistenFn> {
+  return listen<BrowserState>(BROWSER_STATE_EVENT, (event) => handler(event.payload));
+}
+
+/** Tauri event emitted by browser agent tools when they navigate, asking the
+ * workbench to show the Browser panel so the user sees the page. */
+export const BROWSER_SHOW_PANEL_EVENT = 'browser-show-panel';
+
+/** Subscribe to `browser-show-panel`; resolves to the unlisten function. */
+export function listenBrowserShowPanel(handler: () => void): Promise<UnlistenFn> {
+  return listen(BROWSER_SHOW_PANEL_EVENT, () => handler());
 }

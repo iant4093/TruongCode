@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Least-privilege capabilities for the main TruongCode window",
-  "windows": [
+  "description": "Least-privilege capabilities for the main TruongCode app webview (never child webviews)",
+  "webviews": [
     "main"
   ],
   "permissions": [

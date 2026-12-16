@@ -60,6 +60,8 @@ export interface ShortcutHints {
   files: string;
   /** mod+alt+b (macOS) / mod+shift+r — toggle the session Review pane (T30). */
   review: string;
+  /** mod+shift+e — toggle the in-app Browser panel (T38). */
+  browser: string;
 }
 
 /**
@@ -90,6 +92,7 @@ export function shortcutHints(isMac: boolean): ShortcutHints {
       terminal: '⌘J',
       files: '⌘\\',
       review: '⌥⌘B',
+      browser: '⇧⌘E',
     };
   }
   return {
@@ -113,6 +116,7 @@ export function shortcutHints(isMac: boolean): ShortcutHints {
     terminal: 'Ctrl+J',
     files: 'Ctrl+\\',
     review: 'Ctrl+Shift+R',
+    browser: 'Ctrl+Shift+E',
   };
 }
 

@@ -31,6 +31,7 @@ export type PaletteCommandId =
   | 'undo'
   | 'toggle-inspector'
   | 'review'
+  | 'browser'
   | 'toggle-terminal'
   | 'toggle-mode'
   | 'compact'
@@ -219,6 +220,13 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       shortcut: hints.review,
       disabled: !hasSession,
       disabledReason: noSession,
+    },
+    {
+      id: 'browser',
+      label: 'Open browser',
+      description: 'In-app browser with agent tools',
+      keywords: ['browser', 'web', 'webview', 'preview', 'localhost', 'http', 'url', 'navigate', 'panel', 'drawer'],
+      shortcut: hints.browser,
     },
     {
       id: 'toggle-terminal',

@@ -27,6 +27,8 @@
 pub mod app;
 pub mod attachments;
 pub mod bridge;
+pub mod browser;
+pub mod browser_tools;
 pub mod clipboard;
 pub mod commands;
 pub mod dto;
@@ -50,6 +52,9 @@ mod tests;
 pub use app::{AppRuntime, DesktopOptions, WORKSPACE_ENV_VAR};
 pub use attachments::{AttachmentInput, ReadImageAttachment};
 pub use bridge::{EventSink, TauriEventSink, AGENT_EVENT_NAME};
+pub use browser::{
+    BrowserBounds, BrowserManager, BrowserState, BROWSER_STATE_EVENT, BROWSER_WEBVIEW_LABEL,
+};
 pub use commands::{
     add_permission_rule, apply_opencode_mcp_import, bootstrap, cancel_turn, compact_now,
     complete_setup, create_worktree, delete_mcp_server, delete_session, export_session_json,
@@ -105,11 +110,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .setup(|app| {
             let handle = app.handle().clone();
             let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(handle.clone()));
+            // T38: the in-app browser manager is created before the runtime so
+            // the runtime can register the browser agent tools against it. No
+            // native webview exists until the first navigation.
+            let browser = Arc::new(browser::BrowserManager::new(handle.clone()));
             // Build the in-process runtime before the window is shown so the
             // event bridge is subscribed before any session can be created.
             // Missing config/auth is stored as a clean startup error.
-            let runtime =
-                tauri::async_runtime::block_on(AppRuntime::start(DesktopOptions::default(), sink));
+            let runtime = tauri::async_runtime::block_on(AppRuntime::start(
+                DesktopOptions::default().with_browser(Arc::clone(&browser)),
+                sink,
+            ));
             let runtime = Arc::new(runtime);
             let remote = Arc::new(RemoteControl::new(Arc::clone(&runtime)));
             let terminal_sink: Arc<dyn TerminalEventSink> =
@@ -118,6 +129,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             app.manage(runtime);
             app.manage(remote);
             app.manage(terminals);
+            app.manage(browser);
             create_main_window(app)?;
             Ok(())
         })
@@ -135,6 +147,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let terminals = handle.state::<Arc<TerminalManager>>().inner().clone();
             terminals.close_all();
             terminals.wait_until_idle(std::time::Duration::from_millis(1200));
+            // T38: tear down the in-app browser child webview explicitly so no
+            // native view outlives the webview that owns it.
+            if let Some(browser) = handle.try_state::<Arc<BrowserManager>>() {
+                browser.shutdown();
+            }
             let runtime = handle.state::<Arc<AppRuntime>>().inner().clone();
             tauri::async_runtime::block_on(runtime.shutdown());
         }
@@ -261,5 +278,14 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             terminal_list,
             terminal_close,
             terminal_close_all,
+            browser::browser_state,
+            browser::browser_set_bounds,
+            browser::browser_navigate,
+            browser::browser_back,
+            browser::browser_forward,
+            browser::browser_reload,
+            browser::browser_stop,
+            browser::browser_focus,
+            browser::browser_open_external,
         ])
 }

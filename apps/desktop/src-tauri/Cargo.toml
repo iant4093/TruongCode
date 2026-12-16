@@ -19,7 +19,9 @@ path = "src/main.rs"
 tauri-build.workspace = true
 
 [dependencies]
-tauri = { workspace = true, features = ["macos-private-api"] }
+# `unstable` enables `Window::add_child` for the in-app browser child webview
+# (T38). `macos-private-api` is the existing Overlay titlebar requirement.
+tauri = { workspace = true, features = ["macos-private-api", "unstable"] }
 tauri-plugin-updater.workspace = true
 tauri-plugin-process.workspace = true
 tauri-plugin-shell.workspace = true
@@ -35,6 +37,7 @@ opencode-tui = { path = "../../../crates/tui" }
 portable-pty.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+async-trait.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
@@ -48,3 +51,6 @@ tauri = { workspace = true, features = ["test"] }
 tempfile.workspace = true
 tower = { version = "=0.5.3", features = ["util"] }
 reqwest.workspace = true
+# T38 browser tool tests: the shared ToolContext test collaborators.
+tokio-util.workspace = true
+opencode-tools = { path = "../../../crates/tools" }

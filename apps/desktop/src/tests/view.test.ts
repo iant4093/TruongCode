@@ -211,6 +211,7 @@ describe('shortcutHints', () => {
       terminal: '⌘J',
       files: '⌘\\',
       review: '⌥⌘B',
+      browser: '⇧⌘E',
     });
     expect(shortcutHints(false)).toEqual({
       home: 'Ctrl+B',
@@ -233,6 +234,7 @@ describe('shortcutHints', () => {
       terminal: 'Ctrl+J',
       files: 'Ctrl+\\',
       review: 'Ctrl+Shift+R',
+      browser: 'Ctrl+Shift+E',
     });
   });
 });
