@@ -1393,6 +1393,26 @@
   border-radius: 6px;
 }
 
+/* T59: some transcript markdown surfaces hard-code a dark table header; the
+   FileViewer preview must stay readable in the Light scheme too. */
+html[data-resolved-scheme='light'] .md-body th {
+  background: #f0ede7;
+  color: #2b2925;
+}
+
+/* T59: GFM task-list checkboxes (rendered disabled; raw HTML stays escaped). */
+.md-body input[type='checkbox'] {
+  margin: 0 6px 0 0;
+  vertical-align: -1px;
+  accent-color: var(--text-secondary);
+  pointer-events: none;
+}
+
+.md-body li:has(> input[type='checkbox']:first-child) {
+  list-style: none;
+  margin-left: -18px;
+}
+
 .md-code {
   margin: 0 0 12px;
   overflow: hidden;
@@ -10936,6 +10956,243 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
 
 .file-viewer-message .button {
   margin-top: 6px;
+}
+
+/* ------------------------------------------------- T59 FileViewer previews -- */
+
+/* Preview/Source segmented control in the viewer header (compact so the
+   existing Open in / reveal / Copy path / close controls still fit at 940). */
+.file-viewer-mode {
+  flex: none;
+  flex-wrap: nowrap;
+  gap: 2px;
+  padding: 2px;
+  margin-right: 3px;
+}
+
+.file-viewer-mode .button {
+  min-height: 24px;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.file-preview {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.file-preview-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  background: var(--surface-main);
+}
+
+/* Markdown reuses the transcript MarkdownView (existing .md-* styles, light
+   and dark aware): readable measure with room for tables/code to scroll. */
+.file-preview-markdown-wrap .file-preview-scroll {
+  padding: 20px 28px 30px;
+}
+
+.file-preview-markdown {
+  max-width: 860px;
+  margin: 0 auto;
+}
+
+.file-preview-markdown .md-body {
+  font-size: 13.5px;
+  line-height: 1.66;
+}
+
+.file-preview-markdown .md-body table {
+  max-width: 100%;
+}
+
+/* CSV/TSV table preview: sticky header inside the scroll region, bounded
+   cells so 50 columns scroll horizontally instead of blowing up the panel. */
+.file-preview-table-meta {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-card);
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.file-preview-table-shape {
+  font-variant-numeric: tabular-nums;
+}
+
+.file-preview-table-kind {
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.file-preview-table-scroll {
+  outline: none;
+}
+
+.file-preview-table-scroll:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--accent, #6a6a6a);
+}
+
+.file-preview-table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: max-content;
+  min-width: 100%;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.file-preview-table th,
+.file-preview-table td {
+  min-width: 76px;
+  max-width: 420px;
+  padding: 7px 12px;
+  border-right: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: left;
+  vertical-align: top;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.file-preview-table th:last-child,
+.file-preview-table td:last-child {
+  border-right: 0;
+}
+
+.file-preview-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface-card);
+  border-bottom: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.file-preview-table tbody tr:hover td {
+  background: rgba(255, 255, 255, 0.028);
+}
+
+html[data-resolved-scheme='light'] .file-preview-table tbody tr:hover td {
+  background: rgba(0, 0, 0, 0.035);
+}
+
+/* Malformed CSV/TSV: raw source fallback with the same text metrics as Source. */
+.file-preview-fallback {
+  margin: 0;
+  padding: 14px 18px 22px;
+  min-width: max-content;
+  color: var(--text-primary);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 12.5px;
+  line-height: 1.58;
+  white-space: pre;
+  tab-size: 2;
+}
+
+/* Sandboxed HTML preview: opaque white document surface in both themes (the
+   file's own styles are untrusted and not rewritten). */
+.file-preview-html-frame-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 12px;
+  background: var(--surface-main);
+}
+
+.file-preview-html-frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-height: 300px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: #ffffff;
+  color-scheme: light;
+}
+
+/* Image preview: checkerboard stage (dark + light variants), image contained
+   within the viewer, metadata caption underneath. */
+.file-preview-image-scroll {
+  display: flex;
+  flex-direction: column;
+}
+
+.file-preview-image-figure {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 18px 20px 20px;
+}
+
+.file-preview-image-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 160px;
+  padding: 18px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background-color: #1c1c1c;
+  background-image:
+    linear-gradient(45deg, rgba(255, 255, 255, 0.055) 25%, transparent 25%, transparent 75%, rgba(255, 255, 255, 0.055) 75%),
+    linear-gradient(45deg, rgba(255, 255, 255, 0.055) 25%, transparent 25%, transparent 75%, rgba(255, 255, 255, 0.055) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 8px 8px;
+}
+
+html[data-resolved-scheme='light'] .file-preview-image-stage {
+  background-color: #f2f0ec;
+  background-image:
+    linear-gradient(45deg, rgba(0, 0, 0, 0.055) 25%, transparent 25%, transparent 75%, rgba(0, 0, 0, 0.055) 75%),
+    linear-gradient(45deg, rgba(0, 0, 0, 0.055) 25%, transparent 25%, transparent 75%, rgba(0, 0, 0, 0.055) 75%);
+}
+
+.file-preview-image {
+  display: block;
+  max-width: 100%;
+  max-height: calc(100vh - 320px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 4px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
+
+html[data-resolved-scheme='light'] .file-preview-image {
+  box-shadow: 0 8px 24px rgba(40, 35, 25, 0.18);
+}
+
+.file-preview-image-meta {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
 /* T17: find bar also works on an empty/new thread (no transcript yet). */

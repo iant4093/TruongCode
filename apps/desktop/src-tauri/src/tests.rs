@@ -12738,6 +12738,101 @@ async fn workspace_file_ipc_commands_search_and_read_are_registered_and_guarded(
 }
 
 // ===========================================================================
+// T59 — FileViewer image preview media IPC wire
+// ===========================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_media_ipc_command_is_registered_guarded_and_returns_base64() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    std::fs::create_dir_all(fixture.workspace.join("src")).expect("create src dir");
+    let png: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01,
+    ];
+    std::fs::write(fixture.workspace.join("pixel.png"), &png).expect("write png");
+    std::fs::write(fixture.workspace.join("notes.txt"), "plain text").expect("write txt");
+    std::fs::write(fixture.workspace.join("broken.png"), "not an image").expect("write fake png");
+    let outside = tempfile::tempdir().expect("outside");
+    let secret = outside.path().join("secret.png");
+    std::fs::write(&secret, &png).expect("outside png");
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // `read_workspace_media` is registered, uses camelCase args and returns the
+    // snake_case `{path, name, mime, bytes, base64}` DTO for an allowlisted image.
+    let media = invoke_ipc(
+        &webview,
+        "read_workspace_media",
+        json!({"path": "pixel.png"}),
+    )
+    .expect("read_workspace_media IPC");
+    assert_eq!(media["path"], "pixel.png");
+    assert_eq!(media["name"], "pixel.png");
+    assert_eq!(media["mime"], "image/png");
+    assert_eq!(media["bytes"], png.len() as u64);
+    let base64 = media["base64"].as_str().expect("base64 string");
+    let decoded = crate::attachments::decode_base64(base64).expect("decoded png");
+    assert_eq!(decoded, png);
+    assert!(decoded.starts_with(&[0x89, b'P', b'N', b'G']));
+
+    // Paths escaping the workspace are rejected cleanly over IPC too.
+    let outside_path = secret.to_str().expect("outside path");
+    for bad in [outside_path, "../outside/secret.png"] {
+        let error = invoke_ipc(&webview, "read_workspace_media", json!({"path": bad}))
+            .expect_err("outside media path rejected over IPC");
+        assert!(
+            error.to_string().contains("outside the workspace"),
+            "unexpected IPC error for {bad}: {error}"
+        );
+    }
+
+    // Unsupported extensions, missing files and content mismatches are clean
+    // errors (no partial payload, no file bytes echoed in the error).
+    let unsupported = invoke_ipc(
+        &webview,
+        "read_workspace_media",
+        json!({"path": "notes.txt"}),
+    )
+    .expect_err("unsupported media type rejected over IPC");
+    assert!(
+        unsupported.to_string().contains("supported image type"),
+        "unexpected unsupported error: {unsupported}"
+    );
+    let missing = invoke_ipc(
+        &webview,
+        "read_workspace_media",
+        json!({"path": "missing.png"}),
+    )
+    .expect_err("missing media rejected over IPC");
+    assert!(
+        missing.to_string().contains("was not found"),
+        "unexpected missing error: {missing}"
+    );
+    let mismatch = invoke_ipc(
+        &webview,
+        "read_workspace_media",
+        json!({"path": "broken.png"}),
+    )
+    .expect_err("mismatched media rejected over IPC");
+    assert!(
+        mismatch.to_string().contains("does not match"),
+        "unexpected mismatch error: {mismatch}"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ===========================================================================
 // T32 — Open-in + workspace Files tree IPC wire
 // ===========================================================================
 

@@ -3,7 +3,24 @@
 // relative path, language/size, copy-path and close; line-numbered monospace
 // content with preserved whitespace and horizontal scroll. Binary, truncated
 // and error states are explicit. Esc closes; focus is trapped while open.
+//
+// T59 adds rich Preview modes on top of the unchanged Source view:
+//  * Markdown → the existing sanitized `MarkdownView` pipeline (raw HTML
+//    escaped, no scripts), with external links opened only through the shared
+//    `openExternalUrl` helper and workspace-relative links opening in the
+//    viewer;
+//  * CSV/TSV → a bounded table (500 rows × 50 columns) from the robust quoted
+//    parser in `lib/filePreview.ts`, with sticky headers and a cap notice;
+//  * images → fetched through the path-guarded `read_workspace_media` command
+//    (8 MiB cap), shown as an `<img>` data URL with size/MIME/dimension meta
+//    and a checkerboard backdrop; SVG is rendered as an image, never inline;
+//  * HTML → `<iframe sandbox="" srcDoc>` with an empty allow-list (no scripts,
+//    same-origin, forms, popups or top navigation) and a visible notice.
+// The Preview/Source segmented control only appears when a preview exists;
+// default is Preview for previewable files, Source for everything else. The
+// loaded file snapshot is what previews render (no watcher, matching T17).
 import { useEffect, useRef, useState } from 'react';
+import type { MouseEvent as ReactMouseEvent, SyntheticEvent } from 'react';
 import {
   Check,
   ChevronDown,
@@ -15,7 +32,25 @@ import {
   RefreshCw,
   X,
 } from 'lucide-react';
-import type { OpenInEditor, WorkspaceFileContent } from '../contract';
+import type { OpenInEditor, WorkspaceFileContent, WorkspaceMedia } from '../contract';
+import { readWorkspaceMedia } from '../contract';
+import { describeError } from '../lib/format';
+import {
+  classifyPreviewLink,
+  htmlPreviewModel,
+  imagePreviewMeta,
+  markdownPreviewModel,
+  mediaDataUrl,
+  previewKindForFile,
+  previewKindLabel,
+  previewToggleVisible,
+  resolveFileViewMode,
+  tablePreviewModel,
+  tableShapeLabel,
+  type FilePreviewKind,
+  type FileViewModeChoice,
+  type ImageDimensions,
+} from '../lib/filePreview';
 import {
   formatFileSize,
   splitFileLines,
@@ -29,12 +64,24 @@ import {
   openInButtonTitle,
   openInMenuSections,
 } from '../lib/openIn';
+import { openExternalUrl } from '../lib/tauri';
+import { MarkdownView } from './MarkdownView';
 import {
   getContextMenuRequest,
   showContextMenu,
   toContextSections,
   type ContextMenuIcon,
 } from './ContextMenu';
+
+type MediaState =
+  | { status: 'idle' }
+  | { status: 'loading' }
+  | { status: 'ready'; media: WorkspaceMedia }
+  | { status: 'error'; error: string };
+
+function isSvgFile(file: WorkspaceFileContent): boolean {
+  return (file.extension ?? file.name.split('.').pop() ?? '').toLowerCase() === 'svg';
+}
 
 export function FileViewer({
   path,
@@ -47,6 +94,7 @@ export function FileViewer({
   onRetry,
   onOpenInEditor,
   onReveal,
+  onOpenFile,
 }: {
   /** Requested workspace-relative path (shown while loading / on error). */
   path: string;
@@ -63,6 +111,8 @@ export function FileViewer({
   onOpenInEditor: (path: string, editorId: string | null) => void;
   /** Reveal the loaded file in Finder / File Explorer / the file manager. */
   onReveal: (path: string) => void;
+  /** T59: open a workspace-relative link from a Markdown preview in the viewer. */
+  onOpenFile: (path: string) => void;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -76,6 +126,49 @@ export function FileViewer({
   const defaultEditorId = defaultOpenInEditor(editors);
   const primaryLabel = openInButtonLabel(editors);
   const primaryTitle = openInButtonTitle(editors);
+
+  // T59 preview state. `auto` follows the default for the current kind; a
+  // click on Preview/Source pins an explicit choice for this open file.
+  const previewKind: FilePreviewKind = previewKindForFile(file);
+  const [modeChoice, setModeChoice] = useState<FileViewModeChoice>('auto');
+  const mode = resolveFileViewMode(previewKind, modeChoice);
+  const showModeToggle = previewToggleVisible(previewKind);
+  const [mediaState, setMediaState] = useState<MediaState>({ status: 'idle' });
+  const [mediaAttempt, setMediaAttempt] = useState(0);
+  const [dimensions, setDimensions] = useState<ImageDimensions | null>(null);
+  const wantsImage =
+    previewKind === 'image' && mode === 'preview' && file !== null && !loading && error === null;
+  const imagePath = wantsImage && file !== null ? file.path : '';
+
+  // A different file always starts from its default mode (Preview for
+  // previewable kinds). App keys the viewer by path as well; this keeps the
+  // reset correct if FileViewer is mounted for a new path in place.
+  useEffect(() => {
+    setModeChoice('auto');
+  }, [path]);
+
+  useEffect(() => {
+    if (imagePath.length === 0) {
+      setMediaState((current) => (current.status === 'idle' ? current : { status: 'idle' }));
+      setDimensions(null);
+      return undefined;
+    }
+    let cancelled = false;
+    setMediaState({ status: 'loading' });
+    setDimensions(null);
+    readWorkspaceMedia(imagePath)
+      .then((media) => {
+        if (!cancelled) setMediaState({ status: 'ready', media });
+      })
+      .catch((reason: unknown) => {
+        if (!cancelled) {
+          setMediaState({ status: 'error', error: describeError(reason) });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [imagePath, mediaAttempt]);
 
   useEffect(() => {
     closeRef.current?.focus();
@@ -96,7 +189,7 @@ export function FileViewer({
       const panel = panelRef.current;
       if (!panel) return;
       const focusables = Array.from(
-        panel.querySelectorAll<HTMLElement>('button:not([disabled]), a[href], input, [tabindex="0"]'),
+        panel.querySelectorAll<HTMLElement>('button:not([disabled]), a[href], input:not([disabled]), [tabindex="0"]'),
       ).filter((element) => element.offsetParent !== null);
       if (focusables.length === 0) {
         event.preventDefault();
@@ -171,7 +264,227 @@ export function FileViewer({
     }
   }
 
+  function retryImage() {
+    setMediaAttempt((value) => value + 1);
+  }
+
+  /**
+   * T59 preview links: never let the WebView navigate. External http(s) /
+   * mailto links go through the shared `openExternalUrl` helper (the same
+   * scoped shell allowlist as the rest of the app); workspace-relative links
+   * open in the viewer; anchors and everything else are no-ops.
+   */
+  function handlePreviewClick(event: ReactMouseEvent<HTMLDivElement>) {
+    const target = event.target instanceof Element ? event.target : null;
+    const anchor = target?.closest<HTMLAnchorElement>('a[href]');
+    if (!anchor || !event.currentTarget.contains(anchor)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const action = classifyPreviewLink(anchor.getAttribute('href') ?? '', displayPath);
+    if (action.kind === 'external') {
+      void openExternalUrl(action.url).catch(() => undefined);
+    } else if (action.kind === 'file') {
+      onOpenFile(action.path);
+    }
+  }
+
+  function handleImageLoad(event: SyntheticEvent<HTMLImageElement>) {
+    const image = event.currentTarget;
+    setDimensions({ width: image.naturalWidth, height: image.naturalHeight });
+  }
+
   const lines = file && !file.binary ? splitFileLines(file.content) : [];
+
+  function renderMarkdownPreview(loaded: WorkspaceFileContent) {
+    const model = markdownPreviewModel(loaded.content, loaded.truncated);
+    return (
+      <div className="file-preview file-preview-markdown-wrap" data-preview-kind="markdown">
+        {model.notices.map((notice) => (
+          <div className="file-viewer-notice" role="status" key={notice}>
+            {notice}
+          </div>
+        ))}
+        {model.empty ? (
+          <div className="file-viewer-message" data-preview-empty="true">
+            <p>This file is empty.</p>
+          </div>
+        ) : (
+          <div className="file-preview-scroll" onClick={handlePreviewClick}>
+            <div className="file-preview-markdown" data-markdown-preview>
+              <MarkdownView text={model.content} />
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  function renderTablePreview(loaded: WorkspaceFileContent) {
+    const model = tablePreviewModel(loaded.content, loaded.extension, loaded.truncated);
+    const notices = model.notices.map((notice) => (
+      <div className="file-viewer-notice" role="status" key={notice}>
+        {notice}
+      </div>
+    ));
+    if (model.malformed) {
+      return (
+        <div
+          className="file-preview file-preview-table-wrap"
+          data-preview-kind="table"
+          data-table-malformed="true"
+        >
+          {notices}
+          <div className="file-preview-scroll">
+            <pre className="file-preview-fallback" data-table-fallback>
+              {model.fallbackText ?? ''}
+            </pre>
+          </div>
+        </div>
+      );
+    }
+    const { table } = model;
+    if (model.empty) {
+      return (
+        <div className="file-preview file-preview-table-wrap" data-preview-kind="table">
+          {notices}
+          <div className="file-viewer-message" data-table-empty="true">
+            <p>This file is empty.</p>
+          </div>
+        </div>
+      );
+    }
+    const header = table.rows[0] ?? [];
+    const bodyRows = table.rows.slice(1);
+    const columnCount = table.rows.reduce((widest, row) => Math.max(widest, row.length), 0);
+    const columns = Array.from({ length: columnCount }, (_, column) => column);
+    return (
+      <div className="file-preview file-preview-table-wrap" data-preview-kind="table">
+        <div className="file-preview-table-meta">
+          <span className="file-preview-table-shape" data-table-shape>
+            {tableShapeLabel(table)}
+          </span>
+          <span className="file-preview-table-kind">
+            {table.delimiter === '\t' ? 'TSV' : 'CSV'}
+          </span>
+        </div>
+        {notices}
+        <div
+          className="file-preview-scroll file-preview-table-scroll"
+          role="region"
+          aria-label={`Table preview of ${loaded.path}`}
+          tabIndex={0}
+        >
+          <table className="file-preview-table" data-table-preview>
+            <thead>
+              <tr>
+                {columns.map((column) => (
+                  <th key={column} scope="col">
+                    {header[column] ?? ''}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {bodyRows.map((row, rowIndex) => (
+                <tr key={rowIndex}>
+                  {columns.map((column) => (
+                    <td key={column}>{row[column] ?? ''}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    );
+  }
+
+  function renderHtmlPreview(loaded: WorkspaceFileContent) {
+    const model = htmlPreviewModel(loaded.content, loaded.truncated);
+    return (
+      <div className="file-preview file-preview-html-wrap" data-preview-kind="html">
+        {model.notices.map((notice) => (
+          <div className="file-viewer-notice" role="status" key={notice}>
+            {notice}
+          </div>
+        ))}
+        {model.empty ? (
+          <div className="file-viewer-message" data-preview-empty="true">
+            <p>This file is empty.</p>
+          </div>
+        ) : (
+          <div className="file-preview-html-frame-wrap">
+            <iframe
+              className="file-preview-html-frame"
+              title={`HTML preview of ${loaded.path}`}
+              sandbox={model.sandbox}
+              srcDoc={model.srcDoc}
+              referrerPolicy="no-referrer"
+              data-html-preview
+            />
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  function renderImagePreview(loaded: WorkspaceFileContent) {
+    const loadingImage = mediaState.status === 'idle' || mediaState.status === 'loading';
+    if (loadingImage) {
+      return (
+        <div className="file-preview file-preview-image-wrap" data-preview-kind="image">
+          <div className="file-viewer-message" role="status" data-image-loading="true">
+            <Loader2 size={18} className="spin" aria-hidden="true" />
+            <p>Loading image preview…</p>
+          </div>
+        </div>
+      );
+    }
+    const readyMedia = mediaState.status === 'ready' ? mediaState.media : null;
+    const dataUrl = readyMedia ? mediaDataUrl(readyMedia.mime, readyMedia.base64) : null;
+    if (mediaState.status === 'error' || readyMedia === null || dataUrl === null) {
+      const message =
+        mediaState.status === 'error'
+          ? mediaState.error
+          : 'The image preview data was invalid.';
+      return (
+        <div className="file-preview file-preview-image-wrap" data-preview-kind="image">
+          <div className="file-viewer-message is-error" role="alert" data-image-error="true">
+            <p className="file-viewer-message-title">Could not preview this image</p>
+            <p>{message}</p>
+            <button type="button" className="button" onClick={retryImage}>
+              <RefreshCw size={13} aria-hidden="true" /> Retry
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div className="file-preview file-preview-image-wrap" data-preview-kind="image">
+        {isSvgFile(loaded) && (
+          <div className="file-viewer-notice" role="status" data-svg-warning="true">
+            SVG previews render as an image — scripts inside the file do not run.
+          </div>
+        )}
+        <div className="file-preview-scroll file-preview-image-scroll">
+          <figure className="file-preview-image-figure">
+            <div className="file-preview-image-stage">
+              <img
+                className="file-preview-image"
+                src={dataUrl}
+                alt={loaded.name}
+                onLoad={handleImageLoad}
+                data-image-preview
+              />
+            </div>
+            <figcaption className="file-preview-image-meta mono" data-image-meta>
+              {imagePreviewMeta(readyMedia, dimensions)}
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="file-viewer-layer" role="presentation">
@@ -204,6 +517,33 @@ export function FileViewer({
             </div>
           </div>
           <div className="file-viewer-actions">
+            {showModeToggle && (
+              <div
+                className="segmented-control file-viewer-mode"
+                role="group"
+                aria-label={`File view mode: ${previewKindLabel(previewKind)}`}
+                data-file-viewer-mode-group
+              >
+                <button
+                  type="button"
+                  className="button button-quiet"
+                  aria-pressed={mode === 'preview'}
+                  onClick={() => setModeChoice('preview')}
+                  data-file-view-mode="preview"
+                >
+                  Preview
+                </button>
+                <button
+                  type="button"
+                  className="button button-quiet"
+                  aria-pressed={mode === 'source'}
+                  onClick={() => setModeChoice('source')}
+                  data-file-view-mode="source"
+                >
+                  Source
+                </button>
+              </div>
+            )}
             <button
               type="button"
               className="button button-quiet file-viewer-open-in"
@@ -276,12 +616,25 @@ export function FileViewer({
                 <RefreshCw size={13} aria-hidden="true" /> Retry
               </button>
             </div>
+          ) : file && previewKind !== 'none' && mode === 'preview' ? (
+            previewKind === 'markdown' ? (
+              renderMarkdownPreview(file)
+            ) : previewKind === 'table' ? (
+              renderTablePreview(file)
+            ) : previewKind === 'html' ? (
+              renderHtmlPreview(file)
+            ) : (
+              renderImagePreview(file)
+            )
           ) : file && file.binary ? (
             <div className="file-viewer-message" role="status" data-file-binary="true">
               <p className="file-viewer-message-title">Binary file</p>
               <p>
                 This looks like a binary file (image, archive or non-UTF-8 data), so it can’t be
-                shown as text. Only read-only text previews are available.
+                shown as text.{' '}
+                {previewKind === 'image'
+                  ? 'Switch to Preview for an image preview, or open it in an external app.'
+                  : 'Only read-only text previews are available.'}
               </p>
               <p className="mono file-viewer-message-meta">
                 {file.path} · {formatFileSize(file.size)}

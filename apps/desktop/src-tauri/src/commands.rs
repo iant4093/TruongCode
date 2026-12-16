@@ -30,7 +30,9 @@ use crate::session_search::SessionSearchHit;
 use crate::settings::McpServerInput;
 use crate::setup::CustomProviderInput;
 use crate::setup::SetupInfo;
-use crate::workspace_files::{WorkspaceFileContent, WorkspaceFileMatch, WorkspaceTreeListing};
+use crate::workspace_files::{
+    WorkspaceFileContent, WorkspaceFileMatch, WorkspaceMedia, WorkspaceTreeListing,
+};
 use crate::worktrees::{WorktreeCreateResult, WorktreeList, WorktreeSettings};
 
 /// Runtime snapshot for initial load and for recovering from a startup error.
@@ -598,6 +600,19 @@ pub async fn read_workspace_file(
     path: String,
 ) -> Result<WorkspaceFileContent, String> {
     state.inner().read_workspace_file(&path).await
+}
+
+/// T59 FileViewer image preview: read an allowlisted workspace-relative image
+/// (`png`/`jpg`/`jpeg`/`gif`/`webp`/`bmp`/`svg`) as standard base64. Same
+/// path guard as `read_workspace_file`, 8 MiB cap (clean rejection above it),
+/// MIME sniffed and matched to the extension. Local-only — never exposed by
+/// the remote HTTP server.
+#[tauri::command]
+pub async fn read_workspace_media(
+    state: State<'_, Arc<AppRuntime>>,
+    path: String,
+) -> Result<WorkspaceMedia, String> {
+    state.inner().read_workspace_media(&path).await
 }
 
 /// T32: workspace Files tree listing (bounded ≤2000, sorted, `.gitignore`-aware).
