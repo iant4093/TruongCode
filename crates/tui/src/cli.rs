@@ -5,9 +5,17 @@
 //! ```text
 //! opencode-rs [tui]                               # `tui` is the default with no subcommand
 //! opencode-rs run "<prompt>" [--model <id>] [--mode <build|plan>] [--yes] [--json]
-//! opencode-rs sessions [--json]
-//! opencode-rs undo [--session <uuid>]
-//! opencode-rs models
+//! opencode-rs sessions [--json] [--search <query>] [--limit <n>]
+//! opencode-rs undo [--session <uuid>] [--json]
+//! opencode-rs redo [--session <uuid>] [--json]
+//! opencode-rs export [session] [-o <file>] [--json]
+//! opencode-rs import <file> [--json]
+//! opencode-rs review [session] [--source session|uncommitted|branch] [--base <ref>] [--json]
+//! opencode-rs mcp list [--json]
+//! opencode-rs agents list [--json]
+//! opencode-rs commands list [--json]
+//! opencode-rs doctor [--json]
+//! opencode-rs models [--json]
 //! opencode-rs auth set <provider>
 //! ```
 //!
@@ -22,6 +30,16 @@
 //! provider / config / auth errors, `2` any permission denial, `130`
 //! cancelled by Ctrl+C.
 //!
+//! The read-only/inspection and session-maintenance subcommands (`sessions`,
+//! `export`, `import`, `review`, `mcp list`, `agents list`, `commands list`,
+//! `doctor`, `models`, `undo`, `redo`) never start an agent turn and do not
+//! need a provider API key. They exit `0` on success and `1` on a clean error written
+//! to stderr; malformed CLI arguments are Clap's exit code `2`. `undo`/`redo`
+//! use the durable CLI history in [`history`] (hidden-Git redo points stored in
+//! a small per-workspace sidecar; the T58 in-memory history remains TUI/desktop
+//! only). `export`/`import` use the T20/T58 `SessionExport` wire format in
+//! [`transfer`]; `sessions --search` uses the T24 rules in [`search`].
+//!
 //! # Environment
 //!
 //! All state is resolved through [`opencode_integrations::config::ConfigPaths`]
@@ -31,9 +49,11 @@
 //! catalog (used by tests to point providers at a loopback mock server).
 
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::Serialize;
 use tokio::sync::broadcast;
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -41,18 +61,28 @@ use uuid::Uuid;
 use opencode_core::agent::TurnOutcome;
 use opencode_core::event::{AgentEvent, TurnStopReason};
 use opencode_core::mode::AgentMode;
-use opencode_core::model::ModelCatalog;
+use opencode_core::model::{ModelCatalog, ModelSpec, ProviderSpec};
 use opencode_core::permission::engine::PermissionMode;
+use opencode_core::snapshot::SnapshotError;
 use opencode_integrations::config::{
-    catalog_for, load_config, ConfigError, ConfigPaths, MissingApiKey,
+    catalog_for, load_config, ConfigError, ConfigLoader, ConfigPaths, MissingApiKey,
 };
 use opencode_integrations::mcp::McpServerOutcome;
+use opencode_storage::git_review::review_git_changes;
 use opencode_storage::repository::{SessionRecord, SqliteRepository, StorageError};
+use opencode_storage::review::{ReviewFileStatus, ReviewSource, SessionReview};
+use opencode_storage::snapshots::GitSnapshotManager;
 
 use crate::runtime::{
     self, Runtime, RuntimeError, RuntimeOptions, EXIT_ERROR, EXIT_PERMISSION_DENIED, EXIT_SUCCESS,
 };
 use crate::tui::{self, TuiError, TuiOptions};
+
+pub mod doctor;
+pub mod history;
+pub mod inventory;
+pub mod search;
+pub mod transfer;
 
 /// Binary name used by Clap help/version output.
 pub const BIN_NAME: &str = "opencode-rs";
@@ -64,7 +94,7 @@ pub const BIN_NAME: &str = "opencode-rs";
     name = BIN_NAME,
     version,
     about = "Local AI coding agent: headless runner and terminal UI",
-    long_about = "opencode-rs is a native local AI coding agent.\n\nRun a single prompt with `opencode-rs run \"<prompt>\"`, inspect sessions, undo snapshots, list models or store provider API keys. With no subcommand the interactive TUI is started."
+    long_about = "opencode-rs is a native local AI coding agent.\n\nRun a single prompt with `opencode-rs run \"<prompt>\"`, inspect sessions, review changes, undo/redo snapshots, export or import session JSON, inspect MCP servers, agents and commands, list models or store provider API keys. With no subcommand the interactive TUI is started."
 )]
 pub struct Cli {
     /// Subcommand to run (defaults to `tui`).
@@ -79,12 +109,28 @@ pub enum Command {
     Tui,
     /// Run one prompt headlessly and exit with a status code.
     Run(RunArgs),
-    /// List persisted sessions, most recently updated first.
+    /// List persisted sessions, most recently updated first (or search transcripts).
     Sessions(SessionsArgs),
-    /// Restore the latest workspace snapshot.
+    /// Undo the latest still-undoable workspace snapshot of a session.
     Undo(UndoArgs),
+    /// Redo the most recently undone workspace snapshot of a session.
+    Redo(UndoArgs),
+    /// Export a persisted session as deterministic T20 JSON (stdout or a file).
+    Export(ExportArgs),
+    /// Import an exported session JSON file as a new session in this workspace.
+    Import(ImportArgs),
+    /// Review changed files (session snapshots, uncommitted work or a branch).
+    Review(ReviewArgs),
+    /// Inspect configured MCP servers.
+    Mcp(McpArgs),
+    /// Inspect built-in and custom agents.
+    Agents(AgentsArgs),
+    /// Inspect built-in and custom slash commands.
+    Commands(CommandsArgs),
+    /// Check workspace, config, model/provider, storage and MCP configuration (offline).
+    Doctor(DoctorArgs),
     /// List models from the model catalog.
-    Models,
+    Models(ModelsArgs),
     /// Manage provider credentials.
     Auth(AuthArgs),
 }
@@ -108,21 +154,173 @@ pub struct RunArgs {
     pub json: bool,
 }
 
-/// `opencode-rs sessions [--json]`.
+/// `opencode-rs sessions [--json] [--search <query>] [--limit <n>]`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct SessionsArgs {
     /// Emit the session list as a JSON array.
     #[arg(long)]
     pub json: bool,
+    /// Search session titles and transcripts (case-insensitive, at least 2 characters).
+    #[arg(long, value_name = "QUERY")]
+    pub search: Option<String>,
+    /// Maximum number of sessions shown (search: default 50, max 100; plain list: all by default).
+    #[arg(long, value_name = "N")]
+    pub limit: Option<u32>,
 }
 
-/// `opencode-rs undo [--session <uuid>]`.
+/// `opencode-rs undo|redo [--session <uuid>] [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct UndoArgs {
-    /// Session whose latest snapshot should be restored (default: most
-    /// recently updated session that has a snapshot).
+    /// Session to operate on (undo default: most recently updated session with
+    /// a snapshot; redo default: the session undone most recently).
     #[arg(long, value_name = "UUID")]
     pub session: Option<Uuid>,
+    /// Emit the undo/redo result as one JSON object.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `opencode-rs export [session] [-o <file>] [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct ExportArgs {
+    /// Session UUID to export (default: the most recently updated session in
+    /// the current workspace).
+    pub session: Option<Uuid>,
+    /// Write the export atomically to this file instead of stdout.
+    #[arg(short = 'o', long = "output", value_name = "FILE")]
+    pub output: Option<PathBuf>,
+    /// With -o, print a JSON result summary instead of a human confirmation
+    /// (stdout exports are always the export JSON itself).
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `opencode-rs import <file> [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct ImportArgs {
+    /// Path to a `.json` session export (relative to the current directory or absolute).
+    pub file: PathBuf,
+    /// Emit the imported session metadata as one JSON object.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `opencode-rs review [session] [--source session|uncommitted|branch] [--base <ref>] [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct ReviewArgs {
+    /// Session UUID to review (session source default: the most recently
+    /// updated session with a snapshot in this workspace; for git sources it is
+    /// validated and carried into the JSON `session_id`).
+    pub session: Option<Uuid>,
+    /// What to compare: session snapshots (default), the Git working tree, or
+    /// the current branch since a base ref.
+    #[arg(long, value_enum, default_value_t = CliReviewSource::Session)]
+    pub source: CliReviewSource,
+    /// Base ref for `--source branch` (default: auto-detected main branch).
+    #[arg(long, value_name = "REF")]
+    pub base: Option<String>,
+    /// Emit the full SessionReview JSON, including bounded unified diffs.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// CLI spelling of the T68 review sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliReviewSource {
+    /// Earliest session snapshot baseline → current workspace (T30).
+    Session,
+    /// Git working tree (staged + unstaged + untracked) vs HEAD (T68).
+    Uncommitted,
+    /// Git working tree vs the merge base of a base ref and HEAD (T68).
+    Branch,
+}
+
+impl CliReviewSource {
+    /// Wire/storage spelling (`session`, `uncommitted`, `branch`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CliReviewSource::Session => "session",
+            CliReviewSource::Uncommitted => "uncommitted",
+            CliReviewSource::Branch => "branch",
+        }
+    }
+
+    const fn as_storage_source(self) -> ReviewSource {
+        match self {
+            CliReviewSource::Session => ReviewSource::Session,
+            CliReviewSource::Uncommitted => ReviewSource::Uncommitted,
+            CliReviewSource::Branch => ReviewSource::Branch,
+        }
+    }
+}
+
+/// `opencode-rs mcp <command>`.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct McpArgs {
+    /// MCP action to perform.
+    #[command(subcommand)]
+    pub command: McpCommand,
+}
+
+/// `opencode-rs mcp list [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum McpCommand {
+    /// List configured MCP servers, connecting enabled ones for live counts.
+    List(ListArgs),
+}
+
+/// `opencode-rs agents <command>`.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct AgentsArgs {
+    /// Agent action to perform.
+    #[command(subcommand)]
+    pub command: AgentsCommand,
+}
+
+/// `opencode-rs agents list [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum AgentsCommand {
+    /// List the built-in agents and custom `.opencode/agents/*.md` definitions.
+    List(ListArgs),
+}
+
+/// `opencode-rs commands <command>`.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct CommandsArgs {
+    /// Command action to perform.
+    #[command(subcommand)]
+    pub command: CommandsCommand,
+}
+
+/// `opencode-rs commands list [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum CommandsCommand {
+    /// List built-in slash commands and custom `.opencode/commands/*.md` files.
+    List(ListArgs),
+}
+
+/// Shared `--json` flag for the `list` subcommands.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct ListArgs {
+    /// Emit the listing as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `opencode-rs doctor [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct DoctorArgs {
+    /// Emit the full doctor report as JSON (never includes secrets).
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `opencode-rs models [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct ModelsArgs {
+    /// Emit the catalog as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// `opencode-rs auth <command>`.
@@ -188,6 +386,12 @@ pub enum CliError {
     /// TUI seam failure.
     #[error(transparent)]
     Tui(#[from] TuiError),
+    /// Durable CLI undo/redo history failure.
+    #[error(transparent)]
+    History(#[from] history::HistoryError),
+    /// Session export/import failure.
+    #[error(transparent)]
+    Transfer(#[from] transfer::TransferError),
     /// JSON serialization failure.
     #[error("failed to serialize output: {0}")]
     Json(#[from] serde_json::Error),
@@ -223,7 +427,15 @@ async fn dispatch(command: Command) -> Result<i32, CliError> {
         Command::Run(args) => run_command(args).await,
         Command::Sessions(args) => sessions_command(args).await,
         Command::Undo(args) => undo_command(args).await,
-        Command::Models => models_command().await,
+        Command::Redo(args) => redo_command(args).await,
+        Command::Export(args) => export_command(args).await,
+        Command::Import(args) => import_command(args).await,
+        Command::Review(args) => review_command(args).await,
+        Command::Mcp(args) => mcp_command(args).await,
+        Command::Agents(args) => agents_command(args).await,
+        Command::Commands(args) => commands_command(args).await,
+        Command::Doctor(args) => doctor_command(args).await,
+        Command::Models(args) => models_command(args).await,
         Command::Auth(args) => auth_command(args).await,
     }
 }
@@ -563,12 +775,49 @@ async fn sessions_command(args: SessionsArgs) -> Result<i32, CliError> {
     let paths = runtime::config_paths(&workspace_root)?;
     let repository = SqliteRepository::open(runtime::database_path(&paths))?;
     let sessions = repository.list_sessions()?;
+
+    if let Some(query) = args.search.as_deref() {
+        let normalized = search::normalize_query(query);
+        let hits = search::search_sessions(&repository, &sessions, query, args.limit)
+            .map_err(CliError::Message)?;
+        if args.json {
+            println!("{}", serde_json::to_string(&hits)?);
+            return Ok(EXIT_SUCCESS);
+        }
+        if normalized.chars().count() < search::SEARCH_MIN_QUERY_CHARS {
+            println!("Search needs at least 2 characters.");
+            return Ok(EXIT_SUCCESS);
+        }
+        if hits.is_empty() {
+            println!("No sessions matched `{normalized}`.");
+            return Ok(EXIT_SUCCESS);
+        }
+        print!("{}", format_search_hits(&hits));
+        io::stdout().flush()?;
+        return Ok(EXIT_SUCCESS);
+    }
+
+    let had_sessions = !sessions.is_empty();
+    let sessions: Vec<SessionRecord> = match args.limit {
+        Some(limit) => sessions
+            .into_iter()
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .collect(),
+        None => sessions,
+    };
     if args.json {
         println!("{}", serde_json::to_string(&sessions)?);
         return Ok(EXIT_SUCCESS);
     }
     if sessions.is_empty() {
-        println!("No sessions yet. Run `opencode-rs run \"<prompt>\"` to create one.");
+        if had_sessions {
+            println!(
+                "No sessions shown (--limit {}).",
+                args.limit.unwrap_or_default()
+            );
+        } else {
+            println!("No sessions yet. Run `opencode-rs run \"<prompt>\"` to create one.");
+        }
         return Ok(EXIT_SUCCESS);
     }
     print!("{}", format_sessions_table(&sessions));
@@ -595,6 +844,42 @@ fn format_sessions_table(sessions: &[SessionRecord]) -> String {
         })
         .collect();
     render_table(&headers, &rows)
+}
+
+/// Human-readable search result blocks: one header line, a metadata line and
+/// up to two indented snippets per hit.
+fn format_search_hits(hits: &[search::SessionSearchHit]) -> String {
+    let mut output = String::new();
+    for (index, hit) in hits.iter().enumerate() {
+        if index > 0 {
+            output.push('\n');
+        }
+        let title = if hit.session.title.trim().is_empty() {
+            "(untitled)".to_owned()
+        } else {
+            hit.session.title.clone()
+        };
+        output.push_str(&format!("{}  {}\n", short_id(hit.session.id), title));
+        output.push_str(&format!(
+            "  {} · {} · {} match{} ({} title, {} message, {} tool) · {}\n",
+            hit.session.mode.as_str(),
+            format_utc_millis(hit.session.updated_at),
+            hit.match_count,
+            if hit.match_count == 1 { "" } else { "es" },
+            hit.title_matches,
+            hit.message_matches,
+            hit.tool_matches,
+            hit.session.workspace_path,
+        ));
+        for snippet in &hit.snippets {
+            output.push_str(&format!(
+                "  [{}] {}\n",
+                snippet.source.as_str(),
+                snippet.text
+            ));
+        }
+    }
+    output
 }
 
 fn short_id(id: Uuid) -> String {
@@ -633,40 +918,118 @@ fn format_utc_millis(millis: i64) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// `undo`
+// `undo` / `redo`
 // ---------------------------------------------------------------------------
+
+/// JSON result shared by `undo --json` and `redo --json`.
+#[derive(Debug, Serialize)]
+struct HistoryJson<'a> {
+    action: &'a str,
+    session_id: Uuid,
+    snapshot_id: Uuid,
+    restored_files: &'a [String],
+    undo_available: usize,
+    redo_available: usize,
+}
 
 async fn undo_command(args: UndoArgs) -> Result<i32, CliError> {
     let workspace_root = runtime::current_workspace_root()?;
-    let report = runtime::undo(&workspace_root, args.session).await?;
+    let outcome = history::undo(&workspace_root, args.session).await?;
+    print_history_outcome("undo", "Restored", &outcome, args.json)?;
+    Ok(EXIT_SUCCESS)
+}
+
+async fn redo_command(args: UndoArgs) -> Result<i32, CliError> {
+    let workspace_root = runtime::current_workspace_root()?;
+    let outcome = history::redo(&workspace_root, args.session).await?;
+    print_history_outcome("redo", "Redid", &outcome, args.json)?;
+    Ok(EXIT_SUCCESS)
+}
+
+fn print_history_outcome(
+    action: &str,
+    human_verb: &str,
+    outcome: &history::HistoryOutcome,
+    json: bool,
+) -> Result<(), CliError> {
+    if json {
+        let payload = HistoryJson {
+            action,
+            session_id: outcome.session_id,
+            snapshot_id: outcome.snapshot_id,
+            restored_files: &outcome.restored_files,
+            undo_available: outcome.undo_available,
+            redo_available: outcome.redo_available,
+        };
+        println!("{}", serde_json::to_string(&payload)?);
+        return Ok(());
+    }
     println!(
-        "Restored snapshot {} for session {}:",
-        short_id(report.snapshot.id),
-        short_id(report.session_id)
+        "{human_verb} snapshot {} for session {}:",
+        short_id(outcome.snapshot_id),
+        short_id(outcome.session_id)
     );
-    if report.restored_files.is_empty() {
+    if outcome.restored_files.is_empty() {
         println!("  (the snapshot recorded no files)");
     } else {
-        for file in &report.restored_files {
+        for file in &outcome.restored_files {
             println!("  {file}");
         }
     }
-    Ok(EXIT_SUCCESS)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // `models`
 // ---------------------------------------------------------------------------
 
-async fn models_command() -> Result<i32, CliError> {
+async fn models_command(args: ModelsArgs) -> Result<i32, CliError> {
     let workspace_root = runtime::current_workspace_root()?;
     let paths = runtime::config_paths(&workspace_root)?;
     let catalog = catalog_for(&paths)?;
     let config = load_config(&paths)?;
     let default_model = config.model_id_for_mode(AgentMode::Build);
+    if args.json {
+        let payload = ModelsJson {
+            default_model,
+            models: catalog
+                .models
+                .iter()
+                .map(|model| ModelJson {
+                    is_default: default_model == Some(model.id.as_str()),
+                    model,
+                })
+                .collect(),
+            providers: &catalog.providers,
+        };
+        println!("{}", serde_json::to_string(&payload)?);
+        return Ok(EXIT_SUCCESS);
+    }
     print!("{}", format_models_table(&catalog, default_model));
     io::stdout().flush()?;
     Ok(EXIT_SUCCESS)
+}
+
+/// `models --json` payload: the resolved default model id, every catalog model
+/// (with cost/capability fields and an `is_default` flag) and the provider
+/// definitions (ids, kinds, base URLs and API-key environment variable names —
+/// never key values).
+#[derive(Debug, Serialize)]
+struct ModelsJson<'a> {
+    default_model: Option<&'a str>,
+    models: Vec<ModelJson<'a>>,
+    providers: &'a [ProviderSpec],
+}
+
+/// One catalog model in `models --json`; the model fields are flattened so
+/// each entry has the same keys as the catalog (`id`, `provider`,
+/// `context_window`, `max_output`, `supports_thinking`, `supports_caching`,
+/// `input_cost_per_mtok`, `output_cost_per_mtok`) plus `is_default`.
+#[derive(Debug, Serialize)]
+struct ModelJson<'a> {
+    #[serde(flatten)]
+    model: &'a ModelSpec,
+    is_default: bool,
 }
 
 fn format_models_table(catalog: &ModelCatalog, default_model: Option<&str>) -> String {
@@ -764,6 +1127,560 @@ fn format_row(cells: &[&str], widths: &[usize]) -> String {
         }
     }
     line
+}
+
+// ---------------------------------------------------------------------------
+// `export`
+// ---------------------------------------------------------------------------
+
+/// JSON result of `export -o <file> --json`.
+#[derive(Debug, Serialize)]
+struct ExportJson<'a> {
+    session_id: Uuid,
+    title: &'a str,
+    path: String,
+    messages: usize,
+    bytes: usize,
+}
+
+async fn export_command(args: ExportArgs) -> Result<i32, CliError> {
+    let workspace_root = runtime::current_workspace_root()?;
+    let workspace_key = opencode_core::normalize_path(&workspace_root);
+    let paths = runtime::config_paths(&workspace_root)?;
+    let repository = SqliteRepository::open(runtime::database_path(&paths))?;
+    let session = match args.session {
+        Some(id) => repository
+            .get_session(id)?
+            .ok_or_else(|| CliError::Message(format!("session `{id}` was not found")))?,
+        None => {
+            let mut chosen = None;
+            for candidate in repository.list_sessions()? {
+                if candidate.workspace_path == workspace_key {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            chosen.ok_or_else(|| {
+                CliError::Message(
+                    "no sessions in this workspace to export: pass a session id or run a turn first"
+                        .to_owned(),
+                )
+            })?
+        }
+    };
+    let payload = transfer::export_session_json(&repository, &session)?;
+    match &args.output {
+        None => {
+            // stdout exports are always the T20 JSON payload, with or without --json.
+            print!("{payload}");
+            io::stdout().flush()?;
+        }
+        Some(path) => {
+            transfer::write_export_atomic(path, &payload)?;
+            let message_count = repository.load_messages(session.id)?.len();
+            if args.json {
+                let summary = ExportJson {
+                    session_id: session.id,
+                    title: &session.title,
+                    path: path.display().to_string(),
+                    messages: message_count,
+                    bytes: payload.len(),
+                };
+                println!("{}", serde_json::to_string(&summary)?);
+            } else {
+                let title = if session.title.trim().is_empty() {
+                    "(untitled)"
+                } else {
+                    session.title.trim()
+                };
+                println!(
+                    "Exported session {} \"{title}\" ({message_count} messages) to {}",
+                    session.id,
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(EXIT_SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
+// `import`
+// ---------------------------------------------------------------------------
+
+/// JSON result of `import --json`.
+#[derive(Debug, Serialize)]
+struct ImportJson<'a> {
+    session_id: Uuid,
+    title: &'a str,
+    mode: &'a str,
+    model_id: &'a str,
+    workspace_path: &'a str,
+    messages: usize,
+    parts: usize,
+}
+
+async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
+    let workspace_root = runtime::current_workspace_root()?;
+    let workspace_key = opencode_core::normalize_path(&workspace_root);
+    // Validate the file before opening SQLite or loading any other state, so a
+    // bad import is a pure read error and never leaves a database row behind.
+    let json = transfer::read_import_file(&args.file)?;
+    let parsed = transfer::parse_session_import(&json)?;
+    let paths = runtime::config_paths(&workspace_root)?;
+    let loaded = ConfigLoader::new(paths).load()?;
+    let repository = SqliteRepository::open(runtime::database_path(&loaded.paths))?;
+    let result = transfer::import_into_workspace(&repository, &workspace_key, &loaded, parsed)?;
+    if args.json {
+        let payload = ImportJson {
+            session_id: result.session.id,
+            title: &result.session.title,
+            mode: result.session.mode.as_str(),
+            model_id: &result.session.model_id,
+            workspace_path: &result.session.workspace_path,
+            messages: result.message_count,
+            parts: result.part_count,
+        };
+        println!("{}", serde_json::to_string(&payload)?);
+    } else {
+        println!("Imported session {}", result.session.id);
+        println!("  title: {}", result.session.title);
+        println!(
+            "  messages: {} ({} parts)",
+            result.message_count, result.part_count
+        );
+        println!(
+            "  mode: {} · model: {}",
+            result.session.mode.as_str(),
+            result.session.model_id
+        );
+    }
+    Ok(EXIT_SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
+// `review`
+// ---------------------------------------------------------------------------
+
+async fn review_command(args: ReviewArgs) -> Result<i32, CliError> {
+    let workspace_root = runtime::current_workspace_root()?;
+    let workspace_key = opencode_core::normalize_path(&workspace_root);
+    let paths = runtime::config_paths(&workspace_root)?;
+    let db_path = runtime::database_path(&paths);
+
+    if args.base.is_some() && args.source != CliReviewSource::Branch {
+        return Err(CliError::Message(
+            "`--base` can only be used with `--source branch`".to_owned(),
+        ));
+    }
+    if args
+        .base
+        .as_deref()
+        .is_some_and(|base| base.trim().is_empty())
+    {
+        return Err(CliError::Message("`--base` must not be empty".to_owned()));
+    }
+
+    let repository = SqliteRepository::open(&db_path)?;
+    let explicit = match args.session {
+        Some(id) => {
+            let session = repository
+                .get_session(id)?
+                .ok_or_else(|| CliError::Message(format!("session `{id}` was not found")))?;
+            if session.workspace_path != workspace_key {
+                return Err(CliError::Message(format!(
+                    "session `{}` belongs to a different workspace (`{}`)",
+                    session.id, session.workspace_path
+                )));
+            }
+            Some(session)
+        }
+        None => None,
+    };
+
+    let review = match args.source {
+        CliReviewSource::Session => {
+            let session = match explicit {
+                Some(session) => session,
+                None => {
+                    let mut chosen = None;
+                    for candidate in repository.list_sessions()? {
+                        if candidate.workspace_path == workspace_key
+                            && repository.latest_snapshot(candidate.id)?.is_some()
+                        {
+                            chosen = Some(candidate);
+                            break;
+                        }
+                    }
+                    chosen.ok_or_else(|| {
+                        CliError::Message(
+                            "no session with a snapshot to review in this workspace: pass a session id or run a turn that edits a file"
+                                .to_owned(),
+                        )
+                    })?
+                }
+            };
+            let manager =
+                GitSnapshotManager::with_default_state_dir(workspace_root.clone(), db_path.clone())
+                    .map_err(|error| {
+                        clean_snapshot_error("failed to open the snapshot store", error)
+                    })?;
+            manager
+                .review_session(session.id)
+                .await
+                .map_err(|error| clean_snapshot_error("failed to review session changes", error))?
+        }
+        CliReviewSource::Uncommitted | CliReviewSource::Branch => {
+            let source = args.source.as_storage_source();
+            let session_id = explicit
+                .as_ref()
+                .map(|session| session.id)
+                .unwrap_or_else(Uuid::nil);
+            let base = args.base.as_deref().map(str::trim).map(str::to_owned);
+            let root = workspace_root.clone();
+            let joined = tokio::task::spawn_blocking(move || {
+                review_git_changes(&root, session_id, source, base.as_deref())
+            })
+            .await
+            .map_err(|error| CliError::Message(format!("failed to review changes: {error}")))?;
+            joined.map_err(|error| clean_snapshot_error("failed to review changes", error))?
+        }
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string(&review)?);
+    } else {
+        print!("{}", format_review(&review, args.source, args.session));
+        io::stdout().flush()?;
+    }
+    Ok(EXIT_SUCCESS)
+}
+
+/// Map a snapshot/git review error to a clean CLI error: `Other` messages
+/// (for example "Not a git repository.") are already user-facing, everything
+/// else gets the operation context.
+fn clean_snapshot_error(context: &str, error: SnapshotError) -> CliError {
+    match error {
+        SnapshotError::Other(message) => CliError::Message(message),
+        other => CliError::Message(format!("{context}: {other}")),
+    }
+}
+
+/// Human-readable review summary: source/baseline header, changed-file table
+/// with status and +/- line counts, flags, totals and truncation notice.
+/// Unified diffs are only emitted by `--json`.
+fn format_review(
+    review: &SessionReview,
+    source: CliReviewSource,
+    explicit_session: Option<Uuid>,
+) -> String {
+    let mut output = String::new();
+    match source {
+        CliReviewSource::Session => {
+            output.push_str(&format!(
+                "Review source: session {}\n",
+                short_id(review.session_id)
+            ));
+            match &review.baseline {
+                Some(baseline) => output.push_str(&format!(
+                    "Baseline: snapshot {} ({} snapshot{})\n",
+                    short_id(baseline.snapshot_id),
+                    baseline.snapshots,
+                    if baseline.snapshots == 1 { "" } else { "s" }
+                )),
+                None => {
+                    output.push_str("Baseline: none (no snapshots are recorded for this session)\n")
+                }
+            }
+        }
+        CliReviewSource::Uncommitted | CliReviewSource::Branch => {
+            let default_label = match source {
+                CliReviewSource::Uncommitted => "Working tree",
+                CliReviewSource::Branch => "vs base",
+                CliReviewSource::Session => "Session",
+            };
+            let label = review
+                .label
+                .clone()
+                .unwrap_or_else(|| default_label.to_owned());
+            let branch = match review.current_branch.as_deref() {
+                Some(branch) => format!("branch {branch}"),
+                None => "detached HEAD".to_owned(),
+            };
+            let mut fields = vec![source.as_str().to_owned(), label, branch];
+            if let Some(base) = &review.base {
+                fields.push(format!("base {base}"));
+            }
+            if let Some(session) = explicit_session {
+                fields.push(format!("session {}", short_id(session)));
+            }
+            output.push_str(&format!("Review source: {}\n", fields.join(" · ")));
+        }
+    }
+    output.push('\n');
+
+    if review.files.is_empty() {
+        output.push_str("No changes.\n");
+    } else {
+        let headers = ["STATUS", "ADDED", "DELETED", "PATH", "FLAGS"];
+        let rows: Vec<Vec<String>> = review
+            .files
+            .iter()
+            .map(|file| {
+                let status = match file.status {
+                    ReviewFileStatus::Added => "added",
+                    ReviewFileStatus::Modified => "modified",
+                    ReviewFileStatus::Deleted => "deleted",
+                    ReviewFileStatus::Renamed => "renamed",
+                };
+                let path = match &file.old_path {
+                    Some(old) => format!("{old} -> {}", file.path),
+                    None => file.path.clone(),
+                };
+                let mut flags: Vec<&str> = Vec::new();
+                if file.binary {
+                    flags.push("binary");
+                }
+                if file.truncated {
+                    flags.push("truncated");
+                }
+                vec![
+                    status.to_owned(),
+                    format!("+{}", file.additions),
+                    format!("-{}", file.deletions),
+                    path,
+                    if flags.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        flags.join(", ")
+                    },
+                ]
+            })
+            .collect();
+        output.push_str(&render_table(&headers, &rows));
+    }
+    output.push_str(&format!(
+        "\nTotals: {} file{}, +{} -{}\n",
+        review.totals.files,
+        if review.totals.files == 1 { "" } else { "s" },
+        review.totals.additions,
+        review.totals.deletions
+    ));
+    if review.totals.truncated {
+        output.push_str(
+            "Truncated: yes — the review hit its bounds (at most 200 files, 64 KiB per diff, 512 KiB total).\n",
+        );
+    }
+    if !review.files.is_empty() {
+        output.push_str(
+            "Unified diffs are omitted here; use `--json` for the bounded per-file patches.\n",
+        );
+    }
+    output
+}
+
+// ---------------------------------------------------------------------------
+// `mcp list`, `agents list`, `commands list`
+// ---------------------------------------------------------------------------
+
+async fn mcp_command(args: McpArgs) -> Result<i32, CliError> {
+    match args.command {
+        McpCommand::List(list) => mcp_list_command(list).await,
+    }
+}
+
+async fn mcp_list_command(args: ListArgs) -> Result<i32, CliError> {
+    let workspace_root = runtime::current_workspace_root()?;
+    let paths = runtime::config_paths(&workspace_root)?;
+    let list = inventory::mcp_list(&paths).await?;
+    if args.json {
+        println!("{}", serde_json::to_string(&list)?);
+        return Ok(EXIT_SUCCESS);
+    }
+    if list.servers.is_empty() {
+        println!(
+            "No MCP servers configured in the global config ({}).",
+            paths.global_config.display()
+        );
+        return Ok(EXIT_SUCCESS);
+    }
+    let headers = [
+        "NAME",
+        "TRANSPORT",
+        "ENABLED",
+        "CONNECTED",
+        "STATUS",
+        "AUTH",
+        "TOOLS",
+        "PROMPTS",
+        "RESOURCES",
+        "TEMPLATES",
+    ];
+    let rows: Vec<Vec<String>> = list
+        .servers
+        .iter()
+        .map(|server| {
+            vec![
+                server.name.clone(),
+                server.transport.clone(),
+                yes_no(server.enabled).to_owned(),
+                yes_no(server.connected).to_owned(),
+                server.status.clone(),
+                server.auth.state.clone(),
+                server.tools.to_string(),
+                server.prompts.to_string(),
+                server.resources.to_string(),
+                server.resource_templates.to_string(),
+            ]
+        })
+        .collect();
+    print!("{}", render_table(&headers, &rows));
+    let errors: Vec<&inventory::McpServerRow> = list
+        .servers
+        .iter()
+        .filter(|server| server.error.is_some())
+        .collect();
+    if !errors.is_empty() {
+        println!("\nErrors:");
+        for server in errors {
+            if let Some(error) = &server.error {
+                println!("  {}: {error}", server.name);
+            }
+        }
+    }
+    let auth_notes: Vec<&inventory::McpServerRow> = list
+        .servers
+        .iter()
+        .filter(|server| server.auth.message.is_some())
+        .collect();
+    if !auth_notes.is_empty() {
+        println!("\nAuth notes:");
+        for server in auth_notes {
+            if let Some(message) = &server.auth.message {
+                println!("  {}: {message}", server.name);
+            }
+        }
+    }
+    println!(
+        "\n`mcp list` connects enabled servers (10s startup timeout each) to report live counts; disabled servers are never spawned. Interactive OAuth sign-in is desktop-only: the CLI uses stored tokens and refreshes them silently."
+    );
+    io::stdout().flush()?;
+    Ok(EXIT_SUCCESS)
+}
+
+async fn agents_command(args: AgentsArgs) -> Result<i32, CliError> {
+    match args.command {
+        AgentsCommand::List(list) => agents_list_command(list).await,
+    }
+}
+
+async fn agents_list_command(args: ListArgs) -> Result<i32, CliError> {
+    let workspace_root = runtime::current_workspace_root()?;
+    let paths = runtime::config_paths(&workspace_root)?;
+    let loaded = inventory::agents_list(&paths)?;
+    if args.json {
+        println!("{}", serde_json::to_string(&loaded)?);
+        return Ok(EXIT_SUCCESS);
+    }
+    let headers = ["NAME", "MODE", "SCOPE", "MODEL", "TOOLS", "DESCRIPTION"];
+    let rows: Vec<Vec<String>> = loaded
+        .agents
+        .iter()
+        .map(|agent| {
+            vec![
+                agent.name.clone(),
+                agent.mode.clone(),
+                agent.scope.clone(),
+                agent
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| "automatic".to_owned()),
+                agent.tools.clone(),
+                if agent.description.trim().is_empty() {
+                    "(no description)".to_owned()
+                } else {
+                    agent.description.clone()
+                },
+            ]
+        })
+        .collect();
+    print!("{}", render_table(&headers, &rows));
+    println!(
+        "\nBuilt-ins: `build` (main chat), `explore` and `general` (subagent tool). `automatic` model = the selected chat model; custom agents live in `.opencode/agents/*.md` (project) and the global agents directory."
+    );
+    io::stdout().flush()?;
+    print_notices(&loaded.notices);
+    Ok(EXIT_SUCCESS)
+}
+
+async fn commands_command(args: CommandsArgs) -> Result<i32, CliError> {
+    match args.command {
+        CommandsCommand::List(list) => commands_list_command(list).await,
+    }
+}
+
+async fn commands_list_command(args: ListArgs) -> Result<i32, CliError> {
+    let workspace_root = runtime::current_workspace_root()?;
+    let paths = runtime::config_paths(&workspace_root)?;
+    let loaded = inventory::commands_list(&paths)?;
+    if args.json {
+        println!("{}", serde_json::to_string(&loaded)?);
+        return Ok(EXIT_SUCCESS);
+    }
+    let headers = ["NAME", "SCOPE", "HINT", "DESCRIPTION"];
+    let rows: Vec<Vec<String>> = loaded
+        .commands
+        .iter()
+        .map(|command| {
+            let scope = if command.shadowed {
+                format!("{} (shadowed)", command.scope)
+            } else if command.overrides_global {
+                format!("{} (overrides global)", command.scope)
+            } else {
+                command.scope.clone()
+            };
+            vec![
+                command.name.clone(),
+                scope,
+                command.hint.clone().unwrap_or_else(|| "-".to_owned()),
+                command
+                    .description
+                    .clone()
+                    .filter(|description| !description.trim().is_empty())
+                    .unwrap_or_else(|| "(no description)".to_owned()),
+            ]
+        })
+        .collect();
+    print!("{}", render_table(&headers, &rows));
+    println!(
+        "\nBuilt-ins are TUI slash commands. Custom commands are `.opencode/commands/*.md` files (project overrides global); use `--json` for hints and prompt templates."
+    );
+    io::stdout().flush()?;
+    print_notices(&loaded.notices);
+    Ok(EXIT_SUCCESS)
+}
+
+fn print_notices(notices: &[String]) {
+    for notice in notices {
+        eprintln!("warning: {notice}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `doctor`
+// ---------------------------------------------------------------------------
+
+async fn doctor_command(args: DoctorArgs) -> Result<i32, CliError> {
+    let workspace_root = runtime::current_workspace_root()?;
+    let paths = runtime::config_paths(&workspace_root)?;
+    let report = doctor::build_report(&workspace_root, &paths);
+    if args.json {
+        println!("{}", serde_json::to_string(&report)?);
+    } else {
+        print!("{}", doctor::format_report(&report));
+        io::stdout().flush()?;
+    }
+    Ok(if report.ok { EXIT_SUCCESS } else { EXIT_ERROR })
 }
 
 // ---------------------------------------------------------------------------
