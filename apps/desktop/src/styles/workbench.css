@@ -2930,6 +2930,26 @@ html[data-resolved-scheme='light'] .md-body th {
   color: var(--danger-text);
 }
 
+/* T60: "Accept all in this chat" is a secondary action with a warning icon. */
+.permission-choice-all {
+  border-style: dashed;
+}
+
+.permission-choice-all .choice-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.permission-choice-all .choice-label svg {
+  flex: none;
+  color: var(--warn-text);
+}
+
+.permission-choice-all:hover:not(:disabled) {
+  border-color: var(--warn-text);
+}
+
 .permission-choice.is-chosen:disabled {
   opacity: 0.85;
 }
@@ -7535,20 +7555,6 @@ html[data-resolved-scheme='light'] .md-body th {
   max-width: min(280px, 52%);
 }
 
-.composer-plan-indicator {
-  display: inline-flex;
-  align-items: center;
-  flex: none;
-  padding: 3px 8px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.04);
-  color: var(--text-secondary);
-  font-size: 11.5px;
-  line-height: 1.35;
-  white-space: nowrap;
-}
-
 .composer-actions {
   flex: none;
   margin-left: auto;
@@ -8758,21 +8764,24 @@ html[data-resolved-scheme='light'] .md-body th {
   line-height: 1.5;
 }
 
-/* Composer compact agent dropdown (Preferences → Show agent ON) */
-.composer-agent {
+/* Composer per-chat access-mode control (T60: Ask / Accept edits / Accept all).
+   Mirrors the old compact toolbar dropdown's footprint while adding a warning
+   tint + dot whenever Accept all is active. */
+.composer-access {
   position: relative;
   flex: none;
   display: inline-flex;
   align-items: center;
 }
 
-.composer-agent-trigger {
+.composer-access-trigger {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
+  min-height: 29px;
   padding: 4px 7px;
-  border: 0;
-  border-radius: 6px;
+  border: 1px solid transparent;
+  border-radius: 7px;
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
@@ -8783,30 +8792,52 @@ html[data-resolved-scheme='light'] .md-body th {
   cursor: pointer;
 }
 
-.composer-agent-trigger:hover:not(:disabled),
-.composer-agent-trigger[aria-expanded='true'] {
+.composer-access-trigger:hover:not(:disabled),
+.composer-access-trigger[aria-expanded='true'] {
   background: rgba(255, 255, 255, 0.055);
   color: var(--text-primary);
 }
 
-.composer-agent-trigger:focus-visible {
+.composer-access-trigger:focus-visible {
   outline: 2px solid #aaa;
   outline-offset: 1px;
 }
 
-.composer-agent-trigger:disabled {
+.composer-access-trigger:disabled {
   opacity: 0.55;
   cursor: default;
 }
 
-.composer-agent-menu {
+.composer-access.is-accept-all .composer-access-trigger {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.composer-access.is-accept-all .composer-access-trigger:hover:not(:disabled),
+.composer-access.is-accept-all .composer-access-trigger[aria-expanded='true'] {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  filter: brightness(1.1);
+}
+
+.composer-access-dot {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  margin-left: 1px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.composer-access-menu {
   position: absolute;
-  left: -2px;
+  right: 0;
   bottom: calc(100% + 8px);
   z-index: 40;
   display: flex;
   flex-direction: column;
-  width: 236px;
+  width: 292px;
+  max-width: min(292px, calc(100vw - 24px));
   padding: 4px;
   border: 1px solid var(--border-strong);
   border-radius: 10px;
@@ -8814,7 +8845,7 @@ html[data-resolved-scheme='light'] .md-body th {
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
 }
 
-.composer-agent-option {
+.composer-access-option {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -8830,17 +8861,17 @@ html[data-resolved-scheme='light'] .md-body th {
   cursor: pointer;
 }
 
-.composer-agent-option:hover,
-.composer-agent-option:focus-visible {
+.composer-access-option:hover,
+.composer-access-option:focus-visible {
   background: rgba(255, 255, 255, 0.07);
   outline: none;
 }
 
-.composer-agent-option.is-active {
+.composer-access-option.is-active {
   background: rgba(255, 255, 255, 0.05);
 }
 
-.composer-agent-option-top {
+.composer-access-option-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -8851,9 +8882,13 @@ html[data-resolved-scheme='light'] .md-body th {
   font-weight: 500;
 }
 
-.composer-agent-option-desc {
+.composer-access-option.is-accept-all .composer-access-option-top {
+  color: var(--warn-text);
+}
+
+.composer-access-option-desc {
   color: var(--text-muted);
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 1.4;
 }
 
@@ -9034,13 +9069,17 @@ html[data-resolved-scheme='light'] .followup-queue-action:hover:not(:disabled),
 html[data-resolved-scheme='light'] .followup-queue-icon:hover:not(:disabled) { background: rgba(40, 35, 25, 0.07); color: #1f1e1b; }
 html[data-resolved-scheme='light'] .followup-queue-edit-input { background: #ffffff; border-color: #c9c4b9; color: #1f1e1b; }
 html[data-resolved-scheme='light'] .followup-queue-edit-input:focus { border-color: #8f897d; }
-html[data-resolved-scheme='light'] .composer-agent-trigger:hover:not(:disabled),
-html[data-resolved-scheme='light'] .composer-agent-trigger[aria-expanded='true'] { background: rgba(0, 0, 0, 0.065); color: #1f1e1b; }
-html[data-resolved-scheme='light'] .composer-agent-menu { background: #ffffff; border-color: #c9c4b9; box-shadow: 0 12px 30px rgba(40, 35, 25, 0.16); }
-html[data-resolved-scheme='light'] .composer-agent-option:hover,
-html[data-resolved-scheme='light'] .composer-agent-option:focus-visible { background: rgba(0, 0, 0, 0.055); }
-html[data-resolved-scheme='light'] .composer-agent-option.is-active { background: rgba(0, 0, 0, 0.04); }
-html[data-resolved-scheme='light'] .composer-plan-indicator { background: rgba(0, 0, 0, 0.055); color: var(--text-secondary); }
+html[data-resolved-scheme='light'] .composer-access-trigger:hover:not(:disabled),
+html[data-resolved-scheme='light'] .composer-access-trigger[aria-expanded='true'] { background: rgba(0, 0, 0, 0.065); color: #1f1e1b; }
+html[data-resolved-scheme='light'] .composer-access.is-accept-all .composer-access-trigger,
+html[data-resolved-scheme='light'] .composer-access.is-accept-all .composer-access-trigger:hover:not(:disabled),
+html[data-resolved-scheme='light'] .composer-access.is-accept-all .composer-access-trigger[aria-expanded='true'] { background: var(--warn-bg); color: var(--warn-text); filter: none; }
+html[data-resolved-scheme='light'] .composer-access-menu { background: #ffffff; border-color: #c9c4b9; box-shadow: 0 12px 30px rgba(40, 35, 25, 0.16); }
+html[data-resolved-scheme='light'] .composer-access-option:hover,
+html[data-resolved-scheme='light'] .composer-access-option:focus-visible { background: rgba(0, 0, 0, 0.055); }
+html[data-resolved-scheme='light'] .composer-access-option.is-active { background: rgba(0, 0, 0, 0.04); }
+html[data-resolved-scheme='light'] .composer-access-option.is-accept-all .composer-access-option-top { color: var(--warn-text); }
+html[data-resolved-scheme='light'] .permission-choice-all .choice-label svg { color: var(--warn-text); }
 html[data-resolved-scheme='light'] .composer-explore-note { color: var(--text-muted); }
 html[data-resolved-scheme='light'] .composer-popup { background: #ffffff; border-color: #c9c4b9; box-shadow: 0 14px 36px rgba(40, 35, 25, 0.16), 0 2px 8px rgba(40, 35, 25, 0.08); }
 html[data-resolved-scheme='light'] .composer-popup-row:hover,
@@ -15031,7 +15070,7 @@ html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='def
 html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) .palette-panel,
 html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) .model-picker-panel,
 html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) .terminal-context-menu,
-html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) .composer-agent-menu,
+html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) .composer-access-menu,
 html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) .composer-popup {
   background: var(--preset-elevated);
   border-color: var(--preset-border-strong);

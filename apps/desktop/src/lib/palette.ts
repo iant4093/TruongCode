@@ -4,7 +4,7 @@
 // No React/DOM/Tauri here so filtering/order/selection are unit-testable and
 // shared by `CommandPalette.tsx` and `App.tsx`.
 
-import type { AgentMode, HomeSession } from '../contract';
+import type { HomeSession } from '../contract';
 import { homeSessionProject, homeSessionTitle, sortHomeSessions } from './home';
 import { orderPinnedFirst } from './sessionState';
 import type { ShortcutHints } from './view';
@@ -35,7 +35,6 @@ export type PaletteCommandId =
   | 'review'
   | 'browser'
   | 'toggle-terminal'
-  | 'toggle-mode'
   | 'compact'
   | 'open-model'
   | 'cycle-variant'
@@ -43,7 +42,7 @@ export type PaletteCommandId =
 
 export interface PaletteCommand {
   id: PaletteCommandId;
-  /** Primary row label (dynamic for toggle-inspector / toggle-mode). */
+  /** Primary row label (dynamic for toggle-inspector). */
   label: string;
   /** One-line explanation used for search + the row tooltip. */
   description: string;
@@ -64,7 +63,6 @@ export interface PaletteCommandInput {
   /** True while a turn is running. */
   busy: boolean;
   inspectorOpen: boolean;
-  mode: AgentMode;
   /** True when alt+up / alt+down has a target session. */
   canPrevious: boolean;
   canNext: boolean;
@@ -78,8 +76,7 @@ export interface PaletteCommandInput {
  * jump around and keyboard navigation can skip them.
  */
 export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
-  const { hints, hasSession, busy, inspectorOpen, mode, canPrevious, canNext, canCycleVariant } =
-    input;
+  const { hints, hasSession, busy, inspectorOpen, canPrevious, canNext, canCycleVariant } = input;
   const noSession = hasSession ? undefined : 'No active session';
   const busyReason = busy ? 'Unavailable while a turn is running' : undefined;
   const commands: PaletteCommand[] = [
@@ -252,14 +249,6 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       description: 'Show or hide the integrated terminal',
       keywords: ['terminal', 'shell', 'pty', 'console', 'bash', 'zsh', 'panel', 'bottom', '⌘j', 'ctrl+j'],
       shortcut: hints.terminal,
-    },
-    {
-      id: 'toggle-mode',
-      label: mode === 'plan' ? 'Switch to Build mode' : 'Switch to Plan mode',
-      description: mode === 'plan' ? 'Allow edits and commands again' : 'Read-only planning before edits',
-      keywords: ['plan', 'build', 'mode', 'read-only'],
-      disabled: mode === 'explore' || busy,
-      disabledReason: mode === 'explore' ? 'Subagent sessions stay read-only' : busyReason,
     },
     {
       id: 'compact',

@@ -1,8 +1,9 @@
 // Typed, validated UI preferences persisted in localStorage (T9 + T10 + T40).
 //
 // Presentation-only settings that apply immediately and survive restarts:
-// Show agent, spellcheck, auto-accept permissions, colour scheme (Dark / Light
-// / System), UI zoom (90–120%), reduce motion (System/On/Off), UI & code font
+// spellcheck, the default auto-accept fallback for chats, colour scheme
+// (Dark / Light / System), UI zoom (90–120%), reduce motion (System/On/Off),
+// UI & code font
 // stacks, desktop notification toggles (Agent/Permissions/Errors), in-app
 // sound toggles (Agent/Permissions/Errors/Interface), sound pack + master
 // volume (T40), theme preset (T40), hidden model ids and the model picker's
@@ -49,11 +50,14 @@ export type InterfaceLayout = 'side' | 'top';
 export type FollowUpBehavior = 'steer' | 'queue';
 
 export interface UiPreferences {
-  /** Show the compact composer agent dropdown (OpenCode default ON: `general.showCustomAgents`). */
-  showAgent: boolean;
   /** Enable browser spellcheck on the composer textarea (default ON). */
   spellcheck: boolean;
-  /** Auto-answer incoming permission prompts with allow-once (default OFF). Global Deny rules stay absolute. */
+  /**
+   * T60: fallback access mode for chats that have no explicit per-chat choice
+   * (`true` = Accept all, `false` = Ask). Per-chat overrides live in
+   * `truongcode.ui.accessModes.v1` and are never overwritten by this pref.
+   * Global Deny rules stay absolute.
+   */
   autoAcceptPermissions: boolean;
   /** T55: what Enter does while a turn runs — steer the running turn (default) or queue a follow-up. */
   followUpBehavior: FollowUpBehavior;
@@ -105,9 +109,6 @@ export interface UiPreferences {
 export const PREFS_STORAGE_KEY = 'truongcode.ui.preferences.v1';
 
 export const DEFAULT_PREFERENCES: UiPreferences = {
-  // OpenCode 2.5.1 default: `show_agent: true` (composer agent picker; when
-  // hidden the Build agent still applies).
-  showAgent: true,
   spellcheck: true,
   autoAcceptPermissions: false,
   followUpBehavior: 'steer',
@@ -249,7 +250,6 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
   const openTabs = normalizeOpenTabs(raw.openTabs).slice(0, MAX_OPEN_TABS);
   const activeTabId = normalizeActiveTabId(openTabs, raw.activeTabId);
   return {
-    showAgent: boolOr(raw.showAgent, DEFAULT_PREFERENCES.showAgent),
     spellcheck: boolOr(raw.spellcheck, DEFAULT_PREFERENCES.spellcheck),
     autoAcceptPermissions: boolOr(raw.autoAcceptPermissions, DEFAULT_PREFERENCES.autoAcceptPermissions),
     // T55: missing/corrupt values fall back to the OpenCode default (Steer).

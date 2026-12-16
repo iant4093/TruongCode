@@ -2,12 +2,21 @@
 // decision is in flight until the runtime's `permission_resolved` event
 // removes the request from the queue. The host keys this component by request
 // id, so a queued follow-up gets a fresh dialog.
-import { useEffect, useRef, useState } from 'react';
-import { ShieldAlert } from 'lucide-react';
+//
+// T60: besides the three wire decisions (allow / allow_always / deny), the
+// modal offers "Accept all in this chat" — it answers the current request
+// allow-once and flips the root chat's access mode to `acceptAll`, so later
+// `ask` requests in that chat are auto-approved without another modal. Deny
+// rules stay absolute in the Rust permission engine.
+import { Fragment, useEffect, useRef, useState } from 'react';
+import { ShieldAlert, ShieldCheck } from 'lucide-react';
 import type { PermissionDecision, PermissionRequest } from '../contract';
+import { type AccessMode, accessModeLabel } from '../lib/accessMode';
 import {
+  ACCEPT_ALL_IN_CHAT_HINT,
   PERMISSION_CHOICES,
   choiceForKey,
+  isAcceptAllInChatKey,
   permissionActionLabel,
   type PermissionTone,
 } from '../lib/permission';
@@ -27,15 +36,24 @@ function choiceClass(tone: PermissionTone): string {
 export function PermissionModal({
   request,
   onDecide,
+  accessMode,
+  onAcceptAllInChat,
 }: {
   request: PermissionRequest;
   onDecide: (
     decision: PermissionDecision,
   ) => Promise<{ ok: boolean; message?: string }>;
+  /** T60: effective access mode of the request's root chat, shown for context. */
+  accessMode?: AccessMode;
+  /**
+   * T60: allow the current request once AND set the root chat's access mode to
+   * `acceptAll`. Returns the same result shape as `onDecide`.
+   */
+  onAcceptAllInChat?: () => Promise<{ ok: boolean; message?: string }>;
 }) {
   const [submitting, setSubmitting] = useState(false);
   const [awaiting, setAwaiting] = useState(false);
-  const [chosen, setChosen] = useState<PermissionDecision | null>(null);
+  const [chosen, setChosen] = useState<PermissionDecision | 'accept-all' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const allowRef = useRef<HTMLButtonElement>(null);
@@ -55,6 +73,32 @@ export function PermissionModal({
     setError(null);
     try {
       const result = await onDecide(decision);
+      if (destroyed.current) return;
+      if (result.ok) {
+        setSubmitting(false);
+        setAwaiting(true);
+        return;
+      }
+      setSubmitting(false);
+      setAwaiting(false);
+      setChosen(null);
+      setError(result.message ?? 'The runtime did not accept that decision.');
+    } catch {
+      if (destroyed.current) return;
+      setSubmitting(false);
+      setAwaiting(false);
+      setChosen(null);
+      setError('Unexpected error while sending the decision.');
+    }
+  }
+
+  async function decideAcceptAllInChat() {
+    if (submitting || awaiting || onAcceptAllInChat === undefined) return;
+    setSubmitting(true);
+    setChosen('accept-all');
+    setError(null);
+    try {
+      const result = await onAcceptAllInChat();
       if (destroyed.current) return;
       if (result.ok) {
         setSubmitting(false);
@@ -120,16 +164,24 @@ export function PermissionModal({
       if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
       if (submitting || awaiting) return;
       const choice = choiceForKey(event.key);
-      if (!choice) return;
-      event.preventDefault();
-      event.stopPropagation();
-      void decide(choice.decision);
+      if (choice) {
+        event.preventDefault();
+        event.stopPropagation();
+        void decide(choice.decision);
+        return;
+      }
+      if (onAcceptAllInChat !== undefined && isAcceptAllInChatKey(event.key)) {
+        event.preventDefault();
+        event.stopPropagation();
+        void decideAcceptAllInChat();
+      }
     };
     window.addEventListener('keydown', handleWindowKeydown, true);
     return () => window.removeEventListener('keydown', handleWindowKeydown, true);
-    // `decide` closes over the current submitting/awaiting flags.
+    // `decide` / `decideAcceptAllInChat` close over the current
+    // submitting/awaiting flags and the host callbacks.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [submitting, awaiting, onDecide]);
+  }, [submitting, awaiting, onDecide, onAcceptAllInChat]);
 
   // Keep focus inside the dialog while every button is disabled awaiting the
   // runtime; land back on Allow once when an error re-enables the choices.
@@ -185,30 +237,67 @@ export function PermissionModal({
               <span className="permission-desc">{request.description}</span>
             </div>
           )}
+          {accessMode !== undefined && (
+            <div className="permission-row">
+              <span className="permission-label">Access</span>
+              <span className="permission-value" data-testid="permission-chat-access">
+                <Badge tone={accessMode === 'acceptAll' ? 'warn' : 'muted'}>
+                  {accessModeLabel(accessMode)}
+                </Badge>
+              </span>
+            </div>
+          )}
         </div>
 
         <div className="permission-choices" role="group" aria-label="Permission decision">
           {PERMISSION_CHOICES.map((choice) => {
             const pendingChoice = chosen === choice.decision && (submitting || awaiting);
             return (
-              <button
-                key={choice.decision}
-                ref={choice.decision === 'allow' ? allowRef : undefined}
-                type="button"
-                className={`${choiceClass(choice.tone)}${pendingChoice ? ' is-chosen' : ''}`}
-                data-decision={choice.decision}
-                disabled={submitting || awaiting}
-                onClick={() => void decide(choice.decision)}
-              >
-                <kbd className="keycap choice-key">{choice.hint}</kbd>
-                <span className="choice-body">
-                  <span className="choice-label">{choice.label}</span>
-                  <span className="choice-desc">{choice.description}</span>
-                </span>
-                {pendingChoice && (
-                  <span className="choice-state">{awaiting ? 'Confirming…' : 'Sending…'}</span>
+              <Fragment key={choice.decision}>
+                {choice.decision === 'deny' && onAcceptAllInChat !== undefined && (
+                  <button
+                    type="button"
+                    className={`button permission-choice tone-secondary permission-choice-all${
+                      chosen === 'accept-all' && (submitting || awaiting) ? ' is-chosen' : ''
+                    }`}
+                    data-decision="accept-all"
+                    disabled={submitting || awaiting}
+                    onClick={() => void decideAcceptAllInChat()}
+                  >
+                    <kbd className="keycap choice-key">{ACCEPT_ALL_IN_CHAT_HINT}</kbd>
+                    <span className="choice-body">
+                      <span className="choice-label">
+                        <ShieldCheck size={13} aria-hidden="true" />
+                        Accept all in this chat
+                      </span>
+                      <span className="choice-desc">
+                        Allow once and auto-allow every permission request in this chat. Deny
+                        rules still apply.
+                      </span>
+                    </span>
+                    {chosen === 'accept-all' && (submitting || awaiting) && (
+                      <span className="choice-state">{awaiting ? 'Confirming…' : 'Sending…'}</span>
+                    )}
+                  </button>
                 )}
-              </button>
+                <button
+                  ref={choice.decision === 'allow' ? allowRef : undefined}
+                  type="button"
+                  className={`${choiceClass(choice.tone)}${pendingChoice ? ' is-chosen' : ''}`}
+                  data-decision={choice.decision}
+                  disabled={submitting || awaiting}
+                  onClick={() => void decide(choice.decision)}
+                >
+                  <kbd className="keycap choice-key">{choice.hint}</kbd>
+                  <span className="choice-body">
+                    <span className="choice-label">{choice.label}</span>
+                    <span className="choice-desc">{choice.description}</span>
+                  </span>
+                  {pendingChoice && (
+                    <span className="choice-state">{awaiting ? 'Confirming…' : 'Sending…'}</span>
+                  )}
+                </button>
+              </Fragment>
             );
           })}
         </div>
@@ -233,6 +322,11 @@ export function PermissionModal({
           <span>
             <kbd className="keycap">A</kbd> always allow
           </span>
+          {onAcceptAllInChat !== undefined && (
+            <span>
+              <kbd className="keycap">{ACCEPT_ALL_IN_CHAT_HINT}</kbd> accept all in chat
+            </span>
+          )}
           <span>
             <kbd className="keycap">N</kbd> / <kbd className="keycap">Esc</kbd> deny
           </span>

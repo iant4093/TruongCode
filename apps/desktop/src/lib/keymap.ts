@@ -75,7 +75,6 @@ export type KeymapActionId =
   | 'toggleAutoAccept'
   | 'pickModel'
   | 'cycleVariant'
-  | 'toggleMode'
   | 'toggleTerminal'
   | 'focusComposer';
 
@@ -269,8 +268,9 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
   {
     id: 'toggleAutoAccept',
     group: 'sessions',
-    label: 'Toggle auto-accept',
-    description: 'Toggle auto-accept permissions (new prompts allow once)',
+    label: 'Toggle auto-accept default',
+    description:
+      'Toggle the default access mode for chats without an explicit choice (Accept all / Ask)',
     defaults: { mac: ['Mod+Shift+A'], other: ['Mod+Shift+A'] },
   },
   {
@@ -287,16 +287,6 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     label: 'Cycle reasoning variant',
     description: 'Cycle the active model’s reasoning variant (wraps to Default)',
     defaults: { mac: ['Mod+Shift+D'], other: ['Mod+Shift+D'] },
-  },
-  {
-    id: 'toggleMode',
-    group: 'models',
-    label: 'Toggle Build / Plan mode',
-    description: 'Toggle Build ↔ Plan mode (Explore stays read-only)',
-    defaults: {
-      mac: ['Mod+.', 'Mod+Shift+.'],
-      other: ['Mod+.', 'Mod+Shift+.'],
-    },
   },
   {
     id: 'toggleTerminal',

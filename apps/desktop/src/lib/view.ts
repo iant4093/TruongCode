@@ -5,7 +5,7 @@
 // reducer lives in `workbench.ts`, host I/O in `contract.ts`.
 
 import type { ModelDto, SessionDto } from '../contract';
-import { formatRelativeTime, modeLabel, modelDisplayName } from './format';
+import { formatRelativeTime, modelDisplayName } from './format';
 import {
   KEYMAP_ACTIONS,
   ariaKeyshortcuts,
@@ -52,8 +52,6 @@ export interface ShortcutHints {
   focusComposer: string;
   /** mod+shift+d — cycle the active model's reasoning variant. */
   cycleVariant: string;
-  /** mod+. — toggle Build / Plan mode. */
-  cycleMode: string;
   /** alt+up — previous top-level session in this workspace. */
   previousSession: string;
   /** alt+down — next top-level session in this workspace. */
@@ -108,7 +106,6 @@ export function shortcutHints(isMac: boolean, overrides: KeymapOverrides = {}): 
     modelPicker: label('pickModel'),
     focusComposer: label('focusComposer'),
     cycleVariant: label('cycleVariant'),
-    cycleMode: label('toggleMode'),
     previousSession: label('previousSession'),
     nextSession: label('nextSession'),
     rename: label('renameSession'),
@@ -295,12 +292,13 @@ export function modelOptions(
 }
 
 /**
- * Restrained one-line meta for a sidebar session row: `Build · 5m ago`, or
- * `Subagent · 2h ago` for nested child sessions.
+ * Restrained one-line meta for a sidebar session row: the relative last-used
+ * time, or `Subagent · 2h ago` for nested child sessions. T60 removed the
+ * artificial Build/Plan label from top-level rows (straight agentic flow).
  */
 export function sessionMeta(session: SessionDto, nowMs: number = Date.now()): string {
-  const kind = session.parent_id ? 'Subagent' : modeLabel(session.mode);
-  return `${kind} · ${formatRelativeTime(session.updated_at, nowMs)}`;
+  const relative = formatRelativeTime(session.updated_at, nowMs);
+  return session.parent_id ? `Subagent · ${relative}` : relative;
 }
 
 /** Title-cased tool status for inspector and tool-row badges. */

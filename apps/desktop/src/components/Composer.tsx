@@ -6,10 +6,11 @@
 // boundary; Queue (T23) parks it for auto-send after the turn; Alt+Enter always
 // does the other one), opencode-style `/` command and `@` workspace-file
 // popups, focus handling driven by `focusSignal`, and the composer-centric
-// toolbar: the optional Build/Plan agent dropdown, the model trigger (opens
-// the App-owned searchable model picker dialog) and the reasoning-variant
-// dropdown live inside the card, while the footer shows only the current
-// project switcher plus workspace path like OpenCode's `project ⌄ /path`.
+// toolbar: the per-chat access-mode control (T60: Ask / Accept edits / Accept
+// all — there is no Build/Plan picker), the model trigger (opens the App-owned
+// searchable model picker dialog) and the reasoning-variant dropdown live
+// inside the card, while the footer shows only the current project switcher
+// plus workspace path like OpenCode's `project ⌄ /path`.
 // Prompt history (T18): ArrowUp on the first line recalls older sent prompts
 // and ArrowDown on the last line walks forward again; multi-line caret
 // movement is never hijacked. Keyboard hints live in the textarea tooltip/aria
@@ -47,6 +48,9 @@ import {
   MessageSquare,
   Plus,
   Quote as QuoteIcon,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Square,
   Terminal,
@@ -101,6 +105,12 @@ import {
   type MentionGroup,
   type MentionItem,
 } from '../lib/composer';
+import {
+  ACCESS_MODE_OPTIONS,
+  accessModeDescription,
+  accessModeLabel,
+  type AccessMode,
+} from '../lib/accessMode';
 import { caretOnFirstLine, caretOnLastLine, type HistoryDirection } from '../lib/drafts';
 import { describeError } from '../lib/format';
 import { MAX_QUEUE_ITEMS, resolveComposerSubmitAction } from '../lib/followups';
@@ -132,12 +142,6 @@ import { WORKTREE_MENU_ID } from './WorktreeMenu';
 const MIN_HEIGHT = 46;
 const MAX_HEIGHT = 192;
 
-/** Compact composer agent dropdown options (only when Show agent is ON). */
-const AGENT_OPTIONS = [
-  { value: 'build', label: 'Build', description: 'Write files and run tools' },
-  { value: 'plan', label: 'Plan', description: 'Read-only planning — no edits or shell' },
-] as const;
-
 type PopupItem =
   | { kind: 'command'; command: ComposerCommand }
   | MentionItem;
@@ -158,8 +162,8 @@ function ComposerImpl({
   skills,
   sessions,
   mode,
-  modePending,
-  onMode,
+  accessMode,
+  onAccessMode,
   modelId,
   models,
   modelBusy,
@@ -197,7 +201,6 @@ function ComposerImpl({
   queuedCount,
   onCancel,
   showProjectRow = false,
-  showAgent = true,
   spellcheck = true,
   hiddenModelIds = [],
   images,
@@ -223,11 +226,12 @@ function ComposerImpl({
   /** T56: status text shown in the footer while locked. */
   lockedStatus?: string;
   focusSignal: number;
-  /** Active agent mode; `explore` (subagent) is read-only and shows no toggle. */
+  /** Legacy runtime mode; only `explore` (read-only subagent) changes the UI. */
   mode: AgentMode;
-  /** True while `switch_mode` is in flight. */
-  modePending: boolean;
-  onMode: (next: AgentMode) => void;
+  /** T60: effective access mode of the displayed chat (Ask / Accept edits / Accept all). */
+  accessMode: AccessMode;
+  /** T60: change the displayed chat's access mode (persisted per chat by App). */
+  onAccessMode: (next: AccessMode) => void;
   modelId: string;
   models: readonly ModelDto[];
   /** True while `set_model` is rebuilding the runtime. */
@@ -312,8 +316,6 @@ function ComposerImpl({
   onCancel: () => void;
   /** Show the OpenCode project/path row under the composer (new-thread drafts only). */
   showProjectRow?: boolean;
-  /** Show the compact Build/Plan agent dropdown (Preferences → Show agent). */
-  showAgent?: boolean;
   /** Composer textarea spellcheck (Preferences → Spellcheck, default ON). */
   spellcheck?: boolean;
   /** Model ids hidden in Settings → Models; filtered from the dropdown only. */
@@ -352,10 +354,10 @@ function ComposerImpl({
   // closures when the user stages while a read is in flight).
   const imagesRef = useRef(images);
   imagesRef.current = images;
-  const [agentOpen, setAgentOpen] = useState(false);
-  const agentRef = useRef<HTMLDivElement>(null);
-  const agentTriggerRef = useRef<HTMLButtonElement>(null);
-  const agentMenuId = useId();
+  const [accessOpen, setAccessOpen] = useState(false);
+  const accessRef = useRef<HTMLDivElement>(null);
+  const accessTriggerRef = useRef<HTMLButtonElement>(null);
+  const accessMenuId = useId();
   const listId = useId();
   const appliedSignal = useRef(-1);
   const pendingCaret = useRef<number | null>(null);
@@ -402,29 +404,29 @@ function ComposerImpl({
           : COMPOSER_PLACEHOLDER;
   const queueFull = queuedCount >= MAX_QUEUE_ITEMS;
 
-  // Close the compact agent menu on outside interaction; closing the pref
-  // (Show agent OFF) also dismisses it so state never lingers.
+  // Close the access-mode menu on outside interaction; a locked composer
+  // (viewing another session / resync) or an Explore session dismisses it too.
   useEffect(() => {
-    if (!agentOpen) return;
+    if (!accessOpen) return;
     const dismiss = (event: Event) => {
-      if (event.target instanceof Node && agentRef.current?.contains(event.target)) return;
-      setAgentOpen(false);
+      if (event.target instanceof Node && accessRef.current?.contains(event.target)) return;
+      setAccessOpen(false);
     };
     document.addEventListener('pointerdown', dismiss, true);
     return () => document.removeEventListener('pointerdown', dismiss, true);
-  }, [agentOpen]);
+  }, [accessOpen]);
   useEffect(() => {
-    if (!showAgent) setAgentOpen(false);
-  }, [showAgent]);
+    if (locked || mode === 'explore') setAccessOpen(false);
+  }, [locked, mode]);
 
   // Opening the App-owned model picker (mod+k / mod+' / `/model` / palette /
   // composer button) owns the screen, so close the slash/@ popup and the "+"
-  // and agent menus instead of stacking popovers behind the modal dialog.
+  // and access menus instead of stacking popovers behind the modal dialog.
   useEffect(() => {
     if (!modelPickerOpen) return;
     setDismissed(true);
     setPlusOpen(false);
-    setAgentOpen(false);
+    setAccessOpen(false);
   }, [modelPickerOpen]);
 
   const trigger = useMemo(() => {
@@ -864,14 +866,18 @@ function ComposerImpl({
     if (restoreFocus) requestAnimationFrame(() => plusRef.current?.focus());
   }
 
-  function closeAgent(restoreFocus = true) {
-    setAgentOpen(false);
-    if (restoreFocus) requestAnimationFrame(() => agentTriggerRef.current?.focus());
+  function accessControlDisabled(): boolean {
+    return locked || mode === 'explore';
   }
 
-  function focusAgentOption(delta: number) {
+  function closeAccess(restoreFocus = true) {
+    setAccessOpen(false);
+    if (restoreFocus) requestAnimationFrame(() => accessTriggerRef.current?.focus());
+  }
+
+  function focusAccessOption(delta: number) {
     const options = Array.from(
-      agentRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? [],
+      accessRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? [],
     );
     if (options.length === 0) return;
     const current = options.indexOf(document.activeElement as HTMLButtonElement);
@@ -884,44 +890,44 @@ function ComposerImpl({
     options[next]?.focus();
   }
 
-  function openAgentMenu(focus: 'first' | 'last' = 'first') {
-    if (modePending || locked) return;
+  function openAccessMenu(focus: 'first' | 'last' = 'first') {
+    if (accessControlDisabled()) return;
     setDismissed(true);
     setPlusOpen(false);
-    setAgentOpen(true);
-    requestAnimationFrame(() => focusAgentOption(focus === 'first' ? 1 : -1));
+    setAccessOpen(true);
+    requestAnimationFrame(() => focusAccessOption(focus === 'first' ? 1 : -1));
   }
 
-  function chooseAgent(next: AgentMode) {
-    setAgentOpen(false);
-    if (next !== mode) onMode(next);
-    requestAnimationFrame(() => agentTriggerRef.current?.focus());
+  function chooseAccess(next: AccessMode) {
+    setAccessOpen(false);
+    if (next !== accessMode) onAccessMode(next);
+    requestAnimationFrame(() => accessTriggerRef.current?.focus());
   }
 
-  function handleAgentTriggerKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+  function handleAccessTriggerKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
-      openAgentMenu(event.key === 'ArrowDown' ? 'first' : 'last');
+      openAccessMenu(event.key === 'ArrowDown' ? 'first' : 'last');
     } else if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
-      closeAgent(true);
+      closeAccess(true);
     }
   }
 
-  function handleAgentMenuKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+  function handleAccessMenuKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
-      closeAgent(true);
+      closeAccess(true);
     } else if (event.key === 'ArrowDown') {
       event.preventDefault();
-      focusAgentOption(1);
+      focusAccessOption(1);
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
-      focusAgentOption(-1);
+      focusAccessOption(-1);
     } else if (event.key === 'Tab') {
-      setAgentOpen(false);
+      setAccessOpen(false);
     }
   }
 
@@ -1435,73 +1441,14 @@ function ComposerImpl({
             >
               <Terminal size={15} strokeWidth={1.8} aria-hidden="true" />
             </button>
-            {showAgent && mode !== 'explore' ? (
-              <div className="composer-agent" ref={agentRef}>
-                <button
-                  ref={agentTriggerRef}
-                  type="button"
-                  className="composer-agent-trigger"
-                  aria-haspopup="menu"
-                  aria-expanded={agentOpen}
-                  aria-controls={agentOpen ? agentMenuId : undefined}
-                  aria-label={`Agent mode: ${mode === 'plan' ? 'Plan' : 'Build'}`}
-                  title="Agent mode — Build writes and runs tools; Plan is read-only"
-                  disabled={modePending || locked}
-                  onClick={() => {
-                    if (agentOpen) closeAgent(false);
-                    else openAgentMenu('first');
-                  }}
-                  onKeyDown={handleAgentTriggerKeyDown}
-                >
-                  <span>{mode === 'plan' ? 'Plan' : 'Build'}</span>
-                  <ChevronDown size={12} aria-hidden="true" />
-                </button>
-                {agentOpen && (
-                  <div
-                    id={agentMenuId}
-                    className="composer-agent-menu"
-                    role="menu"
-                    aria-label="Agent mode"
-                    onKeyDown={handleAgentMenuKeyDown}
-                  >
-                    {AGENT_OPTIONS.map((option) => {
-                      const selected = (mode === 'plan' ? 'plan' : 'build') === option.value;
-                      return (
-                        <button
-                          key={option.value}
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={selected}
-                          className={`composer-agent-option${selected ? ' is-active' : ''}`}
-                          disabled={modePending}
-                          onClick={() => chooseAgent(option.value)}
-                        >
-                          <span className="composer-agent-option-top">
-                            <span className="composer-agent-option-label">{option.label}</span>
-                            {selected && <Check size={13} aria-hidden="true" />}
-                          </span>
-                          <span className="composer-agent-option-desc">{option.description}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            ) : mode === 'explore' ? (
+            {mode === 'explore' && (
               <span
                 className="composer-readonly-note"
                 title="Subagent sessions run read-only in Explore mode"
               >
                 Read-only
               </span>
-            ) : mode === 'plan' ? (
-              <span
-                className="composer-plan-indicator"
-                title="Plan mode is active (read-only). Switch modes from the command palette or /build."
-              >
-                Plan
-              </span>
-            ) : null}
+            )}
             <button
               type="button"
               className="button composer-model-trigger"
@@ -1537,6 +1484,80 @@ function ComposerImpl({
                 }
               />
             )}
+            <div
+              className={`composer-access${accessMode === 'acceptAll' ? ' is-accept-all' : ''}${
+                mode === 'explore' ? ' is-readonly' : ''
+              }`}
+              ref={accessRef}
+            >
+              <button
+                ref={accessTriggerRef}
+                type="button"
+                className="composer-access-trigger"
+                aria-haspopup="menu"
+                aria-expanded={accessOpen}
+                aria-controls={accessOpen ? accessMenuId : undefined}
+                aria-label={`Access mode: ${accessModeLabel(accessMode)}`}
+                title={
+                  mode === 'explore'
+                    ? 'Explore subagent sessions run read-only'
+                    : `Access mode — ${accessModeDescription(accessMode)}`
+                }
+                data-testid="composer-access-trigger"
+                data-access-mode={accessMode}
+                disabled={accessControlDisabled()}
+                onClick={() => {
+                  if (accessOpen) closeAccess(false);
+                  else openAccessMenu('first');
+                }}
+                onKeyDown={handleAccessTriggerKeyDown}
+              >
+                {accessMode === 'acceptAll' ? (
+                  <ShieldAlert size={13} strokeWidth={1.9} aria-hidden="true" />
+                ) : accessMode === 'acceptEdits' ? (
+                  <ShieldCheck size={13} strokeWidth={1.9} aria-hidden="true" />
+                ) : (
+                  <Shield size={13} strokeWidth={1.9} aria-hidden="true" />
+                )}
+                <span className="composer-access-label">{accessModeLabel(accessMode)}</span>
+                {accessMode === 'acceptAll' && (
+                  <span className="composer-access-dot" aria-hidden="true" />
+                )}
+                <ChevronDown size={12} aria-hidden="true" />
+              </button>
+              {accessOpen && (
+                <div
+                  id={accessMenuId}
+                  className="composer-access-menu"
+                  role="menu"
+                  aria-label="Access mode"
+                  onKeyDown={handleAccessMenuKeyDown}
+                >
+                  {ACCESS_MODE_OPTIONS.map((option) => {
+                    const selected = accessMode === option.value;
+                    return (
+                      <button
+                        key={option.value}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={selected}
+                        data-access-option={option.value}
+                        className={`composer-access-option${selected ? ' is-active' : ''}${
+                          option.value === 'acceptAll' ? ' is-accept-all' : ''
+                        }`}
+                        onClick={() => chooseAccess(option.value)}
+                      >
+                        <span className="composer-access-option-top">
+                          <span className="composer-access-option-label">{option.label}</span>
+                          {selected && <Check size={13} aria-hidden="true" />}
+                        </span>
+                        <span className="composer-access-option-desc">{option.description}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
           <div className="composer-actions">
             {busy ? (

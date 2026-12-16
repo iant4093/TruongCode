@@ -133,20 +133,16 @@ describe('modelOptions', () => {
 });
 
 describe('sessionMeta', () => {
-  it('combines the mode with a relative timestamp', () => {
+  it('shows only a relative timestamp for top-level sessions (no invented Build/Plan label)', () => {
     const now = 1_700_000_000_000 + 5 * 60_000;
-    expect(sessionMeta(session(), now)).toBe('Build · 5m ago');
+    expect(sessionMeta(session(), now)).toBe('5m ago');
+    expect(sessionMeta(session({ mode: 'plan' }), now)).toBe('5m ago');
   });
 
   it('labels nested child sessions as subagents', () => {
     const child = session({ parent_id: 'parent-1', mode: 'explore' });
     const now = 1_700_000_000_000 + 2 * 3_600_000;
     expect(sessionMeta(child, now)).toBe('Subagent · 2h ago');
-  });
-
-  it('shows plan mode for read-only threads', () => {
-    const plan = session({ mode: 'plan' });
-    expect(sessionMeta(plan, 1_700_000_000_000 + 30_000)).toBe('Plan · just now');
   });
 });
 
@@ -204,7 +200,6 @@ describe('shortcutHints', () => {
       modelPicker: "⌘'",
       focusComposer: '⌃L',
       cycleVariant: '⇧⌘D',
-      cycleMode: '⌘.',
       previousSession: '⌥↑',
       nextSession: '⌥↓',
       rename: '⌃R',
@@ -232,7 +227,6 @@ describe('shortcutHints', () => {
       modelPicker: "Ctrl+'",
       focusComposer: 'Ctrl+L',
       cycleVariant: 'Ctrl+Shift+D',
-      cycleMode: 'Ctrl+.',
       previousSession: 'Alt+↑',
       nextSession: 'Alt+↓',
       rename: 'Ctrl+R',

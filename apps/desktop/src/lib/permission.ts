@@ -46,6 +46,18 @@ export const PERMISSION_CHOICES: readonly PermissionChoice[] = [
 const DENY_CHOICE = PERMISSION_CHOICES[2] as PermissionChoice;
 
 /**
+ * T60: single-key shortcut for the modal's extra "Accept all in this chat"
+ * action. It is not a wire decision (it answers `allow` and flips the chat's
+ * access mode), so it lives beside — not inside — `PERMISSION_CHOICES`.
+ */
+export const ACCEPT_ALL_IN_CHAT_HINT = 'C';
+
+/** True when a keypress should trigger "Accept all in this chat" (`c`). */
+export function isAcceptAllInChatKey(key: string): boolean {
+  return key.length === 1 && key.toLowerCase() === 'c';
+}
+
+/**
  * Map a keyboard key to a permission choice: `y` → allow, `a` → allow_always,
  * `n` or `Escape` → deny. Returns `null` for any other key.
  */
