@@ -39,6 +39,11 @@ describe('friendlyToolName', () => {
     expect(friendlyToolName('subagent')).toBe('Subagent');
   });
 
+  it('labels the T110 websearch tool as Web search in the strip', () => {
+    expect(friendlyToolName('websearch')).toBe('Web search');
+    expect(friendlyToolName('  WebSearch ')).toBe('Web search');
+  });
+
   it('normalizes case and whitespace and falls back to a capitalized token', () => {
     expect(friendlyToolName('  ReAd ')).toBe('Read');
     expect(friendlyToolName('mystery_tool')).toBe('Mystery_tool');

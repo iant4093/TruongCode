@@ -114,6 +114,7 @@ use opencode_tools::list::ListTool;
 use opencode_tools::read::ReadTool;
 use opencode_tools::todowrite::TodoWriteTool;
 use opencode_tools::webfetch::WebfetchTool;
+use opencode_tools::websearch::WebsearchTool;
 use opencode_tools::write::WriteTool;
 
 use crate::model_prompt::optimize_system_prompt;
@@ -786,6 +787,15 @@ impl Runtime {
             Arc::new(BashWaitTool::new()),
             Arc::new(BashKillTool::new()),
             Arc::new(WebfetchTool::new()),
+            // T110: `websearch` — read-only, `Webfetch` permission action with
+            // target `websearch: <query>`. Resolves optional TAVILY_API_KEY /
+            // EXA_API_KEY from the same T107 env-secret provider as `bash`
+            // (project over global, then process env) on every call; keyless
+            // search works with no keys. It registers here once, so the CLI,
+            // TUI, desktop (`build_runtime` → `Runtime::build`) and subagents
+            // all share the same definition and permissions; Plan/Explore keep
+            // it because it is read-only.
+            Arc::new(WebsearchTool::new().with_env_secrets(Arc::clone(&env_secret_provider))),
             Arc::new(TodoWriteTool::new()),
         ];
         // `skill` is registered only when skills exist, so a workspace with no

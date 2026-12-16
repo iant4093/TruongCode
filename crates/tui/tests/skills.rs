@@ -307,6 +307,7 @@ async fn runtime_without_skills_keeps_prompt_and_tools_unchanged() {
             "bash_wait",
             "bash_kill",
             "webfetch",
+            "websearch",
             "todowrite",
         ],
         "no `skill` tool is advertised when no skills are loaded"
@@ -454,6 +455,7 @@ async fn runtime_lists_skills_in_prompt_without_bodies_and_registers_the_skill_t
             "bash_wait",
             "bash_kill",
             "webfetch",
+            "websearch",
             "todowrite",
             "skill",
         ]

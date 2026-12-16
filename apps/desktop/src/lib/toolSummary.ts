@@ -46,6 +46,7 @@ const TOOL_LABELS: Record<string, string> = {
   grep: 'Grep',
   list: 'List',
   webfetch: 'Webfetch',
+  websearch: 'Web search',
   subagent: 'Subagent',
   todowrite: 'Plan',
 };

@@ -857,7 +857,9 @@ export function SecretsPanel({
             <ShieldCheck size={13} aria-hidden="true" /> Stored in a local <code>0600</code> file
             under the app data directory — not the OS keychain and not encrypted at rest. Injection
             covers bash and background shells only (MCP servers and other child processes do not
-            receive these values). Redaction is best-effort and exact-match based.
+            receive these values). The <code>websearch</code> tool also reads optional{' '}
+            <code>TAVILY_API_KEY</code> / <code>EXA_API_KEY</code> secrets from this store; keyless
+            web search works without them. Redaction is best-effort and exact-match based.
           </p>
         </>
       )}
