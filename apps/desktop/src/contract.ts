@@ -1072,6 +1072,16 @@ export interface RemoteUrls {
   preferredPairingUrl: string | null;
 }
 
+/** LAN reachability self-check result (T26). `reachable` proves the desktop
+ * could fetch its own `/api/health` through the LAN IPv4; `unreachable` usually
+ * means a firewall; `unavailable` means no LAN IPv4 was detected. */
+export type RemoteLanState = 'reachable' | 'unreachable' | 'unavailable';
+
+export interface RemoteLanStatus {
+  state: RemoteLanState;
+  url: string | null;
+}
+
 /** Desktop-only view of the remote server. The pairing code / QR are shown
  * only here (Tauri IPC), never over the remote HTTP API. */
 export interface RemoteStatus {
@@ -1080,6 +1090,7 @@ export interface RemoteStatus {
   pairingCode: string | null;
   qrSvg: string | null;
   urls: RemoteUrls;
+  lan: RemoteLanStatus;
   mdns: RemoteMdnsStatus;
   tailscale: RemoteTailscaleStatus;
   pairedClients: number;

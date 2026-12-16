@@ -1088,7 +1088,7 @@ fn mdns_config_advertises_truongcode_local_http_on_bound_port() {
 }
 
 #[test]
-fn urls_prefer_tailscale_then_mdns_then_lan_and_keep_loopback() {
+fn urls_prefer_tailscale_then_lan_then_direct_tailscale_then_mdns_then_loopback() {
     let mut ts = RemoteTailscaleStatus {
         available: true,
         connected: true,
@@ -1098,7 +1098,7 @@ fn urls_prefer_tailscale_then_mdns_then_lan_and_keep_loopback() {
         serve_enabled: true,
         ..RemoteTailscaleStatus::default()
     };
-    let urls = build_urls(38421, true, &ts, Some("123456"));
+    let urls = build_urls(38421, Some("192.168.1.192"), true, &ts, Some("123456"));
     assert_eq!(
         urls.tailscale.as_deref(),
         Some("https://machine.tailnet.ts.net")
@@ -1113,24 +1113,385 @@ fn urls_prefer_tailscale_then_mdns_then_lan_and_keep_loopback() {
         urls.preferred_pairing_url.as_deref(),
         Some("https://machine.tailnet.ts.net/#pair=123456")
     );
-    // Without serve, mDNS (when active) wins over LAN.
+    assert_eq!(urls.lan.as_deref(), Some("http://192.168.1.192:38421"));
+
+    // T26: without Tailscale Serve the LAN IPv4 wins over mDNS, even while
+    // mDNS is active. Phones on the same Wi-Fi can always reach an IP address;
+    // `.local` fails on Android and without local-network permission.
     ts.serve_enabled = false;
-    let urls = build_urls(38421, true, &ts, Some("654321"));
+    let urls = build_urls(38421, Some("192.168.1.192"), true, &ts, Some("654321"));
+    assert_eq!(
+        urls.preferred_pairing_url.as_deref(),
+        Some("http://192.168.1.192:38421/#pair=654321")
+    );
+    assert!(
+        !urls
+            .preferred_pairing_url
+            .as_deref()
+            .unwrap_or("")
+            .contains("truongcode.local"),
+        "the QR must never target `.local` while a LAN IPv4 exists"
+    );
+    // mDNS stays listed as a secondary URL and is only the fallback.
+    assert_eq!(urls.mdns.as_deref(), Some("http://truongcode.local:38421"));
+
+    // LAN missing → direct Tailscale IP beats mDNS.
+    let urls = build_urls(38421, None, true, &ts, Some("654321"));
+    assert_eq!(
+        urls.preferred_pairing_url.as_deref(),
+        Some("http://100.64.0.9:38421/#pair=654321")
+    );
+    // A disconnected Tailscale daemon still reports its old IP; it must never
+    // be offered as a URL or preferred target while disconnected.
+    let mut disconnected = ts.clone();
+    disconnected.connected = false;
+    let urls = build_urls(38421, None, true, &disconnected, Some("654321"));
+    assert!(urls.direct_tailscale.is_none());
     assert_eq!(
         urls.preferred_pairing_url.as_deref(),
         Some("http://truongcode.local:38421/#pair=654321")
     );
-    // mDNS inactive → loopback/LAN only.
-    let urls = build_urls(38421, false, &ts, Some("654321"));
-    assert!(!urls
-        .preferred_pairing_url
-        .as_deref()
-        .unwrap_or("")
-        .contains("truongcode.local"));
-    let urls = build_urls(38421, true, &ts, None);
+    // LAN + Tailscale IP missing → active mDNS, then loopback when mDNS is off.
+    ts.tailscale_ip = None;
+    let urls = build_urls(38421, None, true, &ts, Some("654321"));
+    assert_eq!(
+        urls.preferred_pairing_url.as_deref(),
+        Some("http://truongcode.local:38421/#pair=654321")
+    );
+    let urls = build_urls(38421, None, false, &ts, Some("654321"));
+    assert_eq!(
+        urls.preferred_pairing_url.as_deref(),
+        Some("http://127.0.0.1:38421/#pair=654321")
+    );
+    let urls = build_urls(38421, Some("192.168.1.192"), true, &ts, None);
     assert!(urls.preferred_pairing_url.is_none());
 }
 
+#[test]
+fn qr_payload_is_the_preferred_lan_pairing_url_not_mdns() {
+    let ts = RemoteTailscaleStatus {
+        tailscale_ip: Some("100.64.0.9".to_owned()),
+        ..RemoteTailscaleStatus::default()
+    };
+    let urls = build_urls(38421, Some("192.168.1.192"), true, &ts, Some("482913"));
+    let preferred = urls.preferred_pairing_url.clone().expect("pairing url");
+    assert_eq!(preferred, "http://192.168.1.192:38421/#pair=482913");
+    let svg = make_qr_svg(&preferred).expect("QR generates");
+    assert!(svg.contains("<svg") && svg.contains("</svg>") && svg.len() > 500);
+    // Deterministic: the exact SVG emitted for the preferred URL is what the
+    // status carries, and it differs from a `.local` QR.
+    assert_eq!(Some(svg.clone()), make_qr_svg(&preferred));
+    assert_ne!(
+        Some(svg),
+        make_qr_svg("http://truongcode.local:38421/#pair=482913")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T26 — LAN IPv4 detection + self-check
+// ---------------------------------------------------------------------------
+
+fn iface(name: &str, ip: &str, active: bool) -> InterfaceAddr {
+    InterfaceAddr {
+        name: name.to_owned(),
+        ip: ip.parse().expect("fixture ip"),
+        active,
+    }
+}
+
+const MAC_IFCONFIG: &str = "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+\tinet 127.0.0.1 netmask 0xff000000
+\tinet6 ::1 prefixlen 128
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tether aa:bb:cc:dd:ee:ff
+\tinet 192.168.1.192 netmask 0xffffff00 broadcast 192.168.1.255
+\tmedia: autoselect
+\tstatus: active
+awdl0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 169.254.12.34 netmask 0xffff0000 broadcast 169.254.255.255
+\tstatus: active
+bridge0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.64.1 netmask 0xffffff00 broadcast 192.168.64.255
+\tstatus: active
+utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
+\tinet 100.64.0.9 --> 100.64.0.9 netmask 0xffffffff
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 10.1.2.3 netmask 0xffffff00 broadcast 10.1.2.255
+\tstatus: active
+en5: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 10.0.0.7 netmask 0xffffff00 broadcast 10.0.0.255
+\tstatus: inactive
+";
+
+#[test]
+fn lan_ip_filter_accepts_only_private_unicast() {
+    for good in ["192.168.1.192", "10.0.0.5", "172.16.4.2", "172.31.255.254"] {
+        let ip: Ipv4Addr = good.parse().expect("ipv4 fixture");
+        assert!(
+            is_usable_lan_ipv4(ip),
+            "{good} should be a usable LAN address"
+        );
+    }
+    for bad in [
+        "127.0.0.1",
+        "169.254.10.2",
+        "100.64.0.9",
+        "100.100.1.1",
+        "100.127.255.254",
+        "8.8.8.8",
+        "172.32.0.1",
+        "192.0.2.10",
+        "198.18.0.1",
+        "198.19.5.4",
+        "0.0.0.0",
+        "224.0.0.1",
+        "255.255.255.255",
+    ] {
+        let ip: Ipv4Addr = bad.parse().expect("ipv4 fixture");
+        assert!(
+            !is_usable_lan_ipv4(ip),
+            "{bad} must never be reported as LAN"
+        );
+    }
+}
+
+#[test]
+fn lan_interface_filter_excludes_tunnels_virtual_and_vpn_adapters() {
+    for excluded in [
+        "lo0",
+        "utun3",
+        "utun10",
+        "awdl0",
+        "llw0",
+        "bridge0",
+        "anpi0",
+        "ap1",
+        "nan0",
+        "gif0",
+        "stf0",
+        "vmenet0",
+        "vmnet8",
+        "vboxnet0",
+        "virbr0",
+        "veth12ab",
+        "docker0",
+        "br-1234",
+        "tailscale0",
+        "zt0",
+        "ham0",
+        "ppp0",
+        "ipsec0",
+        "wg0",
+        "Ethernet adapter vEthernet (Default Switch)",
+        "Unknown adapter Tailscale",
+    ] {
+        assert!(
+            is_excluded_interface(excluded),
+            "{excluded} must be excluded"
+        );
+    }
+    for allowed in [
+        "en0",
+        "en1",
+        "eth0",
+        "enp0s3",
+        "wlan0",
+        "wlp2s0",
+        "Wi-Fi",
+        "Ethernet adapter Ethernet",
+        "Wireless LAN adapter Wi-Fi",
+    ] {
+        assert!(!is_excluded_interface(allowed), "{allowed} must be allowed");
+    }
+}
+
+#[test]
+fn parse_ifconfig_fixture_picks_en0_over_tunnels_link_local_bridges_and_inactive_aliases() {
+    let addrs = parse_ifconfig(MAC_IFCONFIG);
+    assert!(addrs
+        .iter()
+        .any(|a| a.name == "en0" && a.ip == Ipv4Addr::new(192, 168, 1, 192) && a.active));
+    assert!(addrs.iter().any(|a| a.name == "en5" && !a.active));
+    assert!(addrs.iter().all(|a| !a.ip.is_loopback() || a.name == "lo0"));
+
+    // No default-route info: en0 (built-in Ethernet) wins over en1; link-local
+    // awdl0, the bridge and the Tailscale/CGNAT utun are ignored.
+    assert_eq!(
+        pick_lan_ipv4(None, None, &addrs),
+        Some(Ipv4Addr::new(192, 168, 1, 192))
+    );
+    // Default route on en0 is trusted directly.
+    assert_eq!(
+        pick_lan_ipv4(Some(Ipv4Addr::new(192, 168, 1, 192)), Some("en0"), &addrs),
+        Some(Ipv4Addr::new(192, 168, 1, 192))
+    );
+    // Tailscale exit node owns the default route → fall back to en0 from the
+    // interface table, never the 100.64/10 address.
+    assert_eq!(
+        pick_lan_ipv4(Some(Ipv4Addr::new(100, 100, 1, 2)), Some("utun4"), &addrs),
+        Some(Ipv4Addr::new(192, 168, 1, 192))
+    );
+    // A private-IP VPN tunnel on the default route is still excluded.
+    assert_eq!(
+        pick_lan_ipv4(Some(Ipv4Addr::new(10, 8, 0, 3)), Some("utun2"), &addrs),
+        Some(Ipv4Addr::new(192, 168, 1, 192))
+    );
+    // Unknown physical default-route interfaces (e.g. a Linux bond/bridge) are
+    // trusted when the OS itself routes through them.
+    let mut with_bond = addrs.clone();
+    with_bond.push(iface("bond0", "10.20.0.2", true));
+    assert_eq!(
+        pick_lan_ipv4(Some(Ipv4Addr::new(10, 20, 0, 2)), Some("bond0"), &with_bond),
+        Some(Ipv4Addr::new(10, 20, 0, 2))
+    );
+
+    // Only virtual / link-local / public / inactive addresses → no LAN URL.
+    let unusable = vec![
+        iface("utun3", "100.64.0.9", true),
+        iface("awdl0", "169.254.1.2", true),
+        iface("bridge0", "192.168.64.1", true),
+        iface("en0", "8.8.8.8", true),
+        iface("en1", "10.9.9.9", false),
+        iface("lo0", "127.0.0.1", true),
+    ];
+    assert_eq!(pick_lan_ipv4(None, None, &unusable), None);
+    assert_eq!(
+        pick_lan_ipv4(Some(Ipv4Addr::new(100, 64, 0, 9)), Some("utun3"), &unusable),
+        None
+    );
+    assert_eq!(pick_lan_ipv4(None, None, &[]), None);
+}
+
+#[test]
+fn parse_route_default_interface_reads_macos_route_output() {
+    let sample = "   route to: default
+destination: default
+       mask: default
+    gateway: 192.168.1.1
+  interface: en0
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>
+";
+    assert_eq!(
+        parse_route_default_interface(sample).as_deref(),
+        Some("en0")
+    );
+    assert_eq!(
+        parse_route_default_interface("route: writing to routing socket: not in table"),
+        None
+    );
+}
+
+#[test]
+fn parse_ip_addr_and_proc_net_route_are_linux_fixtures() {
+    let ip_out = "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
+2: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\\       valid_lft forever preferred_lft forever
+3: wlp2s0    inet 192.168.50.10/24 brd 192.168.50.255 scope global dynamic wlp2s0\\       valid_lft 86000sec preferred_lft 86000sec
+";
+    let addrs = parse_ip_addr(ip_out);
+    assert_eq!(addrs.len(), 3);
+    assert!(addrs
+        .iter()
+        .any(|a| a.name == "wlp2s0" && a.ip == Ipv4Addr::new(192, 168, 50, 10)));
+    assert!(addrs.iter().all(|a| a.active));
+
+    let route =
+        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+eth0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0
+";
+    assert_eq!(parse_proc_net_route(route).as_deref(), Some("eth0"));
+    assert_eq!(
+        parse_proc_net_route("Iface\tDestination\tGateway\n").as_deref(),
+        None
+    );
+
+    // Default route on wlp2s0 → wireless wins over the docker bridge.
+    assert_eq!(
+        pick_lan_ipv4(Some(Ipv4Addr::new(200, 1, 1, 1)), Some("wlp2s0"), &addrs),
+        Some(Ipv4Addr::new(192, 168, 50, 10))
+    );
+    // No default route info → physical wireless wins over docker0.
+    assert_eq!(
+        pick_lan_ipv4(None, None, &addrs),
+        Some(Ipv4Addr::new(192, 168, 50, 10))
+    );
+}
+
+#[test]
+fn detect_lan_ipv4_reports_a_private_physical_address_when_online() {
+    let addrs = system_interface_addrs();
+    let (default_ip, default_iface) = default_route_probe();
+    let detected = detect_lan_ipv4();
+    eprintln!(
+        "detected LAN IPv4: {detected:?} (default_ip={default_ip:?}, default_iface={default_iface:?}, interface_count={})",
+        addrs.len()
+    );
+    if let Some(ip) = detected {
+        assert!(is_usable_lan_ipv4(ip), "{ip} must be RFC 1918");
+        if let Some(name) = default_iface.as_deref() {
+            if !is_excluded_interface(name) {
+                assert_eq!(default_ip, Some(ip), "default route address must win");
+            }
+        }
+        // A LAN address must come from an active, non-virtual interface.
+        assert!(
+            addrs
+                .iter()
+                .any(|a| a.ip == ip && a.active && !is_excluded_interface(&a.name)),
+            "detected {ip} must belong to an active physical interface: {addrs:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn lan_self_check_reports_reachable_through_real_health_and_unreachable_when_closed() {
+    let backend = MockBackend::new();
+    let auth = Arc::new(RemoteAuth::new());
+    let router = build_router(Arc::new(RemoteContext::new(backend, auth, 0)));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind ephemeral");
+    let port = listener.local_addr().expect("addr").port();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let task = spawn_http_server(listener, router, shutdown_rx);
+    assert!(
+        probe_lan_health("127.0.0.1", port, Duration::from_secs(2)).await,
+        "own /api/health through the listener must report reachable"
+    );
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    // Closed port → unreachable, bounded by the short timeout.
+    let started = std::time::Instant::now();
+    assert!(!probe_lan_health("127.0.0.1", port, Duration::from_millis(300)).await);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // Invalid host → false, never a panic.
+    assert!(!probe_lan_health("not-an-ip", port, Duration::from_millis(200)).await);
+}
+
+#[tokio::test]
+async fn bind_remote_listeners_binds_wildcard_ipv4_and_optional_ipv6() {
+    let listeners = bind_remote_listeners(0).await.expect("bind ephemeral");
+    let v4 = listeners.ipv4.local_addr().expect("v4 addr");
+    assert!(v4.ip().is_unspecified(), "IPv4 listener must bind 0.0.0.0");
+    assert!(v4.is_ipv4());
+    assert!(v4.port() > 0);
+    assert_eq!(listeners.port, v4.port());
+    if let Some(ipv6) = &listeners.ipv6 {
+        let v6 = ipv6.local_addr().expect("v6 addr");
+        assert!(v6.ip().is_unspecified(), "IPv6 listener must bind [::]");
+        assert!(v6.is_ipv6());
+        assert_eq!(v6.port(), v4.port());
+        // The optional IPv6 socket really accepts local IPv6 clients.
+        assert!(tokio::net::TcpStream::connect(("::1", v4.port()))
+            .await
+            .is_ok());
+    }
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", v4.port()))
+            .await
+            .is_ok(),
+        "IPv4 loopback must reach the wildcard listener"
+    );
+}
 // ---------------------------------------------------------------------------
 // Tailscale parsing + command construction via injected runner
 // ---------------------------------------------------------------------------
@@ -1283,13 +1644,16 @@ fn tailscale_probe_parses_status_and_unavailable_guidance() {
         .contains("Install Tailscale"));
     assert!(status.error.unwrap_or_default().contains("not available"));
 
-    // Installed but not connected → guidance to run tailscale up.
+    // Installed but not connected → short guidance to sign in.
     let offline = ScriptedTailscale::connected();
     offline.connected.store(false, Ordering::SeqCst);
     let status = probe_tailscale(offline.as_ref(), 38421);
     assert!(status.available && !status.connected);
-    assert!(status.guidance.unwrap_or_default().contains("tailscale up"));
-    assert!(status.error.unwrap_or_default().contains("NeedsLogin"));
+    assert_eq!(
+        status.guidance.as_deref(),
+        Some("Open Tailscale and sign in, then refresh.")
+    );
+    assert_eq!(status.error.as_deref(), Some("Tailscale is not connected."));
 }
 
 #[test]
@@ -1323,12 +1687,13 @@ fn tailscale_enable_disable_use_fixed_args_and_report_actionable_failure() {
         .expect("disable call recorded");
     assert_eq!(disable_call.1, vec!["serve", "--https=443", "off"]);
 
-    // Failure surfaces stderr + admin/operator guidance.
+    // Failure surfaces a short, bounded stderr detail (no prose/commands).
     let failing = ScriptedTailscale::connected();
     failing.fail_enable("access denied: not an operator");
     let error = tailscale_enable(failing.as_ref(), 38421).expect_err("enable should fail");
     assert!(error.contains("access denied: not an operator"));
-    assert!(error.contains("admin/operator"));
+    assert!(error.starts_with("Could not enable Tailscale HTTPS:"));
+    assert!(error.len() < 200, "error stays short: {error}");
     assert!(!failing.serve_enabled.load(Ordering::SeqCst));
 }
 
@@ -1372,6 +1737,35 @@ async fn lifecycle_start_serves_real_http_then_stop_closes_and_revokes() {
         .clone()
         .expect("preferred URL");
     assert!(preferred.contains("#pair=") && preferred.ends_with(&pin));
+    // T26: the QR is built from that exact preferred URL, and the LAN URL is
+    // preferred over `.local`/direct Tailscale whenever a LAN IPv4 exists.
+    assert_eq!(
+        started.qr_svg.as_deref(),
+        make_qr_svg(preferred.as_str()).as_deref(),
+        "QR payload must equal the preferred pairing URL"
+    );
+    if let Some(lan) = started.urls.lan.as_deref() {
+        assert_eq!(
+            preferred,
+            format!("{lan}/#pair={pin}"),
+            "LAN URL must be the default pairing target"
+        );
+        assert!(
+            !preferred.contains("truongcode.local"),
+            "`.local` must not be the pairing target while LAN exists"
+        );
+        assert_eq!(started.lan.url.as_deref(), Some(lan));
+        assert!(
+            matches!(
+                started.lan.state,
+                RemoteLanState::Reachable | RemoteLanState::Unreachable
+            ),
+            "a detected LAN URL must carry a self-check result"
+        );
+    } else {
+        assert_eq!(started.lan.state, RemoteLanState::Unavailable);
+        assert!(started.lan.url.is_none());
+    }
     assert_eq!(started.urls.loopback, format!("http://127.0.0.1:{port}"));
     assert_eq!(
         started.mdns.url.as_deref(),
@@ -1548,5 +1942,66 @@ async fn tailscale_failure_during_enable_is_returned_and_keeps_server_running() 
         .last_error
         .unwrap_or_default()
         .contains("not an operator"));
+    control.stop().await;
+}
+
+/// Non-loopback end-to-end check: bind the real remote server on all
+/// interfaces and request `/api/health` through the detected LAN IPv4 (the
+/// address the QR now encodes), then assert the self-check agrees. Skipped
+/// gracefully on machines with no LAN IPv4 at all.
+#[tokio::test]
+async fn non_loopback_listener_answers_health_and_self_check_over_detected_lan_ipv4() {
+    let Some(ip) = detect_lan_ipv4() else {
+        eprintln!("skipping non-loopback bind test: no LAN IPv4 on this machine");
+        return;
+    };
+    let control =
+        RemoteControl::with_parts(MockBackend::new(), ScriptedTailscale::connected(), false);
+    let started = control.start(Some(free_port())).await.expect("start");
+    let expected_lan = format!("http://{ip}:{}", started.port);
+    assert_eq!(started.urls.lan.as_deref(), Some(expected_lan.as_str()));
+    assert_eq!(started.lan.url.as_deref(), Some(expected_lan.as_str()));
+    assert_eq!(
+        started.lan.state,
+        RemoteLanState::Reachable,
+        "own LAN /api/health self-check must succeed against the listener"
+    );
+    let pin = started.pairing_code.clone().expect("pin");
+    assert_eq!(
+        started.urls.preferred_pairing_url.as_deref(),
+        Some(format!("{expected_lan}/#pair={pin}").as_str())
+    );
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client");
+    let health: Value = client
+        .get(format!("{expected_lan}/api/health"))
+        .send()
+        .await
+        .expect("LAN health request")
+        .json()
+        .await
+        .expect("health json");
+    assert_eq!(health["ok"], json!(true));
+    assert_eq!(health["app"], json!("truongcode"));
+
+    // The companion web app + auth also work through the LAN address, not just
+    // loopback (the actual phone path).
+    let index = client
+        .get(format!("{expected_lan}/"))
+        .send()
+        .await
+        .expect("LAN index");
+    assert_eq!(index.status(), reqwest::StatusCode::OK);
+    let login = client
+        .post(format!("{expected_lan}/api/auth"))
+        .header("content-type", "application/json")
+        .body(json!({"pin": pin}).to_string())
+        .send()
+        .await
+        .expect("LAN login");
+    assert_eq!(login.status(), reqwest::StatusCode::OK);
     control.stop().await;
 }

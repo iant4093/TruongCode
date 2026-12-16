@@ -26,7 +26,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -43,7 +43,8 @@ use opencode_core::mode::AgentMode;
 use opencode_core::permission::{PermissionDecision, PermissionRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{oneshot, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{watch, Mutex};
 use uuid::Uuid;
 
 use crate::app::AppRuntime;
@@ -55,6 +56,8 @@ const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const RATE_LIMIT_MAX_FAILURES: usize = 5;
 const MDNS_SERVICE_TYPE: &str = "_http._tcp.local.";
 const MDNS_HOSTNAME: &str = "truongcode.local";
+/// Short timeout for the LAN reachability self-check (own `/api/health`).
+const LAN_CHECK_TIMEOUT: Duration = Duration::from_millis(1200);
 
 // ---------------------------------------------------------------------------
 // Runtime abstraction (real AppRuntime in production, MockBackend in tests)
@@ -1206,6 +1209,16 @@ fn non_empty(text: &str) -> Option<String> {
     }
 }
 
+/// Collapse whitespace and cap CLI stderr so Settings errors stay one short line.
+fn brief_detail(text: &str, max: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max {
+        collapsed
+    } else {
+        format!("{}…", collapsed.chars().take(max).collect::<String>())
+    }
+}
+
 fn probe_tailscale(runner: &dyn CommandRunner, port: u16) -> RemoteTailscaleStatus {
     let mut status = RemoteTailscaleStatus {
         checked: true,
@@ -1213,19 +1226,14 @@ fn probe_tailscale(runner: &dyn CommandRunner, port: u16) -> RemoteTailscaleStat
     };
     match runner.run("tailscale", &["version"]) {
         Err(error) => {
-            status.error = Some(format!("Tailscale CLI not found: {error}"));
-            status.guidance = Some(
-                "Install Tailscale on this computer and make sure the `tailscale` command is on your PATH, then refresh. LAN and mDNS pairing still work without it."
-                    .to_owned(),
-            );
+            tracing::debug!(%error, "Tailscale CLI could not be launched");
+            status.error = Some("Tailscale CLI not found.".to_owned());
+            status.guidance = Some("Install Tailscale on this computer, then refresh.".to_owned());
             return status;
         }
         Ok(output) if !output.success => {
             status.error = Some("Tailscale CLI is not available.".to_owned());
-            status.guidance = Some(
-                "Install Tailscale on this computer and make sure the `tailscale` command is on your PATH, then refresh. LAN and mDNS pairing still work without it."
-                    .to_owned(),
-            );
+            status.guidance = Some("Install Tailscale on this computer, then refresh.".to_owned());
             return status;
         }
         Ok(_) => {}
@@ -1234,7 +1242,8 @@ fn probe_tailscale(runner: &dyn CommandRunner, port: u16) -> RemoteTailscaleStat
     let status_output = match runner.run("tailscale", &["status", "--json"]) {
         Ok(output) => output,
         Err(error) => {
-            status.error = Some(format!("Tailscale status failed: {error}"));
+            tracing::debug!(%error, "Tailscale status could not be read");
+            status.error = Some("Tailscale status could not be read.".to_owned());
             return status;
         }
     };
@@ -1267,20 +1276,11 @@ fn probe_tailscale(runner: &dyn CommandRunner, port: u16) -> RemoteTailscaleStat
     status.tailscale_ip = tailscale_ip;
     status.connected = backend == "Running";
     if !status.connected {
-        let detail = non_empty(&status_output.stderr);
-        let hint = if backend.is_empty() {
-            "Tailscale is installed but its status could not be read.".to_owned()
-        } else {
-            format!("Tailscale is installed but not connected (state: {backend}).")
-        };
-        status.error = Some(match detail {
-            Some(detail) => format!("{hint} {detail}"),
-            None => hint,
-        });
-        status.guidance = Some(
-            "Run `tailscale up` in a terminal, sign in to your tailnet, then refresh. LAN and mDNS pairing still work without Tailscale."
-                .to_owned(),
-        );
+        if let Some(detail) = non_empty(&status_output.stderr) {
+            tracing::debug!(detail = %detail, backend = %backend, "Tailscale is not connected");
+        }
+        status.error = Some("Tailscale is not connected.".to_owned());
+        status.guidance = Some("Open Tailscale and sign in, then refresh.".to_owned());
         return status;
     }
     // Serve check is advisory: only a positive match counts as enabled.
@@ -1302,7 +1302,10 @@ fn tailscale_enable(
 ) -> Result<RemoteTailscaleStatus, String> {
     let current = probe_tailscale(runner, port);
     let target = format!("http://127.0.0.1:{port}");
-    match runner.run("tailscale", &["serve", "--bg", "--https=443", target.as_str()]) {
+    match runner.run(
+        "tailscale",
+        &["serve", "--bg", "--https=443", target.as_str()],
+    ) {
         Ok(output) if output.success => {
             let mut refreshed = probe_tailscale(runner, port);
             if !refreshed.connected {
@@ -1316,13 +1319,13 @@ fn tailscale_enable(
         Ok(output) => {
             let detail = non_empty(&output.stderr)
                 .or_else(|| non_empty(&output.stdout))
-                .unwrap_or_else(|| "tailscale serve exited unsuccessfully".to_owned());
-            Err(format!(
-                "Tailscale could not enable HTTPS Serve: {detail} Make sure Tailscale is running, HTTPS certificates are enabled for your tailnet, and your account can run `tailscale serve` (admin/operator). LAN/mDNS pairing still works."
-            ))
+                .map(|text| brief_detail(&text, 120))
+                .unwrap_or_else(|| "tailscale serve failed".to_owned());
+            Err(format!("Could not enable Tailscale HTTPS: {detail}"))
         }
         Err(error) => Err(format!(
-            "Could not run `tailscale serve`: {error}. Check that Tailscale is installed and on PATH."
+            "Could not run tailscale: {}",
+            brief_detail(&error, 120)
         )),
     }
 }
@@ -1342,11 +1345,13 @@ fn tailscale_disable(
         Ok(output) => {
             let detail = non_empty(&output.stderr)
                 .or_else(|| non_empty(&output.stdout))
-                .unwrap_or_else(|| "tailscale serve exited unsuccessfully".to_owned());
-            Err(format!("Tailscale could not disable HTTPS Serve: {detail}"))
+                .map(|text| brief_detail(&text, 120))
+                .unwrap_or_else(|| "tailscale serve failed".to_owned());
+            Err(format!("Could not disable Tailscale HTTPS: {detail}"))
         }
         Err(error) => Err(format!(
-            "Could not run `tailscale serve`: {error}. Check that Tailscale is installed and on PATH."
+            "Could not run tailscale: {}",
+            brief_detail(&error, 120)
         )),
     }
 }
@@ -1366,6 +1371,36 @@ pub struct RemoteUrls {
     pub preferred_pairing_url: Option<String>,
 }
 
+/// Result of the LAN reachability self-check. `Unreachable` means the desktop
+/// could not fetch its own `/api/health` through the LAN IPv4 (most likely a
+/// firewall); it does not prove a phone's traffic is blocked and `Reachable`
+/// does not prove the router allows phone-to-desktop traffic (Wi-Fi client
+/// isolation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteLanState {
+    Reachable,
+    Unreachable,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteLanStatus {
+    pub state: RemoteLanState,
+    /// The LAN URL that was checked (`http://<ip>:<port>`), when one exists.
+    pub url: Option<String>,
+}
+
+impl RemoteLanStatus {
+    fn unavailable() -> Self {
+        Self {
+            state: RemoteLanState::Unavailable,
+            url: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteStatus {
@@ -1375,21 +1410,394 @@ pub struct RemoteStatus {
     pub pairing_code: Option<String>,
     pub qr_svg: Option<String>,
     pub urls: RemoteUrls,
+    /// LAN reachability self-check (T26); `urls.lan` remains the address shown
+    /// to the user even when the check fails.
+    pub lan: RemoteLanStatus,
     pub mdns: RemoteMdnsStatus,
     pub tailscale: RemoteTailscaleStatus,
     pub paired_clients: usize,
     pub last_error: Option<String>,
 }
 
-fn detect_lan_ipv4() -> Option<String> {
-    // UDP connect only selects the outbound interface; no packet is sent.
-    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("8.8.8.8:80").ok()?;
-    let address = socket.local_addr().ok()?.ip();
-    match address {
-        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip.to_string()),
-        _ => None,
+// ---------------------------------------------------------------------------
+// LAN IPv4 detection (T26)
+// ---------------------------------------------------------------------------
+//
+// A phone on the same Wi-Fi can reach `http://<lan-ipv4>:<port>`. `.local`
+// mDNS names fail on Android and on clients without local-network permission,
+// and VPN/Tailscale tunnels must never leak into the LAN URL. Detection
+// combines the OS default-route probe with interface enumeration, then filters
+// with pure, unit-tested rules.
+
+/// One IPv4 address observed on a local network interface. Plain data so the
+/// selection rules can be exercised with fixtures from every OS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InterfaceAddr {
+    name: String,
+    ip: Ipv4Addr,
+    active: bool,
+}
+
+/// True for an address a phone on the same Wi-Fi could use: RFC 1918 private
+/// unicast only. Loopback, link-local (169.254/16), CGNAT/Tailscale
+/// (100.64/10), benchmark/fake-IP ranges (198.18/15), multicast and public
+/// addresses are never reported as the LAN URL.
+fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && octets[0] != 0
+        && !(octets[0] == 100 && (64..=127).contains(&octets[1]))
+        && !(octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+}
+
+/// Interfaces that are never the Wi-Fi/Ethernet LAN: loopback, tunnels,
+/// Apple Wireless Direct Link / AirDrop, bridges, VM/Docker/VPN adapters.
+fn is_excluded_interface(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
     }
+    const PREFIXES: &[&str] = &[
+        "lo",
+        "utun",
+        "tun",
+        "tap",
+        "awdl",
+        "llw",
+        "bridge",
+        "anpi",
+        "ap",
+        "nan",
+        "gif",
+        "stf",
+        "p2p",
+        "vmenet",
+        "vmnet",
+        "vboxnet",
+        "virbr",
+        "veth",
+        "docker",
+        "br-",
+        "tailscale",
+        "zt",
+        "ham",
+        "ppp",
+        "ipsec",
+        "wg",
+    ];
+    if PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) {
+        return true;
+    }
+    const CONTAINS: &[&str] = &[
+        "vethernet",
+        "hyper-v",
+        "wsl",
+        "virtualbox",
+        "vmware",
+        "tailscale",
+        "zerotier",
+        "wireguard",
+        "vpn",
+        "loopback",
+        "bluetooth",
+        "tunnel",
+        "docker",
+    ];
+    CONTAINS.iter().any(|needle| lower.contains(needle))
+}
+
+/// Lower sorts earlier: built-in Ethernet (`en0`, `eth0`, `enp…`) first, then
+/// wireless (`wlan0`, `wlp…`, Wi-Fi), then other physical adapters.
+fn interface_priority(name: &str) -> u8 {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.starts_with("en") || lower.starts_with("eth") || lower.contains("ethernet") {
+        0
+    } else if lower.starts_with("wl")
+        || lower.contains("wi-fi")
+        || lower.contains("wifi")
+        || lower.contains("wireless")
+    {
+        1
+    } else {
+        2
+    }
+}
+
+fn push_iface(out: &mut Vec<InterfaceAddr>, name: String, active: bool, ips: Vec<Ipv4Addr>) {
+    for ip in ips {
+        out.push(InterfaceAddr {
+            name: name.clone(),
+            ip,
+            active,
+        });
+    }
+}
+
+/// Parse macOS/BSD `ifconfig -a` output (also a Linux `ifconfig` fallback).
+fn parse_ifconfig(text: &str) -> Vec<InterfaceAddr> {
+    let mut out = Vec::new();
+    let mut current: Option<(String, bool, Option<bool>, Vec<Ipv4Addr>)> = None;
+    for line in text.lines() {
+        let header = !line.is_empty() && !line.starts_with(char::is_whitespace);
+        if header {
+            if let Some((name, up, status, ips)) = current.take() {
+                push_iface(&mut out, name, up && status.unwrap_or(true), ips);
+            }
+            let name = line
+                .split(':')
+                .next()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
+            if name.is_empty() {
+                continue;
+            }
+            let flags = line
+                .split('<')
+                .nth(1)
+                .and_then(|rest| rest.split('>').next())
+                .unwrap_or("");
+            let up = flags.split(',').any(|flag| flag == "UP");
+            current = Some((name, up, None, Vec::new()));
+            continue;
+        }
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("inet ") {
+            if let Some(ip) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|token| token.parse::<Ipv4Addr>().ok())
+            {
+                if let Some((_, _, _, ips)) = current.as_mut() {
+                    ips.push(ip);
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("status:") {
+            if let Some((_, _, status, _)) = current.as_mut() {
+                *status = Some(rest.trim() == "active");
+            }
+        }
+    }
+    if let Some((name, up, status, ips)) = current.take() {
+        push_iface(&mut out, name, up && status.unwrap_or(true), ips);
+    }
+    out
+}
+
+/// Parse `ip -4 -o addr show up` output (Linux).
+#[cfg(any(target_os = "linux", test))]
+fn parse_ip_addr(text: &str) -> Vec<InterfaceAddr> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        // `2: enp0s3    inet 10.0.2.15/24 brd ...`
+        if tokens.len() < 4 || tokens[2] != "inet" {
+            continue;
+        }
+        let name = tokens[1].trim_end_matches(':');
+        if let Some(ip) = tokens[3]
+            .split('/')
+            .next()
+            .and_then(|token| token.parse::<Ipv4Addr>().ok())
+        {
+            out.push(InterfaceAddr {
+                name: name.to_owned(),
+                ip,
+                active: true,
+            });
+        }
+    }
+    out
+}
+
+/// Parse `route -n get default` output (macOS): the `interface:` line.
+fn parse_route_default_interface(text: &str) -> Option<String> {
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix("interface:"))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+/// Parse `/proc/net/route` (Linux): the interface that owns the default route.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_net_route(text: &str) -> Option<String> {
+    for line in text.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 8 {
+            continue;
+        }
+        let flags = u32::from_str_radix(fields[3], 16).unwrap_or(0);
+        if fields[1] == "00000000" && fields[7] == "00000000" && flags & 0x1 != 0 {
+            return Some(fields[0].to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn system_interface_addrs() -> Vec<InterfaceAddr> {
+    let output = std::process::Command::new("/sbin/ifconfig")
+        .arg("-a")
+        .output()
+        .ok();
+    match output {
+        Some(output) if output.status.success() => {
+            parse_ifconfig(&String::from_utf8_lossy(&output.stdout))
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn system_interface_addrs() -> Vec<InterfaceAddr> {
+    if let Some(output) = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "up"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+    {
+        let parsed = parse_ip_addr(&String::from_utf8_lossy(&output.stdout));
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    match std::process::Command::new("ifconfig")
+        .arg("-a")
+        .output()
+        .ok()
+    {
+        Some(output) if output.status.success() => {
+            parse_ifconfig(&String::from_utf8_lossy(&output.stdout))
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn system_interface_addrs() -> Vec<InterfaceAddr> {
+    Vec::new()
+}
+
+#[cfg(target_os = "macos")]
+fn default_route_interface() -> Option<String> {
+    let output = std::process::Command::new("/sbin/route")
+        .args(["-n", "get", "default"])
+        .output()
+        .ok()?;
+    parse_route_default_interface(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(target_os = "linux")]
+fn default_route_interface() -> Option<String> {
+    std::fs::read_to_string("/proc/net/route")
+        .ok()
+        .and_then(|text| parse_proc_net_route(&text))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn default_route_interface() -> Option<String> {
+    None
+}
+
+/// Outbound address + interface selected by the OS routing table. The UDP
+/// `connect` only picks the source address; no packet is sent.
+fn default_route_probe() -> (Option<Ipv4Addr>, Option<String>) {
+    let address = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .ok()
+        .and_then(|socket| {
+            socket.connect("8.8.8.8:80").ok()?;
+            match socket.local_addr().ok()?.ip() {
+                IpAddr::V4(ip) => Some(ip),
+                IpAddr::V6(_) => None,
+            }
+        });
+    (address, default_route_interface())
+}
+
+/// Pick the LAN IPv4 from the default route and interface table.
+fn pick_lan_ipv4(
+    default_ip: Option<Ipv4Addr>,
+    default_iface: Option<&str>,
+    addrs: &[InterfaceAddr],
+) -> Option<Ipv4Addr> {
+    // 1. The default-route address is the best signal — unless a VPN, Tailscale
+    //    exit node or other tunnel owns the default route (or it is not RFC 1918).
+    if let Some(ip) = default_ip.filter(|ip| is_usable_lan_ipv4(*ip)) {
+        match default_iface {
+            Some(name) if !is_excluded_interface(name) => return Some(ip),
+            Some(_) => {}
+            None => {
+                if addrs.is_empty()
+                    || addrs
+                        .iter()
+                        .any(|addr| addr.ip == ip && !is_excluded_interface(&addr.name))
+                {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    // 2. Fall back to the interface table: active RFC 1918 addresses on real
+    //    interfaces only, built-in Ethernet first, then wireless.
+    let mut candidates: Vec<(u8, &str, Ipv4Addr)> = addrs
+        .iter()
+        .filter(|addr| {
+            addr.active && is_usable_lan_ipv4(addr.ip) && !is_excluded_interface(&addr.name)
+        })
+        .map(|addr| (interface_priority(&addr.name), addr.name.as_str(), addr.ip))
+        .collect();
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    candidates.first().map(|(_, _, ip)| *ip)
+}
+
+/// Detect the LAN IPv4 a phone on the same Wi-Fi should use.
+fn detect_lan_ipv4() -> Option<Ipv4Addr> {
+    let (default_ip, default_iface) = default_route_probe();
+    let addrs = system_interface_addrs();
+    pick_lan_ipv4(default_ip, default_iface.as_deref(), &addrs)
+}
+
+/// LAN reachability self-check: request the server's own public `/api/health`
+/// through the LAN IPv4 (the same path a phone takes), with a short timeout.
+/// Success proves the listener is bound and reachable on the LAN address; it
+/// cannot prove the router allows phone-to-computer traffic (Wi-Fi client
+/// isolation) or that the phone's local-network permission is granted.
+async fn probe_lan_health(ip: &str, port: u16, timeout: Duration) -> bool {
+    let Ok(addr) = format!("{ip}:{port}").parse::<SocketAddr>() else {
+        return false;
+    };
+    let attempt = async {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.ok()?;
+        let request =
+            format!("GET /api/health HTTP/1.1\r\nHost: {ip}:{port}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.ok()?;
+        let mut response = Vec::new();
+        let mut chunk = [0u8; 512];
+        loop {
+            match stream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(read) => {
+                    response.extend_from_slice(&chunk[..read]);
+                    if response.len() >= 2048 {
+                        break;
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        let text = String::from_utf8_lossy(&response);
+        Some(text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200"))
+    };
+    matches!(tokio::time::timeout(timeout, attempt).await, Ok(Some(true)))
 }
 
 fn pair_url(base: &str, pin: &str) -> String {
@@ -1412,25 +1820,37 @@ fn make_qr_svg(data: &str) -> Option<String> {
 
 fn build_urls(
     port: u16,
+    lan_ip: Option<&str>,
     mdns_active: bool,
     tailscale: &RemoteTailscaleStatus,
     pin: Option<&str>,
 ) -> RemoteUrls {
     let loopback = format!("http://127.0.0.1:{port}");
-    let lan = detect_lan_ipv4().map(|ip| format!("http://{ip}:{port}"));
+    let lan = lan_ip.map(|ip| format!("http://{ip}:{port}"));
     let mdns = Some(format!("http://{MDNS_HOSTNAME}:{port}"));
     let tailscale_url = tailscale
         .serve_enabled
         .then(|| tailscale.tailnet_url.clone())
         .flatten();
-    let direct_tailscale = tailscale
-        .tailscale_ip
-        .as_ref()
-        .map(|ip| format!("http://{ip}:{port}"));
+    // A stored Tailscale IP is only reachable while the tailnet is connected;
+    // the CLI still reports `Self.TailscaleIPs` when the daemon is stopped.
+    let direct_tailscale = if tailscale.connected {
+        tailscale
+            .tailscale_ip
+            .as_ref()
+            .map(|ip| format!("http://{ip}:{port}"))
+    } else {
+        None
+    };
+    // T26: phones on the same Wi-Fi reach the LAN IPv4 address; `.local` mDNS
+    // names fail on Android and on clients without local-network permission.
+    // Order: Tailscale HTTPS (off-LAN, encrypted) → LAN IPv4 → direct Tailscale
+    // IP → mDNS (secondary convenience) → loopback.
     let preferred_base = tailscale_url
         .clone()
-        .or_else(|| mdns_active.then(|| format!("http://{MDNS_HOSTNAME}:{port}")))
         .or_else(|| lan.clone())
+        .or_else(|| direct_tailscale.clone())
+        .or_else(|| mdns_active.then(|| format!("http://{MDNS_HOSTNAME}:{port}")))
         .unwrap_or_else(|| loopback.clone());
     let preferred_pairing_url = pin.map(|pin| pair_url(&preferred_base, pin));
     RemoteUrls {
@@ -1451,8 +1871,8 @@ struct RunningServer {
     port: u16,
     auth: Arc<RemoteAuth>,
     mdns: MdnsHandle,
-    shutdown: Option<oneshot::Sender<()>>,
-    task: tokio::task::JoinHandle<()>,
+    shutdown: Option<watch::Sender<bool>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
     tailscale_managed: bool,
 }
 
@@ -1460,6 +1880,76 @@ struct RemoteInner {
     running: Option<RunningServer>,
     port: u16,
     last_error: Option<String>,
+    /// IPv4 address last reported as the LAN URL (kept so `urls.lan`, the
+    /// preferred URL and the self-check result always describe the same IP).
+    lan_ip: Option<String>,
+    /// Result of the last LAN `/api/health` self-check.
+    lan_check: RemoteLanStatus,
+}
+
+struct BoundListeners {
+    ipv4: tokio::net::TcpListener,
+    ipv6: Option<tokio::net::TcpListener>,
+    port: u16,
+}
+
+/// Bind the remote server on all interfaces: IPv4 `0.0.0.0` first (the address
+/// the LAN URL uses), then best-effort IPv6 `[::]` so `.local` clients that
+/// prefer AAAA records and native IPv6 clients work too. IPv6 is optional:
+/// systems where the port is already reserved for the IPv4 socket simply skip
+/// it and never fail the bind.
+async fn bind_remote_listeners(port: u16) -> std::io::Result<BoundListeners> {
+    let ipv4 = tokio::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await?;
+    let bound_port = ipv4.local_addr()?.port();
+    let ipv6 = tokio::net::TcpListener::bind((Ipv6Addr::UNSPECIFIED, bound_port))
+        .await
+        .ok();
+    Ok(BoundListeners {
+        ipv4,
+        ipv6,
+        port: bound_port,
+    })
+}
+
+fn spawn_http_server(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    mut shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let service = router.into_make_service_with_connect_info::<SocketAddr>();
+        if let Err(error) = axum::serve(listener, service)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown.wait_for(|stop| *stop).await;
+            })
+            .await
+        {
+            tracing::warn!(%error, "remote control HTTP server stopped with an error");
+        }
+    })
+}
+
+/// Detect the LAN IPv4 and run the self-check against `port`.
+async fn probe_lan_status(port: u16) -> (Option<String>, RemoteLanStatus) {
+    match detect_lan_ipv4() {
+        Some(ip) => {
+            let ip_text = ip.to_string();
+            let url = format!("http://{ip_text}:{port}");
+            let reachable = probe_lan_health(&ip_text, port, LAN_CHECK_TIMEOUT).await;
+            (
+                Some(ip_text),
+                RemoteLanStatus {
+                    state: if reachable {
+                        RemoteLanState::Reachable
+                    } else {
+                        RemoteLanState::Unreachable
+                    },
+                    url: Some(url),
+                },
+            )
+        }
+        None => (None, RemoteLanStatus::unavailable()),
+    }
 }
 
 /// Lifecycle + status owner for the opt-in remote control server. Managed as
@@ -1491,6 +1981,8 @@ impl RemoteControl {
                 running: None,
                 port: DEFAULT_PORT,
                 last_error: None,
+                lan_ip: None,
+                lan_check: RemoteLanStatus::unavailable(),
             }),
         }
     }
@@ -1503,7 +1995,13 @@ impl RemoteControl {
         if let Some(running) = &inner.running {
             let pin = running.auth.pin();
             let mdns_status = running.mdns.status();
-            let urls = build_urls(running.port, mdns_status.active, &tailscale, Some(&pin));
+            let urls = build_urls(
+                running.port,
+                inner.lan_ip.as_deref(),
+                mdns_status.active,
+                &tailscale,
+                Some(&pin),
+            );
             let qr_svg = urls.preferred_pairing_url.as_deref().and_then(make_qr_svg);
             RemoteStatus {
                 running: true,
@@ -1511,19 +2009,21 @@ impl RemoteControl {
                 pairing_code: Some(pin),
                 qr_svg,
                 urls,
+                lan: inner.lan_check.clone(),
                 mdns: mdns_status,
                 tailscale,
                 paired_clients: running.auth.paired_clients(),
                 last_error: inner.last_error.clone(),
             }
         } else {
-            let urls = build_urls(inner.port, false, &tailscale, None);
+            let urls = build_urls(inner.port, inner.lan_ip.as_deref(), false, &tailscale, None);
             RemoteStatus {
                 running: false,
                 port: inner.port,
                 pairing_code: None,
                 qr_svg: None,
                 urls,
+                lan: RemoteLanStatus::unavailable(),
                 mdns: RemoteMdnsStatus {
                     active: false,
                     hostname: MDNS_HOSTNAME.to_owned(),
@@ -1538,19 +2038,29 @@ impl RemoteControl {
     }
 
     /// Current status. Probes Tailscale (bounded synchronous CLI calls) and
-    /// never returns a PIN unless the server is running.
+    /// never returns a PIN unless the server is running. Re-detects the LAN
+    /// IPv4 and re-runs the LAN self-check on every call so a network change
+    /// (Wi-Fi switch, VPN, firewall) is reflected after a refresh.
     pub async fn status(&self) -> RemoteStatus {
-        let inner = self.inner.lock().await;
-        let port = inner
-            .running
-            .as_ref()
-            .map(|running| running.port)
-            .unwrap_or(inner.port);
+        let mut inner = self.inner.lock().await;
+        let running_port = inner.running.as_ref().map(|running| running.port);
+        let port = running_port.unwrap_or(inner.port);
+        let (lan_ip, lan_check) = match running_port {
+            Some(running_port) => probe_lan_status(running_port).await,
+            None => (
+                detect_lan_ipv4().map(|ip| ip.to_string()),
+                RemoteLanStatus::unavailable(),
+            ),
+        };
+        inner.lan_ip = lan_ip;
+        inner.lan_check = lan_check;
         let tailscale = probe_tailscale(self.runner.as_ref(), port);
         self.build_status_locked(&inner, tailscale)
     }
 
-    /// Start the server on `0.0.0.0:<port>` (default 38421) with a fresh PIN.
+    /// Start the server on all interfaces (`0.0.0.0:<port>` plus best-effort
+    /// `[::]:<port>`, default 38421) with a fresh PIN, then self-check the LAN
+    /// `/api/health` URL.
     pub async fn start(&self, port: Option<u16>) -> Result<RemoteStatus, String> {
         let mut inner = self.inner.lock().await;
         if inner.running.is_some() {
@@ -1568,8 +2078,8 @@ impl RemoteControl {
             inner.last_error = Some(message.clone());
             return Err(message);
         }
-        let listener = match tokio::net::TcpListener::bind(("0.0.0.0", requested)).await {
-            Ok(listener) => listener,
+        let listeners = match bind_remote_listeners(requested).await {
+            Ok(listeners) => listeners,
             Err(error) => {
                 let message = format!(
                     "Could not bind port {requested}: {error}. Choose another port (1024–65535) or close the app using it."
@@ -1578,14 +2088,7 @@ impl RemoteControl {
                 return Err(message);
             }
         };
-        let bound_port = match listener.local_addr() {
-            Ok(address) => address.port(),
-            Err(error) => {
-                let message = format!("Could not read the bound address: {error}");
-                inner.last_error = Some(message.clone());
-                return Err(message);
-            }
-        };
+        let bound_port = listeners.port;
         let auth = Arc::new(RemoteAuth::new());
         let context = Arc::new(RemoteContext::new(
             Arc::clone(&self.backend),
@@ -1593,33 +2096,35 @@ impl RemoteControl {
             bound_port,
         ));
         let router = build_router(context);
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            let service = router.into_make_service_with_connect_info::<SocketAddr>();
-            if let Err(error) = axum::serve(listener, service)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                })
-                .await
-            {
-                tracing::warn!(%error, "remote control HTTP server stopped with an error");
-            }
-        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut tasks = vec![spawn_http_server(
+            listeners.ipv4,
+            router.clone(),
+            shutdown_rx.clone(),
+        )];
+        if let Some(ipv6) = listeners.ipv6 {
+            tasks.push(spawn_http_server(ipv6, router, shutdown_rx));
+        }
         let mdns = if self.mdns_enabled {
             MdnsHandle::start(bound_port)
         } else {
             MdnsHandle::inactive(bound_port)
         };
+        // Self-check the exact URL a phone on the same Wi-Fi would open, before
+        // reporting the server as ready.
+        let (lan_ip, lan_check) = probe_lan_status(bound_port).await;
         inner.running = Some(RunningServer {
             port: bound_port,
             auth,
             mdns,
             shutdown: Some(shutdown_tx),
-            task,
+            tasks,
             tailscale_managed: false,
         });
         inner.port = bound_port;
         inner.last_error = None;
+        inner.lan_ip = lan_ip;
+        inner.lan_check = lan_check;
         let tailscale = probe_tailscale(self.runner.as_ref(), bound_port);
         Ok(self.build_status_locked(&inner, tailscale))
     }
@@ -1637,14 +2142,15 @@ impl RemoteControl {
                 managed_port = Some(running.port);
             }
             if let Some(sender) = running.shutdown.take() {
-                let _ = sender.send(());
+                let _ = sender.send(true);
             }
-            let mut task = running.task;
-            if tokio::time::timeout(Duration::from_secs(2), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
+            for mut task in running.tasks {
+                if tokio::time::timeout(Duration::from_secs(2), &mut task)
+                    .await
+                    .is_err()
+                {
+                    task.abort();
+                }
             }
         }
         if let Some(port) = managed_port {
@@ -1654,6 +2160,8 @@ impl RemoteControl {
             }
         }
         let port = inner.port;
+        inner.lan_ip = detect_lan_ipv4().map(|ip| ip.to_string());
+        inner.lan_check = RemoteLanStatus::unavailable();
         let tailscale = probe_tailscale(self.runner.as_ref(), port);
         self.build_status_locked(&inner, tailscale)
     }
