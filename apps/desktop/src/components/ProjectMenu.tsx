@@ -1,20 +1,24 @@
-// OpenCode-style recent-project menu. One fixed-position portal serves every
-// project trigger (sidebar header, composer footer and the top-bar breadcrumb);
-// it lists workspaces discovered from session history with the current project
-// marked, plus `Open folder…` for the existing workspace dialog.
+// OpenCode-style recent-project menu with the T62 hybrid scope option. One
+// fixed-position portal serves every project trigger (sidebar header, composer
+// footer and the top-bar breadcrumb): `All projects` (show grouped sessions
+// across every project without switching the active workspace), then
+// workspaces discovered from session history with the active one marked, plus
+// `Open folder…` for the existing workspace dialog.
 //
-// Keyboard: the menu focuses the current project on open, ArrowUp/ArrowDown/
-// Home/End move between rows, Enter/Space activates, Esc closes and returns
-// focus to the trigger, Tab closes. Clicking outside or moving focus out also
+// Keyboard: the menu focuses the checked scope row on open (All projects or
+// the current project), ArrowUp/ArrowDown/Home/End move between rows,
+// Enter/Space activates, Esc closes and returns focus to the trigger, Tab
+// closes. Clicking outside or moving focus out also
 // dismisses it. The portal lives on `document.body`, so the 208px sidebar can
 // never clip it at the 940×640 minimum window.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Folder, FolderOpen, GitBranch } from 'lucide-react';
+import { Check, Folder, FolderOpen, Folders, GitBranch } from 'lucide-react';
 import type { ProjectDto } from '../contract';
 import { placePopover } from '../lib/popover';
 import { projectMenuEntries, projectMenuMeta, type ProjectMenuEntry } from '../lib/projects';
+import type { SidebarScope } from '../lib/sidebarProjects';
 
 /** Shared id so every trigger can point `aria-controls` at the menu. */
 export const PROJECT_MENU_ID = 'project-menu';
@@ -24,7 +28,9 @@ export function ProjectMenu({
   currentPath,
   projects,
   locked,
+  scope = 'current',
   onSelect,
+  onSelectAll,
   onOpenFolder,
   onOpenWorktrees,
   onClose,
@@ -35,7 +41,11 @@ export function ProjectMenu({
   projects: readonly ProjectDto[];
   /** True while a workspace switch/sync/update blocks switching projects. */
   locked: boolean;
+  /** T62: which session scope is active (`All projects` vs the current project). */
+  scope?: SidebarScope;
   onSelect: (path: string) => void;
+  /** T62: show every project's sessions grouped; does not switch workspace. */
+  onSelectAll?: () => void;
   onOpenFolder: () => void;
   /** T37: jump to Settings → Worktrees (create/open/remove Git worktrees). */
   onOpenWorktrees?: () => void;
@@ -48,6 +58,10 @@ export function ProjectMenu({
   const [now] = useState(() => Date.now());
   const [position, setPosition] = useState<CSSProperties>({});
   const entries = useMemo(() => projectMenuEntries(projects, currentPath), [projects, currentPath]);
+  // T62: the All-projects row sits at index 0 when present; project rows and
+  // the trailing actions shift down by one for focus/arrow navigation.
+  const allRow = onSelectAll !== undefined;
+  const projectOffset = allRow ? 1 : 0;
 
   // Fixed positioning against the trigger rect, clamped inside the viewport
   // and flipped upward when the composer trigger has no room below.
@@ -78,12 +92,16 @@ export function ProjectMenu({
     };
   }, [anchor]);
 
-  // Focus the current project when the menu opens (or the first enabled row,
-  // or the menu itself when everything is disabled).
+  // Focus the checked scope row when the menu opens: `All projects` while the
+  // rail is showing all projects, otherwise the active project. Falls back to
+  // the first enabled row, or the menu itself when everything is disabled.
   useEffect(() => {
     const currentIndex = entries.findIndex((entry) => entry.current);
-    const target =
-      itemRefs.current[currentIndex >= 0 ? currentIndex : 0] ?? itemRefs.current[0] ?? null;
+    const checkedIndex =
+      allRow && scope === 'all'
+        ? 0
+        : projectOffset + (currentIndex >= 0 ? currentIndex : 0);
+    const target = itemRefs.current[checkedIndex] ?? itemRefs.current[0] ?? null;
     if (target && !target.disabled) {
       target.focus();
     } else {
@@ -180,6 +198,41 @@ export function ProjectMenu({
       style={position}
       onKeyDown={handleMenuKeyDown}
     >
+      {allRow && (
+        <>
+          <button
+            ref={(node) => {
+              itemRefs.current[0] = node;
+            }}
+            type="button"
+            role="menuitemradio"
+            aria-checked={scope === 'all'}
+            className={`project-menu-item project-menu-all${scope === 'all' ? ' is-current' : ''}`}
+            data-project-scope="all"
+            title="Show sessions from every project, grouped — the active workspace stays open"
+            disabled={locked}
+            tabIndex={-1}
+            onClick={() => {
+              if (!locked) onSelectAll?.();
+            }}
+          >
+            <span className="project-menu-item-icon" aria-hidden="true">
+              <Folders size={15} strokeWidth={1.7} />
+            </span>
+            <span className="project-menu-item-copy">
+              <span className="project-menu-name-row">
+                <span className="project-menu-name">All projects</span>
+                {scope === 'all' && <span className="project-menu-current">Showing</span>}
+                <span className="project-menu-item-aside">
+                  {scope === 'all' && <Check size={14} aria-hidden="true" />}
+                </span>
+              </span>
+              <span className="project-menu-path">Grouped sessions from every project</span>
+            </span>
+          </button>
+          <div className="project-menu-separator" role="separator" />
+        </>
+      )}
       <div className="project-menu-label" role="presentation">
         Recent projects
       </div>
@@ -191,12 +244,13 @@ export function ProjectMenu({
             <button
               key={entry.path}
               ref={(node) => {
-                itemRefs.current[index] = node;
+                itemRefs.current[projectOffset + index] = node;
               }}
               type="button"
               role="menuitemradio"
-              aria-checked={entry.current}
+              aria-checked={scope === 'current' && entry.current}
               className={`project-menu-item project-menu-project${entry.current ? ' is-current' : ''}`}
+              data-project-path={entry.path}
               title={entry.path}
               disabled={locked}
               tabIndex={-1}
@@ -223,7 +277,7 @@ export function ProjectMenu({
       <div className="project-menu-separator" role="separator" />
       <button
         ref={(node) => {
-          itemRefs.current[entries.length] = node;
+          itemRefs.current[projectOffset + entries.length] = node;
         }}
         type="button"
         role="menuitem"
@@ -245,7 +299,7 @@ export function ProjectMenu({
       {onOpenWorktrees && (
         <button
           ref={(node) => {
-            itemRefs.current[entries.length + 1] = node;
+            itemRefs.current[projectOffset + entries.length + 1] = node;
           }}
           type="button"
           role="menuitem"

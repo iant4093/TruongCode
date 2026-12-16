@@ -1,0 +1,166 @@
+// @vitest-environment jsdom
+// T62 DOM tests: the row action menu for a cross-project session offers
+// `Open session` first, explains the open-first policy for backend actions and
+// keeps the local overlay actions available; same-workspace rows are unchanged.
+import { act, createElement, type ComponentProps } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { SessionDto } from '../contract';
+import { SessionMenu, SESSION_MENU_ID } from '../components/SessionMenu';
+import { CROSS_PROJECT_MENU_NOTE } from '../lib/sessionActions';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+type SessionMenuProps = ComponentProps<typeof SessionMenu>;
+
+const SESSION: SessionDto = {
+  id: 'b-1',
+  parent_id: null,
+  title: 'Borealis thread',
+  mode: 'build',
+  model_id: 'muse-ember-1.1',
+  created_at: 1_800_000_000_000 - 60_000,
+  updated_at: 1_800_000_000_000,
+};
+
+let container: HTMLDivElement;
+let root: Root;
+let anchor: HTMLButtonElement;
+
+beforeEach(() => {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  anchor = document.createElement('button');
+  anchor.type = 'button';
+  anchor.textContent = '⋯';
+  document.body.appendChild(anchor);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  anchor.remove();
+  vi.restoreAllMocks();
+});
+
+function baseProps(overrides: Partial<SessionMenuProps> = {}): SessionMenuProps {
+  return {
+    anchor,
+    session: SESSION,
+    isActive: false,
+    pinned: false,
+    archived: false,
+    unread: false,
+    muted: false,
+    hidden: false,
+    crossProject: true,
+    onClose: vi.fn(),
+    onAction: vi.fn(),
+    ...overrides,
+  };
+}
+
+function render(overrides: Partial<SessionMenuProps> = {}) {
+  const props = baseProps(overrides);
+  act(() => {
+    root.render(createElement(SessionMenu, props));
+  });
+  return props;
+}
+
+const menu = () => document.getElementById(SESSION_MENU_ID) as HTMLElement;
+const items = () => Array.from(menu().querySelectorAll<HTMLButtonElement>('[data-session-action]'));
+const actionIds = () => items().map((item) => item.getAttribute('data-session-action'));
+
+describe('SessionMenu — cross-project row policy (T62)', () => {
+  it('shows the row title, Open session first and the open-first note', () => {
+    render();
+    expect(menu().querySelector('.session-menu-title')?.textContent).toBe('Borealis thread');
+    expect(menu().querySelector('.session-menu-meta')?.textContent).toContain('Build');
+    expect(menu().querySelector('.session-menu-note')?.textContent).toBe(CROSS_PROJECT_MENU_NOTE);
+    expect(actionIds()[0]).toBe('open');
+    const open = items()[0]!;
+    expect(open.querySelector('.project-menu-name')?.textContent).toBe('Open session');
+    expect(open.getAttribute('title')).toContain('Switch to this session’s project');
+    // Local overlay actions + copy stay available; backend actions stay in the
+    // menu because they open the row's project first (not disabled).
+    for (const id of ['pin', 'unread', 'mute', 'hide', 'copy-id', 'copy-title', 'copy-project']) {
+      expect(actionIds()).toContain(id);
+    }
+    for (const id of ['rename', 'fork', 'save-json', 'delete']) {
+      expect(items().find((item) => item.getAttribute('data-session-action') === id)?.disabled).toBe(
+        false,
+      );
+    }
+    // Delete remains the final, only danger item.
+    expect(actionIds()[actionIds().length - 1]).toBe('delete');
+    expect(menu().querySelectorAll('.session-menu-item.is-danger')).toHaveLength(1);
+  });
+
+  it('dispatches Open session and overlay actions to the shared handler', () => {
+    const props = render();
+    act(() => {
+      items()[0]!.click();
+    });
+    expect(props.onAction).toHaveBeenCalledWith('open');
+    const pin = items().find((item) => item.getAttribute('data-session-action') === 'pin')!;
+    act(() => {
+      pin.click();
+    });
+    expect(props.onAction).toHaveBeenLastCalledWith('pin');
+    const unread = items().find((item) => item.getAttribute('data-session-action') === 'unread')!;
+    act(() => {
+      unread.click();
+    });
+    expect(props.onAction).toHaveBeenLastCalledWith('unread');
+  });
+
+  it('keeps the cross-project menu safe for subagent child rows (Open first, no top-level-only actions)', () => {
+    render({ session: { ...SESSION, parent_id: 'b-parent', mode: 'explore' } });
+    expect(actionIds()).toEqual([
+      'open',
+      'rename',
+      'fork',
+      'copy-id',
+      'copy-title',
+      'copy-project',
+      'save-json',
+      'import-json',
+      'delete',
+    ]);
+    expect(actionIds()).not.toContain('pin');
+    expect(actionIds()).not.toContain('archive');
+    expect(actionIds()).not.toContain('unread');
+    expect(actionIds()).not.toContain('mute');
+    expect(actionIds()).not.toContain('hide');
+    expect(menu().querySelector('.session-menu-note')?.textContent).toBe(CROSS_PROJECT_MENU_NOTE);
+  });
+
+  it('leaves the same-workspace row menu unchanged (no Open item, no note)', () => {
+    render({ crossProject: false });
+    expect(menu().querySelector('.session-menu-note')).toBeNull();
+    expect(actionIds()[0]).toBe('rename');
+    expect(actionIds()).not.toContain('open');
+    expect(actionIds()).toContain('pin');
+    expect(actionIds()).toContain('delete');
+  });
+
+  it('focuses Open session on mount and Escape asks the owner to restore focus', () => {
+    const props = render();
+    expect(document.activeElement).toBe(items()[0]);
+    act(() => {
+      document.activeElement!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      );
+    });
+    expect(props.onClose).toHaveBeenCalledWith(true);
+  });
+
+  it('supports right-click pointer mode with the same cross-project items', () => {
+    render({ point: { x: 100, y: 120 } });
+    expect(menu().getAttribute('data-pointer-mode')).toBe('true');
+    expect(actionIds()[0]).toBe('open');
+    expect(menu().querySelector('.session-menu-note')?.textContent).toBe(CROSS_PROJECT_MENU_NOTE);
+  });
+});

@@ -4,6 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import { DELETE_UNDO_MS, DELETE_UNDO_SECONDS } from '../lib/pendingDelete';
 import {
+  CROSS_PROJECT_MENU_NOTE,
   deleteConfirmCopy,
   sessionMenuSections,
   type SessionMenuOptions,
@@ -154,6 +155,67 @@ describe('sessionMenuSections', () => {
     expect(flat({ ...TOP_LEVEL, hidden: true }).find((item) => item.id === 'hide')?.description).toContain(
       'Show in sidebar, Home and Search again',
     );
+  });
+
+  it('adds Open session first for cross-project rows (T62) and keeps overlay + open-first actions', () => {
+    const cross = flat({ ...TOP_LEVEL, crossProject: true });
+    expect(cross.map((item) => item.id)).toEqual([
+      'open',
+      'rename',
+      'fork',
+      'pin',
+      'archive',
+      'unread',
+      'mute',
+      'hide',
+      'copy-id',
+      'copy-title',
+      'copy-project',
+      'save-json',
+      'import-json',
+      'delete',
+    ]);
+    const open = cross[0]!;
+    expect(open.label).toBe('Open session');
+    expect(open.description).toMatch(/switch to this session.s project/i);
+    expect(open.description).toMatch(/open the thread/i);
+    // Local overlay + copy actions plus the open-first backend actions stay
+    // available; only Delete is destructive and remains last.
+    for (const id of ['pin', 'archive', 'unread', 'mute', 'hide', 'copy-id', 'copy-title', 'copy-project']) {
+      expect(cross.some((item) => item.id === id), id).toBe(true);
+    }
+    expect(cross.filter((item) => item.danger).map((item) => item.id)).toEqual(['delete']);
+    expect(cross[cross.length - 1]?.id).toBe('delete');
+    // Default (same-workspace board) menus do not gain an Open item.
+    expect(flat().some((item) => item.id === 'open')).toBe(false);
+  });
+
+  it('omits top-level-only actions for cross-project subagent children but keeps Open first', () => {
+    const ids = flat({ ...TOP_LEVEL, isChild: true, crossProject: true }).map((item) => item.id);
+    expect(ids).toEqual([
+      'open',
+      'rename',
+      'fork',
+      'copy-id',
+      'copy-title',
+      'copy-project',
+      'save-json',
+      'import-json',
+      'delete',
+    ]);
+    expect(ids).not.toContain('pin');
+    expect(ids).not.toContain('archive');
+    expect(ids).not.toContain('unread');
+    expect(ids).not.toContain('mute');
+    expect(ids).not.toContain('hide');
+  });
+
+  it('states the open-first policy for backend actions on cross-project rows', () => {
+    expect(CROSS_PROJECT_MENU_NOTE).toContain('Rename, fork, export and delete');
+    expect(CROSS_PROJECT_MENU_NOTE).toContain('open this session’s project first');
+    // Archive/unread/mute/hide are local overlays by id; the note must not
+    // imply they switch projects.
+    expect(CROSS_PROJECT_MENU_NOTE).not.toContain('archive');
   });
 });
 

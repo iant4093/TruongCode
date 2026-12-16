@@ -6,6 +6,7 @@
 import { DELETE_UNDO_SECONDS } from './pendingDelete';
 
 export type SessionActionId =
+  | 'open'
   | 'rename'
   | 'fork'
   | 'pin'
@@ -52,7 +53,21 @@ export interface SessionMenuOptions {
    * omitted for children (never faked).
    */
   isChild: boolean;
+  /**
+   * T62: the row belongs to another project (visible in the All-projects
+   * sidebar / Home / Search, not in the active workspace's board). The menu
+   * then offers `Open session` first and explains the open-first policy:
+   * local overlay actions (pin/archive/unread/mute/hide, copy) act on the row
+   * id directly, while backend actions (rename/fork/export/delete) switch to
+   * that session's project first via `open_session_anywhere` — never against
+   * the active workspace.
+   */
+  crossProject?: boolean;
 }
+
+/** Quiet hint shown at the top of a cross-project row's action menu (T62). */
+export const CROSS_PROJECT_MENU_NOTE =
+  'Rename, fork, export and delete open this session’s project first.';
 
 /**
  * Build the session menu's grouped items in fixed display order. All actions
@@ -63,6 +78,15 @@ export interface SessionMenuOptions {
  */
 export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSection[] {
   const manage: SessionActionItem[] = [
+    ...(options.crossProject === true
+      ? [
+          {
+            id: 'open' as const,
+            label: 'Open session',
+            description: 'Switch to this session’s project and open the thread',
+          },
+        ]
+      : []),
     {
       id: 'rename',
       label: 'Rename',
