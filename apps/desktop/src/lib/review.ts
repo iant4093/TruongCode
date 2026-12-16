@@ -186,7 +186,20 @@ export function reviewBaseLabel(base: string | null | undefined): string {
 }
 
 /** Empty-state copy for each source. */
-export function reviewEmptyMessage(source: ReviewSource, base?: string | null): string {
+export function reviewEmptyMessage(
+  source: ReviewSource,
+  base?: string | null,
+  ignoreWhitespace = false,
+): string {
+  // T102: when the Git `-w` filter is active an empty review may simply mean
+  // every change was whitespace; say so rather than claiming a clean tree.
+  if (ignoreWhitespace && source !== 'session') {
+    const trimmed = base?.trim() ?? '';
+    if (source === 'uncommitted') return 'No non-whitespace changes in the working tree.';
+    return trimmed.length > 0
+      ? `No non-whitespace changes against ${trimmed}.`
+      : 'No non-whitespace changes against the base branch.';
+  }
   if (source === 'uncommitted') return 'Working tree is clean.';
   if (source === 'branch') {
     const trimmed = base?.trim() ?? '';
@@ -195,6 +208,33 @@ export function reviewEmptyMessage(source: ReviewSource, base?: string | null): 
       : 'No changes against the base branch.';
   }
   return 'No session changes yet.';
+}
+
+// ---------------------------------------------------------------------------
+// T102 — ignore-whitespace toggle (`git diff -w`)
+// ---------------------------------------------------------------------------
+
+/** Toolbar label for the T102 ignore-whitespace toggle. */
+export const REVIEW_IGNORE_WHITESPACE_LABEL = 'Ignore whitespace';
+
+/** Honest hint shown beside the disabled toggle on the Session source. */
+export const REVIEW_WHITESPACE_SESSION_HINT =
+  'Ignore whitespace applies to Uncommitted and Branch reviews.';
+
+/** Whether a source supports the real `git diff --ignore-all-space` filter. */
+export function reviewSupportsIgnoreWhitespace(source: ReviewSource): boolean {
+  return source === 'uncommitted' || source === 'branch';
+}
+
+/**
+ * Effective filter state: the panel remembers the toggle for Git sources, but
+ * the Session snapshot source never sends or applies it.
+ */
+export function reviewIgnoreWhitespaceActive(
+  ignoreWhitespace: boolean,
+  source: ReviewSource,
+): boolean {
+  return ignoreWhitespace && reviewSupportsIgnoreWhitespace(source);
 }
 
 /** Availability of the Git-backed sources for the current review metadata. */

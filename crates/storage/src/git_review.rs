@@ -91,6 +91,26 @@ pub struct ReviewGitInfo {
     pub default_base: Option<String>,
 }
 
+/// T102: optional filters for the Git-backed review sources.
+///
+/// * `ignore_whitespace` mirrors `git diff --ignore-all-space` (`-w`): it is
+///   applied to the tracked `--name-status` and `--numstat` listings **and**
+///   to every per-file `git diff`, so the file list, counts and patch text all
+///   come from the same filtered view (whitespace-only tracked files vanish;
+///   lines whose only change is whitespace vanish from mixed files).
+///   Untracked files and an unborn `HEAD` have no baseline to compare against,
+///   so they remain full additions — exactly like `git diff -w` itself.
+/// * A unified `-w` patch can still fail `git apply` against the unmodified
+///   checkout: Git emits the *new* whitespace in context lines adjacent to a
+///   real change and the old side then no longer matches the old file. The
+///   review/export treats this as a view filter, not an apply-guaranteed
+///   patch (documented in the README).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GitReviewOptions {
+    /// Apply `git diff --ignore-all-space` to the tracked listing and diffs.
+    pub ignore_whitespace: bool,
+}
+
 /// Resolved Git checkout a workspace belongs to.
 #[derive(Debug, Clone)]
 struct RepoContext {
@@ -368,6 +388,31 @@ pub fn review_git_changes(
     source: ReviewSource,
     base: Option<&str>,
 ) -> Result<SessionReview, SnapshotError> {
+    review_git_changes_with_options(
+        workspace_root,
+        session_id,
+        source,
+        base,
+        GitReviewOptions::default(),
+    )
+}
+
+/// T102: [`review_git_changes`] with optional filters.
+///
+/// With [`GitReviewOptions::ignore_whitespace`] set, the tracked
+/// `--name-status` / `--numstat` listings and each per-file `git diff` all run
+/// with `--ignore-all-space`, so a whitespace-only file is absent from the
+/// result entirely and a mixed file shows only its real changes while keeping
+/// the new-file line numbers. Untracked files and an unborn `HEAD` (added from
+/// `/dev/null`) are unaffected and keep their full added diffs. The response
+/// records the filter in [`SessionReview::ignore_whitespace`].
+pub fn review_git_changes_with_options(
+    workspace_root: &Path,
+    session_id: Uuid,
+    source: ReviewSource,
+    base: Option<&str>,
+    options: GitReviewOptions,
+) -> Result<SessionReview, SnapshotError> {
     let deadline = Instant::now() + MAX_REVIEW_GIT_TIME;
     let repo = detect_repo(workspace_root, deadline)?
         .ok_or_else(|| SnapshotError::Other("Not a git repository.".to_owned()))?;
@@ -382,13 +427,15 @@ pub fn review_git_changes(
     review.is_git = true;
     review.current_branch = info.current_branch.clone();
     review.bases = info.bases.clone();
+    review.ignore_whitespace = options.ignore_whitespace;
+    let ignore_whitespace = options.ignore_whitespace;
 
     let (pending, truncated, diff_ref) = match source {
         ReviewSource::Uncommitted => {
             review.label = Some("Working tree".to_owned());
             match head_commit(&runner)? {
                 Some(_) => {
-                    let tracked = collect_tracked(&runner, "HEAD")?;
+                    let tracked = collect_tracked(&runner, "HEAD", ignore_whitespace)?;
                     let (untracked, untracked_truncated) =
                         collect_worktree_paths(&runner, &repo, true)?;
                     let pending = merge_pending(tracked.entries, &tracked.stats, untracked);
@@ -426,7 +473,7 @@ pub fn review_git_changes(
             let merge_base = merge_base(&runner, &base_sha, &label)?;
             review.base = Some(label.clone());
             review.label = Some(format!("vs {label}"));
-            let tracked = collect_tracked(&runner, &merge_base)?;
+            let tracked = collect_tracked(&runner, &merge_base, ignore_whitespace)?;
             let (untracked, untracked_truncated) = collect_worktree_paths(&runner, &repo, true)?;
             let pending = merge_pending(tracked.entries, &tracked.stats, untracked);
             let truncated = tracked.truncated || untracked_truncated;
@@ -439,8 +486,14 @@ pub fn review_git_changes(
         }
     };
 
-    let (files, any_truncated) =
-        assemble_files(&runner, &repo, diff_ref.as_deref(), pending, truncated)?;
+    let (files, any_truncated) = assemble_files(
+        &runner,
+        &repo,
+        diff_ref.as_deref(),
+        pending,
+        truncated,
+        ignore_whitespace,
+    )?;
     review.totals = review_totals(&files, any_truncated);
     review.files = files;
     Ok(review)
@@ -516,6 +569,7 @@ fn assemble_files(
     diff_ref: Option<&str>,
     pending: BTreeMap<String, PendingFile>,
     mut any_truncated: bool,
+    ignore_whitespace: bool,
 ) -> Result<(Vec<ReviewFile>, bool), SnapshotError> {
     let capped_by_count = pending.len() > MAX_REVIEW_FILES;
     any_truncated |= capped_by_count;
@@ -604,9 +658,15 @@ fn assemble_files(
             "--unified=3",
             "--src-prefix=a/",
             "--dst-prefix=b/",
-            reference,
-            "--",
         ];
+        if ignore_whitespace {
+            // T102: only tracked, non-worktree entries reach this branch.
+            // `--ignore-all-space` filters whitespace-only lines from mixed
+            // files; pure-whitespace files were already dropped from
+            // `--name-status`, and the counts come from `--numstat -w`.
+            args.push("--ignore-all-space");
+        }
+        args.extend([reference, "--"]);
         if let Some(old_path) = entry.old_path.as_deref() {
             // A path-scoped rename/copy diff needs both sides in the pathspec,
             // otherwise Git emits the destination as a plain new file.
@@ -934,8 +994,12 @@ struct TrackedChanges {
     truncated: bool,
 }
 
-fn collect_tracked(runner: &GitRunner, diff_ref: &str) -> Result<TrackedChanges, SnapshotError> {
-    let name_args = [
+fn collect_tracked(
+    runner: &GitRunner,
+    diff_ref: &str,
+    ignore_whitespace: bool,
+) -> Result<TrackedChanges, SnapshotError> {
+    let mut name_args: Vec<&str> = vec![
         "diff",
         "--no-color",
         "--no-ext-diff",
@@ -944,12 +1008,13 @@ fn collect_tracked(runner: &GitRunner, diff_ref: &str) -> Result<TrackedChanges,
         "-C",
         "--find-copies-harder",
         "--relative",
-        "--name-status",
-        "-z",
-        diff_ref,
-        "--",
-        ".",
     ];
+    if ignore_whitespace {
+        // T102: `git diff -w --name-status` omits files whose only change is
+        // whitespace, so they never become pending files at all.
+        name_args.push("--ignore-all-space");
+    }
+    name_args.extend(["--name-status", "-z", diff_ref, "--", "."]);
     let name_output = runner.run_output(&name_args, MAX_REVIEW_GIT_LIST_BYTES)?;
     if !name_output.success && !name_output.truncated {
         return Err(runner.failure(&name_args, &name_output));
@@ -974,7 +1039,7 @@ fn collect_tracked(runner: &GitRunner, diff_ref: &str) -> Result<TrackedChanges,
         keep
     });
 
-    let numstat_args = [
+    let mut numstat_args: Vec<&str> = vec![
         "diff",
         "--no-color",
         "--no-ext-diff",
@@ -983,12 +1048,12 @@ fn collect_tracked(runner: &GitRunner, diff_ref: &str) -> Result<TrackedChanges,
         "-C",
         "--find-copies-harder",
         "--relative",
-        "--numstat",
-        "-z",
-        diff_ref,
-        "--",
-        ".",
     ];
+    if ignore_whitespace {
+        // Same filter as the listing/diff so counts match the visible patch.
+        numstat_args.push("--ignore-all-space");
+    }
+    numstat_args.extend(["--numstat", "-z", diff_ref, "--", "."]);
     let numstat_output = runner.run_output(&numstat_args, MAX_REVIEW_GIT_LIST_BYTES)?;
     if !numstat_output.success && !numstat_output.truncated {
         return Err(runner.failure(&numstat_args, &numstat_output));
@@ -1401,8 +1466,24 @@ mod tests {
         }
 
         fn review(&self, source: ReviewSource, base: Option<&str>) -> SessionReview {
-            review_git_changes(&self.workspace, Uuid::new_v4(), source, base)
-                .expect("review succeeds")
+            self.review_with(source, base, false)
+        }
+
+        /// T102: review with the optional `git diff -w` filter.
+        fn review_with(
+            &self,
+            source: ReviewSource,
+            base: Option<&str>,
+            ignore_whitespace: bool,
+        ) -> SessionReview {
+            review_git_changes_with_options(
+                &self.workspace,
+                Uuid::new_v4(),
+                source,
+                base,
+                GitReviewOptions { ignore_whitespace },
+            )
+            .expect("review succeeds")
         }
     }
 
@@ -2192,5 +2273,234 @@ mod tests {
         // The nested repository is not descended into; its omission is flagged.
         assert!(review.totals.truncated);
         assert!(!paths(&review).iter().any(|path| path.starts_with("nested")));
+    }
+
+    // -----------------------------------------------------------------------
+    // T102 — ignore whitespace (`git diff --ignore-all-space`)
+    // -----------------------------------------------------------------------
+
+    /// Added / removed patch lines (excluding `---` / `+++` file headers).
+    fn diff_line_counts(diff: &str) -> (usize, usize) {
+        let mut added = 0;
+        let mut removed = 0;
+        for line in diff.lines() {
+            if line.starts_with("+++") || line.starts_with("---") {
+                continue;
+            }
+            if line.starts_with('+') {
+                added += 1;
+            } else if line.starts_with('-') {
+                removed += 1;
+            }
+        }
+        (added, removed)
+    }
+
+    #[test]
+    fn ignore_whitespace_filters_uncommitted_whitespace_only_and_mixed_files() {
+        let fixture = RepoFixture::new();
+        fixture.write("ws-only.txt", "const x = 1;\nconst y = 2;\n");
+        fixture.write("reindent.txt", "  indented\nplain\n");
+        fixture.write("mixed.txt", "line 1\nline 2\nline 3\nline 4\nline 5\n");
+        fixture.write("untouched.txt", "same\n");
+        fixture.commit("initial");
+
+        // Whitespace-only edits: an inner-space change and a reindent.
+        fixture.write("ws-only.txt", "const  x  =  1;\nconst y = 2;\n");
+        fixture.write("reindent.txt", "    indented\nplain\n");
+        // Mixed: line 2 is whitespace-only, line 5 is a real code change.
+        fixture.write(
+            "mixed.txt",
+            "line 1\nline  2\nline 3\nline 4\nline 5 changed\n",
+        );
+        // Untracked files have no baseline: they stay full additions, like `git diff -w`.
+        fixture.write("new.txt", "brand new\n");
+
+        // Default (filter off): every change, with the whitespace lines counted.
+        let full = fixture.review(ReviewSource::Uncommitted, None);
+        assert!(!full.ignore_whitespace);
+        assert_eq!(
+            paths(&full),
+            vec!["mixed.txt", "new.txt", "reindent.txt", "ws-only.txt"]
+        );
+        let full_mixed = file(&full, "mixed.txt");
+        assert_eq!((full_mixed.additions, full_mixed.deletions), (2, 2));
+        assert!(full_mixed.diff.contains("-line 2") && full_mixed.diff.contains("+line  2"));
+        assert!(full_mixed.diff.contains("-line 5") && full_mixed.diff.contains("+line 5 changed"));
+        assert_eq!(file(&full, "ws-only.txt").additions, 1);
+        assert_eq!(file(&full, "reindent.txt").deletions, 1);
+        assert_eq!(full.totals.files, 4);
+        assert_eq!(full.totals.deletions, 4);
+
+        // Filter on: whitespace-only tracked files disappear entirely; the mixed
+        // file keeps only the real change; counts/status reflect the filtered view.
+        let filtered = fixture.review_with(ReviewSource::Uncommitted, None, true);
+        assert!(filtered.ignore_whitespace);
+        assert_eq!(filtered.source, ReviewSource::Uncommitted);
+        assert_eq!(filtered.label.as_deref(), Some("Working tree"));
+        assert_eq!(paths(&filtered), vec!["mixed.txt", "new.txt"]);
+        let mixed = file(&filtered, "mixed.txt");
+        assert_eq!(mixed.status, ReviewFileStatus::Modified);
+        assert_eq!((mixed.additions, mixed.deletions), (1, 1));
+        assert!(!mixed.binary);
+        // The whitespace-only pair is gone (line 2 is now a context line with the
+        // new spelling, never a `-line 2` / `+line  2` pair).
+        assert!(
+            !mixed
+                .diff
+                .lines()
+                .any(|line| line == "-line 2" || line == "+line  2"),
+            "whitespace-only pair leaked into filtered diff:\n{}",
+            mixed.diff
+        );
+        // The real change survives with the correct new-file line number: the
+        // hunk starts at old/new line 2 and the + line is new line 5.
+        assert!(
+            mixed.diff.contains("@@ -2,4 +2,4 @@"),
+            "unexpected filtered hunk header:\n{}",
+            mixed.diff
+        );
+        assert!(
+            mixed.diff.contains("-line 5\n+line 5 changed"),
+            "{}",
+            mixed.diff
+        );
+        assert_eq!(diff_line_counts(&mixed.diff), (1, 1));
+        // Untracked additions are unaffected by `-w`.
+        let new = file(&filtered, "new.txt");
+        assert_eq!(new.status, ReviewFileStatus::Added);
+        assert_eq!((new.additions, new.deletions), (1, 0));
+        assert!(new.diff.contains("+brand new"));
+        assert_eq!(filtered.totals.files, 2);
+        assert_eq!(filtered.totals.additions, 2);
+        assert_eq!(filtered.totals.deletions, 1);
+        assert!(!filtered.totals.truncated);
+        // The untouched file never appears in either view.
+        assert!(!paths(&full).contains(&"untouched.txt"));
+        assert!(!paths(&filtered).contains(&"untouched.txt"));
+    }
+
+    #[test]
+    fn ignore_whitespace_applies_to_branch_reviews_against_the_merge_base() {
+        let fixture = RepoFixture::new();
+        fixture.write("app.txt", "one\ntwo\nthree\nfour\n");
+        fixture.write("ws.txt", "const  x = 1;\n");
+        fixture.commit("base");
+        fixture.git(&["checkout", "-q", "-b", "feature"]);
+        // Committed branch changes: whitespace-only line 2 + real line 3 change
+        // in app.txt, plus a whitespace-only change in ws.txt.
+        fixture.write("app.txt", "one\ntwo \nthree changed\nfour\n");
+        fixture.write("ws.txt", "const x = 1;\n");
+        fixture.commit("feature");
+
+        let full = fixture.review_with(ReviewSource::Branch, None, false);
+        assert!(!full.ignore_whitespace);
+        assert_eq!(full.source, ReviewSource::Branch);
+        assert_eq!(full.base.as_deref(), Some("main"));
+        assert_eq!(full.label.as_deref(), Some("vs main"));
+        assert_eq!(paths(&full), vec!["app.txt", "ws.txt"]);
+        assert_eq!(file(&full, "ws.txt").additions, 1);
+        assert_eq!(file(&full, "ws.txt").deletions, 1);
+        assert!(file(&full, "app.txt").diff.contains("+two "));
+        assert!(file(&full, "app.txt").diff.contains("+three changed"));
+
+        let filtered = fixture.review_with(ReviewSource::Branch, None, true);
+        assert!(filtered.ignore_whitespace);
+        assert_eq!(filtered.source, ReviewSource::Branch);
+        assert_eq!(filtered.base.as_deref(), Some("main"));
+        assert_eq!(filtered.label.as_deref(), Some("vs main"));
+        assert_eq!(filtered.bases.first().map(String::as_str), Some("main"));
+        assert_eq!(filtered.current_branch.as_deref(), Some("feature"));
+        // ws.txt is whitespace-only → omitted; app.txt keeps only its real change.
+        assert_eq!(paths(&filtered), vec!["app.txt"]);
+        let app = file(&filtered, "app.txt");
+        assert_eq!((app.additions, app.deletions), (1, 1));
+        assert!(app.diff.contains("-three\n+three changed"), "{}", app.diff);
+        assert!(
+            !app.diff
+                .lines()
+                .any(|line| line == "-two" || line == "+two "),
+            "whitespace-only pair leaked into filtered branch diff:\n{}",
+            app.diff
+        );
+        assert_eq!(diff_line_counts(&app.diff), (1, 1));
+        assert_eq!(filtered.totals.files, 1);
+        assert_eq!(filtered.totals.additions, 1);
+        assert_eq!(filtered.totals.deletions, 1);
+
+        // An explicit base still works with the filter (branch: explicit base
+        // resolves through the same merge-base + `-w` path).
+        let explicit = fixture.review_with(ReviewSource::Branch, Some("main"), true);
+        assert_eq!(paths(&explicit), vec!["app.txt"]);
+        assert!(explicit.ignore_whitespace);
+        assert_eq!(explicit.base.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn ignore_whitespace_can_yield_an_empty_review_and_leaves_unborn_head_added() {
+        let fixture = RepoFixture::new();
+        fixture.write("notes.txt", "const a = 1;\n");
+        fixture.commit("initial");
+        // Only a whitespace-only change: default shows it, `-w` yields empty.
+        fixture.write("notes.txt", "const  a  =  1;\n");
+        let full = fixture.review(ReviewSource::Uncommitted, None);
+        assert_eq!(paths(&full), vec!["notes.txt"]);
+        let filtered = fixture.review_with(ReviewSource::Uncommitted, None, true);
+        assert!(filtered.ignore_whitespace);
+        assert!(filtered.files.is_empty());
+        assert_eq!(filtered.totals.files, 0);
+        assert_eq!(filtered.totals.additions, 0);
+        assert_eq!(filtered.totals.deletions, 0);
+        assert!(!filtered.totals.truncated);
+
+        // Unborn HEAD: there is no baseline to compare, so every status file is
+        // an added full diff even with the flag on (matching `git diff -w`).
+        let unborn = RepoFixture::new();
+        unborn.write("first.txt", "  spaced\n");
+        let review = unborn.review_with(ReviewSource::Uncommitted, None, true);
+        assert!(review.ignore_whitespace);
+        assert_eq!(paths(&review), vec!["first.txt"]);
+        let first = file(&review, "first.txt");
+        assert_eq!(first.status, ReviewFileStatus::Added);
+        assert_eq!((first.additions, first.deletions), (1, 0));
+        assert!(first.diff.contains("+  spaced"));
+    }
+
+    #[test]
+    fn ignore_whitespace_is_read_only_and_the_default_wrapper_stays_unfiltered() {
+        let fixture = RepoFixture::new();
+        fixture.write("app.txt", "alpha\nbeta\ngamma\n");
+        fixture.commit("initial");
+        fixture.write("app.txt", " alpha\nbeta\ngamma changed\n");
+        let status_before = fixture.git(&["status", "--porcelain=v1", "--untracked-files=all"]);
+        let index_before = std::fs::read(fixture.workspace.join(".git/index")).expect("read index");
+
+        let filtered = fixture.review_with(ReviewSource::Uncommitted, None, true);
+        assert!(filtered.ignore_whitespace);
+        assert!(filtered
+            .files
+            .iter()
+            .all(|file| !file.diff.contains("-alpha") && !file.diff.contains("+ alpha")));
+
+        // The legacy entry point still means "no filter".
+        let legacy = review_git_changes(
+            &fixture.workspace,
+            Uuid::new_v4(),
+            ReviewSource::Uncommitted,
+            None,
+        )
+        .expect("legacy review");
+        assert!(!legacy.ignore_whitespace);
+        assert!(file(&legacy, "app.txt").diff.contains("+ alpha"));
+
+        // Neither the working tree nor the index was modified by `-w` reviews.
+        assert_eq!(
+            fixture.git(&["status", "--porcelain=v1", "--untracked-files=all"]),
+            status_before
+        );
+        assert_eq!(
+            std::fs::read(fixture.workspace.join(".git/index")).expect("read index after"),
+            index_before
+        );
     }
 }

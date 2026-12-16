@@ -5,9 +5,11 @@ import type { ReviewFile, ReviewTotals, SessionReview } from '../contract';
 import {
   REVIEW_GROUP_LABELS,
   REVIEW_GROUP_ORDER,
+  REVIEW_IGNORE_WHITESPACE_LABEL,
   REVIEW_SOURCE_LABELS,
   REVIEW_SOURCES,
   REVIEW_STATUS_LETTERS,
+  REVIEW_WHITESPACE_SESSION_HINT,
   describeReviewError,
   edgeReviewPath,
   firstReviewPath,
@@ -20,9 +22,11 @@ import {
   reviewBaseLabel,
   reviewBaseOptions,
   reviewEmptyMessage,
+  reviewIgnoreWhitespaceActive,
   reviewSourceAvailability,
   reviewSourceOf,
   reviewStatusLabel,
+  reviewSupportsIgnoreWhitespace,
   reviewSummary,
   selectedReviewBase,
 } from '../lib/review';
@@ -293,5 +297,39 @@ describe('review sources (T68)', () => {
     expect(selectedReviewBase(review({ base: null, bases: ['main', 'dev'] }), null)).toBe('main');
     expect(selectedReviewBase(null, null)).toBe('');
     expect(selectedReviewBase(review({ bases: [] }), '  ')).toBe('');
+  });
+});
+
+describe('T102 — ignore-whitespace helpers + filtered empty-state copy', () => {
+  it('supports only the Git-backed sources and keeps Session honest', () => {
+    expect(REVIEW_IGNORE_WHITESPACE_LABEL).toBe('Ignore whitespace');
+    expect(REVIEW_WHITESPACE_SESSION_HINT).toBe(
+      'Ignore whitespace applies to Uncommitted and Branch reviews.',
+    );
+    expect(reviewSupportsIgnoreWhitespace('uncommitted')).toBe(true);
+    expect(reviewSupportsIgnoreWhitespace('branch')).toBe(true);
+    expect(reviewSupportsIgnoreWhitespace('session')).toBe(false);
+    expect(reviewIgnoreWhitespaceActive(true, 'uncommitted')).toBe(true);
+    expect(reviewIgnoreWhitespaceActive(true, 'branch')).toBe(true);
+    // The Session snapshot source never applies or sends the flag.
+    expect(reviewIgnoreWhitespaceActive(true, 'session')).toBe(false);
+    expect(reviewIgnoreWhitespaceActive(false, 'uncommitted')).toBe(false);
+  });
+
+  it('uses non-whitespace empty-state copy only when the filter is active', () => {
+    expect(reviewEmptyMessage('uncommitted')).toBe('Working tree is clean.');
+    expect(reviewEmptyMessage('uncommitted', null, true)).toBe(
+      'No non-whitespace changes in the working tree.',
+    );
+    expect(reviewEmptyMessage('branch', 'main', true)).toBe(
+      'No non-whitespace changes against main.',
+    );
+    expect(reviewEmptyMessage('branch', null, true)).toBe(
+      'No non-whitespace changes against the base branch.',
+    );
+    // Session never gets the filtered wording even if the flag is passed.
+    expect(reviewEmptyMessage('session', null, true)).toBe('No session changes yet.');
+    // Default (off) copy is unchanged.
+    expect(reviewEmptyMessage('branch', 'main')).toBe('No changes against main.');
   });
 });

@@ -754,16 +754,26 @@ pub async fn review_session(
 /// `uncommitted` (Git working tree vs HEAD) or `branch` (working tree vs the
 /// merge base of `base`/auto base and HEAD). `base` is only used by `branch`;
 /// `sessionId` is optional and defaults to the active session.
+///
+/// T102: `ignoreWhitespace` (optional, default `false`) applies
+/// `git diff --ignore-all-space` to the Git-backed sources; asking for it on
+/// the Session snapshot source is a clean error (the UI disables the toggle).
 #[tauri::command]
 pub async fn review_changes(
     state: State<'_, Arc<AppRuntime>>,
     source: String,
     base: Option<String>,
     session_id: Option<String>,
+    ignore_whitespace: Option<bool>,
 ) -> Result<SessionReview, String> {
     state
         .inner()
-        .review_changes(&source, base.as_deref(), session_id.as_deref())
+        .review_changes(
+            &source,
+            base.as_deref(),
+            session_id.as_deref(),
+            ignore_whitespace.unwrap_or(false),
+        )
         .await
 }
 
@@ -771,6 +781,10 @@ pub async fn review_changes(
 /// `review_changes`), assemble the unified patch — all files, or only the
 /// reviewed `file` path — and atomically write it to the `.patch` path chosen
 /// in the native save dialog. The frontend never sends patch content.
+///
+/// T102: `ignoreWhitespace` (optional, default `false`) re-reads the review
+/// with the same `git diff --ignore-all-space` filter the panel is showing,
+/// so an exported patch matches the loaded filtered diff.
 #[tauri::command]
 pub async fn export_review_patch(
     state: State<'_, Arc<AppRuntime>>,
@@ -779,6 +793,7 @@ pub async fn export_review_patch(
     base: Option<String>,
     session_id: Option<String>,
     file: Option<String>,
+    ignore_whitespace: Option<bool>,
 ) -> Result<ReviewPatchExport, String> {
     state
         .inner()
@@ -788,6 +803,7 @@ pub async fn export_review_patch(
             base.as_deref(),
             session_id.as_deref(),
             file.as_deref(),
+            ignore_whitespace.unwrap_or(false),
         )
         .await
 }

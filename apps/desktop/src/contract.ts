@@ -604,6 +604,13 @@ export interface SessionReview {
   bases?: string[];
   /** Whether the reviewed workspace is a Git repository with a working tree. */
   is_git?: boolean;
+  /**
+   * T102: true when the host produced this review with
+   * `git diff --ignore-all-space` (`-w`). Only the Git sources
+   * (`uncommitted`, `branch`) support it; the `session` snapshot source always
+   * reports false. Older payloads/mocks omit the field → treated as false.
+   */
+  ignore_whitespace?: boolean;
 }
 
 /**
@@ -2541,13 +2548,24 @@ export function reviewSession(sessionId: string | null = null): Promise<SessionR
  * reviews the working tree vs the merge base of `base` (or the auto-detected
  * base when `null`) and `HEAD`. `base` is ignored for non-branch sources and
  * `sessionId` defaults to the active session.
+ *
+ * T102: `ignoreWhitespace` (optional, default `false`) asks the host for
+ * `git diff --ignore-all-space` on the Git sources (`uncommitted`, `branch`);
+ * the session snapshot source has no whitespace filter and rejects the flag
+ * cleanly (the UI disables the toggle for Session).
  */
 export function reviewChanges(
   source: ReviewSource = 'session',
   base: string | null = null,
   sessionId: string | null = null,
+  ignoreWhitespace = false,
 ): Promise<SessionReview> {
-  return invoke<SessionReview>('review_changes', { source, base, sessionId });
+  return invoke<SessionReview>('review_changes', {
+    source,
+    base,
+    sessionId,
+    ignoreWhitespace,
+  });
 }
 
 /**
@@ -2575,6 +2593,10 @@ export async function pickReviewPatchPath(defaultPath: string): Promise<string |
  * `.patch` path. `source`/`base`/`sessionId` are validated exactly like
  * `review_changes`; `file` must match one reviewed path (the host never writes
  * arbitrary caller-supplied content). Resolves with the final path + counters.
+ *
+ * T102: `ignoreWhitespace` re-reads the review with the same
+ * `git diff --ignore-all-space` filter as the loaded panel, so the exported
+ * patch matches the visible filtered diff (false for Session).
  */
 export function exportReviewPatch(
   path: string,
@@ -2583,6 +2605,7 @@ export function exportReviewPatch(
     base?: string | null;
     sessionId?: string | null;
     file?: string | null;
+    ignoreWhitespace?: boolean;
   } = {},
 ): Promise<ReviewPatchExport> {
   return invoke<ReviewPatchExport>('export_review_patch', {
@@ -2591,6 +2614,7 @@ export function exportReviewPatch(
     base: options.base ?? null,
     sessionId: options.sessionId ?? null,
     file: options.file ?? null,
+    ignoreWhitespace: options.ignoreWhitespace ?? false,
   });
 }
 

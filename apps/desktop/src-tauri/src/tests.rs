@@ -7943,20 +7943,20 @@ async fn review_changes_reviews_git_sources_and_guards_them() {
     // keeps working and reports Git metadata as absent.
     assert_eq!(
         runtime
-            .review_changes("uncommitted", None, None)
+            .review_changes("uncommitted", None, None, false)
             .await
             .expect_err("non-git uncommitted"),
         "Not a git repository."
     );
     assert_eq!(
         runtime
-            .review_changes("branch", None, None)
+            .review_changes("branch", None, None, false)
             .await
             .expect_err("non-git branch"),
         "Not a git repository."
     );
     let plain_session = runtime
-        .review_changes("session", None, None)
+        .review_changes("session", None, None, false)
         .await
         .expect("session review");
     assert_eq!(plain_session.source, ReviewSource::Session);
@@ -7967,7 +7967,7 @@ async fn review_changes_reviews_git_sources_and_guards_them() {
 
     // Invalid source, malformed and unknown ids are clean errors.
     let invalid_source = runtime
-        .review_changes("bogus", None, None)
+        .review_changes("bogus", None, None, false)
         .await
         .expect_err("invalid source");
     assert!(
@@ -7975,12 +7975,17 @@ async fn review_changes_reviews_git_sources_and_guards_them() {
         "{invalid_source}"
     );
     let malformed = runtime
-        .review_changes("uncommitted", None, Some("not-a-uuid"))
+        .review_changes("uncommitted", None, Some("not-a-uuid"), false)
         .await
         .expect_err("malformed id");
     assert!(malformed.contains("invalid session id"), "{malformed}");
     let unknown = runtime
-        .review_changes("uncommitted", None, Some(&Uuid::new_v4().to_string()))
+        .review_changes(
+            "uncommitted",
+            None,
+            Some(&Uuid::new_v4().to_string()),
+            false,
+        )
         .await
         .expect_err("unknown id");
     assert!(unknown.contains("was not found"), "{unknown}");
@@ -8002,7 +8007,7 @@ async fn review_changes_reviews_git_sources_and_guards_them() {
         std::fs::read(fixture.workspace.join(".git/index")).expect("read index before");
 
     let uncommitted = runtime
-        .review_changes("uncommitted", None, Some(&active_id.to_string()))
+        .review_changes("uncommitted", None, Some(&active_id.to_string()), false)
         .await
         .expect("uncommitted review");
     assert_eq!(uncommitted.source, ReviewSource::Uncommitted);
@@ -8083,7 +8088,7 @@ async fn review_changes_reviews_git_sources_and_guards_them() {
     fixture.write_workspace_file("draft.txt", "draft\n");
 
     let branch = runtime
-        .review_changes("branch", None, None)
+        .review_changes("branch", None, None, false)
         .await
         .expect("branch review");
     assert_eq!(branch.source, ReviewSource::Branch);
@@ -8108,7 +8113,7 @@ async fn review_changes_reviews_git_sources_and_guards_them() {
     // Explicit base override + invalid bases.
     t68_git(&fixture.workspace, &["branch", "release", &base_sha]);
     let release = runtime
-        .review_changes("branch", Some("release"), None)
+        .review_changes("branch", Some("release"), None, false)
         .await
         .expect("release base");
     assert_eq!(release.base.as_deref(), Some("release"));
@@ -8122,7 +8127,7 @@ async fn review_changes_reviews_git_sources_and_guards_them() {
         branch_paths
     );
     let bad_base = runtime
-        .review_changes("branch", Some("does-not-exist"), None)
+        .review_changes("branch", Some("does-not-exist"), None, false)
         .await
         .expect_err("bad base");
     assert!(
@@ -8130,13 +8135,13 @@ async fn review_changes_reviews_git_sources_and_guards_them() {
         "{bad_base}"
     );
     let injected = runtime
-        .review_changes("branch", Some("--output=/tmp/t68"), None)
+        .review_changes("branch", Some("--output=/tmp/t68"), None, false)
         .await
         .expect_err("injected base");
     assert!(injected.contains("Invalid base ref"), "{injected}");
     // `base` is ignored by non-branch sources.
     let uncommitted_with_base = runtime
-        .review_changes("uncommitted", Some("main"), None)
+        .review_changes("uncommitted", Some("main"), None, false)
         .await
         .expect("base ignored");
     assert!(uncommitted_with_base.base.is_none());
@@ -8160,7 +8165,12 @@ async fn review_changes_reviews_git_sources_and_guards_them() {
         )
         .expect("create other session");
     let cross = runtime
-        .review_changes("uncommitted", None, Some(&other_session.id.to_string()))
+        .review_changes(
+            "uncommitted",
+            None,
+            Some(&other_session.id.to_string()),
+            false,
+        )
         .await
         .expect("cross-workspace git review");
     assert_eq!(cross.session_id, other_session.id);
@@ -8174,7 +8184,7 @@ async fn review_changes_reviews_git_sources_and_guards_them() {
     // The session source still delegates to the snapshot review (empty, no
     // snapshots) and now carries the Git metadata additively.
     let session_again = runtime
-        .review_changes("session", None, Some(&active_id.to_string()))
+        .review_changes("session", None, Some(&active_id.to_string()), false)
         .await
         .expect("session source");
     assert_eq!(session_again.source, ReviewSource::Session);
@@ -8349,7 +8359,7 @@ async fn export_review_patch_builds_from_the_live_review_and_guards_everything()
     // The exported patch must equal the review's live per-file diffs assembled
     // the same way the clipboard copy does (`lib/reviewPatch.ts`).
     let review = runtime
-        .review_changes("uncommitted", None, Some(&active_id.to_string()))
+        .review_changes("uncommitted", None, Some(&active_id.to_string()), false)
         .await
         .expect("review");
     let expected_patch = crate::review_patch::assemble_review_patch(&review.files, None)
@@ -8371,6 +8381,7 @@ async fn export_review_patch_builds_from_the_live_review_and_guards_everything()
             None,
             Some(&active_id.to_string()),
             None,
+            false,
         )
         .await
         .expect("export review patch");
@@ -8419,6 +8430,7 @@ async fn export_review_patch_builds_from_the_live_review_and_guards_everything()
             None,
             Some(&active_id.to_string()),
             Some("app.txt"),
+            false,
         )
         .await
         .expect("single-file export");
@@ -8447,6 +8459,7 @@ async fn export_review_patch_builds_from_the_live_review_and_guards_everything()
             None,
             None,
             Some("missing.txt"),
+            false,
         )
         .await
         .expect_err("unknown file");
@@ -8462,12 +8475,20 @@ async fn export_review_patch_builds_from_the_live_review_and_guards_everything()
             None,
             None,
             None,
+            false,
         )
         .await
         .expect_err("invalid source");
     assert!(error.contains("invalid review source `bogus`"), "{error}");
     let error = runtime
-        .export_review_patch("relative.patch", Some("uncommitted"), None, None, None)
+        .export_review_patch(
+            "relative.patch",
+            Some("uncommitted"),
+            None,
+            None,
+            None,
+            false,
+        )
         .await
         .expect_err("relative path");
     assert!(error.contains("absolute path"), "{error}");
@@ -8478,6 +8499,7 @@ async fn export_review_patch_builds_from_the_live_review_and_guards_everything()
             None,
             None,
             None,
+            false,
         )
         .await
         .expect_err("wrong extension");
@@ -8496,6 +8518,7 @@ async fn export_review_patch_builds_from_the_live_review_and_guards_everything()
             None,
             Some(&active_id.to_string()),
             None,
+            false,
         )
         .await
         .expect_err("empty review");
@@ -8615,6 +8638,446 @@ async fn export_review_patch_ipc_command_has_the_documented_wire_shape() {
         saved
     );
     assert!(!out_dir.path().join("out.txt").exists());
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T102 — review ignore-whitespace: real Git `-w`, session honesty, patch export
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_changes_ignore_whitespace_is_real_for_git_sources_and_honest_for_session() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
+    let active = runtime.new_session().await.expect("active session");
+    let active_id = active.session.id.to_string();
+
+    fixture.write_workspace_file("ws.txt", "const x = 1;\n");
+    fixture.write_workspace_file("mixed.txt", "one\ntwo\nthree\nfour\n");
+    init_git_workspace(&fixture.workspace);
+    // Whitespace-only tracked change, a mixed file (whitespace-only line 2 +
+    // real line 4 change), and an untracked full addition.
+    fixture.write_workspace_file("ws.txt", "const  x  =  1;\n");
+    fixture.write_workspace_file("mixed.txt", "one\ntwo \nthree\nfour changed\n");
+    fixture.write_workspace_file("new.txt", "brand new\n");
+
+    // Session snapshots have no `-w` mode: asking is a clean error, never a
+    // silent no-op or a fake client-side filter.
+    let error = runtime
+        .review_changes("session", None, Some(&active_id), true)
+        .await
+        .expect_err("session cannot ignore whitespace");
+    assert_eq!(
+        error,
+        "Ignore whitespace applies to Uncommitted and Branch reviews."
+    );
+    let session = runtime
+        .review_changes("session", None, Some(&active_id), false)
+        .await
+        .expect("session review");
+    assert!(!session.ignore_whitespace);
+
+    // Default (false) uncommitted review includes whitespace-only changes.
+    let full = runtime
+        .review_changes("uncommitted", None, Some(&active_id), false)
+        .await
+        .expect("full uncommitted review");
+    assert!(!full.ignore_whitespace);
+    let full_paths: Vec<&str> = full.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(full_paths, vec!["mixed.txt", "new.txt", "ws.txt"]);
+    let full_mixed = full
+        .files
+        .iter()
+        .find(|file| file.path == "mixed.txt")
+        .expect("full mixed row");
+    assert_eq!((full_mixed.additions, full_mixed.deletions), (2, 2));
+    assert!(
+        full_mixed.diff.contains("-two") && full_mixed.diff.contains("+two "),
+        "{}",
+        full_mixed.diff
+    );
+    assert_eq!(full.totals.files, 3);
+
+    // Filtered uncommitted review: ws.txt disappears; mixed keeps only its real
+    // change and its counts/status come from `--numstat -w`; untracked stays.
+    let filtered = runtime
+        .review_changes("uncommitted", None, Some(&active_id), true)
+        .await
+        .expect("filtered uncommitted review");
+    assert!(filtered.ignore_whitespace);
+    assert_eq!(
+        filtered.source,
+        opencode_storage::review::ReviewSource::Uncommitted
+    );
+    assert_eq!(
+        filtered
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["mixed.txt", "new.txt"]
+    );
+    let mixed = filtered
+        .files
+        .iter()
+        .find(|file| file.path == "mixed.txt")
+        .expect("filtered mixed row");
+    assert_eq!(
+        mixed.status,
+        opencode_storage::review::ReviewFileStatus::Modified
+    );
+    assert_eq!((mixed.additions, mixed.deletions), (1, 1));
+    assert!(
+        !mixed
+            .diff
+            .lines()
+            .any(|line| line == "-two" || line == "+two "),
+        "whitespace-only pair leaked into the filtered diff:\n{}",
+        mixed.diff
+    );
+    assert!(mixed.diff.contains("@@ -1,4 +1,4 @@"), "{}", mixed.diff);
+    assert!(
+        mixed.diff.contains("-four\n+four changed"),
+        "{}",
+        mixed.diff
+    );
+    let added = filtered
+        .files
+        .iter()
+        .find(|file| file.path == "new.txt")
+        .expect("untracked file");
+    assert_eq!((added.additions, added.deletions), (1, 0));
+    assert_eq!(
+        (
+            filtered.totals.files,
+            filtered.totals.additions,
+            filtered.totals.deletions
+        ),
+        (2, 2, 1)
+    );
+
+    // Export with the same flag re-reads the filtered review and writes only it.
+    let out_dir = tempfile::tempdir().expect("temp dir");
+    let filtered_patch = out_dir.path().join("filtered.patch");
+    let exported = runtime
+        .export_review_patch(
+            filtered_patch.to_string_lossy().as_ref(),
+            Some("uncommitted"),
+            None,
+            Some(&active_id),
+            None,
+            true,
+        )
+        .await
+        .expect("export filtered patch");
+    let written = std::fs::read_to_string(&filtered_patch).expect("read filtered patch");
+    assert_eq!(exported.files, 2);
+    assert!(written.contains("diff --git a/mixed.txt b/mixed.txt"));
+    assert!(written.contains("diff --git a/new.txt b/new.txt"));
+    assert!(!written.contains("ws.txt"));
+    assert!(written.contains("+four changed"));
+    assert!(
+        !written
+            .lines()
+            .any(|line| line == "-two" || line == "+two "),
+        "whitespace-only pair leaked into the exported patch:\n{written}"
+    );
+    let expected = crate::review_patch::assemble_review_patch(&filtered.files, None)
+        .expect("assemble filtered")
+        .text;
+    assert_eq!(written, expected);
+
+    // The same export without the flag still includes the whitespace-only file.
+    let full_patch = out_dir.path().join("full.patch");
+    let exported_full = runtime
+        .export_review_patch(
+            full_patch.to_string_lossy().as_ref(),
+            Some("uncommitted"),
+            None,
+            Some(&active_id),
+            None,
+            false,
+        )
+        .await
+        .expect("export full patch");
+    let written_full = std::fs::read_to_string(&full_patch).expect("read full patch");
+    assert_eq!(exported_full.files, 3);
+    assert!(written_full.contains("diff --git a/ws.txt b/ws.txt"));
+    assert!(written_full.contains("+two "));
+
+    // Branch source over the real merge base: commit the current work on a
+    // feature branch; the whitespace-only file disappears with the flag and
+    // the mixed code change keeps the new-file line numbers.
+    t68_git(&fixture.workspace, &["checkout", "-q", "-b", "feature"]);
+    t68_commit(&fixture.workspace, "feature work");
+    let branch_full = runtime
+        .review_changes("branch", None, Some(&active_id), false)
+        .await
+        .expect("full branch review");
+    assert_eq!(branch_full.base.as_deref(), Some("main"));
+    assert!(!branch_full.ignore_whitespace);
+    assert!(branch_full.files.iter().any(|file| file.path == "ws.txt"));
+    let branch_filtered = runtime
+        .review_changes("branch", None, Some(&active_id), true)
+        .await
+        .expect("filtered branch review");
+    assert!(branch_filtered.ignore_whitespace);
+    assert_eq!(branch_filtered.base.as_deref(), Some("main"));
+    assert_eq!(branch_filtered.label.as_deref(), Some("vs main"));
+    assert_eq!(
+        branch_filtered
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["mixed.txt", "new.txt"]
+    );
+    assert_eq!(
+        (
+            branch_filtered.totals.files,
+            branch_filtered.totals.additions,
+            branch_filtered.totals.deletions
+        ),
+        (2, 2, 1)
+    );
+    let branch_patch = out_dir.path().join("branch-filtered.patch");
+    let exported_branch = runtime
+        .export_review_patch(
+            branch_patch.to_string_lossy().as_ref(),
+            Some("branch"),
+            None,
+            Some(&active_id),
+            None,
+            true,
+        )
+        .await
+        .expect("export filtered branch patch");
+    let branch_written = std::fs::read_to_string(&branch_patch).expect("read branch patch");
+    assert_eq!(exported_branch.files, 2);
+    assert!(branch_written.contains("diff --git a/mixed.txt b/mixed.txt"));
+    assert!(!branch_written.contains("ws.txt"));
+    assert!(!branch_written
+        .lines()
+        .any(|line| line == "-two" || line == "+two "));
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ignore_whitespace_ipc_is_camel_case_optional_and_backward_compatible() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let runtime = AppRuntime::start(fixture.options(), Arc::new(RecordingSink::new())).await;
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+    runtime.new_session().await.expect("active session");
+
+    fixture.write_workspace_file("ws.txt", "const x = 1;\n");
+    fixture.write_workspace_file("mixed.txt", "one\ntwo\nthree\nfour\n");
+    init_git_workspace(&fixture.workspace);
+    fixture.write_workspace_file("ws.txt", "const  x  =  1;\n");
+    fixture.write_workspace_file("mixed.txt", "one\ntwo \nthree\nfour changed\n");
+    fixture.write_workspace_file("new.txt", "brand new\n");
+    let out_dir = tempfile::tempdir().expect("temp dir");
+
+    // `review_session` keeps its old signature and reports the additive field
+    // as false (snapshot source has no whitespace filter).
+    let session = invoke_ipc(&webview, "review_session", json!({"sessionId": null}))
+        .expect("review_session IPC");
+    assert_eq!(session["source"], "session");
+    assert_eq!(session["ignore_whitespace"], false);
+
+    // Wire: camelCase `ignoreWhitespace`, optional and default false.
+    let omitted = invoke_ipc(&webview, "review_changes", json!({"source": "uncommitted"}))
+        .expect("uncommitted without flag");
+    assert_eq!(omitted["ignore_whitespace"], false);
+    let omitted_paths: Vec<&str> = omitted["files"]
+        .as_array()
+        .expect("files")
+        .iter()
+        .filter_map(|file| file["path"].as_str())
+        .collect();
+    assert_eq!(omitted_paths, vec!["mixed.txt", "new.txt", "ws.txt"]);
+    assert_eq!(
+        omitted["totals"],
+        json!({"files": 3, "additions": 4, "deletions": 3, "truncated": false})
+    );
+    let explicit_false = invoke_ipc(
+        &webview,
+        "review_changes",
+        json!({"source": "uncommitted", "base": null, "sessionId": null, "ignoreWhitespace": false}),
+    )
+    .expect("uncommitted with explicit false");
+    assert_eq!(explicit_false["ignore_whitespace"], false);
+    assert_eq!(explicit_false["files"].as_array().map(Vec::len), Some(3));
+
+    let filtered = invoke_ipc(
+        &webview,
+        "review_changes",
+        json!({"source": "uncommitted", "base": null, "sessionId": null, "ignoreWhitespace": true}),
+    )
+    .expect("uncommitted with ignoreWhitespace");
+    assert_eq!(filtered["ignore_whitespace"], true);
+    assert_eq!(filtered["source"], "uncommitted");
+    assert_eq!(filtered["label"], "Working tree");
+    let filtered_paths: Vec<&str> = filtered["files"]
+        .as_array()
+        .expect("filtered files")
+        .iter()
+        .filter_map(|file| file["path"].as_str())
+        .collect();
+    assert_eq!(filtered_paths, vec!["mixed.txt", "new.txt"]);
+    let mixed = &filtered["files"][0];
+    assert_eq!(mixed["path"], "mixed.txt");
+    assert_eq!(mixed["status"], "modified");
+    assert_eq!(mixed["additions"], 1);
+    assert_eq!(mixed["deletions"], 1);
+    let mixed_diff = mixed["diff"].as_str().expect("diff");
+    assert!(mixed_diff.contains("-four\n+four changed"), "{mixed_diff}");
+    assert!(
+        !mixed_diff
+            .lines()
+            .any(|line| line == "-two" || line == "+two "),
+        "whitespace-only pair leaked over IPC:\n{mixed_diff}"
+    );
+    assert_eq!(
+        filtered["totals"],
+        json!({"files": 2, "additions": 2, "deletions": 1, "truncated": false})
+    );
+
+    // Session + ignoreWhitespace is an honest clean error over IPC.
+    let session_error = invoke_ipc(
+        &webview,
+        "review_changes",
+        json!({"source": "session", "sessionId": null, "ignoreWhitespace": true}),
+    )
+    .expect_err("session ignoreWhitespace rejected");
+    assert_eq!(
+        session_error.as_str(),
+        Some("Ignore whitespace applies to Uncommitted and Branch reviews.")
+    );
+    // And `review_session` still works unchanged.
+    let old_session = invoke_ipc(&webview, "review_session", json!({"sessionId": null}))
+        .expect("old review_session still works");
+    assert_eq!(old_session["files"], json!([]));
+    assert_eq!(old_session["ignore_whitespace"], false);
+
+    // Export re-reads with the same flag: filtered patch vs default patch.
+    let filtered_patch = out_dir.path().join("ipc-filtered.patch");
+    let exported_filtered = invoke_ipc(
+        &webview,
+        "export_review_patch",
+        json!({
+            "path": filtered_patch.to_string_lossy(),
+            "source": "uncommitted",
+            "base": null,
+            "sessionId": null,
+            "file": null,
+            "ignoreWhitespace": true,
+        }),
+    )
+    .expect("export with ignoreWhitespace");
+    assert_eq!(exported_filtered["files"], 2);
+    let written_filtered = std::fs::read_to_string(&filtered_patch).expect("read filtered patch");
+    assert!(written_filtered.contains("diff --git a/mixed.txt b/mixed.txt"));
+    assert!(written_filtered.contains("diff --git a/new.txt b/new.txt"));
+    assert!(!written_filtered.contains("ws.txt"));
+    assert!(!written_filtered
+        .lines()
+        .any(|line| line == "-two" || line == "+two "));
+    // Omitted flag on export = unfiltered (backward compatible).
+    let full_patch = out_dir.path().join("ipc-full.patch");
+    let exported_full = invoke_ipc(
+        &webview,
+        "export_review_patch",
+        json!({
+            "path": full_patch.to_string_lossy(),
+            "source": "uncommitted",
+            "base": null,
+            "sessionId": null,
+            "file": null,
+        }),
+    )
+    .expect("export without flag");
+    assert_eq!(exported_full["files"], 3);
+    let written_full = std::fs::read_to_string(&full_patch).expect("read full patch");
+    assert!(written_full.contains("diff --git a/ws.txt b/ws.txt"));
+    assert!(written_full.contains("+two "));
+    // Session export + ignoreWhitespace is the same honest error.
+    let export_session_error = invoke_ipc(
+        &webview,
+        "export_review_patch",
+        json!({
+            "path": out_dir.path().join("never.patch").to_string_lossy(),
+            "source": "session",
+            "ignoreWhitespace": true,
+        }),
+    )
+    .expect_err("session export with flag rejected");
+    assert_eq!(
+        export_session_error.as_str(),
+        Some("Ignore whitespace applies to Uncommitted and Branch reviews.")
+    );
+    assert!(!out_dir.path().join("never.patch").exists());
+
+    // Branch IPC: committed whitespace-only file omitted, base/base metadata kept.
+    t68_git(&fixture.workspace, &["checkout", "-q", "-b", "feature"]);
+    t68_commit(&fixture.workspace, "feature work");
+    let branch = invoke_ipc(
+        &webview,
+        "review_changes",
+        json!({"source": "branch", "sessionId": null, "ignoreWhitespace": true}),
+    )
+    .expect("branch ignoreWhitespace IPC");
+    assert_eq!(branch["ignore_whitespace"], true);
+    assert_eq!(branch["source"], "branch");
+    assert_eq!(branch["base"], "main");
+    assert_eq!(branch["label"], "vs main");
+    assert_eq!(branch["bases"][0], "main");
+    let branch_paths: Vec<&str> = branch["files"]
+        .as_array()
+        .expect("branch files")
+        .iter()
+        .filter_map(|file| file["path"].as_str())
+        .collect();
+    assert_eq!(branch_paths, vec!["mixed.txt", "new.txt"]);
+    assert_eq!(
+        branch["totals"],
+        json!({"files": 2, "additions": 2, "deletions": 1, "truncated": false})
+    );
+    let branch_default = invoke_ipc(
+        &webview,
+        "review_changes",
+        json!({"source": "branch", "sessionId": null}),
+    )
+    .expect("branch default IPC");
+    assert_eq!(branch_default["ignore_whitespace"], false);
+    assert_eq!(branch_default["files"].as_array().map(Vec::len), Some(3));
+    let branch_patch = out_dir.path().join("ipc-branch-filtered.patch");
+    let exported_branch = invoke_ipc(
+        &webview,
+        "export_review_patch",
+        json!({
+            "path": branch_patch.to_string_lossy(),
+            "source": "branch",
+            "ignoreWhitespace": true,
+        }),
+    )
+    .expect("branch filtered export IPC");
+    assert_eq!(exported_branch["files"], 2);
+    let branch_text = std::fs::read_to_string(&branch_patch).expect("read branch patch");
+    assert!(!branch_text.contains("ws.txt"));
+    assert!(branch_text.contains("+four changed"));
 
     runtime.shutdown().await;
     provider.shutdown().await;
