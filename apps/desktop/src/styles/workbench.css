@@ -22293,3 +22293,328 @@ html[data-resolved-scheme='light'] .review-collapsed {
   background: #f8f5ef;
   border-bottom-color: #e5e1d9;
 }
+
+/* ===== T97 review comment threads + resolve additions ===== */
+
+/* Summary strip under the Review toolbar: total comments (replies included),
+   Open (N) / Resolved (N) thread counts and the "Show resolved" filter. Only
+   rendered when this workspace has local comments. */
+.review-comments-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.018);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.review-comments-bar-counts {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 5px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.review-comments-bar-counts svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.review-comments-bar-open {
+  color: var(--text-primary);
+  font-weight: 550;
+}
+
+.review-comments-bar-resolved {
+  color: var(--ok);
+  font-weight: 550;
+}
+
+.review-resolved-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 22px;
+  margin-left: auto;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 10.5px;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.review-resolved-toggle:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-primary);
+}
+
+.review-resolved-toggle:focus-visible {
+  outline: 1px solid var(--border-strong);
+  outline-offset: 1px;
+  color: var(--text-primary);
+}
+
+.review-resolved-toggle.is-active {
+  background: var(--ok-bg);
+  color: var(--ok);
+  border-color: transparent;
+}
+
+.review-resolved-toggle.is-active:hover {
+  background: var(--ok-bg);
+  color: var(--ok);
+  filter: brightness(1.1);
+}
+
+.review-resolved-toggle svg {
+  flex: none;
+}
+
+/* Resolved gutter marker (every visible thread on the line resolved): the warm
+   comment icon becomes a muted check; the comment count stays visible. */
+.review-line-comment-button.is-resolved,
+.review-line-comment-button.has-comments.is-resolved {
+  color: var(--ok);
+}
+
+.review-line-comment-button.has-comments.is-resolved:hover {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+.review-line-comment-button.is-resolved:focus-visible {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+.diff-line.has-resolved-comments.is-comment-target {
+  box-shadow: inset 2px 0 0 var(--ok);
+}
+
+/* Threads: root card + replies indented under a quiet connector line. */
+.review-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.review-thread-replies {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  margin-left: 13px;
+  padding-left: 11px;
+  border-left: 2px solid var(--border);
+}
+
+.review-thread.is-resolved .review-thread-replies {
+  border-left-color: var(--border-subtle);
+}
+
+.review-comment.review-comment-reply {
+  border-left-color: var(--border);
+  background: #222222;
+}
+
+.review-thread.is-resolved .review-comment {
+  background: #202020;
+  border-color: var(--border-subtle);
+  border-left-color: var(--border);
+}
+
+.review-thread.is-resolved .review-comment.is-outdated {
+  border-left-color: var(--warn-text);
+}
+
+.review-thread.is-resolved .review-comment-author {
+  color: var(--text-secondary);
+}
+
+.review-thread.is-resolved .review-comment-body {
+  color: var(--text-secondary);
+}
+
+.review-thread.is-resolved .review-comment.is-editing {
+  border-left-color: var(--border-strong);
+}
+
+/* Collapsed resolved thread: `Resolved · You · snippet · N replies` bar. */
+.review-thread-summary {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 7px;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--border-strong);
+  border-radius: 7px;
+  background: #202020;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.review-thread-summary-author {
+  flex: none;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.review-thread-summary-snippet {
+  flex: 1 1 70px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.review-thread-summary-replies {
+  flex: none;
+  font-size: 10.5px;
+}
+
+.review-thread-summary-sep {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.review-thread-summary-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.review-thread-resolved-badge,
+.review-comment-resolved-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--ok-bg);
+  color: var(--ok);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.review-thread-resolved-badge svg,
+.review-comment-resolved-badge svg {
+  flex: none;
+}
+
+.review-thread-resolved-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+  padding: 0 1px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.review-thread-resolved-strip .review-comment-action {
+  margin-left: auto;
+}
+
+.review-comment-action-resolve {
+  color: var(--ok);
+  font-weight: 550;
+}
+
+.review-comment-action-resolve:hover {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+/* Light scheme surfaces for the T97 thread/resolve UI. */
+html[data-resolved-scheme='light'] .review-comments-bar {
+  background: rgba(0, 0, 0, 0.018);
+  border-bottom-color: #e5e1d9;
+}
+
+html[data-resolved-scheme='light'] .review-comments-bar-open {
+  color: #1f1e1b;
+}
+
+html[data-resolved-scheme='light'] .review-resolved-toggle {
+  border-color: #cfcabf;
+  color: #5f5a51;
+}
+
+html[data-resolved-scheme='light'] .review-resolved-toggle:hover {
+  background: rgba(0, 0, 0, 0.055);
+  color: #1a1916;
+}
+
+html[data-resolved-scheme='light'] .review-resolved-toggle.is-active {
+  background: var(--ok-bg);
+  color: var(--ok);
+  border-color: transparent;
+}
+
+html[data-resolved-scheme='light'] .review-thread-summary {
+  background: #f7f4ef;
+  border-color: #e2ded5;
+  border-left-color: #c9c4b9;
+}
+
+html[data-resolved-scheme='light'] .review-thread-replies {
+  border-left-color: #d6d0c5;
+}
+
+html[data-resolved-scheme='light'] .review-comment.review-comment-reply {
+  background: #fbfaf8;
+  border-color: #e2ded5;
+  border-left-color: #d6d0c5;
+}
+
+html[data-resolved-scheme='light'] .review-thread.is-resolved .review-comment {
+  background: #f7f5f1;
+  border-color: #e5e1d9;
+  border-left-color: #d6d0c5;
+}
+
+html[data-resolved-scheme='light'] .review-thread.is-resolved .review-comment.is-outdated {
+  border-left-color: var(--warn-text);
+}
+
+html[data-resolved-scheme='light'] .review-thread.is-resolved .review-comment-author {
+  color: #5f5a51;
+}
+
+html[data-resolved-scheme='light'] .review-thread.is-resolved .review-comment-body {
+  color: #5f5a51;
+}
+
+html[data-resolved-scheme='light'] .review-thread-summary-author {
+  color: #1f1e1b;
+}
+
+html[data-resolved-scheme='light'] .review-comment-action-resolve:hover {
+  background: var(--ok-bg);
+  color: var(--ok);
+}

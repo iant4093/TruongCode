@@ -1,12 +1,18 @@
 // T77 — inline review line comments (local-only annotations on Review diffs).
+// T97 — one-level reply threads and resolve/unresolve.
 //
 // A review comment is anchored to a real diff line: workspace + path + side
 // (`old` / `new`) + line number, plus the exact line text it was written
-// against. Comments are stored only in this device's `localStorage` under one
-// bounded, validated record (key `truongcode.ui.reviewComments.v1`, max 200
-// comments, body ≤ 4000 characters) and are scoped per workspace path. They are
-// NOT OpenCode's full annotations system: nothing is shared/synced, there are
-// no GitHub PR comments, replies, mentions or resolve state.
+// against. T97 adds a root → reply thread (replies inherit the root's anchor
+// and are always at most one level deep; replies to replies attach to the
+// root) and a root-only `resolved` state. Comments, replies included, are
+// stored only in this device's `localStorage` under one bounded, validated
+// record (schema version 2 at `truongcode.ui.reviewComments.v2`; the T77
+// `…v1` key is read once for migration, max 200 comments in total, at most 30
+// replies per thread, body ≤ 4000 characters) and are scoped per workspace
+// path. They are NOT OpenCode's full annotations system: nothing is
+// shared/synced, there are no GitHub PR comments, mentions, notifications or
+// multi-user authors.
 //
 // Everything here is pure (plus the two tiny storage wrappers) so anchors,
 // validation, caps, storage sanitising, outdated detection and the composer
@@ -28,18 +34,31 @@ import { normalizeReviewSource } from './review';
 // Constants
 // ---------------------------------------------------------------------------
 
-/** Single localStorage key holding every workspace's review comments. */
-export const REVIEW_COMMENTS_STORAGE_KEY = 'truongcode.ui.reviewComments.v1';
-/** Stored schema version; records with another version are ignored (not guessed). */
-export const REVIEW_COMMENTS_VERSION = 1;
-/** Global bound on stored comments (across all workspaces on this device). */
+/**
+ * T97: current localStorage key holding every workspace's review comments
+ * (roots + replies + resolve state). T77 wrote the same record at `…v1`.
+ */
+export const REVIEW_COMMENTS_STORAGE_KEY = 'truongcode.ui.reviewComments.v2';
+/** T77 key, kept readable for a one-time migration on the next save. */
+export const REVIEW_COMMENTS_LEGACY_STORAGE_KEY = 'truongcode.ui.reviewComments.v1';
+/** Stored schema version written by this build. T77 wrote version 1. */
+export const REVIEW_COMMENTS_VERSION = 2;
+/** Legacy schema version still accepted by the loader (migrated on save). */
+export const REVIEW_COMMENTS_LEGACY_VERSION = 1;
+/** Global bound on stored comments, replies included (across all workspaces). */
 export const MAX_REVIEW_COMMENTS = 200;
+/** T97: cap on replies in one thread (roots are not counted). */
+export const MAX_REVIEW_REPLIES_PER_THREAD = 30;
 /** Character cap for one comment body (code points, after trimming). */
 export const MAX_REVIEW_COMMENT_BODY = 4000;
 /** Cap for the stored code-line snippet (`lineText`), including the ellipsis. */
 export const MAX_REVIEW_COMMENT_LINE_TEXT = 400;
 /** Cap for the stored hunk header (`hunkKey`). */
 export const MAX_REVIEW_COMMENT_HUNK_KEY = 160;
+/** T97: cap for the parent body excerpt included in a reply's chat quote. */
+export const MAX_REVIEW_REPLY_QUOTE_PARENT = 160;
+/** T97: cap for the collapsed resolved-thread summary snippet. */
+export const MAX_REVIEW_THREAD_SNIPPET = 96;
 /** Single local user — there is no account or identity layer. */
 export const REVIEW_COMMENT_AUTHOR = 'You' as const;
 
@@ -52,7 +71,9 @@ export const REVIEW_COMMENT_ERRORS = {
   empty: 'Write a comment first.',
   tooLong: `Comments are limited to ${MAX_REVIEW_COMMENT_BODY.toLocaleString('en-US')} characters.`,
   limit: `Comment limit reached (${MAX_REVIEW_COMMENTS}). Delete a comment to add another.`,
+  replyLimit: `This thread has reached its reply limit (${MAX_REVIEW_REPLIES_PER_THREAD}).`,
   missing: 'This comment no longer exists.',
+  resolveRootOnly: 'Only the first comment of a thread can be resolved.',
   storage: 'Local storage is unavailable — comments in this tab will be lost on reload.',
 } as const;
 
@@ -88,6 +109,16 @@ export interface ReviewComment {
   author: typeof REVIEW_COMMENT_AUTHOR;
   createdAt: number;
   updatedAt: number;
+  /**
+   * T97: id of the root comment this entry replies to. `null` (or missing in
+   * T77 data) for a root comment. Threads are one level deep: a reply always
+   * points at a root, never at another reply.
+   */
+  parentId?: string | null;
+  /** T97: resolve state, stored on the root only (replies inherit it). */
+  resolved?: boolean;
+  /** T97: epoch-ms timestamp when the root was resolved; `null` while open. */
+  resolvedAt?: number | null;
 }
 
 /** A real diff line the UI can attach a comment to. */
@@ -266,10 +297,25 @@ function normalizeTimestamp(raw: unknown): number | null {
   return Math.trunc(raw);
 }
 
+/** T97: absent/blank parentId = root; a present value must be a short id string. */
+function normalizeParentId(raw: unknown): { ok: true; value: string | null } | { ok: false } {
+  if (raw === undefined || raw === null) return { ok: true, value: null };
+  if (typeof raw !== 'string') return { ok: false };
+  const value = raw.trim();
+  if (value.length === 0) return { ok: true, value: null };
+  if (value.length > 200) return { ok: false };
+  return { ok: true, value };
+}
+
 /**
  * Validate one untrusted record (from localStorage) into a canonical comment,
  * or return null when it is corrupt/incompatible. Corrupt entries are dropped,
- * never repaired with guessed defaults; body/snippet caps are enforced.
+ * never repaired with guessed defaults; body/snippet caps are enforced. T97
+ * adds the optional `parentId` / `resolved` / `resolvedAt` fields: missing
+ * ones default to root / open (so T77 records load unchanged), self-replies
+ * are rejected, replies can never carry resolve state, and resolve state is
+ * read only for roots. Cross-entry thread checks (orphan / reply-to-reply /
+ * anchor mismatch) happen in {@link validatedList}.
  */
 export function validateStoredReviewComment(raw: unknown): ReviewComment | null {
   if (!isRecord(raw)) return null;
@@ -296,6 +342,23 @@ export function validateStoredReviewComment(raw: unknown): ReviewComment | null 
   const updatedAt = rawUpdatedAt === null ? createdAt : Math.max(createdAt, rawUpdatedAt);
   const oldPathRaw = typeof raw.oldPath === 'string' ? normalizeCommentPath(raw.oldPath) : '';
   const sessionId = normalizeSessionId(raw.sessionId);
+  const parentResult = normalizeParentId(raw.parentId);
+  if (!parentResult.ok) return null;
+  const parentId = parentResult.value;
+  if (parentId !== null && parentId === id) return null;
+  let resolved = false;
+  let resolvedAt: number | null = null;
+  if (parentId === null) {
+    if (raw.resolved !== undefined && raw.resolved !== null) {
+      if (typeof raw.resolved !== 'boolean') return null;
+      resolved = raw.resolved;
+    }
+    if (resolved && raw.resolvedAt !== undefined && raw.resolvedAt !== null) {
+      const parsedResolvedAt = normalizeTimestamp(raw.resolvedAt);
+      if (parsedResolvedAt === null) return null;
+      resolvedAt = parsedResolvedAt;
+    }
+  }
   return {
     id,
     workspacePath: normalizeWorkspacePath(raw.workspacePath),
@@ -311,6 +374,9 @@ export function validateStoredReviewComment(raw: unknown): ReviewComment | null 
     author: REVIEW_COMMENT_AUTHOR,
     createdAt,
     updatedAt,
+    parentId,
+    resolved,
+    resolvedAt,
   };
 }
 
@@ -340,55 +406,138 @@ export function sortReviewComments(comments: readonly ReviewComment[]): ReviewCo
   return [...comments].sort((left, right) => left.createdAt - right.createdAt);
 }
 
-function validatedList(rawList: readonly unknown[]): ReviewComment[] {
+/**
+ * Validate/normalize a raw list, enforce one-level thread integrity and apply
+ * the caps. Order of operations matters:
+ *  1. per-entry validation + duplicate-id drop (first wins);
+ *  2. replies are kept only when their `parentId` names an existing **root**
+ *     with the same workspace/path/side/line anchor (orphans,
+ *     reply-to-reply/cycles and anchor mismatches are dropped);
+ *  3. at most {@link MAX_REVIEW_REPLIES_PER_THREAD} replies per thread;
+ *  4. newest {@link MAX_REVIEW_COMMENTS} entries (roots + replies); replies
+ *     whose root fell outside that window are dropped with it so a thread is
+ *     never half-restored.
+ */
+function validatedList(
+  rawList: readonly unknown[],
+  limits: { maxComments?: number; maxReplies?: number } = {},
+): ReviewComment[] {
+  const maxComments = Math.max(
+    1,
+    typeof limits.maxComments === 'number' && Number.isFinite(limits.maxComments)
+      ? Math.trunc(limits.maxComments)
+      : MAX_REVIEW_COMMENTS,
+  );
+  const maxReplies = Math.max(
+    0,
+    typeof limits.maxReplies === 'number' && Number.isFinite(limits.maxReplies)
+      ? Math.trunc(limits.maxReplies)
+      : MAX_REVIEW_REPLIES_PER_THREAD,
+  );
   const seen = new Set<string>();
-  const out: ReviewComment[] = [];
+  const candidates: ReviewComment[] = [];
   for (const entry of rawList) {
     const comment = validateStoredReviewComment(entry);
     if (comment === null) continue;
     if (seen.has(comment.id)) continue;
     seen.add(comment.id);
-    out.push(comment);
+    candidates.push(comment);
   }
-  const sorted = sortReviewComments(out);
-  return sorted.length > MAX_REVIEW_COMMENTS
-    ? sorted.slice(sorted.length - MAX_REVIEW_COMMENTS)
-    : sorted;
+  const sorted = sortReviewComments(candidates);
+  const byId = new Map<string, ReviewComment>();
+  for (const comment of sorted) byId.set(comment.id, comment);
+  const replyCounts = new Map<string, number>();
+  const valid: ReviewComment[] = [];
+  for (const comment of sorted) {
+    const parentId = comment.parentId ?? null;
+    if (parentId === null) {
+      valid.push(comment);
+      continue;
+    }
+    const root = byId.get(parentId);
+    if (root === undefined || (root.parentId ?? null) !== null) continue;
+    if (root.id === comment.id) continue;
+    if (
+      root.workspacePath !== comment.workspacePath ||
+      root.path !== comment.path ||
+      root.side !== comment.side ||
+      root.line !== comment.line
+    ) {
+      continue;
+    }
+    const count = replyCounts.get(root.id) ?? 0;
+    if (count >= maxReplies) continue;
+    replyCounts.set(root.id, count + 1);
+    valid.push(comment);
+  }
+  const bounded =
+    valid.length > maxComments ? valid.slice(valid.length - maxComments) : valid;
+  const keptRoots = new Set<string>();
+  for (const comment of bounded) {
+    if ((comment.parentId ?? null) === null) keptRoots.add(comment.id);
+  }
+  return bounded.filter(
+    (comment) => (comment.parentId ?? null) === null || keptRoots.has(comment.parentId as string),
+  );
+}
+
+function parseStoredReviewComments(raw: string | null): ReviewComment[] | null {
+  if (typeof raw !== 'string' || raw.trim().length === 0) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  // T77 also accepted a bare array (hand-written/older payloads).
+  if (Array.isArray(parsed)) return validatedList(parsed);
+  if (!isRecord(parsed)) return null;
+  if (
+    parsed.version !== REVIEW_COMMENTS_VERSION &&
+    parsed.version !== REVIEW_COMMENTS_LEGACY_VERSION
+  ) {
+    return null;
+  }
+  if (!Array.isArray(parsed.comments)) return null;
+  return validatedList(parsed.comments);
+}
+
+function readStoredString(storage: ReviewCommentStorage, key: string): string | null {
+  try {
+    return storage.getItem(key);
+  } catch {
+    return null;
+  }
 }
 
 /**
- * Load all stored comments for this device. Missing, corrupt, incompatible or
- * invalid entries are dropped; duplicate ids keep the first occurrence; the
- * result is sorted by `createdAt` and capped at {@link MAX_REVIEW_COMMENTS}.
+ * Load all stored comments for this device. The T97 record (`…v2`, version 2)
+ * is read first; when it is absent/corrupt/incompatible the T77 record
+ * (`…v1`, version 1 or a bare array) is read and its roots come back with
+ * `parentId: null, resolved: false, resolvedAt: null` — nothing is lost and
+ * the next save migrates the data to v2. Missing, corrupt, incompatible or
+ * invalid entries are dropped; duplicate ids keep the first occurrence;
+ * orphan/reply-to-reply replies are dropped; the result is sorted by
+ * `createdAt` and capped at {@link MAX_REVIEW_COMMENTS} (threads stay whole).
  * Storage failures degrade to an empty list (never throw into the UI).
  */
 export function loadReviewComments(storage?: ReviewCommentStorage | null): ReviewComment[] {
   const target = resolveStorage(storage);
   if (target === null) return [];
-  let raw: string | null;
-  try {
-    raw = target.getItem(REVIEW_COMMENTS_STORAGE_KEY);
-  } catch {
-    return [];
-  }
-  if (typeof raw !== 'string' || raw.trim().length === 0) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return [];
-  }
-  if (Array.isArray(parsed)) return validatedList(parsed);
-  if (!isRecord(parsed)) return [];
-  if (parsed.version !== REVIEW_COMMENTS_VERSION) return [];
-  if (!Array.isArray(parsed.comments)) return [];
-  return validatedList(parsed.comments);
+  const current = parseStoredReviewComments(readStoredString(target, REVIEW_COMMENTS_STORAGE_KEY));
+  if (current !== null) return current;
+  const legacy = parseStoredReviewComments(
+    readStoredString(target, REVIEW_COMMENTS_LEGACY_STORAGE_KEY),
+  );
+  return legacy ?? [];
 }
 
 /**
  * Persist comments (validated/normalized/sorted/bounded) as one versioned
- * record. Returns false when storage is unavailable or the write fails (quota,
- * private mode) — the in-memory list is still usable for the open tab.
+ * v2 record at {@link REVIEW_COMMENTS_STORAGE_KEY}; after a successful write
+ * the migrated T77 key is removed (best effort). Returns false when storage is
+ * unavailable or the write fails (quota, private mode) — the in-memory list
+ * is still usable for the open tab and the legacy record is left untouched.
  */
 export function saveReviewComments(
   comments: readonly ReviewComment[],
@@ -402,6 +551,13 @@ export function saveReviewComments(
       REVIEW_COMMENTS_STORAGE_KEY,
       JSON.stringify({ version: REVIEW_COMMENTS_VERSION, comments: clean }),
     );
+    if (typeof target.removeItem === 'function') {
+      try {
+        target.removeItem(REVIEW_COMMENTS_LEGACY_STORAGE_KEY);
+      } catch {
+        // Legacy cleanup is best effort; the v2 record is already durable.
+      }
+    }
     return true;
   } catch {
     return false;
@@ -415,8 +571,10 @@ export function clearReviewComments(storage?: ReviewCommentStorage | null): bool
   try {
     if (typeof target.removeItem === 'function') {
       target.removeItem(REVIEW_COMMENTS_STORAGE_KEY);
+      target.removeItem(REVIEW_COMMENTS_LEGACY_STORAGE_KEY);
     } else {
       target.setItem(REVIEW_COMMENTS_STORAGE_KEY, '');
+      target.setItem(REVIEW_COMMENTS_LEGACY_STORAGE_KEY, '');
     }
     return true;
   } catch {
@@ -461,6 +619,155 @@ export function reviewCommentCountLabel(count: number): string {
   return `${count} comment${count === 1 ? '' : 's'}`;
 }
 
+/** `1 thread` / `2 threads`. */
+export function reviewThreadCountLabel(count: number): string {
+  return `${count} thread${count === 1 ? '' : 's'}`;
+}
+
+/** `1 reply` / `2 replies`. */
+export function reviewReplyCountLabel(count: number): string {
+  return `${count} repl${count === 1 ? 'y' : 'ies'}`;
+}
+
+/** True when `comment` is a reply (it carries a parent root id). */
+export function isReviewReply(comment: Pick<ReviewComment, 'parentId'>): boolean {
+  return typeof comment.parentId === 'string' && comment.parentId.length > 0;
+}
+
+/** Root id of a comment's thread (a root's own id for a root). */
+export function reviewThreadRootId(comment: Pick<ReviewComment, 'id' | 'parentId'>): string {
+  return isReviewReply(comment) ? (comment.parentId as string) : comment.id;
+}
+
+/** One raw (unresolved) thread: root + its chronological replies. */
+export interface ReviewCommentThread {
+  root: ReviewComment;
+  replies: ReviewComment[];
+  /** Resolve state inherited from the root. */
+  resolved: boolean;
+  resolvedAt: number | null;
+  replyCount: number;
+  /** Root + replies. */
+  commentCount: number;
+}
+
+/**
+ * Group comments into one-level threads (roots in chronological order, replies
+ * under their root in chronological order). Orphan replies — only possible in
+ * hand-built input, never from the storage loader or add/reply helpers — are
+ * ignored; they never become roots.
+ */
+export function buildReviewCommentThreads(
+  comments: readonly ReviewComment[],
+): ReviewCommentThread[] {
+  const roots: ReviewComment[] = [];
+  const replies = new Map<string, ReviewComment[]>();
+  for (const comment of sortReviewComments(comments)) {
+    if (isReviewReply(comment)) {
+      const rootId = comment.parentId as string;
+      const list = replies.get(rootId);
+      if (list === undefined) replies.set(rootId, [comment]);
+      else list.push(comment);
+    } else {
+      roots.push(comment);
+    }
+  }
+  return roots.map((root) => {
+    const threadReplies = replies.get(root.id) ?? [];
+    const resolved = root.resolved === true;
+    return {
+      root,
+      replies: threadReplies,
+      resolved,
+      resolvedAt: resolved ? (root.resolvedAt ?? null) : null,
+      replyCount: threadReplies.length,
+      commentCount: 1 + threadReplies.length,
+    };
+  });
+}
+
+/** Aggregate thread/comment counts used by the Review comments summary bar. */
+export interface ReviewCommentCounts {
+  /** Every comment stored for the scope, replies included. */
+  comments: number;
+  threads: number;
+  replies: number;
+  openThreads: number;
+  resolvedThreads: number;
+  /** Comments (root + replies) whose thread root is unresolved. */
+  openComments: number;
+  /** Comments (root + replies) whose thread root is resolved. */
+  resolvedComments: number;
+}
+
+/** Aggregate counts for a list of comments (roots + replies, e.g. one workspace). */
+export function reviewCommentCounts(comments: readonly ReviewComment[]): ReviewCommentCounts {
+  const threads = buildReviewCommentThreads(comments);
+  let openThreads = 0;
+  let resolvedThreads = 0;
+  let openComments = 0;
+  let resolvedComments = 0;
+  for (const thread of threads) {
+    if (thread.resolved) {
+      resolvedThreads += 1;
+      resolvedComments += thread.commentCount;
+    } else {
+      openThreads += 1;
+      openComments += thread.commentCount;
+    }
+  }
+  return {
+    comments: comments.length,
+    threads: threads.length,
+    replies: comments.filter((comment) => isReviewReply(comment)).length,
+    openThreads,
+    resolvedThreads,
+    openComments,
+    resolvedComments,
+  };
+}
+
+/** Number of root threads in a list (orphan replies excluded). */
+export function countReviewThreads(comments: readonly ReviewComment[]): number {
+  return comments.filter((comment) => !isReviewReply(comment)).length;
+}
+
+/** Number of replies (one-level) in a list. */
+export function countReviewReplies(comments: readonly ReviewComment[]): number {
+  return comments.filter((comment) => isReviewReply(comment)).length;
+}
+
+/** Root threads whose root is not resolved. */
+export function countUnresolvedReviewThreads(comments: readonly ReviewComment[]): number {
+  return comments.filter(
+    (comment) => !isReviewReply(comment) && comment.resolved !== true,
+  ).length;
+}
+
+/** Root threads whose root is resolved. */
+export function countResolvedReviewThreads(comments: readonly ReviewComment[]): number {
+  return comments.filter(
+    (comment) => !isReviewReply(comment) && comment.resolved === true,
+  ).length;
+}
+
+/** Comments (root + replies) belonging to an unresolved thread. */
+export function countUnresolvedReviewComments(comments: readonly ReviewComment[]): number {
+  const rootResolved = new Map<string, boolean>();
+  for (const comment of comments) {
+    if (!isReviewReply(comment)) rootResolved.set(comment.id, comment.resolved === true);
+  }
+  let count = 0;
+  for (const comment of comments) {
+    if (!isReviewReply(comment)) {
+      if (comment.resolved !== true) count += 1;
+      continue;
+    }
+    if (rootResolved.get(comment.parentId as string) === false) count += 1;
+  }
+  return count;
+}
+
 // ---------------------------------------------------------------------------
 // Anchor resolution (current / changed / moved / detached)
 // ---------------------------------------------------------------------------
@@ -483,6 +790,10 @@ export interface ResolvedReviewComment {
   originalLine: number;
   /** Side the comment was written against (stored anchor). */
   originalSide: ReviewCommentSide;
+  /** T97: id of the thread root (the comment's own id when it is a root). */
+  rootId: string;
+  /** T97: true for a reply; its anchor/status always follow the root. */
+  isReply: boolean;
 }
 
 /**
@@ -494,6 +805,13 @@ export interface ResolvedReviewComment {
  * best-effort text match on the same side relocates it (`moved`) to the nearest
  * line with the identical snippet — skipped for blank/non-distinctive lines.
  * Anything else is `detached` (still persisted/counted, listed separately).
+ *
+ * T97: roots are resolved first; every reply inherits its root's resolved
+ * anchor and status for display (the whole thread is current / changed /
+ * moved / detached together). Replies are still returned in the flat list
+ * (chronological) with `rootId` + `isReply` set, so existing flat helpers keep
+ * working; the UI builds threads with {@link buildReviewThreads}. Replies
+ * whose root is absent from this file are ignored (never shown as roots).
  */
 export function resolveReviewComments(
   comments: readonly ReviewComment[],
@@ -503,21 +821,19 @@ export function resolveReviewComments(
   const filePath = normalizeCommentPath(path);
   const exact = new Map<string, ReviewAnchorLine>();
   for (const anchor of anchors) exact.set(anchor.key, anchor);
-  const resolved: ResolvedReviewComment[] = [];
-  for (const comment of comments) {
-    if (normalizeCommentPath(comment.path) !== filePath) continue;
+  const resolveAnchor = (
+    comment: ReviewComment,
+  ): Pick<ResolvedReviewComment, 'anchor' | 'status' | 'originalLine' | 'originalSide'> => {
     const originalSide = comment.side;
     const originalLine = comment.line;
     const exactAnchor = exact.get(reviewAnchorKey(comment.side, comment.line));
     if (exactAnchor !== undefined) {
-      resolved.push({
-        comment,
+      return {
         anchor: exactAnchor,
         status: exactAnchor.text === comment.lineText ? 'current' : 'changed',
         originalLine,
         originalSide,
-      });
-      continue;
+      };
     }
     if (comment.lineText.trim().length > 0) {
       let best: ReviewAnchorLine | null = null;
@@ -533,22 +849,54 @@ export function resolveReviewComments(
         }
       }
       if (best !== null) {
-        resolved.push({
-          comment,
+        return {
           anchor: best,
           status: 'moved',
           originalLine,
           originalSide,
-        });
-        continue;
+        };
       }
     }
-    resolved.push({
-      comment,
+    return {
       anchor: null,
       status: 'detached',
       originalLine,
       originalSide,
+    };
+  };
+  const roots = new Set<string>();
+  const rootItems = new Map<string, ResolvedReviewComment>();
+  const resolved: ResolvedReviewComment[] = [];
+  // Pass 1: roots (in input order; sorted chronologically at the end).
+  for (const comment of comments) {
+    if (normalizeCommentPath(comment.path) !== filePath) continue;
+    if (isReviewReply(comment)) continue;
+    const item: ResolvedReviewComment = {
+      comment,
+      ...resolveAnchor(comment),
+      rootId: comment.id,
+      isReply: false,
+    };
+    roots.add(comment.id);
+    rootItems.set(comment.id, item);
+    resolved.push(item);
+  }
+  // Pass 2: replies follow their root's current anchor/status.
+  for (const comment of comments) {
+    if (normalizeCommentPath(comment.path) !== filePath) continue;
+    if (!isReviewReply(comment)) continue;
+    const rootId = comment.parentId as string;
+    if (!roots.has(rootId)) continue;
+    const rootItem = rootItems.get(rootId);
+    if (rootItem === undefined) continue;
+    resolved.push({
+      comment,
+      anchor: rootItem.anchor,
+      status: rootItem.status,
+      originalLine: rootItem.originalLine,
+      originalSide: rootItem.originalSide,
+      rootId,
+      isReply: true,
     });
   }
   return resolved.sort(
@@ -556,7 +904,10 @@ export function resolveReviewComments(
   );
 }
 
-/** Group resolved comments by their current anchor row key (detached dropped). */
+/**
+ * Group resolved comments by their current anchor row key (detached dropped).
+ * Flat: replies are included; the thread UI uses {@link groupThreadsByAnchor}.
+ */
 export function groupCommentsByAnchor(
   resolved: readonly ResolvedReviewComment[],
 ): Map<string, ResolvedReviewComment[]> {
@@ -590,6 +941,83 @@ export function reviewCommentStatusLabel(item: ResolvedReviewComment): string {
   if (item.status === 'moved') return `Moved from line ${item.originalLine}`;
   if (item.status === 'detached') return 'Not shown in this diff';
   return '';
+}
+
+// ---------------------------------------------------------------------------
+// T97: resolved threads (display grouping)
+// ---------------------------------------------------------------------------
+
+/** A root + its replies paired with current-anchor state; the UI renders these. */
+export interface ReviewThread {
+  root: ResolvedReviewComment;
+  replies: ResolvedReviewComment[];
+  /** Resolve state inherited from the root. */
+  resolved: boolean;
+  resolvedAt: number | null;
+  replyCount: number;
+  /** Root + replies. */
+  commentCount: number;
+}
+
+/**
+ * Build display threads from the flat resolved list: roots in chronological
+ * order, replies (chronological) attached to their root. Replies already carry
+ * the root's anchor/status. Orphan replies are skipped.
+ */
+export function buildReviewThreads(
+  resolved: readonly ResolvedReviewComment[],
+): ReviewThread[] {
+  const roots: ResolvedReviewComment[] = [];
+  const replies = new Map<string, ResolvedReviewComment[]>();
+  for (const item of resolved) {
+    if (!item.isReply) {
+      roots.push(item);
+      continue;
+    }
+    const list = replies.get(item.rootId);
+    if (list === undefined) replies.set(item.rootId, [item]);
+    else list.push(item);
+  }
+  roots.sort((left, right) => left.comment.createdAt - right.comment.createdAt);
+  return roots.map((root) => {
+    const threadReplies = (replies.get(root.comment.id) ?? []).sort(
+      (left, right) => left.comment.createdAt - right.comment.createdAt,
+    );
+    const resolvedThread = root.comment.resolved === true;
+    return {
+      root,
+      replies: threadReplies,
+      resolved: resolvedThread,
+      resolvedAt: resolvedThread ? (root.comment.resolvedAt ?? null) : null,
+      replyCount: threadReplies.length,
+      commentCount: 1 + threadReplies.length,
+    };
+  });
+}
+
+/** Group threads by their root's current anchor row key (detached dropped). */
+export function groupThreadsByAnchor(
+  threads: readonly ReviewThread[],
+): Map<string, ReviewThread[]> {
+  const grouped = new Map<string, ReviewThread[]>();
+  for (const thread of threads) {
+    const anchor = thread.root.anchor;
+    if (anchor === null) continue;
+    const list = grouped.get(anchor.key);
+    if (list === undefined) grouped.set(anchor.key, [thread]);
+    else list.push(thread);
+  }
+  return grouped;
+}
+
+/** Threads whose root no longer has a row in this diff (whole thread follows). */
+export function detachedReviewThreads(threads: readonly ReviewThread[]): ReviewThread[] {
+  return threads.filter((thread) => thread.root.anchor === null);
+}
+
+/** Threads whose root anchor is outdated (changed, moved or detached). */
+export function countOutdatedReviewThreads(threads: readonly ReviewThread[]): number {
+  return threads.filter((thread) => thread.root.status !== 'current').length;
 }
 
 // ---------------------------------------------------------------------------
@@ -702,8 +1130,181 @@ export function addReviewComment(
     author: REVIEW_COMMENT_AUTHOR,
     createdAt: now,
     updatedAt: now,
+    parentId: null,
+    resolved: false,
+    resolvedAt: null,
   };
   return { ok: true, comments: sortReviewComments([...comments, comment]), comment };
+}
+
+// ---------------------------------------------------------------------------
+// T97: replies
+// ---------------------------------------------------------------------------
+
+export interface ReplyToReviewCommentInput {
+  /** Root or reply being replied to. Replies to a reply attach to the root. */
+  targetId: string;
+  body: string;
+  /**
+   * Current workspace/session/source. The workspace must match the thread's
+   * workspace; `sessionId`/`source` are captured as the reply's provenance
+   * (when omitted the root's provenance is inherited).
+   */
+  scope?: ReviewCommentScope | null;
+}
+
+export interface ReplyToReviewCommentOptions {
+  /** Caller-assigned unique id (see {@link nextReviewCommentId}). */
+  id: string;
+  /** Timestamp override for deterministic tests; defaults to `Date.now()`. */
+  now?: number;
+  /** Override the global cap (tests); defaults to {@link MAX_REVIEW_COMMENTS}. */
+  maxComments?: number;
+  /** Override the per-thread reply cap (tests); defaults to {@link MAX_REVIEW_REPLIES_PER_THREAD}. */
+  maxReplies?: number;
+}
+
+export type ReplyToReviewCommentResult =
+  | { ok: true; comments: ReviewComment[]; reply: ReviewComment; root: ReviewComment }
+  | {
+      ok: false;
+      reason: 'empty' | 'too-long' | 'limit' | 'reply-limit' | 'missing' | 'invalid';
+      message: string;
+      comments: readonly ReviewComment[];
+    };
+
+/**
+ * T97: add a reply to a root thread. One level only — a reply to a reply is
+ * attached to the thread's root. A reply inherits the root's anchor (workspace,
+ * path, oldPath, side, line, lineText, hunkKey), never the author's own; only
+ * `body` (trimmed ≤ 4,000 code points), `sessionId`/`source` provenance and
+ * timestamps are new. Rejects a missing/foreign target, blank or over-cap
+ * bodies, the global 200-comment cap (replies count) and the 30-reply thread
+ * cap. The returned list is chronological and immutable.
+ */
+export function replyToComment(
+  comments: readonly ReviewComment[],
+  input: ReplyToReviewCommentInput,
+  options: ReplyToReviewCommentOptions,
+): ReplyToReviewCommentResult {
+  const targetId = typeof input?.targetId === 'string' ? input.targetId.trim() : '';
+  const target = comments.find((comment) => comment.id === targetId);
+  const scope =
+    input?.scope === null || input?.scope === undefined ? null : input.scope;
+  const scopeWorkspace = scope === null ? null : normalizeWorkspacePath(scope.workspacePath);
+  let root: ReviewComment | null = null;
+  if (target !== undefined) {
+    if (!isReviewReply(target)) {
+      root = target;
+    } else {
+      const parent = comments.find((comment) => comment.id === target.parentId);
+      if (
+        parent !== undefined &&
+        !isReviewReply(parent) &&
+        parent.workspacePath === target.workspacePath &&
+        parent.path === target.path &&
+        parent.side === target.side &&
+        parent.line === target.line
+      ) {
+        root = parent;
+      }
+    }
+  }
+  if (
+    target === undefined ||
+    root === null ||
+    (scopeWorkspace !== null &&
+      scopeWorkspace !== normalizeWorkspacePath(root.workspacePath))
+  ) {
+    return {
+      ok: false,
+      reason: 'missing',
+      message: REVIEW_COMMENT_ERRORS.missing,
+      comments,
+    };
+  }
+  const bodyResult = validateReviewCommentBody(input.body);
+  if (!bodyResult.ok) {
+    return {
+      ok: false,
+      reason: bodyResult.reason,
+      message: bodyResult.message,
+      comments,
+    };
+  }
+  const id = typeof options.id === 'string' ? options.id.trim() : '';
+  if (
+    id.length === 0 ||
+    id === root.id ||
+    comments.some((comment) => comment.id === id)
+  ) {
+    return {
+      ok: false,
+      reason: 'invalid',
+      message: 'Could not create this reply.',
+      comments,
+    };
+  }
+  const maxComments = Math.max(
+    1,
+    Number.isFinite(options.maxComments)
+      ? Math.trunc(options.maxComments as number)
+      : MAX_REVIEW_COMMENTS,
+  );
+  if (comments.length >= maxComments) {
+    return {
+      ok: false,
+      reason: 'limit',
+      message: REVIEW_COMMENT_ERRORS.limit,
+      comments,
+    };
+  }
+  const maxReplies = Math.max(
+    0,
+    Number.isFinite(options.maxReplies)
+      ? Math.trunc(options.maxReplies as number)
+      : MAX_REVIEW_REPLIES_PER_THREAD,
+  );
+  const replyCount = comments.filter(
+    (comment) => isReviewReply(comment) && comment.parentId === root.id,
+  ).length;
+  if (replyCount >= maxReplies) {
+    return {
+      ok: false,
+      reason: 'reply-limit',
+      message: REVIEW_COMMENT_ERRORS.replyLimit,
+      comments,
+    };
+  }
+  const now =
+    typeof options.now === 'number' && Number.isFinite(options.now)
+      ? Math.max(0, Math.trunc(options.now))
+      : Date.now();
+  const reply: ReviewComment = {
+    id,
+    workspacePath: root.workspacePath,
+    sessionId: scope === null ? root.sessionId : normalizeSessionId(scope.sessionId),
+    source: scope === null ? root.source : normalizeReviewSource(scope.source),
+    path: root.path,
+    oldPath: root.oldPath ?? null,
+    side: root.side,
+    line: root.line,
+    lineText: root.lineText,
+    hunkKey: root.hunkKey,
+    body: bodyResult.body,
+    author: REVIEW_COMMENT_AUTHOR,
+    createdAt: now,
+    updatedAt: now,
+    parentId: root.id,
+    resolved: false,
+    resolvedAt: null,
+  };
+  return {
+    ok: true,
+    comments: sortReviewComments([...comments, reply]),
+    reply,
+    root,
+  };
 }
 
 export type EditReviewCommentResult =
@@ -757,12 +1358,83 @@ export function editReviewComment(
   return { ok: true, comments: nextComments, comment: next, changed: true };
 }
 
-/** Delete one comment by id; unknown ids return the same array reference. */
+// ---------------------------------------------------------------------------
+// T97: resolve / reopen
+// ---------------------------------------------------------------------------
+
+export type SetReviewCommentResolvedResult =
+  | { ok: true; comments: ReviewComment[]; thread: ReviewComment; changed: boolean }
+  | {
+      ok: false;
+      reason: 'missing' | 'not-root';
+      message: string;
+      comments: readonly ReviewComment[];
+    };
+
+/**
+ * T97: resolve or reopen one root thread. Only a root can be resolved — a
+ * reply id is rejected with `resolveRootOnly`; its state is inherited for
+ * display. Resolving stamps `resolvedAt = max(createdAt, now)`; reopening
+ * clears it. `updatedAt` is untouched (resolution is not a body edit, so the
+ * card is never marked `edited`). Repeating the current state is a no-op.
+ */
+export function setCommentResolved(
+  comments: readonly ReviewComment[],
+  id: string,
+  resolved: boolean,
+  now: number = Date.now(),
+): SetReviewCommentResolvedResult {
+  const index = comments.findIndex((comment) => comment.id === id);
+  if (index < 0) {
+    return {
+      ok: false,
+      reason: 'missing',
+      message: REVIEW_COMMENT_ERRORS.missing,
+      comments,
+    };
+  }
+  const current = comments[index];
+  if (isReviewReply(current)) {
+    return {
+      ok: false,
+      reason: 'not-root',
+      message: REVIEW_COMMENT_ERRORS.resolveRootOnly,
+      comments,
+    };
+  }
+  const desired = resolved === true;
+  if ((current.resolved === true) === desired) {
+    return { ok: true, comments: [...comments], thread: current, changed: false };
+  }
+  const timestamp =
+    typeof now === 'number' && Number.isFinite(now) ? Math.trunc(now) : Date.now();
+  const next: ReviewComment = {
+    ...current,
+    resolved: desired,
+    resolvedAt: desired ? Math.max(current.createdAt, timestamp) : null,
+  };
+  const nextComments = [...comments];
+  nextComments[index] = next;
+  return { ok: true, comments: nextComments, thread: next, changed: true };
+}
+
+/**
+ * Delete one comment by id; unknown ids return the same array reference.
+ * T97: deleting a root comment cascades to its replies (the whole thread goes
+ * — the UI confirm copy names the reply count); deleting a reply removes only
+ * that reply and leaves the root thread intact.
+ */
 export function removeReviewComment(
   comments: readonly ReviewComment[],
   id: string,
 ): ReviewComment[] {
-  const next = comments.filter((comment) => comment.id !== id);
+  const target = comments.find((comment) => comment.id === id);
+  if (target === undefined) return comments as ReviewComment[];
+  const cascadeRootId = isReviewReply(target) ? null : target.id;
+  const next = comments.filter(
+    (comment) =>
+      comment.id !== id && (cascadeRootId === null || comment.parentId !== cascadeRootId),
+  );
   return next.length === comments.length ? (comments as ReviewComment[]) : next;
 }
 
@@ -803,20 +1475,59 @@ export function reviewCommentLineLabel(
 }
 
 /**
+ * T97: quote source detail for a comment. Roots keep the T77 `path:line`
+ * (`(old)` on the old side); replies add `(reply)` / `(old reply)` so the quote
+ * card and composed prompt identify them as a reply in the thread.
+ */
+export function reviewCommentQuoteDetail(
+  comment: Pick<ReviewComment, 'path' | 'line' | 'side' | 'parentId'>,
+): string {
+  const base = `${normalizeCommentPath(comment.path)}:${comment.line}`;
+  const old = comment.side === 'old';
+  if (isReviewReply(comment)) return old ? `${base} (old reply)` : `${base} (reply)`;
+  return old ? `${base} (old)` : base;
+}
+
+/**
  * Build the composer quote draft for a review comment: the card reads
  * `Review comment · <path>:<line>` and the quoted text carries the commented
  * code line plus the comment body. Goes through the shared T46/T49 quote
  * pipeline (cap/dedupe/limit, blockquote formatting, send/queue/steer), so the
  * sent prompt contains the same context the user saw in the card.
+ *
+ * T97: for a reply, pass the thread root as `parent` — the quoted text keeps
+ * the code line, adds a capped `Reply to You: <root excerpt>` line and then
+ * `Reply: <body>`, and the detail becomes `path:line (reply)`. Roots are
+ * unchanged. The shared per-quote 1,200-char cap still applies afterwards.
  */
 export function reviewCommentQuoteDraft(
-  comment: Pick<ReviewComment, 'path' | 'line' | 'side' | 'lineText' | 'body'>,
+  comment: Pick<
+    ReviewComment,
+    'path' | 'line' | 'side' | 'lineText' | 'body' | 'parentId'
+  >,
+  parent?: Pick<ReviewComment, 'body' | 'author'> | null,
 ): QuoteDraft | null {
   const body = sanitizeCommentBody(comment.body);
   if (body.length === 0) return null;
   const lineText = normalizeAnchorLineText(comment.lineText);
-  const text = lineText.length > 0 ? `${lineText}\nComment: ${body}` : `Comment: ${body}`;
-  const detail = normalizeQuoteDetail(reviewCommentLineLabel(comment));
+  let text: string;
+  if (isReviewReply(comment)) {
+    const lines: string[] = [];
+    if (lineText.length > 0) lines.push(lineText);
+    const parentBody = parent === undefined || parent === null ? '' : sanitizeCommentBody(parent.body);
+    if (parentBody.length > 0) {
+      const excerpt = capReviewCommentText(
+        parentBody.replace(/\s+/g, ' ').trim(),
+        MAX_REVIEW_REPLY_QUOTE_PARENT,
+      );
+      lines.push(`Reply to ${parent?.author ?? REVIEW_COMMENT_AUTHOR}: ${excerpt}`);
+    }
+    lines.push(`Reply: ${body}`);
+    text = lines.join('\n');
+  } else {
+    text = lineText.length > 0 ? `${lineText}\nComment: ${body}` : `Comment: ${body}`;
+  }
+  const detail = normalizeQuoteDetail(reviewCommentQuoteDetail(comment));
   return {
     role: 'review-comment',
     text,
@@ -829,6 +1540,15 @@ export function reviewCommentQuoteDraft(
 // ---------------------------------------------------------------------------
 // Display helpers
 // ---------------------------------------------------------------------------
+
+/** T97: one-line capped snippet for a collapsed resolved-thread summary bar. */
+export function reviewThreadSnippet(
+  body: string,
+  max: number = MAX_REVIEW_THREAD_SNIPPET,
+): string {
+  const flat = sanitizeCommentBody(body).replace(/\s+/g, ' ').trim();
+  return capReviewCommentText(flat, max);
+}
 
 /** Short relative timestamp for comment headers (`just now`, `4m ago`, `Dec 16`). */
 export function formatReviewCommentTime(timestamp: number, now: number = Date.now()): string {

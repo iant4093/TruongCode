@@ -379,6 +379,9 @@ describe('T77 add / edit / delete + list caps', () => {
       author: 'You',
       createdAt: 1_800_000_000_000,
       updatedAt: 1_800_000_000_000,
+      parentId: null,
+      resolved: false,
+      resolvedAt: null,
     });
     expect(result.comments).toEqual([result.comment]);
     // The caller's array is never mutated.
