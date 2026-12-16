@@ -31,7 +31,8 @@ use crate::settings::McpServerInput;
 use crate::setup::CustomProviderInput;
 use crate::setup::SetupInfo;
 use crate::workspace_files::{
-    WorkspaceFileContent, WorkspaceFileMatch, WorkspaceMedia, WorkspaceTreeListing,
+    WorkspaceFileContent, WorkspaceFileMatch, WorkspaceFileStat, WorkspaceMedia,
+    WorkspaceTreeListing,
 };
 use crate::worktrees::{WorktreeCreateResult, WorktreeList, WorktreeSettings};
 
@@ -835,17 +836,30 @@ pub async fn read_workspace_file(
     state.inner().read_workspace_file(&path).await
 }
 
-/// T59 FileViewer image preview: read an allowlisted workspace-relative image
-/// (`png`/`jpg`/`jpeg`/`gif`/`webp`/`bmp`/`svg`) as standard base64. Same
-/// path guard as `read_workspace_file`, 8 MiB cap (clean rejection above it),
-/// MIME sniffed and matched to the extension. Local-only — never exposed by
-/// the remote HTTP server.
+/// T59/T83 FileViewer media preview: read an allowlisted workspace-relative
+/// image (`png`/`jpg`/`jpeg`/`gif`/`webp`/`bmp`/`svg`, 8 MiB), audio
+/// (`mp3`/`wav`/`m4a`/`ogg`/`flac`, 24 MiB), video (`mp4`/`webm`/`mov`,
+/// 32 MiB) or PDF (32 MiB) as standard base64. Same path guard as
+/// `read_workspace_file`, per-category cap (clean rejection above it), MIME
+/// sniffed and matched to the extension. Local-only — never exposed by the
+/// remote HTTP server.
 #[tauri::command]
 pub async fn read_workspace_media(
     state: State<'_, Arc<AppRuntime>>,
     path: String,
 ) -> Result<WorkspaceMedia, String> {
     state.inner().read_workspace_media(&path).await
+}
+
+/// T83 FileViewer live refresh: lightweight path-guarded stat probe for the
+/// open file (`{path, exists, size, mtime_ms}`). Never reads file bytes and is
+/// local-only — never exposed by the remote HTTP server.
+#[tauri::command]
+pub async fn workspace_file_stat(
+    state: State<'_, Arc<AppRuntime>>,
+    path: String,
+) -> Result<WorkspaceFileStat, String> {
+    state.inner().stat_workspace_file(&path).await
 }
 
 /// T32: workspace Files tree listing (bounded ≤2000, sorted, `.gitignore`-aware).

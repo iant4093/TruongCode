@@ -14877,7 +14877,7 @@ async fn workspace_media_ipc_command_is_registered_guarded_and_returns_base64() 
     )
     .expect_err("unsupported media type rejected over IPC");
     assert!(
-        unsupported.to_string().contains("supported image type"),
+        unsupported.to_string().contains("supported preview type"),
         "unexpected unsupported error: {unsupported}"
     );
     let missing = invoke_ipc(
@@ -14900,6 +14900,172 @@ async fn workspace_media_ipc_command_is_registered_guarded_and_returns_base64() 
         mismatch.to_string().contains("does not match"),
         "unexpected mismatch error: {mismatch}"
     );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ===========================================================================
+// T83 — FileViewer audio/video/PDF media + live-refresh stat IPC wire
+// ===========================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_media_t83_and_stat_ipc_commands_are_registered_guarded_and_typed() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    // Minimal valid magic for each new category.
+    let mp3: Vec<u8> = b"ID3\x04\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x00".to_vec();
+    let mp4: Vec<u8> = vec![
+        0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0x00, 0x00, 0x02,
+        0x00, b'i', b's', b'o', b'm', b'm', b'p', b'4', b'2',
+    ];
+    let pdf: Vec<u8> = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n".to_vec();
+    std::fs::write(fixture.workspace.join("song.mp3"), &mp3).expect("write mp3");
+    std::fs::write(fixture.workspace.join("movie.mp4"), &mp4).expect("write mp4");
+    std::fs::write(fixture.workspace.join("doc.pdf"), &pdf).expect("write pdf");
+    std::fs::write(fixture.workspace.join("broken.mp3"), "<html></html>").expect("write fake mp3");
+    std::fs::write(fixture.workspace.join("notes.txt"), "plain text").expect("write txt");
+    std::fs::create_dir_all(fixture.workspace.join("folder")).expect("create folder");
+    let outside = tempfile::tempdir().expect("outside");
+    let secret_pdf = outside.path().join("secret.pdf");
+    std::fs::write(&secret_pdf, &pdf).expect("outside pdf");
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // `read_workspace_media` serves audio, video and PDF with the exact MIME,
+    // decoded bytes and the `mtime_ms` field the refresh poll baseline uses.
+    for (path, mime, raw) in [
+        ("song.mp3", "audio/mpeg", &mp3),
+        ("movie.mp4", "video/mp4", &mp4),
+        ("doc.pdf", "application/pdf", &pdf),
+    ] {
+        let media = invoke_ipc(&webview, "read_workspace_media", json!({"path": path}))
+            .unwrap_or_else(|error| panic!("read_workspace_media IPC for {path}: {error}"));
+        assert_eq!(media["path"], path);
+        assert_eq!(media["mime"], mime);
+        assert_eq!(media["bytes"], raw.len() as u64);
+        let mtime = media["mtime_ms"].as_u64().expect("mtime_ms integer");
+        assert!(mtime > 0, "mtime_ms for {path}");
+        let decoded =
+            crate::attachments::decode_base64(media["base64"].as_str().expect("base64 string"))
+                .expect("decoded media");
+        assert_eq!(&decoded, raw);
+    }
+    // Mismatch, unsupported and outside paths are clean errors over IPC.
+    let mismatch = invoke_ipc(
+        &webview,
+        "read_workspace_media",
+        json!({"path": "broken.mp3"}),
+    )
+    .expect_err("mismatched audio rejected over IPC");
+    assert!(
+        mismatch
+            .to_string()
+            .contains("does not match its audio file type"),
+        "unexpected mismatch error: {mismatch}"
+    );
+    let unsupported = invoke_ipc(
+        &webview,
+        "read_workspace_media",
+        json!({"path": "notes.txt"}),
+    )
+    .expect_err("unsupported preview rejected over IPC");
+    assert!(
+        unsupported.to_string().contains("supported preview type"),
+        "unexpected unsupported error: {unsupported}"
+    );
+    let outside_path = secret_pdf.to_str().expect("outside path");
+    for bad in [outside_path, "../outside/secret.pdf"] {
+        let error = invoke_ipc(&webview, "read_workspace_media", json!({"path": bad}))
+            .expect_err("outside media rejected over IPC");
+        assert!(
+            error.to_string().contains("outside the workspace"),
+            "unexpected IPC error for {bad}: {error}"
+        );
+    }
+
+    // `workspace_file_stat` is registered and returns `{path, exists, size,
+    // mtime_ms}` for a workspace file, matching the media DTO's mtime.
+    let pdf_media = invoke_ipc(&webview, "read_workspace_media", json!({"path": "doc.pdf"}))
+        .expect("doc.pdf media IPC");
+    let stat = invoke_ipc(&webview, "workspace_file_stat", json!({"path": "doc.pdf"}))
+        .expect("workspace_file_stat IPC");
+    assert_eq!(stat["path"], "doc.pdf");
+    assert_eq!(stat["exists"], true);
+    assert_eq!(stat["size"], pdf.len() as u64);
+    assert_eq!(stat["mtime_ms"], pdf_media["mtime_ms"]);
+    assert!(stat["mtime_ms"].as_u64().expect("stat mtime") > 0);
+
+    // A missing file and a directory are `exists: false` (not errors).
+    let missing = invoke_ipc(
+        &webview,
+        "workspace_file_stat",
+        json!({"path": "missing.pdf"}),
+    )
+    .expect("missing stat IPC");
+    assert_eq!(missing["path"], "missing.pdf");
+    assert_eq!(missing["exists"], false);
+    assert_eq!(missing["size"], 0);
+    assert_eq!(missing["mtime_ms"], 0);
+    let folder = invoke_ipc(&webview, "workspace_file_stat", json!({"path": "folder"}))
+        .expect("folder stat IPC");
+    assert_eq!(folder["exists"], false);
+
+    // Rewriting the file changes size and mtime for the next poll.
+    let updated = b"%PDF-1.7\nupdated content\n%%EOF\n".to_vec();
+    std::fs::write(fixture.workspace.join("doc.pdf"), &updated).expect("rewrite pdf");
+    let after = invoke_ipc(&webview, "workspace_file_stat", json!({"path": "doc.pdf"}))
+        .expect("stat after rewrite");
+    assert_eq!(after["exists"], true);
+    assert_eq!(after["size"], updated.len() as u64);
+    assert!(
+        after["mtime_ms"].as_u64().expect("after mtime")
+            >= stat["mtime_ms"].as_u64().expect("before mtime")
+    );
+
+    // Stat keeps the same containment as read: outside/traversal rejected,
+    // and (on Unix) a symlink escaping the workspace is rejected too.
+    for bad in [outside_path, "../outside/secret.pdf"] {
+        let error = invoke_ipc(&webview, "workspace_file_stat", json!({"path": bad}))
+            .expect_err("outside stat rejected over IPC");
+        assert!(
+            error.to_string().contains("outside the workspace"),
+            "unexpected stat error for {bad}: {error}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let escape = fixture.workspace.join("escape.pdf");
+        std::os::unix::fs::symlink(&secret_pdf, &escape).expect("escape symlink");
+        let error = invoke_ipc(
+            &webview,
+            "workspace_file_stat",
+            json!({"path": "escape.pdf"}),
+        )
+        .expect_err("escaping symlink stat rejected over IPC");
+        assert!(
+            error.to_string().contains("outside the workspace"),
+            "unexpected symlink stat error: {error}"
+        );
+        let media_error = invoke_ipc(
+            &webview,
+            "read_workspace_media",
+            json!({"path": "escape.pdf"}),
+        )
+        .expect_err("escaping symlink media rejected over IPC");
+        assert!(
+            media_error.to_string().contains("outside the workspace"),
+            "unexpected symlink media error: {media_error}"
+        );
+    }
 
     runtime.shutdown().await;
     provider.shutdown().await;

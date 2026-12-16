@@ -1,4 +1,4 @@
-// T59 FileViewer previews: pure helpers shared by the viewer and its tests.
+// T59/T83 FileViewer previews: pure helpers shared by the viewer and its tests.
 //
 // Everything here treats the file as untrusted workspace data:
 //  * preview kinds are picked from the extension only (never from content
@@ -9,13 +9,24 @@
 //    helpers below make the empty allow-list explicit and testable;
 //  * images are data URLs built only from the backend's allowlisted MIME
 //    types (SVG is rendered through `<img>`, so scripts never run);
+//  * audio/video/PDF are data URLs built only from the backend's allowlisted
+//    audio/video/PDF MIME types and rendered through the WebView's native
+//    `<audio>`/`<video>` players and built-in PDF viewer (never as HTML);
 //  * links are classified here so external URLs go through the shared
 //    `openExternalUrl` helper, workspace-relative links resolve safely and
 //    everything else is a no-op (never an app-level navigation).
 import type { WorkspaceFileContent, WorkspaceMedia } from '../contract';
 import { formatFileSize } from './files';
 
-export type FilePreviewKind = 'markdown' | 'table' | 'html' | 'image' | 'none';
+export type FilePreviewKind =
+  | 'markdown'
+  | 'table'
+  | 'html'
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'none';
 export type FileViewMode = 'preview' | 'source';
 export type FileViewModeChoice = 'auto' | FileViewMode;
 
@@ -32,6 +43,25 @@ export const TRUNCATED_PREVIEW_NOTICE =
 /** Shown instead of a table when the CSV/TSV parser hit an unterminated quote. */
 export const MALFORMED_TABLE_NOTICE =
   "This table couldn't be parsed reliably — showing the raw source instead.";
+/**
+ * Shown above every PDF preview. Chromium's built-in PDF viewer refuses to
+ * render inside a sandboxed frame (verified), so the PDF is loaded in an
+ * unsandboxed `<iframe>` from a `data:` URL: data URLs have an opaque origin,
+ * so the document never shares the app origin. The built-in viewer is isolated
+ * and PDF document scripts do not run in the app.
+ */
+export const PDF_VIEWER_NOTICE =
+  'PDFs render in the built-in viewer from an isolated data URL — document scripts never run in the app origin.';
+/** Shown when the WebView can load the audio payload but cannot play it. */
+export const AUDIO_PLAYBACK_ERROR =
+  'This audio file could not be played. The WebView may not support this format or codec.';
+/** Shown when the WebView can load the video payload but cannot play it. */
+export const VIDEO_PLAYBACK_ERROR =
+  'This video file could not be played. The WebView may not support this format or codec.';
+/** Chromium refuses a `data:video/quicktime` media URL ("content type"), but
+ * plays the same MOV bytes from a Blob; this is the MIME that needs the
+ * object-URL playback path. */
+export const QUICKTIME_MIME = 'video/quicktime';
 
 /** Image MIME types the backend media command may return (all safe in `<img>`). */
 export const PREVIEW_IMAGE_MIMES = [
@@ -43,10 +73,45 @@ export const PREVIEW_IMAGE_MIMES = [
   'image/svg+xml',
 ] as const;
 
+/** Audio MIME types the backend media command may return (Rust T83 allowlist). */
+export const PREVIEW_AUDIO_MIMES = [
+  'audio/mpeg',
+  'audio/wav',
+  'audio/mp4',
+  'audio/ogg',
+  'audio/flac',
+] as const;
+
+/** Video MIME types the backend media command may return (Rust T83 allowlist). */
+export const PREVIEW_VIDEO_MIMES = [
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+] as const;
+
+/** PDF MIME type the backend media command may return (Rust T83 allowlist). */
+export const PREVIEW_PDF_MIMES = ['application/pdf'] as const;
+
 const MARKDOWN_EXTENSIONS = new Set(['md', 'markdown', 'mdx']);
 const TABLE_EXTENSIONS = new Set(['csv', 'tsv', 'tab']);
 const HTML_EXTENSIONS = new Set(['html', 'htm']);
 const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg']);
+const AUDIO_EXTENSIONS = new Set(['mp3', 'wav', 'm4a', 'ogg', 'flac']);
+const VIDEO_EXTENSIONS = new Set(['mp4', 'webm', 'mov']);
+const PDF_EXTENSIONS = new Set(['pdf']);
+/** Preview kinds whose Preview mode renders binary media via `read_workspace_media`. */
+const MEDIA_PREVIEW_KINDS: ReadonlySet<FilePreviewKind> = new Set<FilePreviewKind>([
+  'image',
+  'audio',
+  'video',
+  'pdf',
+]);
+/** Preview kinds that are text-based and safe to auto-refresh on a stat change. */
+const TEXT_PREVIEW_KINDS: ReadonlySet<FilePreviewKind> = new Set<FilePreviewKind>([
+  'markdown',
+  'table',
+  'html',
+]);
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
 function extensionFromName(name: string): string {
@@ -56,10 +121,11 @@ function extensionFromName(name: string): string {
 }
 
 /**
- * Pick the rich preview for a loaded file. Image kinds are detected even when
- * `read_workspace_file` flagged the bytes as binary; text previews (Markdown,
- * tables, HTML) require decodable UTF-8 text so a binary `.md` never renders
- * an empty page. Everything else keeps the raw source view.
+ * Pick the rich preview for a loaded file. Media kinds (images, audio, video,
+ * PDF) are detected from the extension even when `read_workspace_file` flagged
+ * the bytes as binary; text previews (Markdown, tables, HTML) require
+ * decodable UTF-8 text so a binary `.md` never renders an empty page.
+ * Everything else keeps the raw source view.
  */
 export function previewKindForFile(
   file: Pick<WorkspaceFileContent, 'name' | 'extension' | 'binary'> | null,
@@ -67,6 +133,9 @@ export function previewKindForFile(
   if (file === null) return 'none';
   const extension = (file.extension ?? extensionFromName(file.name)).toLowerCase();
   if (IMAGE_EXTENSIONS.has(extension)) return 'image';
+  if (AUDIO_EXTENSIONS.has(extension)) return 'audio';
+  if (VIDEO_EXTENSIONS.has(extension)) return 'video';
+  if (PDF_EXTENSIONS.has(extension)) return 'pdf';
   if (file.binary) return 'none';
   if (MARKDOWN_EXTENSIONS.has(extension)) return 'markdown';
   if (TABLE_EXTENSIONS.has(extension)) return 'table';
@@ -109,9 +178,36 @@ export function previewKindLabel(kind: FilePreviewKind): string {
       return 'HTML preview';
     case 'image':
       return 'Image preview';
+    case 'audio':
+      return 'Audio preview';
+    case 'video':
+      return 'Video preview';
+    case 'pdf':
+      return 'PDF preview';
     default:
       return 'Source';
   }
+}
+
+/**
+ * True for Preview kinds that fetch the file through `read_workspace_media`
+ * (images, audio, video, PDF). Their data is always an opaque data URL built
+ * from an allowlisted MIME + standard padded base64.
+ */
+export function isMediaPreviewKind(kind: FilePreviewKind): boolean {
+  return MEDIA_PREVIEW_KINDS.has(kind);
+}
+
+/**
+ * T83 refresh policy: text-based previews (Markdown, table, sandboxed HTML) and
+ * the Source view refresh automatically when the stat poll sees a change.
+ * Media previews (image/audio/video/PDF) never auto-replace — refreshing would
+ * interrupt audio/video playback or reload a large base64 payload — so they
+ * show the `File changed — Refresh` badge and wait for an explicit Refresh.
+ */
+export function autoRefreshAllowed(kind: FilePreviewKind, mode: FileViewMode): boolean {
+  if (mode === 'source') return true;
+  return TEXT_PREVIEW_KINDS.has(kind);
 }
 
 // ---------------------------------------------------------------------------
@@ -366,7 +462,7 @@ export function htmlPreviewModel(content: string, truncated: boolean): HtmlPrevi
 }
 
 // ---------------------------------------------------------------------------
-// Image media helpers
+// Image / audio / video / PDF media helpers (T59 images, T83 new categories)
 // ---------------------------------------------------------------------------
 
 /** True for the image MIME types the media command is allowed to return. */
@@ -374,19 +470,84 @@ export function isPreviewImageMime(mime: string): boolean {
   return (PREVIEW_IMAGE_MIMES as readonly string[]).includes(mime.trim().toLowerCase());
 }
 
+/** True for the audio MIME types the media command is allowed to return. */
+export function isPreviewAudioMime(mime: string): boolean {
+  return (PREVIEW_AUDIO_MIMES as readonly string[]).includes(mime.trim().toLowerCase());
+}
+
+/** True for the video MIME types the media command is allowed to return. */
+export function isPreviewVideoMime(mime: string): boolean {
+  return (PREVIEW_VIDEO_MIMES as readonly string[]).includes(mime.trim().toLowerCase());
+}
+
+/** True for the PDF MIME type the media command is allowed to return. */
+export function isPreviewPdfMime(mime: string): boolean {
+  return (PREVIEW_PDF_MIMES as readonly string[]).includes(mime.trim().toLowerCase());
+}
+
 /**
- * Build a `data:` URL for an allowlisted image MIME and standard padded
- * base64. Returns `null` for anything else so a malformed response can never
- * be turned into an arbitrary data URL (e.g. `text/html` or `image/svg+xml`
- * with `javascript:` content is still safe inside `<img>`, but only the
- * backend allowlist is accepted here).
+ * True for every MIME type the media command may return (T59 images + T83
+ * audio/video/PDF). Anything outside this allowlist is never turned into a
+ * data URL, whatever the backend or a malformed response claims.
+ */
+export function isPreviewMediaMime(mime: string): boolean {
+  return (
+    isPreviewImageMime(mime) ||
+    isPreviewAudioMime(mime) ||
+    isPreviewVideoMime(mime) ||
+    isPreviewPdfMime(mime)
+  );
+}
+
+/** Which preview kind a media MIME belongs to (`null` outside the allowlist). */
+export type PreviewMediaKind = 'image' | 'audio' | 'video' | 'pdf';
+
+export function mediaKindForMime(mime: string): PreviewMediaKind | null {
+  if (isPreviewImageMime(mime)) return 'image';
+  if (isPreviewAudioMime(mime)) return 'audio';
+  if (isPreviewVideoMime(mime)) return 'video';
+  if (isPreviewPdfMime(mime)) return 'pdf';
+  return null;
+}
+
+/**
+ * Build a `data:` URL for an allowlisted preview media MIME (image, audio,
+ * video or PDF) and standard padded base64. Returns `null` for anything else
+ * so a malformed response can never be turned into an arbitrary data URL
+ * (e.g. `text/html` is rejected; only the backend allowlist is accepted here).
  */
 export function mediaDataUrl(mime: string, base64: string): string | null {
   const normalized = mime.trim().toLowerCase();
-  if (!isPreviewImageMime(normalized)) return null;
+  if (!isPreviewMediaMime(normalized)) return null;
   const data = base64;
   if (data.length === 0 || data.length % 4 !== 0 || !BASE64_PATTERN.test(data)) return null;
   return `data:${normalized};base64,${data}`;
+}
+
+/**
+ * Build a short-lived same-origin object URL for a QuickTime video payload.
+ *
+ * Chromium rejects `<video src="data:video/quicktime;base64,...">` with
+ * "Unable to load URL due to content type" even though it decodes the very
+ * same H.264/AAC MOV bytes through a Blob. Only `video/quicktime` uses this
+ * path (all other allowlisted types play from their `data:` URL); the caller
+ * revokes the URL when the preview changes or closes. Returns `null` for
+ * invalid base64 or when object URLs are unavailable (caller falls back to
+ * the data URL and the normal playback-error + Retry UI).
+ */
+export function quicktimeBlobUrl(base64: string): string | null {
+  if (base64.length === 0 || base64.length % 4 !== 0 || !BASE64_PATTERN.test(base64)) return null;
+  if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return null;
+  try {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) {
+      bytes[index] = binary.charCodeAt(index);
+    }
+    return URL.createObjectURL(new Blob([bytes], { type: QUICKTIME_MIME }));
+  } catch {
+    return null;
+  }
 }
 
 export interface ImageDimensions {
@@ -409,6 +570,36 @@ export function imagePreviewMeta(
   ) {
     parts.push(`${Math.round(dimensions.width)} × ${Math.round(dimensions.height)} px`);
   }
+  return parts.join(' · ');
+}
+
+/**
+ * Format a media duration in seconds as `m:ss` (or `h:mm:ss` past an hour).
+ * Non-finite/negative values (HTMLMediaElement reports `NaN`/`Infinity` for
+ * streams without a known duration) return `null` so the caption omits it.
+ */
+export function formatMediaDuration(seconds: number): string | null {
+  if (!Number.isFinite(seconds) || seconds < 0) return null;
+  const total = Math.round(seconds);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const two = (value: number) => String(value).padStart(2, '0');
+  if (hours > 0) return `${hours}:${two(minutes)}:${two(secs)}`;
+  return `${minutes}:${two(secs)}`;
+}
+
+/**
+ * Caption for audio/video/PDF previews: `2.4 MB · video/mp4 · 0:12` (the
+ * duration is appended only when the media element reported a finite one).
+ */
+export function mediaPreviewMeta(
+  media: Pick<WorkspaceMedia, 'mime' | 'bytes'>,
+  durationSeconds: number | null,
+): string {
+  const parts = [formatFileSize(media.bytes), media.mime];
+  const duration = durationSeconds === null ? null : formatMediaDuration(durationSeconds);
+  if (duration !== null) parts.push(duration);
   return parts.join(' · ');
 }
 

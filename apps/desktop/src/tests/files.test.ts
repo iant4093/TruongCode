@@ -18,6 +18,7 @@ const file = (overrides: Partial<WorkspaceFileContent> = {}): WorkspaceFileConte
   extension: 'tsx',
   language: 'TypeScript',
   size: 128,
+  mtime_ms: 1_700_000_000_000,
   truncated: false,
   binary: false,
   content: 'one\ntwo\nthree\n',
