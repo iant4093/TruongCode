@@ -11814,6 +11814,172 @@ html[data-resolved-scheme='light'] .file-preview-table tbody tr:hover td {
   tab-size: 2;
 }
 
+/* ------------------------------------------------- T104 Mermaid diagrams -- */
+
+/* Mermaid-enabled Markdown wraps each non-Mermaid chunk in a
+   `display: contents` segment so its blocks still participate in `.md-body`
+   flow (and keep their existing margins); the diagram figures sit between
+   the chunks. Without a mermaid fence MarkdownView keeps the exact single
+   container it always rendered. */
+.md-body > .md-segment {
+  display: contents;
+}
+
+.md-body > .md-segment > :first-child {
+  margin-top: 0;
+}
+
+.md-body > .md-segment > :last-child {
+  margin-bottom: 0;
+}
+
+.md-body .md-mermaid {
+  margin: 14px 0;
+  min-width: 0;
+}
+
+.file-preview-mermaid-wrap .file-preview-scroll {
+  padding: 20px 24px 30px;
+}
+
+.file-preview-mermaid {
+  max-width: 1080px;
+  margin: 0 auto;
+  min-width: 0;
+}
+
+/* Live diagram stage shared by `.mmd`/`.mermaid` files and Markdown fences.
+   Mermaid emits `width="100%"` + a viewBox (and a max-width style for its
+   natural size), so the figure scales to the panel and never overflows; very
+   wide diagrams scroll inside the canvas instead of widening the page. */
+.mermaid-diagram {
+  margin: 0;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-card);
+  color: var(--text-primary);
+  overflow: hidden;
+}
+
+.mermaid-diagram-canvas {
+  max-width: 100%;
+  padding: 16px;
+  overflow-x: auto;
+}
+
+.mermaid-diagram-canvas > svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+
+.mermaid-diagram-loading,
+.mermaid-diagram-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 28px 18px;
+  border-style: dashed;
+  background: var(--surface-main);
+  color: var(--text-muted);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.mermaid-diagram-empty p {
+  margin: 0;
+}
+
+.mermaid-diagram-error {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 14px 16px 16px;
+  background: var(--surface-main);
+  text-align: left;
+}
+
+.mermaid-error-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--danger-text, #f08a82);
+}
+
+.mermaid-error-title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.mermaid-error-message {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.mermaid-retry {
+  align-self: flex-start;
+  min-height: 26px;
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+
+.mermaid-fallback-wrap {
+  min-width: 0;
+  margin-top: 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--surface-card);
+  overflow: hidden;
+}
+
+.mermaid-fallback-head {
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.mermaid-fallback {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 280px;
+  overflow: auto;
+  color: var(--text-primary);
+  background: transparent;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre;
+  tab-size: 2;
+}
+
+.md-body .mermaid-fallback code,
+.mermaid-fallback code {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+html[data-resolved-scheme='light'] .mermaid-diagram {
+  box-shadow: 0 1px 2px rgba(31, 30, 27, 0.04);
+}
+
 /* Sandboxed HTML preview: opaque white document surface in both themes (the
    file's own styles are untrusted and not rewritten). */
 .file-preview-html-frame-wrap {

@@ -8,17 +8,25 @@
 // T44: `@session:<uuid>` prose tokens render as clickable session chips (safe
 // escaped text, delegated click → `onOpenSessionLink`); code spans/fences and
 // link text stay untouched. Omit `onOpenSessionLink` for plain Markdown.
+// T104: opt-in `mermaid` renders ```mermaid fences as live, lazy, strict-mode
+// diagrams (FileViewer Markdown preview only — assistant prose and `.mdx`
+// keep the unchanged fenced-code rendering). Non-Mermaid fences still go
+// through Shiki; Mermaid source is passed to the component as a string prop,
+// never through `dangerouslySetInnerHTML`, and a failed diagram shows its
+// exact raw source fallback.
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { FC, MouseEvent } from 'react';
 import { copyToClipboard } from '../lib/clipboard';
 import { ensureHighlighter, highlightCode, isHighlighterReady } from '../lib/highlight';
-import { renderMarkdown } from '../lib/markdown';
+import { renderMarkdown, type MarkdownOptions } from '../lib/markdown';
+import { splitMermaidFences } from '../lib/mermaidFences';
 import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
 import {
   sessionLinkLabel,
   sessionLinkTitle,
   type SessionLinkTarget,
 } from '../lib/sessionMentions';
+import { MermaidDiagram } from './MermaidDiagram';
 
 const MarkdownViewImpl: FC<{
   text: string;
@@ -26,7 +34,12 @@ const MarkdownViewImpl: FC<{
   sessionLinks?: ReadonlyMap<string, SessionLinkTarget>;
   /** T44: open a session chip target (stable callback); enables session chips. */
   onOpenSessionLink?: (sessionId: string) => void;
-}> = ({ text, sessionLinks, onOpenSessionLink }) => {
+  /**
+   * T104: render ```mermaid fences as live diagrams (FileViewer Markdown
+   * preview passes `true` for `.md`/`.markdown`; default keeps code blocks).
+   */
+  mermaid?: boolean;
+}> = ({ text, sessionLinks, onOpenSessionLink, mermaid = false }) => {
   const [ready, setReady] = useState<boolean>(() => isHighlighterReady());
   const [appearanceTick, setAppearanceTick] = useState(0);
   const timers = useRef<Set<number>>(new Set());
@@ -61,21 +74,42 @@ const MarkdownViewImpl: FC<{
     };
   }, []);
 
-  const html = useMemo(
-    () =>
-      renderMarkdown(text, {
-        ...(ready ? { highlight: highlightCode } : {}),
-        ...(onOpenSessionLink
-          ? {
-              sessionMention: {
-                label: (id: string) => sessionLinkLabel(id, sessionLinks?.get(id)?.title),
-                title: (id: string) => sessionLinkTitle(id, sessionLinks?.get(id)),
-              },
-            }
-          : {}),
-      }),
-    [text, ready, appearanceTick, sessionLinks, onOpenSessionLink],
+  const renderOptions = useMemo<MarkdownOptions>(
+    () => ({
+      ...(ready ? { highlight: highlightCode } : {}),
+      ...(onOpenSessionLink
+        ? {
+            sessionMention: {
+              label: (id: string) => sessionLinkLabel(id, sessionLinks?.get(id)?.title),
+              title: (id: string) => sessionLinkTitle(id, sessionLinks?.get(id)),
+            },
+          }
+        : {}),
+    }),
+    [ready, appearanceTick, sessionLinks, onOpenSessionLink],
   );
+
+  // T104: with `mermaid` enabled, split fences before rendering so only the
+  // non-Mermaid Markdown goes through marked → DOMPurify. With no fences the
+  // output is the exact single-container HTML as before.
+  const rendered = useMemo(() => {
+    if (!mermaid) {
+      return { kind: 'single' as const, html: renderMarkdown(text, renderOptions) };
+    }
+    const segments = splitMermaidFences(text);
+    const hasDiagrams = segments.some((segment) => segment.kind === 'mermaid');
+    if (!hasDiagrams) {
+      return { kind: 'single' as const, html: renderMarkdown(text, renderOptions) };
+    }
+    return {
+      kind: 'mixed' as const,
+      segments: segments.map((segment) =>
+        segment.kind === 'markdown'
+          ? { kind: 'markdown' as const, html: renderMarkdown(segment.text, renderOptions) }
+          : { kind: 'mermaid' as const, code: segment.code },
+      ),
+    };
+  }, [text, renderOptions, mermaid]);
 
   async function handleClick(event: MouseEvent<HTMLDivElement>) {
     const target = event.target instanceof Element ? event.target : null;
@@ -111,8 +145,38 @@ const MarkdownViewImpl: FC<{
   }
 
   // `html` is produced by renderMarkdown: raw HTML is escaped and DOMPurify
-  // applies the allowlist before it ever reaches the DOM.
-  return <div className="md-body" onClick={(event) => void handleClick(event)} dangerouslySetInnerHTML={{ __html: html }} />;
+  // applies the allowlist before it ever reaches the DOM. Mermaid renders in
+  // its own component from the exact source string (its SVG is sanitized
+  // separately in `lib/mermaid.ts`).
+  if (rendered.kind === 'mixed') {
+    return (
+      <div className="md-body" onClick={(event) => void handleClick(event)}>
+        {rendered.segments.map((segment, index) =>
+          segment.kind === 'markdown' ? (
+            segment.html.length > 0 ? (
+              <div
+                key={`md-${index}`}
+                className="md-segment"
+                data-md-segment
+                dangerouslySetInnerHTML={{ __html: segment.html }}
+              />
+            ) : null
+          ) : (
+            <div key={`mermaid-${index}`} className="md-mermaid" data-md-mermaid>
+              <MermaidDiagram code={segment.code} />
+            </div>
+          ),
+        )}
+      </div>
+    );
+  }
+  return (
+    <div
+      className="md-body"
+      onClick={(event) => void handleClick(event)}
+      dangerouslySetInnerHTML={{ __html: rendered.html }}
+    />
+  );
 };
 
 export const MarkdownView = memo(MarkdownViewImpl);

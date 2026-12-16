@@ -1,4 +1,4 @@
-// T59/T83 FileViewer previews: pure helpers shared by the viewer and its tests.
+// T59/T83/T104 FileViewer previews: pure helpers shared by the viewer and its tests.
 //
 // Everything here treats the file as untrusted workspace data:
 //  * preview kinds are picked from the extension only (never from content
@@ -12,6 +12,10 @@
 //  * audio/video/PDF are data URLs built only from the backend's allowlisted
 //    audio/video/PDF MIME types and rendered through the WebView's native
 //    `<audio>`/`<video>` players and built-in PDF viewer (never as HTML);
+//  * `.mmd`/`.mermaid` files are UTF-8 text rendered as live Mermaid diagrams
+//    (`T104`) through the lazy strict-mode renderer in `lib/mermaid.ts`; a
+//    truncated file is never sent to Mermaid (raw source fallback instead),
+//    and a render error falls back to the exact source;
 //  * links are classified here so external URLs go through the shared
 //    `openExternalUrl` helper, workspace-relative links resolve safely and
 //    everything else is a no-op (never an app-level navigation).
@@ -20,6 +24,7 @@ import { formatFileSize } from './files';
 
 export type FilePreviewKind =
   | 'markdown'
+  | 'mermaid'
   | 'table'
   | 'html'
   | 'image'
@@ -40,6 +45,13 @@ export const HTML_SANDBOX_NOTICE = 'Scripts are disabled in preview.';
 /** Shown when the 512 KiB read cap cut the preview source short. */
 export const TRUNCATED_PREVIEW_NOTICE =
   'Showing the first 512 KiB — the preview may be incomplete.';
+/**
+ * T104: shown instead of a diagram when the `.mmd`/`.mermaid` read was cut at
+ * the 512 KiB cap. A partial Mermaid definition is never rendered; the loaded
+ * source is shown raw with this notice.
+ */
+export const MERMAID_TRUNCATED_NOTICE =
+  'Showing the first 512 KiB — the partial diagram is shown as raw source instead of being rendered.';
 /** Shown instead of a table when the CSV/TSV parser hit an unterminated quote. */
 export const MALFORMED_TABLE_NOTICE =
   "This table couldn't be parsed reliably — showing the raw source instead.";
@@ -93,6 +105,7 @@ export const PREVIEW_VIDEO_MIMES = [
 export const PREVIEW_PDF_MIMES = ['application/pdf'] as const;
 
 const MARKDOWN_EXTENSIONS = new Set(['md', 'markdown', 'mdx']);
+const MERMAID_EXTENSIONS = new Set(['mmd', 'mermaid']);
 const TABLE_EXTENSIONS = new Set(['csv', 'tsv', 'tab']);
 const HTML_EXTENSIONS = new Set(['html', 'htm']);
 const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg']);
@@ -109,6 +122,7 @@ const MEDIA_PREVIEW_KINDS: ReadonlySet<FilePreviewKind> = new Set<FilePreviewKin
 /** Preview kinds that are text-based and safe to auto-refresh on a stat change. */
 const TEXT_PREVIEW_KINDS: ReadonlySet<FilePreviewKind> = new Set<FilePreviewKind>([
   'markdown',
+  'mermaid',
   'table',
   'html',
 ]);
@@ -123,7 +137,7 @@ function extensionFromName(name: string): string {
 /**
  * Pick the rich preview for a loaded file. Media kinds (images, audio, video,
  * PDF) are detected from the extension even when `read_workspace_file` flagged
- * the bytes as binary; text previews (Markdown, tables, HTML) require
+ * the bytes as binary; text previews (Markdown, Mermaid, tables, HTML) require
  * decodable UTF-8 text so a binary `.md` never renders an empty page.
  * Everything else keeps the raw source view.
  */
@@ -138,6 +152,7 @@ export function previewKindForFile(
   if (PDF_EXTENSIONS.has(extension)) return 'pdf';
   if (file.binary) return 'none';
   if (MARKDOWN_EXTENSIONS.has(extension)) return 'markdown';
+  if (MERMAID_EXTENSIONS.has(extension)) return 'mermaid';
   if (TABLE_EXTENSIONS.has(extension)) return 'table';
   if (HTML_EXTENSIONS.has(extension)) return 'html';
   return 'none';
@@ -172,6 +187,8 @@ export function previewKindLabel(kind: FilePreviewKind): string {
   switch (kind) {
     case 'markdown':
       return 'Markdown preview';
+    case 'mermaid':
+      return 'Mermaid preview';
     case 'table':
       return 'Table preview';
     case 'html':
@@ -208,6 +225,20 @@ export function isMediaPreviewKind(kind: FilePreviewKind): boolean {
 export function autoRefreshAllowed(kind: FilePreviewKind, mode: FileViewMode): boolean {
   if (mode === 'source') return true;
   return TEXT_PREVIEW_KINDS.has(kind);
+}
+
+/**
+ * T104: whether a Markdown preview may render ```mermaid fences as diagrams.
+ * Only `.md`/`.markdown` opt in — `.mdx` keeps its previous all-code behavior
+ * (JSX/MDX is not a Mermaid surface), and truncated files never render
+ * partial diagrams (the caller also passes `mermaid={false}` when truncated,
+ * so the fences stay ordinary code blocks with the truncation notice).
+ */
+export function markdownMermaidAllowed(
+  file: Pick<WorkspaceFileContent, 'name' | 'extension'>,
+): boolean {
+  const extension = (file.extension ?? extensionFromName(file.name)).toLowerCase();
+  return extension === 'md' || extension === 'markdown';
 }
 
 // ---------------------------------------------------------------------------
@@ -431,6 +462,42 @@ export function markdownPreviewModel(
     truncated,
     empty: content.length === 0,
     notices: truncated ? [TRUNCATED_PREVIEW_NOTICE] : [],
+  };
+}
+
+export interface MermaidPreviewModel {
+  content: string;
+  truncated: boolean;
+  /** True when the loaded source is blank (no diagram to render). */
+  empty: boolean;
+  /**
+   * True when Mermaid should receive `content`; false when the file is empty
+   * or truncated (a partial diagram is never rendered).
+   */
+  renderable: boolean;
+  /** Raw source shown instead of a diagram when the read was truncated. */
+  fallbackText: string | null;
+  notices: string[];
+}
+
+/**
+ * T104 state for a `.mmd`/`.mermaid` preview. The full file is rendered as a
+ * live diagram through `MermaidDiagram`; a truncated read is never handed to
+ * Mermaid (the loaded prefix is shown as raw source with a notice instead),
+ * and a blank file shows the same `This file is empty.` message as the other
+ * text previews. Oversized-but-complete files still go to the component,
+ * which enforces Mermaid's pinned 50 000-character limit with the same
+ * friendly error + raw-source fallback as a syntax error.
+ */
+export function mermaidPreviewModel(content: string, truncated: boolean): MermaidPreviewModel {
+  const empty = content.trim().length === 0;
+  return {
+    content,
+    truncated,
+    empty,
+    renderable: !empty && !truncated,
+    fallbackText: truncated && content.length > 0 ? content : null,
+    notices: truncated ? [MERMAID_TRUNCATED_NOTICE] : [],
   };
 }
 
