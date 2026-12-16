@@ -3813,6 +3813,8 @@ async fn browser_tools_are_registered_on_the_desktop_runtime() {
         "browser_tabs_open",
         "browser_tabs_focus",
         "browser_tabs_close",
+        "browser_console",
+        "browser_network",
     ];
     for tool in expected {
         assert!(
@@ -4092,6 +4094,127 @@ async fn browser_tab_ipc_opens_focuses_closes_tabs_and_enforces_the_limit() {
     // Idempotent.
     let state = invoke_ipc(&webview, "browser_close_all", json!({})).expect("close all again");
     assert_eq!(state["tabs"], json!([]));
+}
+
+/// T76: diagnostics IPC — the documented wire contract (camelCase args like
+/// `tabId`/`failedOnly`, camelCase result fields), clean argument validation
+/// before any page lookup, clean no-page / unknown-tab / blank-tab errors for
+/// both read and clear, and no state change. Real console/network capture is
+/// exercised by the live native WKWebView QA; parsing, redaction and bounds
+/// are unit-tested in `browser_diag`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_diagnostics_ipc_validates_inputs_and_fails_cleanly_without_a_page() {
+    let app = crate::with_commands(mock_builder())
+        .manage(Arc::new(crate::browser::BrowserManager::detached()))
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // Invalid arguments are clean strings, before any page/tab lookup.
+    for (command, bad) in [
+        ("browser_console", json!({"limit": 0})),
+        ("browser_console", json!({"limit": 401})),
+        ("browser_console", json!({"limit": -1})),
+        ("browser_console", json!({"level": "verbose"})),
+        ("browser_console", json!({"clear": "yes"})),
+        ("browser_console", json!({"limit": "ten"})),
+        ("browser_network", json!({"limit": 0})),
+        ("browser_network", json!({"limit": 251})),
+        ("browser_network", json!({"failedOnly": "yes"})),
+    ] {
+        let error = invoke_ipc(&webview, command, bad.clone())
+            .expect_err("invalid diagnostics arguments must be rejected");
+        assert!(
+            error.is_string(),
+            "{command} {bad}: expected clean string error, got {error}"
+        );
+        if let Some(text) = error.as_str() {
+            assert!(
+                text.contains("limit must be between")
+                    || text.contains("Unknown console level")
+                    || text.contains("invalid type"),
+                "{command} {bad}: {error}"
+            );
+        }
+    }
+
+    // No tabs at all: the calm no-page message for read and clear alike.
+    for command in ["browser_console", "browser_network"] {
+        for args in [json!({}), json!({"clear": true})] {
+            let error = invoke_ipc(&webview, command, args.clone()).expect_err("no page");
+            assert_eq!(
+                error,
+                json!("No page is loaded. Open a page in the Browser tab first."),
+                "{command} {args}"
+            );
+        }
+    }
+
+    // An unknown explicit tab id is a clean, distinct error.
+    for command in ["browser_console", "browser_network"] {
+        let error =
+            invoke_ipc(&webview, command, json!({"tabId": "tab_nope"})).expect_err("unknown tab");
+        assert!(
+            error
+                .as_str()
+                .unwrap_or_default()
+                .contains("Unknown browser tab"),
+            "{command}: {error}"
+        );
+    }
+
+    // A blank tab exists but has no page/webview: clean per-tab error, read and
+    // clear alike; no diagnostics state is created.
+    let state = invoke_ipc(&webview, "browser_tabs_open", json!({})).expect("blank tab");
+    let tab = state["active_tab_id"]
+        .as_str()
+        .expect("active tab id")
+        .to_owned();
+    for command in ["browser_console", "browser_network"] {
+        for args in [json!({"tabId": tab}), json!({"tabId": tab, "clear": true})] {
+            let error = invoke_ipc(&webview, command, args.clone()).expect_err("blank tab");
+            assert!(
+                error
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("No page is loaded in tab"),
+                "{command} {args}: {error}"
+            );
+        }
+        let error = invoke_ipc(&webview, command, json!({})).expect_err("blank active tab");
+        assert_eq!(
+            error,
+            json!("No page is loaded. Open a page in the Browser tab first.")
+        );
+    }
+
+    // Valid limit/level/failedOnly arguments pass validation and reach the same
+    // clean no-page error (the wire names are camelCase for commands).
+    let error = invoke_ipc(
+        &webview,
+        "browser_console",
+        json!({"limit": 1, "level": "exception", "clear": false}),
+    )
+    .expect_err("no page with valid console args");
+    assert_eq!(
+        error,
+        json!("No page is loaded. Open a page in the Browser tab first.")
+    );
+    let error = invoke_ipc(
+        &webview,
+        "browser_network",
+        json!({"limit": 250, "failedOnly": true}),
+    )
+    .expect_err("no page with valid network args");
+    assert_eq!(
+        error,
+        json!("No page is loaded. Open a page in the Browser tab first.")
+    );
+    let state = invoke_ipc(&webview, "browser_state", json!({})).expect("state");
+    assert_eq!(state["tabs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(state["page_open"], false);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

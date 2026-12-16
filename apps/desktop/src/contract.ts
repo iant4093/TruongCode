@@ -2692,6 +2692,162 @@ export function openBrowserExternal(url: string): Promise<void> {
   return invoke<void>('browser_open_external', { url });
 }
 
+// ---------------------------------------------------------------------------
+// T76: bounded, redacted per-tab console & network diagnostics
+// ---------------------------------------------------------------------------
+
+/** T76: console levels captured from the page (`exception` = uncaught error /
+ * unhandled promise rejection). */
+export type BrowserConsoleLevel =
+  | 'log'
+  | 'info'
+  | 'warn'
+  | 'error'
+  | 'debug'
+  | 'exception';
+
+/** T76: one captured console/exception entry. UNTRUSTED page data — render as
+ * plain React text only. `text`/`stack` are host-sanitized (control chars
+ * escaped, 2,000/1,500-char caps); `source` is sanitized and capped. */
+export interface BrowserConsoleEntry {
+  id: string;
+  seq: number;
+  level: BrowserConsoleLevel;
+  text: string;
+  /** Unix epoch milliseconds. */
+  timestamp: number;
+  /** Uncaught-error source URL (sanitized; console.* calls have none). */
+  source?: string;
+  line?: number;
+  column?: number;
+  /** Capped stack trace (console.error(Error), uncaught errors, rejections). */
+  stack?: string;
+}
+
+/** T76: network entry kind — fetch, XMLHttpRequest, or failed subresource. */
+export type BrowserNetworkKind = 'fetch' | 'xhr' | 'resource';
+
+/** T76: one captured network entry. No headers, cookies, request bodies or
+ * response bodies exist here: method, sanitized URL, status, timing, byte size
+ * and a failure reason only. UNTRUSTED page data — plain text only. */
+export interface BrowserNetworkEntry {
+  id: string;
+  seq: number;
+  kind: BrowserNetworkKind;
+  method: string;
+  /** Sanitized: no credentials, fragment, or token-like query values. */
+  url: string;
+  /** HTTP status; 0 when the request failed before a response. */
+  status: number;
+  /** True only for a settled 2xx response (recomputed host-side). */
+  ok: boolean;
+  durationMs: number;
+  sizeBytes: number;
+  /** Unix epoch milliseconds when the request started. */
+  startedAt: number;
+  /** True while a fetch/XHR is still in flight. */
+  pending: boolean;
+  /** Failure reason (`TypeError: …`, `Request timed out`, …). */
+  error?: string;
+  /** `image` | `script` | `stylesheet` | `media` | … for failed resources. */
+  resourceType?: string;
+  /** True when `sizeBytes` is a capped/partial measurement. */
+  sizeCapped?: boolean;
+}
+
+/** T76: result of reading (or clearing) a tab's console ring buffer. */
+export interface BrowserConsoleDiagnostics {
+  kind: 'console';
+  tabId: string;
+  /** Page URL at read time (sanitized, untrusted data). */
+  url: string;
+  /** Page title at read time (untrusted data). */
+  title: string;
+  /** False when the page has no diagnostics bridge installed yet. */
+  instrumented: boolean;
+  /** Returned entries, oldest → newest, at most `limit`. */
+  entries: BrowserConsoleEntry[];
+  /** Entries currently in the ring buffer (all levels). */
+  total: number;
+  /** Entries matching the level filter before `limit`. */
+  matched: number;
+  returned: number;
+  /** error + exception entries currently in the ring buffer. */
+  errors: number;
+  /** Ring-buffer evictions since creation or the last clear. */
+  dropped: number;
+  truncated: boolean;
+  /** Present only on a clear: number of entries removed. */
+  cleared?: number;
+}
+
+/** T76: result of reading (or clearing) a tab's network ring buffer. */
+export interface BrowserNetworkDiagnostics {
+  kind: 'network';
+  tabId: string;
+  url: string;
+  title: string;
+  instrumented: boolean;
+  entries: BrowserNetworkEntry[];
+  total: number;
+  matched: number;
+  returned: number;
+  /** Settled failed requests (network error/timeout or non-2xx). */
+  errors: number;
+  dropped: number;
+  truncated: boolean;
+  cleared?: number;
+}
+
+/** T76: options for reading/clearing a tab's console buffer. */
+export interface BrowserConsoleReadOptions {
+  /** Defaults to the active tab. */
+  tabId?: string;
+  /** Empty the tab's console ring buffer instead of reading it. */
+  clear?: boolean;
+  /** 1..=400 most-recent entries (default 100; the Dock asks for 400). */
+  limit?: number;
+  /** `all`/omitted = every level; otherwise one exact level. */
+  level?: BrowserConsoleLevel | 'all';
+}
+
+/** T76: options for reading/clearing a tab's network buffer. */
+export interface BrowserNetworkReadOptions {
+  tabId?: string;
+  clear?: boolean;
+  /** 1..=250 most-recent entries (default 100; the Dock asks for 250). */
+  limit?: number;
+  /** Only settled failed requests (network error/timeout or non-2xx). */
+  failedOnly?: boolean;
+}
+
+/** T76: read or clear a tab's bounded console diagnostics (default: active
+ * tab). The host re-validates/re-redacts the page payload and throws clean
+ * errors for no page, unknown tabs, or invalid limits/levels. */
+export function readBrowserConsole(
+  options: BrowserConsoleReadOptions = {},
+): Promise<BrowserConsoleDiagnostics> {
+  return invoke<BrowserConsoleDiagnostics>('browser_console', {
+    tabId: options.tabId ?? null,
+    clear: options.clear ?? false,
+    limit: options.limit ?? null,
+    level: options.level ?? null,
+  });
+}
+
+/** T76: read or clear a tab's bounded network diagnostics (default: active
+ * tab). Same trust/validation rules as `readBrowserConsole`. */
+export function readBrowserNetwork(
+  options: BrowserNetworkReadOptions = {},
+): Promise<BrowserNetworkDiagnostics> {
+  return invoke<BrowserNetworkDiagnostics>('browser_network', {
+    tabId: options.tabId ?? null,
+    clear: options.clear ?? false,
+    limit: options.limit ?? null,
+    failedOnly: options.failedOnly ?? false,
+  });
+}
+
 /** Subscribe to `browser-state`; resolves to the unlisten function. */
 export function listenBrowserState(handler: (state: BrowserState) => void): Promise<UnlistenFn> {
   return listen<BrowserState>(BROWSER_STATE_EVENT, (event) => handler(event.payload));

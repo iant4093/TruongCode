@@ -26,6 +26,14 @@
 //!   leaves one fresh blank tab (the panel stays open); closing a tab destroys
 //!   its webview and selects its right neighbour (or the previous one when the
 //!   last tab was closed). Tabs are in memory only (no persistence/reorder).
+//! * **Diagnostics (T76)** — every child webview gets a self-contained
+//!   initialization script ([`crate::browser_diag::DIAGNOSTICS_INIT_SCRIPT`])
+//!   that captures console/exception and fetch/XHR/failed-resource entries in
+//!   bounded per-document ring buffers behind a frozen `window.__tcDiag` API.
+//!   The host reads them through an `eval` bridge ([`BrowserManager::console_diagnostics_in`]
+//!   / [`BrowserManager::network_diagnostics_in`]) and re-validates, re-redacts
+//!   and bounds everything in `browser_diag.rs`; no headers, cookies or
+//!   request/response bodies are ever stored.
 //! * **No IPC for page content** — child webviews are labelled `browser-<n>`,
 //!   which match no capability (`capabilities/default.json` scopes to
 //!   `webviews: ["main"]`), so page JavaScript cannot invoke app commands; in
@@ -58,6 +66,11 @@ use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, Url, Webview, WebviewUrl,
 };
 use uuid::Uuid;
+
+use crate::browser_diag::{
+    console_read_script, network_read_script, parse_console_diagnostics, parse_network_diagnostics,
+    ConsoleDiagnostics, ConsoleQuery, NetworkDiagnostics, NetworkQuery, DIAGNOSTICS_INIT_SCRIPT,
+};
 
 /// Tauri event carrying every [`BrowserState`] change (tabs + active page) to
 /// the main webview. Deduplicated: identical consecutive states emit once.
@@ -888,6 +901,12 @@ fn handle_page_load(
                 "page load finished [{tab_id}] {}",
                 short_url(url.as_str(), 140)
             ));
+            // T76 fallback: the initialization script normally installs the
+            // diagnostics bridge at document start. Re-evaluate it once after
+            // load (it is idempotent) so a page whose document-start injection
+            // was skipped still gets bounded console/network capture for the
+            // calls it makes from here on. Never a hard failure.
+            let _ = webview.eval(DIAGNOSTICS_INIT_SCRIPT);
             let generation = {
                 let mut inner = lock_inner(shared);
                 match inner.tab_index(tab_id) {
@@ -1664,7 +1683,10 @@ impl BrowserManager {
         .incognito(true)
         .initialization_script(
             "(() => { try { window.__truongcodeEmbeddedBrowser = true; } catch (_) {} })();",
-        );
+        )
+        // T76: bounded, redacted console + network capture (document start).
+        // The same script is re-evaluated on page-load finish as a fallback.
+        .initialization_script(DIAGNOSTICS_INIT_SCRIPT);
 
         debug_log(&format!(
             "creating child webview [{tab_id}] label={label} at ({}, {}) {}x{} for {}",
@@ -2152,6 +2174,57 @@ pub async fn browser_clear_selection(
     manager.clear_selection().await
 }
 
+/// T76: read (or clear) the active tab's bounded console diagnostics for the
+/// Browser dock. `clear: true` empties the console ring buffer and returns the
+/// removed count; `limit` is 1..=400 (default 100); `level` filters one of
+/// `log|info|warn|error|debug|exception` (`all`/omitted = all). Entry text,
+/// sources, stacks and URLs are already sanitized/bounded by the host parser.
+#[tauri::command]
+pub async fn browser_console(
+    manager: State<'_, Arc<BrowserManager>>,
+    tab_id: Option<String>,
+    clear: Option<bool>,
+    limit: Option<i64>,
+    level: Option<String>,
+) -> Result<ConsoleDiagnostics, String> {
+    let query = ConsoleQuery::new(clear, limit, level.as_deref())?;
+    manager
+        .console_diagnostics_in(tab_id.as_deref(), &query)
+        .await
+        .map_err(diagnostics_command_error)
+}
+
+/// T76: read (or clear) the active tab's bounded network diagnostics for the
+/// Browser dock. `clear: true` empties the network ring buffer; `limit` is
+/// 1..=250 (default 100); `failedOnly: true` keeps only settled failed requests
+/// (network error/timeout or non-2xx), never pending ones.
+#[tauri::command]
+pub async fn browser_network(
+    manager: State<'_, Arc<BrowserManager>>,
+    tab_id: Option<String>,
+    clear: Option<bool>,
+    limit: Option<i64>,
+    failed_only: Option<bool>,
+) -> Result<NetworkDiagnostics, String> {
+    let query = NetworkQuery::new(clear, limit, failed_only)?;
+    manager
+        .network_diagnostics_in(tab_id.as_deref(), &query)
+        .await
+        .map_err(diagnostics_command_error)
+}
+
+/// T76: command-facing diagnostics error text. No page is a calm "open a page
+/// first" message (not an internal failure); unknown tabs/limits keep their
+/// clean validation text.
+fn diagnostics_command_error(error: BrowserToolError) -> String {
+    match error {
+        BrowserToolError::NoPage => {
+            "No page is loaded. Open a page in the Browser tab first.".to_owned()
+        }
+        other => other.to_string(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Browser tools bridge helpers
 // ---------------------------------------------------------------------------
@@ -2323,6 +2396,54 @@ impl BrowserManager {
             )),
             Err(_) => Err(BrowserToolError::Timeout),
         }
+    }
+
+    /// T76: read (or clear) one tab's bounded console diagnostics. `tab_id`
+    /// defaults to the active tab. Runs the constant `window.__tcDiag.read({…})`
+    /// bridge in the page and re-validates, re-redacts and bounds the payload
+    /// in [`parse_console_diagnostics`] — page data is never trusted.
+    ///
+    /// Clean errors: no page / no tabs → [`BrowserToolError::NoPage`]; unknown
+    /// tab → [`BrowserToolError::InvalidInput`] (unknown-tab text); a page that
+    /// closed or timed out → the matching typed error.
+    pub async fn console_diagnostics_in(
+        &self,
+        tab_id: Option<&str>,
+        query: &ConsoleQuery,
+    ) -> Result<ConsoleDiagnostics, BrowserToolError> {
+        let resolved = self.tab_id_for(tab_id);
+        let value = self
+            .eval_json_in(tab_id, &console_read_script(query))
+            .await?;
+        let mut result =
+            parse_console_diagnostics(&value, resolved.as_deref().unwrap_or_default(), query);
+        if result.url.is_empty() {
+            let state = self.state_of(tab_id);
+            result.url = state.url;
+            result.title = state.title;
+        }
+        Ok(result)
+    }
+
+    /// T76: read (or clear) one tab's bounded network diagnostics. Same bridge,
+    /// trust model and clean errors as [`Self::console_diagnostics_in`].
+    pub async fn network_diagnostics_in(
+        &self,
+        tab_id: Option<&str>,
+        query: &NetworkQuery,
+    ) -> Result<NetworkDiagnostics, BrowserToolError> {
+        let resolved = self.tab_id_for(tab_id);
+        let value = self
+            .eval_json_in(tab_id, &network_read_script(query))
+            .await?;
+        let mut result =
+            parse_network_diagnostics(&value, resolved.as_deref().unwrap_or_default(), query);
+        if result.url.is_empty() {
+            let state = self.state_of(tab_id);
+            result.url = state.url;
+            result.title = state.title;
+        }
+        Ok(result)
     }
 
     /// Internal (non-command) navigation used by agent tools; returns the state
@@ -3184,5 +3305,72 @@ mod tests {
         let legacy_tab: BrowserTabInfo =
             serde_json::from_value(serde_json::json!({"id": "tab_x"})).expect("legacy tab");
         assert_eq!(legacy_tab.zoom, 1.0);
+    }
+
+    #[tokio::test]
+    async fn diagnostics_bridge_requires_a_page_and_valid_tab_ids() {
+        let manager = BrowserManager::detached();
+        let console = ConsoleQuery::new(None, None, None).expect("valid console query");
+        let network = NetworkQuery::new(None, Some(5), Some(true)).expect("valid network query");
+        // No tabs / no page: clean typed NoPage for both streams.
+        assert!(matches!(
+            manager.console_diagnostics_in(None, &console).await,
+            Err(BrowserToolError::NoPage)
+        ));
+        assert!(matches!(
+            manager.network_diagnostics_in(None, &network).await,
+            Err(BrowserToolError::NoPage)
+        ));
+        // Unknown explicit tab id: clean InvalidInput with the shared tab error.
+        let unknown = manager
+            .console_diagnostics_in(Some("tab_missing"), &console)
+            .await
+            .expect_err("unknown tab");
+        assert!(
+            matches!(&unknown, BrowserToolError::InvalidInput(message) if message == UNKNOWN_TAB_ERROR),
+            "{unknown:?}"
+        );
+        let unknown = manager
+            .network_diagnostics_in(Some("tab_missing"), &network)
+            .await
+            .expect_err("unknown tab");
+        assert!(matches!(unknown, BrowserToolError::InvalidInput(_)));
+        // A blank tab with no webview is its own clean error; the active tab
+        // with no page is NoPage. Diagnostics never create pages or tabs.
+        let state = manager.open_tab(None).expect("blank tab");
+        let blank = state.active_tab_id.expect("active tab id");
+        let error = manager
+            .console_diagnostics_in(Some(&blank), &console)
+            .await
+            .expect_err("blank tab");
+        assert!(
+            matches!(&error, BrowserToolError::InvalidInput(message) if message.contains("No page is loaded in tab")),
+            "{error:?}"
+        );
+        assert!(matches!(
+            manager.console_diagnostics_in(None, &console).await,
+            Err(BrowserToolError::NoPage)
+        ));
+        let state = manager.state();
+        assert_eq!(state.tabs.len(), 1);
+        assert!(!state.page_open);
+    }
+
+    #[test]
+    fn diagnostics_command_errors_are_calm_and_actionable() {
+        assert_eq!(
+            diagnostics_command_error(BrowserToolError::NoPage),
+            "No page is loaded. Open a page in the Browser tab first."
+        );
+        assert_eq!(
+            diagnostics_command_error(BrowserToolError::InvalidInput(
+                "limit must be between 1 and 400.".to_owned()
+            )),
+            "limit must be between 1 and 400."
+        );
+        assert_eq!(
+            diagnostics_command_error(BrowserToolError::Timeout),
+            "The page did not respond in time."
+        );
     }
 }

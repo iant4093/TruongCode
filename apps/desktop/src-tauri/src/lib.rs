@@ -28,6 +28,7 @@ pub mod app;
 pub mod attachments;
 pub mod bridge;
 pub mod browser;
+pub mod browser_diag;
 pub mod browser_tools;
 pub mod clipboard;
 pub mod commands;
@@ -62,6 +63,7 @@ pub use browser::{
     BrowserBounds, BrowserFindResult, BrowserManager, BrowserSelection, BrowserState,
     BrowserTabInfo, BROWSER_STATE_EVENT, BROWSER_WEBVIEW_LABEL_PREFIX,
 };
+pub use browser_diag::{ConsoleDiagnostics, ConsoleEntry, NetworkDiagnostics, NetworkEntry};
 pub use commands::{
     add_permission_rule, answer_question, apply_opencode_mcp_import, begin_new_thread, bootstrap,
     cancel_turn, compact_now, complete_setup, create_worktree, delete_custom_command,
@@ -367,5 +369,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             browser::browser_zoom,
             browser::browser_selection,
             browser::browser_clear_selection,
+            browser::browser_console,
+            browser::browser_network,
         ])
 }
