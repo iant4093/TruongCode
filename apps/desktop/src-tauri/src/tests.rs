@@ -25502,7 +25502,6 @@ async fn custom_command_ipc_save_delete_and_composer_menu_refresh_wire() {
     assert_eq!(rows[0]["overrides_global"], false);
     assert_eq!(rows[0]["shadowed"], false);
     assert_eq!(rows[0]["extra_fields"], json!([]));
-    assert_eq!(rows[0]["permissions"], json!([]));
     let path = rows[0]["path"].as_str().expect("row path");
     assert!(
         path.ends_with("/.opencode/commands/review2.md"),
@@ -27296,6 +27295,7 @@ async fn custom_agent_ipc_save_edit_delete_round_trip_and_overview_wire_shape() 
     assert_eq!(rows[0]["shadowed"], false);
     assert_eq!(rows[0]["overrides_global"], false);
     assert_eq!(rows[0]["extra_fields"], json!([]));
+    assert_eq!(rows[0]["permissions"], json!([]));
     let path = rows[0]["path"].as_str().expect("row path");
     assert!(
         path.ends_with("/.opencode/agents/reviewer2.md"),

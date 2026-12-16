@@ -37,9 +37,8 @@ use opencode_integrations::config::{
 
 use crate::dto::{
     AgentPermissionRuleDto, CustomAgentRowDto, CustomAgentSettingDto, CustomCommandSettingDto,
-    CustomSkillRowDto,
-    McpOAuthSettingDto, McpServerSettingDto, PermissionPatternDto, PermissionSettingDto,
-    SettingsOverview,
+    CustomSkillRowDto, McpOAuthSettingDto, McpServerSettingDto, PermissionPatternDto,
+    PermissionSettingDto, SettingsOverview,
 };
 
 /// The nine canonical permission actions exposed by the desktop editor.

@@ -23,8 +23,7 @@ use crate::dto::{
     ComposerMenu, CustomAgentInputDto, CustomCommandInputDto, CustomSkillInputDto, HomeOverview,
     McpAuthStatusDto, McpImportApplyResult, McpImportPreview, McpPromptResultDto, ModelDto,
     MoveTargets, ProjectDto, SendPromptResult, SessionDetail, SessionDto, SessionReview,
-    SettingsOverview,
-    SteerPromptResult, UndoResult, WorkspaceSnapshot,
+    SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
 };
 use crate::open_in::OpenInEditor;
 use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionResolved};
