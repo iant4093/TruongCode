@@ -25,15 +25,6 @@ const MCP_PROMPT: ComposerMcpPrompt = {
   hint: '<topic> [style]',
 };
 
-const MCP_COMMAND: ComposerCommand = {
-  name: MCP_PROMPT.command,
-  description: MCP_PROMPT.description,
-  hint: MCP_PROMPT.hint,
-  template: null,
-  builtin: false,
-  mcp: MCP_PROMPT,
-};
-
 const COMMANDS = buildDesktopCommands({
   commands: [],
   files: [],
