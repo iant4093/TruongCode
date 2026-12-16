@@ -1475,7 +1475,7 @@ impl AppRuntime {
     ///
     /// `pattern` is validated as a `globset` glob (same compiler as the
     /// permission engine), trimmed and bounded; `effect` is `allow`/`ask`/
-    /// `deny`; `action` is one of the eight canonical actions. Adding a rule to
+    /// `deny`; `action` is one of the nine canonical actions. Adding a rule to
     /// an action that currently uses a single string shorthand converts the
     /// action to a pattern table and keeps the shorthand effect as the
     /// catch-all `"*"` rule, so `shell = "ask"` + `git *` allow allows `git …`

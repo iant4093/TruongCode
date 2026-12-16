@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// T35 DOM-level tests: Settings → Permissions renders all eight canonical
+// T35 DOM-level tests: Settings → Permissions renders all nine canonical
 // actions (including MCP tools) and the MCP row's per-tool pattern-rule editor
 // adds/removes `[permissions.mcp]` rules through the existing callbacks.
 import { act, createElement } from 'react';
@@ -26,6 +26,7 @@ const ACTIONS: PermissionAction[] = [
   'webfetch',
   'subagent',
   'mcp',
+  'browser',
 ];
 
 function rule(action: string, pattern: string, effect: PermissionEffect): PermissionPatternRule {
@@ -114,7 +115,7 @@ describe('PermissionsPanel — MCP action', () => {
     return { onSetPermission, onAddPermissionRule, onRemovePermissionRule };
   }
 
-  it('renders the MCP tools row among all eight actions with its rules expanded', async () => {
+  it('renders the MCP tools row among all nine actions with its rules expanded', async () => {
     const { onAddPermissionRule, onRemovePermissionRule } = renderPanel(
       overview([
         rule('mcp', 'qastdio_*', 'allow'),
@@ -122,7 +123,7 @@ describe('PermissionsPanel — MCP action', () => {
       ]),
     );
     const rows = container.querySelectorAll('.settings-permission-row');
-    expect(rows.length).toBe(8);
+    expect(rows.length).toBe(9);
     expect(
       Array.from(rows).map((row) => row.getAttribute('data-action')),
     ).toEqual(ACTIONS);

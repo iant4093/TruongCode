@@ -26,10 +26,13 @@ pub enum PermissionAction {
     /// Call a tool exposed by a configured MCP server. The target is the
     /// namespaced MCP tool name, so pattern rules can allow/ask/deny per tool.
     Mcp,
+    /// Drive the in-app browser / browser tools. The target is the browser
+    /// operation (for example `snapshot` or `navigate`).
+    Browser,
 }
 
 impl PermissionAction {
-    pub const ALL: [PermissionAction; 8] = [
+    pub const ALL: [PermissionAction; 9] = [
         PermissionAction::Read,
         PermissionAction::Edit,
         PermissionAction::Glob,
@@ -38,6 +41,7 @@ impl PermissionAction {
         PermissionAction::Webfetch,
         PermissionAction::Subagent,
         PermissionAction::Mcp,
+        PermissionAction::Browser,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -50,6 +54,7 @@ impl PermissionAction {
             PermissionAction::Webfetch => "webfetch",
             PermissionAction::Subagent => "subagent",
             PermissionAction::Mcp => "mcp",
+            PermissionAction::Browser => "browser",
         }
     }
 
@@ -64,6 +69,7 @@ impl PermissionAction {
             "webfetch" => Some(PermissionAction::Webfetch),
             "subagent" => Some(PermissionAction::Subagent),
             "mcp" => Some(PermissionAction::Mcp),
+            "browser" => Some(PermissionAction::Browser),
             _ => None,
         }
     }

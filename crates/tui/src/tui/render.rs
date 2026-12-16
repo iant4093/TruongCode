@@ -1550,6 +1550,7 @@ pub fn permission_modal_lines(
         PermissionAction::Webfetch => theme.user,
         PermissionAction::Subagent => theme.explore,
         PermissionAction::Mcp => theme.user,
+        PermissionAction::Browser => theme.accent,
     };
     lines.push(Line::from(vec![
         Span::styled("action  ", Style::new().fg(theme.muted)),

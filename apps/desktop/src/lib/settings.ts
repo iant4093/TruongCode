@@ -184,7 +184,7 @@ export interface PermissionActionMeta {
 }
 
 /**
- * The eight canonical permission actions, with plain-language labels and
+ * The nine canonical permission actions, with plain-language labels and
  * one-line descriptions. Order is fixed and matches `PERMISSION_ACTIONS` in
  * the desktop backend / the permission engine.
  */
@@ -228,6 +228,11 @@ export const PERMISSION_ACTION_META: readonly PermissionActionMeta[] = [
     action: 'mcp',
     label: 'MCP tools',
     description: 'Call tools exposed by configured MCP servers.',
+  },
+  {
+    action: 'browser',
+    label: 'Browser',
+    description: 'Use the in-app browser and browser tools.',
   },
 ];
 

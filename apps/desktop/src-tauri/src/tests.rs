@@ -3762,7 +3762,7 @@ async fn settings_overview_reports_global_permissions_and_mcp_without_secrets_or
             .iter()
             .map(|row| row.action.as_str())
             .collect::<Vec<_>>(),
-        vec!["read", "edit", "glob", "grep", "shell", "webfetch", "subagent", "mcp"]
+        vec!["read", "edit", "glob", "grep", "shell", "webfetch", "subagent", "mcp", "browser"]
     );
     let by_action = |action: &str| {
         overview
@@ -7794,7 +7794,7 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let permissions = overview["permissions"]
         .as_array()
         .expect("permissions array");
-    assert_eq!(permissions.len(), 8);
+    assert_eq!(permissions.len(), 9);
     let edit = permissions
         .iter()
         .find(|row| row["action"] == "edit")
