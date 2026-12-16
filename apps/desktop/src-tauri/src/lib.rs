@@ -53,7 +53,8 @@ pub use app::{AppRuntime, DesktopOptions, WORKSPACE_ENV_VAR};
 pub use attachments::{AttachmentInput, ReadImageAttachment};
 pub use bridge::{EventSink, TauriEventSink, AGENT_EVENT_NAME};
 pub use browser::{
-    BrowserBounds, BrowserManager, BrowserState, BROWSER_STATE_EVENT, BROWSER_WEBVIEW_LABEL,
+    BrowserBounds, BrowserManager, BrowserState, BrowserTabInfo, BROWSER_STATE_EVENT,
+    BROWSER_WEBVIEW_LABEL_PREFIX,
 };
 pub use commands::{
     add_permission_rule, apply_opencode_mcp_import, bootstrap, cancel_turn, compact_now,
@@ -289,5 +290,9 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             browser::browser_stop,
             browser::browser_focus,
             browser::browser_open_external,
+            browser::browser_tabs_open,
+            browser::browser_tabs_focus,
+            browser::browser_tabs_close,
+            browser::browser_close_all,
         ])
 }

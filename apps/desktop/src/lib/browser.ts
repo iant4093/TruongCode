@@ -304,6 +304,31 @@ export function browserPageTitle(input: {
   return 'New browser tab';
 }
 
+/** Compact title for a browser tab in the tab strip: document title → host
+ * name (or the URL) → "New tab" for a blank tab. */
+export function browserTabLabel(tab: { title: string; url: string }): string {
+  const title = tab.title.trim();
+  if (title.length > 0) return title;
+  const raw = tab.url.trim();
+  if (raw.length > 0) {
+    try {
+      const parsed = new URL(raw);
+      const host = parsed.hostname.replace(/^www\./, '');
+      return host.length > 0 ? host : raw;
+    } catch {
+      return raw;
+    }
+  }
+  return 'New tab';
+}
+
+/** The active tab in a tab list, or null when none is marked active. */
+export function activeBrowserTab<T extends { active: boolean }>(
+  tabs: readonly T[],
+): T | null {
+  return tabs.find((tab) => tab.active) ?? null;
+}
+
 /** Plain-language status shown next to the title. */
 export function browserStatusLabel(input: {
   pageOpen: boolean;

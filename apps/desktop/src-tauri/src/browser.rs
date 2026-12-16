@@ -1,34 +1,45 @@
-//! T38 — in-app browser foundation: URL policy, native child-webview lifecycle
-//! and the Rust side of the Browser panel.
+//! T38/T45 — in-app browser: URL policy, native child-webview tabs and the Rust
+//! side of the Browser panel.
 //!
-//! The desktop app embeds one Tauri *child webview* (WKWebView on macOS,
-//! WebView2 on Windows, WebKitGTK on Linux) inside the `main` window. It is a
-//! real native browser view, not an iframe and not a CEF bundle. This module
-//! owns everything about it that must not be trusted to the page:
+//! The desktop app embeds Tauri *child webviews* (WKWebView on macOS, WebView2
+//! on Windows, WebKitGTK on Linux) inside the `main` window. It is a real
+//! native browser view, not an iframe and not a CEF bundle. This module owns
+//! everything about the browser that must not be trusted to the page:
 //!
 //! * **URL policy** ([`validate_browser_url`]) — only `https://` anywhere,
 //!   `http://` for loopback / private-LAN / single-label dev hosts, and
 //!   `about:blank`. `file:`, `javascript:`, `data:`, `blob:`, any other scheme,
 //!   embedded credentials and over-long URLs are rejected. The same policy runs
-//!   for URL-bar/tool input *and* in the webview's `on_navigation` handler, so
+//!   for URL-bar/tool input *and* in every webview's `on_navigation` handler, so
 //!   a link click, redirect or script navigation cannot escape it.
-//! * **Hostile surfaces disabled** — new windows/pop-ups are denied, downloads
-//!   are denied, every permission request (camera, microphone, geolocation,
-//!   notifications, clipboard, …) is denied, the webview is incognito (no
-//!   persistent cookies/storage) and devtools are never opened by this module.
-//! * **Cleartext HTTP is local-only by default** — public `http://` sites are
-//!   rejected (use `https://`); loopback/private-LAN `http://` still works for
-//!   local dev servers, which is what the live QA fixture uses.
-//! * **No IPC for page content** — the child webview is labelled `browser`,
-//!   which matches no capability (`capabilities/default.json` scopes to
-//!   `webviews: ["main"]`), so page JavaScript cannot invoke app commands.
+//! * **Hostile surfaces disabled (per webview/tab)** — new windows/pop-ups are
+//!   denied, downloads are denied, every permission request (camera,
+//!   microphone, geolocation, notifications, clipboard, …) is denied, each
+//!   webview is incognito (no persistent cookies/storage) and devtools are
+//!   never opened by this module.
+//! * **T45 multi-tab model** — [`MAX_BROWSER_TABS`] (8) in-memory tabs. Each tab
+//!   owns its own history, loading/title/url state and its own native child
+//!   webview (label `browser-<n>`, never `main`), created lazily on the first
+//!   navigation of that tab. New tabs start blank (no webview, HTML new-tab
+//!   hint); only the active tab is positioned and shown — every other tab's
+//!   webview is hidden and keeps its page state alive. Closing the last tab
+//!   leaves one fresh blank tab (the panel stays open); closing a tab destroys
+//!   its webview and selects its right neighbour (or the previous one when the
+//!   last tab was closed). Tabs are in memory only (no persistence/reorder).
+//! * **No IPC for page content** — child webviews are labelled `browser-<n>`,
+//!   which match no capability (`capabilities/default.json` scopes to
+//!   `webviews: ["main"]`), so page JavaScript cannot invoke app commands; in
+//!   addition every page origin is a non-local http(s)/about:blank URL, so
+//!   Tauri's `!is_local` check rejects app commands too.
 //! * **Bounds/show ownership** — the frontend measures the panel content rect
 //!   and calls [`browser_set_bounds`] with logical pixels + a `visible` flag.
 //!   The native view is hidden whenever an HTML overlay could cover it; this
-//!   module never guesses about DOM state.
-//! * **History** — [`History`] tracks back/forward entries from explicit
-//!   navigations and from `on_navigation` hooks, so the toolbar's back/forward
-//!   buttons and `browser_back`/`browser_forward` tools agree.
+//!   module never guesses about DOM state. Only the active tab's webview is
+//!   shown.
+//! * **History** — [`History`] tracks back/forward entries per tab from
+//!   explicit navigations and from `on_navigation` hooks. Back/forward are
+//!   implemented by re-navigating the recorded URL (the child WKWebView's
+//!   `loadRequest` does not add WebKit history entries).
 //!
 //! Browser page content is untrusted data. Tools built on top of this module
 //! (`browser_tools.rs`) label their output accordingly; this module itself
@@ -46,24 +57,29 @@ use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, Permission
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, Url, Webview, WebviewUrl,
 };
+use uuid::Uuid;
 
-/// Tauri event carrying every [`BrowserState`] change to the main webview.
+/// Tauri event carrying every [`BrowserState`] change (tabs + active page) to
+/// the main webview. Deduplicated: identical consecutive states emit once.
 pub const BROWSER_STATE_EVENT: &str = "browser-state";
 
 /// Tauri event asking the workbench to show the Browser panel. Emitted by
-/// agent tools when they navigate, so a tool-opened page is visible to the
-/// user even if the panel was closed. User-driven URL-bar navigation does not
-/// need it (the panel is already open).
+/// agent tools when they navigate/open/focus a tab, so a tool-driven page is
+/// visible to the user even if the panel was closed.
 pub const BROWSER_SHOW_PANEL_EVENT: &str = "browser-show-panel";
 
-/// Label of the child webview. Deliberately NOT `main`: only the main webview
-/// matches `capabilities/default.json`'s `webviews` scope.
-pub const BROWSER_WEBVIEW_LABEL: &str = "browser";
+/// Prefix of every in-app browser child webview label (`browser-1`, …).
+/// Deliberately NOT `main`: only the main webview matches
+/// `capabilities/default.json`'s `webviews: ["main"]` scope.
+pub const BROWSER_WEBVIEW_LABEL_PREFIX: &str = "browser-";
+
+/// Maximum number of open browser tabs (in memory; M1b).
+pub const MAX_BROWSER_TABS: usize = 8;
 
 /// Hard cap on URL-bar/tool input length (characters).
 pub const MAX_URL_LENGTH: usize = 8192;
 
-/// The child webview is created at most once; these caps keep a hostile
+/// The child webview is created at most once per tab; these caps keep a hostile
 /// frontend measurement from asking the platform for absurd frames.
 const MAX_BOUND_DIMENSION: i32 = 10_000;
 const MAX_BOUND_ORIGIN: i32 = 20_000;
@@ -75,6 +91,21 @@ pub const NO_PAGE_ERROR: &str =
 /// Clean error text when the browser host is not attached to a Tauri window
 /// (unit tests with a detached manager, or a window that failed to build).
 pub const NO_WINDOW_ERROR: &str = "The in-app browser is not available in this window.";
+
+/// Clean error when the tab limit is reached.
+pub const TOO_MANY_TABS_ERROR: &str =
+    "Too many tabs. Close one before opening another (max 8 tabs).";
+
+/// Clean error for a tab id that is not open (closed, stale, or a typo).
+pub const UNKNOWN_TAB_ERROR: &str =
+    "Unknown browser tab. Use browser_tabs_list (or the tab strip) to see the open tabs.";
+
+/// Webview label for the `seq`-th created browser webview (`browser-1`, …).
+/// Sequence numbers are monotonic for the manager's lifetime, so a closed
+/// webview's label is never reused.
+pub fn tab_webview_label(seq: usize) -> String {
+    format!("{BROWSER_WEBVIEW_LABEL_PREFIX}{seq}")
+}
 
 // ---------------------------------------------------------------------------
 // URL policy
@@ -278,34 +309,75 @@ pub fn clamp_bounds(bounds: BrowserBounds) -> BrowserBounds {
     }
 }
 
-/// Everything the Browser panel chrome needs to render; serialized snake_case
-/// to the frontend and emitted on [`BROWSER_STATE_EVENT`].
+/// One open browser tab as exposed to the frontend tab strip and
+/// `browser_tabs_list`. Titles/URLs are page-derived, untrusted data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct BrowserTabInfo {
+    /// Stable id `tab_<uuid>`; accepted by `browser_tabs_focus` /
+    /// `browser_tabs_close` and the optional `tab_id` page-tool argument.
+    pub id: String,
+    /// `document.title` (empty for a blank/new tab or before load finishes).
+    pub title: String,
+    /// Current top-level URL (empty for a blank tab that never navigated).
+    pub url: String,
+    /// True while this tab is loading.
+    pub loading: bool,
+    /// True once this tab has a native child webview (a page was opened).
+    pub page_open: bool,
+    /// True for the single active tab.
+    pub active: bool,
+}
+
+/// Everything the Browser panel chrome + tab strip need to render; serialized
+/// snake_case to the frontend and emitted on [`BROWSER_STATE_EVENT`].
+///
+/// The top-level `page_open/url/title/loading/can_go_back/can_go_forward/error`
+/// fields are the projection of the **active tab** (kept so T38 callers and the
+/// toolbar logic keep working); `tabs` + `active_tab_id` describe the full tab
+/// inventory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct BrowserState {
-    /// True once a native child webview exists (a page has been opened).
+    /// True once the active tab has a native child webview (a page was opened).
     pub page_open: bool,
-    /// Current top-level URL (empty before the first navigation).
+    /// Active tab's current top-level URL (empty before the first navigation).
     pub url: String,
-    /// Current `document.title` (bounded; empty before the first load).
+    /// Active tab's `document.title` (bounded; empty before the first load).
     pub title: String,
     /// True between navigation start and page-load finish (or until stop).
     pub loading: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
-    /// Last blocked navigation / pop-up / download / load error, clearable by
-    /// the next accepted navigation. `None` when healthy.
+    /// Active tab's last blocked navigation / pop-up / download / load error,
+    /// clearable by the next accepted navigation. `None` when healthy.
     pub error: Option<String>,
+    /// All open tabs in creation order (0..=MAX_BROWSER_TABS).
+    pub tabs: Vec<BrowserTabInfo>,
+    /// Active tab id; `None` only when no tab exists (fresh manager).
+    pub active_tab_id: Option<String>,
+}
+
+/// Per-tab state; the top-level [`BrowserState`] projects the active one.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct TabState {
+    page_open: bool,
+    url: String,
+    title: String,
+    loading: bool,
+    can_go_back: bool,
+    can_go_forward: bool,
+    error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
 // History model (pure, unit-tested)
 // ---------------------------------------------------------------------------
 
-/// Back/forward stack for the single active page. Entries are normalized URL
-/// strings; duplicates of the current entry are ignored (reload / same-URL
-/// navigation do not grow the stack). Navigating after going back truncates the
-/// forward entries, as a browser does.
+/// Back/forward stack for one tab. Entries are normalized URL strings;
+/// duplicates of the current entry are ignored (reload / same-URL navigation do
+/// not grow the stack). Navigating after going back truncates the forward
+/// entries, as a browser does.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct History {
     entries: Vec<String>,
@@ -370,47 +442,157 @@ impl History {
 // Manager
 // ---------------------------------------------------------------------------
 
-struct BrowserInner {
+/// One open browser tab: its own native child webview (lazily created), URL
+/// history and page state.
+struct BrowserTab {
+    /// Stable public id `tab_<uuid>`.
+    id: String,
+    /// Child-webview label `browser-<seq>` (unique, monotonic, never reused).
+    label: String,
     webview: Option<Webview>,
-    visible: bool,
-    bounds: BrowserBounds,
-    state: BrowserState,
     history: History,
+    state: TabState,
     /// Bumped on every accepted top-level navigation so a late `document.title`
     /// callback from the previous page cannot overwrite the new page's title.
     nav_generation: u64,
 }
 
-impl BrowserInner {
-    fn new() -> Self {
-        Self {
-            webview: None,
-            visible: false,
-            bounds: clamp_bounds(BrowserBounds::default()),
-            state: BrowserState::default(),
-            history: History::default(),
-            nav_generation: 0,
-        }
+impl BrowserTab {
+    fn set_error(&mut self, message: String) {
+        self.state.error = Some(message);
+        self.state.loading = false;
     }
 
     fn sync_history_flags(&mut self) {
         self.state.can_go_back = self.history.can_go_back();
         self.state.can_go_forward = self.history.can_go_forward();
     }
+}
 
-    fn set_error(&mut self, message: String) {
-        self.state.error = Some(message);
-        self.state.loading = false;
+struct BrowserInner {
+    tabs: Vec<BrowserTab>,
+    /// Index of the active tab in `tabs` (0 when empty).
+    active: usize,
+    /// Desired visibility of the active tab's native webview (frontend-owned).
+    visible: bool,
+    bounds: BrowserBounds,
+    /// Monotonic webview label sequence (`browser-<n>`), never reused.
+    next_tab_seq: usize,
+    /// Last emitted snapshot, so equal consecutive states do not re-emit.
+    last_published: BrowserState,
+}
+
+impl BrowserInner {
+    fn new() -> Self {
+        Self {
+            tabs: Vec::new(),
+            active: 0,
+            visible: false,
+            bounds: clamp_bounds(BrowserBounds::default()),
+            next_tab_seq: 0,
+            last_published: BrowserState::default(),
+        }
+    }
+
+    /// Append a blank tab (no webview) and return its id. Does not change the
+    /// active tab.
+    fn new_tab(&mut self) -> String {
+        self.next_tab_seq = self.next_tab_seq.wrapping_add(1);
+        let id = format!("tab_{}", Uuid::new_v4());
+        self.tabs.push(BrowserTab {
+            id: id.clone(),
+            label: tab_webview_label(self.next_tab_seq),
+            webview: None,
+            history: History::default(),
+            state: TabState::default(),
+            nav_generation: 0,
+        });
+        id
+    }
+
+    fn tab_index(&self, id: &str) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.id == id)
+    }
+
+    fn active_tab(&self) -> Option<&BrowserTab> {
+        self.tabs.get(self.active)
+    }
+
+    /// Snapshot for frontend/tool consumption: active tab projection + tab list.
+    fn snapshot(&self) -> BrowserState {
+        let active = self.tabs.get(self.active);
+        BrowserState {
+            page_open: active.map(|tab| tab.state.page_open).unwrap_or(false),
+            url: active.map(|tab| tab.state.url.clone()).unwrap_or_default(),
+            title: active
+                .map(|tab| tab.state.title.clone())
+                .unwrap_or_default(),
+            loading: active.map(|tab| tab.state.loading).unwrap_or(false),
+            can_go_back: active.map(|tab| tab.state.can_go_back).unwrap_or(false),
+            can_go_forward: active.map(|tab| tab.state.can_go_forward).unwrap_or(false),
+            error: active.and_then(|tab| tab.state.error.clone()),
+            tabs: self
+                .tabs
+                .iter()
+                .enumerate()
+                .map(|(index, tab)| BrowserTabInfo {
+                    id: tab.id.clone(),
+                    title: tab.state.title.clone(),
+                    url: tab.state.url.clone(),
+                    loading: tab.state.loading,
+                    page_open: tab.state.page_open,
+                    active: index == self.active,
+                })
+                .collect(),
+            active_tab_id: active.map(|tab| tab.id.clone()),
+        }
     }
 }
 
-/// Owns the single in-app browser child webview and its state.
+/// Resolve `tab_id` (or the active tab when omitted) to a tab index whose
+/// native webview exists. Error text is command-facing and clean:
+/// * no tabs / active tab has no page → [`NO_PAGE_ERROR`]
+/// * explicit unknown id → [`UNKNOWN_TAB_ERROR`]
+/// * explicit tab that exists but has no page → clear per-tab message
+fn resolve_page_index(inner: &BrowserInner, tab_id: Option<&str>) -> Result<usize, String> {
+    match tab_id {
+        Some(id) => {
+            let Some(index) = inner.tab_index(id) else {
+                return Err(UNKNOWN_TAB_ERROR.to_owned());
+            };
+            if inner.tabs[index].webview.is_none() {
+                return Err(format!(
+                    "No page is loaded in tab {id}. Call browser_navigate with that tab_id first."
+                ));
+            }
+            Ok(index)
+        }
+        None => {
+            if inner.tabs.is_empty() {
+                return Err(NO_PAGE_ERROR.to_owned());
+            }
+            if inner
+                .tabs
+                .get(inner.active)
+                .map(|tab| tab.webview.is_some())
+                == Some(true)
+            {
+                Ok(inner.active)
+            } else {
+                Err(NO_PAGE_ERROR.to_owned())
+            }
+        }
+    }
+}
+
+/// Owns every in-app browser tab, its child webview and its state.
 ///
 /// Stored as `Arc<BrowserManager>` in Tauri state. `app` is `None` only for the
 /// detached manager used by command-level unit tests: every entry point that
 /// would need a real window then returns [`NO_WINDOW_ERROR`] cleanly instead of
 /// panicking, which is also what happens on a platform where the main window is
-/// unavailable.
+/// unavailable. Blank-tab creation, focus, close, the 8-tab limit and state
+/// projection work with no window (so those are unit-tested directly).
 pub struct BrowserManager {
     app: Option<AppHandle>,
     inner: Arc<Mutex<BrowserInner>>,
@@ -425,7 +607,8 @@ impl fmt::Debug for BrowserManager {
         formatter
             .debug_struct("BrowserManager")
             .field("attached", &self.app.is_some())
-            .field("page_open", &inner.state.page_open)
+            .field("tabs", &inner.tabs.len())
+            .field("active", &inner.active)
             .field("visible", &inner.visible)
             .field("bounds", &inner.bounds)
             .finish()
@@ -438,13 +621,11 @@ fn lock_inner(shared: &Arc<Mutex<BrowserInner>>) -> MutexGuard<'_, BrowserInner>
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn publish(app: &AppHandle, state: &BrowserState) {
+fn emit_state(app: &AppHandle, state: &BrowserState) {
     // Emit ONLY to the app webview. `AppHandle::emit` broadcasts to every
-    // webview, including the child browser page; emitting from inside the
-    // child's own navigation-policy callback re-enters WebKit and cancels the
-    // navigation (found in live QA: link clicks updated the URL bar but never
-    // loaded the target). The page must not receive app events anyway — it has
-    // no capability to listen for them.
+    // webview, including the child browser pages; the page must not receive app
+    // events (and emitting into a child from its own navigation-policy callback
+    // is re-entrant WebKit). The page has no capability to listen anyway.
     let _ = app.emit_to(
         tauri::EventTarget::webview("main"),
         BROWSER_STATE_EVENT,
@@ -452,9 +633,23 @@ fn publish(app: &AppHandle, state: &BrowserState) {
     );
 }
 
+/// Snapshot the manager state and mark it published; returns `None` when it is
+/// identical to the last published state (prevents duplicate event storms).
+fn take_publish_snapshot(shared: &Arc<Mutex<BrowserInner>>) -> Option<BrowserState> {
+    let mut inner = lock_inner(shared);
+    let state = inner.snapshot();
+    if state == inner.last_published {
+        None
+    } else {
+        inner.last_published = state.clone();
+        Some(state)
+    }
+}
+
 fn publish_shared(app: &AppHandle, shared: &Arc<Mutex<BrowserInner>>) {
-    let state = lock_inner(shared).state.clone();
-    publish(app, &state);
+    if let Some(state) = take_publish_snapshot(shared) {
+        emit_state(app, &state);
+    }
 }
 
 /// Parse a value returned by `eval_with_callback`. Platforms differ on whether
@@ -476,52 +671,67 @@ fn debug_log(message: &str) {
     }
 }
 
-/// `on_navigation` policy + history/state bookkeeping. Returns whether the
-/// navigation may proceed.
-fn handle_navigation(shared: &Arc<Mutex<BrowserInner>>, app: &AppHandle, url: &Url) -> bool {
-    debug_log(&format!("on_navigation {}", short_url(url.as_str(), 140)));
+/// `on_navigation` policy + per-tab history/state bookkeeping. Returns whether
+/// the navigation may proceed.
+fn handle_navigation(
+    shared: &Arc<Mutex<BrowserInner>>,
+    app: &AppHandle,
+    tab_id: &str,
+    url: &Url,
+) -> bool {
+    debug_log(&format!(
+        "on_navigation [{tab_id}] {}",
+        short_url(url.as_str(), 140)
+    ));
     if !is_allowed_browser_url(url) {
         let mut inner = lock_inner(shared);
         let reason = match validate_parsed_url(url) {
             Err(error) => error.to_string(),
             Ok(()) => "Blocked by the browser URL policy.".to_owned(),
         };
-        inner.set_error(format!(
-            "Blocked navigation to {}: {reason}",
-            short_url(url.as_str(), 160)
-        ));
-        let state = inner.state.clone();
+        if let Some(index) = inner.tab_index(tab_id) {
+            let message = format!(
+                "Blocked navigation to {}: {reason}",
+                short_url(url.as_str(), 160)
+            );
+            inner.tabs[index].set_error(message);
+        }
         drop(inner);
-        publish(app, &state);
+        publish_shared(app, shared);
         return false;
     }
     let url_string = url.as_str().to_owned();
-    let mut inner = lock_inner(shared);
-    inner.state.error = None;
-    if inner.history.current() != Some(url_string.as_str()) {
-        inner.history.record(&url_string);
+    {
+        let mut inner = lock_inner(shared);
+        let Some(index) = inner.tab_index(tab_id) else {
+            return false;
+        };
+        let tab = &mut inner.tabs[index];
+        tab.state.error = None;
+        if tab.history.current() != Some(url_string.as_str()) {
+            tab.history.record(&url_string);
+        }
+        tab.state.url = url_string;
+        tab.sync_history_flags();
+        tab.nav_generation = tab.nav_generation.wrapping_add(1);
     }
-    inner.state.url = url_string;
-    inner.sync_history_flags();
-    inner.nav_generation = inner.nav_generation.wrapping_add(1);
-    let state = inner.state.clone();
-    drop(inner);
-    // Defer out of the WebKit navigation-policy callback: a synchronous event
-    // emit evaluates JS in the main webview and can disturb the pending
-    // navigation decision. The state snapshot is already updated, so the
-    // event arrives a moment later with the same values.
+    // Defer out of the WebKit navigation-policy callback: the state snapshot is
+    // already updated, so the event can arrive a moment later with the same
+    // values (and a newer state always wins because we snapshot at emit time).
     let app = app.clone();
+    let shared = Arc::clone(shared);
     tauri::async_runtime::spawn(async move {
-        publish(&app, &state);
+        publish_shared(&app, &shared);
     });
     true
 }
 
-/// `on_page_load` hook: tracks loading state and refreshes the title/final URL
-/// from the document after load finishes.
+/// `on_page_load` hook for one tab: tracks loading state and refreshes the
+/// title/final URL from the document after load finishes.
 fn handle_page_load(
     shared: &Arc<Mutex<BrowserInner>>,
     app: &AppHandle,
+    tab_id: &str,
     webview: &Webview,
     event: PageLoadEvent,
     url: &Url,
@@ -529,32 +739,41 @@ fn handle_page_load(
     match event {
         PageLoadEvent::Started => {
             debug_log(&format!(
-                "page load started {}",
+                "page load started [{tab_id}] {}",
                 short_url(url.as_str(), 140)
             ));
             let url_string = url.as_str().to_owned();
-            let mut inner = lock_inner(shared);
-            inner.state.loading = true;
-            inner.state.url = url_string;
-            let state = inner.state.clone();
-            drop(inner);
-            publish(app, &state);
+            {
+                let mut inner = lock_inner(shared);
+                if let Some(index) = inner.tab_index(tab_id) {
+                    let tab = &mut inner.tabs[index];
+                    tab.state.loading = true;
+                    tab.state.url = url_string;
+                }
+            }
+            publish_shared(app, shared);
         }
         PageLoadEvent::Finished => {
             debug_log(&format!(
-                "page load finished {}",
+                "page load finished [{tab_id}] {}",
                 short_url(url.as_str(), 140)
             ));
             let generation = {
                 let mut inner = lock_inner(shared);
-                inner.state.loading = false;
-                inner.nav_generation
+                match inner.tab_index(tab_id) {
+                    Some(index) => {
+                        inner.tabs[index].state.loading = false;
+                        inner.tabs[index].nav_generation
+                    }
+                    None => return,
+                }
             };
             // `document.title` and the final (post-redirect) URL are only
             // accurate once the document finished loading; ask the page and
             // apply the answer only if no newer navigation started meanwhile.
             let shared_callback = Arc::clone(shared);
             let app_callback = app.clone();
+            let tab_id_callback = tab_id.to_owned();
             let _ = webview.eval_with_callback(
                 "({ url: String(location.href), title: String(document.title || '') })",
                 move |raw| {
@@ -574,18 +793,21 @@ fn handle_page_load(
                         .chars()
                         .take(300)
                         .collect();
-                    let mut inner = lock_inner(&shared_callback);
-                    if inner.nav_generation != generation {
-                        return;
+                    {
+                        let mut inner = lock_inner(&shared_callback);
+                        let Some(index) = inner.tab_index(&tab_id_callback) else {
+                            return;
+                        };
+                        if inner.tabs[index].nav_generation != generation {
+                            return;
+                        }
+                        if !page_url.is_empty() {
+                            inner.tabs[index].state.url = page_url;
+                        }
+                        inner.tabs[index].state.title = title;
+                        inner.tabs[index].state.loading = false;
                     }
-                    if !page_url.is_empty() {
-                        inner.state.url = page_url;
-                    }
-                    inner.state.title = title;
-                    inner.state.loading = false;
-                    let state = inner.state.clone();
-                    drop(inner);
-                    publish(&app_callback, &state);
+                    publish_shared(&app_callback, &shared_callback);
                 },
             );
             publish_shared(app, shared);
@@ -594,8 +816,8 @@ fn handle_page_load(
 }
 
 impl BrowserManager {
-    /// Build the manager for the real application window. No webview is
-    /// created until the first [`BrowserManager::navigate`] call.
+    /// Build the manager for the real application window. No tab or webview is
+    /// created until the frontend/tool opens one.
     pub fn new(app: AppHandle) -> Self {
         Self {
             app: Some(app),
@@ -604,8 +826,9 @@ impl BrowserManager {
         }
     }
 
-    /// Detached manager used by command-level tests: state/bounds/policy work,
-    /// real webview operations return [`NO_WINDOW_ERROR`] cleanly.
+    /// Detached manager used by command-level tests: tab bookkeeping, focus,
+    /// close, the tab limit and state projection work; real webview operations
+    /// return [`NO_WINDOW_ERROR`] cleanly.
     #[cfg(test)]
     pub(crate) fn detached() -> Self {
         Self {
@@ -615,114 +838,392 @@ impl BrowserManager {
         }
     }
 
-    /// Snapshot of the current browser state.
+    /// Snapshot of the current browser state (active tab projection + tabs).
     pub fn state(&self) -> BrowserState {
-        lock_inner(&self.inner).state.clone()
+        lock_inner(&self.inner).snapshot()
     }
 
-    /// Set (or hide) the native webview frame. The frontend calls this on every
-    /// measured rectangle change and with `visible: false` whenever an HTML
-    /// overlay could cover the panel, the panel is closed, or the view leaves
-    /// the workbench.
+    /// Snapshot whose top-level page fields describe `tab_id` (or the active
+    /// tab when omitted). `tabs`/`active_tab_id` still describe the real
+    /// active tab. Used by tools that target an explicit tab.
+    pub fn state_of(&self, tab_id: Option<&str>) -> BrowserState {
+        let inner = lock_inner(&self.inner);
+        let mut state = inner.snapshot();
+        if let Some(target) = tab_id {
+            if let Some(index) = inner.tab_index(target) {
+                let tab = &inner.tabs[index];
+                state.page_open = tab.state.page_open;
+                state.url = tab.state.url.clone();
+                state.title = tab.state.title.clone();
+                state.loading = tab.state.loading;
+                state.can_go_back = tab.state.can_go_back;
+                state.can_go_forward = tab.state.can_go_forward;
+                state.error = tab.state.error.clone();
+            }
+        }
+        state
+    }
+
+    /// All open tabs in creation order (active flag included).
+    pub fn list_tabs(&self) -> Vec<BrowserTabInfo> {
+        lock_inner(&self.inner).snapshot().tabs
+    }
+
+    /// Id of `tab_id` when it exists, else the active tab id (`None` when no
+    /// tabs are open).
+    pub fn tab_id_for(&self, tab_id: Option<&str>) -> Option<String> {
+        let inner = lock_inner(&self.inner);
+        match tab_id {
+            Some(id) => inner.tab_index(id).map(|_| id.to_owned()),
+            None => inner.active_tab().map(|tab| tab.id.clone()),
+        }
+    }
+
+    /// True when `tab_id` is open and has a native page; used by tools before
+    /// asking permission? No — tools validate/precondition after the gate, this
+    /// just reports the state.
+    pub fn ensure_page(&self, tab_id: Option<&str>) -> Result<(), BrowserToolError> {
+        let inner = lock_inner(&self.inner);
+        resolve_page_index(&inner, tab_id)
+            .map(|_| ())
+            .map_err(|error| {
+                if error == NO_PAGE_ERROR {
+                    BrowserToolError::NoPage
+                } else {
+                    BrowserToolError::InvalidInput(error)
+                }
+            })
+    }
+
+    fn publish(&self) {
+        let Some(app) = &self.app else {
+            return;
+        };
+        if let Some(state) = take_publish_snapshot(&self.inner) {
+            emit_state(app, &state);
+        }
+    }
+
+    fn emit_show_panel(&self) {
+        if let Some(app) = &self.app {
+            let _ = app.emit_to(
+                tauri::EventTarget::webview("main"),
+                BROWSER_SHOW_PANEL_EVENT,
+                (),
+            );
+        }
+    }
+
+    /// Position/show the active tab's webview and hide every other tab's
+    /// webview. Only the active tab's errors are recorded; hide errors on
+    /// inactive tabs are ignored (they may already be tearing down).
+    fn sync_webviews(&self) {
+        let (visible, bounds, active, webviews) = {
+            let inner = lock_inner(&self.inner);
+            (
+                inner.visible,
+                inner.bounds,
+                inner.active,
+                inner
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.webview.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut active_error: Option<String> = None;
+        for (index, webview) in webviews.into_iter().enumerate() {
+            let Some(webview) = webview else {
+                continue;
+            };
+            if index == active && visible {
+                let result = (|| -> tauri::Result<()> {
+                    webview.set_position(LogicalPosition::new(bounds.x as f64, bounds.y as f64))?;
+                    webview.set_size(LogicalSize::new(bounds.w as f64, bounds.h as f64))?;
+                    webview.show()?;
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    active_error = Some(format!("Could not position the browser view: {error}"));
+                }
+            } else {
+                let _ = webview.hide();
+            }
+        }
+        if let Some(message) = active_error {
+            let mut inner = lock_inner(&self.inner);
+            if let Some(tab) = inner.tabs.get_mut(active) {
+                tab.set_error(message);
+            }
+        }
+    }
+
+    /// Set (or hide) the active tab's native webview frame. The frontend calls
+    /// this on every measured rectangle change and with `visible: false`
+    /// whenever an HTML overlay could cover the panel, the panel is closed, or
+    /// the view leaves the workbench. Inactive tabs stay hidden either way.
     pub fn apply_frame(
         &self,
         visible: bool,
         bounds: BrowserBounds,
     ) -> Result<BrowserState, String> {
         let bounds = clamp_bounds(bounds);
-        let webview = {
+        {
             let mut inner = lock_inner(&self.inner);
             let changed = inner.visible != visible || inner.bounds != bounds;
             inner.visible = visible;
             inner.bounds = bounds;
             if changed {
                 debug_log(&format!(
-                    "apply_frame visible={visible} bounds=({},{},{}x{}) page={}",
+                    "apply_frame visible={visible} bounds=({},{},{}x{}) tabs={}",
                     bounds.x,
                     bounds.y,
                     bounds.w,
                     bounds.h,
-                    inner.webview.is_some()
+                    inner.tabs.len()
                 ));
             }
-            inner.webview.clone()
+        }
+        self.sync_webviews();
+        self.publish();
+        Ok(self.state())
+    }
+
+    /// Open a new tab (blank when `url` is omitted) and make it active.
+    ///
+    /// * A blank tab has no native webview yet; the first navigation creates it.
+    /// * `url` is validated before any tab is created; a failed navigation
+    ///   rolls the fresh tab back so a failed open changes nothing.
+    /// * At [`MAX_BROWSER_TABS`] returns [`TOO_MANY_TABS_ERROR`].
+    pub fn open_tab(&self, url: Option<&str>) -> Result<BrowserState, String> {
+        let parsed = match url.map(str::trim).filter(|raw| !raw.is_empty()) {
+            Some(raw) => Some(validate_browser_url(raw).map_err(|error| error.to_string())?),
+            None => None,
         };
-        if let Some(webview) = webview {
-            let result = (|| -> tauri::Result<()> {
-                webview.set_position(LogicalPosition::new(bounds.x as f64, bounds.y as f64))?;
-                webview.set_size(LogicalSize::new(bounds.w as f64, bounds.h as f64))?;
-                if visible {
-                    webview.show()?;
-                } else {
-                    webview.hide()?;
-                }
-                Ok(())
-            })();
+        let (tab_id, previous_active) = {
+            let mut inner = lock_inner(&self.inner);
+            if inner.tabs.len() >= MAX_BROWSER_TABS {
+                return Err(TOO_MANY_TABS_ERROR.to_owned());
+            }
+            let previous_active = inner.active;
+            let id = inner.new_tab();
+            inner.active = inner.tabs.len() - 1;
+            (id, previous_active)
+        };
+        if let Some(url) = parsed {
+            let url_string = url.as_str().to_owned();
+            let index = {
+                let inner = lock_inner(&self.inner);
+                inner.tab_index(&tab_id)
+            };
+            let result = match index {
+                Some(index) => self.navigate_index(index, url, url_string),
+                None => Err("The browser tab was closed.".to_owned()),
+            };
             if let Err(error) = result {
-                let mut inner = lock_inner(&self.inner);
-                inner.set_error(format!("Could not position the browser view: {error}"));
-                let state = inner.state.clone();
-                drop(inner);
-                self.publish(&state);
-                return Ok(state);
+                // Roll the fresh tab back so a failed open changes nothing.
+                let removed = {
+                    let mut inner = lock_inner(&self.inner);
+                    let removed = inner
+                        .tab_index(&tab_id)
+                        .map(|index| inner.tabs.remove(index));
+                    if inner.tabs.is_empty() {
+                        inner.active = 0;
+                    } else {
+                        inner.active = previous_active.min(inner.tabs.len() - 1);
+                    }
+                    removed.and_then(|mut tab| tab.webview.take())
+                };
+                if let Some(webview) = removed {
+                    let _ = webview.close();
+                }
+                self.sync_webviews();
+                self.publish();
+                return Err(error);
             }
         }
-        let state = self.state();
-        self.publish(&state);
-        Ok(state)
+        self.sync_webviews();
+        self.publish();
+        Ok(self.state())
     }
 
-    fn publish(&self, state: &BrowserState) {
-        if let Some(app) = &self.app {
-            publish(app, state);
+    /// Make `tab_id` the active tab: hide the previous tab's webview, show the
+    /// new active tab's page if it has one, and return the new state.
+    pub fn focus_tab(&self, tab_id: &str) -> Result<BrowserState, String> {
+        {
+            let mut inner = lock_inner(&self.inner);
+            let Some(index) = inner.tab_index(tab_id) else {
+                return Err(UNKNOWN_TAB_ERROR.to_owned());
+            };
+            inner.active = index;
+        }
+        self.sync_webviews();
+        self.publish();
+        Ok(self.state())
+    }
+
+    /// Close `tab_id`, destroying its webview. The active tab becomes its right
+    /// neighbour, or the previous tab when the last tab was closed. Closing the
+    /// last remaining tab leaves one fresh blank tab (the panel stays open).
+    pub fn close_tab(&self, tab_id: &str) -> Result<BrowserState, String> {
+        let removed = {
+            let mut inner = lock_inner(&self.inner);
+            let Some(index) = inner.tab_index(tab_id) else {
+                return Err(UNKNOWN_TAB_ERROR.to_owned());
+            };
+            let was_active = index == inner.active;
+            let removed = inner.tabs.remove(index);
+            if inner.tabs.is_empty() {
+                // Closing the last tab leaves a fresh blank tab.
+                let _ = inner.new_tab();
+                inner.active = 0;
+            } else if was_active {
+                inner.active = index.min(inner.tabs.len() - 1);
+            } else if index < inner.active {
+                inner.active -= 1;
+            }
+            removed.webview
+        };
+        if let Some(webview) = removed {
+            let _ = webview.close();
+        }
+        self.sync_webviews();
+        self.publish();
+        Ok(self.state())
+    }
+
+    /// Destroy every tab/webview and reset the manager (leaving the workbench,
+    /// workspace switch, or `browser_close_all`). Idempotent.
+    pub fn close_all(&self) {
+        let webviews = {
+            let mut inner = lock_inner(&self.inner);
+            let webviews: Vec<Webview> = inner
+                .tabs
+                .drain(..)
+                .filter_map(|mut tab| tab.webview.take())
+                .collect();
+            inner.active = 0;
+            webviews
+        };
+        for webview in webviews {
+            let _ = webview.close();
+        }
+        self.publish();
+    }
+
+    /// Navigate `tab_id` (or the active tab; creates a blank tab first when no
+    /// tabs exist) after validating the URL. Validation happens before any side
+    /// effect. On a tab without a webview this creates the child webview.
+    pub fn navigate_in(&self, tab_id: Option<&str>, raw: &str) -> Result<BrowserState, String> {
+        let url = validate_browser_url(raw).map_err(|error| error.to_string())?;
+        let url_string = url.as_str().to_owned();
+        let (index, created) = {
+            let mut inner = lock_inner(&self.inner);
+            match tab_id {
+                Some(id) => match inner.tab_index(id) {
+                    Some(index) => (index, false),
+                    None => return Err(UNKNOWN_TAB_ERROR.to_owned()),
+                },
+                None => {
+                    if inner.tabs.is_empty() {
+                        let _ = inner.new_tab();
+                        inner.active = 0;
+                        (0, true)
+                    } else {
+                        (inner.active, false)
+                    }
+                }
+            }
+        };
+        match self.navigate_index(index, url, url_string) {
+            Ok(state) => Ok(state),
+            Err(error) => {
+                if created {
+                    let removed = {
+                        let mut inner = lock_inner(&self.inner);
+                        let removed = inner.tabs.pop();
+                        inner.active = 0;
+                        removed.and_then(|mut tab| tab.webview.take())
+                    };
+                    if let Some(webview) = removed {
+                        let _ = webview.close();
+                    }
+                    self.sync_webviews();
+                    self.publish();
+                }
+                Err(error)
+            }
         }
     }
 
-    /// Create the child webview at `url` (first navigation), or navigate the
-    /// existing page. Validation happens before any side effect.
+    /// Navigate the active tab (creating a blank tab first when none exist).
     pub fn navigate(&self, raw: &str) -> Result<BrowserState, String> {
-        let url = validate_browser_url(raw).map_err(|error| error.to_string())?;
-        let url_string = url.as_str().to_owned();
+        self.navigate_in(None, raw)
+    }
 
-        // Existing page: record history, update state synchronously, then ask
-        // the platform webview to load the URL.
+    fn navigate_index(
+        &self,
+        index: usize,
+        url: Url,
+        url_string: String,
+    ) -> Result<BrowserState, String> {
+        let tab_id = {
+            let inner = lock_inner(&self.inner);
+            inner.tabs.get(index).map(|tab| tab.id.clone())
+        }
+        .ok_or_else(|| UNKNOWN_TAB_ERROR.to_owned())?;
+
+        // Existing page: record history, update this tab's state synchronously,
+        // then ask the platform webview to load the URL.
         let existing = {
             let mut inner = lock_inner(&self.inner);
-            if let Some(webview) = inner.webview.clone() {
-                inner.history.record(&url_string);
-                inner.state.url = url_string.clone();
-                inner.state.title.clear();
-                inner.state.loading = true;
-                inner.state.error = None;
-                inner.sync_history_flags();
-                inner.nav_generation = inner.nav_generation.wrapping_add(1);
-                Some(webview)
-            } else {
-                None
+            match inner.tabs.get_mut(index) {
+                Some(tab) if tab.id == tab_id => {
+                    if let Some(webview) = tab.webview.clone() {
+                        tab.history.record(&url_string);
+                        tab.state.url = url_string.clone();
+                        tab.state.title.clear();
+                        tab.state.loading = true;
+                        tab.state.error = None;
+                        tab.sync_history_flags();
+                        tab.nav_generation = tab.nav_generation.wrapping_add(1);
+                        Some(webview)
+                    } else {
+                        None
+                    }
+                }
+                _ => return Err(UNKNOWN_TAB_ERROR.to_owned()),
             }
         };
         if let Some(webview) = existing {
             debug_log(&format!(
-                "navigate existing {}",
+                "navigate existing [{tab_id}] {}",
                 short_url(url.as_str(), 140)
             ));
             if let Err(error) = webview.navigate(url) {
-                let mut inner = lock_inner(&self.inner);
-                inner.set_error(format!("Could not navigate to the page: {error}"));
-                let state = inner.state.clone();
-                drop(inner);
-                self.publish(&state);
+                {
+                    let mut inner = lock_inner(&self.inner);
+                    if let Some(index) = inner.tab_index(&tab_id) {
+                        inner.tabs[index]
+                            .set_error(format!("Could not navigate to the page: {error}"));
+                    }
+                }
+                self.publish();
                 return Err(format!("Could not navigate to the page: {error}"));
             }
-            let state = self.state();
-            self.publish(&state);
-            return Ok(state);
+            self.publish();
+            return Ok(self.state());
         }
 
-        self.create_and_navigate(url, url_string)
+        self.create_webview_for_tab(&tab_id, url, url_string)
     }
 
-    fn create_and_navigate(&self, url: Url, url_string: String) -> Result<BrowserState, String> {
+    fn create_webview_for_tab(
+        &self,
+        tab_id: &str,
+        url: Url,
+        url_string: String,
+    ) -> Result<BrowserState, String> {
         let Some(app) = self.app.clone() else {
             return Err(NO_WINDOW_ERROR.to_owned());
         };
@@ -734,75 +1235,88 @@ impl BrowserManager {
             .creation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        {
-            let inner = lock_inner(&self.inner);
-            if inner.webview.is_some() {
-                // Another command created it while we waited for the guard.
-                drop(inner);
-                return self.navigate(url.as_str());
-            }
-        }
 
-        let bounds = {
+        let (label, bounds, already_exists) = {
             let mut inner = lock_inner(&self.inner);
-            inner.history.reset(&url_string);
-            inner.state = BrowserState {
-                page_open: false,
-                url: url_string.clone(),
-                title: String::new(),
-                loading: true,
-                can_go_back: false,
-                can_go_forward: false,
-                error: None,
+            let Some(index) = inner.tab_index(tab_id) else {
+                return Err("The browser tab was closed.".to_owned());
             };
-            inner.nav_generation = inner.nav_generation.wrapping_add(1);
-            inner.bounds
+            if inner.tabs[index].webview.is_some() {
+                (String::new(), inner.bounds, true)
+            } else {
+                let tab = &mut inner.tabs[index];
+                tab.history.reset(&url_string);
+                tab.state = TabState {
+                    page_open: false,
+                    url: url_string.clone(),
+                    title: String::new(),
+                    loading: true,
+                    can_go_back: false,
+                    can_go_forward: false,
+                    error: None,
+                };
+                tab.nav_generation = tab.nav_generation.wrapping_add(1);
+                (tab.label.clone(), inner.bounds, false)
+            }
         };
+        if already_exists {
+            // Another command created the webview while we waited for the guard.
+            drop(_creation);
+            return self.navigate_in(Some(tab_id), url.as_str());
+        }
 
         let app_nav = app.clone();
         let shared_nav = Arc::clone(&self.inner);
+        let tab_nav = tab_id.to_owned();
         let app_popup = app.clone();
         let shared_popup = Arc::clone(&self.inner);
+        let tab_popup = tab_id.to_owned();
         let app_download = app.clone();
         let shared_download = Arc::clone(&self.inner);
+        let tab_download = tab_id.to_owned();
         let app_load = app.clone();
         let shared_load = Arc::clone(&self.inner);
+        let tab_load = tab_id.to_owned();
 
         let builder = tauri::webview::WebviewBuilder::new(
-            BROWSER_WEBVIEW_LABEL,
+            &label,
             WebviewUrl::External(url.clone()),
         )
-        // Policy is enforced for every top-level navigation (link click,
-        // redirect, script navigation, form submit, our own navigate()).
-        .on_navigation(move |target| handle_navigation(&shared_nav, &app_nav, target))
+        // Policy is enforced for every top-level navigation of this tab
+        // (link click, redirect, script navigation, form submit, navigate()).
+        .on_navigation(move |target| handle_navigation(&shared_nav, &app_nav, &tab_nav, target))
         .on_new_window(move |target, _features| {
             debug_log(&format!(
-                "on_new_window blocked {}",
+                "on_new_window blocked [{tab_popup}] {}",
                 short_url(target.as_str(), 140)
             ));
-            let mut inner = lock_inner(&shared_popup);
-            inner.set_error(format!(
-                "Pop-up blocked: {}",
-                short_url(target.as_str(), 160)
-            ));
-            let state = inner.state.clone();
-            drop(inner);
-            publish(&app_popup, &state);
+            {
+                let mut inner = lock_inner(&shared_popup);
+                if let Some(index) = inner.tab_index(&tab_popup) {
+                    inner.tabs[index].set_error(format!(
+                        "Pop-up blocked: {}",
+                        short_url(target.as_str(), 160)
+                    ));
+                }
+            }
+            publish_shared(&app_popup, &shared_popup);
             NewWindowResponse::Deny
         })
         .on_download(move |_webview, event| {
-            debug_log("on_download");
+            debug_log(&format!("on_download [{tab_download}]"));
             if let DownloadEvent::Requested { url, .. } = event {
-                let mut inner = lock_inner(&shared_download);
-                inner.set_error(format!(
-                    "Downloads are blocked: {}",
-                    short_url(url.as_str(), 160)
-                ));
-                let state = inner.state.clone();
-                drop(inner);
-                publish(&app_download, &state);
+                {
+                    let mut inner = lock_inner(&shared_download);
+                    if let Some(index) = inner.tab_index(&tab_download) {
+                        inner.tabs[index].set_error(format!(
+                            "Downloads are blocked: {}",
+                            short_url(url.as_str(), 160)
+                        ));
+                    }
+                }
+                publish_shared(&app_download, &shared_download);
             }
-            // Never allow a download in the in-app browser (M1a).
+            // Never allow a download in the in-app browser.
             false
         })
         .on_permission_request(|_webview, _kind| {
@@ -814,20 +1328,21 @@ impl BrowserManager {
             handle_page_load(
                 &shared_load,
                 &app_load,
+                &tab_load,
                 &webview,
                 payload.event(),
                 payload.url(),
             );
         })
-        // No persistent cookies/localStorage across launches: the embedded
-        // browser is a disposable, unauthenticated-by-default view.
+        // No persistent cookies/localStorage across launches: each tab is a
+        // disposable, unauthenticated-by-default incognito view.
         .incognito(true)
         .initialization_script(
             "(() => { try { window.__truongcodeEmbeddedBrowser = true; } catch (_) {} })();",
         );
 
         debug_log(&format!(
-            "creating child webview at ({}, {}) {}x{} for {}",
+            "creating child webview [{tab_id}] label={label} at ({}, {}) {}x{} for {}",
             bounds.x,
             bounds.y,
             bounds.w,
@@ -842,56 +1357,71 @@ impl BrowserManager {
         let webview = match created {
             Ok(webview) => webview,
             Err(error) => {
-                let mut inner = lock_inner(&self.inner);
-                inner.history.clear();
-                inner.state = BrowserState {
-                    page_open: false,
-                    error: Some(format!("Could not open the in-app browser view: {error}")),
-                    ..BrowserState::default()
-                };
-                let state = inner.state.clone();
-                drop(inner);
-                self.publish(&state);
+                {
+                    let mut inner = lock_inner(&self.inner);
+                    if let Some(index) = inner.tab_index(tab_id) {
+                        let tab = &mut inner.tabs[index];
+                        tab.history.clear();
+                        tab.state = TabState {
+                            page_open: false,
+                            error: Some(format!("Could not open the in-app browser view: {error}")),
+                            ..TabState::default()
+                        };
+                    }
+                }
+                self.publish();
                 return Err(format!("Could not open the in-app browser view: {error}"));
             }
         };
 
-        let visible = {
+        let show_active = {
             let mut inner = lock_inner(&self.inner);
-            inner.webview = Some(webview.clone());
-            inner.state.page_open = true;
-            inner.visible
+            let Some(index) = inner.tab_index(tab_id) else {
+                drop(inner);
+                let _ = webview.close();
+                return Err("The browser tab was closed while it was opening.".to_owned());
+            };
+            inner.tabs[index].webview = Some(webview.clone());
+            inner.tabs[index].state.page_open = true;
+            inner.visible && inner.active == index
         };
-        if !visible {
-            // The panel is closed or obscured: never flash the page on screen.
+        if !show_active {
+            // Inactive tab or panel closed/obscured: never flash the page on
+            // screen. The webview stays alive (page state preserved) and is
+            // shown when this tab becomes active and visible.
             let _ = webview.hide();
         }
-        let state = self.state();
-        self.publish(&state);
-        Ok(state)
+        self.publish();
+        Ok(self.state())
     }
 
-    /// Navigate one entry back. Updates the history model and state before
-    /// asking the page to move, and rolls back if the platform call fails.
+    /// Navigate one entry back in the active tab.
     pub fn back(&self) -> Result<BrowserState, String> {
-        self.move_history(true)
+        self.move_history(None, true)
     }
 
-    /// Navigate one entry forward.
+    /// Navigate one entry forward in the active tab.
     pub fn forward(&self) -> Result<BrowserState, String> {
-        self.move_history(false)
+        self.move_history(None, false)
     }
 
-    fn move_history(&self, going_back: bool) -> Result<BrowserState, String> {
-        let (webview, target) = {
+    pub fn back_in(&self, tab_id: Option<&str>) -> Result<BrowserState, String> {
+        self.move_history(tab_id, true)
+    }
+
+    pub fn forward_in(&self, tab_id: Option<&str>) -> Result<BrowserState, String> {
+        self.move_history(tab_id, false)
+    }
+
+    fn move_history(&self, tab_id: Option<&str>, going_back: bool) -> Result<BrowserState, String> {
+        let (webview, target, resolved_id) = {
             let mut inner = lock_inner(&self.inner);
-            let Some(webview) = inner.webview.clone() else {
-                return Err(NO_PAGE_ERROR.to_owned());
-            };
+            let index = resolve_page_index(&inner, tab_id)?;
+            let tab = &mut inner.tabs[index];
             let target = if going_back {
-                inner.history.back()
+                tab.history.back()
             } else {
-                inner.history.forward()
+                tab.history.forward()
             };
             let Some(target) = target else {
                 return Err(if going_back {
@@ -900,53 +1430,62 @@ impl BrowserManager {
                     "No next page in the browser history.".to_owned()
                 });
             };
-            inner.state.url = target.clone();
-            inner.state.error = None;
-            inner.state.loading = true;
-            inner.sync_history_flags();
-            (webview, target)
+            tab.state.url = target.clone();
+            tab.state.error = None;
+            tab.state.loading = true;
+            tab.sync_history_flags();
+            let Some(webview) = tab.webview.clone() else {
+                return Err(NO_PAGE_ERROR.to_owned());
+            };
+            (webview, target, tab.id.clone())
         };
         // Back/forward re-navigate the recorded history URL instead of calling
         // `history.back()`: the child WKWebView is driven by Tauri's
         // `Webview::navigate` for URL-bar entries, which does not add entries to
         // WebKit's own back-forward list, so JS history.back() silently did
-        // nothing after a URL-bar navigation (found in live QA). Our
-        // [`History`] model is the single source of truth for the toolbar/tools.
+        // nothing after a URL-bar navigation (found in live QA). Our [`History`]
+        // model is the single source of truth, per tab.
         let target_url = match Url::parse(&target) {
             Ok(parsed) => parsed,
             Err(error) => {
-                let mut inner = lock_inner(&self.inner);
-                inner.set_error(format!("Could not restore the history entry: {error}"));
-                let state = inner.state.clone();
-                drop(inner);
-                self.publish(&state);
+                {
+                    let mut inner = lock_inner(&self.inner);
+                    if let Some(index) = inner.tab_index(&resolved_id) {
+                        inner.tabs[index]
+                            .set_error(format!("Could not restore the history entry: {error}"));
+                    }
+                }
+                self.publish();
                 return Err(format!("Could not restore the history entry: {error}"));
             }
         };
         debug_log(&format!(
-            "move history {} -> {}",
+            "move history {} [{resolved_id}] -> {}",
             if going_back { "back" } else { "forward" },
             short_url(&target, 140)
         ));
         if let Err(error) = webview.navigate(target_url) {
             // Roll the model back so it keeps matching the page on screen.
-            let mut inner = lock_inner(&self.inner);
-            if going_back {
-                let _ = inner.history.forward();
-            } else {
-                let _ = inner.history.back();
+            {
+                let mut inner = lock_inner(&self.inner);
+                if let Some(index) = inner.tab_index(&resolved_id) {
+                    let tab = &mut inner.tabs[index];
+                    if going_back {
+                        let _ = tab.history.forward();
+                    } else {
+                        let _ = tab.history.back();
+                    }
+                    if let Some(current) = tab.history.current() {
+                        tab.state.url = current.to_owned();
+                    }
+                    tab.sync_history_flags();
+                    tab.set_error(format!(
+                        "Could not {} in the browser history: {error}",
+                        if going_back { "go back" } else { "go forward" }
+                    ));
+                }
             }
-            if let Some(current) = inner.history.current() {
-                inner.state.url = current.to_owned();
-            }
-            inner.sync_history_flags();
-            inner.set_error(format!(
-                "Could not {} in the browser history: {error}",
-                if going_back { "go back" } else { "go forward" }
-            ));
-            let state = inner.state.clone();
-            drop(inner);
-            self.publish(&state);
+            self.publish();
             return Err(format!(
                 "Could not {} the page: {error}",
                 if going_back {
@@ -956,62 +1495,78 @@ impl BrowserManager {
                 }
             ));
         }
-        let state = self.state();
-        let _ = target;
-        self.publish(&state);
-        Ok(state)
+        self.publish();
+        Ok(self.state())
     }
 
-    /// Reload the current page (same history entry).
+    /// Reload the active tab's page (same history entry).
     pub fn reload(&self) -> Result<BrowserState, String> {
-        let webview = {
+        self.reload_in(None)
+    }
+
+    pub fn reload_in(&self, tab_id: Option<&str>) -> Result<BrowserState, String> {
+        let (webview, resolved_id) = {
             let mut inner = lock_inner(&self.inner);
-            let Some(webview) = inner.webview.clone() else {
+            let index = resolve_page_index(&inner, tab_id)?;
+            let tab = &mut inner.tabs[index];
+            tab.state.loading = true;
+            tab.state.error = None;
+            tab.state.title.clear();
+            let Some(webview) = tab.webview.clone() else {
                 return Err(NO_PAGE_ERROR.to_owned());
             };
-            inner.state.loading = true;
-            inner.state.error = None;
-            inner.state.title.clear();
-            webview
+            (webview, tab.id.clone())
         };
         if let Err(error) = webview.reload() {
-            let mut inner = lock_inner(&self.inner);
-            inner.set_error(format!("Could not reload the page: {error}"));
-            let state = inner.state.clone();
-            drop(inner);
-            self.publish(&state);
+            {
+                let mut inner = lock_inner(&self.inner);
+                if let Some(index) = inner.tab_index(&resolved_id) {
+                    inner.tabs[index].set_error(format!("Could not reload the page: {error}"));
+                }
+            }
+            self.publish();
             return Err(format!("Could not reload the page: {error}"));
         }
-        let state = self.state();
-        self.publish(&state);
-        Ok(state)
+        self.publish();
+        Ok(self.state())
     }
 
     /// Stop the in-flight load (`window.stop()`), leaving the page as rendered.
     pub fn stop(&self) -> Result<BrowserState, String> {
-        let webview = {
+        self.stop_in(None)
+    }
+
+    pub fn stop_in(&self, tab_id: Option<&str>) -> Result<BrowserState, String> {
+        let (webview, resolved_id) = {
             let inner = lock_inner(&self.inner);
-            let Some(webview) = inner.webview.clone() else {
+            let index = resolve_page_index(&inner, tab_id)?;
+            let tab = &inner.tabs[index];
+            let Some(webview) = tab.webview.clone() else {
                 return Err(NO_PAGE_ERROR.to_owned());
             };
-            webview
+            (webview, tab.id.clone())
         };
         if let Err(error) = webview.eval("window.stop()") {
             return Err(format!("Could not stop loading the page: {error}"));
         }
-        let mut inner = lock_inner(&self.inner);
-        inner.state.loading = false;
-        let state = inner.state.clone();
-        drop(inner);
-        self.publish(&state);
-        Ok(state)
+        {
+            let mut inner = lock_inner(&self.inner);
+            if let Some(index) = inner.tab_index(&resolved_id) {
+                inner.tabs[index].state.loading = false;
+            }
+        }
+        self.publish();
+        Ok(self.state())
     }
 
-    /// Give keyboard focus to the native page (used after the user submits the
-    /// URL bar or presses a toolbar navigation button). Tools never call this,
-    /// so agent-driven navigation cannot steal the composer's focus.
+    /// Give keyboard focus to the active tab's native page (used after the user
+    /// submits the URL bar or presses a toolbar navigation button). Tools never
+    /// call this, so agent-driven navigation cannot steal composer focus.
     pub fn focus(&self) -> Result<(), String> {
-        let webview = lock_inner(&self.inner).webview.clone();
+        let webview = {
+            let inner = lock_inner(&self.inner);
+            inner.active_tab().and_then(|tab| tab.webview.clone())
+        };
         match webview {
             Some(webview) => webview
                 .set_focus()
@@ -1020,18 +1575,42 @@ impl BrowserManager {
         }
     }
 
-    /// Close the child webview and reset state (app exit / tests). Idempotent.
+    /// Close every child webview and reset state (app exit). Idempotent.
     pub fn shutdown(&self) {
-        let webview = {
+        let webviews = {
             let mut inner = lock_inner(&self.inner);
-            let webview = inner.webview.take();
-            inner.history.clear();
-            inner.state = BrowserState::default();
+            let webviews: Vec<Webview> = inner
+                .tabs
+                .drain(..)
+                .filter_map(|mut tab| tab.webview.take())
+                .collect();
+            inner.active = 0;
             inner.visible = false;
-            webview
+            inner.last_published = BrowserState::default();
+            webviews
         };
-        if let Some(webview) = webview {
+        for webview in webviews {
             let _ = webview.close();
+        }
+    }
+
+    /// Test-only: seed a tab's url/title/loading so state projection can be
+    /// tested without a native window. Never affects `webview`/`page_open`.
+    #[cfg(test)]
+    pub(crate) fn seed_tab_state_for_test(
+        &self,
+        tab_id: &str,
+        url: &str,
+        title: &str,
+        loading: bool,
+    ) {
+        let mut inner = lock_inner(&self.inner);
+        if let Some(index) = inner.tab_index(tab_id) {
+            let tab = &mut inner.tabs[index];
+            tab.state.url = url.to_owned();
+            tab.state.title = title.to_owned();
+            tab.state.loading = loading;
+            tab.history.reset(url);
         }
     }
 }
@@ -1096,9 +1675,9 @@ pub async fn browser_state(
     Ok(manager.state())
 }
 
-/// Set the native webview's logical-pixel frame and show/hide it. The frontend
-/// owns visibility: `visible: false` whenever an HTML overlay could cover the
-/// panel, the panel is closed, or the app left the workbench.
+/// Set the active tab's native webview logical-pixel frame and show/hide it.
+/// The frontend owns visibility: `visible: false` whenever an HTML overlay
+/// could cover the panel, the panel is closed, or the app left the workbench.
 #[tauri::command]
 pub async fn browser_set_bounds(
     manager: State<'_, Arc<BrowserManager>>,
@@ -1111,8 +1690,9 @@ pub async fn browser_set_bounds(
     manager.apply_frame(visible, BrowserBounds { x, y, w, h })
 }
 
-/// Validate + navigate the in-app browser (creates the native webview on the
-/// first call). Invalid URLs are rejected before any side effect.
+/// Validate + navigate the active tab (creates a blank tab first when none
+/// exist; creates the native webview on the tab's first navigation). Invalid
+/// URLs are rejected before any side effect.
 #[tauri::command]
 pub async fn browser_navigate(
     manager: State<'_, Arc<BrowserManager>>,
@@ -1145,7 +1725,8 @@ pub async fn browser_stop(manager: State<'_, Arc<BrowserManager>>) -> Result<Bro
     manager.stop()
 }
 
-/// Focus the native page (after user-driven URL-bar/toolbar navigation).
+/// Focus the active tab's native page (after user-driven URL-bar/toolbar
+/// navigation or tab switching).
 #[tauri::command]
 pub async fn browser_focus(manager: State<'_, Arc<BrowserManager>>) -> Result<(), String> {
     manager.focus()
@@ -1159,6 +1740,46 @@ pub async fn browser_open_external(url: String) -> Result<(), String> {
     open_external_url(&url)
 }
 
+/// Open a new browser tab (blank when `url` is omitted) and make it active.
+#[tauri::command]
+pub async fn browser_tabs_open(
+    manager: State<'_, Arc<BrowserManager>>,
+    url: Option<String>,
+) -> Result<BrowserState, String> {
+    manager.open_tab(url.as_deref())
+}
+
+/// Make an existing tab active (its hidden webview is shown, the previous
+/// active tab's webview is hidden; page state is preserved).
+#[tauri::command]
+pub async fn browser_tabs_focus(
+    manager: State<'_, Arc<BrowserManager>>,
+    tab_id: String,
+) -> Result<BrowserState, String> {
+    manager.focus_tab(&tab_id)
+}
+
+/// Close a tab (destroys its webview). Closing the active tab selects its right
+/// neighbour (or the previous tab); closing the last tab leaves a fresh blank
+/// tab so the panel stays open.
+#[tauri::command]
+pub async fn browser_tabs_close(
+    manager: State<'_, Arc<BrowserManager>>,
+    tab_id: String,
+) -> Result<BrowserState, String> {
+    manager.close_tab(&tab_id)
+}
+
+/// Destroy every browser tab/webview (leaving the workbench, workspace switch,
+/// or an explicit reset). Idempotent.
+#[tauri::command]
+pub async fn browser_close_all(
+    manager: State<'_, Arc<BrowserManager>>,
+) -> Result<BrowserState, String> {
+    manager.close_all();
+    Ok(manager.state())
+}
+
 // ---------------------------------------------------------------------------
 // Browser tools bridge helpers
 // ---------------------------------------------------------------------------
@@ -1169,7 +1790,7 @@ pub async fn browser_open_external(url: String) -> Result<(), String> {
 pub enum BrowserToolError {
     /// No page is open in the in-app browser.
     NoPage,
-    /// A tool argument was missing or malformed.
+    /// A tool argument was missing or malformed (or an unknown tab id).
     InvalidInput(String),
     /// A script/snapshot/find operation timed out waiting for the page.
     Timeout,
@@ -1194,17 +1815,32 @@ impl std::error::Error for BrowserToolError {}
 pub const BROWSER_EVAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl BrowserManager {
-    /// Evaluate `script` in the current page and return its JSON result.
+    /// Evaluate `script` in the tab's page (`tab_id` or the active tab) and
+    /// return its JSON result.
     ///
     /// Used by `browser_snapshot`, `browser_find`, `browser_evaluate`,
     /// `browser_click`, `browser_fill`, `browser_press` and `browser_scroll`.
     /// The script is authored by this crate or passed through a node-only
     /// expression; page content is never concatenated into code.
-    pub async fn eval_json(&self, script: &str) -> Result<Value, BrowserToolError> {
-        let webview = lock_inner(&self.inner).webview.clone();
-        let Some(webview) = webview else {
-            return Err(BrowserToolError::NoPage);
-        };
+    pub async fn eval_json_in(
+        &self,
+        tab_id: Option<&str>,
+        script: &str,
+    ) -> Result<Value, BrowserToolError> {
+        let webview = {
+            let inner = lock_inner(&self.inner);
+            match resolve_page_index(&inner, tab_id) {
+                Ok(index) => inner.tabs[index]
+                    .webview
+                    .clone()
+                    .ok_or(BrowserToolError::NoPage),
+                Err(error) => Err(if error == NO_PAGE_ERROR {
+                    BrowserToolError::NoPage
+                } else {
+                    BrowserToolError::InvalidInput(error)
+                }),
+            }
+        }?;
         let (sender, receiver) = tokio::sync::oneshot::channel::<String>();
         let sender = std::sync::Mutex::new(Some(sender));
         webview
@@ -1231,45 +1867,100 @@ impl BrowserManager {
         }
     }
 
-    /// Internal (non-command) navigation used by agent tools; returns the
-    /// state or a typed tool error. On success it asks the frontend to show
-    /// the Browser panel (tool-driven pages must be visible to the user).
-    pub fn tool_navigate(&self, raw: &str) -> Result<BrowserState, BrowserToolError> {
+    /// Internal (non-command) navigation used by agent tools; returns the state
+    /// or a typed tool error. On success it asks the frontend to show the
+    /// Browser panel (tool-driven pages must be visible to the user). When
+    /// `tab_id` is omitted the active tab is used (a blank tab is created when
+    /// none exist); an explicit tab id must exist.
+    pub fn tool_navigate_in(
+        &self,
+        tab_id: Option<&str>,
+        raw: &str,
+    ) -> Result<BrowserState, BrowserToolError> {
         match validate_browser_url(raw) {
-            Ok(_) => match self.navigate(raw) {
+            Ok(_) => match self.navigate_in(tab_id, raw) {
                 Ok(state) => {
-                    if let Some(app) = &self.app {
-                        let _ = app.emit_to(
-                            tauri::EventTarget::webview("main"),
-                            BROWSER_SHOW_PANEL_EVENT,
-                            (),
-                        );
-                    }
+                    self.emit_show_panel();
                     Ok(state)
                 }
-                Err(error) => {
-                    if error == NO_WINDOW_ERROR {
-                        Err(BrowserToolError::Unavailable(error))
-                    } else {
-                        Err(BrowserToolError::InvalidInput(error))
-                    }
-                }
+                Err(error) => Err(if error == NO_WINDOW_ERROR {
+                    BrowserToolError::Unavailable(error)
+                } else {
+                    BrowserToolError::InvalidInput(error)
+                }),
             },
             Err(error) => Err(BrowserToolError::InvalidInput(error.to_string())),
         }
     }
 
-    /// Wait until the page finishes loading or `timeout` elapses. Returns the
-    /// latest state; `Ok(state)` even on timeout (the tool reports `loading`).
-    pub async fn wait_for_idle(&self, timeout: Duration) -> BrowserState {
+    /// Navigate the active tab (T38-compatible wrapper).
+    pub fn tool_navigate(&self, raw: &str) -> Result<BrowserState, BrowserToolError> {
+        self.tool_navigate_in(None, raw)
+    }
+
+    /// Open a tab from the agent tool (validates the optional URL first) and
+    /// show the Browser panel.
+    pub fn tool_open_tab(&self, url: Option<&str>) -> Result<BrowserState, BrowserToolError> {
+        match self.open_tab(url) {
+            Ok(state) => {
+                self.emit_show_panel();
+                Ok(state)
+            }
+            Err(error) => Err(if error == NO_WINDOW_ERROR {
+                BrowserToolError::Unavailable(error)
+            } else {
+                BrowserToolError::InvalidInput(error)
+            }),
+        }
+    }
+
+    /// Focus a tab from the agent tool and show the Browser panel.
+    pub fn tool_focus_tab(&self, tab_id: &str) -> Result<BrowserState, BrowserToolError> {
+        match self.focus_tab(tab_id) {
+            Ok(state) => {
+                self.emit_show_panel();
+                Ok(state)
+            }
+            Err(error) => Err(BrowserToolError::InvalidInput(error)),
+        }
+    }
+
+    /// Close a tab from the agent tool (unknown ids are clean input errors).
+    pub fn tool_close_tab(&self, tab_id: &str) -> Result<BrowserState, BrowserToolError> {
+        self.close_tab(tab_id)
+            .map_err(BrowserToolError::InvalidInput)
+    }
+
+    /// Wait until the tab's page finishes loading or `timeout` elapses. Returns
+    /// the latest browser state; `Ok(state)` even on timeout (tools report
+    /// `loading`). Closed/unknown tabs are treated as not loading.
+    pub async fn wait_for_idle_in(&self, tab_id: Option<&str>, timeout: Duration) -> BrowserState {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let state = self.state();
-            if !state.loading || tokio::time::Instant::now() >= deadline {
+            let (loading, state) = {
+                let inner = lock_inner(&self.inner);
+                let loading = match tab_id {
+                    Some(id) => inner
+                        .tab_index(id)
+                        .map(|index| inner.tabs[index].state.loading)
+                        .unwrap_or(false),
+                    None => inner
+                        .active_tab()
+                        .map(|tab| tab.state.loading)
+                        .unwrap_or(false),
+                };
+                (loading, inner.snapshot())
+            };
+            if !loading || tokio::time::Instant::now() >= deadline {
                 return state;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Wait for the active tab to finish loading (T38-compatible wrapper).
+    pub async fn wait_for_idle(&self, timeout: Duration) -> BrowserState {
+        self.wait_for_idle_in(None, timeout).await
     }
 }
 
@@ -1471,6 +2162,18 @@ mod tests {
     }
 
     #[test]
+    fn tab_webview_labels_are_browser_prefixed_and_never_main() {
+        assert_eq!(tab_webview_label(1), "browser-1");
+        assert_eq!(tab_webview_label(8), "browser-8");
+        assert_eq!(tab_webview_label(42), "browser-42");
+        for seq in 0..MAX_BROWSER_TABS * 4 {
+            let label = tab_webview_label(seq);
+            assert!(label.starts_with(BROWSER_WEBVIEW_LABEL_PREFIX), "{label}");
+            assert_ne!(label, "main");
+        }
+    }
+
+    #[test]
     fn detached_manager_reports_clean_errors_and_never_panics() {
         let manager = BrowserManager::detached();
         assert_eq!(manager.state(), BrowserState::default());
@@ -1482,7 +2185,8 @@ mod tests {
         assert!(invalid.contains("Only https://"), "{invalid}");
         assert_eq!(manager.state(), BrowserState::default());
 
-        // A valid URL needs a real window: clean, stable error; state untouched.
+        // A valid URL needs a real window: clean, stable error; the temporary
+        // tab is rolled back so a failed navigate changes nothing.
         let unavailable = manager
             .navigate("https://example.com/")
             .expect_err("no window");
@@ -1520,6 +2224,288 @@ mod tests {
             }
         );
         assert!(inner.visible);
+    }
+
+    #[test]
+    fn tab_lifecycle_open_focus_close_neighbour_and_last_tab() {
+        let manager = BrowserManager::detached();
+        assert!(manager.state().tabs.is_empty());
+        assert_eq!(manager.state().active_tab_id, None);
+
+        // First tab: blank, active, no webview.
+        let state = manager.open_tab(None).expect("first tab");
+        assert_eq!(state.tabs.len(), 1);
+        let first = state.tabs[0].id.clone();
+        assert!(first.starts_with("tab_"));
+        assert!(state.tabs[0].active);
+        assert_eq!(state.active_tab_id.as_deref(), Some(first.as_str()));
+        assert!(!state.page_open);
+        assert_eq!(state.url, "");
+
+        // Second/third tabs append and become active.
+        let state = manager.open_tab(None).expect("second tab");
+        let second = state.tabs[1].id.clone();
+        assert_ne!(first, second);
+        assert_eq!(state.active_tab_id.as_deref(), Some(second.as_str()));
+        assert!(state.tabs[1].active && !state.tabs[0].active);
+        let state = manager.open_tab(None).expect("third tab");
+        let third = state.tabs[2].id.clone();
+        assert_eq!(state.tabs.len(), 3);
+
+        // Focus switches the active projection.
+        let state = manager.focus_tab(&first).expect("focus first");
+        assert_eq!(state.active_tab_id.as_deref(), Some(first.as_str()));
+        assert!(state.tabs[0].active);
+        assert_eq!(
+            manager.list_tabs().iter().filter(|tab| tab.active).count(),
+            1
+        );
+
+        // Closing the active tab selects its right neighbour (index 0 → old second).
+        let state = manager.close_tab(&first).expect("close first");
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.active_tab_id.as_deref(), Some(second.as_str()));
+        assert!(state.tabs[0].active);
+
+        // Closing an inactive tab keeps the active tab.
+        let state = manager.close_tab(&third).expect("close third");
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.active_tab_id.as_deref(), Some(second.as_str()));
+
+        // Closing the last tab leaves one fresh blank tab (new id, no webview).
+        let state = manager.close_tab(&second).expect("close last");
+        assert_eq!(state.tabs.len(), 1);
+        let fresh = state.active_tab_id.clone().expect("fresh tab");
+        assert_ne!(fresh, second);
+        assert!(state.tabs[0].active && !state.tabs[0].page_open);
+        assert_eq!(state.url, "");
+        assert_eq!(state.active_tab_id.as_deref(), Some(fresh.as_str()));
+
+        // Closing an inactive left neighbour when active is on the right.
+        let a = fresh;
+        let state = manager.open_tab(None).expect("tab b");
+        let b = state.active_tab_id.clone().expect("b active");
+        let state = manager.focus_tab(&b).expect("focus b");
+        assert_eq!(state.active_tab_id.as_deref(), Some(b.as_str()));
+        let state = manager.close_tab(&a).expect("close left inactive");
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.active_tab_id.as_deref(), Some(b.as_str()));
+        assert!(state.tabs[0].active);
+    }
+
+    #[test]
+    fn closing_active_tab_prefers_right_then_previous_neighbour() {
+        let manager = BrowserManager::detached();
+        let _ = manager.open_tab(None).expect("a");
+        let state = manager.open_tab(None).expect("b");
+        let b = state.active_tab_id.clone().expect("b");
+        let state = manager.open_tab(None).expect("c");
+        let c = state.active_tab_id.clone().expect("c");
+
+        // Active is c (last): closing it selects the previous tab (b).
+        let state = manager.close_tab(&c).expect("close c");
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.active_tab_id.as_deref(), Some(b.as_str()));
+
+        // Open d, focus b (middle index 1), close it: its right neighbour d
+        // becomes active.
+        let state = manager.open_tab(None).expect("d");
+        let d = state.active_tab_id.clone().expect("d");
+        manager.focus_tab(&b).expect("focus b");
+        let state = manager.close_tab(&b).expect("close b");
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.active_tab_id.as_deref(), Some(d.as_str()));
+        assert!(state.tabs[1].active);
+        assert!(!state.tabs[0].active);
+    }
+
+    #[test]
+    fn tab_limit_is_eight_and_too_many_tabs_is_clean() {
+        let manager = BrowserManager::detached();
+        for index in 0..MAX_BROWSER_TABS {
+            let state = manager
+                .open_tab(None)
+                .unwrap_or_else(|error| panic!("tab {index}: {error}"));
+            assert_eq!(state.tabs.len(), index + 1);
+        }
+        let error = manager.open_tab(None).expect_err("ninth tab");
+        assert_eq!(error, TOO_MANY_TABS_ERROR);
+        assert!(error.contains("Too many tabs."), "{error}");
+        assert_eq!(manager.state().tabs.len(), MAX_BROWSER_TABS);
+
+        // A URL open at the limit is refused before creating anything.
+        let error = manager
+            .open_tab(Some("https://example.com/"))
+            .expect_err("ninth tab with url");
+        assert_eq!(error, TOO_MANY_TABS_ERROR);
+        assert_eq!(manager.state().tabs.len(), MAX_BROWSER_TABS);
+
+        // Closing one makes room again.
+        let first = manager.state().tabs[0].id.clone();
+        manager.close_tab(&first).expect("close one");
+        let state = manager.open_tab(None).expect("reopen");
+        assert_eq!(state.tabs.len(), MAX_BROWSER_TABS);
+    }
+
+    #[test]
+    fn opening_a_tab_with_a_url_validates_first_and_rolls_back_on_failure() {
+        let manager = BrowserManager::detached();
+
+        // Invalid URL: rejected before any tab is created.
+        let error = manager
+            .open_tab(Some("javascript:alert(1)"))
+            .expect_err("blocked url");
+        assert!(error.contains("Only https://"), "{error}");
+        assert!(manager.state().tabs.is_empty());
+
+        // Valid URL in the detached host: no window → error, tab rolled back.
+        let error = manager
+            .open_tab(Some("https://example.com/"))
+            .expect_err("no window");
+        assert_eq!(error, NO_WINDOW_ERROR);
+        assert!(manager.state().tabs.is_empty());
+        assert_eq!(manager.state().active_tab_id, None);
+
+        // Existing blank tab: a failed URL-open keeps it active and unchanged.
+        let state = manager.open_tab(None).expect("blank");
+        let blank = state.active_tab_id.clone().expect("blank id");
+        let error = manager
+            .open_tab(Some("https://example.com/"))
+            .expect_err("no window");
+        assert_eq!(error, NO_WINDOW_ERROR);
+        let state = manager.state();
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.active_tab_id.as_deref(), Some(blank.as_str()));
+        assert!(!state.page_open);
+    }
+
+    #[test]
+    fn tab_targeted_operations_report_unknown_tabs_and_missing_pages_cleanly() {
+        let manager = BrowserManager::detached();
+        // No tabs: active page ops are the clean NO_PAGE_ERROR; explicit ids are
+        // unknown even when no tabs exist.
+        assert_eq!(manager.back().expect_err("back"), NO_PAGE_ERROR);
+        assert_eq!(
+            manager
+                .back_in(Some("tab_missing"))
+                .expect_err("back unknown"),
+            UNKNOWN_TAB_ERROR
+        );
+        assert_eq!(
+            manager
+                .navigate_in(Some("tab_missing"), "https://example.com/")
+                .expect_err("nav unknown"),
+            UNKNOWN_TAB_ERROR
+        );
+        assert!(
+            manager.state().tabs.is_empty(),
+            "unknown tab id creates nothing"
+        );
+
+        // A blank tab exists but has no page yet: active page ops still report
+        // the no-page error; explicit targets get a per-tab clean error.
+        let state = manager.open_tab(None).expect("blank");
+        let blank = state.active_tab_id.clone().expect("blank");
+        assert_eq!(manager.reload().expect_err("reload blank"), NO_PAGE_ERROR);
+        assert_eq!(manager.stop().expect_err("stop blank"), NO_PAGE_ERROR);
+        let per_tab = manager
+            .reload_in(Some(&blank))
+            .expect_err("reload blank explicit");
+        assert!(per_tab.contains("No page is loaded in tab"), "{per_tab}");
+        assert!(per_tab.contains(&blank), "{per_tab}");
+
+        // Validation happens before touching the tab.
+        let invalid = manager
+            .navigate_in(Some(&blank), "file:///etc/passwd")
+            .expect_err("blocked url");
+        assert!(invalid.contains("Only https://"), "{invalid}");
+        assert_eq!(manager.state().tabs.len(), 1);
+    }
+
+    #[test]
+    fn state_projection_follows_the_active_tab_and_state_of_targets_any_tab() {
+        let manager = BrowserManager::detached();
+        manager.open_tab(None).expect("a");
+        let state = manager.open_tab(None).expect("b");
+        let a = state.tabs[0].id.clone();
+        let b = state.tabs[1].id.clone();
+        manager.seed_tab_state_for_test(&a, "https://a.example/", "Page A", false);
+        manager.seed_tab_state_for_test(&b, "https://b.example/", "Page B", true);
+
+        // Active is b: top-level projection is b's page.
+        let state = manager.state();
+        assert_eq!(state.active_tab_id.as_deref(), Some(b.as_str()));
+        assert_eq!(state.url, "https://b.example/");
+        assert_eq!(state.title, "Page B");
+        assert!(state.loading);
+        assert_eq!(state.tabs[0].title, "Page A");
+        assert_eq!(state.tabs[1].title, "Page B");
+        assert_eq!(state.tabs[0].url, "https://a.example/");
+
+        // state_of focuses the requested tab without changing the active tab.
+        let viewed_a = manager.state_of(Some(&a));
+        assert_eq!(viewed_a.url, "https://a.example/");
+        assert_eq!(viewed_a.title, "Page A");
+        assert!(!viewed_a.loading);
+        assert_eq!(viewed_a.active_tab_id.as_deref(), Some(b.as_str()));
+        assert_eq!(manager.state().active_tab_id.as_deref(), Some(b.as_str()));
+
+        // Focus a: projection follows.
+        manager.focus_tab(&a).expect("focus a");
+        let state = manager.state();
+        assert_eq!(state.url, "https://a.example/");
+        assert_eq!(state.title, "Page A");
+        assert!(!state.loading);
+        assert!(state.tabs[0].active);
+        assert_eq!(manager.state_of(None).title, "Page A");
+
+        // Closing the inactive tab (b) preserves a's projection.
+        manager.close_tab(&b).expect("close b");
+        let state = manager.state();
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.url, "https://a.example/");
+        assert_eq!(state.title, "Page A");
+    }
+
+    #[test]
+    fn seeding_does_not_fake_a_page_and_ensure_page_reports_missing_pages() {
+        let manager = BrowserManager::detached();
+        let state = manager.open_tab(None).expect("blank");
+        let blank = state.active_tab_id.clone().expect("blank");
+        manager.seed_tab_state_for_test(&blank, "https://a.example/", "Page A", false);
+        // No webview exists, so the tab is still "no page" for tool preconditions.
+        assert!(!manager.state().page_open);
+        assert!(matches!(
+            manager.ensure_page(None),
+            Err(BrowserToolError::NoPage)
+        ));
+        assert!(matches!(
+            manager.ensure_page(Some(&blank)),
+            Err(BrowserToolError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            manager.ensure_page(Some("tab_nope")),
+            Err(BrowserToolError::InvalidInput(_))
+        ));
+        assert_eq!(manager.tab_id_for(None).as_deref(), Some(blank.as_str()));
+        assert_eq!(manager.tab_id_for(Some("tab_nope")), None);
+    }
+
+    #[test]
+    fn close_all_clears_tabs_and_is_idempotent() {
+        let manager = BrowserManager::detached();
+        manager.open_tab(None).expect("a");
+        manager.open_tab(None).expect("b");
+        assert_eq!(manager.state().tabs.len(), 2);
+        manager.close_all();
+        assert_eq!(manager.state(), BrowserState::default());
+        manager.close_all();
+        assert_eq!(manager.state(), BrowserState::default());
+        // The manager still works after a reset.
+        let state = manager.open_tab(None).expect("after reset");
+        assert_eq!(state.tabs.len(), 1);
+        let id = state.active_tab_id.clone().expect("id");
+        assert!(id.starts_with("tab_"));
     }
 
     #[test]
