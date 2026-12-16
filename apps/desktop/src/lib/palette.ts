@@ -1,16 +1,25 @@
 // Pure model for the app-wide Command palette (T5.2): the everyday OpenCode
 // commands, context-dependent disabled states, cross-project session search
-// ("Recent sessions") and keyboard-navigation helpers (wrap + skip disabled).
-// No React/DOM/Tauri here so filtering/order/selection are unit-testable and
-// shared by `CommandPalette.tsx` and `App.tsx`.
+// ("Recent sessions"), workspace file search (T69 "Files") and
+// keyboard-navigation helpers (wrap + skip disabled). No React/DOM/Tauri here
+// so filtering/order/selection are unit-testable and shared by
+// `CommandPalette.tsx` and `App.tsx`.
 
-import type { HomeSession } from '../contract';
+import type { HomeSession, WorkspaceFileMatch } from '../contract';
 import { homeSessionProject, homeSessionTitle, sortHomeSessions } from './home';
 import { orderPinnedFirst } from './sessionState';
 import type { ShortcutHints } from './view';
 
 /** Maximum number of recent-session rows shown in the palette (per query). */
 export const PALETTE_SESSION_LIMIT = 8;
+/**
+ * T69: maximum number of workspace-file rows shown in the palette's Files
+ * section. The host fuzzy-ranks `search_workspace_files`; the palette keeps
+ * only the top matches (the full list stays in Quick Open).
+ */
+export const PALETTE_FILE_LIMIT = 8;
+/** T69: debounce before the palette asks the host for workspace file matches. */
+export const PALETTE_FILE_DEBOUNCE_MS = 150;
 
 export type PaletteCommandId =
   | 'new-session'
@@ -332,45 +341,71 @@ export function filterPaletteSessions(
 
 export type PaletteEntry =
   | { kind: 'command'; command: PaletteCommand }
-  | { kind: 'session'; session: HomeSession };
+  | { kind: 'session'; session: HomeSession }
+  | { kind: 'file'; file: WorkspaceFileMatch };
 
 /** Stable React key / aria option id for an entry. */
 export function paletteEntryKey(entry: PaletteEntry): string {
-  return entry.kind === 'command' ? `command:${entry.command.id}` : `session:${entry.session.id}`;
+  if (entry.kind === 'command') return `command:${entry.command.id}`;
+  if (entry.kind === 'session') return `session:${entry.session.id}`;
+  return `file:${entry.file.path}`;
 }
 
-/** Session rows are always selectable; commands only when enabled. */
+/** Session and file rows are always selectable; commands only when enabled. */
 export function isPaletteEntrySelectable(entry: PaletteEntry): boolean {
-  return entry.kind === 'session' || entry.command.disabled !== true;
+  return entry.kind !== 'command' || entry.command.disabled !== true;
+}
+
+/**
+ * T69: bound the host's workspace-file matches to the Files section cap.
+ * The host already filters/ranks by the query; this only keeps the list
+ * bounded and handles a missing/negative limit defensively.
+ */
+export function boundPaletteFiles(
+  files: readonly WorkspaceFileMatch[],
+  limit: number = PALETTE_FILE_LIMIT,
+): WorkspaceFileMatch[] {
+  return files.slice(0, Math.max(0, Math.trunc(limit)));
 }
 
 export interface PaletteResults {
   commands: PaletteCommand[];
   sessions: HomeSession[];
-  /** Flat keyboard order: matching commands first, then matching sessions. */
+  /** T69: workspace-file matches for the current query (empty for an empty query). */
+  files: WorkspaceFileMatch[];
+  /** Flat keyboard order: matching commands, then files, then recent sessions. */
   entries: PaletteEntry[];
 }
 
-/** Compute the palette's two sections and one flat keyboard-navigation list. */
+/**
+ * Compute the palette's sections (Commands → Files → Recent sessions, T69) and
+ * one flat keyboard-navigation list. `files` are the host's matches for the
+ * current query; they are hidden when the query is empty and capped at
+ * [`PALETTE_FILE_LIMIT`], so the keyboard order always matches the DOM order.
+ */
 export function paletteResults(
   commands: readonly PaletteCommand[],
   sessions: readonly HomeSession[],
   query: string,
   pinned: readonly string[] = [],
+  files: readonly WorkspaceFileMatch[] = [],
 ): PaletteResults {
   const matchedCommands = filterPaletteCommands(commands, query);
   const matchedSessions = filterPaletteSessions(sessions, query, PALETTE_SESSION_LIMIT, pinned);
+  const matchedFiles = query.trim().length === 0 ? [] : boundPaletteFiles(files);
   return {
     commands: matchedCommands,
     sessions: matchedSessions,
+    files: matchedFiles,
     entries: [
       ...matchedCommands.map((command) => ({ kind: 'command' as const, command })),
+      ...matchedFiles.map((file) => ({ kind: 'file' as const, file })),
       ...matchedSessions.map((session) => ({ kind: 'session' as const, session })),
     ],
   };
 }
 
-/** First selectable index (command list order, then sessions), or -1. */
+/** First selectable index (commands, files, then sessions), or -1. */
 export function firstSelectableIndex(entries: readonly PaletteEntry[]): number {
   return entries.findIndex((entry) => isPaletteEntrySelectable(entry));
 }

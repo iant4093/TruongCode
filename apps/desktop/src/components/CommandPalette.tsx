@@ -1,10 +1,13 @@
 // OpenCode-style app-wide command palette (T5.2): one centered compact dialog
 // (~640px) with a search field, a Commands section of everyday actions (with
-// platform shortcut hints at the right, disabled context-dependent commands)
-// and a Recent sessions section across every project (title, project, time).
-// Focus stays in the combobox input; ArrowUp/Down wrap (skipping disabled),
-// Enter runs the active row, Home/End jump, Escape/click-away dismiss. The App
-// shell owns the previous-focus anchor and restores it on dismiss.
+// platform shortcut hints at the right, disabled context-dependent commands),
+// a T69 Files section (debounced `search_workspace_files` for the current
+// workspace, bounded, stale responses ignored) and a Recent sessions section
+// across every project (title, project, time). Focus stays in the combobox
+// input; ArrowUp/Down wrap (skipping disabled), Enter runs the active row
+// (command, opens the file viewer, or opens a session), Home/End jump,
+// Escape/click-away dismiss. The App shell owns the previous-focus anchor and
+// restores it on dismiss.
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
@@ -37,8 +40,11 @@ import {
   SquareTerminal,
   X,
 } from 'lucide-react';
-import type { HomeSession } from '../contract';
+import { searchWorkspaceFiles, type HomeSession, type WorkspaceFileMatch } from '../contract';
 import {
+  PALETTE_FILE_DEBOUNCE_MS,
+  PALETTE_FILE_LIMIT,
+  boundPaletteFiles,
   firstSelectableIndex,
   isPaletteEntrySelectable,
   movePaletteIndex,
@@ -83,6 +89,12 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
 const LISTBOX_ID = 'command-palette-listbox';
 const optionDomId = (key: string) => `palette-option-${key.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
 
+function fileSearchError(reason: unknown): string {
+  if (typeof reason === 'string' && reason.trim().length > 0) return reason.trim();
+  if (reason instanceof Error && reason.message.trim().length > 0) return reason.message.trim();
+  return 'Could not search workspace files.';
+}
+
 export function CommandPalette({
   commands,
   sessions,
@@ -90,6 +102,8 @@ export function CommandPalette({
   onDismiss,
   onCommand,
   onOpenSession,
+  onOpenFile,
+  searchFiles = searchWorkspaceFiles,
 }: {
   commands: readonly PaletteCommand[];
   sessions: readonly HomeSession[];
@@ -99,10 +113,21 @@ export function CommandPalette({
   onDismiss: () => void;
   onCommand: (id: PaletteCommandId) => void;
   onOpenSession: (sessionId: string) => void;
+  /** T69: open a workspace-relative file from the Files section in the read-only viewer. */
+  onOpenFile: (path: string) => void;
+  /** T69: workspace file search (injectable for tests); defaults to the Tauri command. */
+  searchFiles?: (query: string, limit: number) => Promise<WorkspaceFileMatch[]>;
 }) {
   const [query, setQuery] = useState('');
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [now] = useState(() => Date.now());
+  // T69 Files section: debounced host search, bounded and stale-guarded.
+  const [fileResults, setFileResults] = useState<WorkspaceFileMatch[]>([]);
+  const [filesLoading, setFilesLoading] = useState(false);
+  const [filesError, setFilesError] = useState<string | null>(null);
+  const fileRequestRef = useRef(0);
+  const searchFilesRef = useRef(searchFiles);
+  searchFilesRef.current = searchFiles;
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -115,9 +140,47 @@ export function CommandPalette({
     };
   }, []);
 
+  const trimmedQuery = query.trim();
+
+  // T69: ask the host only when there is a query; debounce typing and ignore
+  // responses that arrive after the query changed or the dialog closed.
+  useEffect(() => {
+    const id = ++fileRequestRef.current;
+    setFileResults([]);
+    setFilesError(null);
+    if (trimmedQuery.length === 0) {
+      setFilesLoading(false);
+      return;
+    }
+    setFilesLoading(true);
+    const timer = window.setTimeout(() => {
+      void searchFilesRef
+        .current(trimmedQuery, PALETTE_FILE_LIMIT)
+        .then((rows) => {
+          if (id !== fileRequestRef.current) return;
+          setFileResults(boundPaletteFiles(Array.isArray(rows) ? rows : []));
+          setFilesLoading(false);
+        })
+        .catch((reason: unknown) => {
+          if (id !== fileRequestRef.current) return;
+          setFileResults([]);
+          setFilesLoading(false);
+          setFilesError(fileSearchError(reason));
+        });
+    }, PALETTE_FILE_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [trimmedQuery]);
+
   const results = useMemo(
-    () => paletteResults(commands, sessions, query, pinnedIds),
-    [commands, sessions, query, pinnedIds],
+    () =>
+      paletteResults(
+        commands,
+        sessions,
+        query,
+        pinnedIds,
+        trimmedQuery.length === 0 ? [] : fileResults,
+      ),
+    [commands, sessions, query, pinnedIds, trimmedQuery, fileResults],
   );
   const entries = results.entries;
 
@@ -159,6 +222,8 @@ export function CommandPalette({
     if (!entry || !isPaletteEntrySelectable(entry)) return;
     if (entry.kind === 'command') {
       onCommand(entry.command.id);
+    } else if (entry.kind === 'file') {
+      onOpenFile(entry.file.path);
     } else {
       onOpenSession(entry.session.id);
     }
@@ -219,8 +284,13 @@ export function CommandPalette({
   }
 
   const filtered = query.trim().length > 0;
-  const nothing = entries.length === 0;
+  // While the first file search is in flight an empty command/session list is
+  // not "no matches" yet — the subtle Files loading row is shown instead.
+  const nothing = entries.length === 0 && !filesLoading;
+  const filesSectionVisible =
+    trimmedQuery.length > 0 && (filesLoading || filesError !== null || results.files.length > 0);
   const commandHeadingId = 'command-palette-commands-heading';
+  const filesHeadingId = 'command-palette-files-heading';
   const sessionsHeadingId = 'command-palette-sessions-heading';
 
   return (
@@ -244,7 +314,7 @@ export function CommandPalette({
             type="text"
             className="palette-search-input"
             role="combobox"
-            aria-label="Search commands and sessions"
+            aria-label="Search commands, files and sessions"
             aria-expanded="true"
             aria-autocomplete="list"
             aria-controls={LISTBOX_ID}
@@ -283,12 +353,16 @@ export function CommandPalette({
           className="palette-list"
           id={LISTBOX_ID}
           role="listbox"
-          aria-label="Commands and recent sessions"
+          aria-label="Commands, files and recent sessions"
         >
           {nothing ? (
             <div className="palette-empty" role="status">
               <p className="palette-empty-title">No matches</p>
-              <p className="palette-empty-hint">Try a command or session title.</p>
+              <p className="palette-empty-hint">
+                {filesError !== null
+                  ? 'File search failed. Try a command or session title.'
+                  : 'Try a command, file or session title.'}
+              </p>
               <button
                 type="button"
                 className="button palette-empty-clear"
@@ -350,6 +424,52 @@ export function CommandPalette({
                         ) : command.shortcut ? (
                           <kbd className="palette-row-shortcut">{command.shortcut}</kbd>
                         ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {filesSectionVisible && (
+                <div className="palette-section palette-files" role="group" aria-labelledby={filesHeadingId}>
+                  <div className="palette-section-heading" id={filesHeadingId}>
+                    Files
+                  </div>
+                  {filesLoading && (
+                    <div className="palette-files-status" role="status">
+                      Searching files…
+                    </div>
+                  )}
+                  {!filesLoading && filesError !== null && (
+                    <div className="palette-files-status is-error" role="status" title={filesError}>
+                      Couldn&apos;t search workspace files.
+                    </div>
+                  )}
+                  {results.files.map((file) => {
+                    const entry = { kind: 'file' as const, file };
+                    const key = paletteEntryKey(entry);
+                    const optionId = optionDomId(key);
+                    const active = activeEntry !== undefined && paletteEntryKey(activeEntry) === key;
+                    return (
+                      <div
+                        key={key}
+                        id={optionId}
+                        role="option"
+                        aria-selected={active}
+                        aria-label={file.path}
+                        data-path={file.path}
+                        className={`palette-row palette-file-row${active ? ' is-active' : ''}`}
+                        title={file.path}
+                        onMouseMove={() => activateKey(key, true)}
+                        onClick={() => execute(entry)}
+                      >
+                        <span className="palette-row-icon" aria-hidden="true">
+                          <FileText size={15} strokeWidth={1.7} />
+                        </span>
+                        <span className="palette-row-label">{file.name}</span>
+                        <span className="palette-row-meta palette-file-dir">
+                          {file.dir.length > 0 ? file.dir : './'}
+                        </span>
                       </div>
                     );
                   })}

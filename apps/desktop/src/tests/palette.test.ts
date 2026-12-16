@@ -2,10 +2,13 @@
 // states, cross-project recent-session search and wrap/skip-disabled keyboard
 // navigation. No DOM or Tauri required.
 import { describe, expect, it } from 'vitest';
-import type { HomeSession } from '../contract';
+import type { HomeSession, WorkspaceFileMatch } from '../contract';
 import { shortcutHints } from '../lib/view';
 import {
+  PALETTE_FILE_DEBOUNCE_MS,
+  PALETTE_FILE_LIMIT,
   PALETTE_SESSION_LIMIT,
+  boundPaletteFiles,
   filterPaletteCommands,
   filterPaletteSessions,
   firstSelectableIndex,
@@ -228,6 +231,87 @@ describe('paletteCommands', () => {
     expect(byId['previous-session']?.disabledReason).toBe('No previous session');
     expect(byId['next-session']?.disabled).toBe(true);
     expect(byId['next-session']?.disabledReason).toBe('No next session');
+  });
+});
+
+describe('T69 palette workspace-file results', () => {
+  const commands = paletteCommands(commandInput({ canPrevious: false, busy: false }));
+  const sessions = [
+    session({ id: 'aurora-1', title: 'Refactor the session store', workspace_path: '/work/aurora' }),
+  ];
+  function file(path: string, name = path.split('/').pop() ?? path): WorkspaceFileMatch {
+    const slash = path.lastIndexOf('/');
+    return { path, name, dir: slash >= 0 ? path.slice(0, slash) : '' };
+  }
+  const files = [
+    file('src/session.ts'),
+    file('src/tests/session.test.ts'),
+    file('src/sessionStore.ts'),
+  ];
+
+  it('hides Files for an empty/whitespace query and caps results at the bounded limit', () => {
+    expect(PALETTE_FILE_LIMIT).toBe(8);
+    expect(PALETTE_FILE_DEBOUNCE_MS).toBeGreaterThan(0);
+    const empty = paletteResults(commands, sessions, '', [], files);
+    expect(empty.files).toEqual([]);
+    expect(empty.entries.some((entry) => entry.kind === 'file')).toBe(false);
+    const spaces = paletteResults(commands, sessions, '   ', [], files);
+    expect(spaces.files).toEqual([]);
+    // The host may return more than the palette shows; the section is capped.
+    const many = Array.from({ length: 20 }, (_, index) => file(`src/file-${index}.ts`));
+    expect(boundPaletteFiles(many)).toHaveLength(8);
+    expect(boundPaletteFiles(many, 3).map((entry) => entry.path)).toEqual([
+      'src/file-0.ts',
+      'src/file-1.ts',
+      'src/file-2.ts',
+    ]);
+    expect(boundPaletteFiles(many, -1)).toEqual([]);
+    expect(boundPaletteFiles(many, 0)).toEqual([]);
+  });
+
+  it('orders Commands → Files → Recent sessions and keys file entries by workspace path', () => {
+    const results = paletteResults(commands, sessions, 'session', [], files);
+    expect(results.files.map((entry) => entry.path)).toEqual([
+      'src/session.ts',
+      'src/tests/session.test.ts',
+      'src/sessionStore.ts',
+    ]);
+    expect(results.commands.length).toBe(12);
+    // Files sit after matching commands and before matching sessions.
+    expect(results.entries).toHaveLength(12 + 3 + 1);
+    expect(results.entries[12]).toEqual({ kind: 'file', file: files[0] });
+    expect(results.entries[13]?.kind).toBe('file');
+    expect(results.entries[14]?.kind).toBe('file');
+    expect(results.entries[15]?.kind).toBe('session');
+    expect(paletteEntryKey(results.entries[12] as PaletteEntry)).toBe('file:src/session.ts');
+    expect(paletteEntryKey(results.entries[15] as PaletteEntry)).toBe('session:aurora-1');
+  });
+
+  it('makes file rows selectable and lets keyboard navigation cross commands, files and sessions', () => {
+    const results = paletteResults(commands, sessions, 'session', [], files);
+    for (const entry of results.entries.filter((item) => item.kind === 'file')) {
+      expect(isPaletteEntrySelectable(entry)).toBe(true);
+    }
+    // Last matching command (index 11) → first file → second file → session → wraps.
+    expect(results.entries[11]?.kind).toBe('command');
+    expect(movePaletteIndex(results.entries, 11, 1)).toBe(12);
+    expect(movePaletteIndex(results.entries, 12, 1)).toBe(13);
+    expect(movePaletteIndex(results.entries, 13, 1)).toBe(14);
+    expect(movePaletteIndex(results.entries, 14, 1)).toBe(15);
+    expect(movePaletteIndex(results.entries, 15, 1)).toBe(0);
+    expect(movePaletteIndex(results.entries, 15, -1)).toBe(14);
+    expect(movePaletteIndex(results.entries, 12, -1)).toBe(11);
+  });
+
+  it('falls back to file rows as the first selectable entries when only Files match', () => {
+    const results = paletteResults(commands, sessions, 'zzz-nothing', [], [file('src/zzz-nothing.ts')]);
+    expect(results.commands).toEqual([]);
+    expect(results.sessions).toEqual([]);
+    expect(results.files).toHaveLength(1);
+    expect(results.entries).toEqual([{ kind: 'file', file: results.files[0] }]);
+    expect(firstSelectableIndex(results.entries)).toBe(0);
+    expect(movePaletteIndex(results.entries, -1, 1)).toBe(0);
+    expect(movePaletteIndex(results.entries, 0, -1)).toBe(0);
   });
 });
 

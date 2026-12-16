@@ -111,9 +111,9 @@ function optionInput(container: HTMLElement, label: string): HTMLInputElement {
   return input;
 }
 
-function customInput(container: HTMLElement, questionText: string): HTMLInputElement {
+function customInput(container: HTMLElement, questionText: string): HTMLTextAreaElement {
   const input = Array.from(
-    container.querySelectorAll<HTMLInputElement>('input.question-other-input'),
+    container.querySelectorAll<HTMLTextAreaElement>('textarea.question-other-input'),
   ).find((candidate) => candidate.getAttribute('aria-label')?.includes(questionText));
   if (!input) throw new Error(`custom input for ${questionText} not found`);
   return input;
@@ -137,12 +137,32 @@ function click(element: HTMLElement) {
   });
 }
 
-function typeInto(input: HTMLInputElement, value: string) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+function typeInto(input: HTMLInputElement | HTMLTextAreaElement, value: string) {
+  const prototype =
+    input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
   act(() => {
     setter?.call(input, value);
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
+}
+
+/** T69: dispatch a cancelable bubbling keydown like a real key press. */
+function pressKey(
+  target: HTMLElement,
+  key: string,
+  modifiers: { metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean; altKey?: boolean } = {},
+): KeyboardEvent {
+  const event = new KeyboardEvent('keydown', {
+    key,
+    bubbles: true,
+    cancelable: true,
+    ...modifiers,
+  });
+  act(() => {
+    target.dispatchEvent(event);
+  });
+  return event;
 }
 
 function submit(container: HTMLElement) {
@@ -186,21 +206,19 @@ describe('QuestionDock rendering', () => {
     ).toEqual(['1 of 2 questions', '2 of 2 questions']);
 
     // Single-select → radios; multi-select → checkboxes + "Select all that apply".
+    // T69: the "Other…" answer is a textarea (not a single-line input) so the
+    // ModEnter mode can insert newlines; it is queried separately below.
     const firstInputs = Array.from(fieldsets[0]!.querySelectorAll('input'));
-    expect(firstInputs.map((input) => input.type)).toEqual([
-      'radio',
-      'radio',
-      'radio', // Other…
-      'text', // "Other…" answer input
-    ]);
+    expect(firstInputs.map((input) => input.type)).toEqual(['radio', 'radio', 'radio']); // + Other…
     const secondInputs = Array.from(fieldsets[1]!.querySelectorAll('input'));
     expect(secondInputs.map((input) => input.type)).toEqual([
       'checkbox',
       'checkbox',
       'checkbox',
-      'checkbox', // Other…
-      'text', // "Other…" answer input
+      'checkbox', // + Other…
     ]);
+    expect(fieldsets[0]!.querySelectorAll('textarea.question-other-input')).toHaveLength(1);
+    expect(fieldsets[1]!.querySelectorAll('textarea.question-other-input')).toHaveLength(1);
     expect(fieldsets[0]?.textContent).not.toContain('Select all that apply');
     expect(fieldsets[1]?.textContent).toContain('Select all that apply');
 
@@ -350,7 +368,7 @@ describe('QuestionDock submit payloads', () => {
       ]),
     });
     expect(harness.container.querySelector('.question-other')).toBeNull();
-    expect(harness.container.querySelector('input.question-other-input')).toBeNull();
+    expect(harness.container.querySelector('textarea.question-other-input')).toBeNull();
     const labels = Array.from(harness.container.querySelectorAll('.question-option-label')).map(
       (node) => node.textContent,
     );
@@ -448,5 +466,151 @@ describe('QuestionBanner', () => {
     expect(onAnswer).not.toHaveBeenCalled();
     act(() => root.unmount());
     container.remove();
+  });
+});
+
+describe('QuestionDock — T69 submit-key preference', () => {
+  const single = pending([
+    {
+      question: 'Which framework?',
+      options: [{ label: 'React' }, { label: 'Svelte' }],
+      multiple: false,
+      custom: true,
+    },
+  ]);
+
+  it('renders the custom answer as a textarea so a newline can be typed', () => {
+    const harness = renderDock({ pending: single });
+    const custom = customInput(harness.container, 'Which framework');
+    expect(custom.tagName).toBe('TEXTAREA');
+    expect(custom.getAttribute('rows')).toBe('2');
+    expect(custom.getAttribute('aria-label')).toContain('Which framework?');
+  });
+
+  it('defaults to Enter mode: Enter in the custom textarea submits, Shift+Enter is left for a newline', () => {
+    const harness = renderDock({ pending: single });
+    expect(harness.container.querySelector('[data-question-keys-hint]')?.textContent).toBe(
+      'Enter submits. Shift+Enter adds a newline.',
+    );
+    const textarea = customInput(harness.container, 'Which framework?');
+    act(() => textarea.focus());
+    typeInto(textarea, 'Vue');
+    const shift = pressKey(textarea, 'Enter', { shiftKey: true });
+    expect(shift.defaultPrevented).toBe(false);
+    expect(harness.onSubmit).not.toHaveBeenCalled();
+    const enter = pressKey(textarea, 'Enter');
+    expect(enter.defaultPrevented).toBe(true);
+    expect(harness.onSubmit).toHaveBeenCalledTimes(1);
+    expect(harness.onSubmit).toHaveBeenCalledWith([{ selected: [], custom: 'Vue' }]);
+  });
+
+  it('Enter mode: Enter on a focused choice submits; Shift+Enter only selects it', () => {
+    const harness = renderDock({ pending: single });
+    const svelte = optionInput(harness.container, 'Svelte');
+    act(() => svelte.focus());
+    // OpenCode's "other Enter" (Shift+Enter in Enter mode) selects the choice.
+    const shift = pressKey(svelte, 'Enter', { shiftKey: true });
+    expect(shift.defaultPrevented).toBe(true);
+    expect(svelte.checked).toBe(true);
+    expect(harness.onSubmit).not.toHaveBeenCalled();
+    // Plain Enter submits the form; ⌘Enter does the same in Enter mode.
+    const enter = pressKey(svelte, 'Enter');
+    expect(enter.defaultPrevented).toBe(true);
+    expect(harness.onSubmit).toHaveBeenCalledWith([{ selected: [1], custom: null }]);
+  });
+
+  it('ModEnter mode: plain Enter selects a focused option without submitting; ⌘Enter submits', () => {
+    const harness = renderDock({ pending: single, submitKey: 'modEnter', isMac: true });
+    expect(harness.container.querySelector('[data-question-keys-hint]')?.textContent).toContain(
+      '⌘Enter submits',
+    );
+    const react = optionInput(harness.container, 'React');
+    const svelte = optionInput(harness.container, 'Svelte');
+    act(() => react.focus());
+    const plain = pressKey(react, 'Enter');
+    expect(plain.defaultPrevented).toBe(true);
+    expect(react.checked).toBe(true);
+    expect(harness.onSubmit).not.toHaveBeenCalled();
+    act(() => svelte.focus());
+    pressKey(svelte, 'Enter');
+    expect(svelte.checked).toBe(true);
+    expect(react.checked).toBe(false);
+    expect(harness.onSubmit).not.toHaveBeenCalled();
+    const mod = pressKey(svelte, 'Enter', { metaKey: true });
+    expect(mod.defaultPrevented).toBe(true);
+    expect(harness.onSubmit).toHaveBeenCalledTimes(1);
+    expect(harness.onSubmit).toHaveBeenCalledWith([{ selected: [1], custom: null }]);
+  });
+
+  it('ModEnter mode: Enter in the custom textarea is a newline (no submit); Ctrl+Enter submits multi-line text', () => {
+    const harness = renderDock({ pending: single, submitKey: 'modEnter', isMac: false });
+    expect(harness.container.querySelector('[data-question-keys-hint]')?.textContent).toContain(
+      'Ctrl+Enter submits',
+    );
+    const textarea = customInput(harness.container, 'Which framework?');
+    act(() => textarea.focus());
+    typeInto(textarea, 'line one\nline two');
+    const plain = pressKey(textarea, 'Enter');
+    expect(plain.defaultPrevented).toBe(false);
+    expect(harness.onSubmit).not.toHaveBeenCalled();
+    const mod = pressKey(textarea, 'Enter', { ctrlKey: true });
+    expect(mod.defaultPrevented).toBe(true);
+    expect(harness.onSubmit).toHaveBeenCalledTimes(1);
+    expect(harness.onSubmit).toHaveBeenCalledWith([
+      { selected: [], custom: 'line one\nline two' },
+    ]);
+  });
+
+  it('ModEnter mode: Skip/Submit buttons keep working; Mod+Enter submits even from a focused button', () => {
+    const harness = renderDock({ pending: single, submitKey: 'modEnter', isMac: true });
+    click(optionInput(harness.container, 'React'));
+    const skip = button(harness.container, 'Skip');
+    act(() => skip.focus());
+    // Plain Enter on Skip stays native button activation (the browser clicks Skip).
+    const plain = pressKey(skip, 'Enter');
+    expect(plain.defaultPrevented).toBe(false);
+    expect(harness.onSubmit).not.toHaveBeenCalled();
+    expect(harness.onSkip).not.toHaveBeenCalled();
+    // ⌘Enter always submits/advances, whatever control has focus.
+    pressKey(skip, 'Enter', { metaKey: true });
+    expect(harness.onSubmit).toHaveBeenCalledWith([{ selected: [0], custom: null }]);
+    expect(harness.onSkip).not.toHaveBeenCalled();
+    // Buttons still submit/skip through their native click paths.
+    submit(harness.container);
+    expect(harness.onSubmit).toHaveBeenCalledTimes(2);
+    click(skip);
+    expect(harness.onSkip).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores Mod+Enter while a submit/skip is already in flight and refuses to double-submit on key repeat', () => {
+    const harness = renderDock({ pending: single, submitKey: 'modEnter', busy: true });
+    const form = harness.container.querySelector('form');
+    if (!form) throw new Error('form not found');
+    pressKey(form, 'Enter', { metaKey: true });
+    expect(harness.onSubmit).not.toHaveBeenCalled();
+
+    const active = renderDock({ pending: single, submitKey: 'modEnter' });
+    click(optionInput(active.container, 'React'));
+    const repeat = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      metaKey: true,
+      repeat: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      optionInput(active.container, 'React').dispatchEvent(repeat);
+    });
+    expect(repeat.defaultPrevented).toBe(true);
+    expect(active.onSubmit).not.toHaveBeenCalled();
+  });
+
+  it('leaves Alt+Enter untouched (never steals a shell/terminal chord)', () => {
+    const harness = renderDock({ pending: single, submitKey: 'modEnter' });
+    const textarea = customInput(harness.container, 'Which framework?');
+    act(() => textarea.focus());
+    const alt = pressKey(textarea, 'Enter', { altKey: true });
+    expect(alt.defaultPrevented).toBe(false);
+    expect(harness.onSubmit).not.toHaveBeenCalled();
   });
 });

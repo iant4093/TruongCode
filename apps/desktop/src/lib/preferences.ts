@@ -1,12 +1,13 @@
-// Typed, validated UI preferences persisted in localStorage (T9 + T10 + T40).
+// Typed, validated UI preferences persisted in localStorage (T9 + T10 + T40 + T69).
 //
 // Presentation-only settings that apply immediately and survive restarts:
 // spellcheck, the default auto-accept fallback for chats, colour scheme
 // (Dark / Light / System), UI zoom (90–120%), reduce motion (System/On/Off),
 // UI & code font
-// stacks, desktop notification toggles (Agent/Permissions/Errors), in-app
-// sound toggles (Agent/Permissions/Errors/Interface), sound pack + master
-// volume (T40), theme preset (T40), hidden model ids and the model picker's
+// stacks, desktop notification toggles (Agent/Permissions/Questions/Errors),
+// in-app sound toggles (Agent/Permissions/Questions/Errors/Interface), the
+// question submit key (Enter / Mod+Enter, T69), sound pack + master volume
+// (T40), theme preset (T40), hidden model ids and the model picker's
 // favourite ids (T18).
 // Backend config and permissions remain the source of truth for anything
 // security/model-related; nothing here is read by the Rust host.
@@ -48,6 +49,15 @@ export type InterfaceLayout = 'side' | 'top';
  * alternate chord (Alt+Enter) always does the other one.
  */
 export type FollowUpBehavior = 'steer' | 'queue';
+/**
+ * T69 (OpenCode `general.questionSubmitKey`): which Enter submits the agent's
+ * question form. `enter` (default) — Enter submits and Shift+Enter adds a
+ * newline / selects a focused choice. `modEnter` — Mod+Enter (⌘Enter on
+ * macOS, Ctrl+Enter elsewhere) submits, while plain Enter selects a focused
+ * choice or adds a newline in the custom answer. Mod+Enter always submits in
+ * both modes.
+ */
+export type QuestionSubmitKey = 'enter' | 'modEnter';
 
 export interface UiPreferences {
   /** Enable browser spellcheck on the composer textarea (default ON). */
@@ -61,6 +71,8 @@ export interface UiPreferences {
   autoAcceptPermissions: boolean;
   /** T55: what Enter does while a turn runs — steer the running turn (default) or queue a follow-up. */
   followUpBehavior: FollowUpBehavior;
+  /** T69: key that submits the agent question dock — Enter (default) or Mod+Enter. */
+  questionSubmitKey: QuestionSubmitKey;
   /** Dark (default), Light, or System (follows prefers-color-scheme live). */
   colorScheme: ColorSchemePref;
   /** Curated dark-scheme palette (T40): default / midnight / graphite / warm. Light uses Daylight. */
@@ -76,10 +88,12 @@ export interface UiPreferences {
   /** Desktop notification toggles — only fire while the app is unfocused/hidden. */
   notifyAgent: boolean;
   notifyPermissions: boolean;
+  notifyQuestions: boolean;
   notifyErrors: boolean;
   /** In-app synthesized chimes (Web Audio) per event. */
   soundAgent: boolean;
   soundPermissions: boolean;
+  soundQuestions: boolean;
   soundErrors: boolean;
   soundInterface: boolean;
   /** Synthesized chime pack (T40): default / soft / crisp. */
@@ -112,6 +126,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   spellcheck: true,
   autoAcceptPermissions: false,
   followUpBehavior: 'steer',
+  questionSubmitKey: 'enter',
   colorScheme: 'dark',
   themePreset: DEFAULT_THEME_PRESET,
   zoom: 100,
@@ -120,9 +135,11 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   codeFont: 'system',
   notifyAgent: true,
   notifyPermissions: true,
+  notifyQuestions: true,
   notifyErrors: false,
   soundAgent: true,
   soundPermissions: true,
+  soundQuestions: true,
   soundErrors: false,
   soundInterface: false,
   soundPack: DEFAULT_SOUND_PACK,
@@ -149,6 +166,27 @@ export const FOLLOW_UP_BEHAVIOR_OPTIONS: ReadonlyArray<readonly [FollowUpBehavio
 
 /** T55 short hint under the Follow-up behavior segmented control. */
 export const FOLLOW_UP_BEHAVIOR_NOTE = 'Enter while busy. Alt+Enter does the other.';
+
+/**
+ * T69 Preferences → "Submit question answers with" options. OpenCode labels
+ * the second choice by its chord (`⌘Enter` on macOS, `Ctrl+Enter` elsewhere).
+ */
+export function questionSubmitKeyOptions(
+  isMac: boolean,
+): ReadonlyArray<readonly [QuestionSubmitKey, string]> {
+  return [
+    ['enter', 'Enter'],
+    ['modEnter', isMac ? '⌘Enter' : 'Ctrl+Enter'],
+  ];
+}
+
+/** T69 short hint under the submit-key segmented control. */
+export function questionSubmitKeyNote(pref: QuestionSubmitKey, isMac: boolean): string {
+  if (pref === 'modEnter') {
+    return `${isMac ? '⌘' : 'Ctrl+'}Enter submits. Enter selects a choice or adds a newline.`;
+  }
+  return 'Enter submits. Shift+Enter adds a newline.';
+}
 
 export const ZOOM_OPTIONS: ReadonlyArray<readonly [ZoomPercent, string]> = [
   [90, '90%'],
@@ -247,6 +285,7 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
   const codeFontOk = CODE_FONT_OPTIONS.some(([value]) => value === raw.codeFont);
   const layoutOk = raw.interfaceLayout === 'side' || raw.interfaceLayout === 'top';
   const followUpOk = raw.followUpBehavior === 'steer' || raw.followUpBehavior === 'queue';
+  const submitKeyOk = raw.questionSubmitKey === 'enter' || raw.questionSubmitKey === 'modEnter';
   const openTabs = normalizeOpenTabs(raw.openTabs).slice(0, MAX_OPEN_TABS);
   const activeTabId = normalizeActiveTabId(openTabs, raw.activeTabId);
   return {
@@ -256,6 +295,10 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     followUpBehavior: followUpOk
       ? (raw.followUpBehavior as FollowUpBehavior)
       : DEFAULT_PREFERENCES.followUpBehavior,
+    // T69: missing/corrupt values fall back to the OpenCode default (Enter).
+    questionSubmitKey: submitKeyOk
+      ? (raw.questionSubmitKey as QuestionSubmitKey)
+      : DEFAULT_PREFERENCES.questionSubmitKey,
     colorScheme: schemeOk ? (raw.colorScheme as ColorSchemePref) : DEFAULT_PREFERENCES.colorScheme,
     // T40: unknown/corrupt presets & packs fall back to Default; volume clamps to 0–100.
     themePreset: normalizeThemePreset(raw.themePreset),
@@ -268,9 +311,11 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     codeFont: codeFontOk ? (raw.codeFont as CodeFontId) : DEFAULT_PREFERENCES.codeFont,
     notifyAgent: boolOr(raw.notifyAgent, DEFAULT_PREFERENCES.notifyAgent),
     notifyPermissions: boolOr(raw.notifyPermissions, DEFAULT_PREFERENCES.notifyPermissions),
+    notifyQuestions: boolOr(raw.notifyQuestions, DEFAULT_PREFERENCES.notifyQuestions),
     notifyErrors: boolOr(raw.notifyErrors, DEFAULT_PREFERENCES.notifyErrors),
     soundAgent: boolOr(raw.soundAgent, DEFAULT_PREFERENCES.soundAgent),
     soundPermissions: boolOr(raw.soundPermissions, DEFAULT_PREFERENCES.soundPermissions),
+    soundQuestions: boolOr(raw.soundQuestions, DEFAULT_PREFERENCES.soundQuestions),
     soundErrors: boolOr(raw.soundErrors, DEFAULT_PREFERENCES.soundErrors),
     soundInterface: boolOr(raw.soundInterface, DEFAULT_PREFERENCES.soundInterface),
     soundPack: normalizeSoundPack(raw.soundPack),
