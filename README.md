@@ -464,7 +464,6 @@ The desktop studio in the shared **Codex Dark** theme — neutral-gray surfaces,
     </td>
   </tr>
   <tr>
-AD
     <td colspan="2" valign="top">
       <img src="docs/screenshots/worktree-menu-940.webp" width="100%" alt="TruongCode at 940×640 with the worktree picker open above the composer: the 430px portal is clamped inside the viewport, its checkout list scrolls independently and the New worktree name input, base select and Create &amp; open worktree button stay visible; the composer project row shows TruongCode and Worktrees">
       <p align="center"><sub><b>940×640 · Worktree picker</b> · the portal flips/clamps inside the viewport, the checkout list scrolls on its own and the create form stays reachable; no horizontal overflow</sub></p>
@@ -482,7 +481,6 @@ AD
   </tr>
   <tr>
     <td colspan="2" valign="top">
-AD
       <img src="docs/screenshots/settings-worktrees-940.webp" width="100%" alt="TruongCode Settings → Worktrees at 940×640: the 12-tab vertical rail fits, the repository strip and worktree rows wrap cleanly within the panel, and the Open/Remove actions plus New worktree form remain reachable with no horizontal page overflow">
       <p align="center"><sub><b>940×640 · Settings → Worktrees</b> · 12-tab rail, wrapped worktree rows, action buttons, create form and remove alertdialog all fit the 940×640 minimum window without horizontal overflow</sub></p>
     </td>
