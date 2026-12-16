@@ -29,6 +29,7 @@ pub mod attachments;
 pub mod bridge;
 pub mod browser;
 pub mod browser_diag;
+pub mod browser_downloads;
 pub mod browser_har;
 pub mod browser_screenshot;
 pub mod browser_snapshot;
@@ -70,6 +71,9 @@ pub use browser::{
     BrowserTabInfo, BROWSER_STATE_EVENT, BROWSER_WEBVIEW_LABEL_PREFIX,
 };
 pub use browser_diag::{ConsoleDiagnostics, ConsoleEntry, NetworkDiagnostics, NetworkEntry};
+pub use browser_downloads::{
+    BrowserDownload, BrowserDownloads, DownloadStatus, BROWSER_DOWNLOAD_EVENT,
+};
 pub use commands::{
     add_permission_rule, answer_question, apply_opencode_mcp_import, begin_new_thread, bootstrap,
     cancel_turn, compact_now, complete_setup, create_worktree, delete_custom_agent,
@@ -394,5 +398,9 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             browser::browser_network,
             browser::browser_har,
             browser::export_browser_har,
+            browser::browser_downloads,
+            browser::clear_browser_downloads,
+            browser::open_browser_download,
+            browser::reveal_browser_download,
         ])
 }

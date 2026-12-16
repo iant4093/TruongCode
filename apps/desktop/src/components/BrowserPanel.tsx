@@ -34,6 +34,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Download,
   ExternalLink,
   Globe2,
   Info,
@@ -49,8 +50,10 @@ import {
 } from 'lucide-react';
 import {
   EMPTY_BROWSER_STATE,
+  EMPTY_BROWSER_DOWNLOADS,
   browserBack,
   buildBrowserHar,
+  clearBrowserDownloads,
   exportBrowserHar,
   browserFind,
   browserForward,
@@ -63,19 +66,31 @@ import {
   focusBrowser,
   focusBrowserTab,
   getBrowserState,
+  listenBrowserDownload,
   listenBrowserState,
   navigateBrowser,
+  openBrowserDownload,
   openBrowserExternal,
   openBrowserTab,
   pickBrowserHarPath,
+  readBrowserDownloads,
   readBrowserSelection,
   readBrowserConsole,
   readBrowserNetwork,
+  revealBrowserDownload,
   setBrowserBounds,
+  type BrowserDownload,
+  type BrowserDownloadsSnapshot,
   type BrowserConsoleDiagnostics,
   type BrowserNetworkDiagnostics,
   type BrowserState,
 } from '../contract';
+import {
+  BROWSER_DOWNLOADS_CLEARED_NOTICE,
+  applyDownloadEvent,
+  downloadCounts,
+  downloadToggleLabel,
+} from '../lib/browserDownloads';
 import {
   BROWSER_EMPTY_SELECTION_NOTICE,
   browserFindCountLabel,
@@ -108,6 +123,10 @@ import {
   harExportFilename,
   harExportSavedNotice,
 } from '../lib/browserHar';
+import {
+  BrowserDownloads,
+  type BrowserDownloadActionBusy,
+} from './BrowserDownloads';
 import {
   BrowserDiagnostics,
   type BrowserDiagnosticsTab,
@@ -147,6 +166,19 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
   const [diagError, setDiagError] = useState('');
   // T88: HAR export/copy (build + save dialog / clipboard) is in flight.
   const [harBusy, setHarBusy] = useState(false);
+  // T95: manager-level Downloads sheet (list, live events, clear/open/reveal).
+  const [downloadsOpen, setDownloadsOpen] = useState(false);
+  const [downloadList, setDownloadList] = useState<BrowserDownloadsSnapshot>(
+    EMPTY_BROWSER_DOWNLOADS,
+  );
+  const [downloadsLoading, setDownloadsLoading] = useState(false);
+  const [downloadsClearing, setDownloadsClearing] = useState(false);
+  const [downloadsError, setDownloadsError] = useState('');
+  const [downloadsNotice, setDownloadsNotice] = useState('');
+  const [downloadsNoticeError, setDownloadsNoticeError] = useState(false);
+  const [downloadActionBusy, setDownloadActionBusy] = useState<BrowserDownloadActionBusy | null>(
+    null,
+  );
 
   const browserRef = useRef<BrowserState>(EMPTY_BROWSER_STATE);
   const autoOpenRef = useRef(false);
@@ -157,6 +189,17 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
   findOpenRef.current = findOpen;
   const diagnosticsOpenRef = useRef(false);
   diagnosticsOpenRef.current = diagnosticsOpen;
+  const downloadsOpenRef = useRef(false);
+  downloadsOpenRef.current = downloadsOpen;
+  const downloadListRef = useRef<BrowserDownloadsSnapshot>(EMPTY_BROWSER_DOWNLOADS);
+  downloadListRef.current = downloadList;
+  const downloadsToggleRef = useRef<HTMLButtonElement | null>(null);
+  // Monotonic tokens (like diagnostics): a stale list read is dropped after a
+  // live event/clear/newer read; the busy token prevents overlapping reads.
+  const downloadsSeqRef = useRef(0);
+  const downloadsBusySeqRef = useRef(0);
+  const downloadsClearingRef = useRef(false);
+  const downloadActionBusyRef = useRef(false);
   const diagToggleRef = useRef<HTMLButtonElement | null>(null);
   // Monotonic token: a stale read/clear response is dropped after a tab switch
   // or a newer request (the in-flight token also prevents overlapping polls).
@@ -440,6 +483,153 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
     setDiagError('');
     diagToggleRef.current?.focus();
   }, []);
+
+  // T95: managed browser downloads. A list read is invalidated by a live
+  // `browser-download` event / newer read (the event always wins); events
+  // upsert newest-first and trim to the host's history cap.
+  const refreshDownloads = useCallback(async (silent = false) => {
+    if (!isTauri()) return;
+    if (downloadsBusySeqRef.current !== 0) return;
+    const seq = downloadsSeqRef.current + 1;
+    downloadsSeqRef.current = seq;
+    downloadsBusySeqRef.current = seq;
+    if (!silent) setDownloadsLoading(true);
+    try {
+      const snapshot = await readBrowserDownloads();
+      if (downloadsSeqRef.current !== seq) return;
+      setDownloadList(snapshot);
+      setDownloadsError('');
+    } catch (reason: unknown) {
+      if (downloadsSeqRef.current === seq) setDownloadsError(describeBrowserError(reason));
+    } finally {
+      if (downloadsBusySeqRef.current === seq) {
+        downloadsBusySeqRef.current = 0;
+        setDownloadsLoading(false);
+      }
+    }
+  }, []);
+
+  // Mount: initial badge/list read + live `browser-download` subscription.
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void refreshDownloads(true);
+    void listenBrowserDownload((entry: BrowserDownload) => {
+      if (disposed) return;
+      downloadsSeqRef.current += 1;
+      setDownloadList((previous) => applyDownloadEvent(previous, entry));
+      if (downloadsOpenRef.current) return; // the open sheet updates live
+      if (entry.status === 'completed') {
+        setDownloadsNotice(`Downloaded ${entry.filename}`);
+        setDownloadsNoticeError(false);
+      } else if (entry.status === 'failed') {
+        setDownloadsNotice(`Download failed: ${entry.filename}`);
+        setDownloadsNoticeError(true);
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [refreshDownloads]);
+
+  // Opening the Browser panel (or returning to the workbench) refreshes the
+  // badge/history; a closed panel does not poll but events still arrive.
+  useEffect(() => {
+    if (!open || !isTauri()) return;
+    void refreshDownloads(true);
+  }, [open, refreshDownloads]);
+
+  // While the sheet is open + visible: one read on open and a quiet 1.5 s poll
+  // as a fallback for missed events; no overlapping reads; stops when hidden.
+  useEffect(() => {
+    if (!open || !active || !downloadsOpen || !isTauri()) return;
+    void refreshDownloads();
+    const timer = window.setInterval(() => {
+      void refreshDownloads(true);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [open, active, downloadsOpen, refreshDownloads]);
+
+  useEffect(() => {
+    if (downloadsNotice === '') return;
+    const timer = window.setTimeout(() => setDownloadsNotice(''), 4200);
+    return () => window.clearTimeout(timer);
+  }, [downloadsNotice]);
+
+  const closeDownloads = useCallback((refocus = true) => {
+    setDownloadsOpen(false);
+    setDownloadsError('');
+    setDownloadsNotice('');
+    if (refocus) downloadsToggleRef.current?.focus();
+  }, []);
+
+  const openDownloads = useCallback(() => {
+    // Sheet is docked below the page like Diagnostics; only one sheet at a time
+    // so the native page rect always shrinks once and the layout stays calm.
+    setDiagnosticsOpen(false);
+    setDiagError('');
+    setDownloadsError('');
+    setDownloadsNotice('');
+    setDownloadsOpen(true);
+    void refreshDownloads();
+  }, [refreshDownloads]);
+
+  const toggleDownloads = useCallback(() => {
+    if (downloadsOpenRef.current) closeDownloads();
+    else openDownloads();
+  }, [closeDownloads, openDownloads]);
+
+  async function handleClearDownloads() {
+    if (!isTauri() || downloadsClearingRef.current) return;
+    downloadsClearingRef.current = true;
+    setDownloadsClearing(true);
+    setDownloadsError('');
+    setDownloadsNotice('');
+    const seq = downloadsSeqRef.current + 1;
+    downloadsSeqRef.current = seq;
+    try {
+      const snapshot = await clearBrowserDownloads();
+      if (downloadsSeqRef.current === seq) {
+        setDownloadList(snapshot);
+        setDownloadsNotice(BROWSER_DOWNLOADS_CLEARED_NOTICE);
+        setDownloadsNoticeError(false);
+      } else {
+        // A live event landed during the clear: re-read the authoritative list.
+        void refreshDownloads();
+      }
+    } catch (reason: unknown) {
+      if (downloadsSeqRef.current === seq) {
+        setDownloadsError(`Could not clear download history: ${describeBrowserError(reason)}`);
+      }
+    } finally {
+      downloadsClearingRef.current = false;
+      setDownloadsClearing(false);
+    }
+  }
+
+  async function handleDownloadAction(id: string, action: 'open' | 'reveal') {
+    if (!isTauri() || downloadActionBusyRef.current) return;
+    downloadActionBusyRef.current = true;
+    setDownloadActionBusy({ id, action });
+    setDownloadsNotice('');
+    try {
+      if (action === 'open') await openBrowserDownload(id);
+      else await revealBrowserDownload(id);
+    } catch (reason: unknown) {
+      setDownloadsNotice(`Could not ${action} the download: ${describeBrowserError(reason)}`);
+      setDownloadsNoticeError(true);
+    } finally {
+      downloadActionBusyRef.current = false;
+      setDownloadActionBusy(null);
+    }
+  }
 
   // Native-webview frame sync. Runs one rAF loop while the panel is open:
   //   * hides the native view whenever App state (`active`) or a transient DOM
@@ -791,6 +981,12 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
         diagToggleRef.current?.focus();
         return;
       }
+      if (downloadsOpenRef.current) {
+        event.preventDefault();
+        event.stopPropagation();
+        closeDownloads();
+        return;
+      }
       if (inField) return; // the URL input handles its own Escape (revert + blur)
       event.preventDefault();
       event.stopPropagation();
@@ -1064,6 +1260,10 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
             disabled={!browser.page_open}
             onClick={() => {
               setDiagError('');
+              // T95: Diagnostics and Downloads are mutually exclusive sheets
+              // docked below the page; opening one closes the other.
+              setDownloadsOpen(false);
+              setDownloadsNotice('');
               setDiagnosticsOpen((value) => !value);
             }}
             data-browser-diagnostics-toggle
@@ -1081,6 +1281,46 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
                   {count}
                 </span>
               ) : null;
+            })()}
+          </button>
+          <button
+            ref={downloadsToggleRef}
+            type="button"
+            className={`browser-tool-button${downloadsOpen ? ' is-active' : ''}`}
+            aria-label={downloadToggleLabel(downloadList.entries)}
+            aria-expanded={downloadsOpen}
+            aria-controls="browser-downloads"
+            aria-pressed={downloadsOpen}
+            title="Downloads: files from pages are saved to Downloads/TruongCode — Open, Reveal or clear history"
+            onClick={toggleDownloads}
+            data-browser-downloads-toggle
+          >
+            <Download size={13} aria-hidden="true" />
+            <span>Downloads</span>
+            {(() => {
+              const counts = downloadCounts(downloadList.entries);
+              return (
+                <>
+                  {counts.downloading > 0 && (
+                    <span
+                      className="browser-tool-badge is-active"
+                      title={`${counts.downloading} download${counts.downloading === 1 ? '' : 's'} in progress`}
+                      data-browser-downloads-badge
+                    >
+                      {counts.downloading}
+                    </span>
+                  )}
+                  {counts.failed > 0 && (
+                    <span
+                      className="browser-tool-badge is-error"
+                      title={`${counts.failed} failed download${counts.failed === 1 ? '' : 's'}`}
+                      data-browser-downloads-failed-badge
+                    >
+                      {counts.failed}
+                    </span>
+                  )}
+                </>
+              );
             })()}
           </button>
           <span className="browser-tools-spacer" />
@@ -1214,6 +1454,21 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
           </div>
         )}
 
+        {downloadsNotice.length > 0 && !downloadsOpen && (
+          <div
+            className={`browser-notice${downloadsNoticeError ? ' is-error' : ''}`}
+            role={downloadsNoticeError ? 'alert' : 'status'}
+            data-browser-downloads-notice
+          >
+            {downloadsNoticeError ? (
+              <AlertTriangle size={13} aria-hidden="true" />
+            ) : (
+              <Download size={13} aria-hidden="true" />
+            )}
+            <span>{downloadsNotice}</span>
+          </div>
+        )}
+
         <div className="browser-content" ref={contentRef} data-browser-content>
           {!browser.page_open ? (
             <div className="browser-empty">
@@ -1228,7 +1483,11 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
               </p>
               <ul className="browser-empty-list">
                 <li>Camera, microphone, location, notifications and clipboard requests are denied.</li>
-                <li>Pop-ups and downloads are blocked. The view is private: no cookies or storage persist.</li>
+                <li>
+                  Pop-ups are blocked. Downloads are saved to <strong>Downloads/TruongCode</strong>{' '}
+                  with safe names — use <strong>Downloads</strong> to open, reveal or clear them.
+                </li>
+                <li>The view is private: no cookies or storage persist. Downloaded files are untrusted.</li>
                 <li>Agents can drive the page with the browser tools (Browser permission).</li>
               </ul>
             </div>
@@ -1256,6 +1515,23 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
             onExportHar={() => void handleExportHar()}
             onCopyHar={() => void handleCopyHar()}
             onClose={closeDiagnostics}
+          />
+        )}
+
+        {downloadsOpen && (
+          <BrowserDownloads
+            entries={downloadList.entries}
+            loading={downloadsLoading}
+            clearing={downloadsClearing}
+            error={downloadsError}
+            notice={downloadsNotice}
+            noticeError={downloadsNoticeError}
+            actionBusy={downloadActionBusy}
+            onRefresh={() => void refreshDownloads()}
+            onClear={() => void handleClearDownloads()}
+            onOpen={(id) => void handleDownloadAction(id, 'open')}
+            onReveal={(id) => void handleDownloadAction(id, 'reveal')}
+            onClose={() => closeDownloads()}
           />
         )}
     </section>

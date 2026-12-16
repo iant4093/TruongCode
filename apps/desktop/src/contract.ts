@@ -3490,3 +3490,91 @@ export const BROWSER_SHOW_PANEL_EVENT = 'browser-show-panel';
 export function listenBrowserShowPanel(handler: () => void): Promise<UnlistenFn> {
   return listen(BROWSER_SHOW_PANEL_EVENT, () => handler());
 }
+
+// ---------------------------------------------------------------------------
+// T95 in-app browser downloads (managed `~/Downloads/TruongCode/`)
+// ---------------------------------------------------------------------------
+
+/** Tauri event carrying one `BrowserDownload` entry (requested or finished). */
+export const BROWSER_DOWNLOAD_EVENT = 'browser-download';
+
+/** Mirrors `MAX_DOWNLOAD_HISTORY` in `browser_downloads.rs`. */
+export const MAX_BROWSER_DOWNLOADS = 100;
+
+/** Lifecycle of a managed download (`on_download` only reports requested +
+ * finished, so there is no byte-progress state). */
+export type BrowserDownloadStatus = 'downloading' | 'completed' | 'failed';
+
+/**
+ * One managed browser download. `url` is the host-sanitized/redacted display
+ * URL (never the raw URL); `filename`/`path` point inside the managed
+ * `~/Downloads/TruongCode/` directory. Downloaded files are untrusted data.
+ */
+export interface BrowserDownload {
+  /** Stable id `dl_<uuid>`; accepted by `open_browser_download` / `reveal_browser_download`. */
+  id: string;
+  /** Browser tab id at request time. */
+  tab_id: string | null;
+  /** Display label of the requesting tab (e.g. `Tab 2`), kept after tab close. */
+  tab_label: string | null;
+  /** Redacted display URL (credentials/secret query values/fragment removed). */
+  url: string;
+  /** Sanitized final filename inside the managed directory. */
+  filename: string;
+  /** Absolute managed destination path. */
+  path: string;
+  status: BrowserDownloadStatus;
+  /** Unix epoch milliseconds when the download was requested. */
+  requested_at: number;
+  /** Unix epoch milliseconds when it finished (completed or failed). */
+  finished_at: number | null;
+  /** Final file size in bytes when verified after completion. */
+  size_bytes: number | null;
+  /** Clean generic failure text; `null` otherwise. */
+  error: string | null;
+}
+
+/** `browser_downloads` / `clear_browser_downloads` result (newest-first). */
+export interface BrowserDownloadsSnapshot {
+  entries: BrowserDownload[];
+  /** History cap (100); live event updates trim to this limit. */
+  max_entries: number;
+}
+
+/** Empty snapshot before the first read / outside Tauri. */
+export const EMPTY_BROWSER_DOWNLOADS: BrowserDownloadsSnapshot = {
+  entries: [],
+  max_entries: MAX_BROWSER_DOWNLOADS,
+};
+
+/** List managed browser downloads, newest first (manager-level; persists across
+ * tab switches/tab close, in memory only). */
+export function readBrowserDownloads(): Promise<BrowserDownloadsSnapshot> {
+  return invoke<BrowserDownloadsSnapshot>('browser_downloads');
+}
+
+/** Clear finished download history (completed + failed entries). Files are
+ * never deleted; in-flight downloads keep running and stay listed. */
+export function clearBrowserDownloads(): Promise<BrowserDownloadsSnapshot> {
+  return invoke<BrowserDownloadsSnapshot>('clear_browser_downloads');
+}
+
+/** Open a completed managed download with the OS default handler (entry id
+ * only; the host re-verifies the file is inside the managed directory and not
+ * a symlink). User-triggered only — nothing is auto-opened. */
+export function openBrowserDownload(id: string): Promise<void> {
+  return invoke<void>('open_browser_download', { id });
+}
+
+/** Reveal a completed managed download in the system file manager (same id-only
+ * containment guard as `openBrowserDownload`). */
+export function revealBrowserDownload(id: string): Promise<void> {
+  return invoke<void>('reveal_browser_download', { id });
+}
+
+/** Subscribe to `browser-download` (one entry per requested/finished event). */
+export function listenBrowserDownload(
+  handler: (entry: BrowserDownload) => void,
+): Promise<UnlistenFn> {
+  return listen<BrowserDownload>(BROWSER_DOWNLOAD_EVENT, (event) => handler(event.payload));
+}

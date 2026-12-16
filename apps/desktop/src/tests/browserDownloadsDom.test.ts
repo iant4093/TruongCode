@@ -1,0 +1,1011 @@
+// @vitest-environment jsdom
+// T95 DOM tests for the Browser dock Downloads sheet.
+//
+// Suite A drives the presentational <BrowserDownloads> directly: newest-first
+// rows/status pills/meta/sizes/failure reasons, bounded + literal untrusted
+// text, Open/Reveal enablement + per-row busy state, Clear history enablement
+// and busy state, empty/loading/error/notice states, and explicit callbacks.
+//
+// Suite B drives the real <BrowserPanel> with a mocked Tauri contract: the
+// Downloads toggle + live badges, manager-level list read, sheet-as-sibling
+// layout (so the native page is re-framed), mutual exclusion with Diagnostics,
+// Escape order (sheet → panel), live `browser-download` event updates (badge,
+// in-place finish, inline notices while closed), Clear history busy/error/
+// retry, read-error retry, Open/Reveal id-only commands with error notices,
+// and 1.5 s polling only while the sheet is open.
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { BrowserDownloads, type BrowserDownloadsProps } from '../components/BrowserDownloads';
+import { BrowserPanel } from '../components/BrowserPanel';
+import {
+  clearBrowserDownloads,
+  getBrowserState,
+  listenBrowserDownload,
+  listenBrowserShowPanel,
+  listenBrowserState,
+  openBrowserDownload,
+  openBrowserTab,
+  readBrowserDownloads,
+  readBrowserConsole,
+  readBrowserNetwork,
+  readBrowserSelection,
+  revealBrowserDownload,
+  setBrowserBounds,
+  type BrowserDownload,
+  type BrowserDownloadStatus,
+  type BrowserDownloadsSnapshot,
+  type BrowserState,
+} from '../contract';
+
+vi.mock('../lib/tauri', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../lib/tauri')>();
+  return { ...actual, isTauri: () => true };
+});
+
+vi.mock('../contract', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../contract')>();
+  return {
+    ...actual,
+    getBrowserState: vi.fn(),
+    listenBrowserState: vi.fn(),
+    listenBrowserShowPanel: vi.fn(),
+    listenBrowserDownload: vi.fn(),
+    setBrowserBounds: vi.fn(),
+    focusBrowser: vi.fn(),
+    openBrowserTab: vi.fn(),
+    navigateBrowser: vi.fn(),
+    browserBack: vi.fn(),
+    browserForward: vi.fn(),
+    browserReload: vi.fn(),
+    browserStop: vi.fn(),
+    browserZoom: vi.fn(),
+    browserFind: vi.fn(),
+    clearBrowserFind: vi.fn(),
+    closeBrowserTab: vi.fn(),
+    focusBrowserTab: vi.fn(),
+    openBrowserExternal: vi.fn(),
+    readBrowserSelection: vi.fn(),
+    clearBrowserSelection: vi.fn(),
+    readBrowserConsole: vi.fn(),
+    readBrowserNetwork: vi.fn(),
+    buildBrowserHar: vi.fn(),
+    exportBrowserHar: vi.fn(),
+    pickBrowserHarPath: vi.fn(),
+    readBrowserDownloads: vi.fn(),
+    clearBrowserDownloads: vi.fn(),
+    openBrowserDownload: vi.fn(),
+    revealBrowserDownload: vi.fn(),
+  };
+});
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const NOW = Date.now();
+
+function makeEntry(overrides: Partial<BrowserDownload> = {}): BrowserDownload {
+  return {
+    id: 'dl_default',
+    tab_id: 'tab_one',
+    tab_label: 'Tab 1',
+    url: 'http://127.0.0.1:4188/files/report.pdf?token=REDACTED',
+    filename: 'report.pdf',
+    path: '/Users/alice/Downloads/TruongCode/report.pdf',
+    status: 'completed',
+    requested_at: NOW - 65_000,
+    finished_at: NOW - 60_000,
+    size_bytes: 1536,
+    error: null,
+    ...overrides,
+  };
+}
+
+function makeDownloading(overrides: Partial<BrowserDownload> = {}): BrowserDownload {
+  return makeEntry({
+    id: 'dl_downloading',
+    filename: 'archive.zip',
+    url: 'http://127.0.0.1:4188/files/archive.zip',
+    tab_label: 'Tab 2',
+    status: 'downloading',
+    requested_at: NOW - 3_000,
+    finished_at: null,
+    size_bytes: null,
+    ...overrides,
+  });
+}
+
+function makeFailed(overrides: Partial<BrowserDownload> = {}): BrowserDownload {
+  return makeEntry({
+    id: 'dl_failed',
+    filename: 'broken.bin',
+    url: 'http://127.0.0.1:4188/files/broken.bin',
+    tab_label: 'Tab 1',
+    status: 'failed',
+    requested_at: NOW - 130_000,
+    finished_at: NOW - 125_000,
+    size_bytes: null,
+    error: 'The download failed.',
+    ...overrides,
+  });
+}
+
+function snapshot(
+  entries: BrowserDownload[],
+  max_entries = 100,
+): BrowserDownloadsSnapshot {
+  return { entries, max_entries };
+}
+
+let container: HTMLDivElement;
+let root: Root;
+
+function click(node: Element): void {
+  act(() => {
+    (node as HTMLElement).click();
+  });
+}
+
+function press(node: Element, key: string, init: KeyboardEventInit = {}): void {
+  act(() => {
+    node.dispatchEvent(
+      new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }),
+    );
+  });
+}
+
+async function settle(rounds = 8): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+}
+
+function q(selector: string): HTMLElement | null {
+  return container.querySelector<HTMLElement>(selector);
+}
+
+function qa(selector: string): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(selector));
+}
+
+beforeEach(() => {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.clearAllMocks();
+  vi.useRealTimers();
+  delete (window as unknown as { __t95pwn?: unknown }).__t95pwn;
+});
+
+// ---------------------------------------------------------------------------
+// Suite A — presentational <BrowserDownloads>
+// ---------------------------------------------------------------------------
+
+function renderSheet(
+  entries: BrowserDownload[],
+  props: Partial<BrowserDownloadsProps> = {},
+) {
+  const callbacks = {
+    onRefresh: vi.fn(),
+    onClear: vi.fn(),
+    onOpen: vi.fn(),
+    onReveal: vi.fn(),
+    onClose: vi.fn(),
+  };
+  act(() => {
+    root.render(
+      createElement(BrowserDownloads, {
+        entries,
+        loading: false,
+        clearing: false,
+        error: '',
+        notice: '',
+        actionBusy: null,
+        ...callbacks,
+        ...props,
+      }),
+    );
+  });
+  return callbacks;
+}
+
+const DOWNLOADING = makeDownloading();
+const COMPLETED = makeEntry();
+const FAILED = makeFailed();
+const XSS_FILENAME = '<img src=x onerror="window.__t95pwn=1">.bin';
+
+describe('T95 BrowserDownloads — sheet rendering', () => {
+  it('renders newest-first rows with status pills, meta, sizes, reasons and literal untrusted text', () => {
+    const xss = makeFailed({
+      id: 'dl_xss',
+      filename: XSS_FILENAME,
+      url: 'http://127.0.0.1:4188/x?token=REDACTED',
+      tab_label: 'Tab 9',
+      error: 'The download failed.',
+    });
+    renderSheet([DOWNLOADING, COMPLETED, FAILED, xss]);
+
+    expect(q('[data-browser-downloads]')).not.toBeNull();
+    expect(q('[data-browser-dl-summary]')?.textContent).toBe(
+      '1 downloading · 1 completed · 2 failed',
+    );
+    const rows = qa('[data-browser-dl-row]');
+    expect(rows.map((row) => row.getAttribute('data-browser-dl-row'))).toEqual([
+      'dl_downloading',
+      'dl_default',
+      'dl_failed',
+      'dl_xss',
+    ]);
+    expect(rows.map((row) => row.getAttribute('data-browser-dl-status'))).toEqual([
+      'downloading',
+      'completed',
+      'failed',
+      'failed',
+    ]);
+
+    // Status pills carry the human labels.
+    expect(qa('[data-browser-dl-status-pill]').map((pill) => pill.textContent?.trim())).toEqual([
+      'Downloading',
+      'Completed',
+      'Failed',
+      'Failed',
+    ]);
+    // Rows expose filenames; untrusted markup is rendered as text, never HTML.
+    expect(qa('[data-browser-dl-filename]').map((node) => node.textContent)).toEqual([
+      'archive.zip',
+      'report.pdf',
+      'broken.bin',
+      XSS_FILENAME,
+    ]);
+    expect(container.querySelector('img')).toBeNull();
+    expect((window as unknown as { __t95pwn?: unknown }).__t95pwn).toBeUndefined();
+
+    // Completed row shows host, tab, relative time, size and the bounded URL.
+    const completedRow = q('[data-browser-dl-row="dl_default"]');
+    expect(completedRow?.querySelector('[data-browser-dl-host]')?.textContent).toBe(
+      '127.0.0.1:4188',
+    );
+    expect(completedRow?.querySelector('[data-browser-dl-tab]')?.textContent).toBe('Tab 1');
+    expect(completedRow?.querySelector('[data-browser-dl-size]')?.textContent).toBe('1.5 KB');
+    expect(completedRow?.querySelector('[data-browser-dl-url]')?.textContent).toBe(
+      'http://127.0.0.1:4188/files/report.pdf?token=REDACTED',
+    );
+    expect(completedRow?.querySelector('[data-browser-dl-time]')?.textContent).toBe('1 min ago');
+    // Failed row shows the generic reason and no size; downloading has neither.
+    const failedRow = q('[data-browser-dl-row="dl_failed"]');
+    expect(failedRow?.querySelector('[data-browser-dl-reason]')?.textContent).toBe(
+      'The download failed.',
+    );
+    expect(failedRow?.querySelector('[data-browser-dl-size]')).toBeNull();
+    const downloadingRow = q('[data-browser-dl-row="dl_downloading"]');
+    expect(downloadingRow?.querySelector('[data-browser-dl-size]')).toBeNull();
+    expect(downloadingRow?.querySelector('[data-browser-dl-reason]')).toBeNull();
+    // Host + footnote copy.
+    expect(q('[data-browser-dl-foot]')?.textContent).toContain('~/Downloads/TruongCode');
+    expect(q('[data-browser-dl-foot]')?.textContent).toContain('untrusted');
+    expect(q('[data-browser-dl-foot]')?.textContent).toContain('Nothing is opened automatically');
+    // Literal URL rendering: no injected anchors/scripts.
+    expect(container.querySelectorAll('a, script')).toHaveLength(0);
+  });
+
+  it('enables Open/Reveal only for completed rows and forwards the entry id', () => {
+    const callbacks = renderSheet([DOWNLOADING, COMPLETED, FAILED]);
+    const openCompleted = q('[data-browser-dl-open="dl_default"]') as HTMLButtonElement;
+    const revealCompleted = q('[data-browser-dl-reveal="dl_default"]') as HTMLButtonElement;
+    expect(openCompleted.disabled).toBe(false);
+    expect(revealCompleted.disabled).toBe(false);
+    expect(openCompleted.getAttribute('aria-label')).toBe('Open report.pdf');
+    expect(revealCompleted.getAttribute('aria-label')).toBe(
+      'Reveal report.pdf in the file manager',
+    );
+    expect(openCompleted.textContent).toContain('Open');
+    expect(revealCompleted.textContent).toContain('Reveal');
+
+    for (const id of ['dl_downloading', 'dl_failed']) {
+      const openButton = q(`[data-browser-dl-open="${id}"]`) as HTMLButtonElement;
+      const revealButton = q(`[data-browser-dl-reveal="${id}"]`) as HTMLButtonElement;
+      expect(openButton.disabled).toBe(true);
+      expect(revealButton.disabled).toBe(true);
+      expect(openButton.getAttribute('title')).toContain(
+        id === 'dl_downloading' ? 'Wait for the download' : 'failed',
+      );
+      click(openButton);
+      click(revealButton);
+    }
+    expect(callbacks.onOpen).not.toHaveBeenCalled();
+    expect(callbacks.onReveal).not.toHaveBeenCalled();
+
+    click(openCompleted);
+    click(revealCompleted);
+    expect(callbacks.onOpen).toHaveBeenCalledTimes(1);
+    expect(callbacks.onOpen).toHaveBeenCalledWith('dl_default');
+    expect(callbacks.onReveal).toHaveBeenCalledTimes(1);
+    expect(callbacks.onReveal).toHaveBeenCalledWith('dl_default');
+  });
+
+  it('shows per-row busy state and disables both actions while an Open/Reveal is in flight', () => {
+    const callbacks = renderSheet([COMPLETED, makeEntry({ id: 'dl_second', filename: 'second.pdf' })], {
+      actionBusy: { id: 'dl_default', action: 'open' },
+    });
+    const opening = q('[data-browser-dl-open="dl_default"]') as HTMLButtonElement;
+    expect(opening.disabled).toBe(true);
+    expect(opening.textContent).toContain('Opening…');
+    expect(opening.getAttribute('aria-busy')).toBeNull();
+    expect(q('[data-browser-dl-row="dl_default"]')?.getAttribute('aria-busy')).toBe('true');
+    // Any row-level action disables the other row's actions too (no overlap).
+    const other = q('[data-browser-dl-open="dl_second"]') as HTMLButtonElement;
+    expect(other.disabled).toBe(true);
+    click(opening);
+    click(other);
+    expect(callbacks.onOpen).not.toHaveBeenCalled();
+
+    // Reveal busy state mirrors it.
+    act(() => {
+      root.render(
+        createElement(BrowserDownloads, {
+          entries: [COMPLETED],
+          loading: false,
+          clearing: false,
+          error: '',
+          notice: '',
+          actionBusy: { id: 'dl_default', action: 'reveal' },
+          ...callbacks,
+        }),
+      );
+    });
+    const revealing = q('[data-browser-dl-reveal="dl_default"]') as HTMLButtonElement;
+    expect(revealing.disabled).toBe(true);
+    expect(revealing.textContent).toContain('Revealing…');
+  });
+
+  it('disables Clear history unless something is finished and shows clearing busy state', () => {
+    const callbacks = renderSheet([DOWNLOADING]);
+    const onlyActive = q('[data-browser-dl-clear]') as HTMLButtonElement;
+    expect(onlyActive.disabled).toBe(true);
+    expect(onlyActive.getAttribute('title')).toContain('in-flight');
+    expect(onlyActive.getAttribute('aria-label')).toBe('Clear history');
+    click(onlyActive);
+    expect(callbacks.onClear).not.toHaveBeenCalled();
+
+    act(() => {
+      root.render(
+        createElement(BrowserDownloads, {
+          entries: [DOWNLOADING, COMPLETED, FAILED],
+          loading: false,
+          clearing: false,
+          error: '',
+          notice: '',
+          actionBusy: null,
+          ...callbacks,
+        }),
+      );
+    });
+    const enabled = q('[data-browser-dl-clear]') as HTMLButtonElement;
+    expect(enabled.disabled).toBe(false);
+    expect(enabled.textContent).toContain('Clear history');
+    expect(enabled.getAttribute('title')).toContain('Files stay in Downloads/TruongCode');
+    click(enabled);
+    expect(callbacks.onClear).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      root.render(
+        createElement(BrowserDownloads, {
+          entries: [DOWNLOADING, COMPLETED, FAILED],
+          loading: false,
+          clearing: true,
+          error: '',
+          notice: '',
+          actionBusy: null,
+          ...callbacks,
+        }),
+      );
+    });
+    const clearing = q('[data-browser-dl-clear]') as HTMLButtonElement;
+    expect(clearing.disabled).toBe(true);
+    expect(clearing.textContent).toContain('Clearing…');
+    expect(clearing.getAttribute('aria-busy')).toBe('true');
+    expect(q('[data-browser-downloads]')?.getAttribute('aria-busy')).toBe('true');
+    click(clearing);
+    expect(callbacks.onClear).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders empty and loading states, and an error alert with Retry', () => {
+    const callbacks = renderSheet([]);
+    expect(q('[data-browser-dl-empty]')?.textContent).toContain('No downloads yet.');
+    expect(q('[data-browser-dl-empty]')?.textContent).toContain('Downloads/TruongCode');
+    expect(q('[data-browser-dl-list]')).toBeNull();
+    expect(q('[data-browser-dl-clear]')?.hasAttribute('disabled')).toBe(true);
+    expect(q('[data-browser-dl-summary]')?.textContent).toBe('0 downloads');
+    // Close button calls onClose.
+    click(q('[data-browser-dl-close]') as HTMLElement);
+    expect(callbacks.onClose).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      root.render(
+        createElement(BrowserDownloads, {
+          entries: [],
+          loading: true,
+          clearing: false,
+          error: '',
+          notice: '',
+          actionBusy: null,
+          ...callbacks,
+        }),
+      );
+    });
+    expect(q('[data-browser-dl-loading]')?.textContent).toContain('Loading downloads…');
+    expect(q('[data-browser-dl-empty]')).toBeNull();
+
+    act(() => {
+      root.render(
+        createElement(BrowserDownloads, {
+          entries: [COMPLETED],
+          loading: false,
+          clearing: false,
+          error: 'Could not read downloads: host unavailable',
+          notice: '',
+          actionBusy: null,
+          ...callbacks,
+        }),
+      );
+    });
+    const alert = q('[data-browser-dl-error]');
+    expect(alert?.getAttribute('role')).toBe('alert');
+    expect(alert?.textContent).toContain('Could not read downloads: host unavailable');
+    // Rows stay visible while the error banner is shown (partial-failure UX).
+    expect(qa('[data-browser-dl-row]')).toHaveLength(1);
+    click(q('[data-browser-dl-retry]') as HTMLElement);
+    expect(callbacks.onRefresh).toHaveBeenCalledTimes(1);
+    click(q('[data-browser-dl-refresh]') as HTMLElement);
+    expect(callbacks.onRefresh).toHaveBeenCalledTimes(2);
+  });
+
+  it('renders info/error notices with the right role and never closes on them', () => {
+    const callbacks = renderSheet([COMPLETED], {
+      notice: 'Download history cleared. Files stay in Downloads/TruongCode.',
+    });
+    const info = q('[data-browser-dl-notice]');
+    expect(info?.getAttribute('role')).toBe('status');
+    expect(info?.textContent).toContain('Files stay in Downloads/TruongCode');
+    expect(info?.classList.contains('is-error')).toBe(false);
+
+    act(() => {
+      root.render(
+        createElement(BrowserDownloads, {
+          entries: [COMPLETED],
+          loading: false,
+          clearing: false,
+          error: '',
+          notice: 'Could not open the download: The downloaded file is no longer there.',
+          noticeError: true,
+          actionBusy: null,
+          ...callbacks,
+        }),
+      );
+    });
+    const error = q('[data-browser-dl-notice]');
+    expect(error?.getAttribute('role')).toBe('alert');
+    expect(error?.classList.contains('is-error')).toBe(true);
+    expect(error?.textContent).toContain('Could not open the download');
+    expect(q('[data-browser-dl-error]')).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Suite B — real <BrowserPanel> with mocked Tauri contract
+// ---------------------------------------------------------------------------
+
+const TAB_ONE = 'tab_one';
+const TAB_TWO = 'tab_two';
+
+function stateFor(tabId: string, url: string, title: string): BrowserState {
+  return {
+    page_open: true,
+    url,
+    title,
+    loading: false,
+    can_go_back: false,
+    can_go_forward: false,
+    error: null,
+    zoom: 1,
+    tabs: [
+      {
+        id: tabId,
+        title,
+        url,
+        loading: false,
+        page_open: true,
+        active: true,
+        zoom: 1,
+      },
+    ],
+    active_tab_id: tabId,
+  };
+}
+
+const STATE_ONE = stateFor(TAB_ONE, 'http://127.0.0.1:4188/downloads.html', 'Downloads fixture');
+
+let lastStateHandler: ((state: BrowserState) => void) | null = null;
+let downloadEventHandler: ((entry: BrowserDownload) => void) | null = null;
+
+async function renderPanel(
+  state: BrowserState = STATE_ONE,
+  options: { configure?: () => void; open?: boolean; active?: boolean } = {},
+): Promise<{ closed: () => number }> {
+  vi.mocked(getBrowserState).mockResolvedValue(state);
+  vi.mocked(listenBrowserState).mockImplementation(async (handler) => {
+    lastStateHandler = handler;
+    return () => undefined;
+  });
+  vi.mocked(listenBrowserShowPanel).mockResolvedValue(() => undefined);
+  vi.mocked(listenBrowserDownload).mockImplementation(async (handler) => {
+    downloadEventHandler = handler;
+    return () => undefined;
+  });
+  vi.mocked(setBrowserBounds).mockResolvedValue(state);
+  vi.mocked(openBrowserTab).mockResolvedValue(stateFor('tab_auto', 'about:blank', 'New tab'));
+  vi.mocked(readBrowserDownloads).mockResolvedValue(snapshot([DOWNLOADING, COMPLETED, FAILED]));
+  vi.mocked(clearBrowserDownloads).mockResolvedValue(snapshot([DOWNLOADING]));
+  vi.mocked(openBrowserDownload).mockResolvedValue(undefined);
+  vi.mocked(revealBrowserDownload).mockResolvedValue(undefined);
+  vi.mocked(readBrowserSelection).mockResolvedValue({ text: '', url: '', title: '' });
+  vi.mocked(readBrowserConsole).mockResolvedValue({
+    kind: 'console',
+    tabId: TAB_ONE,
+    url: STATE_ONE.url,
+    title: STATE_ONE.title,
+    instrumented: true,
+    total: 0,
+    matched: 0,
+    returned: 0,
+    errors: 0,
+    dropped: 0,
+    truncated: false,
+    entries: [],
+  });
+  vi.mocked(readBrowserNetwork).mockResolvedValue({
+    kind: 'network',
+    tabId: TAB_ONE,
+    url: STATE_ONE.url,
+    title: STATE_ONE.title,
+    instrumented: true,
+    total: 0,
+    matched: 0,
+    returned: 0,
+    errors: 0,
+    dropped: 0,
+    truncated: false,
+    entries: [],
+  });
+  options.configure?.();
+  let closed = 0;
+  act(() => {
+    root.render(
+      createElement(BrowserPanel, {
+        open: options.open ?? true,
+        active: options.active ?? true,
+        onClose: () => {
+          closed += 1;
+        },
+      }),
+    );
+  });
+  await settle(10);
+  return { closed: () => closed };
+}
+
+function toggle(): HTMLButtonElement {
+  const node = container.querySelector<HTMLButtonElement>('[data-browser-downloads-toggle]');
+  if (node === null) throw new Error('Missing downloads toggle');
+  return node;
+}
+
+function sheet(): HTMLElement | null {
+  return q('[data-browser-downloads]');
+}
+
+async function emitDownload(entry: BrowserDownload): Promise<void> {
+  if (downloadEventHandler === null) throw new Error('No browser-download handler registered');
+  await act(async () => {
+    downloadEventHandler?.(entry);
+  });
+  await settle(4);
+}
+
+describe('T95 BrowserPanel — downloads toggle, badges and live list', () => {
+  it('loads manager-level history on mount and shows live active/failed badges before opening', async () => {
+    await renderPanel();
+    expect(readBrowserDownloads).toHaveBeenCalled();
+    expect(toggle().disabled).toBe(false);
+    expect(toggle().getAttribute('aria-expanded')).toBe('false');
+    expect(toggle().getAttribute('aria-controls')).toBe('browser-downloads');
+    expect(toggle().getAttribute('aria-label')).toBe(
+      'Downloads, 1 in progress, 1 completed, 1 failed',
+    );
+    expect(q('[data-browser-downloads-badge]')?.textContent).toBe('1');
+    expect(q('[data-browser-downloads-failed-badge]')?.textContent).toBe('1');
+    expect(sheet()).toBeNull();
+    expect(q('[data-browser-downloads-notice]')).toBeNull();
+  });
+
+  it('keeps the toggle usable with no page loaded and reads manager history on open', async () => {
+    await renderPanel(
+      {
+        page_open: false,
+        url: '',
+        title: '',
+        loading: false,
+        can_go_back: false,
+        can_go_forward: false,
+        error: null,
+        zoom: 1,
+        tabs: [],
+        active_tab_id: null,
+      },
+      { configure: () => vi.mocked(readBrowserDownloads).mockResolvedValue(snapshot([])) },
+    );
+    expect(toggle().disabled).toBe(false);
+    expect(toggle().getAttribute('aria-label')).toBe('Downloads');
+    vi.mocked(readBrowserDownloads).mockClear();
+    click(toggle());
+    await settle(10);
+    expect(readBrowserDownloads).toHaveBeenCalled();
+    expect(sheet()).not.toBeNull();
+    expect(q('[data-browser-dl-empty]')?.textContent).toContain('No downloads yet.');
+  });
+
+  it('opens a sheet docked after the page content and renders newest-first rows', async () => {
+    await renderPanel();
+    vi.mocked(readBrowserDownloads).mockClear();
+    click(toggle());
+    await settle(10);
+    expect(toggle().getAttribute('aria-expanded')).toBe('true');
+    expect(toggle().getAttribute('aria-pressed')).toBe('true');
+    expect(toggle().classList.contains('is-active')).toBe(true);
+    expect(readBrowserDownloads).toHaveBeenCalled();
+    const downloadsSheet = sheet();
+    const content = q('[data-browser-content]');
+    expect(downloadsSheet).not.toBeNull();
+    expect(content).not.toBeNull();
+    // Structural non-overlap: the sheet follows the content element whose rect
+    // drives the native page frame, so the webview shrinks above it.
+    expect(content?.nextElementSibling).toBe(downloadsSheet);
+    expect(downloadsSheet?.parentElement).toBe(content?.parentElement);
+    expect(qa('[data-browser-dl-row]').map((row) => row.getAttribute('data-browser-dl-row'))).toEqual(
+      ['dl_downloading', 'dl_default', 'dl_failed'],
+    );
+    expect(q('[data-browser-dl-summary]')?.textContent).toBe(
+      '1 downloading · 1 completed · 1 failed',
+    );
+  });
+
+  it('keeps Diagnostics and Downloads mutually exclusive and closes the sheet before the panel on Escape', async () => {
+    const { closed } = await renderPanel();
+    const panel = q('[data-browser-panel]') as HTMLElement;
+
+    click(toggle());
+    await settle(10);
+    expect(sheet()).not.toBeNull();
+
+    // Opening Diagnostics closes Downloads (one docked sheet at a time).
+    click(q('[data-browser-diagnostics-toggle]') as HTMLElement);
+    await settle(10);
+    expect(sheet()).toBeNull();
+    expect(q('[data-browser-diagnostics]')).not.toBeNull();
+    expect(toggle().getAttribute('aria-expanded')).toBe('false');
+
+    // Opening Downloads closes Diagnostics again.
+    click(toggle());
+    await settle(10);
+    expect(q('[data-browser-diagnostics]')).toBeNull();
+    expect(sheet()).not.toBeNull();
+
+    // First Escape closes the sheet only; focus returns to the toggle.
+    press(panel, 'Escape');
+    await settle(6);
+    expect(sheet()).toBeNull();
+    expect(q('[data-browser-diagnostics]')).toBeNull();
+    expect(closed()).toBe(0);
+    expect(document.activeElement).toBe(toggle());
+
+    // Second Escape closes the Browser panel.
+    press(panel, 'Escape');
+    await settle(4);
+    expect(closed()).toBe(1);
+  });
+
+  it('updates the badge and rows live from browser-download events and shows inline notices while closed', async () => {
+    // A tiny in-memory "host" so a read on open returns the same state the
+    // events produced (a real backend would).
+    let host: BrowserDownload[] = [];
+    const emit = async (entry: BrowserDownload) => {
+      host = [entry, ...host.filter((item) => item.id !== entry.id)];
+      await emitDownload(entry);
+    };
+    await renderPanel(
+      STATE_ONE,
+      {
+        configure: () =>
+          vi.mocked(readBrowserDownloads).mockImplementation(async () => snapshot(host)),
+      },
+    );
+    expect(q('[data-browser-downloads-badge]')).toBeNull();
+
+    // While the sheet is closed, a completed event surfaces as an inline notice
+    // and updates the badge/aria label.
+    await emit(COMPLETED);
+    expect(q('[data-browser-downloads-notice]')?.textContent).toContain('Downloaded report.pdf');
+    expect(q('[data-browser-downloads-notice]')?.getAttribute('role')).toBe('status');
+    expect(toggle().getAttribute('aria-label')).toBe('Downloads, 1 completed');
+    expect(q('[data-browser-downloads-badge]')).toBeNull();
+
+    // A failed event shows an alert notice and the failed badge (count).
+    await emit(FAILED);
+    expect(q('[data-browser-downloads-notice]')?.textContent).toContain(
+      'Download failed: broken.bin',
+    );
+    expect(q('[data-browser-downloads-notice]')?.getAttribute('role')).toBe('alert');
+    expect(q('[data-browser-downloads-failed-badge]')?.textContent).toBe('1');
+    expect(toggle().getAttribute('aria-label')).toBe('Downloads, 1 completed, 1 failed');
+
+    // Open the sheet; live events now update the list in place (no notice spam).
+    click(toggle());
+    await settle(10);
+    expect(qa('[data-browser-dl-row]').map((row) => row.getAttribute('data-browser-dl-row'))).toEqual(
+      ['dl_failed', 'dl_default'],
+    );
+    await emit(DOWNLOADING);
+    expect(q('[data-browser-downloads-badge]')?.textContent).toBe('1');
+    expect(q('[data-browser-dl-row="dl_downloading"]')?.getAttribute('data-browser-dl-status')).toBe(
+      'downloading',
+    );
+    expect(q('[data-browser-dl-row="dl_downloading"] [data-browser-dl-open]')?.hasAttribute('disabled')).toBe(
+      true,
+    );
+    expect(sheet()?.querySelector('[data-browser-dl-notice]')).toBeNull();
+
+    // Finishing the same entry updates that row in place (no duplicate).
+    const finished = makeDownloading({ status: 'completed' as BrowserDownloadStatus, size_bytes: 4096, finished_at: NOW });
+    await emit(finished);
+    expect(qa('[data-browser-dl-row]')).toHaveLength(3);
+    const row = q('[data-browser-dl-row="dl_downloading"]');
+    expect(row?.getAttribute('data-browser-dl-status')).toBe('completed');
+    expect(row?.querySelector('[data-browser-dl-status-pill]')?.textContent).toContain('Completed');
+    expect(row?.querySelector('[data-browser-dl-size]')?.textContent).toBe('4.0 KB');
+    expect(row?.querySelector('[data-browser-dl-open]')?.hasAttribute('disabled')).toBe(false);
+    expect(q('[data-browser-downloads-badge]')).toBeNull();
+    // Opening the sheet cleared the earlier inline notice.
+    expect(q('[data-browser-downloads-notice]')).toBeNull();
+  });
+
+  it('keeps manager-level downloads across browser tab switches', async () => {
+    await renderPanel();
+    click(toggle());
+    await settle(10);
+    expect(qa('[data-browser-dl-row]')).toHaveLength(3);
+    // A browser-state event with another active tab (URL/title/tab change).
+    const nextState = stateFor(TAB_TWO, 'http://127.0.0.1:4188/other.html', 'Other page');
+    await act(async () => {
+      lastStateHandler?.(nextState);
+    });
+    await settle(8);
+    // The downloads list is manager-level: the same three rows remain.
+    expect(qa('[data-browser-dl-row]')).toHaveLength(3);
+    expect(q('[data-browser-dl-row="dl_default"]')).not.toBeNull();
+    // The requesting tab label stays stored on the entry.
+    expect(q('[data-browser-dl-row="dl_default"] [data-browser-dl-tab]')?.textContent).toBe('Tab 1');
+  });
+});
+
+describe('T95 BrowserPanel — Open, Reveal and Clear history wiring', () => {
+  it('calls the id-only Open/Reveal commands with per-row busy state and clean error notices', async () => {
+    await renderPanel();
+    click(toggle());
+    await settle(10);
+
+    // Disabled actions never invoke a command.
+    click(q('[data-browser-dl-open="dl_downloading"]') as HTMLElement);
+    click(q('[data-browser-dl-reveal="dl_failed"]') as HTMLElement);
+    expect(openBrowserDownload).not.toHaveBeenCalled();
+    expect(revealBrowserDownload).not.toHaveBeenCalled();
+
+    // Open: pending promise keeps the row busy until it resolves.
+    let resolveOpen: () => void = () => undefined;
+    vi.mocked(openBrowserDownload).mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveOpen = resolve;
+        }),
+    );
+    click(q('[data-browser-dl-open="dl_default"]') as HTMLElement);
+    await settle(4);
+    expect(openBrowserDownload).toHaveBeenCalledTimes(1);
+    expect(openBrowserDownload).toHaveBeenCalledWith('dl_default');
+    const opening = q('[data-browser-dl-open="dl_default"]') as HTMLButtonElement;
+    expect(opening.disabled).toBe(true);
+    expect(opening.textContent).toContain('Opening…');
+    // The other row's actions are disabled while a row action is in flight.
+    expect(
+      (q('[data-browser-dl-open="dl_downloading"]') as HTMLButtonElement).disabled,
+    ).toBe(true);
+    await act(async () => {
+      resolveOpen();
+    });
+    await settle(6);
+    expect(opening.disabled).toBe(false);
+    expect(opening.textContent).toContain('Open');
+
+    // Reveal works the same way.
+    click(q('[data-browser-dl-reveal="dl_default"]') as HTMLElement);
+    await settle(6);
+    expect(revealBrowserDownload).toHaveBeenCalledTimes(1);
+    expect(revealBrowserDownload).toHaveBeenCalledWith('dl_default');
+
+    // A stale/removed file error is shown as an alert inside the open sheet.
+    vi.mocked(openBrowserDownload).mockRejectedValueOnce(
+      new Error('The downloaded file is no longer there.'),
+    );
+    click(q('[data-browser-dl-open="dl_default"]') as HTMLElement);
+    await settle(8);
+    const notice = q('[data-browser-dl-notice]');
+    expect(notice?.getAttribute('role')).toBe('alert');
+    expect(notice?.classList.contains('is-error')).toBe(true);
+    expect(notice?.textContent).toBe(
+      'Could not open the download: The downloaded file is no longer there.',
+    );
+    // The row is usable again after the failure.
+    expect(
+      (q('[data-browser-dl-open="dl_default"]') as HTMLButtonElement).disabled,
+    ).toBe(false);
+    expect(sheet()).not.toBeNull();
+  });
+
+  it('clears finished history with busy state, keeps files announced, and surfaces errors with Retry', async () => {
+    await renderPanel();
+    click(toggle());
+    await settle(10);
+    expect(qa('[data-browser-dl-row]')).toHaveLength(3);
+
+    let resolveClear: (value: BrowserDownloadsSnapshot) => void = () => undefined;
+    vi.mocked(clearBrowserDownloads).mockImplementationOnce(
+      () =>
+        new Promise<BrowserDownloadsSnapshot>((resolve) => {
+          resolveClear = resolve;
+        }),
+    );
+    click(q('[data-browser-dl-clear]') as HTMLElement);
+    await settle(4);
+    expect(clearBrowserDownloads).toHaveBeenCalledTimes(1);
+    const clearing = q('[data-browser-dl-clear]') as HTMLButtonElement;
+    expect(clearing.disabled).toBe(true);
+    expect(clearing.textContent).toContain('Clearing…');
+    await act(async () => {
+      resolveClear(snapshot([DOWNLOADING]));
+    });
+    await settle(8);
+    expect(qa('[data-browser-dl-row]').map((row) => row.getAttribute('data-browser-dl-row'))).toEqual([
+      'dl_downloading',
+    ]);
+    const notice = q('[data-browser-dl-notice]');
+    expect(notice?.getAttribute('role')).toBe('status');
+    expect(notice?.textContent).toContain('Download history cleared.');
+    expect(notice?.textContent).toContain('Files stay in Downloads/TruongCode.');
+    // Only an in-flight entry remains: there is nothing finished to clear.
+    expect((q('[data-browser-dl-clear]') as HTMLButtonElement).disabled).toBe(true);
+
+    // Error path: close and re-open with finished rows, then fail the clear.
+    vi.mocked(readBrowserDownloads).mockResolvedValue(snapshot([COMPLETED, FAILED]));
+    click(q('[data-browser-dl-close]') as HTMLElement);
+    await settle(4);
+    click(toggle());
+    await settle(10);
+    expect(qa('[data-browser-dl-row]')).toHaveLength(2);
+    vi.mocked(clearBrowserDownloads).mockRejectedValueOnce(new Error('host is busy'));
+    click(q('[data-browser-dl-clear]') as HTMLElement);
+    await settle(8);
+    const errorBanner = q('[data-browser-dl-error]');
+    expect(errorBanner?.getAttribute('role')).toBe('alert');
+    expect(errorBanner?.textContent).toContain(
+      'Could not clear download history: host is busy',
+    );
+    // Rows are kept; Retry re-reads and clears the error.
+    expect(qa('[data-browser-dl-row]')).toHaveLength(2);
+    vi.mocked(readBrowserDownloads).mockClear();
+    vi.mocked(readBrowserDownloads).mockResolvedValue(snapshot([DOWNLOADING]));
+    click(q('[data-browser-dl-retry]') as HTMLElement);
+    await settle(10);
+    expect(readBrowserDownloads).toHaveBeenCalled();
+    expect(q('[data-browser-dl-error]')).toBeNull();
+    expect(qa('[data-browser-dl-row]')).toHaveLength(1);
+  });
+
+  it('shows a read error alert with Retry and recovers', async () => {
+    await renderPanel(
+      STATE_ONE,
+      {
+        configure: () =>
+          vi.mocked(readBrowserDownloads).mockRejectedValue(
+            new Error('Could not reach the browser host.'),
+          ),
+      },
+    );
+    click(toggle());
+    await settle(10);
+    const alert = q('[data-browser-dl-error]');
+    expect(alert?.getAttribute('role')).toBe('alert');
+    expect(alert?.textContent).toContain('Could not reach the browser host.');
+    // Empty + error: the error banner and the empty state are both visible.
+    expect(q('[data-browser-dl-empty]')?.textContent).toContain('No downloads yet.');
+    expect(q('[data-browser-dl-retry]')).not.toBeNull();
+
+    vi.mocked(readBrowserDownloads).mockResolvedValue(snapshot([COMPLETED]));
+    click(q('[data-browser-dl-retry]') as HTMLElement);
+    await settle(10);
+    expect(q('[data-browser-dl-error]')).toBeNull();
+    expect(qa('[data-browser-dl-row]').map((row) => row.getAttribute('data-browser-dl-row'))).toEqual([
+      'dl_default',
+    ]);
+  });
+
+  it('polls quietly only while the sheet is open and visible', async () => {
+    await renderPanel();
+    vi.mocked(readBrowserDownloads).mockClear();
+    click(toggle());
+    await settle(10);
+    const atOpen = vi.mocked(readBrowserDownloads).mock.calls.length;
+    expect(atOpen).toBeGreaterThanOrEqual(1);
+
+    // One poll tick (1.5 s) while open.
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 1650);
+      });
+    });
+    await settle(6);
+    const afterPoll = vi.mocked(readBrowserDownloads).mock.calls.length;
+    expect(afterPoll).toBeGreaterThan(atOpen);
+
+    // Close the sheet: polling stops, live events still update the badge.
+    click(q('[data-browser-dl-close]') as HTMLElement);
+    await settle(6);
+    const atClose = vi.mocked(readBrowserDownloads).mock.calls.length;
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 1650);
+      });
+    });
+    await settle(4);
+    expect(vi.mocked(readBrowserDownloads).mock.calls.length).toBe(atClose);
+    await emitDownload(makeEntry({ id: 'dl_after_close', filename: 'later.txt' }));
+    expect(toggle().getAttribute('aria-label')).toContain('2 completed');
+  });
+
+  it('does not show the sheet or poll while the panel is hidden', async () => {
+    await renderPanel();
+    click(toggle());
+    await settle(10);
+    expect(sheet()).not.toBeNull();
+    vi.mocked(readBrowserDownloads).mockClear();
+    // Panel hidden (another workbench view): the sheet content may stay in the
+    // DOM but polling stops because `open` is false.
+    await act(async () => {
+      root.render(
+        createElement(BrowserPanel, { open: false, active: false, onClose: () => undefined }),
+      );
+    });
+    await settle(6);
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 1650);
+      });
+    });
+    await settle(4);
+    expect(vi.mocked(readBrowserDownloads)).not.toHaveBeenCalled();
+  });
+});

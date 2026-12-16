@@ -22293,3 +22293,467 @@ html[data-resolved-scheme='light'] .review-collapsed {
   background: #f8f5ef;
   border-bottom-color: #e5e1d9;
 }
+
+/* ==========================================================================
+   T95 — Browser dock Downloads sheet.
+   Docked below `.browser-content` like Diagnostics (T76): the sheet and the
+   native page never overlap — opening it shrinks the page rect and
+   BrowserPanel's rAF loop re-frames the child webview. Diagnostics and
+   Downloads are mutually exclusive so the page is measured once.
+   All entry data (filename, redacted URL, reason) is plain text only.
+   ========================================================================== */
+
+.browser-tool-badge.is-active {
+  background: var(--surface-card);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+}
+
+.browser-notice.is-error {
+  border-color: #d9b4b0;
+  color: var(--danger-text);
+}
+
+.browser-notice.is-error svg {
+  color: var(--danger-text);
+}
+
+.browser-downloads {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: clamp(200px, 46vh, 420px);
+  min-height: 200px;
+  max-height: 55%;
+  border-top: 1px solid var(--border);
+  background: var(--surface-inspector);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.browser-dl-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 8px 4px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.browser-dl-title-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.browser-dl-title-icon {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.browser-dl-title {
+  flex: none;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.browser-dl-summary {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.browser-dl-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.browser-dl-icon-button,
+.browser-dl-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  cursor: default;
+}
+
+.browser-dl-icon-button {
+  width: 24px;
+  padding: 0;
+}
+
+.browser-dl-button {
+  gap: 4px;
+  padding: 0 6px;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.browser-dl-icon-button:hover:not(:disabled),
+.browser-dl-button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+}
+
+.browser-dl-icon-button:disabled,
+.browser-dl-button:disabled {
+  opacity: 0.38;
+}
+
+.browser-dl-icon-button:focus-visible,
+.browser-dl-button:focus-visible,
+.browser-dl-action:focus-visible,
+.browser-dl-retry:focus-visible {
+  outline: 1px solid var(--border-strong);
+  outline-offset: 1px;
+}
+
+.browser-dl-error,
+.browser-dl-notice {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 5px 8px 0;
+  padding: 4px 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-input);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  line-height: 1.35;
+}
+
+.browser-dl-error {
+  border-color: #d9b4b0;
+  color: var(--danger-text);
+}
+
+.browser-dl-error svg,
+.browser-dl-notice > svg {
+  flex: none;
+}
+
+.browser-dl-notice.is-error {
+  border-color: #d9b4b0;
+  color: var(--danger-text);
+}
+
+.browser-dl-banner-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.browser-dl-retry {
+  flex: none;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface-card);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 10px;
+  cursor: default;
+}
+
+.browser-dl-retry:hover {
+  border-color: var(--border-strong);
+}
+
+.browser-dl-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.browser-dl-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.browser-dl-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.browser-dl-row:last-child {
+  border-bottom: 0;
+}
+
+.browser-dl-row:hover {
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.browser-dl-row.is-failed {
+  background: rgba(220, 80, 70, 0.035);
+}
+
+.browser-dl-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  background: var(--surface-input);
+  color: var(--text-secondary);
+}
+
+.browser-dl-icon.is-downloading {
+  color: var(--text-primary);
+}
+
+.browser-dl-icon.is-completed {
+  color: var(--ok);
+}
+
+.browser-dl-icon.is-failed {
+  color: var(--danger-text);
+}
+
+.browser-dl-main {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.browser-dl-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.browser-dl-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-primary);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.browser-dl-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 8px;
+  font-size: 9.5px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.browser-dl-pill.is-downloading {
+  border: 1px solid var(--border);
+  background: var(--surface-card);
+  color: var(--text-secondary);
+}
+
+.browser-dl-pill.is-completed {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+.browser-dl-pill.is-failed {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+
+.browser-dl-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 4px;
+  row-gap: 1px;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+.browser-dl-host {
+  max-width: 140px;
+  overflow: hidden;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.browser-dl-dot {
+  opacity: 0.7;
+}
+
+.browser-dl-reason {
+  color: var(--danger-text);
+  overflow-wrap: anywhere;
+}
+
+.browser-dl-url {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.browser-dl-row-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.browser-dl-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 23px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 10.5px;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.browser-dl-action:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+}
+
+.browser-dl-action:disabled {
+  opacity: 0.38;
+}
+
+.browser-dl-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 100%;
+  min-height: 116px;
+  padding: 12px 20px;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+.browser-dl-empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+}
+
+.browser-dl-empty-title {
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.browser-dl-empty-copy {
+  margin: 0;
+  max-width: 380px;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.browser-dl-foot {
+  flex: none;
+  margin: 0;
+  padding: 3px 10px 5px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 9.5px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+html[data-resolved-scheme='light'] .browser-dl-row:hover {
+  background: rgba(0, 0, 0, 0.035);
+}
+
+html[data-resolved-scheme='light'] .browser-dl-row.is-failed {
+  background: rgba(180, 50, 40, 0.04);
+}
+
+html[data-resolved-scheme='light'] .browser-dl-icon-button:hover:not(:disabled),
+html[data-resolved-scheme='light'] .browser-dl-button:hover:not(:disabled),
+html[data-resolved-scheme='light'] .browser-dl-action:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.05);
+}
+
+html[data-resolved-scheme='light'] .browser-dl-error,
+html[data-resolved-scheme='light'] .browser-dl-notice.is-error {
+  border-color: #d9b4b0;
+}
+
+/* Narrow dock: keep the filename/meta readable and wrap the row actions onto
+   their own right-aligned line instead of overflowing horizontally. */
+@container browser-panel (max-width: 430px) {
+  .browser-dl-row {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .browser-dl-row-actions {
+    flex: 1 1 100%;
+    justify-content: flex-end;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .browser-downloads .spin {
+    animation: none;
+  }
+}
+
+/* T95: adding the Downloads control can need a few extra pixels in the 520px
+   dock once its active/failed badges appear. Let the tools row wrap (Quote
+   selection right-aligns on the second line) instead of overflowing; the
+   existing ≤430px container rule still hides button text on very narrow docks.
+   The page content rect shrinks by the wrapped row height and the native
+   child webview is re-framed by BrowserPanel's rAF loop like any other row. */
+.browser-tools {
+  flex-wrap: wrap;
+  row-gap: 3px;
+}
+
+.browser-tools > [data-browser-quote] {
+  margin-left: auto;
+}

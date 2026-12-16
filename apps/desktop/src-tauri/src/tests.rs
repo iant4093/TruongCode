@@ -4435,6 +4435,69 @@ async fn browser_diagnostics_ipc_validates_inputs_and_fails_cleanly_without_a_pa
     assert_eq!(state["page_open"], false);
 }
 
+/// T95: the browser download IPC commands are registered with the documented
+/// wire shape and fail cleanly (never panic, never launch a process) before any
+/// native webview or download exists. The managed store / filename / lifecycle
+/// rules are unit-tested in `browser_downloads`; the on_download hook + real
+/// files are exercised by the live native WKWebView QA and the manager tests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_downloads_ipc_lists_and_clears_empty_history_and_rejects_unknown_ids() {
+    let app = crate::with_commands(mock_builder())
+        .manage(Arc::new(crate::browser::BrowserManager::detached()))
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // The event name is part of the JS ↔ Rust contract.
+    assert_eq!(crate::BROWSER_DOWNLOAD_EVENT, "browser-download");
+
+    // No page, no window, no download needed: this is a manager-level list.
+    let empty = invoke_ipc(&webview, "browser_downloads", json!({})).expect("browser_downloads");
+    assert_eq!(empty["entries"], json!([]));
+    assert_eq!(empty["max_entries"], json!(100));
+    assert!(empty.get("maxEntries").is_none(), "wire stays snake_case");
+
+    // Clear on an empty history is a clean no-op returning the same snapshot.
+    let cleared =
+        invoke_ipc(&webview, "clear_browser_downloads", json!({})).expect("clear downloads");
+    assert_eq!(cleared, empty);
+
+    // Unknown entry ids are clean string errors and never try to launch a file.
+    for command in ["open_browser_download", "reveal_browser_download"] {
+        let error = invoke_ipc(&webview, command, json!({"id": "dl_missing"}))
+            .expect_err("unknown download id");
+        assert_eq!(
+            error,
+            json!("Unknown download. It may have been cleared from history."),
+            "{command}"
+        );
+        // Empty ids are looked up the same safe way.
+        let error =
+            invoke_ipc(&webview, command, json!({"id": ""})).expect_err("empty download id");
+        assert!(
+            error
+                .as_str()
+                .unwrap_or_default()
+                .contains("Unknown download"),
+            "{command}: {error}"
+        );
+        // A missing `id` is a validation error, not a panic or a launch.
+        let error = invoke_ipc(&webview, command, json!({})).expect_err("missing id");
+        assert!(error.is_string(), "{command}: {error}");
+        // Wrong types are rejected by Tauri's argument parser before the command.
+        let error = invoke_ipc(&webview, command, json!({"id": 7})).expect_err("bad id type");
+        assert!(error.is_string(), "{command}: {error}");
+    }
+
+    // None of the failed calls changed the history or created a browser tab.
+    let after = invoke_ipc(&webview, "browser_downloads", json!({})).expect("still empty");
+    assert_eq!(after, empty);
+    let state = invoke_ipc(&webview, "browser_state", json!({})).expect("browser state");
+    assert_eq!(state["tabs"].as_array().map(Vec::len), Some(0));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_find_zoom_selection_ipc_validates_inputs_and_fails_cleanly_without_a_page() {
     let app = crate::with_commands(mock_builder())
