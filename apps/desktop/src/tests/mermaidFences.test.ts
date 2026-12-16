@@ -222,3 +222,99 @@ describe('T104 Mermaid fence splitting', () => {
     expect(splitMermaidFences(source)).toEqual([{ kind: 'markdown', text: source }]);
   });
 });
+
+// T112: assistant prose uses the closed-only mode. An unfinished fence (still
+// streaming or truncated output) must stay Markdown so marked renders it as a
+// plain fenced code block instead of a diagram or an error card; T104's
+// FileViewer default stays unchanged (unclosed → Mermaid run-to-EOF).
+describe('T112 closed-only Mermaid fence splitting', () => {
+  it('splits closed fences exactly like the default mode', () => {
+    const source = [
+      '# Flow',
+      '',
+      '```mermaid',
+      'flowchart TD',
+      '  A[Start] --> B[Done]',
+      '```',
+      '',
+      'After.',
+    ].join('\n');
+    expect(splitMermaidFences(source, { requireClosed: true })).toEqual(splitMermaidFences(source));
+    expect(hasMermaidFence(source, { requireClosed: true })).toBe(true);
+  });
+
+  it('keeps a lone unclosed Mermaid fence (and everything after it) as Markdown', () => {
+    const source = '# Draft\n\n```mermaid\nflowchart TD\n  A --> B\n  B --> C\n';
+    expect(splitMermaidFences(source, { requireClosed: true })).toEqual([
+      { kind: 'markdown', text: source },
+    ]);
+    expect(hasMermaidFence(source, { requireClosed: true })).toBe(false);
+    // The default T104 behaviour is unchanged.
+    expect(splitMermaidFences(source)).toEqual([
+      { kind: 'markdown', text: '# Draft\n\n' },
+      { kind: 'mermaid', code: 'flowchart TD\n  A --> B\n  B --> C', closed: false },
+    ]);
+  });
+
+  it('renders closed diagrams while leaving a later unclosed fence in the trailing Markdown', () => {
+    const source = [
+      'Intro',
+      '',
+      '```mermaid',
+      'flowchart TD',
+      '  A --> B',
+      '```',
+      '',
+      'Between',
+      '',
+      '```mermaid',
+      'flowchart TD',
+      '  X --> Y',
+      '',
+    ].join('\n');
+    expect(splitMermaidFences(source, { requireClosed: true })).toEqual([
+      { kind: 'markdown', text: 'Intro\n\n' },
+      { kind: 'mermaid', code: 'flowchart TD\n  A --> B', closed: true },
+      { kind: 'markdown', text: '\nBetween\n\n```mermaid\nflowchart TD\n  X --> Y\n' },
+    ]);
+  });
+
+  it('treats a tilde fence closed only by a matching tilde line, and a mismatched fence as unclosed', () => {
+    const mismatched = '```mermaid\nflowchart TD\n~~~\n  A --> B\n';
+    expect(splitMermaidFences(mismatched, { requireClosed: true })).toEqual([
+      { kind: 'markdown', text: mismatched },
+    ]);
+    const closed = '~~~mermaid\nflowchart TD\n  A --> B\n~~~\nAfter';
+    expect(splitMermaidFences(closed, { requireClosed: true })).toEqual([
+      { kind: 'mermaid', code: 'flowchart TD\n  A --> B', closed: true },
+      { kind: 'markdown', text: 'After' },
+    ]);
+  });
+
+  it('still splits closed diagrams before an unclosed non-Mermaid fence', () => {
+    const source = [
+      '```mermaid',
+      'flowchart TD',
+      '  A --> B',
+      '```',
+      '',
+      '```ts',
+      'const x = 1;',
+      '',
+    ].join('\n');
+    const segments = splitMermaidFences(source, { requireClosed: true });
+    expect(segments).toEqual([
+      { kind: 'mermaid', code: 'flowchart TD\n  A --> B', closed: true },
+      { kind: 'markdown', text: '\n```ts\nconst x = 1;\n' },
+    ]);
+  });
+
+  it('handles an unclosed empty opening fence and preserves escaping-significant source', () => {
+    expect(splitMermaidFences('```mermaid\n', { requireClosed: true })).toEqual([
+      { kind: 'markdown', text: '```mermaid\n' },
+    ]);
+    const source = '```mermaid\nflowchart TD\n  A["<img src=x onerror=alert(1)>"] --> B\n';
+    const segments = splitMermaidFences(source, { requireClosed: true });
+    expect(segments).toEqual([{ kind: 'markdown', text: source }]);
+  });
+});

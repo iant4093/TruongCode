@@ -9,11 +9,14 @@
 // escaped text, delegated click → `onOpenSessionLink`); code spans/fences and
 // link text stay untouched. Omit `onOpenSessionLink` for plain Markdown.
 // T104: opt-in `mermaid` renders ```mermaid fences as live, lazy, strict-mode
-// diagrams (FileViewer Markdown preview only — assistant prose and `.mdx`
-// keep the unchanged fenced-code rendering). Non-Mermaid fences still go
-// through Shiki; Mermaid source is passed to the component as a string prop,
-// never through `dangerouslySetInnerHTML`, and a failed diagram shows its
-// exact raw source fallback.
+// diagrams (FileViewer Markdown preview, and T112 assistant prose in the
+// desktop transcript; `.mdx` and every other caller keep the unchanged
+// fenced-code rendering). Non-Mermaid fences still go through Shiki; Mermaid
+// source is passed to the component as a string prop, never through
+// `dangerouslySetInnerHTML`, and a failed diagram shows its exact raw source
+// fallback. T112: `mermaid="closed"` is the transcript mode — only fully
+// closed fences become diagrams, so a partial/unfinished streaming block
+// stays an ordinary code block instead of rendering or erroring early.
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { FC, MouseEvent } from 'react';
 import { copyToClipboard } from '../lib/clipboard';
@@ -37,8 +40,12 @@ const MarkdownViewImpl: FC<{
   /**
    * T104: render ```mermaid fences as live diagrams (FileViewer Markdown
    * preview passes `true` for `.md`/`.markdown`; default keeps code blocks).
+   * T112: `'closed'` (assistant prose in `TurnCard`) renders only fully closed
+   * Mermaid fences; an unclosed fence stays in the Markdown segment and is
+   * rendered as an ordinary code block, so partial streaming text never
+   * becomes a diagram.
    */
-  mermaid?: boolean;
+  mermaid?: boolean | 'closed';
 }> = ({ text, sessionLinks, onOpenSessionLink, mermaid = false }) => {
   const [ready, setReady] = useState<boolean>(() => isHighlighterReady());
   const [appearanceTick, setAppearanceTick] = useState(0);
@@ -96,7 +103,10 @@ const MarkdownViewImpl: FC<{
     if (!mermaid) {
       return { kind: 'single' as const, html: renderMarkdown(text, renderOptions) };
     }
-    const segments = splitMermaidFences(text);
+    const segments = splitMermaidFences(
+      text,
+      mermaid === 'closed' ? { requireClosed: true } : undefined,
+    );
     const hasDiagrams = segments.some((segment) => segment.kind === 'mermaid');
     if (!hasDiagrams) {
       return { kind: 'single' as const, html: renderMarkdown(text, renderOptions) };

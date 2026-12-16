@@ -10,6 +10,12 @@
 // text tail renders as plain text (no marked + DOMPurify per token). Every
 // completed block renders through the sanitized MarkdownView exactly once, and
 // the final assistant answer is full Markdown as soon as the turn completes.
+// T112: completed assistant prose passes `mermaid="closed"` to MarkdownView, so
+// fully closed ```mermaid fences render as live T104 diagrams (final answer and
+// earlier settled blocks) while an unfinished fence in a streaming tail — which
+// is never run through Markdown at all — or a truncated final answer stays
+// plain/code. User text, reasoning, compaction summaries and tool output keep
+// their existing rendering (no diagrams).
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent } from 'react';
 import {
@@ -585,6 +591,7 @@ function TurnCardImpl({
                       text={item.block.text}
                       sessionLinks={sessionLinks}
                       onOpenSessionLink={onOpenSessionLink}
+                      mermaid="closed"
                     />
                   )
                 ) : (
