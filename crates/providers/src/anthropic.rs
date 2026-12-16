@@ -541,7 +541,9 @@ fn build_wire_messages(
                             text: summary.clone(),
                             cache_control,
                         }),
-                        MessagePart::Image { media_type, data, .. } => {
+                        MessagePart::Image {
+                            media_type, data, ..
+                        } => {
                             content.push(WireBlock::Image {
                                 source: WireImageSource::base64(media_type, data),
                                 cache_control,
