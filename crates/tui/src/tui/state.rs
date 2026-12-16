@@ -27,6 +27,7 @@ use opencode_core::todo::TodoItem;
 use opencode_integrations::config::{expand_command_template, parse_command_draft};
 use opencode_storage::repository::SessionRecord;
 
+use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionPrompt, QuestionResolved};
 use crate::tui::completions::{
     filter_files, filter_slash_commands, tui_builtin_commands, BuiltinCommand, FileMatch,
     SlashCommand, SlashCommandKind, MAX_COMPLETION_ITEMS,
@@ -136,6 +137,18 @@ pub enum Effect {
         request_id: Uuid,
         /// `Allow`, `AllowAlways` or `Deny`.
         decision: PermissionDecision,
+    },
+    /// T101: submit the answered ask-user form through `QuestionBroker::answer`.
+    AnswerQuestion {
+        /// Pending question id carried by `QuestionEvent::Asked`.
+        question_id: Uuid,
+        /// One answer per question, in question order.
+        answers: Vec<QuestionAnswerInput>,
+    },
+    /// T101: skip the ask-user form through `QuestionBroker::skip`.
+    SkipQuestion {
+        /// Pending question id carried by `QuestionEvent::Asked`.
+        question_id: Uuid,
     },
 }
 
@@ -544,6 +557,200 @@ pub struct PermissionModal {
     pub answered: Option<PermissionDecision>,
 }
 
+/// T101: in-progress answer state for one question inside the active
+/// [`QuestionModal`]. Custom text is stored as characters (not bytes) so
+/// cursor movement, backspace and unicode/wide input are always safe.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuestionDraft {
+    /// Selected 0-based option indices, kept in ascending option order.
+    pub selected: Vec<usize>,
+    /// Free-form "Other…" answer as characters.
+    pub custom: Vec<char>,
+    /// Cursor position in `custom` (character index, `0..=custom.len()`).
+    pub cursor: usize,
+}
+
+impl QuestionDraft {
+    /// The custom answer as currently typed.
+    pub fn custom_text(&self) -> String {
+        self.custom.iter().collect()
+    }
+
+    /// The trimmed custom answer, or `None` when blank.
+    pub fn custom_answer(&self) -> Option<String> {
+        let text: String = self.custom.iter().collect();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    }
+
+    /// Whether this draft currently has a usable answer (option or custom).
+    pub fn has_answer(&self) -> bool {
+        !self.selected.is_empty() || self.custom_answer().is_some()
+    }
+
+    /// Select/toggle option `index`. Single-select is a radio: choosing an
+    /// option clears the Other… text; multi-select toggles independently.
+    pub fn toggle_option(&mut self, index: usize, multiple: bool) {
+        if multiple {
+            if let Some(position) = self.selected.iter().position(|&choice| choice == index) {
+                self.selected.remove(position);
+            } else {
+                self.selected.push(index);
+                self.selected.sort_unstable();
+            }
+        } else {
+            self.selected = vec![index];
+            self.custom.clear();
+            self.cursor = 0;
+        }
+    }
+
+    /// Insert one typed character at the cursor; returns `false` when the
+    /// character is a control character or the 500-character cap is reached.
+    pub fn insert_char(&mut self, ch: char, max_chars: usize) -> bool {
+        if ch.is_control() || self.custom.len() >= max_chars {
+            return false;
+        }
+        self.cursor = self.cursor.min(self.custom.len());
+        self.custom.insert(self.cursor, ch);
+        self.cursor += 1;
+        true
+    }
+
+    /// Delete the character before the cursor.
+    pub fn backspace(&mut self) -> bool {
+        if self.cursor == 0 || self.custom.is_empty() {
+            return false;
+        }
+        self.cursor = self.cursor.min(self.custom.len());
+        self.cursor -= 1;
+        self.custom.remove(self.cursor);
+        true
+    }
+
+    /// Delete the character at the cursor.
+    pub fn delete(&mut self) -> bool {
+        if self.cursor >= self.custom.len() {
+            return false;
+        }
+        self.custom.remove(self.cursor);
+        true
+    }
+
+    /// Move the custom cursor one character left.
+    pub fn move_left(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        self.cursor -= 1;
+        true
+    }
+
+    /// Move the custom cursor one character right.
+    pub fn move_right(&mut self) -> bool {
+        if self.cursor >= self.custom.len() {
+            return false;
+        }
+        self.cursor += 1;
+        true
+    }
+
+    /// Move the custom cursor to the start.
+    pub fn home(&mut self) {
+        self.cursor = 0;
+    }
+
+    /// Move the custom cursor to the end.
+    pub fn end(&mut self) {
+        self.cursor = self.custom.len();
+    }
+}
+
+/// T101: the active ask-user form. One question set is presented one question
+/// at a time (`Question n of m`) with per-question drafts that survive
+/// next/previous navigation through the sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionModal {
+    /// Broker id used for [`Effect::AnswerQuestion`] / [`Effect::SkipQuestion`].
+    pub question_id: Uuid,
+    /// Session that asked (the displayed session or an active child).
+    pub session_id: Uuid,
+    /// Tool call id that is waiting for the answer.
+    pub call_id: String,
+    /// Validated questions, in model-supplied order.
+    pub questions: Vec<QuestionPrompt>,
+    /// Index of the question currently shown.
+    pub index: usize,
+    /// One draft per question.
+    pub drafts: Vec<QuestionDraft>,
+    /// Highlighted row among the options plus the trailing Other… row.
+    pub highlighted: usize,
+    /// Whether the Other… free-text editor currently owns printable keys.
+    pub editing_custom: bool,
+    /// Set once the final answer or a skip was emitted; further keys are
+    /// ignored until the broker's resolved event closes the form.
+    pub submitting: bool,
+    /// Inline validation message (cleared by the next edit/navigation).
+    pub error: Option<String>,
+}
+
+impl QuestionModal {
+    /// Open a pending question set at its first question. A custom-only first
+    /// question (no options) starts directly in the Other… editor.
+    pub fn open(pending: PendingQuestion) -> Self {
+        let questions = pending.questions;
+        let drafts = questions.iter().map(|_| QuestionDraft::default()).collect();
+        let editing_custom = questions
+            .first()
+            .is_some_and(|question| question.options.is_empty() && question.custom);
+        Self {
+            question_id: pending.id,
+            session_id: pending.session_id,
+            call_id: pending.call_id,
+            questions,
+            index: 0,
+            drafts,
+            highlighted: 0,
+            editing_custom,
+            submitting: false,
+            error: None,
+        }
+    }
+
+    /// The question currently shown.
+    pub fn question(&self) -> Option<&QuestionPrompt> {
+        self.questions.get(self.index)
+    }
+
+    /// The draft for the question currently shown.
+    pub fn draft(&self) -> Option<&QuestionDraft> {
+        self.drafts.get(self.index)
+    }
+
+    /// Number of selectable rows: the options plus the trailing Other… row
+    /// when the question allows a custom answer.
+    pub fn row_count(&self) -> usize {
+        self.question()
+            .map(|question| question.options.len() + usize::from(question.custom))
+            .unwrap_or(0)
+    }
+
+    /// Row index of the Other… row, when this question allows custom text.
+    pub fn other_row(&self) -> Option<usize> {
+        let question = self.question()?;
+        question.custom.then_some(question.options.len())
+    }
+
+    /// `Question 1 of 2` progress label used in the modal title.
+    pub fn progress_label(&self) -> String {
+        format!("Question {} of {}", self.index + 1, self.questions.len())
+    }
+}
+
 /// Popup / overlay currently shown above the composer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Overlay {
@@ -672,6 +879,11 @@ pub struct AppState {
     pub pending_permission: Option<PermissionModal>,
     /// Permission requests queued behind the modal (engine is FIFO; normally empty).
     pub permission_backlog: VecDeque<PermissionRequest>,
+    /// T101: active ask-user question form, if the model is waiting for an answer.
+    pub pending_question: Option<QuestionModal>,
+    /// T101: pending question sets queued behind the active form (several
+    /// read-only `question` calls may wait in one batch; shown one at a time).
+    pub question_backlog: VecDeque<PendingQuestion>,
     /// Latest todo list from `TodoListUpdated`.
     pub todos: Vec<TodoItem>,
     /// Diagnostic counts per normalized path from `DiagnosticsUpdated`.
@@ -725,6 +937,8 @@ impl AppState {
             overlay: Overlay::None,
             pending_permission: None,
             permission_backlog: VecDeque::new(),
+            pending_question: None,
+            question_backlog: VecDeque::new(),
             todos: Vec::new(),
             diagnostics: BTreeMap::new(),
             composer: Composer::default(),
@@ -838,6 +1052,8 @@ impl AppState {
         self.overlay = Overlay::None;
         self.pending_permission = None;
         self.permission_backlog.clear();
+        self.pending_question = None;
+        self.question_backlog.clear();
         self.todos.clear();
         self.diagnostics.clear();
         self.stream_assistant = None;
@@ -1159,6 +1375,10 @@ impl AppState {
                 self.busy = false;
                 self.cancelling = false;
                 self.turn_finished_seen = true;
+                // T101: a finished turn can never still be waiting on a form;
+                // drop any stale ask-user state so the composer is usable.
+                self.pending_question = None;
+                self.question_backlog.clear();
                 self.last_stop = Some(*reason);
                 self.stream_assistant = None;
                 self.stream_reasoning = None;
@@ -1265,6 +1485,8 @@ impl AppState {
         self.busy = false;
         self.cancelling = false;
         self.turn_finished_seen = true;
+        self.pending_question = None;
+        self.question_backlog.clear();
         self.stream_assistant = None;
         self.stream_reasoning = None;
         self.last_stop = Some(TurnStopReason::Error);
@@ -1886,6 +2108,74 @@ impl AppState {
             });
         } else {
             self.permission_backlog.push_back(request);
+        }
+    }
+
+    /// T101: open an announced ask-user form (or queue it behind the active
+    /// one). Called by the host when the broker emits `QuestionEvent::Asked`.
+    pub fn present_question(&mut self, pending: PendingQuestion) {
+        if self.pending_question.is_none() {
+            self.pending_question = Some(QuestionModal::open(pending));
+        } else {
+            self.question_backlog.push_back(pending);
+        }
+    }
+
+    fn promote_question_backlog(&mut self) {
+        if self.pending_question.is_none() {
+            if let Some(next) = self.question_backlog.pop_front() {
+                self.pending_question = Some(QuestionModal::open(next));
+            }
+        }
+    }
+
+    /// T101: fold the broker's resolved event: clear the active form (and show
+    /// the next queued question, if any) or drop a queued entry.
+    pub fn resolve_question(&mut self, resolved: &QuestionResolved) {
+        let matches_active = self
+            .pending_question
+            .as_ref()
+            .is_some_and(|modal| modal.question_id == resolved.id);
+        if matches_active {
+            self.pending_question = None;
+            self.promote_question_backlog();
+        } else if let Some(position) = self
+            .question_backlog
+            .iter()
+            .position(|pending| pending.id == resolved.id)
+        {
+            self.question_backlog.remove(position);
+        }
+    }
+
+    /// T101: clear every ask-user form/queue entry (cancel turn, session
+    /// switch, TUI quit).
+    pub fn clear_questions(&mut self) {
+        self.pending_question = None;
+        self.question_backlog.clear();
+    }
+
+    /// T101: the host could not deliver an answer (the question was already
+    /// resolved or cancelled); clear the stale form so the UI cannot get stuck
+    /// and warn the user.
+    pub fn question_response_lost(&mut self, question_id: Uuid) {
+        let matches_active = self
+            .pending_question
+            .as_ref()
+            .is_some_and(|modal| modal.question_id == question_id);
+        if matches_active {
+            self.pending_question = None;
+            self.promote_question_backlog();
+            self.push_notice(
+                NoticeKind::Warning,
+                "That question was already resolved; nothing to answer.",
+            );
+        } else if let Some(position) = self
+            .question_backlog
+            .iter()
+            .position(|pending| pending.id == question_id)
+        {
+            self.question_backlog.remove(position);
         }
     }
 

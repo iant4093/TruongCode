@@ -3632,3 +3632,202 @@ async fn runtime_custom_agent_permission_maps_apply_to_primary_and_custom_subage
 
     runtime.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// T101: headless `run --json` never exposes the interactive `question` tool
+// ---------------------------------------------------------------------------
+
+/// Two-turn cassette: the model calls the TUI-only `question` tool, then (after
+/// the ordinary unknown-tool error result) answers in text.
+fn write_question_headless_cassette(path: &std::path::Path) {
+    let event = |name: &str, data: Value| format!("event: {name}\ndata: {data}\n\n");
+    let tool_frames = vec![
+        event(
+            "message_start",
+            serde_json::json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_cli_question",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": TEST_MODEL,
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": {"input_tokens": 20, "output_tokens": 1}
+                }
+            }),
+        ),
+        event(
+            "content_block_start",
+            serde_json::json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_cli_question",
+                    "name": "question",
+                    "input": {}
+                }
+            }),
+        ),
+        event(
+            "content_block_delta",
+            serde_json::json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": "{\"questions\":[{\"question\":\"Pick one?\",\"header\":\"Pick\",\"options\":[{\"label\":\"A\"}]}]}"
+                }
+            }),
+        ),
+        event(
+            "content_block_stop",
+            serde_json::json!({"type": "content_block_stop", "index": 0}),
+        ),
+        event(
+            "message_delta",
+            serde_json::json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+                "usage": {"output_tokens": 9}
+            }),
+        ),
+        event("message_stop", serde_json::json!({"type": "message_stop"})),
+    ];
+    let text_frames = vec![
+        event(
+            "message_start",
+            serde_json::json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_cli_question_final",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": TEST_MODEL,
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": {"input_tokens": 30, "output_tokens": 1}
+                }
+            }),
+        ),
+        event(
+            "content_block_start",
+            serde_json::json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""}
+            }),
+        ),
+        event(
+            "content_block_delta",
+            serde_json::json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "Headless continued without a question UI."}
+            }),
+        ),
+        event(
+            "content_block_stop",
+            serde_json::json!({"type": "content_block_stop", "index": 0}),
+        ),
+        event(
+            "message_delta",
+            serde_json::json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                "usage": {"output_tokens": 5}
+            }),
+        ),
+        event("message_stop", serde_json::json!({"type": "message_stop"})),
+    ];
+    let tool_turn = serde_json::json!({"status": 200, "headers": {}, "sse_frames": tool_frames});
+    let text_turn = serde_json::json!({"status": 200, "headers": {}, "sse_frames": text_frames});
+    std::fs::write(path, format!("{tool_turn}\n{text_turn}\n"))
+        .expect("write headless question cassette");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_json_headless_never_registers_the_question_tool() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let cassette = env.root.path().join("question_headless_cassette.jsonl");
+    write_question_headless_cassette(&cassette);
+    let server = MockCassetteServer::start(&cassette).await;
+    env.write_models(server.base_url());
+
+    let output = env
+        .run_cli(
+            &["run", "ask me a question", "--yes", "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 0, "run --json with a scripted question call");
+
+    // The headless request never advertises the interactive question tool.
+    let requests = server.recorded_requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "scripted question call + final text step (no hang, no UI wait)"
+    );
+    for request in &requests {
+        let body = request.json();
+        let names: Vec<&str> = body["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(
+            !names.contains(&"question"),
+            "headless run must not advertise question: {names:?}"
+        );
+    }
+
+    // The scripted call is the ordinary unknown-tool error; the turn completes.
+    let events = parse_events(&stdout_of(&output));
+    let completed: Vec<(String, bool, String)> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolCallCompleted {
+                call_id,
+                name,
+                output,
+                is_error,
+                ..
+            } if name == "question" => Some((call_id.clone(), *is_error, output.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        completed.len(),
+        1,
+        "one question tool call completed: {events:?}"
+    );
+    assert_eq!(completed[0].0, "toolu_cli_question");
+    assert!(completed[0].1, "headless question call is an error result");
+    assert!(
+        completed[0].2.contains("Unknown tool: question"),
+        "{}",
+        completed[0].2
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    )));
+    let second = &requests[1].body;
+    assert!(
+        second.contains("Unknown tool: question"),
+        "second request missing the unknown-tool result: {second}"
+    );
+    assert!(!second.contains("User has answered your questions"));
+    assert_eq!(server.remaining_turns(), 0);
+    server.shutdown().await;
+}

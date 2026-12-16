@@ -116,6 +116,7 @@ use opencode_tools::webfetch::WebfetchTool;
 use opencode_tools::write::WriteTool;
 
 use crate::model_prompt::optimize_system_prompt;
+use crate::questions::{QuestionBroker, QuestionTool, QUESTION_TOOL_NAME};
 use crate::skills::{compose_system_prompt_with_skills, LiveSkillTool};
 
 /// Environment variable naming an alternate model catalog TOML file.
@@ -841,6 +842,22 @@ impl Runtime {
     /// instructions.
     pub fn mcp_instructions_section(&self) -> Option<String> {
         render_instructions_section(&self.mcp.instructions())
+    }
+
+    /// T101: attach the interactive `question` tool bound to `broker` to the
+    /// runtime's main tool set (idempotent: replaces any previous question
+    /// tool).
+    ///
+    /// Only the interactive TUI host calls this after [`Runtime::build`];
+    /// headless `run`, direct `Runtime::build` tests and the desktop runtime
+    /// never do. Once attached, the read-only tool is advertised in Build,
+    /// Plan and Explore — including read-only Explore children — and a custom
+    /// agent's `tools` allow/deny policy can still remove it for its turns.
+    /// The tool is read-only with no permission action, so no permission modal
+    /// is raised before the question overlay.
+    pub fn attach_question_tool(&mut self, broker: Arc<QuestionBroker>) {
+        self.tools.retain(|tool| tool.name() != QUESTION_TOOL_NAME);
+        self.tools.push(Arc::new(QuestionTool::new(broker)));
     }
 
     /// T87: the current main tool set — built-ins, skills, browser/question
