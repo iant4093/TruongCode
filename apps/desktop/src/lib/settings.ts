@@ -673,7 +673,7 @@ export interface ShortcutRow {
 }
 
 export interface ShortcutGroup {
-  id: 'general' | 'tabs' | 'sessions' | 'composer' | 'models';
+  id: 'general' | 'tabs' | 'sessions' | 'composer' | 'models' | 'terminal';
   title: string;
   note?: string;
   rows: ShortcutRow[];
@@ -822,6 +822,25 @@ export function shortcutGroups(isMac: boolean): ShortcutGroup[] {
           description: 'Toggle Build ↔ Plan mode (Explore stays read-only)',
         },
       ],
+    },
+    {
+      id: 'terminal',
+      title: 'Terminal',
+      rows: [
+        {
+          keys: [chord('⌘J', 'Ctrl+J')],
+          description: 'Show or hide the integrated terminal',
+        },
+        {
+          keys: [chord('⌘C', 'Ctrl+Shift+C')],
+          description: 'Copy selected terminal text (⌘C on macOS; Ctrl+C always interrupts)',
+        },
+        {
+          keys: [chord('⌘V', 'Ctrl+Shift+V')],
+          description: 'Paste into the terminal',
+        },
+      ],
+      note: 'While the terminal has focus it owns the keyboard: Ctrl+C, Ctrl+D, Ctrl+R, Esc, arrows and letters go to the shell, and only ⌘J / Ctrl+J stays available. Right-click the terminal for Copy, Paste, Select all and Clear.',
     },
   ];
 }

@@ -1072,6 +1072,14 @@ impl AppRuntime {
         Ok(opencode_core::normalize_path(relative))
     }
 
+    /// Canonical root of the active workspace (T28 terminal working directory).
+    ///
+    /// Fails cleanly when the runtime is not available or has been shut down,
+    /// so `terminal_open` never starts a shell in a stale/unknown directory.
+    pub async fn workspace_root(&self) -> Result<PathBuf, String> {
+        Ok(self.require_runtime().await?.workspace_root.clone())
+    }
+
     /// T17 Quick Open: search workspace files (bounded, `.gitignore`-aware)
     /// and return `{path, name, dir}` rows. `query` empty → the bounded
     /// workspace index; `limit` clamped to 1..=50 (default 50).

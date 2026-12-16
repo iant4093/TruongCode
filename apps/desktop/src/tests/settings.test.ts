@@ -524,7 +524,7 @@ describe('MCP management helpers (T13)', () => {
 });
 
 describe('keyboard shortcuts reference', () => {
-  it('groups real shortcuts into General, Sessions, Composer and Models', () => {
+  it('groups real shortcuts into General, Tabs, Sessions, Composer, Models and Terminal', () => {
     const groups = shortcutGroups(true);
     expect(groups.map((group) => group.title)).toEqual([
       'General',
@@ -532,19 +532,28 @@ describe('keyboard shortcuts reference', () => {
       'Sessions',
       'Composer',
       'Models',
+      'Terminal',
     ]);
     const all = groups.flatMap((group) => group.rows);
     const keys = all.flatMap((row) => row.keys);
-    for (const expected of ['⇧⌘P', '⌘K', '⇧⌘D', '⌘.', '⇧⌘.', '⇧⌘A', '⌘=', '⌘-', '⌘0', 'Ctrl+G', '⇧⌘F', '⌘B', '⌘,', '⌘T', '⌘N', '⌥↑', '⌥↓', '⌃R', 'Enter', '⌘Enter', '/model', '⌘F', '⌘G', '⇧⌘G', '⌘P', '⌘W', '⇧⌘T', '⌘1…⌘9', 'Ctrl+Tab', 'Ctrl+Shift+Tab', '⇧⌘B']) {
+    for (const expected of ['⇧⌘P', '⌘K', '⇧⌘D', '⌘.', '⇧⌘.', '⇧⌘A', '⌘=', '⌘-', '⌘0', 'Ctrl+G', '⇧⌘F', '⌘B', '⌘,', '⌘T', '⌘N', '⌥↑', '⌥↓', '⌃R', 'Enter', '⌘Enter', '/model', '⌘F', '⌘G', '⇧⌘G', '⌘P', '⌘W', '⇧⌘T', '⌘1…⌘9', 'Ctrl+Tab', 'Ctrl+Shift+Tab', '⇧⌘B', '⌘J', '⌘C', '⌘V']) {
       expect(keys, expected).toContain(expected);
     }
     // Real command-palette and project-switcher chords.
     expect(keys).toContain('⇧⌘P');
     expect(keys).toContain('⌘O');
     expect(keys).toContain('⇧⌘O');
-    // Nothing fabricated: no archive, terminal toggle or attach shortcut.
-    expect(keys.some((key) => /⌘U|⌘J|⌘`/.test(key))).toBe(false);
-    expect(all.some((row) => /terminal|archive/i.test(row.description))).toBe(false);
+    // T28: the terminal group documents the real chords, and nothing is
+    // fabricated (no archive/attach shortcuts).
+    expect(keys.some((key) => /⌘U|⌘`/.test(key))).toBe(false);
+    expect(keys).toContain('⌘J');
+    const terminalGroup = groups.find((group) => group.id === 'terminal');
+    expect(terminalGroup?.title).toBe('Terminal');
+    expect(terminalGroup?.rows.find((row) => /Show or hide the integrated terminal/i.test(row.description))?.keys).toEqual(['⌘J']);
+    expect(terminalGroup?.rows.find((row) => /Copy selected terminal text/i.test(row.description))?.keys).toEqual(['⌘C']);
+    expect(terminalGroup?.rows.find((row) => /Paste into the terminal/i.test(row.description))?.keys).toEqual(['⌘V']);
+    expect(terminalGroup?.note).toMatch(/terminal has focus it owns the keyboard/i);
+    expect(all.some((row) => /archive/i.test(row.description))).toBe(false);
     for (const row of all) {
       expect(row.description.trim().length).toBeGreaterThan(0);
       expect(row.keys.length).toBeGreaterThan(0);
@@ -574,7 +583,7 @@ describe('keyboard shortcuts reference', () => {
   it('uses Ctrl/Alt chords and Windows-style labels when not on macOS', () => {
     const groups = shortcutGroups(false);
     const keys = groups.flatMap((group) => group.rows).flatMap((row) => row.keys);
-    for (const expected of ['Ctrl+K', 'Ctrl+Shift+P', 'Ctrl+Shift+D', 'Ctrl+.', 'Ctrl+Shift+.', 'Ctrl+Shift+A', 'Ctrl+=', 'Ctrl+-', 'Ctrl+0', 'Ctrl+G', 'Ctrl+Shift+F', 'Ctrl+B', 'Ctrl+,', 'Ctrl+T', 'Ctrl+N', 'Alt+↑', 'Alt+↓', 'Ctrl+R', 'Ctrl+Enter', 'Ctrl+F', 'Ctrl+Shift+G', 'Ctrl+P', 'Ctrl+W', 'Ctrl+Shift+T', 'Ctrl+1…9', 'Ctrl+Shift+B']) {
+    for (const expected of ['Ctrl+K', 'Ctrl+Shift+P', 'Ctrl+Shift+D', 'Ctrl+.', 'Ctrl+Shift+.', 'Ctrl+Shift+A', 'Ctrl+=', 'Ctrl+-', 'Ctrl+0', 'Ctrl+G', 'Ctrl+Shift+F', 'Ctrl+B', 'Ctrl+,', 'Ctrl+T', 'Ctrl+N', 'Alt+↑', 'Alt+↓', 'Ctrl+R', 'Ctrl+Enter', 'Ctrl+F', 'Ctrl+Shift+G', 'Ctrl+P', 'Ctrl+W', 'Ctrl+Shift+T', 'Ctrl+1…9', 'Ctrl+Shift+B', 'Ctrl+J', 'Ctrl+Shift+C', 'Ctrl+Shift+V']) {
       expect(keys, expected).toContain(expected);
     }
     expect(keys.some((key) => /[⌘⇧⌥⌃]/.test(key))).toBe(false);

@@ -6408,11 +6408,13 @@ name = "truongcode-desktop"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "libc",
  "mdns-sd",
  "opencode-core",
  "opencode-integrations",
  "opencode-storage",
  "opencode-tui",
+ "portable-pty",
  "qrcode",
  "reqwest",
  "serde",

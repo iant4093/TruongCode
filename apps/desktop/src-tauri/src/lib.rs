@@ -33,9 +33,12 @@ pub mod remote;
 pub mod session_search;
 pub mod settings;
 pub mod setup;
+pub mod terminal;
 pub mod updater;
 pub mod workspace_files;
 
+#[cfg(test)]
+mod terminal_tests;
 #[cfg(test)]
 mod tests;
 
@@ -66,6 +69,12 @@ pub use session_search::{SearchHighlight, SearchSource, SessionSearchHit, Sessio
 pub use settings::{McpKeyValueInput, McpServerInput};
 pub use setup::CustomProviderInput;
 pub use setup::{KeySource, SetupInfo, SetupModel, SetupProvider};
+pub use terminal::{
+    terminal_close, terminal_close_all, terminal_list, terminal_open, terminal_resize,
+    terminal_write, TauriTerminalSink, TerminalEventSink, TerminalExitEvent, TerminalInfo,
+    TerminalManager, TerminalOptions, TerminalOutputEvent, TERMINAL_EXIT_EVENT,
+    TERMINAL_OUTPUT_EVENT,
+};
 pub use updater::{
     check_update_feed, install_native_update, UpdateFeedStatus, UPDATE_PROGRESS_EVENT,
 };
@@ -84,7 +93,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let application = with_commands(tauri::Builder::default())
         .setup(|app| {
             let handle = app.handle().clone();
-            let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(handle));
+            let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(handle.clone()));
             // Build the in-process runtime before the window is shown so the
             // event bridge is subscribed before any session can be created.
             // Missing config/auth is stored as a clean startup error.
@@ -92,8 +101,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 tauri::async_runtime::block_on(AppRuntime::start(DesktopOptions::default(), sink));
             let runtime = Arc::new(runtime);
             let remote = Arc::new(RemoteControl::new(Arc::clone(&runtime)));
+            let terminal_sink: Arc<dyn TerminalEventSink> =
+                Arc::new(TauriTerminalSink::new(handle.clone()));
+            let terminals = Arc::new(TerminalManager::new(terminal_sink));
             app.manage(runtime);
             app.manage(remote);
+            app.manage(terminals);
             create_main_window(app)?;
             Ok(())
         })
@@ -106,6 +119,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // then shut the runtime down.
             let remote = handle.state::<Arc<RemoteControl>>().inner().clone();
             tauri::async_runtime::block_on(remote.shutdown());
+            // Hang up every shell and wait briefly for the reader threads to
+            // reap them before the app process exits (no orphan shells).
+            let terminals = handle.state::<Arc<TerminalManager>>().inner().clone();
+            terminals.close_all();
+            terminals.wait_until_idle(std::time::Duration::from_millis(1200));
             let runtime = handle.state::<Arc<AppRuntime>>().inner().clone();
             tauri::async_runtime::block_on(runtime.shutdown());
         }
@@ -212,5 +230,11 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             remote_tailscale_enable,
             remote_tailscale_disable,
             remote_tailscale_refresh,
+            terminal_open,
+            terminal_write,
+            terminal_resize,
+            terminal_list,
+            terminal_close,
+            terminal_close_all,
         ])
 }

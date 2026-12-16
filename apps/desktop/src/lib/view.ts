@@ -54,6 +54,8 @@ export interface ShortcutHints {
   findPrevious: string;
   /** mod+p — Quick Open workspace files (read-only viewer). */
   quickOpen: string;
+  /** mod+j — show/hide the integrated terminal panel (T28). */
+  terminal: string;
 }
 
 /**
@@ -81,6 +83,7 @@ export function shortcutHints(isMac: boolean): ShortcutHints {
       findNext: '⌘G',
       findPrevious: '⇧⌘G',
       quickOpen: '⌘P',
+      terminal: '⌘J',
     };
   }
   return {
@@ -101,6 +104,7 @@ export function shortcutHints(isMac: boolean): ShortcutHints {
     findNext: 'Ctrl+G',
     findPrevious: 'Ctrl+Shift+G',
     quickOpen: 'Ctrl+P',
+    terminal: 'Ctrl+J',
   };
 }
 

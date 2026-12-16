@@ -69,13 +69,14 @@ describe('paletteCommands', () => {
       'delete-session',
       'undo',
       'toggle-inspector',
+      'toggle-terminal',
       'toggle-mode',
       'compact',
       'open-model',
       'cycle-variant',
       'focus-composer',
     ]);
-    expect(commands).toHaveLength(21);
+    expect(commands).toHaveLength(22);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -92,6 +93,9 @@ describe('paletteCommands', () => {
     expect(byId['rename-session']?.shortcut).toBe('⌃R');
     expect(byId['open-model']?.shortcut).toBe('⌘K');
     expect(byId['cycle-variant']?.shortcut).toBe('⇧⌘D');
+    expect(byId['toggle-terminal']?.label).toBe('Toggle terminal');
+    expect(byId['toggle-terminal']?.shortcut).toBe('⌘J');
+    expect(byId['toggle-terminal']?.disabled).toBeFalsy();
     expect(byId['export-session']?.shortcut).toBeUndefined();
     expect(byId['save-session-export']?.label).toBe('Save session JSON…');
     expect(byId['save-session-export']?.shortcut).toBeUndefined();
@@ -108,6 +112,7 @@ describe('paletteCommands', () => {
     expect(win.find((c) => c.id === 'new-session')?.shortcut).toBe('Ctrl+T');
     expect(win.find((c) => c.id === 'previous-session')?.shortcut).toBe('Alt+↑');
     expect(win.find((c) => c.id === 'rename-session')?.shortcut).toBe('Ctrl+R');
+    expect(win.find((c) => c.id === 'toggle-terminal')?.shortcut).toBe('Ctrl+J');
     expect(win.find((c) => c.id === 'open-model')?.shortcut).toBe('Ctrl+K');
     expect(win.find((c) => c.id === 'cycle-variant')?.shortcut).toBe('Ctrl+Shift+D');
     expect(win.find((c) => c.id === 'find-in-session')?.shortcut).toBe('Ctrl+F');
@@ -140,6 +145,7 @@ describe('paletteCommands', () => {
       'open-model',
       'cycle-variant',
       'focus-composer',
+      'toggle-terminal',
     ]) {
       expect(byId[id]?.disabled, id).toBeFalsy();
     }
@@ -231,6 +237,8 @@ describe('filterPaletteCommands', () => {
     ]);
     expect(filterPaletteCommands(commands, 'quick').map((c) => c.id)).toEqual(['open-file']);
     expect(filterPaletteCommands(commands, 'transcript').map((c) => c.id)).toEqual(['find-in-session']);
+    expect(filterPaletteCommands(commands, 'terminal').map((c) => c.id)).toEqual(['toggle-terminal']);
+    expect(filterPaletteCommands(commands, 'shell').map((c) => c.id)).toEqual(['toggle-terminal']);
     expect(filterPaletteCommands(commands, 'mode').map((c) => c.id)).toEqual([
       'settings',
       'toggle-mode',
@@ -334,13 +342,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(21);
+    expect(all.commands).toHaveLength(22);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(23);
+    expect(all.entries).toHaveLength(24);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[21]?.kind).toBe('session');
+    expect(all.entries[22]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[21] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[22] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([

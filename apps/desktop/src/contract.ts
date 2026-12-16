@@ -1158,3 +1158,88 @@ export function searchWorkspaceFiles(
 export function readWorkspaceFile(path: string): Promise<WorkspaceFileContent> {
   return invoke<WorkspaceFileContent>('read_workspace_file', { path });
 }
+
+// ---------------------------------------------------------------------------
+// T28 — real terminal panel (PTY + xterm)
+// ---------------------------------------------------------------------------
+
+/** Tauri event carrying raw base64-encoded PTY bytes for a terminal. */
+export const TERMINAL_OUTPUT_EVENT_NAME = 'tc://terminal-output';
+/** Tauri event carrying a terminal shell's exit status. */
+export const TERMINAL_EXIT_EVENT_NAME = 'tc://terminal-exit';
+
+/** One live terminal returned by `terminal_open` / `terminal_list`. */
+export interface TerminalInfo {
+  id: string;
+  /** Tab label (`Terminal 1`, `Terminal 2`, …). */
+  title: string;
+  /** Canonical working directory the shell was started in. */
+  cwd: string;
+  /** Shell display name (`zsh`, `bash`, `pwsh`, …). */
+  shell: string;
+}
+
+/** Payload of `tc://terminal-output` (raw PTY bytes, base64). */
+export interface TerminalOutputEvent {
+  id: string;
+  data_base64: string;
+}
+
+/** Payload of `tc://terminal-exit` (`code` is null when signalled). */
+export interface TerminalExitEvent {
+  id: string;
+  code: number | null;
+  signal: string | null;
+}
+
+/**
+ * Open a new PTY-backed shell in the active workspace (or in `cwd` when it
+ * canonicalizes to a directory inside that workspace). Sizes are clamped by
+ * the host (cols 2–500, rows 1–300); at most 8 sessions may be live.
+ */
+export function openTerminal(
+  cols: number,
+  rows: number,
+  cwd: string | null = null,
+): Promise<TerminalInfo> {
+  return invoke<TerminalInfo>('terminal_open', { cwd, cols, rows });
+}
+
+/** Send raw input (keystrokes, paste data) to a terminal's PTY. */
+export function writeTerminal(id: string, data: string): Promise<void> {
+  return invoke<void>('terminal_write', { id, data });
+}
+
+/** Resize a terminal's PTY (xterm `fit()` → `terminal_resize`). */
+export function resizeTerminal(id: string, cols: number, rows: number): Promise<void> {
+  return invoke<void>('terminal_resize', { id, cols, rows });
+}
+
+/** Live terminals in creation order. */
+export function listTerminals(): Promise<TerminalInfo[]> {
+  return invoke<TerminalInfo[]>('terminal_list');
+}
+
+/** Close one terminal (idempotent: `false` when it already exited). */
+export function closeTerminal(id: string): Promise<boolean> {
+  return invoke<boolean>('terminal_close', { id });
+}
+
+/** Close every live terminal (workspace switch / teardown). */
+export function closeAllTerminals(): Promise<number> {
+  return invoke<number>('terminal_close_all');
+}
+
+/** Subscribe to `tc://terminal-output`; resolves to the unlisten function. */
+export function listenTerminalOutput(
+  handler: (event: TerminalOutputEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<TerminalOutputEvent>(TERMINAL_OUTPUT_EVENT_NAME, (event) => handler(event.payload));
+}
+
+/** Subscribe to `tc://terminal-exit`; resolves to the unlisten function. */
+export function listenTerminalExit(
+  handler: (event: TerminalExitEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<TerminalExitEvent>(TERMINAL_EXIT_EVENT_NAME, (event) => handler(event.payload));
+}

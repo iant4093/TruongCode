@@ -208,6 +208,7 @@ describe('shortcutHints', () => {
       findNext: '⌘G',
       findPrevious: '⇧⌘G',
       quickOpen: '⌘P',
+      terminal: '⌘J',
     });
     expect(shortcutHints(false)).toEqual({
       home: 'Ctrl+B',
@@ -227,6 +228,7 @@ describe('shortcutHints', () => {
       findNext: 'Ctrl+G',
       findPrevious: 'Ctrl+Shift+G',
       quickOpen: 'Ctrl+P',
+      terminal: 'Ctrl+J',
     });
   });
 });
