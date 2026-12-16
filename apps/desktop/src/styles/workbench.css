@@ -7583,14 +7583,23 @@
 .toggle-switch {
   position: relative;
   flex: none;
-  width: 34px;
-  height: 20px;
+  /* theme.css targets a native <input> toggle with its own ::after knob and
+     !important sizes. Ours is a <button role=switch> + .toggle-switch-thumb;
+     suppress the legacy pseudo so only one knob renders, and restore our
+     dimensions after the theme's !important rules. */
+  width: 34px !important;
+  height: 20px !important;
   padding: 0;
   border: 0;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.16);
   cursor: pointer;
   transition: background-color 130ms ease;
+}
+
+.toggle-switch::after {
+  content: none !important;
+  display: none !important;
 }
 
 .toggle-switch:hover:not(:disabled) {
