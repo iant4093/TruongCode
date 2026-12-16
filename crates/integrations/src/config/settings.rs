@@ -439,7 +439,7 @@ fn parse_permissions(
         let action = PermissionAction::from_key(key).ok_or_else(|| ConfigError::Invalid {
             path: path.to_path_buf(),
             message: format!(
-                "unknown permission action `{key}`: expected one of `read`, `edit`, `glob`, `grep`, `shell`/`bash`, `webfetch`, `subagent`"
+                "unknown permission action `{key}`: expected one of `read`, `edit`, `glob`, `grep`, `shell`/`bash`, `webfetch`, `subagent`, `mcp`"
             ),
         })?;
         match value {

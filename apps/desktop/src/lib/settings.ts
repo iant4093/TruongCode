@@ -1,4 +1,4 @@
-// Pure presentation data for Settings (T6.3 + T9 parity): nav order, the seven
+// Pure presentation data for Settings (T6.3 + T9 parity): nav order, the eight
 // permission actions with labels/descriptions, Allow/Ask/Deny metadata, the
 // read-only keyboard-shortcuts reference, and helpers that group models by
 // provider / split providers into connected vs available for the Models and

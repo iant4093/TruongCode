@@ -8,7 +8,6 @@ use super::protocol::{self, McpToolDescriptor, ToolCallOutcome};
 use super::transport::RpcTransport;
 use super::{McpError, MCP_PROTOCOL_VERSION};
 
-const CLIENT_NAME: &str = "opencode-rs";
 const MAX_TOOL_PAGES: usize = 64;
 
 /// One initialized MCP session bound to a single server.
@@ -24,15 +23,10 @@ impl McpClient {
 
     /// Run `initialize` and `notifications/initialized`; returns the negotiated protocol version.
     pub(crate) async fn initialize(&self) -> Result<String, McpError> {
-        let params = json!({
-            "protocolVersion": MCP_PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": {
-                "name": CLIENT_NAME,
-                "version": env!("CARGO_PKG_VERSION"),
-            },
-        });
-        let result = self.transport.request("initialize", Some(params)).await?;
+        let result = self
+            .transport
+            .request("initialize", Some(protocol::initialize_params()))
+            .await?;
         if !result.is_object() {
             return Err(McpError::Protocol(format!(
                 "MCP server `{}` returned a non-object initialize result",

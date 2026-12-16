@@ -123,6 +123,80 @@ impl HttpTransport {
         }
     }
 
+    fn remember_protocol_version(&self, result: &Value) {
+        let negotiated = result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .unwrap_or(MCP_PROTOCOL_VERSION)
+            .to_owned();
+        *self
+            .protocol_version
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(negotiated);
+    }
+
+    /// Forget the current session so the next request is sent without `Mcp-Session-Id` and
+    /// `MCP-Protocol-Version` headers (the 2025-06-18 re-initialization rule).
+    fn clear_session(&self) {
+        *self
+            .session_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        *self
+            .protocol_version
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Start a fresh session after the server answered HTTP 404 for an expired one: send
+    /// `initialize` without the stale session id, remember the new `Mcp-Session-Id` and
+    /// negotiated protocol version, then send `notifications/initialized`.
+    ///
+    /// The caller retries the original request exactly once on success.
+    async fn reinitialize(&self) -> Result<(), McpError> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let message =
+            protocol::request_message(id, "initialize", Some(protocol::initialize_params()));
+        let response = self.send_post(&message, "initialize").await?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = Self::read_error_body(response).await;
+            return Err(self.status_error("initialize", status, &body));
+        }
+        self.remember_session(response.headers());
+        let result = self.read_response(response, id, "initialize").await?;
+        self.remember_protocol_version(&result);
+        // The initialized notification must carry the new session id, so `notify` runs after the
+        // session/protocol headers have been recorded above.
+        self.notify("notifications/initialized", None).await
+    }
+
+    /// Read a successful response (JSON, JSON batch, SSE, or JSON body containing SSE events) into
+    /// the JSON-RPC result for `expected_id`.
+    async fn read_response(
+        &self,
+        response: reqwest::Response,
+        expected_id: u64,
+        method: &str,
+    ) -> Result<Value, McpError> {
+        let content_type = Self::response_content_type(&response);
+        if content_type.contains("text/event-stream") {
+            return self.read_sse_response(response, expected_id, method).await;
+        }
+        let text = response.text().await.map_err(|error| {
+            McpError::Http(format!("failed to read `{method}` response body: {error}"))
+        })?;
+        match serde_json::from_str::<Value>(&text) {
+            Ok(payload) => protocol::take_response_from_payload(&payload, expected_id),
+            Err(error) => match self.take_sse_payloads(text.as_bytes(), expected_id)? {
+                Some(value) => Ok(value),
+                None => Err(McpError::Protocol(format!(
+                    "invalid JSON in `{method}` response: {error}"
+                ))),
+            },
+        }
+    }
+
     fn base_headers(&self) -> HeaderMap {
         let mut headers = self.custom_headers.clone();
         // Protocol headers are inserted after custom headers so config cannot break the wire format.
@@ -290,46 +364,40 @@ impl RpcTransport for HttpTransport {
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let message = protocol::request_message(id, method, params);
-        let response = self.send_post(&message, method).await?;
-        self.remember_session(response.headers());
-        let status = response.status();
-        if !status.is_success() {
-            let body = Self::read_error_body(response).await;
-            return Err(self.status_error(method, status, &body));
-        }
-
-        let content_type = Self::response_content_type(&response);
-        let result = if content_type.contains("text/event-stream") {
-            self.read_sse_response(response, id, method).await?
-        } else {
-            let text = response.text().await.map_err(|error| {
-                McpError::Http(format!("failed to read `{method}` response body: {error}"))
-            })?;
-            match serde_json::from_str::<Value>(&text) {
-                Ok(payload) => protocol::take_response_from_payload(&payload, id)?,
-                Err(error) => match self.take_sse_payloads(text.as_bytes(), id)? {
-                    Some(value) => value,
-                    None => {
-                        return Err(McpError::Protocol(format!(
-                            "invalid JSON in `{method}` response: {error}"
-                        )));
-                    }
-                },
+        let mut reinitialized = false;
+        loop {
+            let response = self.send_post(&message, method).await?;
+            let status = response.status();
+            if status == StatusCode::NOT_FOUND
+                && !reinitialized
+                && method != "initialize"
+                && self.session_id().is_some()
+            {
+                // 2025-06-18 Streamable HTTP: a request after session expiry answers HTTP 404.
+                // Start a fresh session (without the stale session id) and retry exactly once.
+                let _ = Self::read_error_body(response).await;
+                tracing::debug!(
+                    target: "opencode_integrations::mcp",
+                    server = %self.server,
+                    method,
+                    "MCP session expired (HTTP 404); re-initializing once"
+                );
+                self.clear_session();
+                self.reinitialize().await?;
+                reinitialized = true;
+                continue;
             }
-        };
-
-        if method == "initialize" {
-            let negotiated = result
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .unwrap_or(MCP_PROTOCOL_VERSION)
-                .to_owned();
-            *self
-                .protocol_version
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(negotiated);
+            self.remember_session(response.headers());
+            if !status.is_success() {
+                let body = Self::read_error_body(response).await;
+                return Err(self.status_error(method, status, &body));
+            }
+            let result = self.read_response(response, id, method).await?;
+            if method == "initialize" {
+                self.remember_protocol_version(&result);
+            }
+            return Ok(result);
         }
-        Ok(result)
     }
 
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {

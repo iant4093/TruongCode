@@ -52,9 +52,10 @@ pub const VERCEL_KEY_URL: &str = "https://vercel.com/account/settings/ai-gateway
 
 /// Permission defaults written on first-run setup when the global config has
 /// no `[permissions]` table yet: the read-only discovery tools are allowed so
-/// a first prompt does not stall on prompts, while `edit`, `shell` and
-/// `webfetch` stay at their safe `ask` default so every mutation still gets an
-/// explicit confirmation. Existing permission configuration is never touched.
+/// a first prompt does not stall on prompts, while `edit`, `shell`, `webfetch`
+/// and `mcp` (configured MCP tools) stay at their safe `ask` default so every
+/// mutation and external tool call still gets an explicit confirmation.
+/// Existing permission configuration is never touched.
 pub const ONBOARDING_DEFAULT_PERMISSIONS: [(&str, &str); 4] = [
     ("read", "allow"),
     ("glob", "allow"),
@@ -1310,8 +1311,8 @@ mod tests {
                 ("subagent", "allow"),
             ]
         );
-        // Sensible safe defaults: mutations are not allowed implicitly.
-        for action in ["edit", "shell", "webfetch"] {
+        // Sensible safe defaults: mutations and external MCP tools are not allowed implicitly.
+        for action in ["edit", "shell", "webfetch", "mcp"] {
             assert!(
                 !permissions.contains_key(action),
                 "unexpected {action} rule"

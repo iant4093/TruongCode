@@ -93,6 +93,8 @@ export function permissionActionLabel(action: PermissionAction): string {
       return 'Web fetch';
     case 'subagent':
       return 'Subagent';
+    case 'mcp':
+      return 'MCP';
   }
 }
 

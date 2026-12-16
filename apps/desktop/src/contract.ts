@@ -43,7 +43,8 @@ export type PermissionAction =
   | 'grep'
   | 'shell'
   | 'webfetch'
-  | 'subagent';
+  | 'subagent'
+  | 'mcp';
 export type PermissionDecision = 'allow' | 'allow_always' | 'deny';
 export type TurnStopReason = 'completed' | 'max_steps' | 'cancelled' | 'error';
 export type DiagnosticSeverity = 'error' | 'warning' | 'information' | 'hint';
@@ -669,7 +670,7 @@ export interface PermissionPatternRule {
 
 /** One global permission setting in the Settings overview. */
 export interface PermissionSetting {
-  /** Canonical action key: read, edit, glob, grep, shell, webfetch, subagent. */
+  /** Canonical action key: read, edit, glob, grep, shell, webfetch, subagent, mcp. */
   action: string;
   /** Effective global effect (`ask` when no rule exists — engine fallback). */
   effect: PermissionEffect;
@@ -757,7 +758,7 @@ export interface SettingsOverview {
 }
 
 /**
- * Settings overview (T6.3): global config path, the seven permission actions'
+ * Settings overview (T6.3): global config path, the eight permission actions'
  * effective global settings, and the global MCP server list. Project
  * `opencode.toml` MCP entries are ignored; MCP env/header values are never sent.
  */

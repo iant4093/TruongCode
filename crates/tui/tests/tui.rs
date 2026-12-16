@@ -1288,6 +1288,50 @@ async fn permission_modal_renders_isolates_keys_and_answers_the_engine() {
     });
     assert!(state.pending_permission.is_none());
 
+    // MCP tools use the dedicated `mcp` action whose target is the namespaced
+    // tool name; the modal renders "MCP" and the full target with its case and
+    // hyphen preserved, and answers the engine like any other action.
+    let request5 = PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: session,
+        action: PermissionAction::Mcp,
+        target: "qastdio_get-Token".to_owned(),
+        description: None,
+    };
+    let pending5 = spawn_permission(&engine, request5.clone());
+    let presented5 = next_permission_request(&mut events).await;
+    assert_eq!(presented5.action, PermissionAction::Mcp);
+    assert_eq!(presented5.target, "qastdio_get-Token");
+    state.apply_event(&AgentEvent::PermissionRequested {
+        request: presented5.clone(),
+    });
+    let modal = buffer_text(&render_at(&state, 120, 36));
+    assert_contains(
+        &modal,
+        &["MCP", "qastdio_get-Token", "allow once", "deny"],
+        "MCP permission modal",
+    );
+    let effects = state.handle_key(press(KeyCode::Char('y')), now);
+    let (id5, decision5) = match effects.as_slice() {
+        [Effect::AnswerPermission {
+            request_id,
+            decision,
+        }] => (*request_id, *decision),
+        other => panic!("unexpected effects: {other:?}"),
+    };
+    assert_eq!((id5, decision5), (request5.id, PermissionDecision::Allow));
+    assert!(engine.respond(id5, decision5).await);
+    assert_eq!(
+        pending5.await.expect("join").expect("decision"),
+        PermissionDecision::Allow
+    );
+    let (resolved5, decision5) = next_permission_resolved(&mut events).await;
+    state.apply_event(&AgentEvent::PermissionResolved {
+        request_id: resolved5,
+        decision: decision5,
+    });
+    assert!(state.pending_permission.is_none());
+
     // A request id that is no longer active is handled gracefully.
     let lost = Uuid::new_v4();
     state.permission_response_lost(lost);
