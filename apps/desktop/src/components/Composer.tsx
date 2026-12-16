@@ -188,9 +188,6 @@ function ComposerImpl({
   onCommand,
   onMenuOpen,
   onAttachError,
-  terminalOpen = false,
-  onToggleTerminal,
-  terminalShortcut = '',
   ariaShortcuts,
   onSend,
   onQueue,
@@ -288,12 +285,6 @@ function ComposerImpl({
   onMenuOpen?: () => void;
   /** Surface an attach failure (outside workspace, unreadable file) as a toast. */
   onAttachError: (message: string) => void;
-  /** True while the integrated terminal panel is open (T28). */
-  terminalOpen?: boolean;
-  /** Toggle the integrated terminal panel (⌘J / Ctrl+J). */
-  onToggleTerminal?: () => void;
-  /** Platform shortcut hint for the terminal button tooltip (⌘J / Ctrl+J). */
-  terminalShortcut?: string;
   /** T50: effective `aria-keyshortcuts` per editable action (unbound omitted). */
   ariaShortcuts?: ShortcutAria;
   onSend: () => void;
@@ -1460,19 +1451,6 @@ function ComposerImpl({
               ) : (
                 <Plus size={16} strokeWidth={1.8} aria-hidden="true" />
               )}
-            </button>
-            <button
-              type="button"
-              className={`icon-button composer-terminal${terminalOpen ? ' is-active' : ''}`}
-              aria-label={terminalOpen ? 'Hide terminal' : 'Show terminal'}
-              aria-pressed={terminalOpen}
-              aria-keyshortcuts={ariaShortcuts?.toggleTerminal}
-              title={terminalShortcut ? `Terminal · ${terminalShortcut}` : 'Terminal'}
-              data-testid="composer-terminal-button"
-              disabled={locked}
-              onClick={onToggleTerminal}
-            >
-              <Terminal size={15} strokeWidth={1.8} aria-hidden="true" />
             </button>
             {showAgent && mode !== 'explore' ? (
               <div className="composer-agent" ref={agentRef}>

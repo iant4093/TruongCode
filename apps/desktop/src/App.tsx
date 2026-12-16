@@ -170,6 +170,7 @@ import { SESSION_MENU_ID, SessionMenu } from './components/SessionMenu';
 import { SettingsView } from './components/SettingsView';
 import { SetupView } from './components/SetupView';
 import { TerminalPanel } from './components/TerminalPanel';
+import { TerminalToggleButton } from './components/TerminalToggleButton';
 import { Sidebar } from './components/Sidebar';
 import { SidebarRail } from './components/SidebarRail';
 import { TopTabsBar } from './components/TopTabsBar';
@@ -7826,9 +7827,6 @@ export function App() {
   const onOpenModelPickerStable = useCallback(() => {
     openModelPicker();
   }, []);
-  const onToggleTerminalStable = useCallback(() => {
-    toggleTerminalPanel();
-  }, []);
   const onCloseTerminalPanelStable = useCallback(() => {
     update((s) => (s.terminalOpen ? { ...s, terminalOpen: false } : s));
   }, [update]);
@@ -8866,6 +8864,12 @@ export function App() {
                 <span className="topbar-action-dot" aria-hidden="true" />
               )}
             </button>
+            <TerminalToggleButton
+              open={state.terminalOpen}
+              shortcut={shortcuts.terminal}
+              ariaShortcut={shortcutAriaMap?.toggleTerminal}
+              onToggle={toggleTerminalPanel}
+            />
           </div>
         )}
       </div>
@@ -9115,9 +9119,6 @@ export function App() {
           onRemoveQuote={handleRemoveQuote}
           onClearQuotes={handleClearQuotes}
           mcpPromptHint={mcpPromptHint}
-          terminalOpen={state.terminalOpen}
-          onToggleTerminal={onToggleTerminalStable}
-          terminalShortcut={shortcuts.terminal}
           ariaShortcuts={shortcutAriaMap}
           workspacePath={board.workspacePath}
           projectMenuOpen={projectMenuOpen}
