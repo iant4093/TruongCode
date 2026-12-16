@@ -42,8 +42,8 @@ use opencode_integrations::config::{
 use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
 use opencode_storage::snapshots::GitSnapshotManager;
 use opencode_tui::cli::{
-    AuthArgs, AuthCommand, Cli, CliMode, Command as CliCommand, ModelsArgs, RunArgs, SessionsArgs,
-    UndoArgs,
+    AuthArgs, AuthCommand, Cli, CliMode, Command as CliCommand, ListArgs, McpArgs, McpAuthArgs,
+    McpCommand, McpLogoutArgs, ModelsArgs, RunArgs, SessionsArgs, UndoArgs,
 };
 use opencode_tui::model_prompt::{optimize_system_prompt, META_ADDENDUM, MUSE_EMBER_ADDENDUM};
 use opencode_tui::runtime::{
@@ -480,6 +480,7 @@ fn expected_tool_names() -> Vec<String> {
 fn clap_parses_every_subcommand_and_run_flags() {
     let bare = Cli::try_parse_from(["opencode-rs"]).expect("bare invocation parses");
     assert_eq!(bare.command, None, "no subcommand must default to the TUI");
+    let session_id = Uuid::parse_str("11111111-2222-3333-4444-555555555555").expect("uuid");
 
     let tui = Cli::try_parse_from(["opencode-rs", "tui"]).expect("tui parses");
     assert_eq!(tui.command, Some(CliCommand::Tui));
@@ -500,8 +501,11 @@ fn clap_parses_every_subcommand_and_run_flags() {
         run.command,
         Some(CliCommand::Run(RunArgs {
             prompt: "hello".to_owned(),
+            continue_session: false,
+            session: None,
             model: Some("gpt-4.1".to_owned()),
-            mode: CliMode::Plan,
+            mode: Some(CliMode::Plan),
+            agent: None,
             yes: true,
             json: true,
         }))
@@ -513,12 +517,79 @@ fn clap_parses_every_subcommand_and_run_flags() {
         default_run.command,
         Some(CliCommand::Run(RunArgs {
             prompt: "hello".to_owned(),
+            continue_session: false,
+            session: None,
             model: None,
-            mode: CliMode::Build,
+            mode: None,
+            agent: None,
             yes: false,
             json: true,
         })),
-        "run defaults: Build mode, no model override, no --yes, no --json"
+        "run defaults: no mode override (new sessions use Build), no model/agent override, no --yes, no --json"
+    );
+
+    let continue_run = Cli::try_parse_from([
+        "opencode-rs",
+        "run",
+        "follow up",
+        "--continue",
+        "--agent",
+        "coach",
+        "--json",
+    ])
+    .expect("run --continue --agent parses");
+    assert_eq!(
+        continue_run.command,
+        Some(CliCommand::Run(RunArgs {
+            prompt: "follow up".to_owned(),
+            continue_session: true,
+            session: None,
+            model: None,
+            mode: None,
+            agent: Some("coach".to_owned()),
+            yes: false,
+            json: true,
+        }))
+    );
+    let short_continue =
+        Cli::try_parse_from(["opencode-rs", "run", "-c", "follow up"]).expect("run -c parses");
+    assert_eq!(
+        short_continue.command,
+        Some(CliCommand::Run(RunArgs {
+            prompt: "follow up".to_owned(),
+            continue_session: true,
+            session: None,
+            model: None,
+            mode: None,
+            agent: None,
+            yes: false,
+            json: false,
+        }))
+    );
+    let session_continue = Cli::try_parse_from([
+        "opencode-rs",
+        "run",
+        "follow up",
+        "--session",
+        "11111111-2222-3333-4444-555555555555",
+        "--mode",
+        "build",
+        "--model",
+        "test-model",
+    ])
+    .expect("run --session parses");
+    assert_eq!(
+        session_continue.command,
+        Some(CliCommand::Run(RunArgs {
+            prompt: "follow up".to_owned(),
+            continue_session: false,
+            session: Some(session_id),
+            model: Some("test-model".to_owned()),
+            mode: Some(CliMode::Build),
+            agent: None,
+            yes: false,
+            json: false,
+        }))
     );
 
     let sessions = Cli::try_parse_from(["opencode-rs", "sessions"]).expect("sessions parses");
@@ -549,7 +620,6 @@ fn clap_parses_every_subcommand_and_run_flags() {
             json: false,
         }))
     );
-    let session_id = Uuid::parse_str("11111111-2222-3333-4444-555555555555").expect("uuid");
     let undo_session = Cli::try_parse_from([
         "opencode-rs",
         "undo",
@@ -581,6 +651,74 @@ fn clap_parses_every_subcommand_and_run_flags() {
             }
         }))
     );
+    let auth_list =
+        Cli::try_parse_from(["opencode-rs", "auth", "list", "--json"]).expect("auth list parses");
+    assert_eq!(
+        auth_list.command,
+        Some(CliCommand::Auth(AuthArgs {
+            command: AuthCommand::List(ListArgs { json: true })
+        }))
+    );
+    let auth_remove = Cli::try_parse_from(["opencode-rs", "auth", "remove", "anthropic"])
+        .expect("auth remove parses");
+    assert_eq!(
+        auth_remove.command,
+        Some(CliCommand::Auth(AuthArgs {
+            command: AuthCommand::Remove {
+                provider: "anthropic".to_owned()
+            }
+        }))
+    );
+    let mcp_list =
+        Cli::try_parse_from(["opencode-rs", "mcp", "list", "--json"]).expect("mcp list parses");
+    assert_eq!(
+        mcp_list.command,
+        Some(CliCommand::Mcp(McpArgs {
+            command: McpCommand::List(ListArgs { json: true })
+        }))
+    );
+    let mcp_auth = Cli::try_parse_from([
+        "opencode-rs",
+        "mcp",
+        "auth",
+        "protected",
+        "--no-browser",
+        "--timeout",
+        "12",
+    ])
+    .expect("mcp auth parses");
+    assert_eq!(
+        mcp_auth.command,
+        Some(CliCommand::Mcp(McpArgs {
+            command: McpCommand::Auth(McpAuthArgs {
+                server: "protected".to_owned(),
+                no_browser: true,
+                timeout: 12,
+            })
+        }))
+    );
+    let mcp_auth_defaults = Cli::try_parse_from(["opencode-rs", "mcp", "auth", "protected"])
+        .expect("mcp auth defaults parse");
+    assert_eq!(
+        mcp_auth_defaults.command,
+        Some(CliCommand::Mcp(McpArgs {
+            command: McpCommand::Auth(McpAuthArgs {
+                server: "protected".to_owned(),
+                no_browser: false,
+                timeout: 300,
+            })
+        }))
+    );
+    let mcp_logout = Cli::try_parse_from(["opencode-rs", "mcp", "logout", "protected"])
+        .expect("mcp logout parses");
+    assert_eq!(
+        mcp_logout.command,
+        Some(CliCommand::Mcp(McpArgs {
+            command: McpCommand::Logout(McpLogoutArgs {
+                server: "protected".to_owned(),
+            })
+        }))
+    );
 
     let mut command = Cli::command();
     assert_eq!(command.get_name(), "opencode-rs");
@@ -596,6 +734,39 @@ fn clap_parses_every_subcommand_and_run_flags() {
             "help output must document `{subcommand}`:\n{help}"
         );
     }
+    let mut run_help = Cli::command();
+    let run_subcommand = run_help
+        .find_subcommand_mut("run")
+        .expect("run subcommand exists");
+    let run_help = run_subcommand.render_long_help().to_string();
+    for needle in ["--continue", "--session", "--agent", "--model", "--mode"] {
+        assert!(
+            run_help.contains(needle),
+            "run help must document `{needle}`:\n{run_help}"
+        );
+    }
+    let mut mcp_help = Cli::command();
+    let mcp_subcommand = mcp_help
+        .find_subcommand_mut("mcp")
+        .expect("mcp subcommand exists");
+    let mcp_help = mcp_subcommand.render_long_help().to_string();
+    for needle in ["auth", "logout", "list"] {
+        assert!(
+            mcp_help.contains(needle),
+            "mcp help must document `{needle}`:\n{mcp_help}"
+        );
+    }
+    let mut auth_help = Cli::command();
+    let auth_subcommand = auth_help
+        .find_subcommand_mut("auth")
+        .expect("auth subcommand exists");
+    let auth_help = auth_subcommand.render_long_help().to_string();
+    for needle in ["set", "list", "remove"] {
+        assert!(
+            auth_help.contains(needle),
+            "auth help must document `{needle}`:\n{auth_help}"
+        );
+    }
 
     assert_eq!(CliMode::Build.as_agent_mode(), AgentMode::Build);
     assert_eq!(CliMode::Plan.as_agent_mode(), AgentMode::Plan);
@@ -609,10 +780,32 @@ fn clap_rejects_invalid_args_and_reports_help_or_version() {
         vec!["opencode-rs", "run", "hello", "--mode", "explore"],
         vec!["opencode-rs", "run", "hello", "--mode", "bogus"],
         vec!["opencode-rs", "run", "hello", "--unknown-flag"],
+        vec![
+            "opencode-rs",
+            "run",
+            "hello",
+            "--continue",
+            "--session",
+            "11111111-2222-3333-4444-555555555555",
+        ],
+        vec![
+            "opencode-rs",
+            "run",
+            "hello",
+            "-c",
+            "--session",
+            "not-a-uuid",
+        ],
+        vec!["opencode-rs", "run", "hello", "--session", "not-a-uuid"],
+        vec!["opencode-rs", "run", "hello", "--agent"],
         vec!["opencode-rs", "undo", "--session", "not-a-uuid"],
         vec!["opencode-rs", "auth"],
         vec!["opencode-rs", "auth", "set"],
         vec!["opencode-rs", "auth", "delete", "anthropic"],
+        vec!["opencode-rs", "auth", "remove"],
+        vec!["opencode-rs", "mcp", "auth"],
+        vec!["opencode-rs", "mcp", "auth", "srv", "--timeout", "soon"],
+        vec!["opencode-rs", "mcp", "logout"],
     ];
     for args in invalid {
         let error = Cli::try_parse_from(args.iter().copied())
@@ -634,6 +827,20 @@ fn clap_rejects_invalid_args_and_reports_help_or_version() {
     let missing_prompt = Cli::try_parse_from(["opencode-rs", "run"])
         .expect_err("run without a prompt must be rejected");
     assert_eq!(missing_prompt.kind(), ErrorKind::MissingRequiredArgument);
+    let conflict = Cli::try_parse_from([
+        "opencode-rs",
+        "run",
+        "hello",
+        "--continue",
+        "--session",
+        "11111111-2222-3333-4444-555555555555",
+    ])
+    .expect_err("--continue and --session are mutually exclusive");
+    assert_eq!(
+        conflict.kind(),
+        ErrorKind::ArgumentConflict,
+        "--continue/--session must be an argument conflict, got: {conflict}"
+    );
 
     let help = Cli::try_parse_from(["opencode-rs", "--help"])
         .expect_err("--help is surfaced as a clap display error");

@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! opencode-rs [tui]                               # `tui` is the default with no subcommand
-//! opencode-rs run "<prompt>" [--model <id>] [--mode <build|plan>] [--yes] [--json]
+//! opencode-rs run "<prompt>" [--continue|-c | --session <uuid>]
+//!                 [--agent <name>] [--model <id>] [--mode <build|plan>] [--yes] [--json]
 //! opencode-rs sessions [--json] [--search <query>] [--limit <n>]
 //! opencode-rs undo [--session <uuid>] [--json]
 //! opencode-rs redo [--session <uuid>] [--json]
@@ -12,11 +13,15 @@
 //! opencode-rs import <file> [--json]
 //! opencode-rs review [session] [--source session|uncommitted|branch] [--base <ref>] [--json]
 //! opencode-rs mcp list [--json]
+//! opencode-rs mcp auth <server> [--no-browser] [--timeout <seconds>]
+//! opencode-rs mcp logout <server>
 //! opencode-rs agents list [--json]
 //! opencode-rs commands list [--json]
 //! opencode-rs doctor [--json]
 //! opencode-rs models [--json]
 //! opencode-rs auth set <provider>
+//! opencode-rs auth list [--json]
+//! opencode-rs auth remove <provider>
 //! ```
 //!
 //! `run` drives the shared [`crate::runtime::Runtime`] and prints the
@@ -25,6 +30,20 @@
 //! concise tool progress on stderr and a final summary on stdout. Errors are
 //! always written to stderr. Tracing logs go to
 //! `${XDG_STATE_HOME:-~/.local/state}/opencode-rs/debug.log`, never stdout.
+//!
+//! T93 adds terminal continuation and credential management: `run --continue`
+//! (most recently updated top-level session in the current workspace) or
+//! `run --session <uuid>` (a specific persisted session of this workspace)
+//! loads the stored history through the same runtime/runner path as a fresh
+//! run, appends the new user prompt, runs the turn, and touches the session's
+//! `updated_at`; `--agent <name>` selects a loaded custom primary agent for
+//! the turn (persisted in the `session_agents` sidecar like the desktop) and
+//! `--model`/`--mode` override the session's recorded model/mode. `mcp auth`
+//! runs the real T67 authorization-code + PKCE OAuth flow from the terminal
+//! (`--no-browser` prints the URL instead of opening the system browser) and
+//! `mcp logout` revokes best-effort then deletes the local tokens. `auth
+//! list`/`auth remove` inspect and manage stored provider keys without ever
+//! printing key material.
 //!
 //! Exit codes for `run`: `0` success (`Completed` / `MaxSteps`), `1` runtime /
 //! provider / config / auth errors, `2` any permission denial, `130`
@@ -62,12 +81,13 @@ use opencode_core::agent::TurnOutcome;
 use opencode_core::event::{AgentEvent, TurnStopReason};
 use opencode_core::mode::AgentMode;
 use opencode_core::model::{ModelCatalog, ModelSpec, ProviderSpec};
+use opencode_core::normalize_path;
 use opencode_core::permission::engine::PermissionMode;
 use opencode_core::snapshot::SnapshotError;
 use opencode_integrations::config::{
     catalog_for, load_config, ConfigError, ConfigLoader, ConfigPaths, MissingApiKey,
 };
-use opencode_integrations::mcp::McpServerOutcome;
+use opencode_integrations::mcp::{McpServerOutcome, OAuthError};
 use opencode_storage::git_review::review_git_changes;
 use opencode_storage::repository::{SessionRecord, SqliteRepository, StorageError};
 use opencode_storage::review::{ReviewFileStatus, ReviewSource, SessionReview};
@@ -78,9 +98,11 @@ use crate::runtime::{
 };
 use crate::tui::{self, TuiError, TuiOptions};
 
+pub mod auth;
 pub mod doctor;
 pub mod history;
 pub mod inventory;
+pub mod mcp_auth;
 pub mod search;
 pub mod transfer;
 
@@ -121,7 +143,7 @@ pub enum Command {
     Import(ImportArgs),
     /// Review changed files (session snapshots, uncommitted work or a branch).
     Review(ReviewArgs),
-    /// Inspect configured MCP servers.
+    /// Inspect configured MCP servers or sign in/out with OAuth.
     Mcp(McpArgs),
     /// Inspect built-in and custom agents.
     Agents(AgentsArgs),
@@ -131,21 +153,43 @@ pub enum Command {
     Doctor(DoctorArgs),
     /// List models from the model catalog.
     Models(ModelsArgs),
-    /// Manage provider credentials.
+    /// Manage provider credentials (store, list or remove API keys).
     Auth(AuthArgs),
 }
 
-/// `opencode-rs run "<prompt>" [--model <id>] [--mode <build|plan>] [--yes] [--json]`.
+/// `opencode-rs run "<prompt>" [--continue|-c | --session <uuid>] [--agent <name>] [--model <id>] [--mode <build|plan>] [--yes] [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct RunArgs {
-    /// Prompt to send to the agent in a new session.
+    /// Prompt to send to the agent (a new user message when continuing a session).
     pub prompt: String,
+    /// Continue the most recently updated top-level session in this workspace.
+    #[arg(short = 'c', long = "continue", conflicts_with = "session")]
+    pub continue_session: bool,
+    /// Continue a specific persisted session UUID (must belong to this workspace).
+    #[arg(long, value_name = "UUID", conflicts_with = "continue_session")]
+    pub session: Option<Uuid>,
     /// Model catalog id to use instead of the configured mode model.
+    ///
+    /// For a continued session, omitting `--model` keeps the model recorded on
+    /// the session (falling back to the configured mode model when it is no
+    /// longer in the catalog). An explicit `--model` is persisted to the
+    /// session for later continuations.
     #[arg(long, value_name = "ID")]
     pub model: Option<String>,
-    /// Agent mode: `build` (default) or `plan` (read-only).
-    #[arg(long, value_enum, default_value_t = CliMode::Build)]
-    pub mode: CliMode,
+    /// Agent mode: `build` (default for new sessions) or `plan` (read-only).
+    ///
+    /// For a continued session, omitting `--mode` keeps the session's recorded
+    /// mode; an explicit `--mode` switches and persists it for this turn.
+    #[arg(long, value_enum)]
+    pub mode: Option<CliMode>,
+    /// Custom primary agent name from `.opencode/agents/*.md` (`build` = default).
+    ///
+    /// For a continued session, omitting `--agent` reuses the agent persisted
+    /// in the session sidecar (falling back to `build` when it is gone). An
+    /// explicit `--agent` is persisted to the sidecar. A custom agent's own
+    /// `model` override wins over `--model`, matching desktop semantics.
+    #[arg(long, value_name = "NAME")]
+    pub agent: Option<String>,
     /// Auto-approve `ask` permission requests (explicit `deny` rules still win).
     #[arg(long)]
     pub yes: bool,
@@ -262,11 +306,35 @@ pub struct McpArgs {
     pub command: McpCommand,
 }
 
-/// `opencode-rs mcp list [--json]`.
+/// `opencode-rs mcp auth <server> [--no-browser] [--timeout <seconds>]`.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct McpAuthArgs {
+    /// Configured Streamable HTTP MCP server name (from the global config).
+    pub server: String,
+    /// Print the authorization URL and wait instead of opening the system browser.
+    #[arg(long)]
+    pub no_browser: bool,
+    /// Seconds to wait for the browser callback before timing out (default 300).
+    #[arg(long, value_name = "SECONDS", default_value_t = 300)]
+    pub timeout: u64,
+}
+
+/// `opencode-rs mcp logout <server>`.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct McpLogoutArgs {
+    /// Configured MCP server name to sign out of.
+    pub server: String,
+}
+
+/// `opencode-rs mcp <command>`.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum McpCommand {
     /// List configured MCP servers, connecting enabled ones for live counts.
     List(ListArgs),
+    /// Sign in to a remote HTTP MCP server with OAuth 2.1 (authorization code + PKCE).
+    Auth(McpAuthArgs),
+    /// Sign out of an MCP server: best-effort token revocation, then delete local tokens.
+    Logout(McpLogoutArgs),
 }
 
 /// `opencode-rs agents <command>`.
@@ -331,11 +399,18 @@ pub struct AuthArgs {
     pub command: AuthCommand,
 }
 
-/// `opencode-rs auth set <provider>`.
+/// `opencode-rs auth <set|list|remove>`.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum AuthCommand {
     /// Store a provider API key in `auth.toml` (read from stdin, never echoed).
     Set {
+        /// Provider id from the model catalog (for example `anthropic`).
+        provider: String,
+    },
+    /// List catalog providers and key presence/source (never prints key values).
+    List(ListArgs),
+    /// Remove a stored provider API key from `auth.toml` (environment keys are untouched).
+    Remove {
         /// Provider id from the model catalog (for example `anthropic`).
         provider: String,
     },
@@ -395,6 +470,9 @@ pub enum CliError {
     /// JSON serialization failure.
     #[error("failed to serialize output: {0}")]
     Json(#[from] serde_json::Error),
+    /// MCP OAuth sign-in/token store failure (`mcp auth` / `mcp logout`).
+    #[error(transparent)]
+    OAuth(#[from] OAuthError),
     /// Terminal I/O failure.
     #[error("i/o error: {0}")]
     Io(#[from] io::Error),
@@ -500,26 +578,35 @@ async fn tui_command() -> Result<i32, CliError> {
 
 async fn run_command(args: RunArgs) -> Result<i32, CliError> {
     let workspace_root = runtime::current_workspace_root()?;
+    let workspace_key = normalize_path(&workspace_root);
+    let paths = runtime::config_paths(&workspace_root)?;
+    let repository = SqliteRepository::open(runtime::database_path(&paths))?;
+
+    // Resolve the session to continue before building the runtime so an
+    // unknown id, a cross-workspace session or "nothing to continue" fails
+    // fast without starting MCP servers or touching the database.
+    let existing = resolve_continued_session(&repository, &workspace_key, &args)?;
+
     let permission_mode = if args.yes {
         PermissionMode::AutoApprove
     } else {
         PermissionMode::NonInteractive
     };
-    let mut options = RuntimeOptions::new(workspace_root)
-        .with_mode(args.mode.as_agent_mode())
-        .with_permission_mode(permission_mode);
-    if let Some(model) = &args.model {
-        options = options.with_model(model.clone());
-    }
+    // T93: a new session defaults to Build; a continued session keeps its
+    // recorded mode unless `--mode` is given explicitly.
+    let mode = match (existing.as_ref(), args.mode) {
+        (Some(session), None) => session.mode,
+        (_, Some(mode)) => mode.as_agent_mode(),
+        (None, None) => AgentMode::Build,
+    };
+    let options = RuntimeOptions::new(workspace_root)
+        .with_mode(mode)
+        .with_permission_mode(permission_mode)
+        .with_paths(paths)
+        .with_repository(repository);
+    let (runtime, model_note) = build_run_runtime(options, &args, existing.as_ref()).await?;
 
-    let runtime = Runtime::build(options).await?;
-    for outcome in &runtime.mcp_outcomes {
-        if let McpServerOutcome::Failed { name, error } = outcome {
-            eprintln!("warning: MCP server `{name}` was skipped: {error}");
-        }
-    }
-
-    let result = execute_run(&runtime, &args.prompt, args.json, args.yes).await;
+    let result = run_with_runtime(&runtime, &args, existing, mode, model_note).await;
     // T81: a one-shot `run` exits after its turn; stop any background shell the
     // turn left running so no process group outlives the CLI invocation.
     runtime.shutdown_background_shells().await;
@@ -527,16 +614,246 @@ async fn run_command(args: RunArgs) -> Result<i32, CliError> {
     result
 }
 
+/// Resolve `--session` / `--continue` against the workspace's persisted
+/// top-level sessions. `None` means a new session.
+fn resolve_continued_session(
+    repository: &SqliteRepository,
+    workspace_key: &str,
+    args: &RunArgs,
+) -> Result<Option<SessionRecord>, CliError> {
+    if let Some(id) = args.session {
+        let Some(session) = repository.get_session(id)? else {
+            return Err(RuntimeError::SessionNotFound(id).into());
+        };
+        if session.workspace_path != workspace_key {
+            return Err(CliError::Message(format!(
+                "session `{id}` belongs to a different workspace (`{}`); the current workspace is `{workspace_key}`",
+                session.workspace_path
+            )));
+        }
+        return Ok(Some(session));
+    }
+    if args.continue_session {
+        // Child sessions created by the `subagent` tool are internal: `--continue`
+        // picks the most recently updated *top-level* session of this workspace.
+        let sessions = repository.list_sessions_for_workspace(workspace_key, None)?;
+        return match sessions
+            .into_iter()
+            .find(|session| session.parent_id.is_none())
+        {
+            Some(session) => Ok(Some(session)),
+            None => Err(CliError::Message(format!(
+                "no sessions to continue in this workspace (`{workspace_key}`); run `opencode-rs run \"<prompt>\"` to start a new session"
+            ))),
+        };
+    }
+    Ok(None)
+}
+
+/// Build the runtime for a `run`: an explicit `--model` wins; for a continued
+/// session the recorded model is preferred and an unknown/removed model falls
+/// back (with a warning) to the configured mode model, like the desktop.
+async fn build_run_runtime(
+    options: RuntimeOptions,
+    args: &RunArgs,
+    existing: Option<&SessionRecord>,
+) -> Result<(Runtime, Option<String>), CliError> {
+    if let Some(model) = &args.model {
+        return Ok((
+            Runtime::build(options.with_model(model.clone())).await?,
+            None,
+        ));
+    }
+    let Some(session) = existing else {
+        return Ok((Runtime::build(options).await?, None));
+    };
+    match Runtime::build(options.clone().with_model(session.model_id.clone())).await {
+        Ok(runtime) => Ok((runtime, None)),
+        Err(RuntimeError::Config(
+            ConfigError::UnknownModel { .. } | ConfigError::UnknownProvider { .. },
+        )) => {
+            let note = format!(
+                "session `{}` was recorded with model `{}`, which is no longer in the model catalog; using the configured mode model instead",
+                session.id, session.model_id
+            );
+            Ok((Runtime::build(options).await?, Some(note)))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Validate an explicit `--agent` value against the runtime's loaded custom
+/// primary agents. `Ok(None)` selects the default Build agent.
+fn resolve_requested_agent(runtime: &Runtime, requested: &str) -> Result<Option<String>, CliError> {
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return Err(CliError::Message(
+            "agent name must not be empty (use `--agent build` for the default agent)".to_owned(),
+        ));
+    }
+    if requested == "build" {
+        return Ok(None);
+    }
+    if runtime.custom_primary_agent(requested).is_some() {
+        return Ok(Some(requested.to_owned()));
+    }
+    let mut available = vec!["build".to_owned()];
+    available.extend(
+        runtime
+            .primary_agents()
+            .iter()
+            .map(|custom| custom.definition.name.clone()),
+    );
+    let available = available.join(", ");
+    if runtime
+        .custom_agents
+        .iter()
+        .any(|custom| custom.definition.name == requested)
+    {
+        return Err(CliError::Message(format!(
+            "agent `{requested}` is a subagent and cannot be selected as the main agent (available primary agents: {available})"
+        )));
+    }
+    Err(CliError::Message(format!(
+        "unknown agent `{requested}`: not a loaded custom primary agent (available primary agents: {available})"
+    )))
+}
+
+/// Apply `--agent` / model / mode handling for the run, print non-fatal
+/// warnings, then drive one turn through [`execute_run`].
+async fn run_with_runtime(
+    runtime: &Runtime,
+    args: &RunArgs,
+    existing: Option<SessionRecord>,
+    mode: AgentMode,
+    model_note: Option<String>,
+) -> Result<i32, CliError> {
+    for outcome in &runtime.mcp_outcomes {
+        if let McpServerOutcome::Failed { name, error } = outcome {
+            eprintln!("warning: MCP server `{name}` was skipped: {error}");
+        }
+    }
+    if let Some(note) = &model_note {
+        eprintln!("warning: {note}");
+    }
+
+    // Validate `--agent` before any session mutation: an invalid name must
+    // never clear or rewrite the persisted sidecar.
+    let explicit_agent: Option<Option<String>> = match args.agent.as_deref() {
+        Some(requested) => Some(resolve_requested_agent(runtime, requested)?),
+        None => None,
+    };
+
+    let (existing, agent) = match existing {
+        Some(mut session) => {
+            // --- agent selection: explicit wins, otherwise reuse the sidecar ---
+            let agent = match &explicit_agent {
+                Some(selected) => {
+                    runtime
+                        .repository
+                        .set_session_agent(session.id, selected.as_deref())?;
+                    selected.clone()
+                }
+                None => match runtime.repository.get_session_agent(session.id)? {
+                    Some(stored) if runtime.custom_primary_agent(&stored).is_some() => Some(stored),
+                    Some(stale) => {
+                        eprintln!(
+                            "warning: session `{}` was using agent `{stale}`, which is no longer loaded; continuing with the build agent",
+                            session.id
+                        );
+                        if let Err(error) = runtime.repository.set_session_agent(session.id, None) {
+                            tracing::warn!(%error, "failed to clear the stale session agent");
+                        }
+                        None
+                    }
+                    None => None,
+                },
+            };
+            // --- model / mode overrides are persisted on the session row ---
+            if session.model_id != runtime.model.id {
+                session = runtime
+                    .repository
+                    .update_session_model(session.id, runtime.model.id.clone())?;
+            }
+            if session.mode != mode {
+                session = runtime.repository.update_session_mode(session.id, mode)?;
+            }
+            (Some(session), agent)
+        }
+        None => (None, explicit_agent.flatten()),
+    };
+    if let (Some(explicit_model), Some(agent_name)) = (args.model.as_deref(), agent.as_deref()) {
+        if let Some(custom) = runtime.custom_primary_agent(agent_name) {
+            if custom
+                .definition
+                .model
+                .as_deref()
+                .is_some_and(|configured| configured != explicit_model)
+                && custom.model.id != runtime.model.id
+            {
+                eprintln!(
+                    "warning: agent `{agent_name}` defines model `{}`; it takes precedence over --model `{explicit_model}` for this turn",
+                    custom.model.id
+                );
+            }
+        }
+    }
+    execute_run(runtime, existing, agent, &args.prompt, args.json, args.yes).await
+}
+
 /// Run one turn, render its events, and return the exit code.
+///
+/// `existing` is `Some` for a continued session (`--continue` / `--session`):
+/// its persisted history is loaded by the runner, the title is left alone, and
+/// the session's `updated_at` is touched after the attempt. `agent` is the
+/// custom primary agent selected for this session (`None` = Build).
 async fn execute_run(
     runtime: &Runtime,
+    existing: Option<SessionRecord>,
+    agent: Option<String>,
     prompt: &str,
     json: bool,
     auto_approve: bool,
 ) -> Result<i32, CliError> {
     let mut receiver = runtime.events.subscribe();
-    let session = runtime.create_session()?;
-    let runner = runtime.runner_for(&session);
+    let resumed = existing.is_some();
+    let session = match existing {
+        Some(session) => {
+            if json {
+                // Re-announce the continued session as the first NDJSON event so
+                // machine consumers see the session id/metadata they are resuming.
+                // No new session row is created.
+                runtime.announce_session(&session);
+            }
+            session
+        }
+        None => {
+            let session = runtime.create_session()?;
+            if let Some(agent) = &agent {
+                if let Err(error) = runtime
+                    .repository
+                    .set_session_agent(session.id, Some(agent))
+                {
+                    // Never leave an empty orphan session behind when the
+                    // sidecar write fails.
+                    let _ = runtime.repository.delete_session(session.id);
+                    return Err(error.into());
+                }
+            }
+            session
+        }
+    };
+    let effective_mode = session.mode;
+    if resumed {
+        eprintln!(
+            "Continuing session {} ({}, {}, agent {})",
+            session.id,
+            effective_mode,
+            session.model_id,
+            agent.as_deref().unwrap_or("build")
+        );
+    }
+    let runner = runtime.runner_for_agent(&session, agent.as_deref());
     let ctrl_c = runtime::spawn_ctrl_c_canceller(&runner);
 
     let turn_done = Arc::new(Notify::new());
@@ -554,6 +871,17 @@ async fn execute_run(
     };
     let (turn_result, print_result) = tokio::join!(turn, printer);
     ctrl_c.abort();
+
+    // T93: touch `sessions.updated_at` after every attempted turn so a later
+    // `run --continue` picks the conversation that was most recently active
+    // (both fresh and continued runs go through this path). `update_session_mode`
+    // with the effective mode preserves the mode and bumps `updated_at`.
+    if let Err(error) = runtime
+        .repository
+        .update_session_mode(session.id, effective_mode)
+    {
+        tracing::warn!(%error, session = %session.id, "failed to touch the session updated_at");
+    }
     print_result?;
 
     let outcome = match turn_result {
@@ -1489,6 +1817,8 @@ fn format_review(
 async fn mcp_command(args: McpArgs) -> Result<i32, CliError> {
     match args.command {
         McpCommand::List(list) => mcp_list_command(list).await,
+        McpCommand::Auth(auth) => mcp_auth::auth_command(auth).await,
+        McpCommand::Logout(logout) => mcp_auth::logout_command(logout).await,
     }
 }
 
@@ -1565,7 +1895,7 @@ async fn mcp_list_command(args: ListArgs) -> Result<i32, CliError> {
         }
     }
     println!(
-        "\n`mcp list` connects enabled servers (10s startup timeout each) to report live counts; disabled servers are never spawned. Interactive OAuth sign-in is desktop-only: the CLI uses stored tokens and refreshes them silently."
+        "\n`mcp list` connects enabled servers (10s startup timeout each) to report live counts; disabled servers are never spawned. Sign in to a remote HTTP server with `opencode-rs mcp auth <server>` or sign out with `opencode-rs mcp logout <server>`; stored OAuth tokens are refreshed silently."
     );
     io::stdout().flush()?;
     Ok(EXIT_SUCCESS)
@@ -1693,6 +2023,8 @@ async fn doctor_command(args: DoctorArgs) -> Result<i32, CliError> {
 async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
     match args.command {
         AuthCommand::Set { provider } => auth_set(&provider).await,
+        AuthCommand::List(list) => auth::list_command(list).await,
+        AuthCommand::Remove { provider } => auth::remove_command(&provider).await,
     }
 }
 
