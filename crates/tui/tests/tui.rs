@@ -35,6 +35,10 @@ use opencode_core::permission::{
 use opencode_core::snapshot::SnapshotManager;
 use opencode_integrations::config::ConfigPaths;
 use opencode_storage::repository::SessionRecord;
+use opencode_tui::questions::{
+    PendingQuestion, QuestionAnswerInput, QuestionOption, QuestionPrompt, QuestionResolution,
+    QuestionResolved,
+};
 use opencode_tui::runtime::{Runtime, RuntimeOptions};
 use opencode_tui::tui::completions::{
     filter_files, fuzzy_match, list_workspace_files, tui_builtin_commands, SlashCommand,
@@ -2263,4 +2267,794 @@ fn typed_custom_commands_expand_agents_models_subtasks_and_preserve_t33_prefill(
             text
         } if text.contains("Cannot run a command while a turn is running")
     )));
+}
+
+// ---------------------------------------------------------------------------
+// T101: interactive ask-user question overlay (state + TestBackend render)
+// ---------------------------------------------------------------------------
+
+fn qp(
+    question: &str,
+    header: Option<&str>,
+    options: &[(&str, Option<&str>)],
+    multiple: bool,
+    custom: bool,
+) -> QuestionPrompt {
+    QuestionPrompt {
+        question: question.to_owned(),
+        header: header.map(str::to_owned),
+        options: options
+            .iter()
+            .map(|(label, description)| QuestionOption {
+                label: (*label).to_owned(),
+                description: description.map(str::to_owned),
+            })
+            .collect(),
+        multiple,
+        custom,
+    }
+}
+
+fn two_question_prompts() -> Vec<QuestionPrompt> {
+    vec![
+        qp(
+            "Which framework should we use?",
+            Some("Framework"),
+            &[
+                ("React", Some("Component UI")),
+                ("Svelte", Some("Compiler UI")),
+            ],
+            false,
+            true,
+        ),
+        qp(
+            "Which features do you want?",
+            None,
+            &[("Auth", None), ("Billing", None), ("Search", None)],
+            true,
+            true,
+        ),
+    ]
+}
+
+fn pending_question(questions: Vec<QuestionPrompt>) -> PendingQuestion {
+    PendingQuestion {
+        id: Uuid::new_v4(),
+        session_id: Uuid::new_v4(),
+        call_id: "call-question-state".to_owned(),
+        questions,
+        created_at: 1_700_000_000_000,
+    }
+}
+
+/// A busy dashboard state with one pending ask-user form already presented.
+fn question_state(questions: Vec<QuestionPrompt>) -> (AppState, Uuid) {
+    let mut state = dashboard_state();
+    state.busy = true;
+    let pending = pending_question(questions);
+    let id = pending.id;
+    state.present_question(pending);
+    (state, id)
+}
+
+fn question_text(state: &AppState, width: u16, height: u16) -> String {
+    buffer_text(&render_at(state, width, height))
+}
+
+#[test]
+fn question_overlay_renders_header_prompt_options_descriptions_hints_and_submits_single_choice() {
+    let now = Instant::now();
+    let (mut state, id) = question_state(vec![qp(
+        "Which framework should we use?",
+        Some("Framework"),
+        &[
+            ("React", Some("Component UI")),
+            ("Svelte", Some("Compiler UI")),
+        ],
+        false,
+        true,
+    )]);
+
+    let text = question_text(&state, 120, 36);
+    assert_contains(
+        &text,
+        &[
+            "question · Question 1 of 1",
+            "FRAMEWORK",
+            "Which framework should we use?",
+            "○ React",
+            "Component UI",
+            "○ Svelte",
+            "Compiler UI",
+            "Other…",
+            "type your own answer",
+            "↑ ↓",
+            "select",
+            "Space",
+            "Enter",
+            "submit",
+            "Esc",
+            "skip",
+            "Ctrl+C",
+            "cancel",
+        ],
+        "question overlay",
+    );
+
+    // The overlay owns the keyboard: printable keys, `?` and picker shortcuts
+    // never reach the composer, help overlay or mode toggle.
+    for ch in "xyz?".chars() {
+        assert!(state.handle_key(press(KeyCode::Char(ch)), now).is_empty());
+    }
+    assert!(state.composer.is_empty());
+    assert!(matches!(state.overlay, Overlay::None));
+    assert_eq!(state.mode, AgentMode::Build);
+    assert_eq!(
+        state
+            .pending_question
+            .as_ref()
+            .map(|modal| modal.highlighted),
+        Some(0)
+    );
+
+    // Down highlights Svelte; Space selects it as a radio without submitting.
+    assert!(state.handle_key(press(KeyCode::Down), now).is_empty());
+    assert!(state.handle_key(press(KeyCode::Char(' ')), now).is_empty());
+    let modal = state.pending_question.as_ref().expect("question modal");
+    assert_eq!(modal.draft().expect("draft").selected, vec![1]);
+    assert!(!modal.submitting);
+    let selected = question_text(&state, 120, 36);
+    assert_contains(
+        &selected,
+        &["○ React", "◉ Svelte"],
+        "single-select radio state",
+    );
+
+    // Enter submits the validated payload and marks the form as in flight.
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert_eq!(
+        effects,
+        vec![Effect::AnswerQuestion {
+            question_id: id,
+            answers: vec![QuestionAnswerInput {
+                selected: vec![1],
+                custom: None,
+            }],
+        }]
+    );
+    assert!(state
+        .pending_question
+        .as_ref()
+        .is_some_and(|modal| modal.submitting));
+    assert!(
+        state.handle_key(press(KeyCode::Enter), now).is_empty(),
+        "repeat Enter while submitting is ignored"
+    );
+    assert!(state.composer.is_empty());
+
+    // The broker's resolved event closes the overlay.
+    state.resolve_question(&QuestionResolved {
+        id,
+        status: QuestionResolution::Answered,
+    });
+    assert!(state.pending_question.is_none());
+}
+
+#[test]
+fn question_overlay_other_editor_types_unicode_edits_and_submits_custom_text() {
+    let now = Instant::now();
+    let (mut state, id) = question_state(vec![qp(
+        "Which framework should we use?",
+        Some("Framework"),
+        &[("React", Some("Component UI")), ("Svelte", None)],
+        false,
+        true,
+    )]);
+
+    // Down twice reaches the Other… row; Enter opens the custom editor.
+    state.handle_key(press(KeyCode::Down), now);
+    state.handle_key(press(KeyCode::Down), now);
+    assert_eq!(
+        state
+            .pending_question
+            .as_ref()
+            .map(|modal| modal.highlighted),
+        Some(2)
+    );
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    assert!(state
+        .pending_question
+        .as_ref()
+        .is_some_and(|modal| modal.editing_custom));
+    let editing = question_text(&state, 120, 36);
+    assert_contains(
+        &editing,
+        &[
+            "✎ Other…",
+            "typing",
+            "Type your answer…",
+            "▏",
+            "Type",
+            "answer",
+            "Enter",
+            "submit",
+            "Esc",
+            "back",
+            "Ctrl+C",
+            "cancel",
+        ],
+        "Other… editor",
+    );
+
+    // UTF-8 / wide / emoji text is stored as chars and never leaks into the composer.
+    type_text(&mut state, "Café 日本 🚀", now);
+    assert!(state.composer.is_empty());
+    let modal = state.pending_question.as_ref().expect("question modal");
+    assert_eq!(modal.draft().expect("draft").custom_text(), "Café 日本 🚀");
+    let rendered = question_text(&state, 120, 36);
+    assert_contains(&rendered, &["Café", "▏"], "custom text + caret");
+
+    // Cursor editing is char-based: Home + Delete removes `C`; End + Backspace
+    // removes the emoji (not a broken UTF-8 byte).
+    state.handle_key(press(KeyCode::Home), now);
+    state.handle_key(press(KeyCode::Delete), now);
+    assert_eq!(
+        state
+            .pending_question
+            .as_ref()
+            .and_then(|modal| modal.draft())
+            .map(|draft| draft.custom_text()),
+        Some("afé 日本 🚀".to_owned())
+    );
+    state.handle_key(press(KeyCode::End), now);
+    state.handle_key(press(KeyCode::Backspace), now);
+    assert_eq!(
+        state
+            .pending_question
+            .as_ref()
+            .and_then(|modal| modal.draft())
+            .map(|draft| draft.custom_text()),
+        Some("afé 日本 ".to_owned())
+    );
+    type_text(&mut state, "!", now);
+
+    // First Esc leaves the editor with the text kept; Enter on the highlighted
+    // Other… row (with text already present) submits the trimmed custom answer.
+    assert!(state.handle_key(press(KeyCode::Esc), now).is_empty());
+    let modal = state.pending_question.as_ref().expect("question modal");
+    assert!(!modal.editing_custom);
+    assert_eq!(modal.draft().expect("draft").custom_text(), "afé 日本 !");
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert_eq!(
+        effects,
+        vec![Effect::AnswerQuestion {
+            question_id: id,
+            answers: vec![QuestionAnswerInput {
+                selected: vec![],
+                custom: Some("afé 日本 !".to_owned()),
+            }],
+        }]
+    );
+    assert!(state.composer.is_empty());
+}
+
+#[test]
+fn question_overlay_multi_select_toggles_validates_and_combines_other() {
+    let now = Instant::now();
+    let (mut state, id) = question_state(vec![qp(
+        "Which features do you want?",
+        None,
+        &[("Auth", None), ("Billing", None), ("Search", None)],
+        true,
+        true,
+    )]);
+    let initial = question_text(&state, 120, 36);
+    assert_contains(
+        &initial,
+        &[
+            "Which features do you want?",
+            "multi-select",
+            "☐ Auth",
+            "☐ Billing",
+            "☐ Search",
+            "Space",
+            "toggle",
+        ],
+        "multi-select overlay",
+    );
+
+    // Enter with nothing selected: inline validation error, no effect, no advance.
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert!(effects.is_empty());
+    let modal = state.pending_question.as_ref().expect("question modal");
+    assert_eq!(modal.index, 0);
+    assert!(modal.error.is_some());
+    let invalid = question_text(&state, 120, 36);
+    assert_contains(
+        &invalid,
+        &["Select at least one option or type an Other… answer"],
+        "multi-select validation message",
+    );
+
+    // Toggle Auth on, Billing on then off, Search on: selected stays in option order.
+    assert!(state.handle_key(press(KeyCode::Char(' ')), now).is_empty());
+    state.handle_key(press(KeyCode::Down), now);
+    state.handle_key(press(KeyCode::Char(' ')), now);
+    state.handle_key(press(KeyCode::Char(' ')), now);
+    state.handle_key(press(KeyCode::Down), now);
+    state.handle_key(press(KeyCode::Char(' ')), now);
+    let modal = state.pending_question.as_ref().expect("question modal");
+    assert_eq!(modal.draft().expect("draft").selected, vec![0, 2]);
+    assert!(modal.error.is_none());
+
+    // Move to Other…, Space opens the editor, and a custom answer coexists with
+    // the selected options (desktop multi-select semantics).
+    state.handle_key(press(KeyCode::Down), now);
+    state.handle_key(press(KeyCode::Char(' ')), now);
+    assert!(state
+        .pending_question
+        .as_ref()
+        .is_some_and(|modal| modal.editing_custom));
+    type_text(&mut state, "SSO", now);
+    let combined = question_text(&state, 120, 36);
+    assert_contains(
+        &combined,
+        &["☑ Auth", "☐ Billing", "☑ Search", "✎ Other…", "SSO"],
+        "multi-select + Other",
+    );
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert_eq!(
+        effects,
+        vec![Effect::AnswerQuestion {
+            question_id: id,
+            answers: vec![QuestionAnswerInput {
+                selected: vec![0, 2],
+                custom: Some("SSO".to_owned()),
+            }],
+        }]
+    );
+}
+
+#[test]
+fn question_overlay_advances_through_multiple_questions_with_progress_and_enter_select() {
+    let now = Instant::now();
+    let (mut state, id) = question_state(two_question_prompts());
+
+    let first = question_text(&state, 120, 36);
+    assert_contains(
+        &first,
+        &[
+            "question · Question 1 of 2",
+            "FRAMEWORK",
+            "Which framework should we use?",
+            "React",
+            "Svelte",
+            "Component UI",
+        ],
+        "first question of two",
+    );
+    assert!(!first.contains("Which features do you want?"));
+
+    // Enter on the highlighted single-select option with nothing selected yet
+    // selects it and submits the question, advancing to the next one.
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert!(effects.is_empty(), "not the last question yet");
+    let modal = state.pending_question.as_ref().expect("question modal");
+    assert_eq!(modal.index, 1);
+    assert_eq!(modal.highlighted, 0);
+    assert_eq!(modal.drafts[0].selected, vec![0]);
+    assert!(!modal.submitting);
+
+    let second = question_text(&state, 120, 36);
+    assert_contains(
+        &second,
+        &[
+            "question · Question 2 of 2",
+            "Which features do you want?",
+            "multi-select",
+            "Auth",
+            "Billing",
+            "Search",
+            "Other…",
+        ],
+        "second question of two",
+    );
+    assert!(!second.contains("Which framework should we use?"));
+
+    // Toggle Search in question 2, then Enter sends both answers in order.
+    state.handle_key(press(KeyCode::Down), now);
+    state.handle_key(press(KeyCode::Down), now);
+    state.handle_key(press(KeyCode::Char(' ')), now);
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert_eq!(
+        effects,
+        vec![Effect::AnswerQuestion {
+            question_id: id,
+            answers: vec![
+                QuestionAnswerInput {
+                    selected: vec![0],
+                    custom: None,
+                },
+                QuestionAnswerInput {
+                    selected: vec![2],
+                    custom: None,
+                },
+            ],
+        }]
+    );
+}
+
+#[test]
+fn question_overlay_esc_skips_and_ctrl_c_cancels_the_turn() {
+    let now = Instant::now();
+
+    // Esc outside the custom editor skips the whole form (non-error outcome).
+    let (mut state, id) = question_state(vec![qp(
+        "Proceed with the refactor?",
+        Some("Confirm"),
+        &[("Yes", None), ("No", None)],
+        false,
+        true,
+    )]);
+    let effects = state.handle_key(press(KeyCode::Esc), now);
+    assert_eq!(effects, vec![Effect::SkipQuestion { question_id: id }]);
+    assert!(state
+        .pending_question
+        .as_ref()
+        .is_some_and(|modal| modal.submitting));
+    assert!(
+        state.handle_key(press(KeyCode::Esc), now).is_empty(),
+        "submitting ignores repeats until the broker resolution arrives"
+    );
+    state.resolve_question(&QuestionResolved {
+        id,
+        status: QuestionResolution::Skipped,
+    });
+    assert!(state.pending_question.is_none());
+
+    // Esc while editing Other… only returns to the options; the typed text
+    // survives, and a second Esc skips.
+    let (mut state, id) = question_state(vec![qp("Name?", None, &[("One", None)], false, true)]);
+    state.handle_key(press(KeyCode::Down), now);
+    state.handle_key(press(KeyCode::Enter), now);
+    assert!(state
+        .pending_question
+        .as_ref()
+        .is_some_and(|modal| modal.editing_custom));
+    type_text(&mut state, "draft", now);
+    assert!(state.handle_key(press(KeyCode::Esc), now).is_empty());
+    let modal = state.pending_question.as_ref().expect("question modal");
+    assert!(!modal.editing_custom);
+    assert_eq!(modal.draft().expect("draft").custom_text(), "draft");
+    let effects = state.handle_key(press(KeyCode::Esc), now);
+    assert_eq!(effects, vec![Effect::SkipQuestion { question_id: id }]);
+
+    // Ctrl+C cancels the turn through the existing path and clears the active
+    // form plus any queued question sets.
+    let (mut state, _id) = question_state(two_question_prompts());
+    state.present_question(pending_question(vec![qp(
+        "Another?",
+        None,
+        &[("A", None)],
+        false,
+        true,
+    )]));
+    assert_eq!(state.question_backlog.len(), 1);
+    let effects = state.handle_key(ctrl('c'), now);
+    assert_eq!(effects, vec![Effect::CancelTurn]);
+    assert!(state.cancelling);
+    assert!(state.pending_question.is_none());
+    assert!(state.question_backlog.is_empty());
+    assert!(state.composer.is_empty());
+
+    // When both a question and a permission prompt are pending the question
+    // form owns the keys: `y` must not answer the permission modal.
+    let (mut state, _id) = question_state(vec![qp("Pick?", None, &[("A", None)], false, true)]);
+    state.pending_permission = Some(PermissionModal {
+        request: PermissionRequest {
+            id: Uuid::new_v4(),
+            session_id: state.session_id.unwrap_or_else(Uuid::new_v4),
+            action: PermissionAction::Shell,
+            target: "ls".to_owned(),
+            description: None,
+        },
+        answered: None,
+    });
+    assert!(state.handle_key(press(KeyCode::Char('y')), now).is_empty());
+    assert_eq!(
+        state
+            .pending_permission
+            .as_ref()
+            .and_then(|modal| modal.answered),
+        None,
+        "question modal intercepts permission keys"
+    );
+    assert!(state.composer.is_empty());
+    assert_eq!(
+        state
+            .pending_question
+            .as_ref()
+            .map(|modal| modal.highlighted),
+        Some(0),
+        "`y` did not move the question highlight"
+    );
+}
+
+#[test]
+fn question_overlay_queues_pending_sets_and_promotes_after_resolution() {
+    let mut state = dashboard_state();
+    state.busy = true;
+    let first = pending_question(vec![qp(
+        "First?",
+        None,
+        &[("A", None), ("B", None)],
+        false,
+        false,
+    )]);
+    let second = pending_question(vec![qp("Second?", None, &[("C", None)], false, false)]);
+    let third = pending_question(vec![qp("Third?", None, &[("D", None)], false, false)]);
+    let (first_id, second_id, third_id) = (first.id, second.id, third.id);
+    state.present_question(first);
+    state.present_question(second);
+    state.present_question(third);
+    assert_eq!(state.question_backlog.len(), 2);
+    assert_eq!(
+        state
+            .pending_question
+            .as_ref()
+            .map(|modal| modal.question_id),
+        Some(first_id)
+    );
+
+    // A resolution for a queued question removes only that queued entry.
+    state.resolve_question(&QuestionResolved {
+        id: third_id,
+        status: QuestionResolution::Cancelled,
+    });
+    assert_eq!(state.question_backlog.len(), 1);
+
+    // Resolving the active question promotes the next queued one.
+    state.resolve_question(&QuestionResolved {
+        id: first_id,
+        status: QuestionResolution::Answered,
+    });
+    assert_eq!(
+        state
+            .pending_question
+            .as_ref()
+            .map(|modal| modal.question_id),
+        Some(second_id)
+    );
+    assert_contains(
+        &question_text(&state, 100, 30),
+        &["Second?", "question · Question 1 of 1"],
+        "promoted queued question",
+    );
+
+    // A stale/lost answer clears the active form and warns instead of sticking.
+    state.question_response_lost(second_id);
+    assert!(state.pending_question.is_none());
+    assert!(state.transcript.iter().any(|entry| matches!(
+        entry,
+        TranscriptEntry::Notice {
+            kind: NoticeKind::Warning,
+            text,
+        } if text.contains("already resolved")
+    )));
+
+    // clear_questions wipes the form and queue.
+    state.present_question(pending_question(vec![qp(
+        "Again?",
+        None,
+        &[("A", None)],
+        false,
+        false,
+    )]));
+    state.present_question(pending_question(vec![qp(
+        "Queued?",
+        None,
+        &[("B", None)],
+        false,
+        false,
+    )]));
+    state.clear_questions();
+    assert!(state.pending_question.is_none());
+    assert!(state.question_backlog.is_empty());
+
+    // begin_session (new/loaded session) also drops any stale ask-user state.
+    state.present_question(pending_question(vec![qp(
+        "Stale?",
+        None,
+        &[("A", None)],
+        false,
+        false,
+    )]));
+    let session = session_record(Uuid::new_v4(), "Fresh", AgentMode::Build);
+    state.begin_session(&session, &[]);
+    assert!(state.pending_question.is_none());
+    assert!(state.question_backlog.is_empty());
+}
+
+#[test]
+fn question_overlay_custom_only_question_requires_text_and_starts_in_the_editor() {
+    let now = Instant::now();
+    let (mut state, id) = question_state(vec![qp("What is your name?", None, &[], false, true)]);
+    let modal = state.pending_question.as_ref().expect("question modal");
+    assert!(
+        modal.editing_custom,
+        "a custom-only question opens directly in the Other… editor"
+    );
+    assert_eq!(modal.row_count(), 1);
+    let rendered = question_text(&state, 100, 30);
+    assert_contains(
+        &rendered,
+        &["What is your name?", "Other…", "Type your answer…", "▏"],
+        "custom-only question",
+    );
+
+    // Whitespace-only custom text does not count as an answer.
+    type_text(&mut state, "   ", now);
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert!(effects.is_empty());
+    assert!(state
+        .pending_question
+        .as_ref()
+        .is_some_and(|modal| modal.error.is_some()));
+    assert_contains(
+        &question_text(&state, 100, 30),
+        &["Type an answer or press Esc to skip."],
+        "custom-only validation",
+    );
+
+    // A real answer is trimmed and submitted.
+    type_text(&mut state, "Ada", now);
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert_eq!(
+        effects,
+        vec![Effect::AnswerQuestion {
+            question_id: id,
+            answers: vec![QuestionAnswerInput {
+                selected: vec![],
+                custom: Some("Ada".to_owned()),
+            }],
+        }]
+    );
+}
+
+#[test]
+fn question_overlay_handles_long_unicode_content_and_narrow_terminals_without_panicking() {
+    let now = Instant::now();
+    let long_description = "A very long description that should wrap cleanly across several rows \
+        in a narrow terminal without overflowing or panicking — 日本語の説明もここに含まれます。";
+    let mut options: Vec<QuestionOption> = (1..=8)
+        .map(|index| QuestionOption {
+            label: format!("Option {index}: 選択肢 with a long tail that wraps around"),
+            description: Some(long_description.to_owned()),
+        })
+        .collect();
+    options[7].label =
+        "Option 8: Use the extremely long framework name with 日本語 and émojis 🚀 that keeps going"
+            .to_owned();
+    let long_question = format!(
+        "Which of these very long options 日本語 should we pick? {}",
+        "Details ".repeat(20)
+    );
+    let (mut state, _id) = question_state(vec![QuestionPrompt {
+        question: long_question,
+        header: Some("Long form".to_owned()),
+        options,
+        multiple: false,
+        custom: true,
+    }]);
+
+    // Every size renders without panicking (tiny terminals return early, 40×12
+    // and 24×8 draw a clipped/scrolled modal).
+    for (width, height) in [
+        (12, 5),
+        (20, 6),
+        (24, 8),
+        (32, 10),
+        (40, 12),
+        (80, 24),
+        (120, 40),
+    ] {
+        let _ = render_at(&state, width, height);
+    }
+
+    // At the minimal 40×12 size the first highlighted option is visible.
+    let narrow = question_text(&state, 40, 12);
+    assert_contains(
+        &narrow,
+        &["question · Question 1 of 1", "○ Option 1"],
+        "40×12 question overlay",
+    );
+    assert!(
+        narrow.contains('▼') || narrow.contains('…'),
+        "overflowing content is marked as scrollable: {narrow}"
+    );
+
+    // Walking the highlight down to the last option scrolls it into view.
+    for _ in 0..7 {
+        assert!(state.handle_key(press(KeyCode::Down), now).is_empty());
+    }
+    let scrolled = question_text(&state, 40, 12);
+    assert!(
+        scrolled.contains("Option 8"),
+        "scroll-to-focus must keep the highlighted last option visible:\n{scrolled}"
+    );
+    assert!(
+        scrolled.contains('▲'),
+        "scrolled content shows the up cue in the title:\n{scrolled}"
+    );
+
+    // Long / wide custom text scrolls horizontally around the caret at 40×12
+    // and 20×8 without overflowing the frame or dropping the caret.
+    state.handle_key(press(KeyCode::Down), now); // wraps from Option 8 to Other…
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    type_text(
+        &mut state,
+        "A very long custom answer with 日本語の選択肢 and émojis 🚀 that keeps going beyond the field width",
+        now,
+    );
+    assert!(state
+        .pending_question
+        .as_ref()
+        .is_some_and(|modal| modal.editing_custom));
+    for (width, height) in [(20, 8), (24, 8), (40, 12), (120, 36)] {
+        let rendered = question_text(&state, width, height);
+        assert!(
+            rendered.contains('▏'),
+            "custom input caret missing at {width}×{height}:\n{rendered}"
+        );
+    }
+    let wide_custom = question_text(&state, 120, 36);
+    assert_contains(
+        &wide_custom,
+        &["✎ Other…", "keeps going beyond the field width", "▏"],
+        "wide terminal custom text",
+    );
+
+    // The 500-character cap rejects overflow with a clear inline error.
+    type_text(&mut state, &"x".repeat(600), now);
+    assert!(state
+        .pending_question
+        .as_ref()
+        .and_then(|modal| modal.draft())
+        .is_some_and(|draft| draft.custom.len() <= 500));
+    assert_contains(
+        &question_text(&state, 120, 36),
+        &["Custom answers are limited to 500 characters."],
+        "custom length cap message",
+    );
+}
+
+#[test]
+fn question_keys_are_documented_in_help_and_key_bindings() {
+    let bindings = KEY_BINDINGS
+        .iter()
+        .map(|(key, action)| format!("{key} {action}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_contains(
+        &bindings,
+        &[
+            "Question: ↑ ↓ / Space",
+            "Question: Enter",
+            "Question: Esc / Ctrl+C",
+            "Skip the form",
+            "cancel the turn",
+        ],
+        "key bindings",
+    );
+    let mut state = dashboard_state();
+    state.open_help();
+    let help = question_text(&state, 140, 60);
+    assert_contains(
+        &help,
+        &[
+            "Question form: ↑↓ highlight · Space select/toggle · Enter submit · Esc skip · Ctrl+C cancel turn",
+            "Permission modal: y allow once",
+        ],
+        "help overlay",
+    );
 }

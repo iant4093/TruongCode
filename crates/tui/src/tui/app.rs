@@ -29,7 +29,9 @@
 //! cancelled or abandoned turn from a previous session can therefore never
 //! overwrite the state of the session the user switched to.
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, EventStream};
@@ -45,6 +47,7 @@ use opencode_core::mode::AgentMode;
 use opencode_core::permission::PermissionDecision;
 use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
 
+use crate::questions::{ChannelQuestionSink, PendingQuestion, QuestionBroker, QuestionEvent};
 use crate::runtime::{exit_code_for, Runtime, EXIT_ERROR};
 use crate::tui::completions::{collect_tui_commands, list_workspace_files, MAX_WORKSPACE_FILES};
 use crate::tui::render;
@@ -126,10 +129,23 @@ pub(crate) struct Host {
     /// T90: background-shell completion listener task; aborted when the host
     /// is dropped so it never outlives the TUI.
     shell_listener: tokio::task::JoinHandle<()>,
+    /// T101: pending-question broker shared with the attached `question` tool.
+    questions: Arc<QuestionBroker>,
+    /// T101: broker lifecycle events consumed by the event loop (asked /
+    /// resolved) so the ask-user overlay follows the waiting tool exactly.
+    question_rx: mpsc::UnboundedReceiver<QuestionEvent>,
+    /// T101: sessions created by this turn's built-in `subagent` calls (from
+    /// `SessionCreated` events). A `question` asked by a read-only Explore or
+    /// General child is presented on the parent's overlay; questions from any
+    /// other (abandoned) session are cancelled immediately.
+    turn_children: HashSet<Uuid>,
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
+        // T101: never leave a `question` tool future waiting if the host is
+        // dropped (quit path, error return or test teardown).
+        self.questions.cancel_all();
         self.shell_listener.abort();
     }
 }
@@ -272,7 +288,15 @@ fn persist_subtask_result(repository: &SqliteRepository, record: SubtaskRecord<'
 impl Host {
     /// Build the host and its first session. The event receiver is subscribed
     /// **before** `create_session` so the `SessionCreated` event is observed.
-    pub(crate) fn new(runtime: Runtime, options: TuiOptions) -> Result<Self, TuiError> {
+    pub(crate) fn new(mut runtime: Runtime, options: TuiOptions) -> Result<Self, TuiError> {
+        // T101: only the interactive TUI host attaches the ask-user `question`
+        // tool (headless `run` and plain `Runtime::build` never register it).
+        // The broker's events feed a dedicated channel selected in the loop.
+        let (question_tx, question_rx) = mpsc::unbounded_channel();
+        let questions = Arc::new(QuestionBroker::new(Arc::new(ChannelQuestionSink::new(
+            question_tx,
+        ))));
+        runtime.attach_question_tool(Arc::clone(&questions));
         let events = runtime.events.subscribe();
         let session = runtime.create_session()?;
         let runner = runtime.runner_for(&session);
@@ -333,6 +357,9 @@ impl Host {
             denied_at_turn_start: false,
             quitting: false,
             shell_listener,
+            questions,
+            question_rx,
+            turn_children: HashSet::new(),
         })
     }
 
@@ -340,6 +367,9 @@ impl Host {
     /// and return the exit code derived from the last turn.
     pub(crate) async fn run(mut self, mut terminal: TuiTerminal) -> Result<i32, TuiError> {
         let result = self.event_loop(&mut terminal).await;
+        // T101: resolve any still-waiting `question` tool as cancelled before
+        // shutting the runtime down.
+        self.questions.cancel_all();
         // T81: leaving the TUI is the end of the process: stop any background
         // shells started in this workspace before reaping MCP/LSP children.
         self.runtime.shutdown_background_shells().await;
@@ -386,6 +416,15 @@ impl Host {
                     }
                     self.drain_events();
                     dirty = true;
+                }
+                maybe_question = self.question_rx.recv() => {
+                    // T101: ask-user form lifecycle (asked / resolved). Placed
+                    // after the agent-event branch so a child's SessionCreated
+                    // (used to attribute subagent questions) is observed first.
+                    if let Some(event) = maybe_question {
+                        self.handle_question_event(event);
+                        dirty = true;
+                    }
                 }
                 maybe_background = self.bg_rx.recv() => {
                     if let Some(message) = maybe_background {
@@ -435,8 +474,14 @@ impl Host {
                 } else {
                     self.runner.cancel();
                 }
+                // T101: resolve every waiting question as cancelled at once so
+                // the tool future (and turn) winds down and no stale form stays.
+                self.questions.cancel_all();
+                self.state.clear_questions();
             }
             Effect::Quit => {
+                self.questions.cancel_all();
+                self.state.clear_questions();
                 self.quitting = true;
             }
             Effect::SetMode(mode) => {
@@ -464,10 +509,36 @@ impl Host {
                     self.state.permission_response_lost(request_id);
                 }
             }
+            Effect::AnswerQuestion {
+                question_id,
+                answers,
+            } => {
+                if let Err(error) = self.questions.answer(question_id, &answers) {
+                    // The broker rejected or no longer knows the form (raced
+                    // cancellation): clear the stale overlay and say so.
+                    self.state.question_response_lost(question_id);
+                    self.state.push_notice(
+                        NoticeKind::Warning,
+                        format!("Could not submit the answer: {error}"),
+                    );
+                }
+                // On success the broker's `Resolved` event closes the form (and
+                // promotes the next queued question) through the event loop.
+            }
+            Effect::SkipQuestion { question_id } => {
+                if let Err(error) = self.questions.skip(question_id) {
+                    self.state.question_response_lost(question_id);
+                    self.state.push_notice(
+                        NoticeKind::Warning,
+                        format!("Could not skip the question: {error}"),
+                    );
+                }
+            }
         }
     }
 
     fn start_turn(&mut self, prompt: String) {
+        self.turn_children.clear();
         // A cancelled runner has a spent cancellation token; rebuild it before
         // starting the next turn so it can actually run.
         if self.runner.is_cancelled() {
@@ -500,6 +571,7 @@ impl Host {
         if !self.state.begin_compaction() {
             return;
         }
+        self.turn_children.clear();
         if self.runner.is_cancelled() {
             self.rebuild_runner();
         }
@@ -525,6 +597,7 @@ impl Host {
         if self.state.busy || self.quitting {
             return;
         }
+        self.turn_children.clear();
         if self.runner.is_cancelled() {
             self.rebuild_runner();
         }
@@ -796,9 +869,12 @@ impl Host {
     async fn switch_model_runtime(&mut self, model_id: &str) -> Result<(), String> {
         let options = self.options.clone().with_model(model_id.to_owned());
         let runtime_options = options.runtime_options();
-        let new_runtime = Runtime::build(runtime_options)
+        let mut new_runtime = Runtime::build(runtime_options)
             .await
             .map_err(|error| error.to_string())?;
+        // T101: the rebuilt runtime must keep the ask-user tool bound to the
+        // host's long-lived broker (the old runtime is dropped below).
+        new_runtime.attach_question_tool(Arc::clone(&self.questions));
         let new_events = new_runtime.events.subscribe();
         let old_runtime = std::mem::replace(&mut self.runtime, new_runtime);
         self.options = options;
@@ -845,6 +921,12 @@ impl Host {
                 self.runner.cancel();
             }
         }
+        // T101: session switch / new session / subtask teardown cancels every
+        // waiting question so the old turn can wind down and no overlay leaks
+        // into the new session.
+        self.questions.cancel_all();
+        self.state.clear_questions();
+        self.turn_children.clear();
         self.turn_runner = None;
         self.subtask = None;
     }
@@ -1043,6 +1125,7 @@ impl Host {
             self.state.composer.set_text(&invocation.draft);
             return;
         }
+        self.turn_children.clear();
         if invocation.subtask {
             self.start_subtask(invocation);
             return;
@@ -1166,6 +1249,7 @@ impl Host {
     /// no parent main-model turn runs. When the child finishes its result is
     /// persisted/appended to the parent as a `subtask` tool call/result pair.
     fn start_subtask(&mut self, invocation: CommandInvocation) {
+        self.turn_children.clear();
         let Some(session) = self.current_session_record() else {
             self.fail_command(&invocation, "the current session could not be loaded");
             return;
@@ -1284,6 +1368,19 @@ impl Host {
     }
 
     fn handle_agent_event(&mut self, event: AgentEvent) {
+        // T101: remember sessions created by this turn's built-in `subagent`
+        // calls (`SessionCreated` carries the parent id) so a question asked
+        // by a read-only Explore child is routed to the parent's overlay.
+        if let AgentEvent::SessionCreated {
+            session_id,
+            parent_id: Some(parent),
+            ..
+        } = &event
+        {
+            if self.state.session_id == Some(*parent) || self.turn_children.contains(parent) {
+                self.turn_children.insert(*session_id);
+            }
+        }
         // A permission prompt from an abandoned session must never open a modal
         // on the new session; deny it so the old turn can wind down. T98: a
         // prompt from the active subtask child is presented on the parent's
@@ -1308,6 +1405,42 @@ impl Host {
             }
         }
         self.state.apply_event(&event);
+    }
+
+    /// T101: fold a broker question lifecycle event into the ask-user overlay.
+    /// Questions from the displayed session, the active foreground subtask
+    /// child or a child created by this turn's `subagent` tool are presented;
+    /// a question from any abandoned/unknown session is cancelled immediately
+    /// so the old tool future (and turn) winds down.
+    fn handle_question_event(&mut self, event: QuestionEvent) {
+        match event {
+            QuestionEvent::Asked(pending) => {
+                if !self.question_is_for_active_turn(&pending) {
+                    if self.questions.abandon(pending.id) {
+                        tracing::debug!(
+                            question = %pending.id,
+                            session = %pending.session_id,
+                            "cancelled question from an abandoned session"
+                        );
+                    }
+                    return;
+                }
+                self.state.present_question(pending);
+            }
+            QuestionEvent::Resolved(resolved) => self.state.resolve_question(&resolved),
+        }
+    }
+
+    /// T101: whether a pending question belongs to the displayed session, the
+    /// active foreground subtask child or one of this turn's `subagent`
+    /// children.
+    fn question_is_for_active_turn(&self, pending: &PendingQuestion) -> bool {
+        let is_parent = self.state.session_id == Some(pending.session_id);
+        let is_subtask_child = self
+            .subtask
+            .as_ref()
+            .is_some_and(|subtask| subtask.child_session_id == pending.session_id);
+        is_parent || is_subtask_child || self.turn_children.contains(&pending.session_id)
     }
 
     fn drain_events(&mut self) {
@@ -1349,6 +1482,11 @@ impl Host {
                 self.active_job = None;
                 self.turn_runner = None;
                 self.subtask = None;
+                self.turn_children.clear();
+                // T101: a finished turn cannot still be waiting on a form; make
+                // sure any stale overlay/broker entry is resolved as cancelled.
+                self.state.clear_questions();
+                self.questions.cancel_all();
                 // `TurnFinished` is published before `run_turn` returns; pull
                 // any events still queued so the reducer sees them first.
                 self.drain_events();
@@ -1382,6 +1520,9 @@ impl Host {
                 }
                 self.active_job = None;
                 self.turn_runner = None;
+                self.turn_children.clear();
+                self.state.clear_questions();
+                self.questions.cancel_all();
                 let mark = self.state.transcript.len();
                 self.drain_events();
                 self.state.busy = false;
@@ -1427,6 +1568,9 @@ impl Host {
                 self.active_job = None;
                 self.turn_runner = None;
                 self.subtask = None;
+                self.turn_children.clear();
+                self.state.clear_questions();
+                self.questions.cancel_all();
                 // Pull any queued events first: this clears a child permission
                 // modal that was resolved as the turn wound down and lets the
                 // parent session events settle before the card completes.
@@ -1518,6 +1662,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use crate::questions::QuestionAnswerInput;
     use crate::tui::state::{ToolStatus, TranscriptEntry};
 
     fn sse(event: &str, data: Value) -> String {
@@ -2069,6 +2216,101 @@ mod tests {
             Background::ShellCompleted { .. } => {
                 panic!("expected a subtask result, got shell wakeup")
             }
+        }
+    }
+
+    // --- T101 ask-user question helpers -----------------------------------
+
+    /// Two-question fixture mirroring the desktop T43 runtime test: one
+    /// single-select with descriptions, one multi-select with custom allowed.
+    fn question_args_two() -> Value {
+        json!({
+            "questions": [
+                {
+                    "question": "Which framework should we use?",
+                    "header": "Framework",
+                    "options": [
+                        {"label": "React", "description": "Component UI"},
+                        {"label": "Svelte", "description": "Compiler UI"}
+                    ]
+                },
+                {
+                    "question": "Which features do you want?",
+                    "options": [{"label": "Auth"}, {"label": "Billing"}, {"label": "Search"}],
+                    "multiple": true
+                }
+            ]
+        })
+    }
+
+    /// Single-select question fixture used by Plan / Explore policy tests.
+    fn question_args_one() -> Value {
+        json!({
+            "questions": [{
+                "question": "Which area should the plan cover first?",
+                "header": "Scope",
+                "options": [{"label": "Runtime"}, {"label": "UI"}]
+            }]
+        })
+    }
+
+    /// Drain already-queued ask-user lifecycle events. `Resolved` is emitted
+    /// synchronously by `QuestionBroker::answer`/`skip`/`cancel_all`, so after
+    /// executing a key effect the host can fold it without waiting.
+    fn pump_question_events(host: &mut Host) {
+        while let Ok(event) = host.question_rx.try_recv() {
+            host.handle_question_event(event);
+        }
+    }
+
+    /// Send one key through the pure state machine and execute the effects,
+    /// then fold any synchronously emitted question resolution events.
+    async fn host_key(host: &mut Host, code: KeyCode, modifiers: KeyModifiers) {
+        let effects = host
+            .state
+            .handle_key(KeyEvent::new(code, modifiers), Instant::now());
+        for effect in effects {
+            host.execute_effect(effect).await;
+        }
+        pump_question_events(host);
+    }
+
+    async fn host_key_plain(host: &mut Host, code: KeyCode) {
+        host_key(host, code, KeyModifiers::NONE).await;
+    }
+
+    async fn host_type(host: &mut Host, text: &str) {
+        for ch in text.chars() {
+            host_key_plain(host, KeyCode::Char(ch)).await;
+        }
+    }
+
+    /// Wait for the next ask-user form to be announced and presented, returning
+    /// a snapshot of its pending identity/questions (the modal stays active).
+    async fn next_question_modal(host: &mut Host) -> PendingQuestion {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            // In the real event loop the agent-event branch runs before the
+            // question branch, so a child's SessionCreated is observed first.
+            host.drain_events();
+            if let Some(modal) = &host.state.pending_question {
+                return PendingQuestion {
+                    id: modal.question_id,
+                    session_id: modal.session_id,
+                    call_id: modal.call_id.clone(),
+                    questions: modal.questions.clone(),
+                    created_at: 0,
+                };
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let event = tokio::time::timeout(remaining, host.question_rx.recv())
+                .await
+                .expect("question form announced in time")
+                .expect("question event channel open");
+            // Fold any queued agent events (e.g. a subagent child's
+            // `SessionCreated`) before attributing the asked question.
+            host.drain_events();
+            host.handle_question_event(event);
         }
     }
 
@@ -3203,6 +3445,732 @@ mod tests {
                 .expect("read sidecar"),
             None
         );
+        drop(host);
+        provider.shutdown();
+    }
+
+    // --- T101: interactive ask-user `question` flow (real runtime + SSE) ----
+
+    /// The persisted non-error `question` tool result output for the displayed
+    /// session (the `MessagePart::ToolResult` shape, same as desktop T43).
+    fn persisted_question_result(host: &Host) -> (String, bool) {
+        let messages = host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .expect("load persisted messages");
+        messages
+            .iter()
+            .flat_map(|message| message.parts.iter())
+            .find_map(|part| match part {
+                MessagePart::ToolResult {
+                    name,
+                    output,
+                    is_error,
+                    ..
+                } if name == "question" => Some((output.clone(), *is_error)),
+                _ => None,
+            })
+            .expect("question tool result persisted")
+    }
+
+    fn question_tool_card(host: &Host) -> Option<crate::tui::state::ToolCard> {
+        host.state
+            .transcript
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                TranscriptEntry::Tool(card) if card.name == "question" => Some((**card).clone()),
+                _ => None,
+            })
+    }
+
+    /// Two questions in one call: Q1 single-select with descriptions, Q2
+    /// multi-select plus Other… (“SSO”). The turn blocks on the form without
+    /// another provider step, the same turn resumes with the model-facing
+    /// answers, the next request carries them, and the transcript persists the
+    /// question tool call + non-error result.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_question_two_questions_answer_resumes_the_same_turn_and_reaches_the_next_request()
+    {
+        let provider = MockAnthropic::start_scripted(vec![
+            tool_use_sse("call-q-answer", "question", &question_args_two()),
+            text_sse("Great - I will use Svelte with Auth, Search and SSO."),
+        ])
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        submit_draft(&mut host, "Help me choose a stack").await;
+
+        let pending = next_question_modal(&mut host).await;
+        assert_eq!(host.state.session_id, Some(pending.session_id));
+        assert_eq!(pending.call_id, "call-q-answer");
+        assert_eq!(pending.questions.len(), 2);
+        assert_eq!(pending.questions[0].header.as_deref(), Some("Framework"));
+        assert!(!pending.questions[0].multiple);
+        assert!(pending.questions[0].custom);
+        assert!(pending.questions[1].multiple);
+        assert_eq!(
+            pending.questions[1]
+                .options
+                .iter()
+                .map(|option| option.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Auth", "Billing", "Search"]
+        );
+        assert!(host.state.busy, "the same turn keeps running while waiting");
+        assert_eq!(host.questions.pending().len(), 1);
+        let modal = host.state.pending_question.as_ref().expect("question form");
+        assert_eq!(modal.progress_label(), "Question 1 of 2");
+        assert!(host.state.composer.is_empty());
+
+        // The question tool is advertised to the model and the turn is blocked:
+        // no second provider step happens until the user answers.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let requests = provider.turn_requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "the next provider step must wait for the user's answer"
+        );
+        assert!(
+            tool_names(&request_json(&requests[0])).contains(&"question".to_owned()),
+            "interactive TUI advertises the question tool"
+        );
+        host.drain_events();
+        let card = question_tool_card(&host).expect("running question tool card");
+        assert_eq!(card.status, ToolStatus::Running);
+        assert_eq!(host.questions.pending().len(), 1);
+
+        // Q1: Down highlights Svelte, Space selects it, Enter advances to Q2.
+        host_key_plain(&mut host, KeyCode::Down).await;
+        host_key_plain(&mut host, KeyCode::Char(' ')).await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(
+            host.state
+                .pending_question
+                .as_ref()
+                .map(|modal| modal.index),
+            Some(1),
+            "Enter on Q1 advances to Q2 without submitting yet"
+        );
+        assert!(host
+            .state
+            .pending_question
+            .as_ref()
+            .is_some_and(|modal| modal.error.is_none()));
+        assert_eq!(provider.turn_requests().len(), 1);
+
+        // Q2: Space toggles Auth; Down, Down, Space toggles Search; Down to
+        // Other…, Enter opens the editor, type SSO; Enter submits everything.
+        host_key_plain(&mut host, KeyCode::Char(' ')).await;
+        host_key_plain(&mut host, KeyCode::Down).await;
+        host_key_plain(&mut host, KeyCode::Down).await;
+        host_key_plain(&mut host, KeyCode::Char(' ')).await;
+        host_key_plain(&mut host, KeyCode::Down).await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(host
+            .state
+            .pending_question
+            .as_ref()
+            .is_some_and(|modal| modal.editing_custom));
+        host_type(&mut host, "SSO").await;
+        assert_eq!(host.state.composer.text(), "", "typing goes to Other… only");
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(
+            host.state.pending_question.is_none(),
+            "the broker's answered resolution closes the form"
+        );
+        assert!(host.questions.pending().is_empty());
+
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(
+            outcome.reason,
+            TurnStopReason::Completed,
+            "the same turn continues after the answer"
+        );
+        assert_eq!(outcome.steps, 2, "question step + final answer step");
+        assert_eq!(
+            outcome.final_text.as_deref(),
+            Some("Great - I will use Svelte with Auth, Search and SSO.")
+        );
+        assert!(!host.state.busy);
+        assert!(host.state.pending_question.is_none());
+
+        // The resumed request carries the desktop-identical answer text.
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 2, "question step + final step");
+        let second = &requests[1];
+        assert!(
+            second.contains("User has answered your questions"),
+            "answer text missing from the resumed request: {second}"
+        );
+        assert!(
+            second.contains(r#"\"Which framework should we use?\"=\"Svelte\""#),
+            "single-select answer missing: {second}"
+        );
+        assert!(
+            second.contains(r#"\"Which features do you want?\"=\"Auth, Search, SSO\""#),
+            "multi-select + custom answer missing: {second}"
+        );
+        assert!(second.contains("You can now continue with the user's answers in mind."));
+
+        // Persisted transcript: non-error question tool result with the
+        // answers, the completed card, and the model's final prose.
+        let (output, is_error) = persisted_question_result(&host);
+        assert!(!is_error, "an answered question result is not an error");
+        assert!(
+            output.contains(r#""Which framework should we use?"="Svelte""#),
+            "{output}"
+        );
+        assert!(
+            output.contains(r#""Which features do you want?"="Auth, Search, SSO""#),
+            "{output}"
+        );
+        let card = question_tool_card(&host).expect("completed question tool card");
+        assert_eq!(card.status, ToolStatus::Completed);
+        assert!(card.output.contains("Auth, Search, SSO"));
+        let messages = host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .expect("load messages");
+        let question_calls = messages
+            .iter()
+            .flat_map(|message| message.parts.iter())
+            .filter(|part| matches!(part, MessagePart::ToolCall { name, .. } if name == "question"))
+            .count();
+        assert_eq!(question_calls, 1);
+        let assistant_text: String = messages
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .flat_map(|message| message.parts.iter())
+            .filter_map(|part| match part {
+                MessagePart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            assistant_text,
+            "Great - I will use Svelte with Auth, Search and SSO."
+        );
+
+        // Reloading the session rebuilds the transcript from persisted messages:
+        // the question call/result comes back as a completed tool card and no
+        // live form is restored from history.
+        let session_id = host.session_id;
+        host.load_session(session_id).await;
+        assert!(
+            host.state.pending_question.is_none(),
+            "a reload never resurrects a live question form"
+        );
+        let reloaded = question_tool_card(&host).expect("question card after session reload");
+        assert_eq!(reloaded.status, ToolStatus::Completed);
+        assert!(reloaded.output.contains("Auth, Search, SSO"));
+        assert!(host.state.transcript.iter().any(|entry| matches!(
+            entry,
+            TranscriptEntry::Assistant { text, .. }
+                if text.contains("Great - I will use Svelte with Auth, Search and SSO.")
+        )));
+
+        drop(host);
+        provider.shutdown();
+    }
+
+    /// Esc skips the form: the tool returns a normal (non-error) declined
+    /// result, the turn continues (steps still 2), and the model sees the
+    /// decline instead of an "answered" message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_question_skip_continues_the_turn_with_a_declined_result() {
+        let provider = MockAnthropic::start_scripted(vec![
+            tool_use_sse(
+                "call-q-skip",
+                "question",
+                &json!({"questions": [{
+                    "question": "Proceed with the refactor?",
+                    "header": "Confirm",
+                    "options": [{"label": "Yes"}, {"label": "No"}]
+                }]}),
+            ),
+            text_sse("Understood - I will proceed carefully on my own."),
+        ])
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        submit_draft(&mut host, "refactor the module").await;
+
+        let pending = next_question_modal(&mut host).await;
+        assert_eq!(pending.questions.len(), 1);
+        assert_eq!(pending.questions[0].header.as_deref(), Some("Confirm"));
+        assert!(!host.state.cancelling);
+
+        // Esc (outside the Other… editor) skips the whole form.
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert!(host.state.pending_question.is_none(), "Esc closes the form");
+        assert!(host.questions.pending().is_empty());
+        assert!(!host.state.cancelling, "skip is not a cancel");
+
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(outcome.steps, 2, "skip resumes the same turn");
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 2);
+        let second = &requests[1];
+        assert!(
+            second.contains("The user declined to answer your questions"),
+            "declined text missing: {second}"
+        );
+        assert!(second.contains("Proceed with the refactor?"));
+        assert!(second.contains("Unanswered"));
+        assert!(!second.contains("User has answered your questions"));
+
+        let (output, is_error) = persisted_question_result(&host);
+        assert!(!is_error, "a skipped question is a normal non-error result");
+        assert!(output.starts_with("The user declined to answer your questions"));
+        assert!(output.contains("Continue with your best judgment"));
+        let card = question_tool_card(&host).expect("skipped question tool card");
+        assert_eq!(card.status, ToolStatus::Completed);
+
+        drop(host);
+        provider.shutdown();
+    }
+
+    /// Ctrl+C in the form cancels the turn through the existing path: the
+    /// broker resolves the pending wait as cancelled, the turn ends
+    /// `Cancelled` (no hang), the stale id is gone, and the next prompt runs on
+    /// the rebuilt runner.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_question_ctrl_c_cancels_the_turn_and_the_next_prompt_still_runs() {
+        let provider = MockAnthropic::start_scripted(vec![
+            tool_use_sse("call-q-cancel", "question", &question_args_two()),
+            text_sse("Next turn works."),
+        ])
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        submit_draft(&mut host, "ask me something").await;
+
+        let pending = next_question_modal(&mut host).await;
+        assert!(host.state.busy);
+        host_key(&mut host, KeyCode::Char('c'), KeyModifiers::CONTROL).await;
+        assert!(host.state.pending_question.is_none());
+        assert!(host.state.cancelling);
+        assert!(
+            host.questions.pending().is_empty(),
+            "CancelTurn resolves broker waits"
+        );
+
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(
+            outcome.reason,
+            TurnStopReason::Cancelled,
+            "cancelling the form cancels the turn"
+        );
+        assert!(!host.state.busy);
+        assert_eq!(
+            provider.turn_requests().len(),
+            1,
+            "no provider step was requested while the form waited"
+        );
+
+        // The stale id can no longer be answered.
+        let stale_id = pending.id;
+        let error = host
+            .questions
+            .answer(
+                stale_id,
+                &[
+                    QuestionAnswerInput {
+                        selected: vec![0],
+                        custom: None,
+                    },
+                    QuestionAnswerInput {
+                        selected: vec![0],
+                        custom: None,
+                    },
+                ],
+            )
+            .expect_err("stale question id after cancel");
+        assert!(error.to_string().contains("no longer pending"), "{error}");
+
+        // The next prompt runs normally; the cancelled question never leaks
+        // answers or a waiting form into it.
+        submit_draft(&mut host, "hello again").await;
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(outcome.final_text.as_deref(), Some("Next turn works."));
+        assert!(host.state.pending_question.is_none());
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 2);
+        let second = &request_json(&requests[1]);
+        assert!(last_user_text(second).contains("hello again"));
+        assert!(!requests[1].contains("User has answered your questions"));
+
+        drop(host);
+        provider.shutdown();
+    }
+
+    /// Plan mode is read-only but still advertises `question`; answering the
+    /// form resumes the same turn and the next request carries the answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_question_is_offered_and_answered_in_plan_mode() {
+        let provider = MockAnthropic::start_scripted(vec![
+            tool_use_sse("call-q-plan", "question", &question_args_one()),
+            text_sse("The plan will cover the runtime first."),
+        ])
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+
+        // Tab toggles BUILD -> PLAN for the idle runner.
+        host_key_plain(&mut host, KeyCode::Tab).await;
+        assert_eq!(host.state.mode, AgentMode::Plan);
+        assert_eq!(host.runner.mode(), AgentMode::Plan);
+
+        submit_draft(&mut host, "plan the work").await;
+        let _pending = next_question_modal(&mut host).await;
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 1);
+        let tools = tool_names(&request_json(&requests[0]));
+        assert!(
+            tools.contains(&"question".to_owned()),
+            "Plan advertises the read-only question tool: {tools:?}"
+        );
+        assert!(
+            !tools.contains(&"write".to_owned()),
+            "Plan stays read-only: {tools:?}"
+        );
+        assert!(
+            !tools.contains(&"edit".to_owned()),
+            "Plan stays read-only: {tools:?}"
+        );
+        assert!(
+            !tools.contains(&"bash".to_owned()),
+            "Plan stays read-only: {tools:?}"
+        );
+
+        // Enter on the highlighted single-select option selects + submits it.
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(host.state.pending_question.is_none());
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].contains(r#"\"Which area should the plan cover first?\"=\"Runtime\""#),
+            "plan-mode answer missing from the resumed request: {}",
+            requests[1]
+        );
+        assert!(requests[1].contains("User has answered your questions"));
+
+        drop(host);
+        provider.shutdown();
+    }
+
+    /// Explore mode (read-only, no `subagent`) still advertises `question` and
+    /// a read-only turn can pause for the user and continue with the answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_question_is_offered_and_answered_in_explore_mode() {
+        let provider = MockAnthropic::start_scripted(vec![
+            tool_use_sse("call-q-explore", "question", &question_args_one()),
+            text_sse("Explore answer received; read-only findings follow."),
+        ])
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let options = fixture.options().with_mode(AgentMode::Explore);
+        let runtime = Runtime::build(options.runtime_options())
+            .await
+            .expect("build Explore runtime");
+        let mut host = Host::new(runtime, options).expect("build Explore host");
+        assert_eq!(host.state.mode, AgentMode::Explore);
+
+        submit_draft(&mut host, "explore and ask me first").await;
+        let _pending = next_question_modal(&mut host).await;
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 1);
+        let tools = tool_names(&request_json(&requests[0]));
+        assert!(
+            tools.contains(&"question".to_owned()),
+            "Explore advertises the read-only question tool: {tools:?}"
+        );
+        assert!(
+            !tools.contains(&"write".to_owned()),
+            "Explore stays read-only: {tools:?}"
+        );
+        assert!(
+            !tools.contains(&"subagent".to_owned()),
+            "Explore never gets the subagent tool: {tools:?}"
+        );
+
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].contains(r#"\"Which area should the plan cover first?\"=\"Runtime\""#),
+            "Explore answer missing from the resumed request: {}",
+            requests[1]
+        );
+
+        drop(host);
+        provider.shutdown();
+    }
+
+    /// A custom primary agent inherits the `question` tool unless its `tools`
+    /// allowlist excludes it; an allowlist that includes `question` keeps it
+    /// and the form still resumes the turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_question_follows_custom_primary_agent_tool_policy() {
+        let provider = MockAnthropic::start_scripted(vec![
+            text_sse("COACH_WITHOUT_QUESTION"),
+            tool_use_sse("call-q-coach", "question", &question_args_one()),
+            text_sse("COACH_WITH_QUESTION_ANSWERED"),
+        ])
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_project_agent(
+            "reader",
+            "---\ndescription: Read only coach\nmode: primary\ntools: read, glob\n---\nREADER PROMPT\n",
+        );
+        fixture.write_project_agent(
+            "asker",
+            "---\ndescription: Asking coach\nmode: primary\ntools: read, question\n---\nASKER PROMPT\n",
+        );
+        let mut host = test_host(&fixture).await;
+
+        // `/agent reader` allowlist excludes question: the request advertises
+        // only read + glob (plus the runner's subagent is disabled by the policy).
+        submit_draft(&mut host, "/agent reader").await;
+        assert_eq!(host.state.active_agent.as_deref(), Some("reader"));
+        submit_draft(&mut host, "review quietly").await;
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 1);
+        let tools = tool_names(&request_json(&requests[0]));
+        assert!(
+            !tools.contains(&"question".to_owned()),
+            "reader excludes question: {tools:?}"
+        );
+        assert!(
+            tools.contains(&"read".to_owned()),
+            "reader keeps read: {tools:?}"
+        );
+
+        // `/agent asker` allowlist includes question: it is advertised and the
+        // form resumes the same turn.
+        submit_draft(&mut host, "/agent asker").await;
+        assert_eq!(host.state.active_agent.as_deref(), Some("asker"));
+        submit_draft(&mut host, "ask me and continue").await;
+        let _pending = next_question_modal(&mut host).await;
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 2);
+        let tools = tool_names(&request_json(&requests[1]));
+        assert!(
+            tools.contains(&"question".to_owned()),
+            "asker includes question: {tools:?}"
+        );
+        assert!(
+            tools.contains(&"read".to_owned()),
+            "asker includes read: {tools:?}"
+        );
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(
+            outcome.final_text.as_deref(),
+            Some("COACH_WITH_QUESTION_ANSWERED")
+        );
+        assert!(provider.turn_requests()[2].contains("User has answered your questions"));
+
+        drop(host);
+        provider.shutdown();
+    }
+
+    /// Headless/plain `Runtime::build` (what `opencode-rs run`, CLI commands and
+    /// direct runtime tests use) never registers `question`: a scripted
+    /// provider call to it is the normal unknown-tool error and the turn
+    /// continues without hanging. Only the interactive host attaches the tool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_question_tool_is_absent_from_plain_runtime_runners_and_headless_turns() {
+        let provider = MockAnthropic::start_scripted(vec![
+            tool_use_sse("call-q-headless", "question", &question_args_one()),
+            text_sse("Headless continued without a question UI."),
+        ])
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+
+        // Mirror headless `run`: NonInteractive permission mode, plain
+        // Runtime::build, no TUI host.
+        let mut runtime_options = fixture.options().runtime_options();
+        runtime_options.permission_mode =
+            opencode_core::permission::engine::PermissionMode::NonInteractive;
+        let runtime = Runtime::build(runtime_options)
+            .await
+            .expect("build headless runtime");
+        let live_names: Vec<String> = runtime
+            .live_tools()
+            .iter()
+            .map(|tool| tool.name().to_owned())
+            .collect();
+        assert!(
+            !live_names.iter().any(|name| name == "question"),
+            "plain Runtime::build must not register question: {live_names:?}"
+        );
+        let session = runtime.create_session().expect("create session");
+        let runner = runtime.runner_for(&session);
+        assert!(
+            !runner
+                .config()
+                .tools
+                .iter()
+                .any(|tool| tool.name() == "question"),
+            "headless runner has no question tool"
+        );
+
+        // A scripted provider calling `question` gets Unknown tool and the
+        // turn completes; nothing waits because there is no UI.
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(20), runner.run_turn("ask me anything"))
+                .await
+                .expect("headless turn must not hang on a question")
+                .expect("headless turn completes");
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(
+            outcome.final_text.as_deref(),
+            Some("Headless continued without a question UI.")
+        );
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 2);
+        let first_tools = tool_names(&request_json(&requests[0]));
+        assert!(
+            !first_tools.contains(&"question".to_owned()),
+            "headless request must not advertise question: {first_tools:?}"
+        );
+        assert!(
+            requests[1].contains("Unknown tool: question"),
+            "headless question call is an unknown-tool error: {}",
+            requests[1]
+        );
+
+        // The interactive host attaches the tool (and broker) to the very same
+        // runtime shape, so only the UI path has the waiting tool.
+        let host = Host::new(runtime, fixture.options()).expect("build TUI host");
+        let attached: Vec<String> = host
+            .runtime
+            .live_tools()
+            .iter()
+            .map(|tool| tool.name().to_owned())
+            .collect();
+        assert!(
+            attached.iter().any(|name| name == "question"),
+            "interactive host attaches question: {attached:?}"
+        );
+        assert!(host
+            .runner
+            .config()
+            .tools
+            .iter()
+            .any(|tool| tool.name() == "question"));
+        drop(host);
+        provider.shutdown();
+    }
+
+    /// A question asked by a read-only Explore child (launched by the built-in
+    /// `subagent` tool) is routed to the parent's overlay; answering it resumes
+    /// the child and the parent turn continues with the child's result.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tui_question_from_a_read_only_explore_subagent_is_presented_and_resumed() {
+        let provider = MockAnthropic::start_scripted(vec![
+            tool_use_sse(
+                "call-subagent",
+                "subagent",
+                &json!({
+                    "prompt": "Research the options and ask which to pick",
+                    "agent": "explore"
+                }),
+            ),
+            tool_use_sse("call-q-child", "question", &question_args_one()),
+            text_sse("Child found the Runtime should come first."),
+            text_sse("Delegated research complete; runtime first."),
+        ])
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nsubagent = \"allow\"\n");
+        let mut host = test_host(&fixture).await;
+        submit_draft(&mut host, "research this with a subagent").await;
+
+        let pending = next_question_modal(&mut host).await;
+        assert_ne!(
+            pending.session_id, host.session_id,
+            "the question comes from the Explore child session"
+        );
+        assert_eq!(pending.call_id, "call-q-child");
+        assert!(host.state.busy);
+        assert_eq!(host.questions.pending().len(), 1);
+        assert!(
+            host.turn_children.contains(&pending.session_id),
+            "the child's SessionCreated event was tracked for this turn"
+        );
+
+        // The child request advertises the read-only question tool and holds
+        // the child (and parent) turn until the user answers.
+        let requests = provider.turn_requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "main subagent step + child question step"
+        );
+        let child_body = request_json(&requests[1]);
+        assert!(
+            system_text(&child_body).contains("You are a read-only Explore subagent"),
+            "second request is the Explore child"
+        );
+        let child_tools = tool_names(&child_body);
+        assert!(
+            child_tools.contains(&"question".to_owned()),
+            "Explore child advertises question: {child_tools:?}"
+        );
+        assert!(
+            !child_tools.contains(&"write".to_owned()),
+            "Explore child stays read-only: {child_tools:?}"
+        );
+        assert!(!child_tools.contains(&"subagent".to_owned()));
+
+        // Answer the child's question through the parent overlay.
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(host.state.pending_question.is_none());
+        let outcome = next_turn(&mut host).await;
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(
+            outcome.final_text.as_deref(),
+            Some("Delegated research complete; runtime first.")
+        );
+        let requests = provider.turn_requests();
+        assert_eq!(
+            requests.len(),
+            4,
+            "main subagent step -> child question -> child final -> main final"
+        );
+        assert!(
+            requests[2].contains("User has answered your questions"),
+            "the child's resumed request is missing the answer: {}",
+            requests[2]
+        );
+        assert!(
+            requests[2].contains(r#"\"Which area should the plan cover first?\"=\"Runtime\""#),
+            "{}",
+            requests[2]
+        );
+        assert!(
+            requests[3].contains("Child found the Runtime should come first."),
+            "the parent request is missing the child's result: {}",
+            requests[3]
+        );
+        assert!(!host.state.busy);
+        assert!(host.state.pending_question.is_none());
+
         drop(host);
         provider.shutdown();
     }

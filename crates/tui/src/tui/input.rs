@@ -29,13 +29,27 @@
 //! While a permission modal is open it exclusively owns the keyboard:
 //! `y` = allow once, `a` = allow always, `n` / `Esc` = deny; every other key is
 //! swallowed so nothing leaks into the composer.
+//!
+//! While a T101 ask-user question form is open it exclusively owns the
+//! keyboard: `↑`/`↓` highlight a row (options plus the trailing **Other…**
+//! row when allowed), `Space` selects a single-select option or toggles a
+//! multi-select option, `Enter` submits the question (on Other… with no text
+//! it opens the free-text editor; on a single-select option with nothing
+//! selected it selects the highlighted option first), `Esc` skips the whole
+//! form (or returns from the Other… editor to the options), and `Ctrl+C`
+//! cancels the turn through the existing path. Printable keys are only
+//! inserted while the Other… editor is active; typed characters on an option
+//! row are ignored, so nothing leaks into the composer.
 
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 
+use crate::questions::{
+    validate_answers, QuestionAnswerInput, QuestionPrompt, MAX_CUSTOM_ANSWER_CHARS,
+};
 use crate::tui::state::{
-    AppState, CustomCommandSubmit, Effect, NoticeKind, Overlay, INTERRUPT_WINDOW,
+    AppState, CustomCommandSubmit, Effect, NoticeKind, Overlay, QuestionModal, INTERRUPT_WINDOW,
     MOUSE_SCROLL_LINES,
 };
 
@@ -73,6 +87,18 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
         "y / a / n",
         "Permission modal: allow once / allow always / deny",
     ),
+    (
+        "Question: ↑ ↓ / Space",
+        "Highlight an option or Other… / select or toggle it",
+    ),
+    (
+        "Question: Enter",
+        "Submit the question (next question, or send all answers)",
+    ),
+    (
+        "Question: Esc / Ctrl+C",
+        "Skip the form (Esc in Other…: back to options) / cancel the turn",
+    ),
 ];
 
 impl AppState {
@@ -89,22 +115,28 @@ impl AppState {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
-        // 1. The permission modal owns every key while it is open.
+        // 1. The T101 ask-user question form owns every key while it is open
+        // (it is drawn above the permission modal if both are pending).
+        if self.pending_question.is_some() {
+            return self.handle_question_key(key);
+        }
+
+        // 2. The permission modal owns every key while it is open.
         if self.pending_permission.is_some() {
             return self.handle_permission_key(key);
         }
 
-        // 2. Modal overlays (model picker, session switcher, help) consume keys.
+        // 3. Modal overlays (model picker, session switcher, help) consume keys.
         if self.overlay.is_modal() {
             return self.handle_overlay_key(key);
         }
 
-        // 3. Ctrl+C always means cancel (busy) or arm/complete double-tap quit.
+        // 4. Ctrl+C always means cancel (busy) or arm/complete double-tap quit.
         if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
             return self.interrupt(now);
         }
 
-        // 4. Esc closes a completion popup, otherwise cancels / double-tap quits.
+        // 5. Esc closes a completion popup, otherwise cancels / double-tap quits.
         if key.code == KeyCode::Esc {
             if self.overlay.is_completion() {
                 self.close_overlay();
@@ -116,7 +148,7 @@ impl AppState {
         // Any other key disarms a pending idle quit.
         self.reset_interrupt();
 
-        // 5. Global control shortcuts.
+        // 6. Global control shortcuts.
         if ctrl {
             match key.code {
                 KeyCode::Char('n') | KeyCode::Char('N') => {
@@ -161,7 +193,7 @@ impl AppState {
             }
         }
 
-        // 6. Completion popup navigation and acceptance.
+        // 7. Completion popup navigation and acceptance.
         let popup_open = self.overlay.is_completion();
         if popup_open {
             match key.code {
@@ -179,12 +211,12 @@ impl AppState {
             }
         }
 
-        // 7. Tab toggles BUILD <-> PLAN when no completion popup is open.
+        // 8. Tab toggles BUILD <-> PLAN when no completion popup is open.
         if key.code == KeyCode::Tab && !alt {
             return self.toggle_mode();
         }
 
-        // 8. Enter sends, Shift/Alt+Enter inserts a newline.
+        // 9. Enter sends, Shift/Alt+Enter inserts a newline.
         if key.code == KeyCode::Enter {
             if shift || alt {
                 self.composer.insert_char('\n');
@@ -255,7 +287,7 @@ impl AppState {
             return vec![Effect::SendPrompt(prompt)];
         }
 
-        // 9. Editing, history, tool-card selection and scrolling.
+        // 10. Editing, history, tool-card selection and scrolling.
         match key.code {
             KeyCode::Char(ch) if !alt => {
                 if self.composer.is_empty() {
@@ -383,6 +415,49 @@ impl AppState {
         }]
     }
 
+    fn handle_question_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        self.reset_interrupt();
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+            // Existing cancel-turn path: close the form immediately; the host's
+            // `Effect::CancelTurn` cancels the runner and resolves the broker's
+            // pending wait so the tool future (and turn) winds down as cancelled.
+            self.cancelling = true;
+            self.clear_questions();
+            return vec![Effect::CancelTurn];
+        }
+        let Some(modal) = self.pending_question.as_mut() else {
+            return Vec::new();
+        };
+        // A submitted answer/skip ignores every key except Ctrl+C above until
+        // the broker's resolved event closes the form.
+        if modal.submitting {
+            return Vec::new();
+        }
+        let question_id = modal.question_id;
+        if key.code == KeyCode::Esc {
+            if modal.editing_custom {
+                // First Esc leaves the Other… editor without discarding the
+                // typed text; a second Esc skips the form.
+                modal.editing_custom = false;
+                modal.error = None;
+                return Vec::new();
+            }
+            modal.submitting = true;
+            modal.error = None;
+            return vec![Effect::SkipQuestion { question_id }];
+        }
+        match apply_question_key(modal, &key) {
+            QuestionKeyStep::Consumed => Vec::new(),
+            QuestionKeyStep::Submit(answers) => {
+                vec![Effect::AnswerQuestion {
+                    question_id,
+                    answers,
+                }]
+            }
+        }
+    }
+
     fn handle_overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.reset_interrupt();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -424,6 +499,269 @@ impl AppState {
             }
             _ => Vec::new(),
         }
+    }
+}
+
+/// Result of applying one non-Esc / non-Ctrl+C key to the active question form.
+enum QuestionKeyStep {
+    /// The key was handled in place (or ignored).
+    Consumed,
+    /// Every question is answered; the host must submit these to the broker.
+    Submit(Vec<QuestionAnswerInput>),
+}
+
+/// Pure question-form key handling: navigation, selection, custom text
+/// editing and answer validation/submission. Esc and Ctrl+C are handled by
+/// [`AppState::handle_question_key`] because they change form/session state.
+fn apply_question_key(modal: &mut QuestionModal, key: &KeyEvent) -> QuestionKeyStep {
+    if key.modifiers.contains(KeyModifiers::ALT) || key.modifiers.contains(KeyModifiers::CONTROL) {
+        return QuestionKeyStep::Consumed;
+    }
+    let Some(question) = modal.question().cloned() else {
+        return QuestionKeyStep::Consumed;
+    };
+    let other_row = modal.other_row();
+    match key.code {
+        KeyCode::Up | KeyCode::Down => {
+            let rows = modal.row_count();
+            if rows == 0 {
+                return QuestionKeyStep::Consumed;
+            }
+            // Arrow keys leave the Other… editor (the typed text is kept) and
+            // wrap the highlight around the option rows.
+            modal.editing_custom = false;
+            let delta: isize = if key.code == KeyCode::Up { -1 } else { 1 };
+            let current = modal.highlighted.min(rows.saturating_sub(1)) as isize;
+            modal.highlighted = (current + delta).rem_euclid(rows as isize) as usize;
+            modal.error = None;
+        }
+        KeyCode::Enter => {
+            if modal.editing_custom {
+                return submit_current_question(modal);
+            }
+            let Some(draft) = modal.drafts.get(modal.index) else {
+                return QuestionKeyStep::Consumed;
+            };
+            let on_other = Some(modal.highlighted) == other_row;
+            if on_other && draft.custom_answer().is_none() {
+                // Open the Other… editor. Single-select switches away from any
+                // selected option (the desktop's either/or rule).
+                if let Some(draft) = modal.drafts.get_mut(modal.index) {
+                    if !question.multiple {
+                        draft.selected.clear();
+                    }
+                    draft.cursor = draft.custom.len();
+                }
+                modal.editing_custom = true;
+                modal.error = None;
+                return QuestionKeyStep::Consumed;
+            }
+            if !question.multiple && !draft.has_answer() {
+                // Enter on an unselected single-select option picks it and
+                // immediately submits (Space selects without submitting).
+                if let Some(draft) = modal.drafts.get_mut(modal.index) {
+                    draft.toggle_option(modal.highlighted, false);
+                }
+            }
+            return submit_current_question(modal);
+        }
+        KeyCode::Char(' ') if !modal.editing_custom => {
+            let Some(draft) = modal.drafts.get_mut(modal.index) else {
+                return QuestionKeyStep::Consumed;
+            };
+            if Some(modal.highlighted) == other_row {
+                if !question.multiple {
+                    draft.selected.clear();
+                }
+                draft.cursor = draft.custom.len();
+                modal.editing_custom = true;
+            } else {
+                draft.toggle_option(modal.highlighted, question.multiple);
+            }
+            modal.error = None;
+        }
+        KeyCode::Char(ch) => {
+            if ch.is_control() {
+                return QuestionKeyStep::Consumed;
+            }
+            if !modal.editing_custom {
+                // Typing on the Other… row opens the editor with that first
+                // character; printable keys on option rows never leak into the
+                // composer (there is no type-to-filter).
+                if Some(modal.highlighted) != other_row {
+                    return QuestionKeyStep::Consumed;
+                }
+                let Some(draft) = modal.drafts.get_mut(modal.index) else {
+                    return QuestionKeyStep::Consumed;
+                };
+                if !question.multiple {
+                    draft.selected.clear();
+                }
+                draft.cursor = draft.custom.len();
+                if draft.insert_char(ch, MAX_CUSTOM_ANSWER_CHARS) {
+                    modal.error = None;
+                } else {
+                    modal.error = Some(format!(
+                        "Custom answers are limited to {MAX_CUSTOM_ANSWER_CHARS} characters."
+                    ));
+                }
+                modal.editing_custom = true;
+            } else if let Some(draft) = modal.drafts.get_mut(modal.index) {
+                if draft.insert_char(ch, MAX_CUSTOM_ANSWER_CHARS) {
+                    modal.error = None;
+                } else {
+                    modal.error = Some(format!(
+                        "Custom answers are limited to {MAX_CUSTOM_ANSWER_CHARS} characters."
+                    ));
+                }
+            }
+        }
+        KeyCode::Backspace => {
+            if modal.editing_custom {
+                if let Some(draft) = modal.drafts.get_mut(modal.index) {
+                    draft.backspace();
+                }
+                modal.error = None;
+            }
+        }
+        KeyCode::Delete => {
+            if modal.editing_custom {
+                if let Some(draft) = modal.drafts.get_mut(modal.index) {
+                    draft.delete();
+                }
+                modal.error = None;
+            }
+        }
+        KeyCode::Left => {
+            if modal.editing_custom {
+                if let Some(draft) = modal.drafts.get_mut(modal.index) {
+                    draft.move_left();
+                }
+            }
+        }
+        KeyCode::Right => {
+            if modal.editing_custom {
+                if let Some(draft) = modal.drafts.get_mut(modal.index) {
+                    draft.move_right();
+                }
+            }
+        }
+        KeyCode::Home => {
+            if modal.editing_custom {
+                if let Some(draft) = modal.drafts.get_mut(modal.index) {
+                    draft.home();
+                }
+            }
+        }
+        KeyCode::End => {
+            if modal.editing_custom {
+                if let Some(draft) = modal.drafts.get_mut(modal.index) {
+                    draft.end();
+                }
+            }
+        }
+        _ => {}
+    }
+    QuestionKeyStep::Consumed
+}
+
+/// Validate the currently shown question and either advance to the next
+/// question or, on the last one, build the complete answer payload.
+fn submit_current_question(modal: &mut QuestionModal) -> QuestionKeyStep {
+    let Some(question) = modal.question().cloned() else {
+        return QuestionKeyStep::Consumed;
+    };
+    let Some(draft) = modal.drafts.get(modal.index) else {
+        return QuestionKeyStep::Consumed;
+    };
+    let input = normalized_question_input(&question, draft);
+    if input.selected.is_empty() && input.custom.is_none() {
+        modal.error = Some(question_validation_message(&question));
+        return QuestionKeyStep::Consumed;
+    }
+    if let Err(error) = validate_answers(
+        std::slice::from_ref(&question),
+        std::slice::from_ref(&input),
+    ) {
+        modal.error = Some(format!("That answer is not valid: {error}"));
+        return QuestionKeyStep::Consumed;
+    }
+    if modal.index + 1 < modal.questions.len() {
+        let next = modal.index + 1;
+        modal.index = next;
+        modal.highlighted = 0;
+        modal.editing_custom = modal
+            .questions
+            .get(next)
+            .is_some_and(|question| question.options.is_empty() && question.custom);
+        modal.error = None;
+        return QuestionKeyStep::Consumed;
+    }
+    let answers: Vec<QuestionAnswerInput> = modal
+        .questions
+        .iter()
+        .zip(modal.drafts.iter())
+        .map(|(question, draft)| normalized_question_input(question, draft))
+        .collect();
+    match validate_answers(&modal.questions, &answers) {
+        Ok(_) => {
+            modal.submitting = true;
+            modal.error = None;
+            QuestionKeyStep::Submit(answers)
+        }
+        Err(error) => {
+            modal.error = Some(format!("That answer is not valid: {error}"));
+            QuestionKeyStep::Consumed
+        }
+    }
+}
+
+/// Normalize one draft to the broker answer shape: in-range sorted unique
+/// indices, at most one option for single-select, custom text only when the
+/// question allows it, and single-select never both an option and custom text
+/// (an option wins; the UI clears the other side while editing).
+fn normalized_question_input(
+    question: &QuestionPrompt,
+    draft: &crate::tui::state::QuestionDraft,
+) -> QuestionAnswerInput {
+    let mut selected: Vec<usize> = draft
+        .selected
+        .iter()
+        .copied()
+        .filter(|&choice| choice < question.options.len())
+        .collect();
+    selected.sort_unstable();
+    selected.dedup();
+    if !question.multiple {
+        selected.truncate(1);
+    }
+    let custom = if question.custom {
+        draft.custom_answer()
+    } else {
+        None
+    };
+    let custom = if !question.multiple && !selected.is_empty() {
+        None
+    } else {
+        custom
+    };
+    QuestionAnswerInput { selected, custom }
+}
+
+/// Friendly inline validation message for an unanswered question.
+fn question_validation_message(question: &QuestionPrompt) -> String {
+    if question.options.is_empty() {
+        "Type an answer or press Esc to skip.".to_owned()
+    } else if question.multiple {
+        if question.custom {
+            "Select at least one option or type an Other… answer, then press Enter.".to_owned()
+        } else {
+            "Select at least one option, then press Enter.".to_owned()
+        }
+    } else if question.custom {
+        "Choose an option or type an Other… answer, then press Enter.".to_owned()
+    } else {
+        "Choose an option, then press Enter.".to_owned()
     }
 }
 

@@ -9,6 +9,9 @@
 //! * [`model_prompt`] — pure model-aware system prompt optimization mirroring
 //!   OpenCode's prompt plug-in (Muse Ember and Meta addenda composed from the
 //!   tracked `config/model_prompts/` assets);
+//! * [`questions`] — T101: the interactive-TUI `question` tool, its
+//!   validation/broker protocol and the model-facing answer/skip output
+//!   (attached only by the interactive TUI host, never by headless `run`);
 //! * [`runtime`] — the shared runtime builder wiring config, providers,
 //!   built-in/MCP tools, the permission engine, SQLite persistence, hidden-dir
 //!   snapshots, LSP and the `AgentRunner`; also pure exit-code mapping,
@@ -21,6 +24,7 @@
 
 pub mod cli;
 pub mod model_prompt;
+pub mod questions;
 pub mod runtime;
 pub mod skills;
 pub mod tui;

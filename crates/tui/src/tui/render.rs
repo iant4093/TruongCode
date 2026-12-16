@@ -33,11 +33,12 @@ use opencode_core::todo::TodoStatus;
 use crate::tui::completions::{FileMatch, MAX_COMPLETION_ITEMS};
 use crate::tui::input::KEY_BINDINGS;
 use crate::tui::markdown::{
-    self, render_diff, render_markdown, render_text_block, truncate_display, WrapMode,
+    self, char_display_width, render_diff, render_markdown, render_text_block, truncate_display,
+    WrapMode,
 };
 use crate::tui::state::{
-    format_tokens, AppState, NoticeKind, Overlay, PermissionModal, ToolCard, ToolStatus,
-    TranscriptEntry, MAX_COMPOSER_ROWS,
+    format_tokens, AppState, NoticeKind, Overlay, PermissionModal, QuestionModal, ToolCard,
+    ToolStatus, TranscriptEntry, MAX_COMPOSER_ROWS,
 };
 use crate::tui::theme::Theme;
 
@@ -746,7 +747,10 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
         frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), area);
         return;
     }
-    let focused = !state.busy && state.overlay.is_none() && state.pending_permission.is_none();
+    let focused = !state.busy
+        && state.overlay.is_none()
+        && state.pending_permission.is_none()
+        && state.pending_question.is_none();
     let border_style = if focused {
         Style::new().fg(theme.border_focus).bg(theme.ink)
     } else {
@@ -844,6 +848,27 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
 /// keymap; a busy turn shows cancel/scroll hints instead of send).
 pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
+    if let Some(modal) = &state.pending_question {
+        if modal.editing_custom {
+            add_key_hint(&mut spans, "Type", "answer", theme);
+            add_key_hint(&mut spans, "Enter", "submit", theme);
+            add_key_hint(&mut spans, "Esc", "back", theme);
+            add_key_hint(&mut spans, "Ctrl+C", "cancel", theme);
+        } else {
+            let multiple = modal.question().is_some_and(|question| question.multiple);
+            add_key_hint(&mut spans, "↑ ↓", "select", theme);
+            add_key_hint(
+                &mut spans,
+                "Space",
+                if multiple { "toggle" } else { "select" },
+                theme,
+            );
+            add_key_hint(&mut spans, "Enter", "submit", theme);
+            add_key_hint(&mut spans, "Esc", "skip", theme);
+            add_key_hint(&mut spans, "Ctrl+C", "cancel", theme);
+        }
+        return Line::from(spans);
+    }
     if state.pending_permission.is_some() {
         add_key_hint(&mut spans, "y", "allow once", theme);
         add_key_hint(&mut spans, "a", "allow always", theme);
@@ -1273,6 +1298,11 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
     if let Some(modal) = &state.pending_permission {
         render_permission_modal(frame, area, modal, theme);
     }
+    // T101: drawn last so the ask-user form owns the screen when both it and a
+    // permission prompt are somehow pending (the question keys win too).
+    if let Some(modal) = &state.pending_question {
+        render_question_modal(frame, area, modal, theme);
+    }
 }
 
 fn modal_block(title: String, color: Color, theme: &Theme) -> Block<'static> {
@@ -1641,6 +1671,10 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
     )));
     content.push(Line::from(Span::styled(
+        "Question form: ↑↓ highlight · Space select/toggle · Enter submit · Esc skip · Ctrl+C cancel turn (Esc in Other… returns to the options)",
+        Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
+    )));
+    content.push(Line::from(Span::styled(
         "Press Esc to close",
         Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
     )));
@@ -1812,4 +1846,427 @@ fn permission_choice_line(
         ),
         Span::styled(detail.to_owned(), Style::new().fg(theme.muted)),
     ])
+}
+
+// ---------------------------------------------------------------------------
+// T101 ask-user question form
+// ---------------------------------------------------------------------------
+
+/// Render the active ask-user question form as a centered Copper Tide modal.
+/// The body scrolls to keep the highlighted row visible when the terminal is
+/// short; a `▲/▼ more` cue is appended to the title while content is clipped.
+fn render_question_modal(frame: &mut Frame, area: Rect, modal: &QuestionModal, theme: &Theme) {
+    if area.width < 12 || area.height < 5 {
+        return;
+    }
+    let width = area.width.saturating_sub(4).clamp(24, 88).min(area.width);
+    let inner_width = usize::from(width.saturating_sub(2)).max(1);
+    let (content, focus) = question_modal_layout(modal, inner_width, theme);
+    let max_height = area.height.saturating_sub(2).max(4).min(area.height);
+    let desired = u16::try_from(content.len() + 2).unwrap_or(u16::MAX);
+    let height = desired.min(max_height).max(4.min(area.height));
+    let rect = centered_rect(area, width, height);
+    frame.render_widget(Clear, rect);
+
+    let visible_height = usize::from(height.saturating_sub(2)).max(1);
+    let offset = if content.len() <= visible_height {
+        0
+    } else {
+        let (focus_start, focus_end) = focus;
+        let mut offset = focus_end.saturating_sub(visible_height);
+        if focus_start < offset {
+            offset = focus_start;
+        }
+        offset.min(content.len().saturating_sub(visible_height))
+    };
+    let more_above = offset > 0;
+    let more_below = offset + visible_height < content.len();
+    let mut title = format!("question · {}", modal.progress_label());
+    match (more_above, more_below) {
+        (true, true) => title.push_str(" · ▲▼"),
+        (true, false) => title.push_str(" · ▲"),
+        (false, true) => title.push_str(" · ▼"),
+        (false, false) => {}
+    }
+
+    let block = modal_block(title, theme.accent, theme);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let visible: Vec<Line<'static>> = content
+        .into_iter()
+        .skip(offset)
+        .take(usize::from(inner.height))
+        .collect();
+    frame.render_widget(Paragraph::new(Text::from(visible)), inner);
+}
+
+/// Build the lines shown inside the ask-user modal. Exposed for state/render
+/// tests that inspect the form content without a frame.
+pub fn question_modal_lines(
+    modal: &QuestionModal,
+    inner_width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    question_modal_layout(modal, inner_width, theme).0
+}
+
+/// Layout result: the full wrapped content and the inclusive/exclusive line
+/// span of the row that must stay visible (scroll-to-focus on short screens).
+fn question_modal_layout(
+    modal: &QuestionModal,
+    inner_width: usize,
+    theme: &Theme,
+) -> (Vec<Line<'static>>, (usize, usize)) {
+    let width = inner_width.max(1);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let Some(question) = modal.question() else {
+        return (lines, (0, 0));
+    };
+    let Some(draft) = modal.draft() else {
+        return (lines, (0, 0));
+    };
+
+    // Header badge (or a quiet QUESTION label) with a multi-select cue.
+    match question.header.as_deref() {
+        Some(header) if !header.trim().is_empty() => {
+            let mut spans = vec![
+                Span::styled(" ", Style::new()),
+                Span::styled(
+                    format!(" {} ", header.trim().to_uppercase()),
+                    Style::new()
+                        .bg(theme.accent)
+                        .fg(theme.ink)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if question.multiple {
+                spans.push(Span::styled(
+                    "  multi-select · Space toggles",
+                    Style::new().fg(theme.muted),
+                ));
+            }
+            lines.push(Line::from(spans));
+        }
+        _ => {
+            let mut spans = vec![Span::styled(
+                " QUESTION",
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+            )];
+            if question.multiple {
+                spans.push(Span::styled(
+                    " · multi-select",
+                    Style::new().fg(theme.muted),
+                ));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+
+    // The question prompt wrapped under a copper rail; newlines are kept.
+    lines.extend(render_text_block(
+        &question.question,
+        width,
+        Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
+        &[Span::styled("▎ ", Style::new().fg(theme.accent))],
+    ));
+
+    // Inline validation error. It is inserted immediately above the currently
+    // highlighted row (below) so scroll-to-focus keeps both the error and the
+    // focused control visible even on a short terminal with many options.
+    let error_lines: Vec<Line<'static>> = match &modal.error {
+        Some(error) => {
+            let mut out = render_text_block(
+                error,
+                width,
+                Style::new().fg(theme.error).add_modifier(Modifier::BOLD),
+                &[
+                    Span::styled("  ", Style::new()),
+                    Span::styled(
+                        "! ",
+                        Style::new().fg(theme.error).add_modifier(Modifier::BOLD),
+                    ),
+                ],
+            );
+            out.push(Line::default());
+            out
+        }
+        None => Vec::new(),
+    };
+    let mut error_inserted = error_lines.is_empty();
+    lines.push(Line::default());
+
+    let option_count = question.options.len();
+    let custom_row = question.custom.then_some(option_count);
+    let total_rows = option_count + usize::from(question.custom);
+    let mut row_starts = vec![0usize; total_rows];
+    let mut row_ends = vec![0usize; total_rows];
+
+    for (index, option) in question.options.iter().enumerate() {
+        let start = lines.len();
+        let highlighted = modal.highlighted == index;
+        if highlighted && !error_inserted {
+            lines.extend(error_lines.iter().cloned());
+            error_inserted = true;
+        }
+        let selected = draft.selected.contains(&index);
+        let marker = match (question.multiple, selected) {
+            (true, true) => "☑",
+            (true, false) => "☐",
+            (false, true) => "◉",
+            (false, false) => "○",
+        };
+        let marker_color = if selected || highlighted {
+            theme.accent
+        } else {
+            theme.muted
+        };
+        let label_style = if highlighted || selected {
+            Style::new().fg(theme.text).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(theme.text)
+        };
+        let prefix = [
+            Span::styled("  ", Style::new()),
+            Span::styled(
+                marker,
+                Style::new().fg(marker_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ", Style::new()),
+        ];
+        let mut label_lines = render_text_block(&option.label, width, label_style, &prefix);
+        for line in &mut label_lines {
+            style_question_row(line, highlighted, width, theme);
+        }
+        lines.extend(label_lines);
+        if let Some(description) = option.description.as_deref() {
+            if !description.trim().is_empty() {
+                let desc_style =
+                    Style::new().fg(if highlighted { theme.text } else { theme.muted });
+                let mut desc_lines = render_text_block(
+                    description,
+                    width,
+                    desc_style,
+                    &[Span::styled("      ", Style::new())],
+                );
+                for line in &mut desc_lines {
+                    style_question_row(line, highlighted, width, theme);
+                }
+                lines.extend(desc_lines);
+            }
+        }
+        row_starts[index] = start;
+        row_ends[index] = lines.len();
+    }
+
+    if let Some(other_index) = custom_row {
+        let start = lines.len();
+        let highlighted = modal.highlighted == other_index;
+        if highlighted && !error_inserted {
+            lines.extend(error_lines.iter().cloned());
+            error_inserted = true;
+        }
+        if modal.editing_custom {
+            // Row title + a single-line text field with a visible caret. Long
+            // input scrolls horizontally around the caret (unicode/wide safe).
+            let mut title = Line::from(vec![
+                Span::styled("  ", Style::new()),
+                Span::styled(
+                    "✎ ",
+                    Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "Other…",
+                    Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "  typing",
+                    Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
+                ),
+            ]);
+            style_question_row(&mut title, true, width, theme);
+            lines.push(title);
+
+            let field_width = width.saturating_sub(4);
+            let field_bg = Style::new().bg(theme.surface_alt);
+            let text_style = field_bg.fg(theme.text);
+            let caret_style = field_bg.fg(theme.accent).add_modifier(Modifier::BOLD);
+            let placeholder_style = field_bg.fg(theme.muted).add_modifier(Modifier::ITALIC);
+            let mut spans: Vec<Span<'static>> = vec![Span::styled("    ", Style::new())];
+            if field_width == 0 {
+                spans.push(Span::styled("▏", caret_style));
+            } else {
+                let cursor = draft.cursor.min(draft.custom.len());
+                let (start_char, end_char, leading, trailing) =
+                    custom_window(&draft.custom, cursor, field_width);
+                if leading {
+                    spans.push(Span::styled("…", field_bg.fg(theme.muted)));
+                }
+                if cursor > start_char {
+                    spans.push(Span::styled(
+                        draft.custom[start_char..cursor].iter().collect::<String>(),
+                        text_style,
+                    ));
+                }
+                spans.push(Span::styled("▏", caret_style));
+                if draft.custom.is_empty() {
+                    spans.push(Span::styled("Type your answer…", placeholder_style));
+                } else if end_char > cursor {
+                    spans.push(Span::styled(
+                        draft.custom[cursor..end_char].iter().collect::<String>(),
+                        text_style,
+                    ));
+                }
+                if trailing {
+                    spans.push(Span::styled("…", field_bg.fg(theme.muted)));
+                }
+                let mut field = Line::from(spans);
+                let padding = width.saturating_sub(field.width());
+                if padding > 0 {
+                    field
+                        .spans
+                        .push(Span::styled(" ".repeat(padding), field_bg));
+                }
+                lines.push(field);
+            }
+        } else {
+            let custom_text = draft.custom_answer();
+            let selected = custom_text.is_some();
+            let marker = match (question.multiple, selected) {
+                (true, true) => "☑",
+                (true, false) => "☐",
+                (false, true) => "◉",
+                (false, false) => "○",
+            };
+            let marker_color = if selected || highlighted {
+                theme.accent
+            } else {
+                theme.muted
+            };
+            let label_style = if highlighted {
+                Style::new().fg(theme.text).add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(theme.muted)
+            };
+            let row_line = Line::from(vec![
+                Span::styled("  ", Style::new()),
+                Span::styled(
+                    marker,
+                    Style::new().fg(marker_color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" ", Style::new()),
+                Span::styled("Other…", label_style),
+                Span::styled(
+                    "  type your own answer",
+                    Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
+                ),
+            ]);
+            let mut row_lines = markdown::wrap_line(
+                row_line,
+                width,
+                WrapMode::Word,
+                &[Span::styled("      ", Style::new())],
+            );
+            for line in &mut row_lines {
+                style_question_row(line, highlighted, width, theme);
+            }
+            lines.extend(row_lines);
+            if let Some(text) = custom_text {
+                let quoted = format!("“{text}”");
+                let mut preview = render_text_block(
+                    &quoted,
+                    width,
+                    Style::new().fg(theme.accent_soft),
+                    &[Span::styled("      ", Style::new())],
+                );
+                for line in &mut preview {
+                    style_question_row(line, highlighted, width, theme);
+                }
+                lines.extend(preview);
+            }
+        }
+        row_starts[other_index] = start;
+        row_ends[other_index] = lines.len();
+    }
+
+    if !error_inserted {
+        lines.extend(error_lines);
+    }
+
+    if modal.submitting {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "  submitting answer…",
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    let focus_row = if modal.editing_custom {
+        custom_row.unwrap_or(modal.highlighted)
+    } else {
+        modal.highlighted
+    };
+    let focus = row_starts
+        .get(focus_row)
+        .zip(row_ends.get(focus_row))
+        .filter(|(start, end)| end > start)
+        .map(|(start, end)| (*start, *end))
+        .unwrap_or((0, lines.len()));
+    (lines, focus)
+}
+
+/// Pad and tint a highlighted question row to the full inner width.
+fn style_question_row(line: &mut Line<'static>, highlighted: bool, width: usize, theme: &Theme) {
+    if !highlighted {
+        return;
+    }
+    let row_style = Style::new().bg(theme.selection_bg);
+    line.style = line.style.patch(row_style);
+    let padding = width.saturating_sub(line.width());
+    if padding > 0 {
+        line.spans
+            .push(Span::styled(" ".repeat(padding), row_style));
+    }
+}
+
+/// Visible character window `(start, end, leading_ellipsis, trailing_ellipsis)`
+/// for the single-line Other… input, keeping the caret visible within
+/// `available` display cells. Wide (CJK/emoji) characters are measured by
+/// terminal display width so the field never overflows.
+fn custom_window(chars: &[char], cursor: usize, available: usize) -> (usize, usize, bool, bool) {
+    let cursor = cursor.min(chars.len());
+    let available = available.max(3);
+    // Reserve the caret plus a possible leading ellipsis, then take as many
+    // characters to the left of the caret as fit.
+    let left_budget = available.saturating_sub(2);
+    let mut start = cursor;
+    let mut left_width = 0usize;
+    while start > 0 {
+        let width = char_display_width(chars[start - 1]);
+        if left_width + width > left_budget {
+            break;
+        }
+        left_width += width;
+        start -= 1;
+    }
+    let leading = start > 0;
+    let remaining = available
+        .saturating_sub(1) // caret
+        .saturating_sub(left_width)
+        .saturating_sub(usize::from(leading));
+    let mut end = cursor;
+    let mut right_width = 0usize;
+    while end < chars.len() {
+        let width = char_display_width(chars[end]);
+        let reserve = usize::from(end + 1 < chars.len());
+        if right_width + width + reserve > remaining {
+            break;
+        }
+        right_width += width;
+        end += 1;
+    }
+    let trailing = end < chars.len();
+    (start, end, leading, trailing)
 }
