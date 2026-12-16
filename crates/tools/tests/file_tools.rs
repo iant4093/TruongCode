@@ -839,13 +839,27 @@ fn read_definition_documents_images_and_keeps_the_schema_contract() {
     assert!(
         definition
             .description
-            .starts_with("Read a file: text and images."),
+            .starts_with("Read a file: text, images and PDFs."),
         "description: {}",
         definition.description
     );
     assert!(definition.description.contains("PNG, JPEG, WebP and GIF"));
     assert!(definition.description.contains("4 MiB"));
-    assert!(definition.description.contains("PDFs"));
+    assert!(definition.description.contains("%PDF- header"));
+    assert!(definition.description.contains("--- Page N ---"));
+    assert!(definition.description.contains("no OCR"));
+    assert!(definition.description.contains("32 MiB"));
+    assert!(definition.description.contains("200 pages"));
+    assert!(definition
+        .description
+        .contains("200000 extracted characters"));
+    assert!(definition.description.contains("15 seconds"));
+    assert!(definition
+        .description
+        .contains("offset and limit are ignored for PDFs"));
+    assert!(definition.parameters["properties"]["path"]["description"]
+        .as_str()
+        .is_some_and(|description| description.contains("PDF")));
     assert_eq!(definition.parameters["required"], json!(["path"]));
     assert_eq!(definition.parameters["additionalProperties"], json!(false));
     assert!(definition.parameters["properties"]["path"].is_object());
@@ -1069,33 +1083,29 @@ async fn read_rejects_corrupt_and_unsupported_binaries_cleanly() {
     );
     assert!(message.contains("not valid UTF-8 text"), "{message}");
     assert!(
-        message.contains("PNG, JPEG, WebP or GIF images only"),
+        message.contains("PNG, JPEG, WebP or GIF images, and PDFs only"),
         "{message}"
     );
 
-    // Unsupported binary formats (a PDF and a BMP) keep the binary rejection,
-    // which now names the supported media honestly.
-    for relative in ["doc.pdf", "bitmap.bmp"] {
-        let body: &[u8] = if relative.ends_with(".pdf") {
-            b"%PDF-1.7\n1 0 obj\0\0endobj\n"
-        } else {
-            b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00"
-        };
-        h.write_fixture(relative, body);
-        let message = expect_invalid_input(
-            read.execute(json!({"path": relative}), &h.ctx)
-                .await
-                .expect_err("unsupported binary rejected"),
-        );
-        assert!(
-            message.contains("binary file (contains NUL bytes)"),
-            "{message}"
-        );
-        assert!(
-            message.contains("PNG, JPEG, WebP or GIF images only"),
-            "{message}"
-        );
-    }
+    // Unsupported binary formats (BMP/TIFF/archives) keep the binary
+    // rejection, which now names the supported media honestly. PDFs are no
+    // longer in this bucket (T108); a `.pdf` without the magic header gets its
+    // own clear error (see the PDF tests below).
+    let bmp = b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00";
+    h.write_fixture("bitmap.bmp", bmp);
+    let message = expect_invalid_input(
+        read.execute(json!({"path": "bitmap.bmp"}), &h.ctx)
+            .await
+            .expect_err("unsupported binary rejected"),
+    );
+    assert!(
+        message.contains("binary file (contains NUL bytes)"),
+        "{message}"
+    );
+    assert!(
+        message.contains("PNG, JPEG, WebP or GIF images, and PDFs only"),
+        "{message}"
+    );
 
     // SVG is UTF-8 markup and not in the allowlist, so it stays a text read.
     h.write_fixture(
@@ -1280,6 +1290,999 @@ async fn read_directory_still_returns_the_existing_io_error() {
         )]
     );
     assert!(h.tracker.get(&h.root().join("folder")).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 2c. read PDFs (T108)
+// ---------------------------------------------------------------------------
+
+/// Encode test text as WinAnsi bytes (Latin-1 code points map to the same byte
+/// in WinAnsi, so `é`, `ï`, `û`, `ç` come out as the expected single bytes).
+fn pdf_winansi(text: &str) -> Vec<u8> {
+    text.chars()
+        .map(|character| {
+            let code = u32::from(character);
+            assert!(
+                code <= 0xFF,
+                "test fixture text must fit WinAnsi: {character:?}"
+            );
+            code as u8
+        })
+        .collect()
+}
+
+/// Escape WinAnsi bytes for a PDF literal string `(...)`.
+fn pdf_literal_string(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for &byte in bytes {
+        match byte {
+            b'(' | b')' | b'\\' => {
+                out.push(b'\\');
+                out.push(byte);
+            }
+            0x20..=0x7E | 0x80..=0xFF => out.push(byte),
+            other => out.extend_from_slice(format!("\\{other:03o}").as_bytes()),
+        }
+    }
+    out
+}
+
+/// Build a simple Helvetica text content stream (`BT ... ET`).
+fn pdf_text_stream(lines: &[&str]) -> Vec<u8> {
+    let mut content: Vec<u8> = b"BT /F1 12 Tf\n".to_vec();
+    for (index, line) in lines.iter().enumerate() {
+        let y = 720 - (index as i32) * 16;
+        content.extend_from_slice(format!("1 0 0 1 72 {y} Tm (").as_bytes());
+        content.extend_from_slice(&pdf_literal_string(&pdf_winansi(line)));
+        content.extend_from_slice(b") Tj\n");
+    }
+    content.extend_from_slice(b"ET");
+    content
+}
+
+fn pdf_adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+
+/// Wrap `data` in a valid zlib stream made of DEFLATE *stored* blocks. No
+/// compression crate is needed: `/Filter /FlateDecode` still exercises the
+/// real PDF stream decoding path with a standards-compliant zlib stream.
+fn pdf_zlib_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let mut chunks = data.chunks(65_535).peekable();
+    if data.is_empty() {
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+    } else {
+        while let Some(chunk) = chunks.next() {
+            let last = chunks.peek().is_none();
+            out.push(if last { 0x01 } else { 0x00 });
+            let length = chunk.len() as u16;
+            out.extend_from_slice(&length.to_le_bytes());
+            out.extend_from_slice(&(!length).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+    }
+    out.extend_from_slice(&pdf_adler32(data).to_be_bytes());
+    out
+}
+
+fn pdf_unicode_cmap() -> Vec<u8> {
+    b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+3 beginbfchar
+<01> <03B1>
+<02> <4E16>
+<03> <2192>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+"
+    .to_vec()
+}
+
+#[derive(Clone)]
+struct PdfPageSpec {
+    content: Vec<u8>,
+    media_box: bool,
+}
+
+/// In-test PDF generator (no binary fixtures in the repository). Builds real
+/// single/multi-page PDFs with xref offsets, standard Helvetica fonts, an
+/// optional ToUnicode CMap, optional FlateDecode content streams and an
+/// optional padding stream object for size-cap boundary tests.
+#[derive(Clone)]
+struct PdfFixture {
+    pages: Vec<PdfPageSpec>,
+    compress: bool,
+    unicode_cmap: bool,
+    padding: usize,
+}
+
+impl PdfFixture {
+    fn new() -> Self {
+        Self {
+            pages: Vec::new(),
+            compress: false,
+            unicode_cmap: false,
+            padding: 0,
+        }
+    }
+
+    fn compressed(mut self) -> Self {
+        self.compress = true;
+        self
+    }
+
+    fn unicode_cmap(mut self) -> Self {
+        self.unicode_cmap = true;
+        self
+    }
+
+    fn padding(mut self, padding: usize) -> Self {
+        self.padding = padding;
+        self
+    }
+
+    fn text_page(mut self, lines: &[&str]) -> Self {
+        self.pages.push(PdfPageSpec {
+            content: pdf_text_stream(lines),
+            media_box: true,
+        });
+        self
+    }
+
+    fn owned_text_page(mut self, lines: Vec<String>) -> Self {
+        let borrowed: Vec<&str> = lines.iter().map(String::as_str).collect();
+        self.pages.push(PdfPageSpec {
+            content: pdf_text_stream(&borrowed),
+            media_box: true,
+        });
+        self
+    }
+
+    fn raw_page(mut self, content: &[u8]) -> Self {
+        self.pages.push(PdfPageSpec {
+            content: content.to_vec(),
+            media_box: true,
+        });
+        self
+    }
+
+    fn no_media_box_page(mut self, lines: &[&str]) -> Self {
+        self.pages.push(PdfPageSpec {
+            content: pdf_text_stream(lines),
+            media_box: false,
+        });
+        self
+    }
+
+    fn build(&self) -> Vec<u8> {
+        let page_count = self.pages.len();
+        let mut next_id = 4usize;
+        let mut page_ids = Vec::new();
+        let mut content_ids = Vec::new();
+        for _ in 0..page_count {
+            page_ids.push(next_id);
+            content_ids.push(next_id + 1);
+            next_id += 2;
+        }
+        let unicode_id = if self.unicode_cmap {
+            let id = next_id;
+            next_id += 1;
+            Some(id)
+        } else {
+            None
+        };
+        let pad_id = if self.padding > 0 {
+            let id = next_id;
+            next_id += 1;
+            Some(id)
+        } else {
+            None
+        };
+        let mut objects: Vec<Vec<u8>> = vec![Vec::new(); next_id];
+        objects[1] = b"<< /Type /Catalog /Pages 2 0 R >>".to_vec();
+        let kids = page_ids
+            .iter()
+            .map(|id| format!("{id} 0 R"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        objects[2] = format!("<< /Type /Pages /Kids [{kids}] /Count {page_count} >>").into_bytes();
+        let to_unicode = unicode_id
+            .map(|id| format!(" /ToUnicode {id} 0 R"))
+            .unwrap_or_default();
+        objects[3] = format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding{to_unicode} >>"
+        )
+        .into_bytes();
+        for (index, page) in self.pages.iter().enumerate() {
+            let page_id = page_ids[index];
+            let content_id = content_ids[index];
+            let media_box = if page.media_box {
+                " /MediaBox [0 0 612 792]"
+            } else {
+                ""
+            };
+            objects[page_id] = format!(
+                "<< /Type /Page /Parent 2 0 R{media_box} /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>"
+            )
+            .into_bytes();
+            let data = if self.compress {
+                pdf_zlib_stored(&page.content)
+            } else {
+                page.content.clone()
+            };
+            let filter = if self.compress {
+                " /Filter /FlateDecode"
+            } else {
+                ""
+            };
+            let mut stream = format!("<< /Length {}{filter} >>\nstream\n", data.len()).into_bytes();
+            stream.extend_from_slice(&data);
+            stream.extend_from_slice(b"\nendstream");
+            objects[content_id] = stream;
+        }
+        if let Some(id) = unicode_id {
+            let cmap = pdf_unicode_cmap();
+            let mut stream = format!("<< /Length {} >>\nstream\n", cmap.len()).into_bytes();
+            stream.extend_from_slice(&cmap);
+            stream.extend_from_slice(b"\nendstream");
+            objects[id] = stream;
+        }
+        if let Some(id) = pad_id {
+            let mut stream = format!("<< /Length {} >>\nstream\n", self.padding).into_bytes();
+            stream.extend(std::iter::repeat_n(b'P', self.padding));
+            stream.extend_from_slice(b"\nendstream");
+            objects[id] = stream;
+        }
+        let mut out: Vec<u8> = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets = vec![0usize; next_id];
+        for id in 1..next_id {
+            offsets[id] = out.len();
+            out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            out.extend_from_slice(&objects[id]);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {next_id}\n").as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for offset in offsets.iter().skip(1) {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size {next_id} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n")
+                .as_bytes(),
+        );
+        out
+    }
+}
+
+/// Grow a fixture with its unused padding stream until the file is exactly
+/// `target` bytes long (the xref stays valid).
+fn pdf_at_exact_size(fixture: &PdfFixture, target: usize) -> Vec<u8> {
+    let base = fixture.clone().padding(0).build().len();
+    assert!(
+        target > base + 128,
+        "target must leave room for the padding stream"
+    );
+    let mut padding = target - base;
+    for _ in 0..8 {
+        let bytes = fixture.clone().padding(padding).build();
+        if bytes.len() == target {
+            return bytes;
+        }
+        if bytes.len() < target {
+            padding += target - bytes.len();
+        } else {
+            padding -= bytes.len() - target;
+        }
+    }
+    panic!("could not size the test PDF to exactly {target} bytes");
+}
+
+/// Real RC4-128 encrypted PDFs (pypdf-generated) of a one-page document whose
+/// text is `T108_ENCRYPTED_MARKER_DO_NOT_LEAK`: one with user password
+/// `secret` + owner password `owner-secret`, one with only an owner password
+/// (opens with an empty user password). Embedded so the tests exercise real
+/// encryption dictionaries rather than a hand-rolled stub.
+const PDF_ENCRYPTED_USER_B64: &str = "JVBERi0xLjQKJeLjz9MKMSAwIG9iago8PAovUHJvZHVjZXIgPDc5NGMyMGE1ZjU+Cj4+CmVuZG9iagoyIDAgb2JqCjw8Ci9UeXBlIC9QYWdlcwovQ291bnQgMQovS2lkcyBbIDQgMCBSIF0KPj4KZW5kb2JqCjMgMCBvYmoKPDwKL1R5cGUgL0NhdGFsb2cKL1BhZ2VzIDIgMCBSCj4+CmVuZG9iago0IDAgb2JqCjw8Ci9UeXBlIC9QYWdlCi9NZWRpYUJveCBbIDAgMCA2MTIgNzkyIF0KL1Jlc291cmNlcyA8PAovRm9udCA8PAovRjEgNSAwIFIKPj4KPj4KL0NvbnRlbnRzIDYgMCBSCi9QYXJlbnQgMiAwIFIKPj4KZW5kb2JqCjUgMCBvYmoKPDwKL1R5cGUgL0ZvbnQKL1N1YnR5cGUgL1R5cGUxCi9CYXNlRm9udCAvSGVsdmV0aWNhCi9FbmNvZGluZyAvV2luQW5zaUVuY29kaW5nCj4+CmVuZG9iago2IDAgb2JqCjw8Ci9GaWx0ZXIgL0ZsYXRlRGVjb2RlCi9MZW5ndGggNzcKPj4Kc3RyZWFtCj4RcXVZRDhUcLoDbGzxocKCeRsggIJHDyhHrmlwBQ7Fm3i1nwwMkyic5KzLIF5sRT3awjzB3QfHeWcCQD0hT6dZEd14zQ7cg5qLb6nhCmVuZHN0cmVhbQplbmRvYmoKNyAwIG9iago8PAovViAyCi9SIDMKL0xlbmd0aCAxMjgKL1AgNDI5NDk2NzI5MgovRmlsdGVyIC9TdGFuZGFyZAovTyA8Y2FlMTJhMTM3MDY0MzdiMmExMzNhMjAyMWMyYzdmMWYxYjA2OTJkODcwNjZlZmRiZWY3YjFiMDBlNmM2MDc1OD4KL1UgPDI4ZjMwM2ZiNDI5YmM3ZTA5Y2Q1YzE1MGRlZjRjOTNmMjhiZjRlNWU0ZTc1OGE0MTY0MDA0ZTU2ZmZmYTAxMDg+Cj4+CmVuZG9iagp4cmVmCjAgOAowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwMTUgMDAwMDAgbiAKMDAwMDAwMDA1OSAwMDAwMCBuIAowMDAwMDAwMTE4IDAwMDAwIG4gCjAwMDAwMDAxNjcgMDAwMDAgbiAKMDAwMDAwMDI5NSAwMDAwMCBuIAowMDAwMDAwMzkyIDAwMDAwIG4gCjAwMDAwMDA1NDAgMDAwMDAgbiAKdHJhaWxlcgo8PAovU2l6ZSA4Ci9Sb290IDMgMCBSCi9JbmZvIDEgMCBSCi9JRCBbIDxhZmZmZTcyNWM3OGQ3ODBmMmQ3NjkwMmY4NjBmYjhjNj4gPGFmZmZlNzI1Yzc4ZDc4MGYyZDc2OTAyZjg2MGZiOGM2PiBdCi9FbmNyeXB0IDcgMCBSCj4+CnN0YXJ0eHJlZgo3NTUKJSVFT0YK";
+const PDF_ENCRYPTED_OWNER_B64: &str = "JVBERi0xLjQKJeLjz9MKMSAwIG9iago8PAovUHJvZHVjZXIgPDk3MjA0Njg0ZmQ+Cj4+CmVuZG9iagoyIDAgb2JqCjw8Ci9UeXBlIC9QYWdlcwovQ291bnQgMQovS2lkcyBbIDQgMCBSIF0KPj4KZW5kb2JqCjMgMCBvYmoKPDwKL1R5cGUgL0NhdGFsb2cKL1BhZ2VzIDIgMCBSCj4+CmVuZG9iago0IDAgb2JqCjw8Ci9UeXBlIC9QYWdlCi9NZWRpYUJveCBbIDAgMCA2MTIgNzkyIF0KL1Jlc291cmNlcyA8PAovRm9udCA8PAovRjEgNSAwIFIKPj4KPj4KL0NvbnRlbnRzIDYgMCBSCi9QYXJlbnQgMiAwIFIKPj4KZW5kb2JqCjUgMCBvYmoKPDwKL1R5cGUgL0ZvbnQKL1N1YnR5cGUgL1R5cGUxCi9CYXNlRm9udCAvSGVsdmV0aWNhCi9FbmNvZGluZyAvV2luQW5zaUVuY29kaW5nCj4+CmVuZG9iago2IDAgb2JqCjw8Ci9GaWx0ZXIgL0ZsYXRlRGVjb2RlCi9MZW5ndGggNzcKPj4Kc3RyZWFtCswJU42/Nq392Jtzi+MLg9lWMMDmRiknz6BwsORoeDkIa7A5/nv3n+BOD7nNN+IYq58lGlEUyDkKiqbZymbhOrmoPGZZsSrqKgE0hG26CmVuZHN0cmVhbQplbmRvYmoKNyAwIG9iago8PAovViAyCi9SIDMKL0xlbmd0aCAxMjgKL1AgNDI5NDk2NzI5MgovRmlsdGVyIC9TdGFuZGFyZAovTyA8OTEzYjA3M2Y1YjY1OTU0YzhiNmRhMjIxNjk5NzFhMTc3YjdlNmQ5NGExMDZmZjc1YzBjMTYyOTZiYzE1NDEyZT4KL1UgPDJiYjFkOTdmOTkyMGU3ZDNkZWFmYWUzOWNiZDU2NGJjMjhiZjRlNWU0ZTc1OGE0MTY0MDA0ZTU2ZmZmYTAxMDg+Cj4+CmVuZG9iagp4cmVmCjAgOAowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwMTUgMDAwMDAgbiAKMDAwMDAwMDA1OSAwMDAwMCBuIAowMDAwMDAwMTE4IDAwMDAwIG4gCjAwMDAwMDAxNjcgMDAwMDAgbiAKMDAwMDAwMDI5NSAwMDAwMCBuIAowMDAwMDAwMzkyIDAwMDAwIG4gCjAwMDAwMDA1NDAgMDAwMDAgbiAKdHJhaWxlcgo8PAovU2l6ZSA4Ci9Sb290IDMgMCBSCi9JbmZvIDEgMCBSCi9JRCBbIDxiNWE0MjNiNmY4ZWIzNGM4MGEzYWU2MzdkMGFmOWE4Nz4gPGI1YTQyM2I2ZjhlYjM0YzgwYTNhZTYzN2QwYWY5YTg3PiBdCi9FbmNyeXB0IDcgMCBSCj4+CnN0YXJ0eHJlZgo3NTUKJSVFT0YK";
+
+#[tokio::test]
+async fn read_pdf_extracts_text_from_compressed_multi_page_files() {
+    let mut h = Harness::new(AgentMode::Build);
+    let lsp = h.enable_lsp();
+    let bytes = PdfFixture::new()
+        .compressed()
+        .text_page(&[
+            "T108_PDF_MARKER_7Q",
+            "Hello from page one",
+            "café naïve résumé",
+        ])
+        .text_page(&["Second page marker: PAGE2_OK_42", "Another line"])
+        .build();
+    let path = h.write_fixture("docs/report.pdf", &bytes);
+    let target = normalize_path(&path);
+    let output = read_file(&h, "docs/report.pdf").await;
+
+    assert!(
+        output.images.is_empty(),
+        "PDFs are text results, not images"
+    );
+    assert!(!output.truncated);
+    assert!(output.diff.is_none());
+    assert_eq!(
+        output.content,
+        "--- Page 1 ---\nT108_PDF_MARKER_7Q\nHello from page one\ncafé naïve résumé\n\n--- Page 2 ---\nSecond page marker: PAGE2_OK_42\nAnother line\n"
+    );
+    let page_one = output
+        .content
+        .find("T108_PDF_MARKER_7Q")
+        .expect("page 1 marker present");
+    let page_two = output
+        .content
+        .find("PAGE2_OK_42")
+        .expect("page 2 marker present");
+    assert!(page_one < page_two, "pages stay in document order");
+
+    assert_eq!(output.metadata["path"], json!(target));
+    assert_eq!(output.metadata["pdf"], json!(true));
+    assert_eq!(output.metadata["pages"], json!(2));
+    assert_eq!(output.metadata["pages_extracted"], json!(2));
+    assert_eq!(output.metadata["pages_with_text"], json!(2));
+    assert_eq!(output.metadata["pages_failed"], json!([]));
+    let expected_chars = "T108_PDF_MARKER_7Q\nHello from page one\ncafé naïve résumé"
+        .chars()
+        .count()
+        + "Second page marker: PAGE2_OK_42\nAnother line"
+            .chars()
+            .count();
+    assert_eq!(
+        output.metadata["extracted_chars"],
+        json!(expected_chars),
+        "extracted_chars counts page text only (no separators)"
+    );
+    assert_eq!(output.metadata["truncated"], json!(false));
+    assert_eq!(output.metadata["offset_ignored"], json!(false));
+    assert_eq!(output.metadata["pages_limit"], json!(200));
+    assert_eq!(output.metadata["chars_limit"], json!(200000));
+    assert!(!output.content.contains("truncated"));
+    assert!(!output.content.contains("ignored"));
+
+    // Permission is asked on the normalised logical target; PDF reads never
+    // touch the edit tracker, LSP diagnostics or snapshots.
+    assert_eq!(
+        h.permissions.requests(),
+        vec![(PermissionAction::Read, target)]
+    );
+    assert!(h.tracker.get(&path).is_none());
+    assert!(lsp.calls().is_empty(), "PDFs are not LSP files");
+    assert!(h.drain_events().is_empty());
+    assert!(h.snapshots.calls().is_empty());
+}
+
+#[tokio::test]
+async fn read_pdf_supports_tounicode_and_sniffs_magic_independently_of_extension() {
+    let h = Harness::new(AgentMode::Build);
+    let read = ReadTool::new();
+
+    // Simple font + ToUnicode CMap: Greek, CJK and arrow characters that are
+    // not in WinAnsi come through as real Unicode text.
+    let unicode = PdfFixture::new()
+        .unicode_cmap()
+        .raw_page(b"BT /F1 12 Tf 1 0 0 1 72 720 Tm (\\001\\002 \\003 OK) Tj ET")
+        .build();
+    h.write_fixture("unicode.pdf", &unicode);
+    let output = read_file(&h, "unicode.pdf").await;
+    assert_eq!(output.content, "--- Page 1 ---\nα世 → OK\n");
+    assert_eq!(
+        output.metadata["extracted_chars"],
+        json!("α世 → OK".chars().count())
+    );
+    assert!(output.images.is_empty());
+
+    // Uncompressed content streams work as well.
+    let plain = PdfFixture::new()
+        .text_page(&["PLAIN_STREAM_PAGE_ONE"])
+        .build();
+    h.write_fixture("plain.pdf", &plain);
+    let output = read_file(&h, "plain.pdf").await;
+    assert_eq!(output.content, "--- Page 1 ---\nPLAIN_STREAM_PAGE_ONE\n");
+
+    // Magic decides, not the extension: PDF bytes in .dat and .txt files are
+    // still extracted as PDFs (mirrors T100 image sniffing, no mismatch error).
+    let renamed = PdfFixture::new()
+        .compressed()
+        .text_page(&["SNIFFED_PDF_MARKER"])
+        .build();
+    for relative in ["payload.dat", "notes.txt"] {
+        h.write_fixture(relative, &renamed);
+        let output = read_file(&h, relative).await;
+        assert!(
+            output.content.contains("SNIFFED_PDF_MARKER"),
+            "{relative}: {}",
+            output.content
+        );
+        assert_eq!(output.metadata["pdf"], json!(true));
+        assert_eq!(
+            output.metadata["path"],
+            json!(normalize_path(&h.root().join(relative)))
+        );
+    }
+
+    // A .pdf extension without the magic header is a clear error (text, NUL
+    // binary and empty bodies included), not a UTF-8/binary rejection.
+    for (relative, body) in [
+        ("text.pdf", b"just some text named pdf\n".as_slice()),
+        ("binary.pdf", b"BM\x36\x00\x00\x00\x00".as_slice()),
+        ("empty.pdf", b"".as_slice()),
+    ] {
+        h.write_fixture(relative, body);
+        let message = expect_invalid_input(
+            read.execute(json!({"path": relative}), &h.ctx)
+                .await
+                .expect_err("non-PDF .pdf rejected"),
+        );
+        let target = normalize_path(&h.root().join(relative));
+        assert!(
+            message.contains("has a .pdf extension but is not a PDF"),
+            "{relative}: {message}"
+        );
+        assert!(message.contains(&target), "{relative}: {message}");
+        assert!(h.tracker.get(&h.root().join(relative)).is_none());
+    }
+
+    // The header is only sniffed within the first 1024 bytes: a text file that
+    // merely mentions %PDF- later keeps the unchanged line-numbered text path.
+    let mut text = "x".repeat(1200);
+    text.push_str("%PDF-1.7 is mentioned here\n");
+    h.write_fixture("mentions.txt", &text);
+    let output = read_file(&h, "mentions.txt").await;
+    assert!(output.content.starts_with("1: xxx"), "text path unchanged");
+    assert_eq!(output.metadata["total_lines"], json!(1));
+    assert!(output.metadata.get("pdf").is_none());
+}
+
+#[tokio::test]
+async fn read_pdf_ignores_offset_and_limit_with_a_note() {
+    let h = Harness::new(AgentMode::Build);
+    let bytes = PdfFixture::new()
+        .compressed()
+        .text_page(&["PAGE_ONE_TEXT"])
+        .text_page(&["PAGE_TWO_TEXT"])
+        .build();
+    h.write_fixture("paged.pdf", &bytes);
+    let read = ReadTool::new();
+
+    let plain = read
+        .execute(json!({"path": "paged.pdf"}), &h.ctx)
+        .await
+        .expect("plain pdf read");
+    let paged = read
+        .execute(
+            json!({"path": "paged.pdf", "offset": 2, "limit": 1}),
+            &h.ctx,
+        )
+        .await
+        .expect("pdf read with offset/limit");
+
+    assert!(paged.images.is_empty());
+    assert!(
+        paged.content.starts_with(&plain.content),
+        "all pages are still returned: {}",
+        paged.content
+    );
+    assert!(paged.content.contains("PAGE_ONE_TEXT"));
+    assert!(paged.content.contains("PAGE_TWO_TEXT"));
+    assert_eq!(plain.metadata["offset_ignored"], json!(false));
+    assert_eq!(paged.metadata["offset_ignored"], json!(true));
+    assert!(!plain.content.contains("offset and limit are ignored"));
+    assert!(
+        paged.content.contains(
+            "[offset and limit are ignored for PDFs; extracted text is returned page by page]"
+        ),
+        "content: {}",
+        paged.content
+    );
+    assert_eq!(paged.metadata["pages_extracted"], json!(2));
+    assert_eq!(paged.truncated, plain.truncated);
+
+    // Either argument alone is noted and leaves the whole extraction intact.
+    let only_offset = read
+        .execute(json!({"path": "paged.pdf", "offset": 2}), &h.ctx)
+        .await
+        .expect("offset only");
+    assert_eq!(only_offset.metadata["offset_ignored"], json!(true));
+    assert_eq!(only_offset.content, paged.content);
+    let only_limit = read
+        .execute(json!({"path": "paged.pdf", "limit": 1}), &h.ctx)
+        .await
+        .expect("limit only");
+    assert_eq!(only_limit.metadata["offset_ignored"], json!(true));
+    assert_eq!(only_limit.content, paged.content);
+
+    // Zero values keep the existing validation errors before any file access.
+    for args in [
+        json!({"path": "paged.pdf", "offset": 0}),
+        json!({"path": "paged.pdf", "limit": 0}),
+    ] {
+        let message = expect_invalid_input(
+            read.execute(args, &h.ctx)
+                .await
+                .expect_err("zero offset/limit stays invalid"),
+        );
+        assert!(message.contains("positive integer"), "message: {message}");
+    }
+}
+
+#[tokio::test]
+async fn read_pdf_enforces_the_page_cap_and_reports_truncation() {
+    let h = Harness::new(AgentMode::Build);
+    let mut fixture = PdfFixture::new().compressed();
+    for page in 1..=205 {
+        fixture = fixture.owned_text_page(vec![format!("PAGE_{page}_MARKER")]);
+    }
+    let bytes = fixture.build();
+    h.write_fixture("long.pdf", &bytes);
+    let output = read_file(&h, "long.pdf").await;
+
+    assert!(
+        output.truncated,
+        "page-cap truncation marks the tool result"
+    );
+    assert_eq!(output.metadata["pages"], json!(205));
+    assert_eq!(output.metadata["pages_extracted"], json!(200));
+    assert_eq!(output.metadata["pages_with_text"], json!(200));
+    assert_eq!(output.metadata["pages_failed"], json!([]));
+    assert_eq!(output.metadata["truncated"], json!(true));
+    assert!(output.content.contains("--- Page 1 ---"));
+    assert!(output.content.contains("--- Page 200 ---"));
+    assert!(output.content.contains("PAGE_200_MARKER"));
+    assert!(!output.content.contains("--- Page 201 ---"));
+    assert!(!output.content.contains("PAGE_201_MARKER"));
+    assert!(
+        output
+            .content
+            .contains("[PDF text truncated: only the first 200 of 205 pages were extracted]"),
+        "content tail: {}",
+        &output.content[output.content.len().saturating_sub(300)..]
+    );
+    // Only the page cap applied (205 short pages are far below 200000 chars).
+    assert!(!output.content.contains("extracted characters"));
+    let extracted = output.metadata["extracted_chars"]
+        .as_u64()
+        .expect("extracted chars");
+    assert!(extracted > 0 && extracted <= 200_000, "chars: {extracted}");
+    assert!(h.tracker.get(&h.root().join("long.pdf")).is_none());
+}
+
+#[tokio::test]
+async fn read_pdf_enforces_the_character_cap_and_reports_truncation() {
+    let h = Harness::new(AgentMode::Build);
+    let mut fixture = PdfFixture::new().compressed();
+    for _ in 0..5 {
+        fixture = fixture.owned_text_page(vec!["A".repeat(1000); 50]);
+    }
+    let bytes = fixture.build();
+    h.write_fixture("huge-text.pdf", &bytes);
+    let output = read_file(&h, "huge-text.pdf").await;
+
+    assert!(output.truncated);
+    assert_eq!(output.metadata["truncated"], json!(true));
+    assert_eq!(output.metadata["pages"], json!(5));
+    assert_eq!(
+        output.metadata["pages_extracted"],
+        json!(4),
+        "the character cap lands inside page 4"
+    );
+    assert_eq!(output.metadata["pages_failed"], json!([]));
+    assert_eq!(output.metadata["chars_limit"], json!(200_000));
+    let extracted = output.metadata["extracted_chars"]
+        .as_u64()
+        .expect("extracted chars");
+    assert!(
+        (190_000..=200_000).contains(&extracted),
+        "extracted_chars: {extracted}"
+    );
+    assert!(
+        output.content.contains(
+            "[PDF text truncated at 200000 extracted characters; later text was not extracted]"
+        ),
+        "content tail: {}",
+        &output.content[output.content.len().saturating_sub(250)..]
+    );
+    assert!(!output.content.contains("--- Page 5 ---"));
+    assert!(!output
+        .content
+        .contains("[PDF text truncated: only the first"));
+    assert!(output.content.starts_with("--- Page 1 ---\nAAAA"));
+    assert!(
+        output.content.chars().count() < 210_000,
+        "returned body stays bounded: {}",
+        output.content.chars().count()
+    );
+    assert!(h.tracker.get(&h.root().join("huge-text.pdf")).is_none());
+}
+
+#[tokio::test]
+async fn read_pdf_enforces_the_32_mib_cap_including_the_exact_boundary() {
+    let h = Harness::new(AgentMode::Build);
+    let cap = 32 * 1024 * 1024;
+    assert_eq!(opencode_tools::read::MAX_READ_PDF_BYTES, cap);
+    let fixture = PdfFixture::new()
+        .compressed()
+        .text_page(&["T108_CAP_MARKER_7Q"]);
+    let exact = pdf_at_exact_size(&fixture, cap);
+    assert_eq!(exact.len(), cap);
+    h.write_fixture("exact-cap.pdf", &exact);
+    let output = read_file(&h, "exact-cap.pdf").await;
+    assert_eq!(output.content, "--- Page 1 ---\nT108_CAP_MARKER_7Q\n");
+    assert!(!output.truncated);
+    assert_eq!(output.metadata["pages"], json!(1));
+
+    // One byte over the cap is rejected after the bounded read without
+    // parsing, and the error reports the real file size on disk.
+    let mut too_big = exact;
+    too_big.push(b' ');
+    h.write_fixture("too-big.pdf", &too_big);
+    let message = expect_invalid_input(
+        ReadTool::new()
+            .execute(json!({"path": "too-big.pdf"}), &h.ctx)
+            .await
+            .expect_err("oversized PDF rejected"),
+    );
+    assert!(
+        message.starts_with("PDF is too large to read (max 32 MiB): "),
+        "message: {message}"
+    );
+    assert!(
+        message.contains(&normalize_path(&h.root().join("too-big.pdf"))),
+        "message: {message}"
+    );
+    assert!(message.contains("33554433 bytes"), "message: {message}");
+    assert!(h.tracker.get(&h.root().join("too-big.pdf")).is_none());
+    assert!(h.tracker.get(&h.root().join("exact-cap.pdf")).is_none());
+}
+
+#[tokio::test]
+async fn read_pdf_rejects_encrypted_and_password_protected_files_cleanly() {
+    let h = Harness::new(AgentMode::Build);
+    let read = ReadTool::new();
+    let cases = [
+        ("user-password.pdf", PDF_ENCRYPTED_USER_B64),
+        ("owner-password.pdf", PDF_ENCRYPTED_OWNER_B64),
+    ];
+    for (relative, base64) in cases {
+        let bytes = opencode_core::decode_base64(base64).expect("decode encrypted PDF fixture");
+        h.write_fixture(relative, &bytes);
+        let target = normalize_path(&h.root().join(relative));
+        let message = expect_invalid_input(
+            read.execute(json!({"path": relative}), &h.ctx)
+                .await
+                .expect_err("encrypted PDF rejected"),
+        );
+        assert!(
+            message.contains("PDF is encrypted or password-protected and cannot be read"),
+            "{relative}: {message}"
+        );
+        assert!(message.contains(&target), "{relative}: {message}");
+        assert!(
+            message.contains("does not decrypt"),
+            "{relative}: {message}"
+        );
+        assert!(
+            !message.contains("T108_ENCRYPTED_MARKER_DO_NOT_LEAK"),
+            "no plaintext leaks into the error: {message}"
+        );
+        assert!(h.tracker.get(&h.root().join(relative)).is_none());
+    }
+    assert_eq!(
+        h.permissions.requests().len(),
+        2,
+        "the Read permission check runs before encryption is known"
+    );
+    assert!(h
+        .permissions
+        .requests()
+        .iter()
+        .all(|(action, _)| *action == PermissionAction::Read));
+}
+
+#[tokio::test]
+async fn read_pdf_rejects_malformed_truncated_and_zero_page_files_cleanly() {
+    let h = Harness::new(AgentMode::Build);
+    let read = ReadTool::new();
+    let multi = PdfFixture::new()
+        .compressed()
+        .text_page(&["TRUNCATED_PDF_MARKER"])
+        .text_page(&["SECOND_PAGE"])
+        .build();
+
+    // Truncated in the middle: no usable xref/trailer.
+    h.write_fixture("truncated.pdf", &multi[..multi.len() / 2]);
+    let target = normalize_path(&h.root().join("truncated.pdf"));
+    let message = expect_invalid_input(
+        read.execute(json!({"path": "truncated.pdf"}), &h.ctx)
+            .await
+            .expect_err("truncated PDF rejected"),
+    );
+    assert!(
+        message.contains("PDF could not be read (malformed or unsupported PDF)"),
+        "{message}"
+    );
+    assert!(message.contains(&target), "{message}");
+    assert!(!message.contains("TRUNCATED_PDF_MARKER"));
+
+    // PDF header followed by garbage.
+    let mut garbage = b"%PDF-1.7\n".to_vec();
+    garbage.extend(std::iter::repeat_n(b'!', 200));
+    h.write_fixture("garbage.pdf", &garbage);
+    let message = expect_invalid_input(
+        read.execute(json!({"path": "garbage.pdf"}), &h.ctx)
+            .await
+            .expect_err("garbage PDF rejected"),
+    );
+    assert!(
+        message.contains("PDF could not be read (malformed or unsupported PDF)"),
+        "{message}"
+    );
+    assert!(message.contains("garbage.pdf"), "{message}");
+
+    // Well-formed PDF with a zero-page page tree.
+    let zero = PdfFixture::new().build();
+    assert!(
+        zero.windows(b"/Count 0".len())
+            .any(|window| window == b"/Count 0"),
+        "fixture must be a zero-page PDF"
+    );
+    h.write_fixture("zero-pages.pdf", &zero);
+    let target = normalize_path(&h.root().join("zero-pages.pdf"));
+    let message = expect_invalid_input(
+        read.execute(json!({"path": "zero-pages.pdf"}), &h.ctx)
+            .await
+            .expect_err("zero-page PDF rejected"),
+    );
+    assert_eq!(message, format!("PDF has no pages: {target}"));
+    assert!(h.tracker.get(&h.root().join("zero-pages.pdf")).is_none());
+}
+
+#[tokio::test]
+async fn read_pdf_reports_scanned_and_partially_unreadable_files_cleanly() {
+    let h = Harness::new(AgentMode::Build);
+    let read = ReadTool::new();
+
+    // A valid PDF whose page only paints a rectangle (no text operators): the
+    // clean "no extractable text" message says OCR is not supported.
+    let scanned = PdfFixture::new()
+        .raw_page(b"0 0 1 RG 72 72 200 100 re S")
+        .build();
+    h.write_fixture("scanned.pdf", &scanned);
+    let target = normalize_path(&h.root().join("scanned.pdf"));
+    let message = expect_invalid_input(
+        read.execute(json!({"path": "scanned.pdf"}), &h.ctx)
+            .await
+            .expect_err("scanned PDF rejected"),
+    );
+    assert!(
+        message.starts_with("No extractable text found in PDF: "),
+        "{message}"
+    );
+    assert!(message.contains(&target), "{message}");
+    assert!(message.contains("scanned or image-only"), "{message}");
+    assert!(message.contains("does not perform OCR"), "{message}");
+
+    // Two pages where the first lacks /MediaBox: pdf-extract panics on that
+    // page; the panic is caught, the page is marked unreadable and the good
+    // page is still returned with its text.
+    let mixed = PdfFixture::new()
+        .compressed()
+        .no_media_box_page(&["PAGE_ONE_IS_UNREADABLE"])
+        .text_page(&["GOOD_PAGE_2_MARKER"])
+        .build();
+    h.write_fixture("mixed.pdf", &mixed);
+    let output = read_file(&h, "mixed.pdf").await;
+    assert!(
+        output.content.contains("--- Page 1 ---"),
+        "content: {}",
+        output.content
+    );
+    assert!(
+        output
+            .content
+            .contains("[This page could not be extracted]"),
+        "content: {}",
+        output.content
+    );
+    assert!(!output.content.contains("PAGE_ONE_IS_UNREADABLE"));
+    assert!(output.content.contains("--- Page 2 ---"));
+    assert!(output.content.contains("GOOD_PAGE_2_MARKER"));
+    assert_eq!(output.metadata["pages"], json!(2));
+    assert_eq!(output.metadata["pages_extracted"], json!(2));
+    assert_eq!(output.metadata["pages_with_text"], json!(1));
+    assert_eq!(output.metadata["pages_failed"], json!([1]));
+    assert_eq!(output.metadata["truncated"], json!(false));
+    assert!(!output.truncated);
+    assert!(h.tracker.get(&h.root().join("mixed.pdf")).is_none());
+
+    // Every page failing is a clean malformed error (not a panic, not OCR).
+    let broken = PdfFixture::new().no_media_box_page(&["UNREADABLE"]).build();
+    h.write_fixture("all-broken.pdf", &broken);
+    let target = normalize_path(&h.root().join("all-broken.pdf"));
+    let message = expect_invalid_input(
+        read.execute(json!({"path": "all-broken.pdf"}), &h.ctx)
+            .await
+            .expect_err("all pages unreadable"),
+    );
+    assert!(
+        message.contains("PDF could not be read (malformed or unsupported PDF)"),
+        "{message}"
+    );
+    assert!(message.contains(&target), "{message}");
+    assert!(
+        message.contains("no page text could be extracted (1 of 1 page(s) unreadable)"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn read_pdf_is_allowed_in_plan_and_explore_modes() {
+    for mode in [AgentMode::Plan, AgentMode::Explore] {
+        let h = Harness::new(mode);
+        let path = h.write_fixture(
+            "report.pdf",
+            PdfFixture::new()
+                .compressed()
+                .text_page(&["MODE_PDF_MARKER"])
+                .build(),
+        );
+        let output = read_file(&h, "report.pdf").await;
+        assert!(output.content.contains("MODE_PDF_MARKER"), "mode {mode:?}");
+        assert_eq!(output.metadata["pdf"], json!(true));
+        let target = normalize_path(&path);
+        assert_eq!(
+            h.permissions.requests(),
+            vec![(PermissionAction::Read, target)]
+        );
+        assert!(h.snapshots.calls().is_empty());
+        assert!(h.tracker.get(&path).is_none());
+    }
+}
+
+#[tokio::test]
+async fn read_pdf_enforces_workspace_guard_and_read_permission() {
+    let h = Harness::new(AgentMode::Build);
+    let read = ReadTool::new();
+    let pdf = || {
+        PdfFixture::new()
+            .compressed()
+            .text_page(&["GUARDED_PDF_MARKER"])
+            .build()
+    };
+
+    // Missing PDF → existing NotFound.
+    let error = read
+        .execute(json!({"path": "missing.pdf"}), &h.ctx)
+        .await
+        .expect_err("missing pdf");
+    assert!(
+        matches!(&error, ToolError::NotFound(target) if target.ends_with("missing.pdf")),
+        "{error:?}"
+    );
+
+    // Outside-workspace absolute target is refused before the permission prompt.
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    let outside_pdf = outside.path().join("outside.pdf");
+    std::fs::write(&outside_pdf, pdf()).expect("write outside pdf");
+    let before = h.permissions.requests().len();
+    let error = read
+        .execute(json!({"path": outside_pdf.to_string_lossy()}), &h.ctx)
+        .await
+        .expect_err("outside pdf refused");
+    assert!(
+        matches!(&error, ToolError::InvalidInput(message) if message.contains("resolves outside the workspace")),
+        "{error:?}"
+    );
+    assert_eq!(
+        h.permissions.requests().len(),
+        before,
+        "containment failures never reach the permission prompt"
+    );
+
+    // `..` traversal is refused the same way.
+    let error = read
+        .execute(json!({"path": "../outside.pdf"}), &h.ctx)
+        .await
+        .expect_err("traversal refused");
+    assert!(matches!(error, ToolError::InvalidInput(_)), "{error:?}");
+
+    // A denied read permission keeps the exact PermissionDenied target and
+    // never extracts or returns text.
+    let path = h.write_fixture("secret.pdf", pdf());
+    h.permissions.deny_target_containing("secret.pdf");
+    let error = read
+        .execute(json!({"path": "secret.pdf"}), &h.ctx)
+        .await
+        .expect_err("denied pdf read");
+    assert_eq!(
+        error,
+        ToolError::PermissionDenied {
+            action: PermissionAction::Read,
+            target: normalize_path(&path),
+        }
+    );
+    assert!(h.tracker.get(&path).is_none());
+    assert!(h
+        .permissions
+        .requests()
+        .iter()
+        .all(|(action, _)| *action == PermissionAction::Read));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_pdf_rejects_symlink_escapes_and_keeps_logical_names_for_workspace_links() {
+    use std::os::unix::fs::symlink;
+
+    let h = Harness::new(AgentMode::Build);
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    let outside_pdf = outside.path().join("outside.pdf");
+    std::fs::write(
+        &outside_pdf,
+        PdfFixture::new()
+            .compressed()
+            .text_page(&["OUTSIDE_PDF_MARKER"])
+            .build(),
+    )
+    .expect("write outside pdf");
+    symlink(&outside_pdf, h.root().join("escape.pdf")).expect("create escaping symlink");
+
+    let error = ReadTool::new()
+        .execute(json!({"path": "escape.pdf"}), &h.ctx)
+        .await
+        .expect_err("symlink escape refused");
+    assert!(
+        matches!(&error, ToolError::InvalidInput(message) if message.contains("resolves outside the workspace")),
+        "{error:?}"
+    );
+    assert!(
+        h.permissions.requests().is_empty(),
+        "a symlink escape is a containment failure, not a permission prompt"
+    );
+
+    // An in-workspace symlink is allowed: text comes from the real file while
+    // the display path and permission target keep the logical link name.
+    let real = h.write_fixture(
+        "assets/real.pdf",
+        PdfFixture::new()
+            .compressed()
+            .text_page(&["ALIAS_PDF_MARKER"])
+            .build(),
+    );
+    let alias = h.root().join("alias.pdf");
+    symlink(&real, &alias).expect("create workspace symlink");
+    let output = read_file(&h, "alias.pdf").await;
+    assert!(output.content.contains("ALIAS_PDF_MARKER"));
+    let target = normalize_path(&alias);
+    assert_eq!(output.metadata["path"], json!(target));
+    assert_eq!(
+        h.permissions.requests(),
+        vec![(PermissionAction::Read, target)]
+    );
+    assert!(h.tracker.get(&alias).is_none());
 }
 
 // ---------------------------------------------------------------------------

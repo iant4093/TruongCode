@@ -2071,7 +2071,7 @@ async fn run_json_read_image_turn_attaches_media_persists_and_forwards_it() {
         read_definition["description"]
             .as_str()
             .expect("read description")
-            .starts_with("Read a file: text and images."),
+            .starts_with("Read a file: text, images and PDFs."),
         "read description: {}",
         read_definition["description"]
     );
@@ -2111,5 +2111,321 @@ async fn run_json_read_image_turn_attaches_media_persists_and_forwards_it() {
         })
     );
     assert_eq!(content.len(), 2, "one text block + one image block");
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T108 — `read` extracts bounded PDF text through `run --json`
+// ---------------------------------------------------------------------------
+
+/// zlib stream made of DEFLATE stored blocks (no compression crate needed).
+fn pdf_zlib_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let mut chunks = data.chunks(65_535).peekable();
+    if data.is_empty() {
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+    } else {
+        while let Some(chunk) = chunks.next() {
+            let last = chunks.peek().is_none();
+            out.push(if last { 0x01 } else { 0x00 });
+            let length = chunk.len() as u16;
+            out.extend_from_slice(&length.to_le_bytes());
+            out.extend_from_slice(&(!length).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    out.extend_from_slice(&(((b << 16) | a).to_be_bytes()));
+    out
+}
+
+/// Build a real multi-page Helvetica PDF in the test (ASCII fixture text,
+/// FlateDecode content streams, valid xref/trailer) so the CLI test carries no
+/// binary fixture.
+fn pdf_read_fixture(pages: &[&[&str]]) -> Vec<u8> {
+    let mut next_id = 4usize;
+    let mut page_ids = Vec::new();
+    let mut content_ids = Vec::new();
+    for _ in 0..pages.len() {
+        page_ids.push(next_id);
+        content_ids.push(next_id + 1);
+        next_id += 2;
+    }
+    let mut objects: Vec<Vec<u8>> = vec![Vec::new(); next_id];
+    objects[1] = b"<< /Type /Catalog /Pages 2 0 R >>".to_vec();
+    let kids = page_ids
+        .iter()
+        .map(|id| format!("{id} 0 R"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    objects[2] = format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", pages.len()).into_bytes();
+    objects[3] =
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec();
+    for (index, lines) in pages.iter().enumerate() {
+        let page_id = page_ids[index];
+        let content_id = content_ids[index];
+        objects[page_id] = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>"
+        )
+        .into_bytes();
+        let mut content: Vec<u8> = b"BT /F1 12 Tf\n".to_vec();
+        for (line_index, line) in lines.iter().enumerate() {
+            let y = 720 - (line_index as i32) * 16;
+            let escaped = line
+                .replace('\\', "\\\\")
+                .replace('(', "\\(")
+                .replace(')', "\\)");
+            content.extend_from_slice(format!("1 0 0 1 72 {y} Tm ({escaped}) Tj\n").as_bytes());
+        }
+        content.extend_from_slice(b"ET");
+        let data = pdf_zlib_stored(&content);
+        let mut stream = format!(
+            "<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            data.len()
+        )
+        .into_bytes();
+        stream.extend_from_slice(&data);
+        stream.extend_from_slice(b"\nendstream");
+        objects[content_id] = stream;
+    }
+    let mut out: Vec<u8> = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+    let mut offsets = vec![0usize; next_id];
+    for id in 1..next_id {
+        offsets[id] = out.len();
+        out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+        out.extend_from_slice(&objects[id]);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {next_id}\n").as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets.iter().skip(1) {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!("trailer\n<< /Size {next_id} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n")
+            .as_bytes(),
+    );
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_json_read_pdf_turn_extracts_text_persists_and_forwards_it() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let bytes = pdf_read_fixture(&[
+        &["T108_PDF_MARKER_7Q", "Report page one"],
+        &["T108_PAGE_TWO_MARKER_9X", "Report page two"],
+    ]);
+    std::fs::write(env.workspace.join("report.pdf"), &bytes).expect("write report.pdf fixture");
+    let expected_output =
+        "--- Page 1 ---\nT108_PDF_MARKER_7Q\nReport page one\n\n--- Page 2 ---\nT108_PAGE_TWO_MARKER_9X\nReport page two\n";
+
+    // Turn 1: the scripted model calls `read {"path":"report.pdf"}`.
+    // Turn 2: it sees the extracted page text and answers the marker question.
+    let lines = vec![
+        tool_use_turn("toolu_read_pdf", "read", &json!({"path": "report.pdf"})),
+        text_turn("The page 2 marker is T108_PAGE_TWO_MARKER_9X."),
+        // A detached session-title request may race the two turn steps and
+        // consume a cassette line; it gets the same harmless text answer.
+        text_turn("The page 2 marker is T108_PAGE_TWO_MARKER_9X."),
+    ];
+    let server = MockCassetteServer::start(write_cassette(&env, "read-pdf", &lines)).await;
+    env.write_models(server.base_url());
+    let output = env
+        .run_cli(
+            &[
+                "run",
+                "Use read on report.pdf and tell me the exact marker on page 2.",
+                "--yes",
+                "--json",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 0, "read pdf run");
+    let stdout = stdout_of(&output);
+    let stderr = stderr_of(&output);
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+    assert!(
+        !stdout.contains("is a binary file"),
+        "a valid PDF must never produce the NUL binary error: {stdout}"
+    );
+    assert!(
+        !stdout.contains("is not valid UTF-8 text"),
+        "a valid PDF must never produce the UTF-8 error: {stdout}"
+    );
+    assert!(
+        stdout.contains("T108_PAGE_TWO_MARKER_9X"),
+        "the live tool result must carry page 2 text: {stdout}"
+    );
+
+    // 1. Live NDJSON event: the read tool result is the extracted page text.
+    let events = parse_events(&stdout);
+    let session_id = first_session_id(&events);
+    let completed = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolCallCompleted {
+                call_id,
+                name,
+                output,
+                is_error,
+                truncated,
+                images,
+                ..
+            } if call_id == "toolu_read_pdf" => Some((
+                name.clone(),
+                output.clone(),
+                *is_error,
+                *truncated,
+                images.clone(),
+            )),
+            _ => None,
+        })
+        .expect("tool_call_completed for the read PDF call");
+    assert_eq!(completed.0, "read");
+    assert_eq!(completed.1, expected_output);
+    assert!(!completed.2, "PDF read is not an error");
+    assert!(!completed.3, "two short pages are not truncated");
+    assert!(completed.4.is_empty(), "PDF text is not tool-result media");
+    assert!(
+        matches!(
+            events.last(),
+            Some(AgentEvent::TurnFinished {
+                reason: TurnStopReason::Completed,
+                steps: 2,
+                ..
+            })
+        ),
+        "turn finishes completed in 2 steps: {events:?}"
+    );
+
+    // 2. Persisted: the ToolResult part in SQLite carries the extracted text
+    // (and no images), and the assistant answered from it.
+    let repository = env.repository();
+    let messages = repository
+        .load_messages(session_id)
+        .expect("load persisted messages");
+    assert_eq!(messages.len(), 4, "user, tool call, tool result, answer");
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| message.role)
+            .collect::<Vec<_>>(),
+        vec![Role::User, Role::Assistant, Role::Tool, Role::Assistant]
+    );
+    let tool_message = &messages[2];
+    let persisted = tool_message
+        .parts
+        .iter()
+        .find_map(|part| match part {
+            MessagePart::ToolResult {
+                call_id,
+                name,
+                output,
+                is_error,
+                images,
+                ..
+            } if call_id == "toolu_read_pdf" => {
+                Some((name.clone(), output.clone(), *is_error, images.clone()))
+            }
+            _ => None,
+        })
+        .expect("persisted read PDF tool result");
+    assert_eq!(persisted.0, "read");
+    assert_eq!(persisted.1, expected_output);
+    assert!(!persisted.2);
+    assert!(persisted.3.is_empty());
+    assert_eq!(
+        message_text(&messages[3]),
+        "The page 2 marker is T108_PAGE_TWO_MARKER_9X."
+    );
+    drop(repository);
+
+    // 3. The next provider request (step 2) carries the extracted text as a
+    // text-only `tool_result`; the first request advertises the PDF-aware
+    // `read` description.
+    let requests = server.recorded_requests();
+    assert!(requests.len() >= 2, "read step + answer step");
+    let bodies: Vec<Value> = requests.iter().map(|request| request.json()).collect();
+    let first_body = bodies.first().expect("first provider request");
+    let read_definition = first_body["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|tool| tool["name"] == "read")
+        .expect("read tool definition is sent to the model");
+    let read_description = read_definition["description"]
+        .as_str()
+        .expect("read description");
+    assert!(
+        read_description.starts_with("Read a file: text, images and PDFs."),
+        "read description: {read_description}"
+    );
+    assert!(
+        read_description.contains("%PDF- header"),
+        "read description: {read_description}"
+    );
+
+    let second_body = bodies
+        .iter()
+        .find(|body| {
+            body["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["content"].as_array().is_some_and(|blocks| {
+                        blocks.iter().any(|block| {
+                            block["type"] == "tool_result"
+                                && block["tool_use_id"] == "toolu_read_pdf"
+                        })
+                    })
+                })
+            })
+        })
+        .expect("request that carries the read tool result");
+    let tool_result = second_body["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == "toolu_read_pdf")
+        .expect("tool_result block in the answer request");
+    assert_eq!(tool_result["is_error"], json!(false));
+    assert_eq!(
+        tool_result["content"],
+        json!(expected_output),
+        "text-only tool results keep the historical string content shape"
+    );
+    let forwarded = tool_result["content"].as_str().expect("text tool result");
+    assert!(
+        forwarded.contains("--- Page 1 ---"),
+        "forwarded: {forwarded}"
+    );
+    assert!(forwarded.contains("T108_PDF_MARKER_7Q"));
+    assert!(forwarded.contains("--- Page 2 ---"));
+    assert!(forwarded.contains("T108_PAGE_TWO_MARKER_9X"));
+    assert!(
+        second_body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .flat_map(|message| message["content"].as_array().into_iter().flatten())
+            .all(|block| {
+                block["type"] != "tool_result"
+                    || block["tool_use_id"] != "toolu_read_pdf"
+                    || block["content"].is_string()
+            }),
+        "no image content blocks for a PDF read"
+    );
+    assert!(
+        !stdout.contains("image/png"),
+        "a PDF read never attaches an image: {stdout}"
+    );
     server.shutdown().await;
 }
