@@ -1,0 +1,467 @@
+// T59 FileViewer previews: pure helpers shared by the viewer and its tests.
+//
+// Everything here treats the file as untrusted workspace data:
+//  * preview kinds are picked from the extension only (never from content
+//    sniffing that could turn an executable into rendered HTML);
+//  * Markdown rendering stays in the existing sanitized `renderMarkdown`
+//    pipeline (`MarkdownView`), raw HTML is escaped;
+//  * HTML is only ever shown inside `<iframe sandbox="" srcDoc>`; the model
+//    helpers below make the empty allow-list explicit and testable;
+//  * images are data URLs built only from the backend's allowlisted MIME
+//    types (SVG is rendered through `<img>`, so scripts never run);
+//  * links are classified here so external URLs go through the shared
+//    `openExternalUrl` helper, workspace-relative links resolve safely and
+//    everything else is a no-op (never an app-level navigation).
+import type { WorkspaceFileContent, WorkspaceMedia } from '../contract';
+import { formatFileSize } from './files';
+
+export type FilePreviewKind = 'markdown' | 'table' | 'html' | 'image' | 'none';
+export type FileViewMode = 'preview' | 'source';
+export type FileViewModeChoice = 'auto' | FileViewMode;
+
+/** Maximum rows rendered in the CSV/TSV preview (the rest are counted, not kept). */
+export const MAX_TABLE_ROWS = 500;
+/** Maximum columns rendered in the CSV/TSV preview. */
+export const MAX_TABLE_COLUMNS = 50;
+
+/** Shown for every HTML preview — the iframe sandbox has an empty allow-list. */
+export const HTML_SANDBOX_NOTICE = 'Scripts are disabled in preview.';
+/** Shown when the 512 KiB read cap cut the preview source short. */
+export const TRUNCATED_PREVIEW_NOTICE =
+  'Showing the first 512 KiB — the preview may be incomplete.';
+/** Shown instead of a table when the CSV/TSV parser hit an unterminated quote. */
+export const MALFORMED_TABLE_NOTICE =
+  "This table couldn't be parsed reliably — showing the raw source instead.";
+
+/** Image MIME types the backend media command may return (all safe in `<img>`). */
+export const PREVIEW_IMAGE_MIMES = [
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/bmp',
+  'image/svg+xml',
+] as const;
+
+const MARKDOWN_EXTENSIONS = new Set(['md', 'markdown', 'mdx']);
+const TABLE_EXTENSIONS = new Set(['csv', 'tsv', 'tab']);
+const HTML_EXTENSIONS = new Set(['html', 'htm']);
+const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg']);
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function extensionFromName(name: string): string {
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0 || dot === name.length - 1) return '';
+  return name.slice(dot + 1).toLowerCase();
+}
+
+/**
+ * Pick the rich preview for a loaded file. Image kinds are detected even when
+ * `read_workspace_file` flagged the bytes as binary; text previews (Markdown,
+ * tables, HTML) require decodable UTF-8 text so a binary `.md` never renders
+ * an empty page. Everything else keeps the raw source view.
+ */
+export function previewKindForFile(
+  file: Pick<WorkspaceFileContent, 'name' | 'extension' | 'binary'> | null,
+): FilePreviewKind {
+  if (file === null) return 'none';
+  const extension = (file.extension ?? extensionFromName(file.name)).toLowerCase();
+  if (IMAGE_EXTENSIONS.has(extension)) return 'image';
+  if (file.binary) return 'none';
+  if (MARKDOWN_EXTENSIONS.has(extension)) return 'markdown';
+  if (TABLE_EXTENSIONS.has(extension)) return 'table';
+  if (HTML_EXTENSIONS.has(extension)) return 'html';
+  return 'none';
+}
+
+/** Default mode: Preview for previewable files, Source for everything else. */
+export function defaultFileViewMode(kind: FilePreviewKind): FileViewMode {
+  return kind === 'none' ? 'source' : 'preview';
+}
+
+/**
+ * Resolve the effective viewer mode. `auto` follows the default for the
+ * current preview kind; an explicit user choice wins unless the file has no
+ * preview at all (then only Source makes sense).
+ */
+export function resolveFileViewMode(
+  kind: FilePreviewKind,
+  choice: FileViewModeChoice,
+): FileViewMode {
+  if (kind === 'none') return 'source';
+  if (choice === 'auto') return defaultFileViewMode(kind);
+  return choice;
+}
+
+/** The Preview/Source segmented control is only shown when a preview exists. */
+export function previewToggleVisible(kind: FilePreviewKind): boolean {
+  return kind !== 'none';
+}
+
+/** Short description of the preview kind for accessible labels and tooltips. */
+export function previewKindLabel(kind: FilePreviewKind): string {
+  switch (kind) {
+    case 'markdown':
+      return 'Markdown preview';
+    case 'table':
+      return 'Table preview';
+    case 'html':
+      return 'HTML preview';
+    case 'image':
+      return 'Image preview';
+    default:
+      return 'Source';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CSV / TSV parsing
+// ---------------------------------------------------------------------------
+
+export interface ParsedTable {
+  delimiter: ',' | '\t';
+  /** First [`MAX_TABLE_ROWS`] non-blank rows, each capped to [`MAX_TABLE_COLUMNS`]. */
+  rows: string[][];
+  /** Total non-blank rows in the source (not only the rendered ones). */
+  totalRows: number;
+  /** Widest row in the source (not only the rendered columns). */
+  totalColumns: number;
+  rowsTruncated: boolean;
+  columnsTruncated: boolean;
+  /** True for an unterminated quoted field; the viewer falls back to raw text. */
+  malformed: boolean;
+}
+
+/** Delimiter for a table file extension (`.tsv`/`.tab` are tab-separated). */
+export function tableDelimiterForExtension(extension: string | null | undefined): ',' | '\t' {
+  const normalized = (extension ?? '').toLowerCase();
+  return normalized === 'tsv' || normalized === 'tab' ? '\t' : ',';
+}
+
+/**
+ * RFC-4180-style delimited parser with friendly, bounded behavior:
+ *  * quoted fields may contain delimiters, `""` escaped quotes and newlines
+ *    (CRLF, LF and lone CR are normalized to `\n` inside a quoted field);
+ *  * CRLF / LF / lone CR row endings and an optional UTF-8 BOM are accepted;
+ *  * quotes inside an unquoted field are kept literally (lenient), while an
+ *    unterminated quoted field marks the whole table `malformed`;
+ *  * blank lines are skipped, ragged rows are kept and padded at render time;
+ *  * at most [`MAX_TABLE_ROWS`] rows and [`MAX_TABLE_COLUMNS`] columns are
+ *    stored; the full row/column counts and truncation flags are reported.
+ *
+ * The parser is linear in the input size and never throws for arbitrary text.
+ */
+export function parseDelimitedTable(input: string, delimiter: ',' | '\t'): ParsedTable {
+  const text = input.startsWith('\uFEFF') ? input.slice(1) : input;
+  const rows: string[][] = [];
+  let totalRows = 0;
+  let totalColumns = 0;
+  let malformed = false;
+
+  let field = '';
+  let row: string[] = [];
+  let rowFields = 0;
+  let rowStarted = false;
+  let inQuotes = false;
+  let atFieldStart = true;
+  let index = 0;
+
+  const finishField = () => {
+    rowFields += 1;
+    if (row.length < MAX_TABLE_COLUMNS) row.push(field);
+    field = '';
+    atFieldStart = true;
+  };
+  const finishRow = () => {
+    finishField();
+    if (rowFields === 1 && row[0] === '') {
+      // Blank line (or the empty remainder after a trailing newline): skip it.
+      row = [];
+      rowFields = 0;
+      rowStarted = false;
+      return;
+    }
+    totalRows += 1;
+    if (rowFields > totalColumns) totalColumns = rowFields;
+    if (rows.length < MAX_TABLE_ROWS) rows.push(row);
+    row = [];
+    rowFields = 0;
+    rowStarted = false;
+  };
+
+  while (index < text.length) {
+    const character = text[index]!;
+    if (inQuotes) {
+      rowStarted = true;
+      if (character === '"') {
+        if (text[index + 1] === '"') {
+          field += '"';
+          index += 2;
+          continue;
+        }
+        inQuotes = false;
+        index += 1;
+        // A stray character after a closing quote is tolerated literally by
+        // falling through to the unquoted branch on the next iteration.
+        continue;
+      }
+      if (character === '\r') {
+        field += '\n';
+        index += text[index + 1] === '\n' ? 2 : 1;
+        continue;
+      }
+      field += character;
+      index += 1;
+      continue;
+    }
+
+    if (character === '"' && atFieldStart) {
+      inQuotes = true;
+      atFieldStart = false;
+      rowStarted = true;
+      index += 1;
+      continue;
+    }
+    atFieldStart = false;
+    if (character === delimiter) {
+      rowStarted = true;
+      finishField();
+      index += 1;
+      continue;
+    }
+    if (character === '\n' || character === '\r') {
+      const newlineLength = character === '\r' && text[index + 1] === '\n' ? 2 : 1;
+      index += newlineLength;
+      if (rowStarted || rowFields > 0 || field.length > 0) {
+        finishRow();
+      } else {
+        atFieldStart = true;
+      }
+      continue;
+    }
+    rowStarted = true;
+    field += character;
+    index += 1;
+  }
+
+  if (inQuotes) malformed = true;
+  if (rowStarted || rowFields > 0 || field.length > 0) finishRow();
+
+  return {
+    delimiter,
+    rows,
+    totalRows,
+    totalColumns,
+    rowsTruncated: totalRows > MAX_TABLE_ROWS,
+    columnsTruncated: totalColumns > MAX_TABLE_COLUMNS,
+    malformed,
+  };
+}
+
+export interface TablePreviewModel {
+  table: ParsedTable;
+  /** True when the parser failed and the viewer shows the raw text fallback. */
+  malformed: boolean;
+  /** Raw source text for the malformed fallback, otherwise null. */
+  fallbackText: string | null;
+  /** Notices to show above the preview (malformed / truncated / capped). */
+  notices: string[];
+  /** True when a valid table has no rows to show. */
+  empty: boolean;
+}
+
+/** Build the table preview state for one loaded file. */
+export function tablePreviewModel(
+  content: string,
+  extension: string | null | undefined,
+  truncated: boolean,
+): TablePreviewModel {
+  const table = parseDelimitedTable(content, tableDelimiterForExtension(extension));
+  const notices: string[] = [];
+  if (table.malformed) notices.push(MALFORMED_TABLE_NOTICE);
+  if (truncated) notices.push(TRUNCATED_PREVIEW_NOTICE);
+  if (!table.malformed) {
+    const capNotice = tableTruncationNotice(table);
+    if (capNotice) notices.push(capNotice);
+  }
+  return {
+    table,
+    malformed: table.malformed,
+    fallbackText: table.malformed ? content : null,
+    notices,
+    empty: !table.malformed && table.rows.length === 0,
+  };
+}
+
+/** `Showing the first 500 of 1234 rows and the first 50 of 72 columns.` */
+export function tableTruncationNotice(table: ParsedTable): string | null {
+  const parts: string[] = [];
+  if (table.rowsTruncated) {
+    parts.push(`the first ${table.rows.length} of ${table.totalRows} rows`);
+  }
+  if (table.columnsTruncated) {
+    parts.push(`the first ${MAX_TABLE_COLUMNS} of ${table.totalColumns} columns`);
+  }
+  if (parts.length === 0) return null;
+  return `Showing ${parts.join(' and ')}.`;
+}
+
+/** Compact dimensions label for the table preview meta row. */
+export function tableShapeLabel(table: ParsedTable): string {
+  const renderedColumns = table.rows.reduce((widest, row) => Math.max(widest, row.length), 0);
+  const rowLabel = table.rows.length === 1 ? 'row' : 'rows';
+  const columnLabel = renderedColumns === 1 ? 'column' : 'columns';
+  return `${table.rows.length} ${rowLabel} × ${renderedColumns} ${columnLabel}`;
+}
+
+// ---------------------------------------------------------------------------
+// Markdown / HTML preview state
+// ---------------------------------------------------------------------------
+
+export interface MarkdownPreviewModel {
+  content: string;
+  truncated: boolean;
+  empty: boolean;
+  notices: string[];
+}
+
+/** State for a Markdown preview; the caller renders `content` via MarkdownView. */
+export function markdownPreviewModel(
+  content: string,
+  truncated: boolean,
+): MarkdownPreviewModel {
+  return {
+    content,
+    truncated,
+    empty: content.length === 0,
+    notices: truncated ? [TRUNCATED_PREVIEW_NOTICE] : [],
+  };
+}
+
+export interface HtmlPreviewModel {
+  /** Untrusted HTML passed to `<iframe sandbox="" srcDoc={srcDoc}>` only. */
+  srcDoc: string;
+  /** Empty allow-list: no scripts, same-origin, forms, popups or top navigation. */
+  sandbox: '';
+  truncated: boolean;
+  empty: boolean;
+  notices: string[];
+}
+
+/**
+ * State for a sandboxed HTML preview. The sandbox is deliberately the empty
+ * string — the CSP/meta tags inside the document are untrusted and never
+ * checked; the iframe allow-list is what disables scripts and navigation.
+ */
+export function htmlPreviewModel(content: string, truncated: boolean): HtmlPreviewModel {
+  const notices = [HTML_SANDBOX_NOTICE];
+  if (truncated) notices.push(TRUNCATED_PREVIEW_NOTICE);
+  return {
+    srcDoc: content,
+    sandbox: '',
+    truncated,
+    empty: content.length === 0,
+    notices,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Image media helpers
+// ---------------------------------------------------------------------------
+
+/** True for the image MIME types the media command is allowed to return. */
+export function isPreviewImageMime(mime: string): boolean {
+  return (PREVIEW_IMAGE_MIMES as readonly string[]).includes(mime.trim().toLowerCase());
+}
+
+/**
+ * Build a `data:` URL for an allowlisted image MIME and standard padded
+ * base64. Returns `null` for anything else so a malformed response can never
+ * be turned into an arbitrary data URL (e.g. `text/html` or `image/svg+xml`
+ * with `javascript:` content is still safe inside `<img>`, but only the
+ * backend allowlist is accepted here).
+ */
+export function mediaDataUrl(mime: string, base64: string): string | null {
+  const normalized = mime.trim().toLowerCase();
+  if (!isPreviewImageMime(normalized)) return null;
+  const data = base64;
+  if (data.length === 0 || data.length % 4 !== 0 || !BASE64_PATTERN.test(data)) return null;
+  return `data:${normalized};base64,${data}`;
+}
+
+export interface ImageDimensions {
+  width: number;
+  height: number;
+}
+
+/** Metadata caption: `12.3 KB · image/png · 640 × 480 px` (dims when known). */
+export function imagePreviewMeta(
+  media: Pick<WorkspaceMedia, 'mime' | 'bytes'>,
+  dimensions: ImageDimensions | null,
+): string {
+  const parts = [formatFileSize(media.bytes), media.mime];
+  if (
+    dimensions !== null &&
+    Number.isFinite(dimensions.width) &&
+    Number.isFinite(dimensions.height) &&
+    dimensions.width > 0 &&
+    dimensions.height > 0
+  ) {
+    parts.push(`${Math.round(dimensions.width)} × ${Math.round(dimensions.height)} px`);
+  }
+  return parts.join(' · ');
+}
+
+// ---------------------------------------------------------------------------
+// Safe link handling inside previews
+// ---------------------------------------------------------------------------
+
+export type PreviewLinkAction =
+  | { kind: 'external'; url: string }
+  | { kind: 'file'; path: string }
+  | { kind: 'anchor' }
+  | { kind: 'blocked' };
+
+/**
+ * Classify an anchor `href` inside a preview.
+ *
+ *  * `http:`, `https:` and `mailto:` → `external` (opened through the shared
+ *    `openExternalUrl` helper, never by letting the WebView navigate);
+ *  * `#fragment` → `anchor` (no-op — Markdown headings get no generated ids);
+ *  * a workspace-relative path → `file`, resolved against the current file's
+ *    directory; `..` may not escape the workspace root and root-absolute,
+ *    protocol-relative and backslash paths are blocked;
+ *  * every other scheme (`javascript:`, `data:`, `file:`, …) → `blocked`.
+ */
+export function classifyPreviewLink(href: string, currentPath: string): PreviewLinkAction {
+  const raw = href.trim();
+  if (raw.length === 0) return { kind: 'blocked' };
+  if (raw.startsWith('#')) return { kind: 'anchor' };
+  if (/^(https?:|mailto:)/i.test(raw)) return { kind: 'external', url: raw };
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) return { kind: 'blocked' };
+  if (raw.startsWith('//') || raw.includes('\\')) return { kind: 'blocked' };
+
+  const target = raw.split(/[?#]/, 1)[0] ?? '';
+  if (target.length === 0) return { kind: 'anchor' };
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(target);
+  } catch {
+    return { kind: 'blocked' };
+  }
+  if (decoded.startsWith('/')) return { kind: 'blocked' };
+
+  const segments = currentPath.split('/').slice(0, -1).filter((part) => part.length > 0);
+  for (const part of decoded.split('/')) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') {
+      if (segments.length === 0) return { kind: 'blocked' };
+      segments.pop();
+      continue;
+    }
+    segments.push(part);
+  }
+  const path = segments.join('/');
+  if (path.length === 0) return { kind: 'blocked' };
+  return { kind: 'file', path };
+}

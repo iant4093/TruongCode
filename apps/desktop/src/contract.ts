@@ -1806,6 +1806,29 @@ export function readWorkspaceFile(path: string): Promise<WorkspaceFileContent> {
   return invoke<WorkspaceFileContent>('read_workspace_file', { path });
 }
 
+/**
+ * T59 image preview payload from `read_workspace_media`: an allowlisted image
+ * (PNG/JPEG/GIF/WebP/BMP/SVG) as standard padded base64 (no `data:` prefix).
+ * `bytes` is the decoded byte count; files over 8 MiB are rejected, never
+ * truncated. The command shares `read_workspace_file`'s path guard.
+ */
+export interface WorkspaceMedia {
+  path: string;
+  name: string;
+  /** One of image/png, image/jpeg, image/gif, image/webp, image/bmp, image/svg+xml. */
+  mime: string;
+  bytes: number;
+  base64: string;
+}
+
+/**
+ * T59: read an allowlisted workspace-relative image for the FileViewer's
+ * Preview mode (8 MiB cap; path-guarded; content sniffed against the type).
+ */
+export function readWorkspaceMedia(path: string): Promise<WorkspaceMedia> {
+  return invoke<WorkspaceMedia>('read_workspace_media', { path });
+}
+
 // ---------------------------------------------------------------------------
 // T32 — Open-in + workspace Files tree
 // ---------------------------------------------------------------------------

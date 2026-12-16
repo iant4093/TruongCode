@@ -84,6 +84,22 @@ describe('renderMarkdown', () => {
     expect(html).toContain('&lt;img src=x onerror=alert(2)&gt;');
   });
 
+  it('renders GFM task lists as disabled checkboxes and keeps raw inputs escaped', () => {
+    const html = renderMarkdown('- [x] done\n- [ ] todo\n');
+    expect((html.match(/<input/g) ?? []).length).toBe(2);
+    expect(html).toMatch(/<input[^>]*checked[^>]*>/);
+    expect(html).toMatch(/<input[^>]*type="checkbox"[^>]*>/);
+    expect((html.match(/disabled/g) ?? []).length).toBeGreaterThanOrEqual(2);
+    expect(html).toContain('done');
+    expect(html).toContain('todo');
+    // Raw HTML in Markdown stays escaped: an authored <input> is text, not a control.
+    const raw = renderMarkdown('<input type="text" value="x">');
+    expect(raw).not.toContain('<input');
+    expect(raw).toContain('&lt;input');
+    // GFM tables/charts still work alongside the task-list allowlist.
+    expect(renderMarkdown('| a |\n| - |\n| 1 |')).toContain('<table>');
+  });
+
   it('strips unsafe link and image URLs while keeping safe links', () => {
     const html = renderMarkdown(
       '[bad](javascript:alert(1)) [data](data:text/html;base64,PHNjcmlwdD4=) [safe](https://example.com) ![pic](javascript:alert(2))',

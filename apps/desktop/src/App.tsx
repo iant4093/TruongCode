@@ -8752,6 +8752,7 @@ export function App() {
           )}
           {state.fileViewerOpen && (
             <FileViewer
+              key={state.fileViewerPath}
               path={state.fileViewerPath}
               file={state.fileViewerFile}
               loading={state.fileViewerLoading}
@@ -8765,6 +8766,9 @@ export function App() {
               }}
               onReveal={(path) => {
                 void handleRevealInFiles(path);
+              }}
+              onOpenFile={(next) => {
+                void loadFileViewer(next);
               }}
             />
           )}
