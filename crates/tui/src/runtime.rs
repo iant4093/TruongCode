@@ -1256,6 +1256,12 @@ pub struct UndoReport {
 /// restored. With `None`, the most recently updated session that has a
 /// snapshot is chosen from `SqliteRepository::list_sessions`.
 ///
+/// This is the pre-T58 direct restore retained as a public helper. The CLI
+/// `undo`/`redo` commands use the durable T58-style history in
+/// [`crate::cli::history`] instead (which also captures redo points and walks
+/// back through multiple snapshots across processes); the TUI/desktop use
+/// `SnapshotHistory` in memory.
+///
 /// The workspace's own `.git` is never touched: the snapshot manager uses its
 /// hidden bare directory under the XDG state root.
 pub async fn undo(

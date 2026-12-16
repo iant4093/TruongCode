@@ -3,8 +3,9 @@
 //! The crate is split into three layers:
 //!
 //! * [`cli`] — the Clap surface of the `opencode-rs` binary (`tui`, `run`,
-//!   `sessions`, `undo`, `models`, `auth set`), headless NDJSON event output
-//!   and exit-code handling (T2.E1);
+//!   `sessions`, `undo`/`redo`, `export`/`import`, `review`, `mcp list`,
+//!   `agents list`, `commands list`, `doctor`, `models`, `auth set`), headless
+//!   NDJSON event output and exit-code handling (T2.E1, T84);
 //! * [`model_prompt`] — pure model-aware system prompt optimization mirroring
 //!   OpenCode's prompt plug-in (Muse Ember and Meta addenda composed from the
 //!   tracked `config/model_prompts/` assets);

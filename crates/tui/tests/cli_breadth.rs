@@ -1,0 +1,2762 @@
+//! T84 — CLI breadth integration tests.
+//!
+//! Every test runs the real `opencode-rs` binary against private temp
+//! workspace/config/data/state roots and never touches the real home directory,
+//! the network or provider API keys. The mock MCP server is this same test
+//! binary re-executed (`cli_breadth_mcp_stdio_entrypoint`).
+//!
+//! Coverage: `redo` + durable `undo` history, `export`/`import` (T20/T58 wire
+//! format), `review` (session snapshots, uncommitted work, branch, errors,
+//! read-only), `mcp list` (connected / disabled / failed), `agents list`,
+//! `commands list`, `models --json`, `sessions --search`/`--limit`, help and
+//! Clap parsing.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+
+use clap::{CommandFactory, Parser};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::process::Command as TokioCommand;
+use uuid::Uuid;
+
+use opencode_core::image::encode_base64;
+use opencode_core::message::{Message, MessagePart, Role, ToolResultImage};
+use opencode_core::mode::AgentMode;
+use opencode_core::normalize_path;
+use opencode_core::snapshot::{SnapshotManager, SnapshotRecord};
+use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
+use opencode_storage::snapshots::{workspace_hash, GitSnapshotManager};
+use opencode_tui::cli::{
+    AgentsArgs, AgentsCommand, Cli, CliReviewSource, Command as CliCommand, CommandsArgs,
+    CommandsCommand, DoctorArgs, ExportArgs, ImportArgs, ListArgs, McpArgs, McpCommand, ModelsArgs,
+    ReviewArgs, SessionsArgs, UndoArgs,
+};
+use opencode_tui::runtime::canonicalize_workspace;
+
+const TEST_MODEL: &str = "test-model";
+const EXPORTED_MODEL: &str = "test-exported";
+const MCP_MODE_ENV: &str = "OPENCODE_TUI_CLI_BREADTH_MCP_MODE";
+
+const DEFAULT_GLOBAL_CONFIG: &str =
+    "default_model = \"test-model\"\n\n[agents.explore]\nmodel = \"test-cheap\"\n";
+
+// ---------------------------------------------------------------------------
+// Mock stdio MCP server (this test binary re-executed)
+// ---------------------------------------------------------------------------
+
+/// When `OPENCODE_TUI_CLI_BREADTH_MCP_MODE` is set this test becomes a
+/// newline-delimited JSON-RPC MCP server; otherwise it is a no-op test.
+#[test]
+fn cli_breadth_mcp_stdio_entrypoint() {
+    if std::env::var(MCP_MODE_ENV).is_err() {
+        return;
+    }
+    run_mock_mcp_server();
+    std::process::exit(0);
+}
+
+fn run_mock_mcp_server() {
+    use std::io::BufRead as _;
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(message) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        let Some(id) = message.get("id").cloned() else {
+            // Notification (for example `notifications/initialized`).
+            continue;
+        };
+        let result = match method {
+            "initialize" => json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": { "tools": {}, "prompts": {}, "resources": {} },
+                "serverInfo": { "name": "cli-breadth-mock", "version": "0.1.0" },
+            }),
+            "tools/list" => json!({
+                "tools": [{
+                    "name": "ping",
+                    "description": "Ping the demo MCP server.",
+                    "inputSchema": { "type": "object", "properties": {} }
+                }]
+            }),
+            "prompts/list" => json!({
+                "prompts": [{
+                    "name": "review",
+                    "description": "Review a topic with the demo server",
+                    "arguments": [{ "name": "topic", "required": true }]
+                }]
+            }),
+            "resources/list" => json!({
+                "resources": [{
+                    "uri": "file:///demo.txt",
+                    "name": "demo",
+                    "mimeType": "text/plain"
+                }]
+            }),
+            "resources/templates/list" => json!({ "resourceTemplates": [] }),
+            other => {
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": format!("unknown method: {other}") }
+                });
+                let _ = writeln!(out, "{response}");
+                let _ = out.flush();
+                continue;
+            }
+        };
+        let response = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+        let _ = writeln!(out, "{response}");
+        let _ = out.flush();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Temp environment + process helpers
+// ---------------------------------------------------------------------------
+
+struct CliEnv {
+    root: TempDir,
+    workspace: PathBuf,
+    config_home: PathBuf,
+    data_home: PathBuf,
+    state_home: PathBuf,
+    home: PathBuf,
+    models_path: PathBuf,
+}
+
+impl CliEnv {
+    fn new() -> Self {
+        let root = TempDir::new().expect("create temp root");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("create workspace dir");
+        let workspace = canonicalize_workspace(&workspace).expect("canonicalize workspace");
+        let config_home = root.path().join("config-home");
+        let data_home = root.path().join("data-home");
+        let state_home = root.path().join("state-home");
+        let home = root.path().join("home");
+        for dir in [&config_home, &data_home, &state_home, &home] {
+            std::fs::create_dir_all(dir).expect("create temp root subdirectory");
+        }
+        let models_path = root.path().join("models.toml");
+        let env = Self {
+            root,
+            workspace,
+            config_home,
+            data_home,
+            state_home,
+            home,
+            models_path,
+        };
+        env.write_models();
+        env.set_global_config(DEFAULT_GLOBAL_CONFIG);
+        env
+    }
+
+    fn write_models(&self) {
+        let catalog = "\
+# Custom model catalog for CLI breadth tests.
+
+[[providers]]
+id = \"test\"
+kind = \"anthropic\"
+base_url = \"http://127.0.0.1:9\"
+api_key_env = \"TEST_API_KEY\"
+
+[[models]]
+id = \"test-model\"
+provider = \"test\"
+context_window = 200000
+max_output = 16384
+supports_thinking = true
+supports_caching = true
+input_cost_per_mtok = 1.5
+output_cost_per_mtok = 3.0
+
+[[models]]
+id = \"test-cheap\"
+provider = \"test\"
+context_window = 100000
+max_output = 8192
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0.25
+output_cost_per_mtok = 0.5
+
+[[models]]
+id = \"test-exported\"
+provider = \"test\"
+context_window = 64000
+max_output = 4096
+supports_thinking = false
+supports_caching = false
+input_cost_per_mtok = 0.0
+output_cost_per_mtok = 0.0
+";
+        std::fs::write(&self.models_path, catalog).expect("write custom models.toml");
+    }
+
+    fn global_config_path(&self) -> PathBuf {
+        self.config_home.join("opencode-rs").join("config.toml")
+    }
+
+    fn set_global_config(&self, text: &str) {
+        if let Some(parent) = self.global_config_path().parent() {
+            std::fs::create_dir_all(parent).expect("create global config dir");
+        }
+        std::fs::write(self.global_config_path(), text).expect("write global config.toml");
+    }
+
+    fn db_path(&self) -> PathBuf {
+        self.data_home.join("opencode-rs").join("opencode.db")
+    }
+
+    fn open_repository(&self) -> SqliteRepository {
+        SqliteRepository::open(self.db_path()).expect("open temp SQLite repository")
+    }
+
+    fn snapshot_manager(&self) -> GitSnapshotManager {
+        GitSnapshotManager::new(
+            self.workspace.clone(),
+            self.state_home.clone(),
+            self.db_path(),
+        )
+        .expect("build snapshot manager")
+    }
+
+    async fn seed_snapshot(&self, session_id: Uuid, files: &[&str]) -> SnapshotRecord {
+        let paths: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+        self.snapshot_manager()
+            .snapshot(session_id, Uuid::new_v4(), &paths)
+            .await
+            .expect("capture snapshot")
+    }
+
+    fn seed_session(&self, title: &str, model: &str) -> SessionRecord {
+        self.seed_session_in(title, model, &normalize_path(&self.workspace))
+    }
+
+    fn seed_session_in(&self, title: &str, model: &str, workspace: &str) -> SessionRecord {
+        self.open_repository()
+            .create_session(
+                &NewSession::new(workspace, model)
+                    .with_title(title)
+                    .with_mode(AgentMode::Build),
+            )
+            .expect("create seeded session")
+    }
+
+    fn seed_message(
+        &self,
+        session_id: Uuid,
+        role: Role,
+        parts: Vec<MessagePart>,
+        created_at: i64,
+    ) -> Message {
+        let message = Message::new(session_id, role, parts, created_at);
+        self.open_repository()
+            .append_message(&message)
+            .expect("append seeded message");
+        message
+    }
+
+    fn write_workspace_file(&self, relative: &str, content: &str) {
+        let path = self.workspace.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create workspace file parent");
+        }
+        std::fs::write(path, content).expect("write workspace file");
+    }
+
+    fn read_workspace_file(&self, relative: &str) -> String {
+        std::fs::read_to_string(self.workspace.join(relative)).expect("read workspace file")
+    }
+
+    fn sidecar_path(&self) -> PathBuf {
+        let hash = workspace_hash(&self.workspace);
+        self.state_home
+            .join("opencode-rs")
+            .join("cli-history")
+            .join(format!("{hash}.json"))
+    }
+
+    async fn run(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+        let mut command = TokioCommand::new(env!("CARGO_BIN_EXE_opencode-rs"));
+        command
+            .args(args)
+            .current_dir(&self.workspace)
+            .env("XDG_CONFIG_HOME", &self.config_home)
+            .env("XDG_DATA_HOME", &self.data_home)
+            .env("XDG_STATE_HOME", &self.state_home)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("APPDATA", &self.config_home)
+            .env("LOCALAPPDATA", &self.data_home)
+            .env("OPENCODE_RS_MODELS", &self.models_path)
+            .env("NO_COLOR", "1")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("TEST_API_KEY")
+            .env_remove("OPENCODE_RS_LOG")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        for (key, value) in extra_env {
+            command.env(*key, *value);
+        }
+        command.output().await.expect("run opencode-rs binary")
+    }
+
+    async fn run_json(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Value {
+        let output = self.run(args, extra_env).await;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "expected success for {args:?}\nstdout: {}\nstderr: {}",
+            stdout_of(&output),
+            stderr_of(&output)
+        );
+        serde_json::from_str(stdout_of(&output).trim())
+            .unwrap_or_else(|error| panic!("stdout is not JSON ({error}):\n{}", stdout_of(&output)))
+    }
+}
+
+fn stdout_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn assert_success(output: &Output, what: &str) {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{what} must succeed\nstdout: {}\nstderr: {}",
+        stdout_of(output),
+        stderr_of(output)
+    );
+}
+
+fn assert_clean_failure(output: &Output, what: &str, needle: &str) {
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{what} must exit 1\nstdout: {}\nstderr: {}",
+        stdout_of(output),
+        stderr_of(output)
+    );
+    let stderr = stderr_of(output);
+    assert!(
+        stderr.starts_with("error: "),
+        "{what} must print a clean `error:` line on stderr: {stderr}"
+    );
+    assert!(
+        stderr.to_lowercase().contains(&needle.to_lowercase()),
+        "{what} stderr must contain `{needle}`: {stderr}"
+    );
+    assert!(
+        stdout_of(output).trim().is_empty(),
+        "{what} must keep stdout clean on error: {}",
+        stdout_of(output)
+    );
+}
+
+fn short_id(id: Uuid) -> String {
+    id.to_string().chars().take(8).collect()
+}
+
+fn escape_toml(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn git(workspace: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(workspace)
+        .env("GIT_AUTHOR_NAME", "CLI Breadth Test")
+        .env("GIT_AUTHOR_EMAIL", "cli-breadth@example.invalid")
+        .env("GIT_COMMITTER_NAME", "CLI Breadth Test")
+        .env("GIT_COMMITTER_EMAIL", "cli-breadth@example.invalid")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .expect("spawn git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn find_file<'a>(review: &'a Value, path: &str) -> &'a Value {
+    review
+        .get("files")
+        .and_then(Value::as_array)
+        .and_then(|files| {
+            files
+                .iter()
+                .find(|file| file.get("path").and_then(Value::as_str) == Some(path))
+        })
+        .unwrap_or_else(|| panic!("review is missing file `{path}`: {review}"))
+}
+
+// ---------------------------------------------------------------------------
+// 1. Help + Clap parsing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn help_and_parse_cover_every_new_subcommand() {
+    let help = Cli::command().render_help().to_string();
+    for subcommand in [
+        "tui", "run", "sessions", "undo", "redo", "export", "import", "review", "mcp", "agents",
+        "commands", "doctor", "models", "auth",
+    ] {
+        assert!(
+            help.contains(subcommand),
+            "top-level help must document `{subcommand}`:\n{help}"
+        );
+    }
+    Cli::command().debug_assert();
+
+    for parent in ["mcp", "agents", "commands"] {
+        let mut command = Cli::command();
+        let sub = command
+            .find_subcommand_mut(parent)
+            .unwrap_or_else(|| panic!("`{parent}` subcommand exists"));
+        let parent_help = sub.render_help().to_string();
+        assert!(
+            parent_help.contains("list"),
+            "`{parent} --help` must document the `list` subcommand:\n{parent_help}"
+        );
+        let list = sub
+            .find_subcommand_mut("list")
+            .unwrap_or_else(|| panic!("`{parent} list` exists"));
+        let list_help = list.render_help().to_string();
+        assert!(
+            list_help.contains("--json"),
+            "`{parent} list --help` must document `--json`:\n{list_help}"
+        );
+    }
+
+    let session_id = Uuid::parse_str("11111111-2222-3333-4444-555555555555").expect("uuid");
+    let parsed = Cli::try_parse_from(["opencode-rs", "redo", "--session", &session_id.to_string()])
+        .expect("redo --session parses");
+    assert_eq!(
+        parsed.command,
+        Some(CliCommand::Redo(UndoArgs {
+            session: Some(session_id),
+            json: false,
+        }))
+    );
+    let parsed =
+        Cli::try_parse_from(["opencode-rs", "redo", "--json"]).expect("redo --json parses");
+    assert_eq!(
+        parsed.command,
+        Some(CliCommand::Redo(UndoArgs {
+            session: None,
+            json: true,
+        }))
+    );
+
+    let parsed = Cli::try_parse_from([
+        "opencode-rs",
+        "export",
+        &session_id.to_string(),
+        "-o",
+        "session.json",
+        "--json",
+    ])
+    .expect("export parses");
+    assert_eq!(
+        parsed.command,
+        Some(CliCommand::Export(ExportArgs {
+            session: Some(session_id),
+            output: Some(PathBuf::from("session.json")),
+            json: true,
+        }))
+    );
+
+    let parsed =
+        Cli::try_parse_from(["opencode-rs", "import", "in.json", "--json"]).expect("import parses");
+    assert_eq!(
+        parsed.command,
+        Some(CliCommand::Import(ImportArgs {
+            file: PathBuf::from("in.json"),
+            json: true,
+        }))
+    );
+
+    let parsed = Cli::try_parse_from([
+        "opencode-rs",
+        "review",
+        &session_id.to_string(),
+        "--source",
+        "branch",
+        "--base",
+        "main",
+        "--json",
+    ])
+    .expect("review parses");
+    assert_eq!(
+        parsed.command,
+        Some(CliCommand::Review(ReviewArgs {
+            session: Some(session_id),
+            source: CliReviewSource::Branch,
+            base: Some("main".to_owned()),
+            json: true,
+        }))
+    );
+    let default_review = Cli::try_parse_from(["opencode-rs", "review"]).expect("review defaults");
+    assert_eq!(
+        default_review.command,
+        Some(CliCommand::Review(ReviewArgs {
+            session: None,
+            source: CliReviewSource::Session,
+            base: None,
+            json: false,
+        }))
+    );
+
+    for (args, expected) in [
+        (
+            vec!["opencode-rs", "mcp", "list", "--json"],
+            CliCommand::Mcp(McpArgs {
+                command: McpCommand::List(ListArgs { json: true }),
+            }),
+        ),
+        (
+            vec!["opencode-rs", "agents", "list"],
+            CliCommand::Agents(AgentsArgs {
+                command: AgentsCommand::List(ListArgs { json: false }),
+            }),
+        ),
+        (
+            vec!["opencode-rs", "commands", "list", "--json"],
+            CliCommand::Commands(CommandsArgs {
+                command: CommandsCommand::List(ListArgs { json: true }),
+            }),
+        ),
+        (
+            vec!["opencode-rs", "doctor", "--json"],
+            CliCommand::Doctor(DoctorArgs { json: true }),
+        ),
+        (
+            vec!["opencode-rs", "models", "--json"],
+            CliCommand::Models(ModelsArgs { json: true }),
+        ),
+    ] {
+        let parsed = Cli::try_parse_from(args.iter().copied()).expect("list command parses");
+        assert_eq!(parsed.command, Some(expected));
+    }
+
+    let parsed = Cli::try_parse_from([
+        "opencode-rs",
+        "sessions",
+        "--search",
+        "login bug",
+        "--limit",
+        "5",
+        "--json",
+    ])
+    .expect("sessions --search parses");
+    assert_eq!(
+        parsed.command,
+        Some(CliCommand::Sessions(SessionsArgs {
+            json: true,
+            search: Some("login bug".to_owned()),
+            limit: Some(5),
+        }))
+    );
+
+    for args in [
+        vec!["opencode-rs", "review", "--source", "bogus"],
+        vec!["opencode-rs", "export", "-o"],
+        vec!["opencode-rs", "import"],
+        vec!["opencode-rs", "redo", "--session", "not-a-uuid"],
+        vec!["opencode-rs", "mcp"],
+        vec!["opencode-rs", "agents", "bogus"],
+        vec!["opencode-rs", "commands", "list", "--bogus"],
+        vec!["opencode-rs", "sessions", "--limit", "many"],
+    ] {
+        let error = Cli::try_parse_from(args.iter().copied())
+            .expect_err("invalid invocation must be a Clap parse error");
+        assert_eq!(error.exit_code(), 2, "expected parse error for {args:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `models --json`
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn models_json_lists_catalog_costs_caps_default_and_providers() {
+    let env = CliEnv::new();
+    let payload = env
+        .run_json(
+            &["models", "--json"],
+            &[("TEST_API_KEY", "super-secret-model-key")],
+        )
+        .await;
+    assert_eq!(payload["default_model"], json!(TEST_MODEL));
+    let models = payload["models"].as_array().expect("models array");
+    assert_eq!(models.len(), 3);
+    let primary = models
+        .iter()
+        .find(|model| model["id"] == json!(TEST_MODEL))
+        .expect("test-model present");
+    assert_eq!(primary["provider"], json!("test"));
+    assert_eq!(primary["context_window"], json!(200_000));
+    assert_eq!(primary["max_output"], json!(16_384));
+    assert_eq!(primary["supports_thinking"], json!(true));
+    assert_eq!(primary["supports_caching"], json!(true));
+    assert_eq!(primary["input_cost_per_mtok"], json!(1.5));
+    assert_eq!(primary["output_cost_per_mtok"], json!(3.0));
+    assert_eq!(primary["is_default"], json!(true));
+    let cheap = models
+        .iter()
+        .find(|model| model["id"] == json!("test-cheap"))
+        .expect("test-cheap present");
+    assert_eq!(cheap["is_default"], json!(false));
+    assert_eq!(cheap["supports_thinking"], json!(false));
+
+    let providers = payload["providers"].as_array().expect("providers array");
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0]["id"], json!("test"));
+    assert_eq!(providers[0]["kind"], json!("anthropic"));
+    assert_eq!(providers[0]["api_key_env"], json!("TEST_API_KEY"));
+    let raw = payload.to_string();
+    assert!(
+        !raw.contains("super-secret-model-key"),
+        "models --json must never print API key values: {raw}"
+    );
+
+    // Human output stays table-shaped and marks the default.
+    let human = env.run(&["models"], &[]).await;
+    assert_success(&human, "models");
+    let out = stdout_of(&human);
+    for needle in [
+        "MODEL",
+        "PROVIDER",
+        TEST_MODEL,
+        "test-cheap",
+        "Default for build mode: test-model",
+    ] {
+        assert!(
+            out.contains(needle),
+            "models table missing `{needle}`:\n{out}"
+        );
+    }
+    assert!(!out.contains("super-secret-model-key"));
+}
+
+// ---------------------------------------------------------------------------
+// 3. `agents list` + `commands list`
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agents_and_commands_list_builtins_custom_scopes_templates_and_notices() {
+    let env = CliEnv::new();
+
+    // Project agents (one overrides a global definition, one skipped with a notice).
+    let project_agents = env.workspace.join(".opencode").join("agents");
+    std::fs::create_dir_all(&project_agents).expect("project agents dir");
+    std::fs::write(
+        project_agents.join("reviewer.md"),
+        "---\ndescription: Project reviewer agent\nmode: primary\nmodel: test-exported\ntools: read, glob, grep\ntemperature: 0.2\n---\nPROJECT REVIEWER BODY\n",
+    )
+    .expect("write project reviewer");
+    std::fs::write(
+        project_agents.join("Bad Name.md"),
+        "---\ndescription: invalid name\n---\nSKIPPED\n",
+    )
+    .expect("write invalid agent");
+    let global_agents = env.config_home.join("opencode-rs").join("agents");
+    std::fs::create_dir_all(&global_agents).expect("global agents dir");
+    std::fs::write(
+        global_agents.join("reviewer.md"),
+        "---\ndescription: Global reviewer agent\nmode: subagent\n---\nGLOBAL REVIEWER BODY\n",
+    )
+    .expect("write global reviewer");
+    std::fs::write(
+        global_agents.join("planner.md"),
+        "---\ndescription: Global planner\nmode: all\ntools: read\n---\nPLANNER BODY\n",
+    )
+    .expect("write global planner");
+
+    let agents = env.run_json(&["agents", "list", "--json"], &[]).await;
+    let rows = agents["agents"].as_array().expect("agents array");
+    let names: Vec<&str> = rows
+        .iter()
+        .map(|row| row["name"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["build", "explore", "general", "planner", "reviewer"],
+        "built-ins first, then customs by name"
+    );
+    let build = &rows[0];
+    assert_eq!(build["mode"], json!("primary"));
+    assert_eq!(build["scope"], json!("builtin"));
+    assert_eq!(build["built_in"], json!(true));
+    assert_eq!(build["model"], Value::Null);
+    let explore = &rows[1];
+    assert_eq!(explore["mode"], json!("subagent"));
+    assert_eq!(explore["built_in"], json!(true));
+    assert_eq!(
+        explore["model"],
+        json!("test-cheap"),
+        "built-in Explore shows the configured [agents.explore] model"
+    );
+    assert_ne!(explore["model"], Value::Null);
+    let general = &rows[2];
+    assert_eq!(general["mode"], json!("subagent"));
+    assert_eq!(general["model"], Value::Null);
+    assert!(general["tools"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("except subagent"));
+
+    let planner = rows
+        .iter()
+        .find(|row| row["name"] == json!("planner"))
+        .expect("planner row");
+    assert_eq!(planner["scope"], json!("global"));
+    assert_eq!(planner["mode"], json!("all"));
+    assert_eq!(planner["built_in"], json!(false));
+    assert_eq!(planner["tools"], json!("Only: read"));
+    assert_eq!(planner["description"], json!("Global planner"));
+
+    let reviewer = rows
+        .iter()
+        .find(|row| row["name"] == json!("reviewer"))
+        .expect("reviewer row");
+    assert_eq!(
+        reviewer["scope"],
+        json!("project"),
+        "project overrides global"
+    );
+    assert_eq!(reviewer["mode"], json!("primary"));
+    assert_eq!(reviewer["model"], json!(EXPORTED_MODEL));
+    assert_eq!(reviewer["tools"], json!("Only: read, glob, grep"));
+    assert_eq!(reviewer["description"], json!("Project reviewer agent"));
+
+    let notices = agents["notices"].to_string();
+    assert!(
+        notices.contains("Bad Name") || notices.contains("invalid"),
+        "invalid agent must surface a loader notice: {notices}"
+    );
+    // Templates/bodies must not leak into the agent inventory.
+    let raw_agents = agents.to_string();
+    assert!(!raw_agents.contains("PROJECT REVIEWER BODY"));
+    assert!(!raw_agents.contains("GLOBAL REVIEWER BODY"));
+
+    // Human listing: table + loader notice on stderr, clean stdout.
+    let human_agents = env.run(&["agents", "list"], &[]).await;
+    assert_success(&human_agents, "agents list");
+    let out = stdout_of(&human_agents);
+    for needle in [
+        "NAME",
+        "MODE",
+        "SCOPE",
+        "reviewer",
+        "planner",
+        "explore",
+        "automatic",
+    ] {
+        assert!(
+            out.contains(needle),
+            "agents table missing `{needle}`:\n{out}"
+        );
+    }
+    assert!(
+        stderr_of(&human_agents).contains("warning: skipped"),
+        "agent notices must go to stderr: {}",
+        stderr_of(&human_agents)
+    );
+
+    // Commands: project release-notes overrides a shadowed global file; global
+    // helper stays; one malformed file is skipped with a notice.
+    let project_commands = env.workspace.join(".opencode").join("commands");
+    std::fs::create_dir_all(&project_commands).expect("project commands dir");
+    std::fs::write(
+        project_commands.join("release-notes.md"),
+        "---\ndescription: Draft release notes\nargument-hint: <version>\n---\nProject template for $ARGUMENTS\n",
+    )
+    .expect("write project release-notes");
+    std::fs::write(
+        project_commands.join("broken.md"),
+        "---\ndescription: [unterminated\n---\nbody\n",
+    )
+    .expect("write malformed command");
+    let global_commands = env.config_home.join("opencode-rs").join("commands");
+    std::fs::create_dir_all(&global_commands).expect("global commands dir");
+    std::fs::write(
+        global_commands.join("release-notes.md"),
+        "---\ndescription: Global release notes\n---\nGlobal template\n",
+    )
+    .expect("write global release-notes");
+    std::fs::write(
+        global_commands.join("ship.md"),
+        "---\ndescription: Ship it\n---\nShip template body\n",
+    )
+    .expect("write global ship");
+
+    let commands = env.run_json(&["commands", "list", "--json"], &[]).await;
+    let rows = commands["commands"].as_array().expect("commands array");
+    let builtin_names: Vec<&str> = rows
+        .iter()
+        .filter(|row| row["built_in"] == json!(true))
+        .map(|row| row["name"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        builtin_names,
+        vec!["plan", "build", "compact", "undo", "redo", "clear", "model", "sessions"]
+    );
+    let release_rows: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["name"] == json!("release-notes"))
+        .collect();
+    assert_eq!(
+        release_rows.len(),
+        2,
+        "both project and shadowed global files are listed"
+    );
+    assert_eq!(release_rows[0]["scope"], json!("project"));
+    assert_eq!(release_rows[0]["overrides_global"], json!(true));
+    assert_eq!(release_rows[0]["shadowed"], json!(false));
+    assert_eq!(release_rows[0]["hint"], json!("<version>"));
+    assert_eq!(release_rows[0]["description"], json!("Draft release notes"));
+    assert_eq!(
+        release_rows[0]["template"],
+        json!("Project template for $ARGUMENTS")
+    );
+    assert_eq!(release_rows[1]["scope"], json!("global"));
+    assert_eq!(release_rows[1]["shadowed"], json!(true));
+    assert_eq!(release_rows[1]["overrides_global"], json!(false));
+    assert_eq!(release_rows[1]["template"], json!("Global template"));
+    let ship = rows
+        .iter()
+        .find(|row| row["name"] == json!("ship"))
+        .expect("ship command");
+    assert_eq!(ship["scope"], json!("global"));
+    assert_eq!(ship["built_in"], json!(false));
+    assert_eq!(ship["template"], json!("Ship template body"));
+    assert!(
+        commands["notices"].to_string().contains("broken"),
+        "malformed command must be reported in notices: {}",
+        commands["notices"]
+    );
+    assert!(!rows.iter().any(|row| row["name"] == json!("broken")));
+
+    let human_commands = env.run(&["commands", "list"], &[]).await;
+    assert_success(&human_commands, "commands list");
+    let out = stdout_of(&human_commands);
+    for needle in [
+        "NAME",
+        "release-notes",
+        "project (overrides global)",
+        "global (shadowed)",
+        "<version>",
+        "ship",
+        "plan",
+    ] {
+        assert!(
+            out.contains(needle),
+            "commands table missing `{needle}`:\n{out}"
+        );
+    }
+    assert!(
+        stderr_of(&human_commands).contains("warning: skipped"),
+        "command notices must go to stderr: {}",
+        stderr_of(&human_commands)
+    );
+    // `--json` output stays pure JSON on stdout even with notices.
+    assert!(stderr_of(&env.run(&["commands", "list", "--json"], &[]).await).is_empty());
+    assert!(stderr_of(&env.run(&["agents", "list", "--json"], &[]).await).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 4. Durable undo/redo history
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_redo_are_durable_across_processes_and_clear_on_new_edit() {
+    let env = CliEnv::new();
+    let session = env.seed_session("History session", TEST_MODEL);
+
+    env.write_workspace_file("note.txt", "v0\n");
+    let first = env.seed_snapshot(session.id, &["note.txt"]).await;
+    env.write_workspace_file("note.txt", "v1\n");
+    let second = env.seed_snapshot(session.id, &["note.txt"]).await;
+    env.write_workspace_file("note.txt", "v2\n");
+
+    // First undo: restores the newest snapshot (v1) and keeps the pre-undo
+    // state (v2) as a hidden-Git redo point — no snapshots row is added.
+    let undo_one = env.run(&["undo"], &[]).await;
+    assert_success(&undo_one, "undo");
+    let out = stdout_of(&undo_one);
+    assert!(
+        out.contains(&format!(
+            "Restored snapshot {} for session {}",
+            short_id(second.id),
+            short_id(session.id)
+        )),
+        "undo output: {out}"
+    );
+    assert!(out.contains("note.txt"), "undo lists restored files: {out}");
+    assert_eq!(env.read_workspace_file("note.txt"), "v1\n");
+    let snapshot_ids = |env: &CliEnv| -> Vec<Uuid> {
+        let mut rows = env
+            .open_repository()
+            .list_snapshots(session.id)
+            .expect("list snapshot rows");
+        rows.reverse();
+        rows.into_iter().map(|snapshot| snapshot.id).collect()
+    };
+    assert_eq!(
+        snapshot_ids(&env),
+        vec![first.id, second.id],
+        "undo/redo redo points never become persisted snapshot rows"
+    );
+    let sidecar = env.sidecar_path();
+    assert!(
+        sidecar.is_file(),
+        "durable history sidecar must exist: {}",
+        sidecar.display()
+    );
+    let sidecar_text = std::fs::read_to_string(&sidecar).expect("read history sidecar");
+    for content in ["v0", "v1", "v2"] {
+        assert!(
+            !sidecar_text.contains(&format!("\"{content}")),
+            "history sidecar must hold metadata only, never file contents: {sidecar_text}"
+        );
+    }
+
+    // Second undo (JSON): walks back to the older snapshot (v0).
+    let undo_two = env.run_json(&["undo", "--json"], &[]).await;
+    assert_eq!(undo_two["action"], json!("undo"));
+    assert_eq!(undo_two["session_id"], json!(session.id));
+    assert_eq!(undo_two["snapshot_id"], json!(first.id));
+    assert_eq!(undo_two["restored_files"], json!(["note.txt"]));
+    assert_eq!(undo_two["undo_available"], json!(0));
+    assert_eq!(undo_two["redo_available"], json!(2));
+    assert_eq!(env.read_workspace_file("note.txt"), "v0\n");
+
+    // Repeated undo at the bottom re-restores idempotently (T58).
+    let undo_bottom = env
+        .run(&["undo", "--session", &session.id.to_string()], &[])
+        .await;
+    assert_success(&undo_bottom, "bottom undo");
+    assert!(stdout_of(&undo_bottom).contains("Restored snapshot"));
+    assert_eq!(env.read_workspace_file("note.txt"), "v0\n");
+    assert_eq!(snapshot_ids(&env), vec![first.id, second.id]);
+
+    // Redo across processes: v1 first, then v2; snapshot rows remain untouched.
+    let redo_one = env.run_json(&["redo", "--json"], &[]).await;
+    assert_eq!(redo_one["action"], json!("redo"));
+    assert_eq!(redo_one["session_id"], json!(session.id));
+    assert_eq!(redo_one["restored_files"], json!(["note.txt"]));
+    assert_eq!(redo_one["undo_available"], json!(1));
+    assert_eq!(redo_one["redo_available"], json!(1));
+    assert_eq!(env.read_workspace_file("note.txt"), "v1\n");
+    assert_eq!(snapshot_ids(&env), vec![first.id, second.id]);
+
+    let redo_two = env.run(&["redo"], &[]).await;
+    assert_success(&redo_two, "second redo");
+    assert!(stdout_of(&redo_two).starts_with("Redid snapshot "));
+    assert!(stdout_of(&redo_two).contains("note.txt"));
+    assert_eq!(env.read_workspace_file("note.txt"), "v2\n");
+    assert_eq!(snapshot_ids(&env), vec![first.id, second.id]);
+
+    let redo_none = env.run(&["redo"], &[]).await;
+    assert_clean_failure(&redo_none, "redo with nothing to redo", "nothing to redo");
+    assert_eq!(env.read_workspace_file("note.txt"), "v2\n");
+    let redo_json_none = env.run(&["redo", "--json"], &[]).await;
+    assert_clean_failure(
+        &redo_json_none,
+        "redo --json with nothing to redo",
+        "nothing to redo",
+    );
+
+    // Undo → redo → undo keeps cycling through the same snapshots.
+    assert_success(&env.run(&["undo"], &[]).await, "undo before cycle");
+    assert_eq!(env.read_workspace_file("note.txt"), "v1\n");
+    assert_success(&env.run(&["redo"], &[]).await, "redo in cycle");
+    assert_eq!(env.read_workspace_file("note.txt"), "v2\n");
+    let cycle = env.run_json(&["undo", "--json"], &[]).await;
+    assert_eq!(cycle["redo_available"], json!(1));
+    assert_eq!(env.read_workspace_file("note.txt"), "v1\n");
+
+    // A new persisted snapshot (a new edit/turn) invalidates redo and joins the
+    // undo branch. It is intentionally NOT a redo point row, so the history
+    // sidecar only had one point; the new row triggers redo invalidation.
+    env.write_workspace_file("note.txt", "v1.5\n");
+    let third = env.seed_snapshot(session.id, &["note.txt"]).await;
+    let invalidated = env.run(&["redo"], &[]).await;
+    assert_clean_failure(&invalidated, "redo after a new edit", "nothing to redo");
+    assert_eq!(env.read_workspace_file("note.txt"), "v1.5\n");
+    let after_edit = env.run(&["undo"], &[]).await;
+    assert_success(&after_edit, "undo after new edit");
+    assert!(stdout_of(&after_edit).contains(&short_id(third.id)));
+    assert_eq!(
+        env.read_workspace_file("note.txt"),
+        "v1.5\n",
+        "undoing the new edit restores its pre-edit snapshot"
+    );
+    let undo_now = env.run_json(&["undo", "--json"], &[]).await;
+    assert_eq!(undo_now["snapshot_id"], json!(first.id));
+    assert_eq!(undo_now["redo_available"], json!(2));
+    assert_eq!(env.read_workspace_file("note.txt"), "v0\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_redo_session_selection_and_clean_errors() {
+    let env = CliEnv::new();
+
+    // Fresh environment: clean errors, never a panic or stdout noise.
+    let fresh_undo = env.run(&["undo"], &[]).await;
+    assert_clean_failure(&fresh_undo, "undo on a fresh workspace", "no snapshot");
+    let fresh_redo = env.run(&["redo"], &[]).await;
+    assert_clean_failure(&fresh_redo, "redo on a fresh workspace", "nothing to redo");
+
+    // Session A and B each have a snapshot and an undo point.
+    let a = env.seed_session("Session A", TEST_MODEL);
+    env.write_workspace_file("a.txt", "a0\n");
+    env.seed_snapshot(a.id, &["a.txt"]).await;
+    env.write_workspace_file("a.txt", "a1\n");
+    let b = env.seed_session("Session B", TEST_MODEL);
+    env.write_workspace_file("b.txt", "b0\n");
+    env.seed_snapshot(b.id, &["b.txt"]).await;
+    env.write_workspace_file("b.txt", "b1\n");
+    // Session C has no snapshots: undo --session C must say "no snapshot".
+    let c = env.seed_session("Session C", TEST_MODEL);
+
+    // No --session picks the most recently updated session with a snapshot: B.
+    let undo_b = env.run_json(&["undo", "--json"], &[]).await;
+    assert_eq!(undo_b["session_id"], json!(b.id));
+    assert_eq!(env.read_workspace_file("b.txt"), "b0\n");
+
+    // Explicit session A undo.
+    let undo_a = env
+        .run_json(&["undo", "--session", &a.id.to_string(), "--json"], &[])
+        .await;
+    assert_eq!(undo_a["session_id"], json!(a.id));
+    assert_eq!(undo_a["redo_available"], json!(1));
+    assert_eq!(env.read_workspace_file("a.txt"), "a0\n");
+
+    // Without --session, redo picks the most recently undone session: A was
+    // undone after B, so A is redone first; then B.
+    let redo_a = env.run_json(&["redo", "--json"], &[]).await;
+    assert_eq!(redo_a["session_id"], json!(a.id));
+    assert_eq!(env.read_workspace_file("a.txt"), "a1\n");
+    let redo_b = env.run_json(&["redo", "--json"], &[]).await;
+    assert_eq!(redo_b["session_id"], json!(b.id));
+    assert_eq!(env.read_workspace_file("b.txt"), "b1\n");
+    assert_clean_failure(
+        &env.run(&["redo"], &[]).await,
+        "redo exhausted",
+        "nothing to redo",
+    );
+
+    // Explicit unknown session ids and no-snapshot/no-redo sessions are clean.
+    let unknown = Uuid::new_v4();
+    assert_clean_failure(
+        &env.run(&["undo", "--session", &unknown.to_string()], &[])
+            .await,
+        "undo unknown session",
+        "was not found",
+    );
+    assert_clean_failure(
+        &env.run(&["redo", "--session", &unknown.to_string()], &[])
+            .await,
+        "redo unknown session",
+        "was not found",
+    );
+    assert_clean_failure(
+        &env.run(&["undo", "--session", &c.id.to_string()], &[])
+            .await,
+        "undo session without snapshots",
+        "no snapshot",
+    );
+    assert_clean_failure(
+        &env.run(&["redo", "--session", &c.id.to_string()], &[])
+            .await,
+        "redo session without any undo",
+        "nothing to redo",
+    );
+
+    // Unknown session is rejected even if a valid session exists.
+    assert_clean_failure(
+        &env.run(&["undo", "--session", &unknown.to_string()], &[])
+            .await,
+        "undo unknown session while others exist",
+        "was not found",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupt_or_foreign_history_sidecar_never_blocks_undo() {
+    let env = CliEnv::new();
+    let session = env.seed_session("Corrupt sidecar", TEST_MODEL);
+    env.write_workspace_file("note.txt", "v0\n");
+    env.seed_snapshot(session.id, &["note.txt"]).await;
+    env.write_workspace_file("note.txt", "v1\n");
+
+    // A corrupt sidecar is ignored: undo still works and rewrites valid JSON.
+    let sidecar = env.sidecar_path();
+    std::fs::create_dir_all(sidecar.parent().expect("sidecar parent")).expect("sidecar dir");
+    std::fs::write(&sidecar, "{ this is not json").expect("write corrupt sidecar");
+    let undo = env.run(&["undo"], &[]).await;
+    assert_success(&undo, "undo with corrupt sidecar");
+    assert_eq!(env.read_workspace_file("note.txt"), "v0\n");
+    let rewritten: Value =
+        serde_json::from_str(&std::fs::read_to_string(&sidecar).expect("read sidecar"))
+            .expect("sidecar rewritten as valid JSON");
+    assert_eq!(rewritten["version"], json!(1));
+
+    // A sidecar with an unknown version is also ignored (fresh redo stack).
+    std::fs::write(&sidecar, r#"{"version": 999, "sessions": {}}"#).expect("write future sidecar");
+    let redo = env.run(&["redo"], &[]).await;
+    assert_clean_failure(&redo, "redo with ignored future sidecar", "nothing to redo");
+}
+
+// ---------------------------------------------------------------------------
+// 5. export / import
+// ---------------------------------------------------------------------------
+
+fn png_bytes() -> Vec<u8> {
+    // Only the PNG signature is required by the core MIME/magic validation.
+    vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]
+}
+
+fn rich_session(env: &CliEnv) -> (SessionRecord, Vec<Message>) {
+    let session = env.seed_session("  Export\tRoundtrip  ", EXPORTED_MODEL);
+    let image_data = encode_base64(&png_bytes());
+    let m1 = env.seed_message(
+        session.id,
+        Role::User,
+        vec![
+            MessagePart::Text {
+                text: "hello export".to_owned(),
+            },
+            MessagePart::Image {
+                media_type: "image/png".to_owned(),
+                data: image_data.clone(),
+                name: Some("../pic.png".to_owned()),
+            },
+        ],
+        1_700_000_000_001,
+    );
+    let m2 = env.seed_message(
+        session.id,
+        Role::Assistant,
+        vec![
+            MessagePart::Reasoning {
+                text: "thinking about it".to_owned(),
+                signature: Some("sig-123".to_owned()),
+            },
+            MessagePart::ToolCall {
+                call_id: "call_1".to_owned(),
+                name: "read".to_owned(),
+                arguments: json!({ "path": "note.txt" }),
+            },
+            MessagePart::StepMeta {
+                model_id: EXPORTED_MODEL.to_owned(),
+                input_tokens: 10,
+                output_tokens: 20,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cost_usd: 0.0125,
+            },
+        ],
+        1_700_000_000_002,
+    );
+    let m3 = env.seed_message(
+        session.id,
+        Role::Tool,
+        vec![MessagePart::ToolResult {
+            call_id: "call_1".to_owned(),
+            name: "read".to_owned(),
+            output: "file body".to_owned(),
+            is_error: false,
+            truncated: false,
+            images: vec![ToolResultImage::new(
+                "image/png",
+                image_data.clone(),
+                Some("shot.png".to_owned()),
+            )],
+        }],
+        1_700_000_000_003,
+    );
+    let m4 = env.seed_message(
+        session.id,
+        Role::Assistant,
+        vec![MessagePart::Compaction {
+            summary: "compacted summary".to_owned(),
+            compacted_up_to_message_id: m2.id,
+        }],
+        1_700_000_000_004,
+    );
+    let m5 = env.seed_message(
+        session.id,
+        Role::Assistant,
+        vec![MessagePart::Text {
+            text: "done".to_owned(),
+        }],
+        1_700_000_000_005,
+    );
+    (session, vec![m1, m2, m3, m4, m5])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_import_roundtrip_preserves_parts_and_creates_fresh_session() {
+    let env = CliEnv::new();
+    let (source, source_messages) = rich_session(&env);
+
+    // Default export (no args) picks the most recent session in the workspace
+    // and writes the deterministic T20 payload to stdout.
+    let first = env.run(&["export"], &[]).await;
+    assert_success(&first, "export default");
+    let first_payload: Value = serde_json::from_str(stdout_of(&first).trim()).expect("export JSON");
+    assert_eq!(
+        first_payload["session"]["id"],
+        json!(source.id),
+        "default export picks the newest workspace session"
+    );
+    assert_eq!(
+        first_payload["workspace_path"],
+        json!(normalize_path(&env.workspace))
+    );
+    assert_eq!(
+        first_payload["session"]["title"],
+        json!("  Export\tRoundtrip  ")
+    );
+    assert_eq!(first_payload["session"]["model_id"], json!(EXPORTED_MODEL));
+    assert_eq!(first_payload["session"]["mode"], json!("build"));
+    assert_eq!(
+        first_payload["messages"]
+            .as_array()
+            .expect("messages")
+            .len(),
+        5
+    );
+    let export_keys: Vec<&str> = first_payload
+        .as_object()
+        .expect("export object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    for key in ["session", "workspace_path", "messages"] {
+        assert!(
+            export_keys.contains(&key),
+            "export missing `{key}`: {export_keys:?}"
+        );
+    }
+    for key in [
+        "id",
+        "parent_id",
+        "title",
+        "mode",
+        "model_id",
+        "created_at",
+        "updated_at",
+    ] {
+        assert!(
+            first_payload["session"].get(key).is_some(),
+            "export session missing `{key}`"
+        );
+    }
+    assert_eq!(
+        first_payload["messages"][0]["parts"][1]["type"],
+        json!("image")
+    );
+    assert_eq!(
+        first_payload["messages"][1]["parts"][1]["type"],
+        json!("tool_call")
+    );
+    assert_eq!(
+        first_payload["messages"][2]["parts"][0]["images"][0]["name"],
+        json!("shot.png")
+    );
+    assert_eq!(
+        first_payload["messages"][3]["parts"][0]["type"],
+        json!("compaction")
+    );
+
+    // Deterministic: exporting the same session twice is byte-identical.
+    let second = env.run(&["export", &source.id.to_string()], &[]).await;
+    assert_success(&second, "export explicit session");
+    assert_eq!(
+        stdout_of(&first),
+        stdout_of(&second),
+        "export must be deterministic"
+    );
+    // `--json` without -o still prints the export payload itself.
+    let with_json_flag = env
+        .run(&["export", &source.id.to_string(), "--json"], &[])
+        .await;
+    assert_success(&with_json_flag, "export --json to stdout");
+    assert_eq!(stdout_of(&first), stdout_of(&with_json_flag));
+
+    // Export to a file (human confirmation + --json summary).
+    let out_path = env.root.path().join("exported.json");
+    let out_path_str = out_path.to_string_lossy().into_owned();
+    let to_file = env
+        .run(
+            &["export", &source.id.to_string(), "-o", &out_path_str],
+            &[],
+        )
+        .await;
+    assert_success(&to_file, "export -o");
+    assert!(stdout_of(&to_file).contains("Exported session"));
+    assert!(stdout_of(&to_file).contains(&out_path_str));
+    assert!(stdout_of(&to_file).contains("5 messages"));
+    let file_payload = std::fs::read_to_string(&out_path).expect("read exported file");
+    assert_eq!(file_payload, stdout_of(&first));
+    // No temp files remain beside the destination.
+    let leftovers: Vec<String> = std::fs::read_dir(env.root.path())
+        .expect("read root")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "atomic export left temp files: {leftovers:?}"
+    );
+
+    let summary_path = env.root.path().join("exported2.json");
+    let summary_path_str = summary_path.to_string_lossy().into_owned();
+    let summary = env
+        .run_json(
+            &[
+                "export",
+                &source.id.to_string(),
+                "-o",
+                &summary_path_str,
+                "--json",
+            ],
+            &[],
+        )
+        .await;
+    assert_eq!(summary["session_id"], json!(source.id));
+    assert_eq!(summary["messages"], json!(5));
+    assert_eq!(summary["title"], json!("  Export\tRoundtrip  "));
+    assert_eq!(
+        summary["bytes"],
+        json!(std::fs::read_to_string(&summary_path).expect("read").len())
+    );
+    assert_eq!(summary["path"], json!(summary_path_str));
+
+    // --- import: hash the source's title/workspace to prove what is ignored. ---
+    let mut payload = first_payload.clone();
+    payload["workspace_path"] = json!("/somewhere/else/project");
+    payload["session"]["id"] = json!(Uuid::new_v4());
+    payload["session"]["title"] = json!("  My\tImported\nTitle  ");
+    let import_path = env.root.path().join("to-import.json");
+    std::fs::write(
+        &import_path,
+        serde_json::to_string_pretty(&payload).expect("serialize"),
+    )
+    .expect("write import file");
+
+    // Without a provider key the exported model is unavailable: falls back to
+    // the configured current model. `--json` reports the result.
+    let imported = env
+        .run_json(&["import", &import_path.to_string_lossy(), "--json"], &[])
+        .await;
+    let imported_id = Uuid::parse_str(imported["session_id"].as_str().expect("session id"))
+        .expect("imported uuid");
+    assert_ne!(imported_id, source.id);
+    assert_eq!(imported["title"], json!("My Imported Title"));
+    assert_eq!(imported["messages"], json!(5));
+    assert_eq!(imported["parts"], json!(8));
+    assert_eq!(imported["mode"], json!("build"));
+    assert_eq!(
+        imported["model_id"],
+        json!(TEST_MODEL),
+        "missing key → current model"
+    );
+    assert_eq!(
+        imported["workspace_path"],
+        json!(normalize_path(&env.workspace)),
+        "source workspace is ignored; import targets the current workspace"
+    );
+    assert_ne!(imported["workspace_path"], json!("/somewhere/else/project"));
+
+    let repository = env.open_repository();
+    assert_eq!(repository.list_sessions().expect("sessions").len(), 2);
+    let stored = repository
+        .get_session(imported_id)
+        .expect("get imported session")
+        .expect("imported session row");
+    assert_eq!(stored.title, "My Imported Title");
+    assert_eq!(stored.workspace_path, normalize_path(&env.workspace));
+    assert_eq!(stored.model_id, TEST_MODEL);
+    let messages = repository
+        .load_messages(imported_id)
+        .expect("load imported messages");
+    assert_eq!(messages.len(), 5);
+    assert_eq!(
+        messages[0].created_at, 1_700_000_000_001,
+        "message timestamps preserved"
+    );
+    assert_eq!(messages[4].created_at, 1_700_000_000_005);
+    // Fresh ids, order and parts preserved; source session/message ids never reused.
+    for message in &messages {
+        assert_ne!(message.id, source_messages[0].id);
+        assert_eq!(message.session_id, imported_id);
+        for original in &source_messages {
+            assert_ne!(message.id, original.id);
+        }
+    }
+    assert_eq!(
+        messages[0].parts,
+        source_messages[0]
+            .parts
+            .clone()
+            .into_iter()
+            .map(|part| match part {
+                MessagePart::Image {
+                    media_type,
+                    data,
+                    name: _,
+                } => MessagePart::Image {
+                    media_type,
+                    data,
+                    name: Some("pic.png".to_owned()),
+                },
+                other => other,
+            })
+            .collect::<Vec<_>>(),
+        "text and image parts round-trip (display name sanitized to a basename)"
+    );
+    assert_eq!(messages[1].parts[0], source_messages[1].parts[0]);
+    assert_eq!(messages[1].parts[1], source_messages[1].parts[1]);
+    assert_eq!(messages[1].parts[2], source_messages[1].parts[2]);
+    assert_eq!(messages[2].parts[0], source_messages[2].parts[0]);
+    assert_eq!(
+        messages[2].parts[0],
+        MessagePart::ToolResult {
+            call_id: "call_1".to_owned(),
+            name: "read".to_owned(),
+            output: "file body".to_owned(),
+            is_error: false,
+            truncated: false,
+            images: vec![ToolResultImage::new(
+                "image/png",
+                encode_base64(&png_bytes()),
+                Some("shot.png".to_owned())
+            )],
+        }
+    );
+    assert_eq!(
+        messages[3].parts[0],
+        MessagePart::Compaction {
+            summary: "compacted summary".to_owned(),
+            compacted_up_to_message_id: messages[1].id,
+        },
+        "compaction pointer must be remapped to the imported message id"
+    );
+    assert_eq!(messages[4].parts, source_messages[4].parts);
+
+    // With a usable provider key, the exported model id is preserved instead.
+    let imported_with_key = env
+        .run_json(
+            &["import", &import_path.to_string_lossy(), "--json"],
+            &[("TEST_API_KEY", "super-secret-import-key")],
+        )
+        .await;
+    assert_eq!(imported_with_key["model_id"], json!(EXPORTED_MODEL));
+    assert_ne!(imported_with_key["session_id"], imported["session_id"]);
+    let raw = imported_with_key.to_string();
+    assert!(!raw.contains("super-secret-import-key"));
+    assert_eq!(
+        env.open_repository()
+            .list_sessions()
+            .expect("sessions")
+            .len(),
+        3
+    );
+
+    // Human import output includes the full id, title and message count.
+    let human_import = env
+        .run(&["import", &import_path.to_string_lossy()], &[])
+        .await;
+    assert_success(&human_import, "import human");
+    let out = stdout_of(&human_import);
+    assert!(out.contains("Imported session "), "import output: {out}");
+    assert!(out.contains("My Imported Title"));
+    assert!(out.contains("messages: 5 (8 parts)"));
+    assert_eq!(
+        env.open_repository()
+            .list_sessions()
+            .expect("sessions")
+            .len(),
+        4
+    );
+    assert!(
+        !out.contains("super-secret"),
+        "import must never print provider secrets: {out}"
+    );
+
+    // Re-exporting the imported session round-trips the parts and the new ids.
+    let reexport = env
+        .run(&["export", imported_id.to_string().as_str()], &[])
+        .await;
+    assert_success(&reexport, "re-export imported");
+    let reexport_payload: Value =
+        serde_json::from_str(stdout_of(&reexport).trim()).expect("re-export JSON");
+    assert_eq!(reexport_payload["session"]["id"], json!(imported_id));
+    assert_eq!(
+        reexport_payload["session"]["title"],
+        json!("My Imported Title")
+    );
+    assert_eq!(
+        reexport_payload["messages"]
+            .as_array()
+            .expect("messages")
+            .len(),
+        5
+    );
+    assert_eq!(
+        reexport_payload["messages"][3]["parts"][0]["compacted_up_to_message_id"],
+        json!(messages[1].id)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_and_import_validate_inputs_and_leave_no_partial_state() {
+    let env = CliEnv::new();
+    let session = env.seed_session("Only session", TEST_MODEL);
+    env.seed_message(
+        session.id,
+        Role::User,
+        vec![MessagePart::Text {
+            text: "hi".to_owned(),
+        }],
+        1_700_000_000_001,
+    );
+    env.seed_message(
+        session.id,
+        Role::Assistant,
+        vec![MessagePart::Text {
+            text: "hello".to_owned(),
+        }],
+        1_700_000_000_002,
+    );
+    let exported = env.run(&["export"], &[]).await;
+    assert_success(&exported, "seed export");
+    let base: Value = serde_json::from_str(stdout_of(&exported).trim()).expect("export JSON");
+
+    // --- export errors ------------------------------------------------------
+    assert_clean_failure(
+        &env.run(&["export", &Uuid::new_v4().to_string()], &[]).await,
+        "export unknown session",
+        "was not found",
+    );
+    let directory = env.root.path().join("a-directory");
+    std::fs::create_dir_all(&directory).expect("create dir");
+    assert_clean_failure(
+        &env.run(&["export", "-o", &directory.to_string_lossy()], &[])
+            .await,
+        "export to a directory",
+        "is a directory",
+    );
+    let missing_parent = env.root.path().join("missing").join("out.json");
+    assert_clean_failure(
+        &env.run(&["export", "-o", &missing_parent.to_string_lossy()], &[])
+            .await,
+        "export with missing parent dir",
+        "parent directory",
+    );
+    let empty_env = CliEnv::new();
+    assert_clean_failure(
+        &empty_env.run(&["export"], &[]).await,
+        "export with no sessions",
+        "no sessions in this workspace",
+    );
+
+    // --- import errors: all validated before any row is created -------------
+    let sessions_before = env
+        .open_repository()
+        .list_sessions()
+        .expect("sessions")
+        .len();
+    assert_eq!(sessions_before, 1);
+
+    let missing = env.root.path().join("nope.json");
+    assert_clean_failure(
+        &env.run(&["import", &missing.to_string_lossy()], &[]).await,
+        "import missing file",
+        "was not found",
+    );
+
+    let directory_json = env.root.path().join("folder.json");
+    std::fs::create_dir_all(&directory_json).expect("create .json dir");
+    assert_clean_failure(
+        &env.run(&["import", &directory_json.to_string_lossy()], &[])
+            .await,
+        "import directory",
+        "directory",
+    );
+
+    let not_json = env.root.path().join("session.txt");
+    std::fs::write(&not_json, "{}").expect("write txt");
+    assert_clean_failure(
+        &env.run(&["import", &not_json.to_string_lossy()], &[]).await,
+        "import non-.json file",
+        ".json",
+    );
+
+    let write_file = |name: &str, content: &str| -> PathBuf {
+        let path = env.root.path().join(name);
+        std::fs::write(&path, content).expect("write invalid import");
+        path
+    };
+
+    let empty = write_file("empty.json", "   \n");
+    assert_clean_failure(
+        &env.run(&["import", &empty.to_string_lossy()], &[]).await,
+        "import empty file",
+        "empty",
+    );
+    let bad_json = write_file("bad.json", "{ not json");
+    assert_clean_failure(
+        &env.run(&["import", &bad_json.to_string_lossy()], &[]).await,
+        "import malformed JSON",
+        "not valid JSON",
+    );
+    let wrong_shape = write_file("shape.json", r#"{"session": {}, "messages": "nope"}"#);
+    assert_clean_failure(
+        &env.run(&["import", &wrong_shape.to_string_lossy()], &[])
+            .await,
+        "import wrong shape",
+        "not a valid TruongCode session export",
+    );
+
+    let mut duplicate = base.clone();
+    duplicate["messages"][0]["id"] = duplicate["messages"][1]["id"].clone();
+    let duplicate_path = write_file("duplicate.json", &duplicate.to_string());
+    assert_clean_failure(
+        &env.run(&["import", &duplicate_path.to_string_lossy()], &[])
+            .await,
+        "import duplicate message ids",
+        "duplicate message ids",
+    );
+
+    let mut bad_role = base.clone();
+    bad_role["messages"][0]["role"] = json!("overlord");
+    let bad_role_path = write_file("role.json", &bad_role.to_string());
+    assert_clean_failure(
+        &env.run(&["import", &bad_role_path.to_string_lossy()], &[])
+            .await,
+        "import invalid role",
+        "not a valid TruongCode session export",
+    );
+
+    let mut bad_time = base.clone();
+    bad_time["messages"][0]["created_at"] = json!(-5);
+    let bad_time_path = write_file("time.json", &bad_time.to_string());
+    assert_clean_failure(
+        &env.run(&["import", &bad_time_path.to_string_lossy()], &[])
+            .await,
+        "import negative message timestamp",
+        "invalid timestamp",
+    );
+
+    let mut bad_session_time = base.clone();
+    bad_session_time["session"]["created_at"] = json!(-1);
+    let bad_session_time_path = write_file("session-time.json", &bad_session_time.to_string());
+    assert_clean_failure(
+        &env.run(&["import", &bad_session_time_path.to_string_lossy()], &[])
+            .await,
+        "import negative session timestamp",
+        "invalid session timestamp",
+    );
+
+    let mut bad_call = base.clone();
+    bad_call["messages"][0]["parts"] = json!([{
+        "type": "tool_call",
+        "call_id": "  ",
+        "name": "read",
+        "arguments": {}
+    }]);
+    let bad_call_path = write_file("call.json", &bad_call.to_string());
+    assert_clean_failure(
+        &env.run(&["import", &bad_call_path.to_string_lossy()], &[])
+            .await,
+        "import empty tool call id",
+        "empty tool call id",
+    );
+
+    let mut bad_image = base.clone();
+    bad_image["messages"][0]["parts"] = json!([{
+        "type": "image",
+        "media_type": "image/png",
+        "data": encode_base64(b"GIF89a-not-a-png"),
+        "name": "mismatch.png"
+    }]);
+    let bad_image_path = write_file("image.json", &bad_image.to_string());
+    assert_clean_failure(
+        &env.run(&["import", &bad_image_path.to_string_lossy()], &[])
+            .await,
+        "import MIME-mismatched image",
+        "invalid image attachment",
+    );
+
+    let mut too_many_images = base.clone();
+    let image_part = json!({
+        "type": "image",
+        "media_type": "image/png",
+        "data": encode_base64(&png_bytes()),
+        "name": "a.png"
+    });
+    too_many_images["messages"][0]["parts"] = Value::Array(vec![image_part; 5]);
+    let too_many_path = write_file("many-images.json", &too_many_images.to_string());
+    assert_clean_failure(
+        &env.run(&["import", &too_many_path.to_string_lossy()], &[])
+            .await,
+        "import too many images",
+        "too many images",
+    );
+
+    let mut bad_tool_image = base.clone();
+    bad_tool_image["messages"][0]["role"] = json!("tool");
+    bad_tool_image["messages"][0]["parts"] = json!([{
+        "type": "tool_result",
+        "call_id": "c1",
+        "name": "browser_screenshot",
+        "output": "shot",
+        "images": [{ "media_type": "image/png", "data": "not base64", "name": "x.png" }]
+    }]);
+    let bad_tool_image_path = write_file("tool-image.json", &bad_tool_image.to_string());
+    assert_clean_failure(
+        &env.run(&["import", &bad_tool_image_path.to_string_lossy()], &[])
+            .await,
+        "import invalid tool-result image",
+        "invalid tool-result image",
+    );
+
+    let mut too_many_messages = base.clone();
+    let one_message = json!({
+        "role": "user",
+        "parts": [{ "type": "text", "text": "x" }]
+    });
+    too_many_messages["messages"] = Value::Array(vec![one_message; 10_001]);
+    let too_many_messages_path = write_file("many-messages.json", &too_many_messages.to_string());
+    assert_clean_failure(
+        &env.run(&["import", &too_many_messages_path.to_string_lossy()], &[])
+            .await,
+        "import too many messages",
+        "too many messages",
+    );
+
+    // No invalid import created a session (or a partial message row).
+    let repository = env.open_repository();
+    assert_eq!(repository.list_sessions().expect("sessions").len(), 1);
+    assert_eq!(
+        repository
+            .load_messages(session.id)
+            .expect("messages")
+            .len(),
+        2
+    );
+
+    // Valid import still works afterwards (atomic failure left no residue).
+    let valid_path = env.root.path().join("valid.json");
+    std::fs::write(&valid_path, base.to_string()).expect("write valid import");
+    let valid = env
+        .run(&["import", &valid_path.to_string_lossy()], &[])
+        .await;
+    assert_success(&valid, "valid import after rejected imports");
+    assert_eq!(
+        env.open_repository()
+            .list_sessions()
+            .expect("sessions")
+            .len(),
+        2
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. review
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_session_source_lists_changed_files_with_counts_and_baseline() {
+    let env = CliEnv::new();
+    let session = env.seed_session("Review session", TEST_MODEL);
+
+    env.write_workspace_file("tracked.txt", "line one\nline two\n");
+    env.seed_snapshot(session.id, &["tracked.txt"]).await;
+    env.write_workspace_file("tracked.txt", "line one\nline two changed\n");
+    // Created after the baseline snapshot and never snapshotted: NOT in scope.
+    env.write_workspace_file("unrelated.txt", "not touched by the session\n");
+
+    let review = env
+        .run_json(&["review", &session.id.to_string(), "--json"], &[])
+        .await;
+    assert_eq!(review["source"], json!("session"));
+    assert_eq!(review["session_id"], json!(session.id));
+    assert_eq!(review["baseline"]["snapshots"], json!(1));
+    assert!(review["baseline"]["snapshot_id"].is_string());
+    let files = review["files"].as_array().expect("files");
+    assert_eq!(
+        files.len(),
+        1,
+        "only session snapshot paths are reviewed: {review}"
+    );
+    let file = &files[0];
+    assert_eq!(file["path"], json!("tracked.txt"));
+    assert_eq!(file["status"], json!("modified"));
+    assert_eq!(file["additions"], json!(1));
+    assert_eq!(file["deletions"], json!(1));
+    assert_eq!(file["binary"], json!(false));
+    assert_eq!(file["truncated"], json!(false));
+    let diff = file["diff"].as_str().expect("diff");
+    assert!(diff.contains("-line two"), "diff: {diff}");
+    assert!(diff.contains("+line two changed"), "diff: {diff}");
+    assert_eq!(review["totals"]["files"], json!(1));
+    assert_eq!(review["totals"]["additions"], json!(1));
+    assert_eq!(review["totals"]["deletions"], json!(1));
+    assert_eq!(review["totals"]["truncated"], json!(false));
+
+    // Human summary: baseline, file row with status + counts, totals, no diff.
+    let human = env.run(&["review", &session.id.to_string()], &[]).await;
+    assert_success(&human, "review session human");
+    let out = stdout_of(&human);
+    for needle in [
+        "Review source: session",
+        "Baseline: snapshot",
+        "STATUS",
+        "ADDED",
+        "DELETED",
+        "modified",
+        "+1",
+        "-1",
+        "tracked.txt",
+        "Totals: 1 file, +1 -1",
+        "Unified diffs are omitted here",
+    ] {
+        assert!(
+            out.contains(needle),
+            "review summary missing `{needle}`:\n{out}"
+        );
+    }
+    assert!(
+        !out.contains("unrelated.txt"),
+        "out-of-scope file leaked: {out}"
+    );
+    assert!(
+        !out.contains("@@"),
+        "human review summary must not dump the diff: {out}"
+    );
+
+    // No --session: picks the most recent workspace session with a snapshot.
+    let implicit = env.run_json(&["review", "--json"], &[]).await;
+    assert_eq!(implicit["session_id"], json!(session.id));
+
+    // A session with no snapshots is a valid empty review (exit 0) when passed
+    // explicitly; `--source session` human output explains the missing baseline.
+    let empty_session = env.seed_session("Empty session", TEST_MODEL);
+    let empty = env
+        .run(&["review", &empty_session.id.to_string()], &[])
+        .await;
+    assert_success(&empty, "review session without snapshots");
+    let out = stdout_of(&empty);
+    assert!(out.contains("Baseline: none"), "empty review output: {out}");
+    assert!(out.contains("No changes."), "empty review output: {out}");
+    assert!(
+        out.contains("Totals: 0 files, +0 -0"),
+        "empty review output: {out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_git_uncommitted_and_branch_sources_are_real_and_read_only() {
+    let env = CliEnv::new();
+    git(&env.workspace, &["init", "-q", "-b", "main"]);
+    env.write_workspace_file("base.txt", "line one\nline two\n");
+    git(&env.workspace, &["add", "base.txt"]);
+    git(&env.workspace, &["commit", "-q", "-m", "initial"]);
+    git(&env.workspace, &["checkout", "-q", "-b", "feature"]);
+    env.write_workspace_file("base.txt", "line one\nline two feature\n");
+    env.write_workspace_file("src.txt", "brand new tracked file\n");
+    git(&env.workspace, &["add", "base.txt", "src.txt"]);
+    git(&env.workspace, &["commit", "-q", "-m", "feature work"]);
+
+    // Session snapshot change + uncommitted/untracked work on top.
+    let session = env.seed_session("Git review session", TEST_MODEL);
+    env.write_workspace_file("session.txt", "before\n");
+    env.seed_snapshot(session.id, &["session.txt"]).await;
+    env.write_workspace_file("session.txt", "after\n");
+    env.write_workspace_file("base.txt", "line one\nline two uncommitted\n");
+    env.write_workspace_file("new.txt", "untracked text\n");
+    std::fs::write(env.workspace.join("blob.bin"), [0u8, 1, 2, 3, 0, 5]).expect("write binary");
+
+    let status_before = git(&env.workspace, &["status", "--porcelain=v1"]);
+    let head_before = git(&env.workspace, &["rev-parse", "HEAD"]);
+    let index_before = git(&env.workspace, &["diff", "--cached", "--name-only"]);
+    assert!(
+        status_before.contains("new.txt"),
+        "fixture status: {status_before}"
+    );
+
+    // --- uncommitted source -------------------------------------------------
+    let uncommitted = env
+        .run_json(&["review", "--source", "uncommitted", "--json"], &[])
+        .await;
+    assert_eq!(uncommitted["source"], json!("uncommitted"));
+    assert_eq!(uncommitted["is_git"], json!(true));
+    assert_eq!(uncommitted["current_branch"], json!("feature"));
+    assert_eq!(uncommitted["label"], json!("Working tree"));
+    assert_eq!(uncommitted["base"], Value::Null);
+    let base_file = find_file(&uncommitted, "base.txt");
+    assert_eq!(base_file["status"], json!("modified"));
+    assert_eq!(base_file["additions"], json!(1));
+    assert_eq!(base_file["deletions"], json!(1));
+    assert!(base_file["diff"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("line two uncommitted"));
+    let new_file = find_file(&uncommitted, "new.txt");
+    assert_eq!(new_file["status"], json!("added"));
+    assert!(new_file["diff"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("+untracked text"));
+    let session_file = find_file(&uncommitted, "session.txt");
+    assert_eq!(session_file["status"], json!("added"));
+    let blob = find_file(&uncommitted, "blob.bin");
+    assert_eq!(blob["status"], json!("added"));
+    assert_eq!(
+        blob["binary"],
+        json!(true),
+        "binary file reported without a patch: {blob}"
+    );
+    assert_eq!(blob["diff"], json!(""));
+    assert!(
+        uncommitted["files"]
+            .as_array()
+            .expect("files")
+            .iter()
+            .all(|file| file["path"] != json!("src.txt")),
+        "committed feature file must not appear in uncommitted review"
+    );
+
+    let human_uncommitted = env.run(&["review", "--source", "uncommitted"], &[]).await;
+    assert_success(&human_uncommitted, "review uncommitted human");
+    let out = stdout_of(&human_uncommitted);
+    for needle in [
+        "Review source: uncommitted",
+        "Working tree",
+        "branch feature",
+        "modified",
+        "added",
+        "binary",
+        "base.txt",
+        "new.txt",
+        "blob.bin",
+        "Totals:",
+    ] {
+        assert!(
+            out.contains(needle),
+            "uncommitted summary missing `{needle}`:\n{out}"
+        );
+    }
+
+    // --- branch source (auto base = local main) -----------------------------
+    let branch = env
+        .run_json(&["review", "--source", "branch", "--json"], &[])
+        .await;
+    assert_eq!(branch["source"], json!("branch"));
+    assert_eq!(branch["is_git"], json!(true));
+    assert_eq!(branch["base"], json!("main"));
+    assert_eq!(branch["label"], json!("vs main"));
+    assert_eq!(branch["current_branch"], json!("feature"));
+    assert!(branch["bases"]
+        .as_array()
+        .expect("bases")
+        .iter()
+        .any(|base| base == "main"));
+    let src_file = find_file(&branch, "src.txt");
+    assert_eq!(src_file["status"], json!("added"));
+    assert!(src_file["diff"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("+brand new tracked file"));
+    let base_branch_file = find_file(&branch, "base.txt");
+    assert_eq!(base_branch_file["status"], json!("modified"));
+    assert!(base_branch_file["diff"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("line two uncommitted"));
+    assert_eq!(find_file(&branch, "new.txt")["status"], json!("added"));
+    assert_eq!(find_file(&branch, "session.txt")["status"], json!("added"));
+
+    // Explicit --base main behaves the same; human output names base + branch.
+    let explicit_base = env
+        .run_json(
+            &["review", "--source", "branch", "--base", "main", "--json"],
+            &[],
+        )
+        .await;
+    assert_eq!(explicit_base["files"], branch["files"]);
+    assert_eq!(explicit_base["base"], json!("main"));
+    let human_branch = env
+        .run(&["review", "--source", "branch", "--base", "main"], &[])
+        .await;
+    assert_success(&human_branch, "review branch human");
+    let out = stdout_of(&human_branch);
+    for needle in [
+        "Review source: branch",
+        "vs main",
+        "branch feature",
+        "base main",
+        "src.txt",
+        "Totals:",
+    ] {
+        assert!(
+            out.contains(needle),
+            "branch summary missing `{needle}`:\n{out}"
+        );
+    }
+
+    // A session id passed to a git source is carried into the JSON.
+    let with_session = env
+        .run_json(
+            &[
+                "review",
+                &session.id.to_string(),
+                "--source",
+                "branch",
+                "--json",
+            ],
+            &[],
+        )
+        .await;
+    assert_eq!(with_session["session_id"], json!(session.id));
+
+    // --- clean errors -------------------------------------------------------
+    assert_clean_failure(
+        &env.run(&["review", "--source", "session", "--base", "main"], &[])
+            .await,
+        "review --base without branch",
+        "only be used with `--source branch`",
+    );
+    assert_clean_failure(
+        &env.run(&["review", "--source", "branch", "--base", "  "], &[])
+            .await,
+        "review --base empty",
+        "must not be empty",
+    );
+    assert_clean_failure(
+        &env.run(
+            &["review", "--source", "branch", "--base", "no-such-ref"],
+            &[],
+        )
+        .await,
+        "review unknown base ref",
+        "error:",
+    );
+    assert_clean_failure(
+        &env.run(&["review", &Uuid::new_v4().to_string()], &[]).await,
+        "review unknown session",
+        "was not found",
+    );
+
+    // Read-only: reviews never change the checkout, index, refs or snapshots.
+    assert_eq!(
+        git(&env.workspace, &["status", "--porcelain=v1"]),
+        status_before
+    );
+    assert_eq!(git(&env.workspace, &["rev-parse", "HEAD"]), head_before);
+    assert_eq!(
+        git(&env.workspace, &["diff", "--cached", "--name-only"]),
+        index_before
+    );
+    assert_eq!(
+        env.open_repository()
+            .list_snapshots(session.id)
+            .expect("snapshots")
+            .len(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_handles_non_git_empty_repos_and_cross_workspace_sessions_cleanly() {
+    // --- non-git workspace --------------------------------------------------
+    let env = CliEnv::new();
+    assert_clean_failure(
+        &env.run(&["review", "--source", "uncommitted"], &[]).await,
+        "uncommitted review outside git",
+        "Not a git repository",
+    );
+    assert_clean_failure(
+        &env.run(&["review", "--source", "branch"], &[]).await,
+        "branch review outside git",
+        "Not a git repository",
+    );
+    assert_clean_failure(
+        &env.run(&["review"], &[]).await,
+        "session review with no sessions",
+        "no session with a snapshot",
+    );
+
+    let session = env.seed_session("Snapshot session", TEST_MODEL);
+    env.write_workspace_file("file.txt", "before\n");
+    env.seed_snapshot(session.id, &["file.txt"]).await;
+    env.write_workspace_file("file.txt", "after\n");
+    let human = env.run(&["review"], &[]).await;
+    assert_success(&human, "session review outside git works");
+    assert!(stdout_of(&human).contains("Review source: session"));
+    assert!(stdout_of(&human).contains("file.txt"));
+    assert!(stdout_of(&human).contains("modified"));
+
+    // A session belonging to another workspace is refused cleanly.
+    let foreign = env.seed_session_in("Foreign session", TEST_MODEL, "/tmp/some-other-workspace");
+    assert_clean_failure(
+        &env.run(&["review", &foreign.id.to_string()], &[]).await,
+        "cross-workspace review",
+        "belongs to a different workspace",
+    );
+
+    // --- empty Git repository (no commits yet) ------------------------------
+    let empty_repo = CliEnv::new();
+    git(&empty_repo.workspace, &["init", "-q", "-b", "main"]);
+    let clean = empty_repo
+        .run(&["review", "--source", "uncommitted"], &[])
+        .await;
+    assert_success(&clean, "uncommitted review in an unborn repo with no files");
+    assert!(
+        stdout_of(&clean).contains("No changes."),
+        "{}",
+        stdout_of(&clean)
+    );
+    assert!(stdout_of(&clean).contains("Totals: 0 files, +0 -0"));
+    assert_clean_failure(
+        &empty_repo.run(&["review", "--source", "branch"], &[]).await,
+        "branch review in an unborn repo",
+        "No commits yet",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7. `sessions --search` / `--limit`
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessions_search_ranks_titles_filters_transcripts_and_limits() {
+    let env = CliEnv::new();
+
+    // s1: message-only matches (title has no "login"), including tool content.
+    let s1 = env.seed_session("Fix auth bug", TEST_MODEL);
+    env.seed_message(
+        s1.id,
+        Role::User,
+        vec![MessagePart::Text {
+            text: "The login page crashes when clicking submit".to_owned(),
+        }],
+        1_700_000_000_001,
+    );
+    env.seed_message(
+        s1.id,
+        Role::Assistant,
+        vec![
+            MessagePart::Text {
+                text: "I will fix the login validation.".to_owned(),
+            },
+            MessagePart::ToolCall {
+                call_id: "c1".to_owned(),
+                name: "grep".to_owned(),
+                arguments: json!({ "pattern": "login_token" }),
+            },
+        ],
+        1_700_000_000_002,
+    );
+    env.seed_message(
+        s1.id,
+        Role::Tool,
+        vec![MessagePart::ToolResult {
+            call_id: "c1".to_owned(),
+            name: "grep".to_owned(),
+            output: "src/login_token.go:42".to_owned(),
+            is_error: false,
+            truncated: false,
+            images: Vec::new(),
+        }],
+        1_700_000_000_003,
+    );
+
+    // s2: "login" only inside system prompt, reasoning and step telemetry —
+    // none of which are searchable.
+    let s2 = env.seed_session("Unrelated work", TEST_MODEL);
+    env.seed_message(
+        s2.id,
+        Role::System,
+        vec![MessagePart::Text {
+            text: "system prompt mentions login".to_owned(),
+        }],
+        1_700_000_000_010,
+    );
+    env.seed_message(
+        s2.id,
+        Role::Assistant,
+        vec![
+            MessagePart::Reasoning {
+                text: "hidden reasoning about login".to_owned(),
+                signature: None,
+            },
+            MessagePart::StepMeta {
+                model_id: "login-model".to_owned(),
+                input_tokens: 1,
+                output_tokens: 2,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cost_usd: 0.1,
+            },
+            MessagePart::Text {
+                text: "nothing relevant here".to_owned(),
+            },
+        ],
+        1_700_000_000_011,
+    );
+
+    // s3: child session (parent_id set) with a matching title is excluded.
+    let s3 = env
+        .open_repository()
+        .create_session(
+            &NewSession::new(normalize_path(&env.workspace), TEST_MODEL)
+                .with_title("login child session")
+                .with_parent_id(s1.id),
+        )
+        .expect("create child session");
+
+    // s4: title-only match, newer than s1 so it should rank first by title tier.
+    let s4 = env.seed_session("Login guide", TEST_MODEL);
+    let _ = s4;
+
+    // --- JSON search --------------------------------------------------------
+    let hits = env
+        .run_json(&["sessions", "--search", "login", "--json"], &[])
+        .await;
+    let hits = hits.as_array().expect("hits array");
+    let ids: Vec<&str> = hits
+        .iter()
+        .map(|hit| hit["id"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![s4.id.to_string(), s1.id.to_string()],
+        "title match ranks first; child/irrelevant excluded"
+    );
+    assert!(
+        !ids.contains(&s2.id.to_string().as_str()),
+        "system prompt/reasoning/step telemetry must not match"
+    );
+    assert!(
+        !ids.contains(&s3.id.to_string().as_str()),
+        "child sessions are excluded"
+    );
+
+    let title_hit = &hits[0];
+    assert_eq!(title_hit["title_matches"], json!(1));
+    assert_eq!(title_hit["message_matches"], json!(0));
+    assert_eq!(title_hit["tool_matches"], json!(0));
+    assert_eq!(title_hit["match_count"], json!(1));
+    assert_eq!(title_hit["score"], json!(1_000_000 + 10 + 1));
+    assert_eq!(title_hit["title"], json!("Login guide"));
+    assert!(!title_hit["snippets"]
+        .as_array()
+        .expect("snippets")
+        .is_empty());
+    assert_eq!(title_hit["snippets"][0]["source"], json!("title"));
+    assert!(title_hit["snippets"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("Login guide"));
+    assert!(title_hit["workspace_path"].is_string());
+    assert_eq!(title_hit["mode"], json!("build"));
+
+    let message_hit = &hits[1];
+    assert_eq!(message_hit["title_matches"], json!(0));
+    let message_matches = message_hit["message_matches"]
+        .as_u64()
+        .expect("message matches");
+    let tool_matches = message_hit["tool_matches"].as_u64().expect("tool matches");
+    assert!(message_matches >= 2, "message text matches: {message_hit}");
+    assert!(tool_matches >= 2, "tool call/result matches: {message_hit}");
+    assert_eq!(
+        message_hit["match_count"],
+        json!(message_matches + tool_matches)
+    );
+    assert_eq!(
+        message_hit["score"],
+        json!(message_matches * 10 + tool_matches * 10)
+    );
+    let snippets = message_hit["snippets"].as_array().expect("snippets");
+    assert!(!snippets.is_empty());
+    assert!(snippets.len() <= 2);
+    let all_snippets: String = snippets
+        .iter()
+        .map(|snippet| snippet["text"].as_str().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        all_snippets.to_lowercase().contains("login"),
+        "snippets must contain match context: {all_snippets}"
+    );
+    for snippet in snippets {
+        assert!(snippet["source"].is_string());
+        assert!(snippet["text"].as_str().unwrap_or_default().chars().count() <= 160);
+    }
+
+    // Case-insensitive and literal: "LOGIN" finds the same hits.
+    let upper = env
+        .run_json(&["sessions", "--search", "LOGIN", "--json"], &[])
+        .await;
+    assert_eq!(upper, Value::Array(hits.to_vec()));
+    // Literal underscore is not a SQL wildcard: "login_" matches tool content
+    // (`login_token`) but not every message containing "login".
+    let literal = env
+        .run_json(&["sessions", "--search", "login_", "--json"], &[])
+        .await;
+    let literal_ids: Vec<&str> = literal
+        .as_array()
+        .expect("literal hits")
+        .iter()
+        .map(|hit| hit["id"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(literal_ids, vec![s1.id.to_string()]);
+
+    // --- limit + ordering ---------------------------------------------------
+    let limited = env
+        .run_json(
+            &["sessions", "--search", "login", "--limit", "1", "--json"],
+            &[],
+        )
+        .await;
+    assert_eq!(limited.as_array().expect("limited").len(), 1);
+    assert_eq!(limited[0]["id"], json!(s4.id));
+
+    // --- human output + short/no-result queries ------------------------------
+    let human = env.run(&["sessions", "--search", "login"], &[]).await;
+    assert_success(&human, "sessions --search human");
+    let out = stdout_of(&human);
+    for needle in [
+        short_id(s4.id).as_str(),
+        short_id(s1.id).as_str(),
+        "Login guide",
+        "1 match",
+        "matches",
+        "[title]",
+        "[message]",
+        "workspace",
+    ] {
+        assert!(
+            out.contains(needle),
+            "search output missing `{needle}`:\n{out}"
+        );
+    }
+    let human_limited = env
+        .run(&["sessions", "--search", "login", "--limit", "1"], &[])
+        .await;
+    assert_success(&human_limited, "sessions --search limited human");
+    assert!(!stdout_of(&human_limited).contains(&short_id(s1.id)));
+
+    let short = env.run(&["sessions", "--search", "a"], &[]).await;
+    assert_success(&short, "short search query");
+    assert!(stdout_of(&short).contains("at least 2 characters"));
+    let short_json = env.run(&["sessions", "--search", "a", "--json"], &[]).await;
+    assert_success(&short_json, "short search query JSON");
+    assert_eq!(stdout_of(&short_json).trim(), "[]");
+
+    let none = env
+        .run(&["sessions", "--search", "zzz-no-match"], &[])
+        .await;
+    assert_success(&none, "empty search result");
+    assert!(stdout_of(&none).contains("No sessions matched"));
+    let none_json = env
+        .run(&["sessions", "--search", "zzz-no-match", "--json"], &[])
+        .await;
+    assert_success(&none_json, "empty search result JSON");
+    assert_eq!(stdout_of(&none_json).trim(), "[]");
+
+    // --- plain listing + --limit still behave as before -----------------------
+    let plain = env.run_json(&["sessions", "--json"], &[]).await;
+    assert_eq!(plain.as_array().expect("plain sessions").len(), 4);
+    let limited_plain = env
+        .run_json(&["sessions", "--limit", "2", "--json"], &[])
+        .await;
+    let limited_plain = limited_plain.as_array().expect("limited plain sessions");
+    assert_eq!(limited_plain.len(), 2);
+    assert_eq!(limited_plain[0]["id"], json!(s4.id), "newest first");
+}
+
+// ---------------------------------------------------------------------------
+// 8. `mcp list`
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_list_reports_connected_disabled_and_failed_servers_without_secrets() {
+    let env = CliEnv::new();
+    let executable = std::env::current_exe().expect("current test executable");
+    let global_config = format!(
+        "default_model = \"{TEST_MODEL}\"\n\n\
+         [mcp.servers.demo]\n\
+         transport = \"stdio\"\n\
+         command = \"{}\"\n\
+         args = [\"--exact\", \"cli_breadth_mcp_stdio_entrypoint\", \"--nocapture\", \"--format\", \"terse\", \"--test-threads=1\"]\n\n\
+         [mcp.servers.demo.env]\n\
+         {MCP_MODE_ENV} = \"extras\"\n\
+         DEMO_SECRET_TOKEN = \"super-secret-mcp-token\"\n\n\
+         [mcp.servers.off]\n\
+         transport = \"stdio\"\n\
+         command = \"definitely-not-a-real-cli-breadth-binary\"\n\
+         enabled = false\n\n\
+         [mcp.servers.broken]\n\
+         transport = \"stdio\"\n\
+         command = \"definitely-not-a-real-cli-breadth-binary\"\n",
+        escape_toml(&executable.display().to_string())
+    );
+    env.set_global_config(&global_config);
+    // Project-scoped MCP servers must never be loaded or spawned.
+    std::fs::write(
+        env.workspace.join("opencode.toml"),
+        "[mcp.servers.project]\ncommand = \"definitely-not-a-real-project-binary\"\n",
+    )
+    .expect("write project opencode.toml");
+
+    let list = env
+        .run_json(
+            &["mcp", "list", "--json"],
+            &[("DEMO_SECRET_TOKEN", "super-secret-mcp-token")],
+        )
+        .await;
+    let servers = list["servers"].as_array().expect("servers array");
+    let names: Vec<&str> = servers
+        .iter()
+        .map(|server| server["name"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["broken", "demo", "off"],
+        "configured servers in name order; project-scoped servers are ignored"
+    );
+
+    let demo = servers
+        .iter()
+        .find(|server| server["name"] == json!("demo"))
+        .expect("demo row");
+    assert_eq!(demo["transport"], json!("stdio"));
+    assert_eq!(demo["enabled"], json!(true));
+    assert_eq!(demo["connected"], json!(true));
+    assert_eq!(demo["status"], json!("connected"));
+    assert_eq!(demo["tools"], json!(1));
+    assert_eq!(demo["prompts"], json!(1));
+    assert_eq!(demo["resources"], json!(1));
+    assert_eq!(demo["resource_templates"], json!(0));
+    assert_eq!(demo["auth"]["state"], json!("none"));
+    assert!(demo.get("error").is_none());
+
+    let off = servers
+        .iter()
+        .find(|server| server["name"] == json!("off"))
+        .expect("off row");
+    assert_eq!(off["enabled"], json!(false));
+    assert_eq!(off["connected"], json!(false));
+    assert_eq!(off["status"], json!("disabled"));
+    assert_eq!(off["tools"], json!(0));
+
+    let broken = servers
+        .iter()
+        .find(|server| server["name"] == json!("broken"))
+        .expect("broken row");
+    assert_eq!(broken["enabled"], json!(true));
+    assert_eq!(broken["connected"], json!(false));
+    assert_eq!(broken["status"], json!("failed"));
+    assert!(
+        broken["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("broken"),
+        "failed server must carry a clean diagnostic: {broken}"
+    );
+
+    let raw = list.to_string();
+    assert!(
+        !raw.contains("super-secret-mcp-token"),
+        "secret leaked: {raw}"
+    );
+    assert!(!raw.contains("DEMO_SECRET_TOKEN"), "env key leaked: {raw}");
+    assert!(!raw.contains("project"), "project MCP server leaked: {raw}");
+
+    // Human output: table + errors section + honest OAuth note.
+    let human = env.run(&["mcp", "list"], &[]).await;
+    assert_success(&human, "mcp list human");
+    let out = stdout_of(&human);
+    for needle in [
+        "NAME",
+        "TRANSPORT",
+        "ENABLED",
+        "CONNECTED",
+        "AUTH",
+        "TOOLS",
+        "PROMPTS",
+        "RESOURCES",
+        "TEMPLATES",
+        "demo",
+        "off",
+        "broken",
+        "connected",
+        "disabled",
+        "failed",
+        "Errors:",
+        "desktop-only",
+    ] {
+        assert!(
+            out.contains(needle),
+            "mcp list output missing `{needle}`:\n{out}"
+        );
+    }
+    assert!(!out.contains("super-secret-mcp-token"));
+    assert!(!out.contains("DEMO_SECRET_TOKEN"));
+    assert!(
+        !stderr_of(&human).contains("super-secret-mcp-token"),
+        "secret leaked to stderr: {}",
+        stderr_of(&human)
+    );
+
+    // Empty config: friendly human message; JSON is an empty array.
+    let empty_env = CliEnv::new();
+    let empty_human = empty_env.run(&["mcp", "list"], &[]).await;
+    assert_success(&empty_human, "mcp list empty");
+    assert!(stdout_of(&empty_human).contains("No MCP servers configured"));
+    let empty_json = empty_env.run_json(&["mcp", "list", "--json"], &[]).await;
+    assert_eq!(empty_json, json!({ "servers": [] }));
+}
+
+// ---------------------------------------------------------------------------
+// 9. `doctor`
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn doctor_reports_offline_configuration_without_secrets_or_spawning_mcp() {
+    let env = CliEnv::new();
+    let session = env.seed_session("Doctor session", TEST_MODEL);
+    env.write_workspace_file("file.txt", "v0\n");
+    env.seed_snapshot(session.id, &["file.txt"]).await;
+
+    // Custom project agent + command, and a broken MCP server that doctor must
+    // never spawn (it only counts config; `mcp list` connects).
+    let agents_dir = env.workspace.join(".opencode").join("agents");
+    std::fs::create_dir_all(&agents_dir).expect("agents dir");
+    std::fs::write(
+        agents_dir.join("helper.md"),
+        "---\ndescription: Doctor helper\nmode: subagent\n---\nHELPER BODY\n",
+    )
+    .expect("write helper agent");
+    let commands_dir = env.workspace.join(".opencode").join("commands");
+    std::fs::create_dir_all(&commands_dir).expect("commands dir");
+    std::fs::write(
+        commands_dir.join("tidy.md"),
+        "---\ndescription: Tidy up\n---\nTIDY BODY\n",
+    )
+    .expect("write tidy command");
+    env.set_global_config(
+        "default_model = \"test-model\"\n\n\
+         [agents.explore]\n\
+         model = \"test-cheap\"\n\n\
+         [mcp.servers.never-spawned]\n\
+         transport = \"stdio\"\n\
+         command = \"definitely-not-a-real-doctor-binary\"\n\n\
+         [mcp.servers.never-spawned.env]\n\
+         DOCTOR_SECRET_TOKEN = \"super-secret-doctor-mcp-token\"\n",
+    );
+
+    // --- no API key: warning, still exit 0 ----------------------------------
+    let doctor = env.run(&["doctor", "--json"], &[]).await;
+    assert_success(&doctor, "doctor --json without key");
+    let report: Value = serde_json::from_str(stdout_of(&doctor).trim()).expect("doctor JSON");
+    assert_eq!(report["ok"], json!(true));
+    assert_eq!(report["version"], json!(env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        report["workspace_root"],
+        json!(normalize_path(&env.workspace))
+    );
+    assert_eq!(
+        report["workspace_key"],
+        json!(normalize_path(&env.workspace))
+    );
+    assert_eq!(report["paths"]["global_config_exists"], json!(true));
+    assert_eq!(report["paths"]["project_config_exists"], json!(false));
+    assert_eq!(report["paths"]["database_exists"], json!(true));
+    assert_eq!(report["paths"]["auth_file_exists"], json!(false));
+    assert_eq!(report["paths"]["models_catalog_overridden"], json!(true));
+    assert_eq!(
+        report["paths"]["models_catalog"],
+        json!(env.models_path.to_string_lossy())
+    );
+    assert_eq!(report["model"]["default"], json!(TEST_MODEL));
+    assert_eq!(report["model"]["catalog_models"], json!(3));
+    assert_eq!(report["model"]["provider"], json!("test"));
+    assert_eq!(report["model"]["provider_kind"], json!("anthropic"));
+    assert_eq!(report["model"]["api_key_env"], json!("TEST_API_KEY"));
+    assert_eq!(report["model"]["api_key"], json!("missing"));
+    assert_eq!(report["counts"]["sessions"], json!(1));
+    assert_eq!(report["counts"]["snapshots"], json!(1));
+    assert_eq!(report["counts"]["custom_agents"], json!(1));
+    assert_eq!(report["counts"]["custom_commands"], json!(1));
+    assert_eq!(report["counts"]["mcp_servers"], json!(1));
+    assert_eq!(report["counts"]["mcp_enabled"], json!(1));
+    assert_eq!(
+        report["mcp"],
+        json!([{ "name": "never-spawned", "transport": "stdio", "enabled": true }])
+    );
+    let checks = report["checks"].as_array().expect("checks");
+    assert!(
+        checks
+            .iter()
+            .any(|check| check["name"] == json!("model") && check["level"] == json!("warning")),
+        "missing key must be a warning check: {checks:?}"
+    );
+    assert!(
+        checks.iter().any(|check| check["name"] == json!("mcp")
+            && check["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not connected")),
+        "doctor must state MCP is not connected: {checks:?}"
+    );
+    assert!(
+        checks.iter().all(|check| check["level"] != json!("error")),
+        "healthy config must have no error checks: {checks:?}"
+    );
+    let raw = report.to_string();
+    assert!(
+        !raw.contains("super-secret-doctor-mcp-token"),
+        "secret leaked: {raw}"
+    );
+    assert!(
+        !raw.contains("DOCTOR_SECRET_TOKEN"),
+        "env key leaked: {raw}"
+    );
+    assert!(
+        !raw.contains("definitely-not-a-real-doctor-binary"),
+        "MCP command must not be printed: {raw}"
+    );
+    assert!(
+        !raw.contains("failed to start") && !raw.contains("failed to spawn"),
+        "doctor must not spawn MCP servers: {raw}"
+    );
+
+    // Human report: readable summary, warning check, result line, no secrets.
+    let human = env.run(&["doctor"], &[]).await;
+    assert_success(&human, "doctor human");
+    let out = stdout_of(&human);
+    for needle in [
+        "TruongCode doctor (opencode-rs ",
+        "Workspace:",
+        "Global config:",
+        "Project config:",
+        "Model: test-model",
+        "API key: missing",
+        "catalog: 3 models",
+        "Counts: 1 session",
+        "Checks:",
+        "[ok] config",
+        "[warning] model",
+        "Result: ok",
+    ] {
+        assert!(
+            out.contains(needle),
+            "doctor human output missing `{needle}`:\n{out}"
+        );
+    }
+    assert!(!out.contains("super-secret-doctor-mcp-token"));
+
+    // --- with an API key: available, never printed ---------------------------
+    let with_key = env
+        .run_json(
+            &["doctor", "--json"],
+            &[("TEST_API_KEY", "super-secret-doctor-key")],
+        )
+        .await;
+    assert_eq!(with_key["model"]["api_key"], json!("available"));
+    assert_eq!(with_key["ok"], json!(true));
+    let raw = with_key.to_string();
+    assert!(
+        !raw.contains("super-secret-doctor-key"),
+        "secret leaked: {raw}"
+    );
+
+    // --- unknown default model is an error check → exit 1 with a report ------
+    env.set_global_config("default_model = \"no-such-model\"\n");
+    let broken = env.run(&["doctor", "--json"], &[]).await;
+    assert_eq!(
+        broken.status.code(),
+        Some(1),
+        "unknown default model must fail doctor"
+    );
+    let report: Value = serde_json::from_str(stdout_of(&broken).trim()).expect("doctor JSON");
+    assert_eq!(report["ok"], json!(false));
+    assert_eq!(report["model"]["default"], json!("no-such-model"));
+    assert_eq!(report["model"]["api_key"], json!("unknown"));
+    let checks = report["checks"].as_array().expect("checks");
+    assert!(
+        checks
+            .iter()
+            .any(|check| check["name"] == json!("model") && check["level"] == json!("error")),
+        "unknown model must be an error check: {checks:?}"
+    );
+    assert!(
+        stderr_of(&broken).is_empty(),
+        "doctor reports failures on stdout, not as a runtime error: {}",
+        stderr_of(&broken)
+    );
+
+    // --- invalid config: error check, exit 1, report still rendered ----------
+    env.set_global_config("this is not = [valid toml\n");
+    let invalid = env.run(&["doctor"], &[]).await;
+    assert_eq!(
+        invalid.status.code(),
+        Some(1),
+        "invalid config must fail doctor"
+    );
+    let out = stdout_of(&invalid);
+    assert!(
+        out.contains("Checks:"),
+        "doctor still prints the report: {out}"
+    );
+    assert!(
+        out.contains("[error] config"),
+        "config error check missing:\n{out}"
+    );
+    assert!(
+        out.contains("Result: failed"),
+        "doctor result missing:\n{out}"
+    );
+    assert!(
+        !out.contains("super-secret"),
+        "doctor must never print secrets: {out}"
+    );
+}

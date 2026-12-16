@@ -41,7 +41,8 @@ use opencode_integrations::config::{
 use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
 use opencode_storage::snapshots::GitSnapshotManager;
 use opencode_tui::cli::{
-    AuthArgs, AuthCommand, Cli, CliMode, Command as CliCommand, RunArgs, SessionsArgs, UndoArgs,
+    AuthArgs, AuthCommand, Cli, CliMode, Command as CliCommand, ModelsArgs, RunArgs, SessionsArgs,
+    UndoArgs,
 };
 use opencode_tui::model_prompt::{optimize_system_prompt, META_ADDENDUM, MUSE_EMBER_ADDENDUM};
 use opencode_tui::runtime::{
@@ -519,19 +520,30 @@ fn clap_parses_every_subcommand_and_run_flags() {
     let sessions = Cli::try_parse_from(["opencode-rs", "sessions"]).expect("sessions parses");
     assert_eq!(
         sessions.command,
-        Some(CliCommand::Sessions(SessionsArgs { json: false }))
+        Some(CliCommand::Sessions(SessionsArgs {
+            json: false,
+            search: None,
+            limit: None,
+        }))
     );
     let sessions_json =
         Cli::try_parse_from(["opencode-rs", "sessions", "--json"]).expect("sessions --json parses");
     assert_eq!(
         sessions_json.command,
-        Some(CliCommand::Sessions(SessionsArgs { json: true }))
+        Some(CliCommand::Sessions(SessionsArgs {
+            json: true,
+            search: None,
+            limit: None,
+        }))
     );
 
     let undo = Cli::try_parse_from(["opencode-rs", "undo"]).expect("undo parses");
     assert_eq!(
         undo.command,
-        Some(CliCommand::Undo(UndoArgs { session: None }))
+        Some(CliCommand::Undo(UndoArgs {
+            session: None,
+            json: false,
+        }))
     );
     let session_id = Uuid::parse_str("11111111-2222-3333-4444-555555555555").expect("uuid");
     let undo_session = Cli::try_parse_from([
@@ -544,12 +556,16 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         undo_session.command,
         Some(CliCommand::Undo(UndoArgs {
-            session: Some(session_id)
+            session: Some(session_id),
+            json: false,
         }))
     );
 
     let models = Cli::try_parse_from(["opencode-rs", "models"]).expect("models parses");
-    assert_eq!(models.command, Some(CliCommand::Models));
+    assert_eq!(
+        models.command,
+        Some(CliCommand::Models(ModelsArgs { json: false }))
+    );
 
     let auth =
         Cli::try_parse_from(["opencode-rs", "auth", "set", "anthropic"]).expect("auth set parses");
@@ -567,7 +583,10 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(command.get_version(), Some(env!("CARGO_PKG_VERSION")));
     let help = command.render_help().to_string();
     command.debug_assert();
-    for subcommand in ["tui", "run", "sessions", "undo", "models", "auth"] {
+    for subcommand in [
+        "tui", "run", "sessions", "undo", "redo", "export", "import", "review", "mcp", "agents",
+        "commands", "doctor", "models", "auth",
+    ] {
         assert!(
             help.contains(subcommand),
             "help output must document `{subcommand}`:\n{help}"

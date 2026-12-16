@@ -1,0 +1,350 @@
+//! Read-only inventory commands: `agents list`, `commands list` and `mcp list`.
+//!
+//! All three reuse the real loaders and manager from `opencode-integrations`:
+//!
+//! * `agents list` combines the built-in `build` / `explore` / `general` roles
+//!   with the effective custom-agent map from [`load_custom_agents`] (project
+//!   overrides global, `agents/` wins over `agent/`), plus the loader's
+//!   non-fatal notices;
+//! * `commands list` combines the TUI's built-in slash commands with the T79
+//!   manager view from [`load_custom_commands`] (every valid project/global
+//!   file, including shadowed entries and template bodies), plus notices;
+//! * `mcp list` loads the merged config, connects the **enabled** servers
+//!   through [`McpManager::connect_all`] (bounded by the startup timeout) to
+//!   report real tool/prompt/resource counts and connection errors, and reads
+//!   the manager's OAuth auth status. Disabled entries are listed without
+//!   spawning; project-scoped MCP servers remain ignored by the config loader.
+//!   Server `env`, `headers`, commands and URLs are never printed, so tokens
+//!   cannot leak through this listing.
+//!
+//! None of these commands needs a provider API key or starts an agent turn.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+
+use opencode_integrations::config::{
+    load_config, load_custom_agents, load_custom_commands, ConfigError, ConfigPaths, ConfigScope,
+    CustomAgentMode, LoadedCustomAgents, LoadedCustomCommands,
+};
+use opencode_integrations::mcp::{
+    McpAuthState, McpAuthStatus, McpManager, McpServerConfig, McpServerOutcome, McpTransport,
+};
+
+use crate::tui::completions::builtin_commands;
+
+// ---------------------------------------------------------------------------
+// `agents list`
+// ---------------------------------------------------------------------------
+
+/// One row of `agents list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AgentRow {
+    /// Built-in or custom agent name.
+    pub name: String,
+    /// One-line description.
+    pub description: String,
+    /// `primary`, `subagent` or `all`.
+    pub mode: String,
+    /// `builtin`, `global` or `project`.
+    pub scope: String,
+    /// True for the built-in `build`, `explore` and `general` roles.
+    pub built_in: bool,
+    /// Configured model id; `null` means Automatic (the selected chat model).
+    pub model: Option<String>,
+    /// Human-readable tool policy summary.
+    pub tools: String,
+}
+
+/// JSON/human payload of `agents list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AgentsList {
+    /// Built-ins first (`build`, `explore`, `general`), then customs by name.
+    pub agents: Vec<AgentRow>,
+    /// Non-fatal loader notices (skipped invalid definitions, ignored fields).
+    pub notices: Vec<String>,
+}
+
+/// Load built-in and custom agents for `paths` without touching providers.
+pub fn agents_list(paths: &ConfigPaths) -> Result<AgentsList, ConfigError> {
+    let config = load_config(paths)?;
+    let loaded: LoadedCustomAgents = load_custom_agents(paths)?;
+    let mut agents = vec![
+        AgentRow {
+            name: "build".to_owned(),
+            description: "Default main chat agent: full tool access on the selected chat model."
+                .to_owned(),
+            mode: "primary".to_owned(),
+            scope: "builtin".to_owned(),
+            built_in: true,
+            model: None,
+            tools: "Full toolset (built-in, skill and MCP tools)".to_owned(),
+        },
+        AgentRow {
+            name: "explore".to_owned(),
+            description:
+                "Read-only research subagent used by the `subagent` tool (the default agent)."
+                    .to_owned(),
+            mode: "subagent".to_owned(),
+            scope: "builtin".to_owned(),
+            built_in: true,
+            model: config.agents.explore.clone(),
+            tools: "Read-only tools only (read, glob, grep, list, webfetch, …); no edits or shell"
+                .to_owned(),
+        },
+        AgentRow {
+            name: "general".to_owned(),
+            description: "Write-capable subagent for end-to-end tasks used by the `subagent` tool."
+                .to_owned(),
+            mode: "subagent".to_owned(),
+            scope: "builtin".to_owned(),
+            built_in: true,
+            model: config.agents.general.clone(),
+            tools: "Full toolset except subagent".to_owned(),
+        },
+    ];
+    for definition in loaded.agents.values() {
+        agents.push(AgentRow {
+            name: definition.name.clone(),
+            description: definition.description.clone(),
+            mode: custom_agent_mode_label(definition.mode).to_owned(),
+            scope: scope_label(definition.scope).to_owned(),
+            built_in: false,
+            model: definition.model.clone(),
+            tools: definition.tools.summary(),
+        });
+    }
+    Ok(AgentsList {
+        agents,
+        notices: loaded.notices,
+    })
+}
+
+fn custom_agent_mode_label(mode: CustomAgentMode) -> &'static str {
+    match mode {
+        CustomAgentMode::Primary => "primary",
+        CustomAgentMode::Subagent => "subagent",
+        CustomAgentMode::All => "all",
+    }
+}
+
+fn scope_label(scope: ConfigScope) -> &'static str {
+    match scope {
+        ConfigScope::Global => "global",
+        ConfigScope::Project => "project",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `commands list`
+// ---------------------------------------------------------------------------
+
+/// One row of `commands list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommandRow {
+    /// Command name without the leading slash.
+    pub name: String,
+    /// One-line description; `null` when a hand-written custom command omits it.
+    pub description: Option<String>,
+    /// `builtin`, `global` or `project`.
+    pub scope: String,
+    /// True for TUI built-in slash commands.
+    pub built_in: bool,
+    /// Custom argument hint, when configured.
+    pub hint: Option<String>,
+    /// Custom prompt-template body (custom commands only).
+    pub template: Option<String>,
+    /// True when a same-named project command hides this global file (T79).
+    pub shadowed: bool,
+    /// True when this project command overrides a same-named global command.
+    pub overrides_global: bool,
+}
+
+/// JSON/human payload of `commands list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommandsList {
+    /// Built-ins in palette order, then custom files (project before shadowed global).
+    pub commands: Vec<CommandRow>,
+    /// Non-fatal loader notices for skipped malformed/symlinked files.
+    pub notices: Vec<String>,
+}
+
+/// Load built-in and custom slash commands for `paths`.
+pub fn commands_list(paths: &ConfigPaths) -> Result<CommandsList, ConfigError> {
+    let loaded: LoadedCustomCommands = load_custom_commands(paths)?;
+    let mut commands: Vec<CommandRow> = builtin_commands()
+        .into_iter()
+        .map(|command| CommandRow {
+            name: command.name,
+            description: Some(command.description),
+            scope: "builtin".to_owned(),
+            built_in: true,
+            hint: None,
+            template: None,
+            shadowed: false,
+            overrides_global: false,
+        })
+        .collect();
+    for entry in &loaded.entries {
+        let definition = &entry.definition;
+        commands.push(CommandRow {
+            name: definition.name.clone(),
+            description: definition.description.clone(),
+            scope: scope_label(definition.scope).to_owned(),
+            built_in: false,
+            hint: definition.argument_hint.clone(),
+            template: Some(definition.body.clone()),
+            shadowed: entry.shadowed,
+            overrides_global: entry.overrides_global,
+        });
+    }
+    Ok(CommandsList {
+        commands,
+        notices: loaded.notices,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `mcp list`
+// ---------------------------------------------------------------------------
+
+/// Secret-free auth state of one MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct McpAuthRow {
+    /// `none`, `needs_auth`, `pending`, `authorized` or `error`.
+    pub state: String,
+    /// Clean detail from the manager (never a token or client secret).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl From<McpAuthStatus> for McpAuthRow {
+    fn from(status: McpAuthStatus) -> Self {
+        Self {
+            state: match status.state {
+                McpAuthState::None => "none",
+                McpAuthState::NeedsAuth => "needs_auth",
+                McpAuthState::Pending => "pending",
+                McpAuthState::Authorized => "authorized",
+                McpAuthState::Error => "error",
+            }
+            .to_owned(),
+            message: status.message,
+        }
+    }
+}
+
+/// One configured MCP server with its live connection outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct McpServerRow {
+    /// Configured server name.
+    pub name: String,
+    /// `stdio` or `streamable_http`.
+    pub transport: String,
+    /// Whether the config entry is enabled (`enabled = false` entries are never spawned).
+    pub enabled: bool,
+    /// True only when the server completed startup and its tools were registered.
+    pub connected: bool,
+    /// `connected`, `disabled` or `failed`.
+    pub status: String,
+    /// OAuth auth state reported by the manager (never tokens).
+    pub auth: McpAuthRow,
+    /// Number of tools registered from this server (0 unless connected).
+    pub tools: usize,
+    /// Number of prompts cached at connect time (0 unless connected).
+    pub prompts: usize,
+    /// Number of resources cached at connect time (0 unless connected).
+    pub resources: usize,
+    /// Number of resource templates cached at connect time (0 unless connected).
+    pub resource_templates: usize,
+    /// Clean failure diagnostic for `failed` entries; never secrets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// JSON/human payload of `mcp list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct McpList {
+    /// Every configured server in config (name) order.
+    pub servers: Vec<McpServerRow>,
+}
+
+/// List configured MCP servers, connecting enabled ones for live counts.
+///
+/// Connections are concurrent and bounded by the manager's startup timeout.
+/// Disabled entries are never spawned. `manager.shutdown()` is always called
+/// before returning so stdio children are reaped.
+pub async fn mcp_list(paths: &ConfigPaths) -> Result<McpList, ConfigError> {
+    let config = load_config(paths)?;
+    let manager = McpManager::new();
+    let enabled: Vec<McpServerConfig> = config.enabled_mcp_servers().cloned().collect();
+    let outcomes = if enabled.is_empty() {
+        Vec::new()
+    } else {
+        manager.connect_all(&enabled).await
+    };
+    let mut by_name: BTreeMap<String, McpServerOutcome> = outcomes
+        .into_iter()
+        .map(|outcome| (outcome.name().to_owned(), outcome))
+        .collect();
+
+    let mut rows: Vec<McpServerRow> = Vec::with_capacity(config.mcp_servers.len());
+    for (name, server) in &config.mcp_servers {
+        let outcome = by_name
+            .remove(name)
+            .unwrap_or_else(|| McpServerOutcome::Disabled { name: name.clone() });
+        let auth = McpAuthRow::from(manager.auth_status(name));
+        let transport = transport_label(server.transport).to_owned();
+        let row = match outcome {
+            McpServerOutcome::Connected(info) => McpServerRow {
+                name: name.clone(),
+                transport,
+                enabled: true,
+                connected: true,
+                status: "connected".to_owned(),
+                auth,
+                tools: info.tool_count,
+                prompts: info.prompt_count,
+                resources: info.resource_count,
+                resource_templates: info.resource_template_count,
+                error: None,
+            },
+            McpServerOutcome::Disabled { .. } => McpServerRow {
+                name: name.clone(),
+                transport,
+                enabled: false,
+                connected: false,
+                status: "disabled".to_owned(),
+                auth,
+                tools: 0,
+                prompts: 0,
+                resources: 0,
+                resource_templates: 0,
+                error: None,
+            },
+            McpServerOutcome::Failed { error, .. } => McpServerRow {
+                name: name.clone(),
+                transport,
+                enabled: true,
+                connected: false,
+                status: "failed".to_owned(),
+                auth,
+                tools: 0,
+                prompts: 0,
+                resources: 0,
+                resource_templates: 0,
+                error: Some(error),
+            },
+        };
+        rows.push(row);
+    }
+    manager.shutdown().await;
+    Ok(McpList { servers: rows })
+}
+
+fn transport_label(transport: McpTransport) -> &'static str {
+    match transport {
+        McpTransport::Stdio => "stdio",
+        McpTransport::StreamableHttp => "streamable_http",
+    }
+}
