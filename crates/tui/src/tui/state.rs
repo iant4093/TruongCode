@@ -62,6 +62,8 @@ pub enum Effect {
     LoadSession(Uuid),
     /// Restore the latest snapshot for the current session.
     Undo,
+    /// Redo the most recently undone snapshot for the current session.
+    Redo,
     /// Run `runner.compact_now()` for the current session.
     Compact,
     /// Rebuild the runtime/runner with another catalog model.
@@ -1467,6 +1469,17 @@ impl AppState {
                             vec![Effect::Undo]
                         }
                     }
+                    BuiltinCommand::Redo => {
+                        if self.busy {
+                            self.push_notice(
+                                NoticeKind::Warning,
+                                "Cannot redo while a turn is running",
+                            );
+                            Vec::new()
+                        } else {
+                            vec![Effect::Redo]
+                        }
+                    }
                     BuiltinCommand::Clear => vec![Effect::NewSession],
                     BuiltinCommand::Model => {
                         self.open_models();
@@ -2072,5 +2085,34 @@ mod tests {
         assert!(
             matches!(&state.transcript[2], TranscriptEntry::User { text } if text == "[image]")
         );
+    }
+
+    #[test]
+    fn redo_is_a_builtin_slash_command_and_respects_busy() {
+        let mut state = AppState::new("/tmp/demo-workspace").with_model("test-model");
+        // `/redo` resolves to the redo builtin (immediately after undo).
+        state.composer.set_text("/redo");
+        state.refresh_completion_overlay();
+        let effects = state.accept_overlay_selection();
+        assert_eq!(effects, vec![Effect::Redo]);
+        assert!(state.composer.is_empty());
+
+        // Busy: no effect and a warning notice instead of prompting the host.
+        state.busy = true;
+        let redo_index = state
+            .commands
+            .iter()
+            .position(|command| command.name == "redo")
+            .expect("redo builtin in palette");
+        let effects = state.select_slash_command(redo_index);
+        assert!(effects.is_empty());
+        assert!(state.transcript.iter().any(|entry| matches!(
+            entry,
+            TranscriptEntry::Notice { text, .. }
+                if text.contains("Cannot redo while a turn is running")
+        )));
+        state.busy = false;
+        let effects = state.select_slash_command(redo_index);
+        assert_eq!(effects, vec![Effect::Redo]);
     }
 }

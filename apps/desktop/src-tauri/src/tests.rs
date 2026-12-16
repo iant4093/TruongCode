@@ -1387,6 +1387,820 @@ async fn send_prompt_streams_agent_events_and_completes_a_turn() {
     provider.shutdown().await;
 }
 
+// ---------------------------------------------------------------------------
+// T58 — snapshot redo + session import
+// ---------------------------------------------------------------------------
+
+/// Wait for a matching event that appears at or after `from` in the recording
+/// sink (unlike `wait_for_event`, which always returns the first match overall).
+async fn wait_for_event_after(
+    sink: &RecordingSink,
+    from: usize,
+    predicate: impl Fn(&AgentEvent) -> bool,
+    timeout: Duration,
+) -> Option<AgentEvent> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(event) = sink
+            .events()
+            .into_iter()
+            .skip(from)
+            .find(|event| predicate(event))
+        {
+            return Some(event);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Drive one prompt whose scripted turn calls the `write` tool, allow the
+/// permission prompt and wait for the turn to finish and the host to go idle.
+/// Returns the session id the prompt ran in.
+async fn drive_write_turn(
+    runtime: &AppRuntime,
+    sink: &RecordingSink,
+    prompt: &str,
+    _path: &str,
+    _content: &str,
+) -> Uuid {
+    let mark = sink.events().len();
+    let accepted = runtime.send_prompt(prompt).await.expect("prompt accepted");
+    let requested = wait_for_event_after(
+        sink,
+        mark,
+        |event| matches!(event, AgentEvent::PermissionRequested { .. }),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .unwrap_or_else(|| panic!("permission request for `{prompt}`"));
+    let request_id = match requested {
+        AgentEvent::PermissionRequested { request } => request.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    runtime
+        .reply_permission(&request_id.to_string(), PermissionDecision::Allow)
+        .await
+        .expect("permission allowed");
+    let finished = wait_for_event_after(
+        sink,
+        mark,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::TurnFinished { session_id, .. } if *session_id == accepted.session_id
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .unwrap_or_else(|| panic!("turn finished for `{prompt}`"));
+    assert!(
+        matches!(
+            finished,
+            AgentEvent::TurnFinished {
+                reason: TurnStopReason::Completed,
+                ..
+            }
+        ),
+        "turn `{prompt}` did not complete: {finished:?}"
+    );
+    let idle = wait_until_idle(runtime, EVENT_TIMEOUT).await;
+    assert!(!idle.busy, "runtime must be idle after `{prompt}`");
+    accepted.session_id
+}
+
+fn png_1x1_base64() -> String {
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+        .to_owned()
+}
+
+fn import_file_path(fixture: &WorkspaceFixture) -> PathBuf {
+    fixture
+        .paths
+        .data_dir
+        .join(opencode_tui::runtime::DB_FILENAME)
+}
+
+fn snapshot_rows(fixture: &WorkspaceFixture, session_id: Uuid) -> usize {
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(import_file_path(fixture))
+            .expect("open shared repository");
+    repository
+        .list_snapshots(session_id)
+        .expect("list snapshot rows")
+        .len()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redo_snapshot_restores_the_pre_undo_state_and_cycles_with_undo() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("redo.txt", "v1\n")),
+        ScriptedTurn::new(text_turn("First edit done.")),
+        ScriptedTurn::new(write_tool_turn("redo.txt", "v2\n")),
+        ScriptedTurn::new(text_turn("Second edit done.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    fixture.write_workspace_file("redo.txt", "v0\n");
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let session_id = drive_write_turn(&runtime, &sink, "edit one", "redo.txt", "v1\n").await;
+    drive_write_turn(&runtime, &sink, "edit two", "redo.txt", "v2\n").await;
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v2\n");
+    assert_eq!(snapshot_rows(&fixture, session_id), 2);
+
+    // Undo the two edits one snapshot at a time.
+    let undone = runtime
+        .undo_snapshot(Some(&session_id.to_string()))
+        .await
+        .expect("undo the second edit");
+    assert_eq!(undone.session_id, session_id);
+    assert_eq!(undone.restored_files, vec!["redo.txt".to_owned()]);
+    assert_eq!((undone.undo_available, undone.redo_available), (1, 1));
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v1\n");
+
+    let undone_again = runtime
+        .undo_snapshot(None)
+        .await
+        .expect("undo the first edit");
+    assert_eq!(
+        (undone_again.undo_available, undone_again.redo_available),
+        (0, 2)
+    );
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v0\n");
+
+    // Bottom of the stack: repeat undo is idempotent and does not grow redo.
+    let bottom = runtime
+        .undo_snapshot(None)
+        .await
+        .expect("idempotent repeat undo at the oldest snapshot");
+    assert_eq!(bottom.restored_files, vec!["redo.txt".to_owned()]);
+    assert_eq!((bottom.undo_available, bottom.redo_available), (0, 2));
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v0\n");
+
+    let redone = runtime
+        .redo_snapshot(None)
+        .await
+        .expect("redo the first edit");
+    assert_eq!(redone.session_id, session_id);
+    assert_eq!(redone.restored_files, vec!["redo.txt".to_owned()]);
+    assert_eq!((redone.undo_available, redone.redo_available), (1, 1));
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v1\n");
+
+    let redone_again = runtime
+        .redo_snapshot(None)
+        .await
+        .expect("redo the second edit");
+    assert_eq!(
+        (redone_again.undo_available, redone_again.redo_available),
+        (2, 0)
+    );
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v2\n");
+
+    let empty = runtime
+        .redo_snapshot(None)
+        .await
+        .expect_err("empty redo stack");
+    assert_eq!(empty, "Nothing to redo.");
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v2\n");
+
+    // Full undo -> redo -> undo cycle keeps working.
+    runtime.undo_snapshot(None).await.expect("undo after redo");
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v1\n");
+    runtime.redo_snapshot(None).await.expect("redo after undo");
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v2\n");
+    runtime
+        .undo_snapshot(None)
+        .await
+        .expect("undo again after redo");
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v1\n");
+
+    // Redo points are ephemeral: the persisted snapshot table only holds the
+    // two real pre-edit rows, and the workspace `.git` was never touched.
+    assert_eq!(snapshot_rows(&fixture, session_id), 2);
+    assert!(!fixture.workspace.join(".git").exists());
+
+    // Malformed and unknown ids fail cleanly for redo as well.
+    let malformed = runtime
+        .redo_snapshot(Some("not-a-uuid"))
+        .await
+        .expect_err("malformed session id");
+    assert!(malformed.contains("invalid session id"), "{malformed}");
+    let unknown = runtime
+        .redo_snapshot(Some(&Uuid::new_v4().to_string()))
+        .await
+        .expect_err("unknown session id");
+    assert!(unknown.contains("was not found"), "{unknown}");
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redo_is_refused_while_busy_cleared_by_a_new_turn_and_refused_after_shutdown() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("redo.txt", "v1\n")),
+        ScriptedTurn::new(text_turn("Edit done.")),
+        ScriptedTurn::delayed(text_turn("slow reply"), Duration::from_secs(2)),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    fixture.write_workspace_file("redo.txt", "v0\n");
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    drive_write_turn(&runtime, &sink, "edit", "redo.txt", "v1\n").await;
+    let undone = runtime.undo_snapshot(None).await.expect("undo");
+    assert_eq!(undone.redo_available, 1);
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v0\n");
+
+    // Start a slow turn: redo is refused while busy (the turn is not cancelled).
+    let accepted = runtime
+        .send_prompt("wait a moment")
+        .await
+        .expect("prompt accepted");
+    wait_for_requests(&provider, 3, EVENT_TIMEOUT).await;
+    let busy = runtime
+        .redo_snapshot(None)
+        .await
+        .expect_err("redo while busy");
+    assert!(
+        busy.contains("cannot redo while a turn is running; cancel the turn first"),
+        "{busy}"
+    );
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v0\n");
+
+    assert!(runtime.cancel_turn().await.expect("cancel the slow turn"));
+    wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    // Accepting the new turn invalidated the pending redo point.
+    let cleared = runtime
+        .redo_snapshot(None)
+        .await
+        .expect_err("invalidated redo");
+    assert_eq!(cleared, "Nothing to redo.");
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v0\n");
+    // Undo history survives the invalidation (undo at the bottom is idempotent).
+    let still_undoable = runtime
+        .undo_snapshot(None)
+        .await
+        .expect("undo history intact");
+    assert_eq!(
+        (still_undoable.undo_available, still_undoable.redo_available),
+        (0, 0),
+        "bottom undo after invalidation re-restores idempotently without a redo point"
+    );
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v0\n");
+    assert_eq!(snapshot_rows(&fixture, accepted.session_id), 1);
+
+    runtime.shutdown().await;
+    let shut_redo = runtime
+        .redo_snapshot(None)
+        .await
+        .expect_err("redo after shutdown");
+    assert!(shut_redo.contains("has been shut down"), "{shut_redo}");
+    let shut_undo = runtime
+        .undo_snapshot(None)
+        .await
+        .expect_err("undo after shutdown");
+    assert!(shut_undo.contains("has been shut down"), "{shut_undo}");
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_agent_edit_invalidates_redo_and_undo_walks_the_new_branch() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("redo.txt", "v1\n")),
+        ScriptedTurn::new(text_turn("Edit one.")),
+        ScriptedTurn::new(write_tool_turn("redo.txt", "v2\n")),
+        ScriptedTurn::new(text_turn("Edit two.")),
+        ScriptedTurn::new(write_tool_turn("redo.txt", "v3\n")),
+        ScriptedTurn::new(text_turn("Edit three.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    fixture.write_workspace_file("redo.txt", "v0\n");
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let session_id = drive_write_turn(&runtime, &sink, "edit one", "redo.txt", "v1\n").await;
+    drive_write_turn(&runtime, &sink, "edit two", "redo.txt", "v2\n").await;
+    runtime.undo_snapshot(None).await.expect("undo edit two");
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v1\n");
+
+    // A new agent edit from the undone state changes the branch: redo is gone.
+    drive_write_turn(&runtime, &sink, "edit three", "redo.txt", "v3\n").await;
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v3\n");
+    let invalidated = runtime
+        .redo_snapshot(None)
+        .await
+        .expect_err("new edit cleared redo");
+    assert_eq!(invalidated, "Nothing to redo.");
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v3\n");
+
+    // Undo walks the new branch: v3 -> v1 (pre-edit-three) -> v0 (edit one),
+    // skipping the abandoned v2 snapshot.
+    let back = runtime.undo_snapshot(None).await.expect("undo edit three");
+    assert_eq!(back.restored_files, vec!["redo.txt".to_owned()]);
+    assert_eq!(back.redo_available, 1);
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v1\n");
+    let back_again = runtime.undo_snapshot(None).await.expect("undo edit one");
+    assert_eq!(
+        (back_again.undo_available, back_again.redo_available),
+        (0, 2)
+    );
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v0\n");
+
+    // Redo replays the surviving branch: v1, then v3 (never the abandoned v2).
+    runtime.redo_snapshot(None).await.expect("redo to v1");
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v1\n");
+    runtime.redo_snapshot(None).await.expect("redo back to v3");
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v3\n");
+    assert_eq!(
+        runtime.redo_snapshot(None).await.expect_err("empty"),
+        "Nothing to redo."
+    );
+    assert_eq!(snapshot_rows(&fixture, session_id), 3);
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redo_stack_is_cleared_by_a_workspace_switch() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("redo.txt", "v1\n")),
+        ScriptedTurn::new(text_turn("Edit done.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    fixture.write_workspace_file("redo.txt", "v0\n");
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let session_id = drive_write_turn(&runtime, &sink, "edit", "redo.txt", "v1\n").await;
+    runtime.undo_snapshot(None).await.expect("undo");
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v0\n");
+
+    let second_workspace = fixture.add_workspace("redo-workspace-two");
+    runtime
+        .open_workspace(&second_workspace.to_string_lossy())
+        .await
+        .expect("switch workspace");
+    runtime
+        .open_workspace(&fixture.workspace.to_string_lossy())
+        .await
+        .expect("switch back");
+
+    // The new runtime starts with an empty in-memory redo stack; undo rows are
+    // still durable in SQLite, so undo remains available.
+    let cleared = runtime
+        .redo_snapshot(Some(&session_id.to_string()))
+        .await
+        .expect_err("workspace switch cleared redo");
+    assert_eq!(cleared, "Nothing to redo.");
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v0\n");
+    let undo = runtime
+        .undo_snapshot(Some(&session_id.to_string()))
+        .await
+        .expect("undo history is durable across the switch");
+    assert_eq!(undo.restored_files, vec!["redo.txt".to_owned()]);
+    assert_eq!(fixture.read_workspace_file("redo.txt"), "v0\n");
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+/// Build a rich export through the real T20 exporter: a session in the current
+/// workspace with every part kind (text, reasoning + signature, tool call,
+/// tool result, inline image, step meta, compaction).
+async fn build_rich_export(runtime: &AppRuntime, fixture: &WorkspaceFixture) -> (Uuid, String) {
+    let created = runtime.new_session().await.expect("new source session");
+    let source_id = created.session.id;
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(import_file_path(fixture))
+            .expect("open shared repository");
+    let user = Message {
+        id: Uuid::new_v4(),
+        session_id: source_id,
+        role: Role::User,
+        parts: vec![
+            MessagePart::text("look at this"),
+            MessagePart::image("image/png", png_1x1_base64(), Some("shot.png".to_owned())),
+        ],
+        created_at: 1_700_000_000_100,
+    };
+    let assistant = Message {
+        id: Uuid::new_v4(),
+        session_id: source_id,
+        role: Role::Assistant,
+        parts: vec![
+            MessagePart::reasoning("thinking", Some("sig-1".to_owned())),
+            MessagePart::tool_call("call-1", "write", json!({"path": "a.txt", "content": "hi"})),
+            MessagePart::tool_result("call-1", "write", "Wrote a.txt", false, false),
+            MessagePart::step_meta(TEST_MODEL, 10, 5, 2, 1, 0.25),
+            MessagePart::compaction("summary of earlier", user.id),
+            MessagePart::text("done"),
+        ],
+        created_at: 1_700_000_000_200,
+    };
+    repository
+        .append_message(&user)
+        .expect("append user message");
+    repository
+        .append_message(&assistant)
+        .expect("append assistant message");
+    repository
+        .update_session_title(source_id, "Rich export")
+        .expect("title source session");
+    repository
+        .update_session_mode(source_id, AgentMode::Plan)
+        .expect("plan mode source session");
+    // Let the wall clock tick so the imported session's `now` timestamps are
+    // strictly newer than the just-bumped source `updated_at` and it lands
+    // first in the newest-first session list deterministically.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let exported = runtime
+        .export_session_json(Some(&source_id.to_string()))
+        .await
+        .expect("export rich session");
+    (source_id, exported)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_session_json_round_trips_every_part_into_a_fresh_workspace_session() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let (source_id, exported) = build_rich_export(&runtime, &fixture).await;
+    let original: serde_json::Value = serde_json::from_str(&exported).expect("parse export");
+    let workspace_key = runtime.bootstrap().await.expect("bootstrap").workspace_path;
+
+    let snapshot = runtime
+        .import_session_json(&exported)
+        .await
+        .expect("import export");
+    let imported = snapshot
+        .session
+        .clone()
+        .expect("imported session is active");
+    assert_ne!(
+        imported.id, source_id,
+        "import must create a new session id"
+    );
+    assert_eq!(imported.parent_id, None);
+    assert_eq!(imported.title, "Rich export");
+    assert_eq!(
+        snapshot.workspace_path, workspace_key,
+        "imports into the current workspace"
+    );
+    assert_eq!(imported.mode, AgentMode::Plan);
+    assert_eq!(imported.model_id, TEST_MODEL);
+    assert_eq!(snapshot.mode, AgentMode::Plan);
+    assert_eq!(snapshot.messages.len(), 2);
+    assert_eq!(
+        snapshot.sessions.len(),
+        2,
+        "source kept, imported added, nothing overwritten"
+    );
+    assert_eq!(
+        snapshot.sessions[0].id, imported.id,
+        "imported session is newest"
+    );
+
+    let user = &snapshot.messages[0];
+    let assistant = &snapshot.messages[1];
+    let source_user_id = Uuid::parse_str(
+        original["messages"][0]["id"]
+            .as_str()
+            .expect("source user id"),
+    )
+    .expect("source user uuid");
+    let source_assistant_id = Uuid::parse_str(
+        original["messages"][1]["id"]
+            .as_str()
+            .expect("source assistant id"),
+    )
+    .expect("source assistant uuid");
+    assert_ne!(user.id, source_user_id, "message ids are freshly generated");
+    assert_ne!(
+        assistant.id, source_assistant_id,
+        "message ids are freshly generated"
+    );
+    assert_eq!(user.role, Role::User);
+    assert_eq!(assistant.role, Role::Assistant);
+    assert_eq!(user.created_at, 1_700_000_000_100, "timestamps preserved");
+    assert_eq!(
+        assistant.created_at, 1_700_000_000_200,
+        "timestamps preserved"
+    );
+    assert_eq!(
+        user.parts,
+        vec![
+            MessagePart::text("look at this"),
+            MessagePart::image("image/png", png_1x1_base64(), Some("shot.png".to_owned())),
+        ]
+    );
+    assert!(matches!(
+        &assistant.parts[0],
+        MessagePart::Reasoning { text, signature: Some(signature) }
+            if text == "thinking" && signature == "sig-1"
+    ));
+    assert!(matches!(
+        &assistant.parts[1],
+        MessagePart::ToolCall { call_id, name, arguments }
+            if call_id == "call-1" && name == "write" && arguments["path"] == "a.txt"
+    ));
+    assert!(matches!(
+        &assistant.parts[2],
+        MessagePart::ToolResult { call_id, name, output, is_error: false, truncated: false }
+            if call_id == "call-1" && name == "write" && output == "Wrote a.txt"
+    ));
+    assert!(matches!(
+        &assistant.parts[3],
+        MessagePart::StepMeta { model_id, input_tokens: 10, output_tokens: 5, .. }
+            if model_id == TEST_MODEL
+    ));
+    // The compaction pointer now targets the imported user message.
+    assert!(matches!(
+        &assistant.parts[4],
+        MessagePart::Compaction { summary, compacted_up_to_message_id }
+            if summary == "summary of earlier" && *compacted_up_to_message_id == user.id
+    ));
+    assert_eq!(assistant.parts[5], MessagePart::text("done"));
+    // A fresh session starts without undo history.
+    let no_undo = runtime
+        .undo_snapshot(Some(&imported.id.to_string()))
+        .await
+        .expect_err("imported session has no snapshots");
+    assert!(
+        no_undo.contains("nothing to undo for this session"),
+        "{no_undo}"
+    );
+
+    // Export the imported session again: metadata and every part match the
+    // source export except fresh ids, the remapped compaction pointer and
+    // session timestamps.
+    let reexported = runtime
+        .export_session_json(None)
+        .await
+        .expect("re-export imported session");
+    let round_trip: serde_json::Value = serde_json::from_str(&reexported).expect("parse re-export");
+    assert_eq!(round_trip["session"]["title"], original["session"]["title"]);
+    assert_eq!(round_trip["session"]["mode"], original["session"]["mode"]);
+    assert_eq!(
+        round_trip["session"]["model_id"],
+        original["session"]["model_id"]
+    );
+    assert_eq!(round_trip["workspace_path"], original["workspace_path"]);
+    assert_eq!(round_trip["messages"].as_array().map(Vec::len), Some(2));
+    let mut expected_parts = original["messages"][1]["parts"].clone();
+    expected_parts[4]["compacted_up_to_message_id"] = json!(user.id.to_string());
+    assert_eq!(round_trip["messages"][0]["role"], "user");
+    assert_eq!(
+        round_trip["messages"][0]["created_at"],
+        1_700_000_000_100_i64
+    );
+    assert_eq!(
+        round_trip["messages"][0]["parts"], original["messages"][0]["parts"],
+        "text + image parts round-trip verbatim"
+    );
+    assert_eq!(round_trip["messages"][1]["role"], "assistant");
+    assert_eq!(
+        round_trip["messages"][1]["created_at"],
+        1_700_000_000_200_i64
+    );
+    assert_eq!(
+        round_trip["messages"][1]["parts"], expected_parts,
+        "reasoning/tool/step parts round-trip; only the compaction pointer is remapped"
+    );
+    assert_ne!(
+        round_trip["messages"][0]["id"], original["messages"][0]["id"],
+        "exported re-import uses the fresh message ids"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_session_json_uses_exported_mode_and_model_only_when_valid_in_the_catalog() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let workspace_key = runtime.bootstrap().await.expect("bootstrap").workspace_path;
+
+    // Unknown mode and unknown model fall back to the current mode/model; the
+    // source workspace path and session id are ignored.
+    let payload = json!({
+        "session": {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "parent_id": null,
+            "title": "Elsewhere",
+            "mode": "turbo",
+            "model_id": "ghost-model",
+            "created_at": 5,
+            "updated_at": 6
+        },
+        "workspace_path": "/definitely/not/this/workspace",
+        "messages": [
+            { "role": "user", "parts": [{ "type": "text", "text": "hi" }], "created_at": 123 },
+            { "role": "assistant", "parts": [{ "type": "text", "text": "hello" }], "created_at": 456 }
+        ]
+    });
+    let snapshot = runtime
+        .import_session_json(&payload.to_string())
+        .await
+        .expect("fallback import");
+    let imported = snapshot.session.clone().expect("active imported session");
+    assert_eq!(snapshot.workspace_path, workspace_key);
+    assert_eq!(
+        snapshot.mode,
+        AgentMode::Build,
+        "invalid mode falls back to current"
+    );
+    assert_eq!(
+        snapshot.model_id, TEST_MODEL,
+        "unknown model falls back to current"
+    );
+    assert_ne!(
+        imported.id.to_string(),
+        "11111111-1111-4111-8111-111111111111"
+    );
+    assert_eq!(imported.mode, AgentMode::Build);
+    assert_eq!(imported.model_id, TEST_MODEL);
+    assert_eq!(imported.title, "Elsewhere");
+    assert_eq!(snapshot.messages.len(), 2);
+    assert_eq!(snapshot.messages[0].created_at, 123);
+    assert_eq!(snapshot.messages[1].created_at, 456);
+    assert!(snapshot
+        .sessions
+        .iter()
+        .all(|session| session.id != imported.id || session.title == "Elsewhere"));
+
+    // A valid mode + catalog model with a usable provider key is adopted; the
+    // runtime rebuilds to the imported model and the snapshot reports it.
+    let valid = json!({
+        "session": { "title": "Cheap plan", "mode": "plan", "model_id": CHEAP_MODEL },
+        "workspace_path": "/elsewhere",
+        "messages": [{ "role": "user", "parts": [{ "type": "text", "text": "plan it" }] }]
+    });
+    let snapshot = runtime
+        .import_session_json(&valid.to_string())
+        .await
+        .expect("valid mode/model import");
+    let imported = snapshot.session.clone().expect("active imported session");
+    assert_eq!(imported.mode, AgentMode::Plan);
+    assert_eq!(imported.model_id, CHEAP_MODEL);
+    assert_eq!(snapshot.mode, AgentMode::Plan);
+    assert_eq!(
+        snapshot.model_id, CHEAP_MODEL,
+        "active runtime follows the valid imported model"
+    );
+    assert_eq!(snapshot.messages.len(), 1);
+    assert!(
+        snapshot.messages[0].created_at > 0,
+        "missing timestamp defaults to now"
+    );
+
+    // Now an unknown model falls back to the *current* (cheap) model.
+    let fallback = json!({
+        "session": { "title": "Fallback from cheap", "mode": "explore", "model_id": "nope" },
+        "messages": []
+    });
+    let snapshot = runtime
+        .import_session_json(&fallback.to_string())
+        .await
+        .expect("fallback to current cheap model");
+    assert_eq!(snapshot.model_id, CHEAP_MODEL);
+    assert_eq!(snapshot.mode, AgentMode::Explore);
+    assert_eq!(snapshot.messages.len(), 0);
+    assert_eq!(snapshot.sessions.len(), 3);
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_rejects_invalid_payloads_atomically_and_refuses_while_busy() {
+    let provider = MockProvider::start(vec![ScriptedTurn::delayed(
+        text_turn("slow reply"),
+        Duration::from_secs(2),
+    )])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let valid = json!({
+        "session": { "title": "Valid import", "mode": "build" },
+        "workspace_path": "/elsewhere",
+        "messages": [{ "role": "user", "parts": [{ "type": "text", "text": "imported" }] }]
+    })
+    .to_string();
+
+    // Invalid payloads are clean errors and never create a session row.
+    for (payload, expected) in [
+        ("{not json".to_owned(), "not valid JSON"),
+        ("{\"session\":{},\"messages\":{}}".to_owned(), "not a valid TruongCode session export"),
+        (
+            "{\"session\":{\"title\":\"x\"},\"messages\":[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"x\"},{\"type\":\"image\",\"media_type\":\"image/png\",\"data\":\"bad!!\",\"name\":\"x.png\"}]}]}".to_owned(),
+            "invalid image attachment",
+        ),
+    ] {
+        let error = runtime
+            .import_session_json(&payload)
+            .await
+            .expect_err("invalid payload rejected");
+        assert!(error.contains(expected), "{error}");
+    }
+    let empty_sessions = runtime
+        .list_sessions()
+        .await
+        .expect("list sessions after invalid imports");
+    assert!(
+        empty_sessions.is_empty(),
+        "invalid imports leave no session rows"
+    );
+
+    // Start a turn (which creates a session on demand): import is refused
+    // without cancelling the running turn or creating anything.
+    let accepted = runtime
+        .send_prompt("slow turn")
+        .await
+        .expect("prompt accepted");
+    wait_for_requests(&provider, 1, EVENT_TIMEOUT).await;
+    let busy = runtime
+        .import_session_json(&valid)
+        .await
+        .expect_err("import while busy");
+    assert_eq!(busy, "Turn is running. Stop it first, then import.");
+    assert!(runtime.bootstrap().await.expect("bootstrap").busy);
+    assert_eq!(
+        runtime
+            .list_sessions()
+            .await
+            .expect("list sessions while busy")
+            .len(),
+        1,
+        "busy import created nothing"
+    );
+    assert!(runtime.cancel_turn().await.expect("cancel slow turn"));
+    wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    // After the turn ends the same payload imports; the file path path is
+    // validated and reads the real file, while the source file stays untouched.
+    let lab = TempDir::new().expect("temp import lab");
+    let file = lab.path().join("session.json");
+    std::fs::write(&file, &valid).expect("write import file");
+    let before = std::fs::read(&file).expect("read import file");
+    let snapshot = runtime
+        .import_session_file(file.to_str().expect("utf-8 path"))
+        .await
+        .expect("import from file");
+    assert_eq!(
+        snapshot.session.as_ref().map(|s| s.title.as_str()),
+        Some("Valid import")
+    );
+    assert_eq!(snapshot.messages.len(), 1);
+    assert_eq!(
+        runtime.list_sessions().await.expect("list sessions").len(),
+        2
+    );
+    assert_eq!(std::fs::read(&file).expect("source still readable"), before);
+
+    // Path validation failures are clean and create nothing.
+    let relative = runtime
+        .import_session_file("relative/session.json")
+        .await
+        .expect_err("relative import path");
+    assert!(relative.contains("absolute path"), "{relative}");
+    let wrong_ext = lab.path().join("session.txt");
+    std::fs::write(&wrong_ext, &valid).expect("write wrong extension");
+    let ext_error = runtime
+        .import_session_file(wrong_ext.to_str().expect("utf-8 path"))
+        .await
+        .expect_err("wrong extension");
+    assert!(ext_error.contains(".json"), "{ext_error}");
+    let missing = lab.path().join("missing.json");
+    let missing_error = runtime
+        .import_session_file(missing.to_str().expect("utf-8 path"))
+        .await
+        .expect_err("missing import file");
+    assert!(
+        missing_error.contains("Could not read the session file"),
+        "{missing_error}"
+    );
+    assert_eq!(
+        runtime.list_sessions().await.expect("final sessions").len(),
+        2
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_prompt_is_refused_while_a_turn_is_running() {
     let provider = MockProvider::start(vec![ScriptedTurn::delayed(
@@ -6491,6 +7305,22 @@ async fn tauri_ipc_commands_and_agent_event_channel_work_end_to_end() {
     assert_eq!(undone["restored_files"], json!(["ipc.txt"]));
     assert_eq!(fixture.read_workspace_file("ipc.txt"), "before\n");
 
+    // T58: `redo_snapshot` takes the same `{sessionId}` argument and restores
+    // the pre-undo state; a following undo returns to the snapshot state.
+    let redone = invoke_ipc(&webview, "redo_snapshot", json!({"sessionId": session_id}))
+        .expect("redo_snapshot IPC ok");
+    assert_eq!(redone["session_id"], session_id.as_str());
+    assert_eq!(redone["restored_files"], json!(["ipc.txt"]));
+    assert_eq!(redone["undo_available"], 1);
+    assert_eq!(redone["redo_available"], 0);
+    assert_eq!(fixture.read_workspace_file("ipc.txt"), "via ipc\n");
+    let undone_again = invoke_ipc(&webview, "undo_snapshot", json!({"sessionId": session_id}))
+        .expect("second undo_snapshot IPC ok");
+    assert_eq!(undone_again["restored_files"], json!(["ipc.txt"]));
+    assert_eq!(undone_again["undo_available"], 0);
+    assert_eq!(undone_again["redo_available"], 1);
+    assert_eq!(fixture.read_workspace_file("ipc.txt"), "before\n");
+
     // `load_session` takes `{ sessionId }` and restores the transcript.
     let loaded = invoke_ipc(&webview, "load_session", json!({"sessionId": session_id}))
         .expect("load_session IPC ok");
@@ -6520,6 +7350,9 @@ async fn tauri_ipc_commands_and_agent_event_channel_work_end_to_end() {
             .contains("nothing to undo"),
         "clean error payload: {no_snapshot}"
     );
+    let no_redo = invoke_ipc(&webview, "redo_snapshot", json!({"sessionId": null}))
+        .expect_err("fresh session has nothing to redo");
+    assert_eq!(no_redo.as_str(), Some("Nothing to redo."));
 
     let cancelled = invoke_ipc(&webview, "cancel_turn", json!({})).expect("cancel_turn IPC ok");
     assert_eq!(cancelled, json!(false));
@@ -7388,10 +8221,10 @@ async fn composer_menu_lists_builtins_custom_commands_and_workspace_files() {
         .collect();
     assert_eq!(
         names,
-        vec!["plan", "build", "compact", "undo", "clear", "model", "sessions", "review"]
+        vec!["plan", "build", "compact", "undo", "redo", "clear", "model", "sessions", "review"]
     );
     let builtins: Vec<_> = menu.commands.iter().filter(|c| c.builtin).collect();
-    assert_eq!(builtins.len(), 7, "seven built-in commands");
+    assert_eq!(builtins.len(), 8, "eight built-in commands");
     for command in &builtins {
         assert!(
             !command.description.trim().is_empty(),
@@ -8281,6 +9114,44 @@ async fn rename_and_export_ipc_commands_are_registered_with_the_documented_wire_
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&written).expect("written export parses"),
         parsed
+    );
+
+    // T58: `import_session_file` reads the exported absolute `.json` file and
+    // opens a brand-new session in the current workspace; the source file is
+    // never modified and the imported transcript keeps the stored messages.
+    let source_message_count = parsed["messages"].as_array().map(Vec::len).unwrap_or(0);
+    let imported = invoke_ipc(&webview, "import_session_file", json!({"path": saved_path}))
+        .expect("import_session_file over IPC");
+    let imported_id = imported["session"]["id"]
+        .as_str()
+        .expect("imported session id")
+        .to_owned();
+    assert_ne!(imported_id, session_id, "import creates a new session id");
+    assert_eq!(imported["session"]["title"], "Renamed over IPC");
+    assert_eq!(imported["workspace_path"], still["workspace_path"]);
+    assert_eq!(
+        imported["messages"].as_array().map(Vec::len),
+        Some(source_message_count),
+        "imported transcript keeps every message"
+    );
+    assert_eq!(imported["sessions"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        std::fs::read_to_string(&saved_path).expect("export file still readable"),
+        json_text,
+        "import never writes to the selected file"
+    );
+    let relative_import = invoke_ipc(
+        &webview,
+        "import_session_file",
+        json!({"path": "relative.json"}),
+    )
+    .expect_err("relative import path over IPC");
+    assert!(
+        relative_import
+            .as_str()
+            .unwrap_or_default()
+            .contains("absolute path"),
+        "relative-import payload: {relative_import}"
     );
 
     // Invalid paths and payloads reject cleanly over IPC and leave the file alone.

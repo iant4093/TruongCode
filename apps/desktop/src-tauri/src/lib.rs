@@ -38,6 +38,7 @@ pub mod open_in;
 pub mod question_tools;
 pub mod questions;
 pub mod remote;
+pub mod session_import;
 pub mod session_search;
 pub mod settings;
 pub mod setup;
@@ -62,10 +63,11 @@ pub use commands::{
     add_permission_rule, answer_question, apply_opencode_mcp_import, bootstrap, cancel_turn,
     compact_now, complete_setup, create_worktree, delete_mcp_server, delete_session,
     export_session_json, fork_session, fork_session_from_message, get_composer_menu,
-    get_home_overview, get_settings_overview, get_setup_info, get_worktree_settings, list_models,
-    list_projects, list_sessions, list_workspace_tree, list_worktrees, load_session, new_session,
-    open_in_editor, open_in_editors, open_session_anywhere, open_workspace, pending_questions,
-    preview_opencode_mcp_import, read_clipboard_text, read_image_attachment, read_workspace_file,
+    get_home_overview, get_settings_overview, get_setup_info, get_worktree_settings,
+    import_session_file, list_models, list_projects, list_sessions, list_workspace_tree,
+    list_worktrees, load_session, new_session, open_in_editor, open_in_editors,
+    open_session_anywhere, open_workspace, pending_questions, preview_opencode_mcp_import,
+    read_clipboard_text, read_image_attachment, read_workspace_file, redo_snapshot,
     remove_permission_rule, remove_worktree, rename_session, reply_permission,
     reveal_in_file_manager, review_session, rewind_session_to_message, search_sessions,
     search_workspace_files, send_prompt, set_general_model, set_mcp_server_enabled, set_model,
@@ -254,6 +256,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             rename_session,
             export_session_json,
             write_session_export,
+            import_session_file,
             set_reasoning_effort,
             fork_session,
             fork_session_from_message,
@@ -278,6 +281,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             preview_opencode_mcp_import,
             apply_opencode_mcp_import,
             undo_snapshot,
+            redo_snapshot,
             review_session,
             new_session,
             load_session,

@@ -54,7 +54,6 @@ use uuid::Uuid;
 use opencode_core::file_tracker::FileTracker;
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::engine::PermissionMode;
-use opencode_core::snapshot::SnapshotManager;
 use opencode_integrations::config::ConfigPaths;
 use opencode_storage::repository::StorageError;
 
@@ -154,21 +153,30 @@ pub enum TuiError {
     Io(#[from] std::io::Error),
 }
 
-/// Result of [`undo_last_snapshot`].
+/// Result of one undo or redo step ([`undo_last_snapshot`] /
+/// [`redo_last_snapshot`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndoOutcome {
-    /// Snapshot row that was restored.
+    /// Snapshot that was restored (persisted id for undo, ephemeral redo-point
+    /// id for redo).
     pub snapshot_id: Uuid,
     /// Workspace-relative files recorded in the snapshot.
     pub files: Vec<String>,
+    /// Persisted snapshots still available to undo.
+    pub undo_available: usize,
+    /// Redo points still available to redo.
+    pub redo_available: usize,
 }
 
-/// Failure of [`undo_last_snapshot`].
+/// Failure of [`undo_last_snapshot`] / [`redo_last_snapshot`].
 #[derive(Debug, Error)]
 pub enum UndoError {
     /// The session has no recorded snapshot yet.
     #[error("nothing to undo for this session yet — run a turn that edits a file first")]
     NoSnapshot,
+    /// The redo stack is empty (or was invalidated by a new edit/turn).
+    #[error("Nothing to redo.")]
+    NoRedo,
     /// Reading the snapshot table failed.
     #[error("failed to read snapshots: {0}")]
     Storage(#[from] StorageError),
@@ -178,27 +186,68 @@ pub enum UndoError {
 }
 
 /// Restore the latest hidden-directory snapshot for `session_id` through the
-/// runtime's snapshot manager and clear the shared file-freshness tracker so
+/// runtime's snapshot history and clear the shared file-freshness tracker so
 /// later edits must re-read restored files.
 ///
 /// This is the exact operation bound to `Ctrl+U`, `/undo` and the undo command:
 /// it never touches the workspace's own `.git` (the snapshot manager uses its
-/// hidden bare directory under the state root). The TUI maps the result to an
-/// inline notice; tests can exercise it directly against a real [`Runtime`].
+/// hidden bare directory under the state root). The pre-undo workspace state is
+/// captured as an in-memory redo point (see
+/// [`opencode_storage::snapshot_history`]); repeated undo at the oldest
+/// snapshot re-restores it idempotently. The TUI maps the result to an inline
+/// notice; tests can exercise it directly against a real [`Runtime`].
 pub async fn undo_last_snapshot(
     runtime: &Runtime,
     session_id: Uuid,
 ) -> Result<UndoOutcome, UndoError> {
-    let snapshot = runtime
-        .repository
-        .latest_snapshot(session_id)?
-        .ok_or(UndoError::NoSnapshot)?;
-    runtime.snapshot_manager.restore(snapshot.id).await?;
+    let outcome = runtime
+        .snapshot_history
+        .undo(&runtime.repository, &runtime.snapshot_manager, session_id)
+        .await
+        .map_err(map_history_error)?;
     runtime.file_tracker.clear();
     Ok(UndoOutcome {
-        snapshot_id: snapshot.id,
-        files: snapshot.files,
+        snapshot_id: outcome.snapshot_id,
+        files: outcome.restored_files,
+        undo_available: outcome.undo_available,
+        redo_available: outcome.redo_available,
     })
+}
+
+/// Redo the most recently undone snapshot for `session_id` through the
+/// runtime's snapshot history and clear the shared file-freshness tracker.
+///
+/// This is the exact operation bound to `/redo` and `redo_snapshot`: it never
+/// touches the workspace's own `.git`. The paired persisted snapshot is pushed
+/// back onto the undo stack so undo → redo → undo cycles keep working. A new
+/// edit/turn invalidates the redo stack, after which this returns
+/// [`UndoError::NoRedo`] (`Nothing to redo.`).
+pub async fn redo_last_snapshot(
+    runtime: &Runtime,
+    session_id: Uuid,
+) -> Result<UndoOutcome, UndoError> {
+    let outcome = runtime
+        .snapshot_history
+        .redo(&runtime.repository, &runtime.snapshot_manager, session_id)
+        .await
+        .map_err(map_history_error)?;
+    runtime.file_tracker.clear();
+    Ok(UndoOutcome {
+        snapshot_id: outcome.snapshot_id,
+        files: outcome.restored_files,
+        undo_available: outcome.undo_available,
+        redo_available: outcome.redo_available,
+    })
+}
+
+fn map_history_error(error: opencode_storage::snapshot_history::SnapshotHistoryError) -> UndoError {
+    use opencode_storage::snapshot_history::SnapshotHistoryError;
+    match error {
+        SnapshotHistoryError::NothingToUndo => UndoError::NoSnapshot,
+        SnapshotHistoryError::NothingToRedo => UndoError::NoRedo,
+        SnapshotHistoryError::Storage(error) => UndoError::Storage(error),
+        SnapshotHistoryError::Snapshot(error) => UndoError::Snapshot(error),
+    }
 }
 
 /// Entry point for the interactive terminal UI.

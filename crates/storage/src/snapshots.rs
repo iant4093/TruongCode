@@ -84,6 +84,15 @@ struct Inner {
     git_dir: PathBuf,
     /// Serializes Git invocations and database access within this manager.
     git_lock: Mutex<()>,
+    /// T58: ephemeral redo-point snapshots captured by the undo/redo history.
+    ///
+    /// They are real hidden-Git trees (same staging / `write-tree` path as
+    /// persisted snapshots) but are deliberately **not** inserted into the
+    /// `snapshots` table: a redo point is an in-memory, per-runtime artefact
+    /// that must not pollute page history, Review's earliest baseline, rewind
+    /// planning or exports. [`GitSnapshotManager::restore`] resolves both
+    /// persisted and ephemeral ids.
+    ephemeral: Mutex<HashMap<Uuid, SnapshotRecord>>,
 }
 
 impl fmt::Debug for GitSnapshotManager {
@@ -145,6 +154,7 @@ impl GitSnapshotManager {
                 db_path,
                 git_dir,
                 git_lock: Mutex::new(()),
+                ephemeral: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -193,6 +203,49 @@ impl GitSnapshotManager {
     ) -> Result<crate::review::SessionReview, SnapshotError> {
         let manager = self.clone();
         run_blocking(move || manager.inner.review_blocking(session_id)).await
+    }
+
+    /// T58: capture the current workspace state as an in-memory (ephemeral)
+    /// snapshot for the undo/redo history.
+    ///
+    /// This is the same hidden-Git capture as [`SnapshotManager::snapshot`]
+    /// (same lock, staging and `write-tree` path, never touching the user's
+    /// `.git`) but the returned [`SnapshotRecord`] is kept only in memory and
+    /// no row is inserted into the `snapshots` table. Restoring it through
+    /// [`SnapshotManager::restore`] works exactly like a persisted snapshot.
+    /// Redo points are bounded by the history coordinator and forgotten when
+    /// consumed, evicted or cleared.
+    pub async fn snapshot_ephemeral(
+        &self,
+        session_id: Uuid,
+        message_id: Uuid,
+        paths: &[PathBuf],
+    ) -> Result<SnapshotRecord, SnapshotError> {
+        let manager = self.clone();
+        let paths = paths.to_vec();
+        run_blocking(move || {
+            manager
+                .inner
+                .ephemeral_blocking(session_id, message_id, &paths)
+        })
+        .await
+    }
+
+    /// T58: drop an ephemeral snapshot from memory (no-op for persisted ids or
+    /// unknown ids). Used when a redo point is consumed, evicted or cleared.
+    pub fn forget_ephemeral(&self, snapshot_id: Uuid) {
+        if let Ok(mut ephemeral) = self.inner.ephemeral.lock() {
+            ephemeral.remove(&snapshot_id);
+        }
+    }
+
+    /// Number of ephemeral redo points currently held in memory.
+    pub fn ephemeral_count(&self) -> usize {
+        self.inner
+            .ephemeral
+            .lock()
+            .map(|ephemeral| ephemeral.len())
+            .unwrap_or(0)
     }
 }
 
@@ -277,7 +330,38 @@ impl Inner {
         paths: &[PathBuf],
     ) -> Result<SnapshotRecord, SnapshotError> {
         let _guard = self.acquire_lock()?;
+        let record = self.capture_locked(session_id, message_id, paths)?;
+        let connection = self.open_database()?;
+        insert_snapshot(&connection, &record)?;
+        Ok(record)
+    }
 
+    /// T58: capture a hidden-Git tree without inserting a `snapshots` row.
+    fn ephemeral_blocking(
+        &self,
+        session_id: Uuid,
+        message_id: Uuid,
+        paths: &[PathBuf],
+    ) -> Result<SnapshotRecord, SnapshotError> {
+        let _guard = self.acquire_lock()?;
+        let record = self.capture_locked(session_id, message_id, paths)?;
+        let mut ephemeral = self.ephemeral.lock().map_err(|_| {
+            SnapshotError::Other(
+                "snapshot redo-point lock was poisoned by a previous panic".to_owned(),
+            )
+        })?;
+        ephemeral.insert(record.id, record.clone());
+        Ok(record)
+    }
+
+    /// Shared capture body for persisted and ephemeral snapshots; the caller
+    /// holds the Git lock.
+    fn capture_locked(
+        &self,
+        session_id: Uuid,
+        message_id: Uuid,
+        paths: &[PathBuf],
+    ) -> Result<SnapshotRecord, SnapshotError> {
         let mut files: Vec<String> = Vec::new();
         for path in paths {
             let relative = self.workspace_relative(path)?;
@@ -304,8 +388,6 @@ impl Inner {
             files,
             created_at: now_millis(),
         };
-        let connection = self.open_database()?;
-        insert_snapshot(&connection, &record)?;
         Ok(record)
     }
 
@@ -375,9 +457,22 @@ impl Inner {
     fn restore_blocking(&self, snapshot_id: Uuid) -> Result<(), SnapshotError> {
         let _guard = self.acquire_lock()?;
         let record = {
-            let connection = self.open_database()?;
-            select_snapshot(&connection, snapshot_id)?
-                .ok_or(SnapshotError::NotFound(snapshot_id))?
+            let cached = {
+                let ephemeral = self.ephemeral.lock().map_err(|_| {
+                    SnapshotError::Other(
+                        "snapshot redo-point lock was poisoned by a previous panic".to_owned(),
+                    )
+                })?;
+                ephemeral.get(&snapshot_id).cloned()
+            };
+            match cached {
+                Some(record) => record,
+                None => {
+                    let connection = self.open_database()?;
+                    select_snapshot(&connection, snapshot_id)?
+                        .ok_or(SnapshotError::NotFound(snapshot_id))?
+                }
+            }
         };
         if !self.canonical_workspace_root.is_dir() {
             return Err(SnapshotError::Io(format!(

@@ -6,7 +6,7 @@
 // relative time stays in the tooltip). Search submits to the Search view.
 import { useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Folder, FolderOpen, Plus, Search } from 'lucide-react';
+import { FileUp, Folder, FolderOpen, Plus, Search } from 'lucide-react';
 import type { HomeOverview, HomeSession, ProjectDto } from '../contract';
 import { groupSessionRecents } from '../lib/home';
 import { sameProjectPath } from '../lib/projects';
@@ -30,6 +30,7 @@ export function HomeView({
   newSessionShortcut,
   ariaShortcuts,
   onCreateSession,
+  onImportSession,
   onOpenProject,
   onOpenFolder,
   onOpenSession,
@@ -62,6 +63,8 @@ export function HomeView({
   /** Open the dedicated Search sessions view with this query. */
   onSearch: (query: string) => void;
   onRetry: () => void;
+  /** T58: pick a session JSON export and import it as a new thread. */
+  onImportSession: () => void;
   /** Pinned session ids (T20): pinned threads sort first in Today/Older. */
   pinnedIds?: readonly string[];
   /** Archived session ids (T20): hidden from Home recents. */
@@ -246,6 +249,17 @@ export function HomeView({
                 >
                   <Plus size={14} aria-hidden="true" />
                   New session
+                </button>
+                <button
+                  type="button"
+                  className="home-new"
+                  onClick={onImportSession}
+                  disabled={projectDisabled}
+                  aria-label="Import session JSON"
+                  title="Import a session JSON export as a new thread"
+                >
+                  <FileUp size={14} aria-hidden="true" />
+                  Import
                 </button>
               </div>
               <h2 id="home-recents-title" className="sr-only">

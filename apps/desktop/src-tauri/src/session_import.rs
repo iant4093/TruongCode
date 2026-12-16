@@ -1,0 +1,842 @@
+//! Import an exported session JSON payload as a brand-new session (T58).
+//!
+//! The export format is [`crate::dto::SessionExport`] (T20): a `session` object,
+//! a `workspace_path` string and a `messages` array whose parts use the frozen
+//! [`MessagePart`] JSON. Import is deliberately **new-session-only**:
+//!
+//! * the imported session always gets a fresh UUID (the source `session.id` and
+//!   `parent_id` are validated if present but ignored; imported sessions are
+//!   top-level), belongs to the **current workspace** (the source
+//!   `workspace_path` is ignored, so a session from another project imports
+//!   into the one that is open), and never overwrites an existing row;
+//! * every message gets a fresh UUID and is appended in export order;
+//!   `compaction.compacted_up_to_message_id` pointers are remapped to the new
+//!   ids when the target is part of the export (unknown pointers are left
+//!   unchanged, like `fork_session`); all other parts round-trip verbatim —
+//!   text, reasoning + signature, tool calls/results, inline images and step
+//!   metadata;
+//! * message `created_at` timestamps are preserved (missing → now); the new
+//!   session row uses `now` for `created_at`/`updated_at` so it lands at the
+//!   top of recent sessions;
+//! * the exported title is sanitized (control characters → spaces, whitespace
+//!   collapsed, capped at [`SESSION_TITLE_MAX_CHARS`]); an empty title becomes
+//!   `"Imported session"`. The exported `mode` is used when it is a valid
+//!   `build`/`plan`/`explore` mode, otherwise the current mode is used. The
+//!   exported `model_id` is used only when it resolves in the current catalog
+//!   **and** its provider has a usable key; otherwise the current model is
+//!   used. The resulting `WorkspaceSnapshot` reports the effective mode/model;
+//! * everything is validated **before** any row is created, and a failure while
+//!   writing messages or activating the session deletes the partial session
+//!   (cascade), so invalid input never leaves a half-imported thread behind;
+//! * image parts are validated with the same attachment rules as `send_prompt`
+//!   (allowed MIME, magic/signature agreement, strict base64, ≤ 4 per message,
+//!   per-image/total byte caps) and display names are sanitized to basenames.
+//!   Image bytes are inline (never paths), so an export cannot reference files
+//!   outside the workspace/attachments directory; no arbitrary path is written.
+//!
+//! Caps: [`MAX_SESSION_IMPORT_BYTES`] (32 MiB, aligned with the T20 export
+//! writer so an image-bearing export can be re-imported), up to
+//! [`MAX_IMPORT_MESSAGES`] messages, [`MAX_IMPORT_PARTS_PER_MESSAGE`] parts per
+//! message and [`MAX_IMPORT_TOTAL_PARTS`] parts in total. Unknown JSON fields
+//! are ignored so future exports stay readable; invalid roles, part types,
+//! UUIDs, timestamps, image payloads and over-limit counts are rejected with
+//! clean user-facing messages.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
+
+use serde::Deserialize;
+use uuid::Uuid;
+
+use opencode_core::message::{MessagePart, Role};
+use opencode_core::mode::AgentMode;
+use opencode_core::now_millis;
+
+use crate::app::SESSION_TITLE_MAX_CHARS;
+use crate::attachments::{sanitize_display_name, validate_attachments, AttachmentInput};
+use crate::export_file::MAX_SESSION_EXPORT_BYTES;
+
+/// Maximum accepted import payload (32 MiB), aligned with the T20 export cap.
+pub const MAX_SESSION_IMPORT_BYTES: usize = MAX_SESSION_EXPORT_BYTES;
+/// Maximum number of messages accepted in one import.
+pub const MAX_IMPORT_MESSAGES: usize = 10_000;
+/// Maximum number of parts accepted on one imported message.
+pub const MAX_IMPORT_PARTS_PER_MESSAGE: usize = 2_000;
+/// Maximum number of parts accepted across the whole import.
+pub const MAX_IMPORT_TOTAL_PARTS: usize = 100_000;
+/// Longest tool call id / tool name accepted verbatim.
+const MAX_TOOL_IDENTIFIER_CHARS: usize = 200;
+/// Longest model id accepted from the export (longer ids fall back to current).
+const MAX_MODEL_ID_CHARS: usize = 200;
+
+/// A validated, ready-to-write imported message (fresh id, remapped parts).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportedMessage {
+    /// Fresh UUID assigned to the imported message.
+    pub id: Uuid,
+    /// Message author.
+    pub role: Role,
+    /// Validated parts with compaction pointers remapped.
+    pub parts: Vec<MessagePart>,
+    /// Preserved export timestamp (or now when the export omitted it).
+    pub created_at: i64,
+}
+
+/// Result of validating an exported session JSON payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedSessionImport {
+    /// Sanitized, bounded session title.
+    pub title: String,
+    /// Valid exported mode, or `None` to fall back to the current mode.
+    pub mode: Option<AgentMode>,
+    /// Requested model id (possibly empty / unknown); the host resolves it
+    /// against the current catalog and provider keys.
+    pub model_id: String,
+    /// Messages in export order with fresh ids and remapped parts.
+    pub messages: Vec<ImportedMessage>,
+}
+
+/// Tolerant wire shape of an export envelope: unknown fields are ignored, ids
+/// and timestamps are optional (validated when present) and only `messages` +
+/// the `session` object are structurally required.
+#[derive(Debug, Deserialize)]
+struct ImportEnvelope {
+    session: ImportSession,
+    /// Source workspace path: validated as a string when present, ignored.
+    #[serde(default, rename = "workspace_path")]
+    _workspace_path: Option<String>,
+    messages: Vec<ImportMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportSession {
+    /// Source session id: validated as a UUID when present, ignored (fresh id).
+    #[serde(default, rename = "id")]
+    _id: Option<Uuid>,
+    /// Source parent id: validated as a UUID when present, ignored (imported
+    /// sessions are always top-level).
+    #[serde(default, rename = "parent_id")]
+    _parent_id: Option<Uuid>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    model_id: Option<String>,
+    #[serde(default)]
+    created_at: Option<i64>,
+    #[serde(default)]
+    updated_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportMessage {
+    /// Source message id: validated as a UUID when present, used only for the
+    /// old → new compaction-pointer map.
+    #[serde(default, rename = "id")]
+    id: Option<Uuid>,
+    /// Source session id: validated as a UUID when present, ignored.
+    #[serde(default, rename = "session_id")]
+    _session_id: Option<Uuid>,
+    role: Role,
+    #[serde(default)]
+    parts: Vec<MessagePart>,
+    #[serde(default)]
+    created_at: Option<i64>,
+}
+
+/// User-facing error for a payload above [`MAX_SESSION_IMPORT_BYTES`].
+fn too_large() -> String {
+    format!(
+        "The session file is too large to import ({} MiB limit).",
+        MAX_SESSION_IMPORT_BYTES / (1024 * 1024)
+    )
+}
+
+/// Validate and normalize an exported session JSON payload.
+///
+/// Pure and side-effect free: no session, message or file is created here.
+/// Every rejection returns a clean user-facing message.
+pub fn parse_session_import(json: &str) -> Result<ParsedSessionImport, String> {
+    if json.trim().is_empty() {
+        return Err("The session file is empty.".to_owned());
+    }
+    if json.len() > MAX_SESSION_IMPORT_BYTES {
+        return Err(too_large());
+    }
+    let envelope: ImportEnvelope = serde_json::from_str(json).map_err(|error| {
+        use serde_json::error::Category;
+        match error.classify() {
+            Category::Syntax | Category::Eof => "The session file is not valid JSON.".to_owned(),
+            _ => format!("This file is not a valid TruongCode session export: {error}"),
+        }
+    })?;
+
+    if envelope.messages.len() > MAX_IMPORT_MESSAGES {
+        return Err(format!(
+            "The session export has too many messages ({}, limit {}).",
+            envelope.messages.len(),
+            MAX_IMPORT_MESSAGES
+        ));
+    }
+    let total_parts: usize = envelope
+        .messages
+        .iter()
+        .map(|message| message.parts.len())
+        .sum();
+    if total_parts > MAX_IMPORT_TOTAL_PARTS {
+        return Err(format!(
+            "The session export has too many message parts ({total_parts}, limit {MAX_IMPORT_TOTAL_PARTS})."
+        ));
+    }
+    for (index, message) in envelope.messages.iter().enumerate() {
+        if message.parts.len() > MAX_IMPORT_PARTS_PER_MESSAGE {
+            return Err(format!(
+                "Message {} has too many parts ({}, limit {}).",
+                index + 1,
+                message.parts.len(),
+                MAX_IMPORT_PARTS_PER_MESSAGE
+            ));
+        }
+    }
+
+    // Session metadata: tolerate missing/unknown fields, validate what is used.
+    if envelope.session.created_at.is_some_and(|value| value < 0)
+        || envelope.session.updated_at.is_some_and(|value| value < 0)
+    {
+        return Err("The session export has an invalid session timestamp.".to_owned());
+    }
+    let title = sanitize_import_title(envelope.session.title.as_deref().unwrap_or_default());
+    let mode = envelope
+        .session
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .and_then(|raw| raw.parse::<AgentMode>().ok());
+    let model_id = sanitize_model_id(envelope.session.model_id.as_deref());
+
+    // Fresh message ids + old -> new map for compaction pointers.
+    let mut id_map: HashMap<Uuid, Uuid> = HashMap::new();
+    let mut new_ids: Vec<Uuid> = Vec::with_capacity(envelope.messages.len());
+    for message in &envelope.messages {
+        let new_id = Uuid::new_v4();
+        if let Some(old_id) = message.id {
+            if id_map.insert(old_id, new_id).is_some() {
+                return Err(
+                    "The session export contains duplicate message ids and cannot be imported."
+                        .to_owned(),
+                );
+            }
+        }
+        new_ids.push(new_id);
+    }
+
+    let mut messages: Vec<ImportedMessage> = Vec::with_capacity(envelope.messages.len());
+    for (index, message) in envelope.messages.into_iter().enumerate() {
+        let position = index + 1;
+        let created_at = match message.created_at {
+            Some(value) if value < 0 => {
+                return Err(format!("Message {position} has an invalid timestamp."))
+            }
+            Some(value) => value,
+            None => now_millis(),
+        };
+        let mut parts = message.parts;
+        validate_parts(position, &mut parts, &id_map)?;
+        messages.push(ImportedMessage {
+            id: new_ids[index],
+            role: message.role,
+            parts,
+            created_at,
+        });
+    }
+
+    Ok(ParsedSessionImport {
+        title,
+        mode,
+        model_id,
+        messages,
+    })
+}
+
+/// Sanitize the exported title: control characters become spaces, whitespace is
+/// collapsed, the result is trimmed and capped at [`SESSION_TITLE_MAX_CHARS`].
+/// An empty/control-only title becomes `"Imported session"`.
+fn sanitize_import_title(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let capped: String = collapsed.chars().take(SESSION_TITLE_MAX_CHARS).collect();
+    let trimmed = capped.trim();
+    if trimmed.is_empty() {
+        "Imported session".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Keep a usable exported model id; control characters, blanks and
+/// over-long ids fall back to the current model.
+fn sanitize_model_id(raw: Option<&str>) -> String {
+    let Some(value) = raw else {
+        return String::new();
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_MODEL_ID_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return String::new();
+    }
+    trimmed.to_owned()
+}
+
+/// Validate every part of one message and remap compaction pointers.
+fn validate_parts(
+    position: usize,
+    parts: &mut [MessagePart],
+    id_map: &HashMap<Uuid, Uuid>,
+) -> Result<(), String> {
+    let mut images: Vec<AttachmentInput> = Vec::new();
+    let mut image_positions: Vec<usize> = Vec::new();
+    for (index, part) in parts.iter_mut().enumerate() {
+        match part {
+            MessagePart::Image {
+                media_type,
+                data,
+                name,
+            } => {
+                images.push(AttachmentInput {
+                    media_type: media_type.clone(),
+                    name: name.clone(),
+                    data: data.clone(),
+                });
+                image_positions.push(index);
+            }
+            MessagePart::ToolCall { call_id, name, .. } => {
+                validate_identifier(position, "tool call id", call_id)?;
+                validate_identifier(position, "tool name", name)?;
+            }
+            MessagePart::ToolResult { call_id, name, .. } => {
+                validate_identifier(position, "tool call id", call_id)?;
+                validate_identifier(position, "tool name", name)?;
+            }
+            MessagePart::StepMeta {
+                model_id, cost_usd, ..
+            } => {
+                validate_identifier(position, "step model id", model_id)?;
+                if !cost_usd.is_finite() || *cost_usd < 0.0 {
+                    return Err(format!(
+                        "Message {position} has an invalid step cost in its metadata."
+                    ));
+                }
+            }
+            MessagePart::Compaction {
+                compacted_up_to_message_id,
+                ..
+            } => {
+                if let Some(mapped) = id_map.get(compacted_up_to_message_id) {
+                    *compacted_up_to_message_id = *mapped;
+                }
+            }
+            MessagePart::Text { .. } | MessagePart::Reasoning { .. } => {}
+        }
+    }
+    if !images.is_empty() {
+        let validated = validate_attachments(&images).map_err(|error| {
+            format!("Message {position} has an invalid image attachment: {error}")
+        })?;
+        for (part_index, validated_image) in image_positions.into_iter().zip(validated) {
+            if let Some(MessagePart::Image { name, .. }) = parts.get_mut(part_index) {
+                *name = sanitize_display_name(validated_image.name.as_deref());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Tool ids / names / step model ids must be non-empty and bounded.
+fn validate_identifier(position: usize, label: &str, value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!(
+            "Message {position} has an empty {label} and cannot be imported."
+        ));
+    }
+    if value.chars().count() > MAX_TOOL_IDENTIFIER_CHARS {
+        return Err(format!(
+            "Message {position} has a {label} longer than {MAX_TOOL_IDENTIFIER_CHARS} characters."
+        ));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(format!(
+            "Message {position} has a {label} containing control characters."
+        ));
+    }
+    Ok(())
+}
+
+/// Read a user-selected session export file with strict, bounded validation.
+///
+/// The path must be absolute, point at an existing regular `.json` file and the
+/// payload must fit in [`MAX_SESSION_IMPORT_BYTES`] (checked from metadata and
+/// enforced again on the bounded read). This is read-only: import never writes
+/// to the selected path and no generic filesystem plugin is involved.
+pub fn read_session_import_file(raw_path: &str) -> Result<String, String> {
+    if raw_path.trim().is_empty() {
+        return Err("Choose a session JSON file to import.".to_owned());
+    }
+    if raw_path.contains('\0') {
+        return Err("The session file path is invalid.".to_owned());
+    }
+    let path = Path::new(raw_path);
+    if !path.is_absolute() {
+        return Err("Choose an absolute path to a session JSON file.".to_owned());
+    }
+    match path.extension() {
+        Some(extension) if extension.eq_ignore_ascii_case("json") => {}
+        _ => return Err("Choose a .json session export file to import.".to_owned()),
+    }
+    let metadata =
+        fs::metadata(path).map_err(|error| format!("Could not read the session file: {error}"))?;
+    if metadata.is_dir() {
+        return Err("Cannot import a folder; choose a .json session export file.".to_owned());
+    }
+    if !metadata.is_file() {
+        return Err("Cannot import from that path: it is not a regular file.".to_owned());
+    }
+    if metadata.len() > MAX_SESSION_IMPORT_BYTES as u64 {
+        return Err(too_large());
+    }
+    let file =
+        File::open(path).map_err(|error| format!("Could not read the session file: {error}"))?;
+    let mut bytes: Vec<u8> = Vec::new();
+    file.take(MAX_SESSION_IMPORT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Could not read the session file: {error}"))?;
+    if bytes.len() > MAX_SESSION_IMPORT_BYTES {
+        return Err(too_large());
+    }
+    String::from_utf8(bytes).map_err(|_| "The session file is not valid UTF-8.".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn tiny_png_base64() -> String {
+        // 1x1 transparent PNG (valid signature + IHDR), standard padded base64.
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==".to_owned()
+    }
+
+    fn export_json() -> Value {
+        json!({
+            "session": {
+                "id": "11111111-1111-4111-8111-111111111111",
+                "parent_id": null,
+                "title": "Round trip  session ",
+                "mode": "plan",
+                "model_id": "cheap-model",
+                "created_at": 1_700_000_000_000_i64,
+                "updated_at": 1_700_000_000_500_i64
+            },
+            "workspace_path": "/some/other/project",
+            "messages": [
+                {
+                    "id": "22222222-2222-4222-8222-222222222222",
+                    "session_id": "11111111-1111-4111-8111-111111111111",
+                    "role": "user",
+                    "created_at": 1_700_000_000_100_i64,
+                    "parts": [
+                        { "type": "text", "text": "look at this" },
+                        { "type": "image", "media_type": "image/png", "data": tiny_png_base64(), "name": "shot.png" }
+                    ]
+                },
+                {
+                    "id": "33333333-3333-4333-8333-333333333333",
+                    "session_id": "11111111-1111-4111-8111-111111111111",
+                    "role": "assistant",
+                    "created_at": 1_700_000_000_200_i64,
+                    "parts": [
+                        { "type": "reasoning", "text": "thinking", "signature": "sig-1" },
+                        { "type": "tool_call", "call_id": "call-1", "name": "write", "arguments": { "path": "a.txt", "content": "hi" } },
+                        { "type": "tool_result", "call_id": "call-1", "name": "write", "output": "Wrote a.txt", "is_error": false, "truncated": false },
+                        { "type": "step_meta", "model_id": "cheap-model", "input_tokens": 10, "output_tokens": 5, "cache_read_tokens": 2, "cache_write_tokens": 1, "cost_usd": 0.001 },
+                        { "type": "compaction", "summary": "summary of earlier", "compacted_up_to_message_id": "22222222-2222-4222-8222-222222222222" },
+                        { "type": "text", "text": "done" }
+                    ]
+                }
+            ],
+            "future_unknown_field": { "tolerated": true }
+        })
+    }
+
+    #[test]
+    fn export_payload_round_trips_all_part_kinds_with_new_ids() {
+        let parsed = parse_session_import(&export_json().to_string()).expect("valid export");
+        assert_eq!(parsed.title, "Round trip session");
+        assert_eq!(parsed.mode, Some(AgentMode::Plan));
+        assert_eq!(parsed.model_id, "cheap-model");
+        assert_eq!(parsed.messages.len(), 2);
+
+        let user = &parsed.messages[0];
+        assert_ne!(
+            user.id.to_string(),
+            "22222222-2222-4222-8222-222222222222",
+            "message ids are always fresh"
+        );
+        assert_eq!(user.role, Role::User);
+        assert_eq!(user.created_at, 1_700_000_000_100);
+        assert_eq!(
+            user.parts,
+            vec![
+                MessagePart::text("look at this"),
+                MessagePart::image("image/png", tiny_png_base64(), Some("shot.png".to_owned())),
+            ]
+        );
+
+        let assistant = &parsed.messages[1];
+        assert_ne!(
+            assistant.id.to_string(),
+            "33333333-3333-4333-8333-333333333333"
+        );
+        assert_eq!(assistant.role, Role::Assistant);
+        assert_eq!(assistant.created_at, 1_700_000_000_200);
+        assert_eq!(assistant.parts.len(), 6);
+        assert!(matches!(
+            &assistant.parts[0],
+            MessagePart::Reasoning { text, signature: Some(signature) }
+                if text == "thinking" && signature == "sig-1"
+        ));
+        assert!(matches!(
+            &assistant.parts[1],
+            MessagePart::ToolCall { call_id, name, arguments }
+                if call_id == "call-1" && name == "write" && arguments["path"] == "a.txt"
+        ));
+        assert!(matches!(
+            &assistant.parts[2],
+            MessagePart::ToolResult { call_id, name, output, is_error: false, truncated: false }
+                if call_id == "call-1" && name == "write" && output == "Wrote a.txt"
+        ));
+        assert!(matches!(
+            &assistant.parts[3],
+            MessagePart::StepMeta { model_id, input_tokens: 10, output_tokens: 5, .. }
+                if model_id == "cheap-model"
+        ));
+        // Compaction pointer follows the remapped fresh user-message id.
+        assert!(matches!(
+            &assistant.parts[4],
+            MessagePart::Compaction { summary, compacted_up_to_message_id }
+                if summary == "summary of earlier" && *compacted_up_to_message_id == user.id
+        ));
+        assert_eq!(assistant.parts[5], MessagePart::text("done"));
+        // A second parse assigns different fresh ids and never reuses the source.
+        let again = parse_session_import(&export_json().to_string()).expect("second parse");
+        assert_ne!(again.messages[0].id, user.id);
+    }
+
+    #[test]
+    fn compaction_pointers_to_unknown_messages_are_left_unchanged() {
+        let mut payload = export_json();
+        let unknown = "99999999-9999-4999-8999-999999999999";
+        payload["messages"][1]["parts"][4]["compacted_up_to_message_id"] = json!(unknown);
+        let parsed = parse_session_import(&payload.to_string()).expect("tolerant");
+        match &parsed.messages[1].parts[4] {
+            MessagePart::Compaction {
+                compacted_up_to_message_id,
+                ..
+            } => assert_eq!(compacted_up_to_message_id.to_string(), unknown),
+            other => panic!("unexpected part {other:?}"),
+        }
+    }
+
+    #[test]
+    fn duplicate_message_ids_are_rejected() {
+        let mut payload = export_json();
+        payload["messages"][1]["id"] = payload["messages"][0]["id"].clone();
+        let error = parse_session_import(&payload.to_string()).expect_err("duplicate ids");
+        assert!(error.contains("duplicate message ids"), "{error}");
+    }
+
+    #[test]
+    fn missing_optional_ids_and_timestamps_are_accepted_with_fresh_ids_and_now() {
+        let payload = json!({
+            "session": { "title": "bare" },
+            "messages": [
+                { "role": "user", "parts": [{ "type": "text", "text": "hi" }] }
+            ]
+        });
+        let parsed = parse_session_import(&payload.to_string()).expect("tolerant payload");
+        assert_eq!(parsed.title, "bare");
+        assert_eq!(parsed.mode, None);
+        assert_eq!(parsed.model_id, "");
+        assert_eq!(parsed.messages.len(), 1);
+        assert!(parsed.messages[0].created_at > 0);
+        // Unknown roles and parts are rejected.
+        let bad_role = json!({
+            "session": { "title": "x" },
+            "messages": [{ "role": "wizard", "parts": [] }]
+        });
+        assert!(parse_session_import(&bad_role.to_string())
+            .expect_err("bad role")
+            .contains("not a valid TruongCode session export"));
+        let bad_part = json!({
+            "session": { "title": "x" },
+            "messages": [{ "role": "user", "parts": [{ "type": "video", "url": "file:///etc/passwd" }] }]
+        });
+        assert!(parse_session_import(&bad_part.to_string())
+            .expect_err("bad part")
+            .contains("not a valid TruongCode session export"));
+    }
+
+    #[test]
+    fn invalid_json_and_wrong_shapes_are_clean_errors() {
+        assert_eq!(
+            parse_session_import("").expect_err("empty"),
+            "The session file is empty."
+        );
+        assert_eq!(
+            parse_session_import("   \n").expect_err("blank"),
+            "The session file is empty."
+        );
+        assert_eq!(
+            parse_session_import("{not json").expect_err("syntax"),
+            "The session file is not valid JSON."
+        );
+        for wrong in [
+            "[]",
+            "null",
+            "\"text\"",
+            "{}",
+            r#"{"messages":[]}"#,
+            r#"{"session":{},"messages":{}}"#,
+            r#"{"session":{},"messages":[{"role":"user","parts":[],"id":"not-a-uuid"}]}"#,
+        ] {
+            let error = parse_session_import(wrong).expect_err("wrong shape");
+            assert!(
+                error.contains("not a valid TruongCode session export"),
+                "{wrong}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn size_and_count_caps_are_enforced_before_any_write() {
+        let oversized = "x".repeat(MAX_SESSION_IMPORT_BYTES + 1);
+        let error = parse_session_import(&oversized).expect_err("oversize");
+        assert_eq!(
+            error,
+            "The session file is too large to import (32 MiB limit)."
+        );
+
+        let messages: Vec<Value> = (0..=MAX_IMPORT_MESSAGES)
+            .map(|_| json!({ "role": "user", "parts": [] }))
+            .collect();
+        let too_many = json!({ "session": { "title": "many" }, "messages": messages });
+        let error = parse_session_import(&too_many.to_string()).expect_err("too many messages");
+        assert!(error.contains("too many messages"), "{error}");
+        assert!(error.contains("limit 10000"), "{error}");
+
+        let parts: Vec<Value> = (0..=MAX_IMPORT_PARTS_PER_MESSAGE)
+            .map(|_| json!({ "type": "text", "text": "x" }))
+            .collect();
+        let too_many_parts = json!({ "session": { "title": "many" }, "messages": [{ "role": "user", "parts": parts }] });
+        let error = parse_session_import(&too_many_parts.to_string()).expect_err("too many parts");
+        assert!(error.contains("too many parts"), "{error}");
+    }
+
+    #[test]
+    fn title_is_sanitized_bounded_and_never_empty() {
+        let mut payload = export_json();
+        payload["session"]["title"] = json!("\u{0007}  a  b  \n c \u{001b} ");
+        let parsed = parse_session_import(&payload.to_string()).expect("title");
+        assert_eq!(parsed.title, "a b c");
+
+        payload["session"]["title"] = json!("");
+        assert_eq!(
+            parse_session_import(&payload.to_string())
+                .expect("empty title")
+                .title,
+            "Imported session"
+        );
+        payload["session"]["title"] = json!("\u{0000}\u{0001} \t\n");
+        assert_eq!(
+            parse_session_import(&payload.to_string())
+                .expect("control title")
+                .title,
+            "Imported session"
+        );
+
+        payload["session"]["title"] = json!("x".repeat(500));
+        let long = parse_session_import(&payload.to_string()).expect("long title");
+        assert_eq!(long.title.chars().count(), SESSION_TITLE_MAX_CHARS);
+
+        payload["session"]["title"] =
+            json!(format!("{} tail", "é".repeat(SESSION_TITLE_MAX_CHARS)));
+        let unicode = parse_session_import(&payload.to_string()).expect("unicode title");
+        assert_eq!(unicode.title.chars().count(), SESSION_TITLE_MAX_CHARS);
+    }
+
+    #[test]
+    fn mode_and_model_fallbacks_are_reported_as_none_or_empty() {
+        let mut payload = export_json();
+        payload["session"]["mode"] = json!("turbo");
+        payload["session"]["model_id"] = json!("   ");
+        let parsed = parse_session_import(&payload.to_string()).expect("fallbacks");
+        assert_eq!(parsed.mode, None);
+        assert_eq!(parsed.model_id, "");
+
+        payload["session"]["mode"] = json!("explore");
+        payload["session"]["model_id"] = json!("x".repeat(MAX_MODEL_ID_CHARS + 1));
+        let parsed = parse_session_import(&payload.to_string()).expect("fallbacks 2");
+        assert_eq!(parsed.mode, Some(AgentMode::Explore));
+        assert_eq!(parsed.model_id, "");
+
+        payload["session"]["mode"] = json!("bogus\u{0007}");
+        payload["session"]["model_id"] = json!("bad\u{0007}model");
+        let parsed = parse_session_import(&payload.to_string()).expect("fallbacks 3");
+        assert_eq!(parsed.mode, None);
+        assert_eq!(parsed.model_id, "");
+    }
+
+    #[test]
+    fn invalid_timestamps_and_step_metadata_are_rejected() {
+        let mut payload = export_json();
+        payload["messages"][0]["created_at"] = json!(-1);
+        let error = parse_session_import(&payload.to_string()).expect_err("negative message ts");
+        assert!(
+            error.contains("Message 1 has an invalid timestamp"),
+            "{error}"
+        );
+
+        let mut payload = export_json();
+        payload["session"]["created_at"] = json!(-5);
+        let error = parse_session_import(&payload.to_string()).expect_err("negative session ts");
+        assert!(error.contains("invalid session timestamp"), "{error}");
+
+        let mut payload = export_json();
+        payload["messages"][1]["parts"][3]["cost_usd"] = json!(-0.5);
+        let error = parse_session_import(&payload.to_string()).expect_err("negative cost");
+        assert!(error.contains("invalid step cost"), "{error}");
+
+        let mut payload = export_json();
+        payload["messages"][1]["parts"][1]["name"] = json!("");
+        let error = parse_session_import(&payload.to_string()).expect_err("empty tool name");
+        assert!(error.contains("empty tool name"), "{error}");
+
+        let mut payload = export_json();
+        payload["messages"][1]["parts"][1]["call_id"] = json!("c".repeat(500));
+        let error = parse_session_import(&payload.to_string()).expect_err("long call id");
+        assert!(error.contains("longer than 200 characters"), "{error}");
+    }
+
+    #[test]
+    fn invalid_image_parts_are_rejected_and_names_sanitized() {
+        let mut payload = export_json();
+        payload["messages"][0]["parts"][1]["media_type"] = json!("image/svg+xml");
+        let error = parse_session_import(&payload.to_string()).expect_err("bad mime");
+        assert!(error.contains("invalid image attachment"), "{error}");
+
+        let mut payload = export_json();
+        payload["messages"][0]["parts"][1]["data"] = json!("not-base64!!!");
+        let error = parse_session_import(&payload.to_string()).expect_err("bad base64");
+        assert!(error.contains("invalid image attachment"), "{error}");
+
+        let mut payload = export_json();
+        payload["messages"][0]["parts"][1]["media_type"] = json!("image/jpeg");
+        let error = parse_session_import(&payload.to_string()).expect_err("magic mismatch");
+        assert!(error.contains("invalid image attachment"), "{error}");
+
+        // Display names are reduced to a sanitized basename; bytes are kept.
+        let mut payload = export_json();
+        payload["messages"][0]["parts"][1]["name"] = json!("../../escaped/photo.png");
+        let parsed = parse_session_import(&payload.to_string()).expect("sanitized name");
+        match &parsed.messages[0].parts[1] {
+            MessagePart::Image { name, data, .. } => {
+                assert_eq!(name.as_deref(), Some("photo.png"));
+                assert_eq!(data, &tiny_png_base64());
+            }
+            other => panic!("unexpected part {other:?}"),
+        }
+
+        // Five images on one message exceed the shared attachment cap.
+        let mut payload = export_json();
+        let image = json!({ "type": "image", "media_type": "image/png", "data": tiny_png_base64(), "name": "x.png" });
+        payload["messages"][0]["parts"] =
+            json!([image, image.clone(), image.clone(), image.clone(), image]);
+        let error = parse_session_import(&payload.to_string()).expect_err("too many images");
+        assert!(error.contains("invalid image attachment"), "{error}");
+    }
+
+    #[test]
+    fn file_reader_validates_path_extension_size_and_utf8() {
+        let lab = tempfile::tempdir().expect("tempdir");
+        let root = lab.path();
+        let valid = root.join("session.json");
+        fs::write(&valid, export_json().to_string()).expect("write valid");
+        let text = read_session_import_file(valid.to_str().expect("utf8 path")).expect("read");
+        assert!(text.contains("Round trip  session"));
+
+        let upper = root.join("UPPER.JSON");
+        fs::write(&upper, "{}").expect("write upper");
+        assert_eq!(
+            read_session_import_file(upper.to_str().expect("utf8 path")).expect("case-insensitive"),
+            "{}"
+        );
+
+        // Copy into a non-UTF8 payload.
+        let binary = root.join("binary.json");
+        fs::write(&binary, [0xff_u8, 0xfe, 0xfd]).expect("write binary");
+        assert_eq!(
+            read_session_import_file(binary.to_str().expect("utf8 path")).expect_err("utf8"),
+            "The session file is not valid UTF-8."
+        );
+
+        assert_eq!(
+            read_session_import_file("").expect_err("empty"),
+            "Choose a session JSON file to import."
+        );
+        assert_eq!(
+            read_session_import_file("relative/session.json").expect_err("relative"),
+            "Choose an absolute path to a session JSON file."
+        );
+        let wrong_ext = root.join("session.txt");
+        fs::write(&wrong_ext, "{}").expect("write txt");
+        assert_eq!(
+            read_session_import_file(wrong_ext.to_str().expect("utf8 path")).expect_err("ext"),
+            "Choose a .json session export file to import."
+        );
+        assert_eq!(
+            read_session_import_file(root.to_str().expect("utf8 path")).expect_err("dir"),
+            "Choose a .json session export file to import."
+        );
+        let missing = root.join("missing.json");
+        let missing_error =
+            read_session_import_file(missing.to_str().expect("utf8 path")).expect_err("missing");
+        assert!(
+            missing_error.contains("Could not read the session file"),
+            "{missing_error}"
+        );
+
+        // A sparse oversized file is rejected from metadata without reading it.
+        let oversized = root.join("oversized.json");
+        let sparse = File::create(&oversized).expect("create sparse");
+        sparse
+            .set_len(MAX_SESSION_IMPORT_BYTES as u64 + 1)
+            .expect("sparse length");
+        assert_eq!(
+            read_session_import_file(oversized.to_str().expect("utf8 path")).expect_err("size"),
+            "The session file is too large to import (32 MiB limit)."
+        );
+    }
+}

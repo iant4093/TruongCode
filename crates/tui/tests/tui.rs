@@ -749,7 +749,7 @@ fn slash_palette_lists_builtins_filters_and_runs_each_command() {
         .map(|command| command.name.as_str())
         .collect();
     for expected in [
-        "plan", "build", "compact", "undo", "clear", "model", "sessions",
+        "plan", "build", "compact", "undo", "redo", "clear", "model", "sessions",
     ] {
         assert!(names.contains(&expected), "builtin {expected} missing");
     }
@@ -778,6 +778,7 @@ fn slash_palette_lists_builtins_filters_and_runs_each_command() {
             "/build",
             "/compact",
             "/undo",
+            "/redo",
             "/clear",
             "/model",
             "/sessions",
@@ -803,10 +804,11 @@ fn slash_palette_lists_builtins_filters_and_runs_each_command() {
     );
     assert_eq!(state.mode, AgentMode::Build);
 
-    // `/compact`, `/undo`, `/clear`, `/sessions` map to their effects.
+    // `/compact`, `/undo`, `/redo`, `/clear`, `/sessions` map to their effects.
     for (text, expected) in [
         ("/compact", Effect::Compact),
         ("/undo", Effect::Undo),
+        ("/redo", Effect::Redo),
         ("/clear", Effect::NewSession),
         ("/sessions", Effect::OpenSessions),
     ] {

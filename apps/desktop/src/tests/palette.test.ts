@@ -66,9 +66,11 @@ describe('paletteCommands', () => {
       'rename-session',
       'export-session',
       'save-session-export',
+      'import-session',
       'fork-session',
       'delete-session',
       'undo',
+      'redo',
       'toggle-inspector',
       'review',
       'browser',
@@ -79,7 +81,7 @@ describe('paletteCommands', () => {
       'cycle-variant',
       'focus-composer',
     ]);
-    expect(commands).toHaveLength(25);
+    expect(commands).toHaveLength(27);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -109,6 +111,12 @@ describe('paletteCommands', () => {
     expect(byId['export-session']?.shortcut).toBeUndefined();
     expect(byId['save-session-export']?.label).toBe('Save session JSON…');
     expect(byId['save-session-export']?.shortcut).toBeUndefined();
+    expect(byId['import-session']?.label).toBe('Import session JSON…');
+    expect(byId['import-session']?.shortcut).toBeUndefined();
+    expect(byId['import-session']?.disabled).toBeFalsy();
+    expect(byId.redo?.label).toBe('Redo');
+    expect(byId.redo?.description).toBe('Redo the last undone snapshot');
+    expect(byId.redo?.shortcut).toBeUndefined();
     expect(byId['fork-session']?.label).toBe('Fork session');
     expect(byId['fork-session']?.shortcut).toBeUndefined();
     expect(byId['delete-session']?.label).toBe('Delete session…');
@@ -142,6 +150,7 @@ describe('paletteCommands', () => {
       'fork-session',
       'delete-session',
       'undo',
+      'redo',
       'toggle-inspector',
       'review',
       'compact',
@@ -161,6 +170,7 @@ describe('paletteCommands', () => {
       'focus-composer',
       'toggle-terminal',
       'toggle-files',
+      'import-session',
     ]) {
       expect(byId[id]?.disabled, id).toBeFalsy();
     }
@@ -182,7 +192,7 @@ describe('paletteCommands', () => {
   it('disables turn-conflicting commands while busy and explains why; rename/export/inspector stay usable', () => {
     const commands = paletteCommands(commandInput({ busy: true }));
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
-    for (const id of ['undo', 'toggle-mode', 'compact']) {
+    for (const id of ['undo', 'redo', 'toggle-mode', 'compact', 'import-session']) {
       expect(byId[id]?.disabled, id).toBe(true);
       expect(byId[id]?.disabledReason).toBe('Unavailable while a turn is running');
     }
@@ -358,13 +368,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(25);
+    expect(all.commands).toHaveLength(27);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(27);
+    expect(all.entries).toHaveLength(29);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[25]?.kind).toBe('session');
+    expect(all.entries[27]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[25] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[27] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([
@@ -377,13 +387,14 @@ describe('paletteResults + keyboard navigation', () => {
       'rename-session',
       'export-session',
       'save-session-export',
+      'import-session',
       'fork-session',
       'delete-session',
     ]);
     expect(filtered.sessions.map((s) => s.id)).toEqual(['aurora-1']);
-    expect(filtered.entries).toHaveLength(12);
+    expect(filtered.entries).toHaveLength(13);
     // Commands come before recent sessions in keyboard order.
-    expect(filtered.entries[11]?.kind).toBe('session');
+    expect(filtered.entries[12]?.kind).toBe('session');
   });
 
   it('orders pinned recent sessions first in palette results', () => {
