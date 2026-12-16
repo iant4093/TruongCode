@@ -21,6 +21,7 @@ import {
   GitFork,
   ImageOff,
   Minimize2,
+  Quote as QuoteIcon,
   RotateCcw,
   SquareCheckBig,
   TextSelect,
@@ -29,9 +30,16 @@ import {
 import type { ImageAttachmentInput } from '../contract';
 import { imageAltText, imageDataUrl } from '../lib/attachments';
 import { copyToClipboard } from '../lib/clipboard';
-import { messageMenuSections } from '../lib/contextMenu';
+import { estimateContextMenuHeight, messageMenuSections } from '../lib/contextMenu';
 import { composerFallback, findCodeBlockText, selectElementText } from '../lib/fieldEdit';
 import { turnAnchorMessageId, turnAssistantAnchorMessageId } from '../lib/messageHistory';
+import {
+  messageQuoteDraft,
+  turnAssistantQuoteMessageId,
+  turnUserQuoteMessageId,
+  type QuoteDraft,
+} from '../lib/messageQuotes';
+import { quoteMessageZone, resolveQuoteSelection } from '../lib/messageQuotesDom';
 import type { TurnView } from '../lib/ledger';
 import { turnCopyText, turnFeed } from '../lib/ledger';
 import {
@@ -53,6 +61,8 @@ const MESSAGE_MENU_ICONS: Record<string, ContextMenuIcon> = {
   'copy-message': Copy,
   'copy-selection': TextSelect,
   'copy-code': Code,
+  'quote-message': QuoteIcon,
+  'quote-selection': QuoteIcon,
   'select-all': SquareCheckBig,
   'fork-message': GitFork,
   'rewind-message': RotateCcw,
@@ -291,8 +301,10 @@ function TurnCardImpl({
   onSelectTool,
   onForkHere,
   onRewindHere,
+AD
   sessionLinks,
   onOpenSessionLink,
+  onQuote,
 }: {
   turn: TurnView;
   selectedCallId: string | null;
@@ -301,12 +313,20 @@ function TurnCardImpl({
   onForkHere: (messageId: string) => void;
   /** T36: ask to rewind to the start of this turn (opens the confirm modal). */
   onRewindHere: (messageId: string) => void;
+AD
   /** T44: known session titles/workspaces for `@session:` chip labels. */
   sessionLinks: ReadonlyMap<string, SessionLinkTarget>;
   /** T44: open a session from a chip (stable; App switches cross-workspace). */
   onOpenSessionLink: (sessionId: string) => void;
+  /** T46: add a selected passage or whole message to the composer's quote cards. */
+  onQuote: (draft: QuoteDraft) => void;
 }) {
   const feed = useMemo(() => turnFeed(turn), [turn]);
+  // T46 source anchors recorded with a quote: the request message for user
+  // quotes, the last visible assistant message for assistant quotes (never the
+  // user request id — see turnAssistantQuoteMessageId).
+  const userQuoteMessageId = turnUserQuoteMessageId(turn);
+  const assistantQuoteMessageId = turnAssistantQuoteMessageId(turn);
   const streaming = turn.status === 'streaming';
   const waiting =
     streaming && turn.blocks.length === 0 && turn.tools.length === 0 && turn.notices.length === 0;
@@ -389,12 +409,37 @@ function TurnCardImpl({
     const anchorMessageId = isRequest
       ? turnAnchorMessageId(turn)
       : turnAssistantAnchorMessageId(turn);
+    // T46: Quote message only for a real user request or assistant prose
+    // (tool output, reasoning and compaction only allow selection quotes).
+    // Quote selection only when the live selection resolves to one message;
+    // the draft carries that message's role/turn/message anchor, not the
+    // right-clicked one, so a selection quoted from another turn is labelled
+    // honestly.
+    const quoteZone = quoteMessageZone(target);
+    const messageQuote =
+      quoteZone === 'none'
+        ? null
+        : messageQuoteDraft(turn, quoteZone, quoteZone === 'user' ? messageText : copyText);
+    const selectedQuote = resolveQuoteSelection(window.getSelection());
+    const selectionQuote: QuoteDraft | null =
+      selectedQuote === null
+        ? null
+        : {
+            role: selectedQuote.role,
+            text: selectedQuote.text,
+            turnId: selectedQuote.turnId,
+            messageId: selectedQuote.messageId,
+          };
     const specs = messageMenuSections({
       messageText,
       selectionText,
       codeText,
       hasContent,
       history: { messageId: anchorMessageId },
+      quote: {
+        messageText: messageQuote?.text ?? '',
+        selectionText: selectionQuote?.text ?? '',
+      },
     });
     if (specs.length === 0) return;
     event.preventDefault();
@@ -416,6 +461,18 @@ function TurnCardImpl({
       'copy-code': {
         restoreFocusOnSelect: true,
         onSelect: () => copyWithToast(codeText, 'Code copied.', 'Could not copy the code.'),
+      },
+      'quote-message': {
+        restoreFocusOnSelect: true,
+        onSelect: () => {
+          if (messageQuote !== null) onQuote(messageQuote);
+        },
+      },
+      'quote-selection': {
+        restoreFocusOnSelect: true,
+        onSelect: () => {
+          if (selectionQuote !== null) onQuote(selectionQuote);
+        },
       },
       'select-all': {
         onSelect: () => {
@@ -443,7 +500,7 @@ function TurnCardImpl({
       menuId: 'message-context-menu',
       testId: 'context-menu-message',
       width: 244,
-      estimatedHeight: 264,
+      estimatedHeight: estimateContextMenuHeight(specs),
       anchor: event.currentTarget,
       fallbackFocus: composerFallback(),
       sections,
@@ -471,6 +528,8 @@ function TurnCardImpl({
             className={`turn-bubble${
               (turn.request.images ?? []).length > 0 ? ' has-images' : ''
             }${turn.request.text.length === 0 ? ' is-image-only' : ''}`}
+            data-quote-role="user"
+            data-quote-message-id={userQuoteMessageId ?? undefined}
           >
             {(turn.request.images ?? []).length > 0 && (
               <div
@@ -516,7 +575,11 @@ function TurnCardImpl({
             {turn.blocks.length === 0 && turn.tools.length === 0 && (
               <p className="muted turn-empty">No response content was recorded for this turn.</p>
             )}
-            <div className="turn-feed">
+            <div
+              className="turn-feed"
+              data-quote-role="assistant"
+              data-quote-message-id={assistantQuoteMessageId ?? undefined}
+            >
               {feed.map((item, itemIndex) =>
                 item.kind === 'block' ? (
                   item.block.kind === 'reasoning' ? (
@@ -583,7 +646,7 @@ function TurnCardImpl({
         )}
 
         {canCopy && (
-          <div className="turn-actions">
+          <div className="turn-actions" data-quote-ignore="true">
             <button
               type="button"
               className={`icon-button turn-copy-button${copyState === 'copied' ? ' is-copied' : ''}${

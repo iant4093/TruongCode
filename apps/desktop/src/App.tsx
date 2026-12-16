@@ -139,6 +139,7 @@ import { PermissionModal } from './components/PermissionModal';
 import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
 import { QuickOpen } from './components/QuickOpen';
 import { QueuedFollowUps } from './components/QueuedFollowUps';
+import { QuoteSelectionPopover } from './components/QuoteSelectionPopover';
 import { RenameSessionModal } from './components/RenameSessionModal';
 import { RewindConfirmModal } from './components/RewindConfirmModal';
 import { ReviewPanel } from './components/ReviewPanel';
@@ -168,6 +169,18 @@ import {
   forkFailureMessage,
   rewindFailureMessage,
 } from './lib/messageHistory';
+import {
+  QUOTE_DUPLICATE_TOAST,
+  QUOTE_LIMIT_TOAST,
+  addMessageQuote,
+  composePromptWithQuotes,
+  hasQueueablePrompt,
+  hasSendablePrompt,
+  removeMessageQuote,
+  type MessageQuote,
+  type QuoteDraft,
+} from './lib/messageQuotes';
+import { clearTranscriptSelection } from './lib/messageQuotesDom';
 import {
   countDiagnostics,
   currentPermission,
@@ -411,6 +424,12 @@ interface AppState {
    * rejects (mirroring the text draft).
    */
   pendingImages: PendingImage[];
+  /**
+   * T46: quoted passages attached to the composer. In-memory only (like
+   * `pendingImages`): cleared on a session switch and after a successful
+   * send/queue, restored when a send fails. Drafts persist the raw text only.
+   */
+  quotes: readonly MessageQuote[];
   /** Bumped only on real history recall/restore so typing never moves the caret. */
   historyNavSignal: number;
   focusSignal: number;
@@ -633,6 +652,7 @@ function initialAppState(): AppState {
     historyCursor: null,
     historyDraft: '',
     pendingImages: [],
+    quotes: [],
     historyNavSignal: 0,
     focusSignal: 0,
     searchFocusSignal: 0,
@@ -756,6 +776,18 @@ export function App() {
     if (imagesSessionRef.current === state.board.activeSessionId) return;
     imagesSessionRef.current = state.board.activeSessionId;
     update((s) => (s.pendingImages.length > 0 ? { ...s, pendingImages: [] } : s));
+  }, [state.board.activeSessionId, update]);
+
+  // T46: quote cards belong to the thread they were captured in and live in
+  // memory only (same per-session containment as pending images). Switching
+  // sessions/tabs clears them so a quote can never ride along into another
+  // thread; a reload loses the cards by design while the raw draft persists.
+  const quotesSessionRef = useRef<string | null>(state.board.activeSessionId);
+  const quoteSeqRef = useRef(0);
+  useEffect(() => {
+    if (quotesSessionRef.current === state.board.activeSessionId) return;
+    quotesSessionRef.current = state.board.activeSessionId;
+    update((s) => (s.quotes.length > 0 ? { ...s, quotes: [] } : s));
   }, [state.board.activeSessionId, update]);
 
   // --- Composer drafts + prompt history store (T18) -----------------------
@@ -1321,12 +1353,17 @@ export function App() {
       cur.phase !== 'ready' ||
       cur.resyncing ||
       cur.pendingSessionId !== null ||
-      cur.draft.trim().length === 0
+      !hasQueueablePrompt(cur.draft)
     ) {
       return;
     }
     const sessionId = cur.board.activeSessionId;
-    const result = enqueuePrompt(queuesRef.current, sessionId, cur.draft, {
+    // T46: queue the composed prompt (quoted context + user text) so the
+    // queued item and the eventual `send_prompt` carry the quotes exactly
+    // once. Cards are cleared only after a successful enqueue; a rejected
+    // enqueue (full / too long) leaves the draft, quotes and queue untouched.
+    const composed = composePromptWithQuotes(cur.draft, cur.quotes);
+    const result = enqueuePrompt(queuesRef.current, sessionId, composed, {
       now: Date.now(),
     });
     if (!result.ok) {
@@ -1345,6 +1382,7 @@ export function App() {
     update((s) => ({
       ...s,
       draft: '',
+      quotes: [],
       historyCursor: null,
       historyDraft: '',
       focusSignal: s.focusSignal + 1,
@@ -2543,6 +2581,7 @@ export function App() {
       board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
       draft: nextDraft,
       pendingImages: [],
+      quotes: [],
       historyCursor: sameSession ? s.historyCursor : null,
       historyDraft: sameSession ? s.historyDraft : '',
       startupError: '',
@@ -2573,11 +2612,21 @@ export function App() {
       cur.resyncing ||
       cur.pendingSessionId !== null ||
       currentPermission(cur.board.permissions) !== null ||
-      (cur.draft.trim().length === 0 && cur.pendingImages.length === 0)
+      // T46: quotes alone are not sendable — text or images are still
+      // required (the same pure rule drives Composer's Send/Enter and canSend).
+      !hasSendablePrompt(cur.draft, cur.pendingImages.length)
     ) {
       return;
     }
-    const prompt = cur.draft;
+    // T46: compose the quoted context once, at the send boundary. The raw
+    // draft (persisted by drafts, restored on failure) stays the user's words;
+    // the composed text is what the optimistic bubble, `send_prompt`, prompt
+    // history and the persisted transcript carry. With no quote cards,
+    // `composePromptWithQuotes` returns `cur.draft` unchanged — the historical
+    // payload is preserved exactly.
+    const rawPrompt = cur.draft;
+    const prompt = composePromptWithQuotes(rawPrompt, cur.quotes);
+    const quotes = cur.quotes;
     // T34: snapshot the staged images for this send. They are cleared
     // optimistically below (like the draft) and restored if `send_prompt`
     // rejects; the host re-validates every image regardless.
@@ -2613,6 +2662,7 @@ export function App() {
       board: optimistic,
       draft: '',
       pendingImages: [],
+      quotes: [],
       historyCursor: null,
       historyDraft: '',
       followLatest: true,
@@ -2649,19 +2699,24 @@ export function App() {
         next = rollbackOptimisticTurn(next, turnId);
       }
       next = commandFailed(next, describeError(reason));
-      // Keep the user's text: restore it when the composer is still empty so a
-      // failed send can be retried without retyping (and persist it again).
+      // Keep the user's text: restore the raw draft when the composer is still
+      // empty so a failed send can be retried without retyping (and persist it
+      // again). The raw text — not the composed prompt — is restored, so the
+      // retry recomposes the quotes exactly once.
       if (ref.current.draft.length === 0) {
-        persistDraftForSession(ref.current.board.activeSessionId, prompt);
+        persistDraftForSession(ref.current.board.activeSessionId, rawPrompt);
       }
       update((s) => ({
         ...s,
         board: next,
-        draft: s.draft.length === 0 ? prompt : s.draft,
+        draft: s.draft.length === 0 ? rawPrompt : s.draft,
         // Failed send keeps the staged images so the user can retry without
         // re-attaching. If new images were staged while the send was in
         // flight, keep those instead (never merge beyond the caps).
         pendingImages: s.pendingImages.length === 0 ? images : s.pendingImages,
+        // T46: same restore rule for quote cards — the failed send's cards
+        // come back unless the user already staged new ones in flight.
+        quotes: s.quotes.length === 0 ? quotes : s.quotes,
         historyCursor: null,
         historyDraft: '',
       }));
@@ -5629,6 +5684,50 @@ export function App() {
   }, [update]);
 
   /**
+   * T46: capture a selection or whole message into the composer's quote cards.
+   * Stable because both memoized TurnCards and the floating selection popover
+   * receive it. A first quote added to an empty prompt focuses the composer
+   * (the placeholder now asks for a question); a fourth quote toasts
+   * `Up to 3 quotes.`; a re-quoted passage toasts `Already quoted.`. The live
+   * selection is always cleared after the attempt — the card is the capture,
+   * and leaving the selection would keep the floating Quote button visible.
+   * Quotes are in-memory only and never written to localStorage.
+   */
+  const handleAddQuote = useCallback((draft: QuoteDraft) => {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    quoteSeqRef.current += 1;
+    const result = addMessageQuote(cur.quotes, draft, { id: `quote-${quoteSeqRef.current}` });
+    if (!result.added) {
+      if (result.reason === 'limit') pushToast('info', QUOTE_LIMIT_TOAST);
+      else if (result.reason === 'duplicate') pushToast('info', QUOTE_DUPLICATE_TOAST);
+      clearTranscriptSelection();
+      return;
+    }
+    update((s) => ({
+      ...s,
+      quotes: result.quotes,
+      // Focus the composer only when there is no prompt text to keep typing
+      // in; with existing text the caret/focus stays where the user left it.
+      ...(s.draft.trim().length === 0 ? { focusSignal: s.focusSignal + 1 } : null),
+    }));
+    clearTranscriptSelection();
+  }, [update]);
+
+  /** T46: remove one quote card (X on the card). */
+  const handleRemoveQuote = useCallback((id: string) => {
+    update((s) => {
+      const next = removeMessageQuote(s.quotes, id);
+      return next === s.quotes ? s : { ...s, quotes: next };
+    });
+  }, [update]);
+
+  /** T46: Clear all quote cards. */
+  const handleClearQuotes = useCallback(() => {
+    update((s) => (s.quotes.length === 0 ? s : { ...s, quotes: [] }));
+  }, [update]);
+
+  /**
    * Prompt-history navigation (ArrowUp/Down from the composer). `older` enters
    * at the newest prompt (keeping the in-progress draft), walks to the oldest
    * and clamps there; `newer` walks back and restores the in-progress draft
@@ -6755,12 +6854,15 @@ export function App() {
     projectSwitchLocked || state.workspaceBusy || state.worktreeBusy !== null;
   const worktreeMutateLocked = worktreeSwitchLocked || board.busy;
   const worktreeControl = composerWorktreeControl(state.worktrees, state.worktreesError);
+  // T46: quote cards never satisfy the send rule; `hasSendablePrompt` is the
+  // shared pure predicate (raw prompt text or image attachments), used by
+  // Composer's Send/Enter/Queue enablement and App's handleSend guard too.
   const canSend =
     state.phase === 'ready' &&
     !board.busy &&
     !state.resyncing &&
     permissionRequest === null &&
-    (state.draft.trim().length > 0 || state.pendingImages.length > 0);
+    hasSendablePrompt(state.draft, state.pendingImages.length);
   const totalTokens = telemetry.inputTokens + telemetry.outputTokens;
   const composerCommands = useMemo(
     () => buildDesktopCommands(state.composerMenu),
@@ -7609,6 +7711,9 @@ export function App() {
           onAttachError={onAttachErrorStable}
           images={state.pendingImages}
           onImagesChange={handleImagesChange}
+          quotes={state.quotes}
+          onRemoveQuote={handleRemoveQuote}
+          onClearQuotes={handleClearQuotes}
           terminalOpen={state.terminalOpen}
           onToggleTerminal={onToggleTerminalStable}
           terminalShortcut={shortcuts.terminal}
@@ -7723,8 +7828,10 @@ export function App() {
                           onSelectTool={handleSelectTool}
                           onForkHere={handleForkHere}
                           onRewindHere={handleRewindHere}
+AD
                           sessionLinks={sessionLinkIndex}
                           onOpenSessionLink={handleOpenSessionLink}
+                          onQuote={handleAddQuote}
                         />
                       ))}
                     </div>
@@ -8144,6 +8251,16 @@ export function App() {
           onSubmit={submitRename}
         />
       )}
+
+      <QuoteSelectionPopover
+        onQuote={handleAddQuote}
+        enabled={
+          state.phase === 'ready' &&
+          state.view === 'workbench' &&
+          !state.setupReconfigure &&
+          !modalOpen
+        }
+      />
 
       <ContextMenuHost
         onOpen={() => {

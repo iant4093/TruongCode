@@ -43,6 +43,7 @@ import {
   ListPlus,
   MessageSquare,
   Plus,
+  Quote as QuoteIcon,
   Sparkles,
   Square,
   Terminal,
@@ -99,12 +100,22 @@ import {
 import { caretOnFirstLine, caretOnLastLine, type HistoryDirection } from '../lib/drafts';
 import { describeError } from '../lib/format';
 import { MAX_QUEUE_ITEMS, resolveComposerSubmitAction } from '../lib/followups';
+AD
 import { homeSessionTitle } from '../lib/home';
 import {
   isMentionableSessionId,
   sessionMentionMeta,
   sessionMentionTarget,
 } from '../lib/sessionMentions';
+import {
+  COMPOSER_QUOTE_PLACEHOLDER,
+  COMPOSER_QUOTE_QUEUE_PLACEHOLDER,
+  MAX_QUOTES,
+  QUOTE_COPY,
+  hasSendablePrompt,
+  quoteSourceLabel,
+  type MessageQuote,
+} from '../lib/messageQuotes';
 import { isTauri } from '../lib/tauri';
 import { modelDisplayLabel, workspaceBasename } from '../lib/view';
 import { Dropdown } from './Dropdown';
@@ -181,6 +192,9 @@ function ComposerImpl({
   hiddenModelIds = [],
   images,
   onImagesChange,
+  quotes,
+  onRemoveQuote,
+  onClearQuotes,
 }: {
   value: string;
   onChange: (next: string) => void;
@@ -277,6 +291,12 @@ function ComposerImpl({
   images: readonly PendingImage[];
   /** Replace the staged image list (remove, picker, paste, drop, send-clear). */
   onImagesChange: (next: PendingImage[]) => void;
+  /** T46: quote cards attached to this composer (in-memory, per session). */
+  quotes: readonly MessageQuote[];
+  /** Remove one quote card by id. */
+  onRemoveQuote: (id: string) => void;
+  /** Remove every quote card (Clear all). */
+  onClearQuotes: () => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
@@ -315,7 +335,22 @@ function ComposerImpl({
     [models, hiddenModelIds],
   );
   const projectName = workspaceBasename(workspacePath);
-  const hasText = value.trim().length > 0 || images.length > 0;
+  // T46: quotes never make a composer sendable on their own — the pre-existing
+  // text-or-image rule (shared pure helper, unit-tested) still decides Send,
+  // Enter and Queue. With quotes and no prompt text the placeholder asks for a
+  // question instead.
+  const hasText = hasSendablePrompt(value, images.length);
+  const hasQuotes = quotes.length > 0;
+  const quoteWaitingForPrompt = hasQuotes && value.trim().length === 0;
+  const placeholder = busy
+    ? images.length > 0
+      ? IMAGE_ERRORS.busy.replace(/\.$/, '…')
+      : quoteWaitingForPrompt
+        ? COMPOSER_QUOTE_QUEUE_PLACEHOLDER
+        : COMPOSER_QUEUE_PLACEHOLDER
+    : quoteWaitingForPrompt
+      ? COMPOSER_QUOTE_PLACEHOLDER
+      : COMPOSER_PLACEHOLDER;
   const queueFull = queuedCount >= MAX_QUEUE_ITEMS;
 
   // Close the compact agent menu on outside interaction; closing the pref
@@ -1130,6 +1165,74 @@ function ComposerImpl({
             Drop images to attach
           </div>
         )}
+        {quotes.length > 0 && (
+          <div
+            className="composer-quotes"
+            role="group"
+            aria-label={`${QUOTE_COPY.context} (${quotes.length} of ${MAX_QUOTES})`}
+            data-testid="composer-quotes"
+          >
+            <div className="composer-quotes-head">
+              <span className="composer-quotes-title">
+                <QuoteIcon size={12} strokeWidth={1.9} aria-hidden="true" />
+                {QUOTE_COPY.context}
+              </span>
+              <span
+                className="composer-quotes-count"
+                data-testid="composer-quotes-count"
+                aria-hidden="true"
+              >
+                {quotes.length}/{MAX_QUOTES}
+              </span>
+              <button
+                type="button"
+                className="composer-quotes-clear"
+                onClick={onClearQuotes}
+                disabled={locked}
+                aria-label={QUOTE_COPY.clearAll}
+                title="Remove all quotes"
+              >
+                {QUOTE_COPY.clearAll}
+              </button>
+            </div>
+            {quotes.map((quote) => (
+              <div
+                key={quote.id}
+                className="composer-quote"
+                data-testid="composer-quote"
+                data-quote-role={quote.role}
+                data-quote-id={quote.id}
+                role="group"
+                aria-label={quoteSourceLabel(quote.role)}
+              >
+                <div className="composer-quote-head">
+                  <span className="composer-quote-source">
+                    <QuoteIcon size={11} strokeWidth={1.9} aria-hidden="true" />
+                    {quoteSourceLabel(quote.role)}
+                  </span>
+                  <button
+                    type="button"
+                    className="composer-quote-remove"
+                    aria-label={QUOTE_COPY.remove}
+                    title={QUOTE_COPY.remove}
+                    data-testid="composer-quote-remove"
+                    disabled={locked}
+                    onClick={() => onRemoveQuote(quote.id)}
+                  >
+                    <X size={12} strokeWidth={2} aria-hidden="true" />
+                  </button>
+                </div>
+                <div
+                  className="composer-quote-text"
+                  title={quote.text}
+                  data-testid="composer-quote-preview"
+                >
+                  {quote.text}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
         {images.length > 0 && (
           <div
             className="composer-attachments"
@@ -1176,13 +1279,7 @@ function ComposerImpl({
           ref={textareaRef}
           className="composer-input"
           rows={1}
-          placeholder={
-            busy
-              ? images.length > 0
-                ? IMAGE_ERRORS.busy.replace(/\.$/, '…')
-                : COMPOSER_QUEUE_PLACEHOLDER
-              : COMPOSER_PLACEHOLDER
-          }
+          placeholder={placeholder}
           aria-label="Prompt"
           aria-autocomplete="list"
           aria-expanded={popupOpen}
