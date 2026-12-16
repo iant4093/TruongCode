@@ -39,21 +39,27 @@ export function notificationToggle(prefs: NotifyPrefs, kind: DesktopNotification
 }
 
 /**
- * Gate for OS notifications: the kind's toggle must be ON and the app must be
- * away (window unfocused, or the page hidden). A focused window never raises a
- * notification, even if the user enabled the toggle.
+ * Gate for OS notifications: the kind's toggle must be ON, the session must not
+ * be muted (T31: mute or a muted root silences OS notifications and sounds —
+ * `sessionState.isSessionSilenced` resolves the root before calling), and the
+ * app must be away (window unfocused, or the page hidden). A focused window
+ * never raises a notification, even if the user enabled the toggle.
  */
 export function shouldSendDesktopNotification({
   kind,
   prefs,
   windowFocused,
   documentHidden,
+  muted = false,
 }: {
   kind: DesktopNotificationKind;
   prefs: NotifyPrefs;
   windowFocused: boolean;
   documentHidden: boolean;
+  /** True when the session is muted (or under a muted root): never notify. */
+  muted?: boolean;
 }): boolean {
+  if (muted) return false;
   return notificationToggle(prefs, kind) && (documentHidden || !windowFocused);
 }
 

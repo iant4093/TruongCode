@@ -49,6 +49,23 @@ describe('desktop notification gating', () => {
     expect(shouldSendDesktopNotification({ prefs: { ...toggles, notifyAgent: false }, kind: 'agent', windowFocused: false, documentHidden: true })).toBe(false);
   });
 
+  it('suppresses every kind for a muted session, even when unfocused and hidden (T31)', () => {
+    for (const kind of ['agent', 'permissions', 'errors'] as const) {
+      const enabled = { ...toggles, notifyErrors: true };
+      // Muted wins over the kind toggle, unfocused and hidden state.
+      expect(
+        shouldSendDesktopNotification({ prefs: enabled, kind, windowFocused: false, documentHidden: false, muted: true }),
+      ).toBe(false);
+      expect(
+        shouldSendDesktopNotification({ prefs: enabled, kind, windowFocused: true, documentHidden: true, muted: true }),
+      ).toBe(false);
+      // Unmuted behaves exactly as before.
+      expect(
+        shouldSendDesktopNotification({ prefs: enabled, kind, windowFocused: false, documentHidden: false, muted: false }),
+      ).toBe(true);
+    }
+  });
+
   it('treats error and max-steps stops as errors, not completed/cancelled turns', () => {
     expect(isErrorStopReason('error')).toBe(true);
     expect(isErrorStopReason('max_steps')).toBe(true);

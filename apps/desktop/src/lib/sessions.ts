@@ -94,6 +94,47 @@ export function adjacentSessionId(
     : null;
 }
 
+/**
+ * `rootId` plus every descendant session id (T31). The host's `ON DELETE
+ * CASCADE` removes the whole tree, so pending-delete hiding, tab pruning, queue
+ * cleanup and overlay cleanup all use the same transitive set.
+ */
+export function sessionSubtreeIds(
+  sessions: readonly Pick<SessionDto, 'id' | 'parent_id'>[],
+  rootId: string,
+): string[] {
+  const ids = [rootId];
+  const seen = new Set(ids);
+  for (let index = 0; index < ids.length; index += 1) {
+    const parent = ids[index];
+    for (const session of sessions) {
+      if (session.parent_id === parent && !seen.has(session.id)) {
+        seen.add(session.id);
+        ids.push(session.id);
+      }
+    }
+  }
+  return ids;
+}
+
+/**
+ * The top-level thread the host activates when the current session is deleted:
+ * the newest remaining top-level thread (same order as `delete_session`), or
+ * `null` when none remain. `excludedIds` drops the target tree and any other
+ * pending-deleted threads.
+ */
+export function fallbackSessionId(
+  sessions: readonly SessionDto[],
+  excludedIds: readonly string[] = [],
+): string | null {
+  const excluded = new Set(excludedIds);
+  return (
+    sortSessionsNewestFirst(
+      sessions.filter((session) => session.parent_id === null && !excluded.has(session.id)),
+    )[0]?.id ?? null
+  );
+}
+
 /** Maximum session-title length, matching the host's `rename_session` limit. */
 export const SESSION_TITLE_MAX_CHARS = 120;
 

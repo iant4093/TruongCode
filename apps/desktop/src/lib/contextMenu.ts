@@ -332,7 +332,7 @@ export function tabMenuSections(options: TabMenuOptions): MenuSectionSpec[] {
       {
         id: 'tab-session-actions',
         label: 'Session actions…',
-        description: 'Rename, fork, pin, copy, save or delete this session',
+        description: 'Rename, fork, unread, mute, hide, copy, save or delete this session',
         enabled: canOpen && options.canOpenSession,
       },
     ]),

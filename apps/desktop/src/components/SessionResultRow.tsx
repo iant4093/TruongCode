@@ -7,7 +7,19 @@
 // T24: Search full-text hits add a match count and up to two plain-text
 // snippets with safe query highlights (host UTF-16 offsets split into React
 // text segments — never HTML).
-import { Archive, ArchiveRestore, Loader2, MessageSquare, Pin } from 'lucide-react';
+// T31: unread rows show a dot + bolder title; muted rows carry a quiet BellOff
+// marker; hidden Search rows show a Hidden badge with a separate Unhide button
+// (the same affordance as Archived/Unarchive, shown only under "Show hidden").
+import {
+  Archive,
+  ArchiveRestore,
+  BellOff,
+  Eye,
+  EyeOff,
+  Loader2,
+  MessageSquare,
+  Pin,
+} from 'lucide-react';
 import type { HomeSession, SessionSearchHit } from '../contract';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
@@ -49,9 +61,13 @@ export function SessionResultRow({
   loading = false,
   archived = false,
   pinned = false,
+  unread = false,
+  muted = false,
+  hidden = false,
   search,
   onOpen,
   onUnarchive,
+  onUnhide,
   onOpenMenu,
 }: {
   session: HomeSession;
@@ -59,11 +75,19 @@ export function SessionResultRow({
   loading?: boolean;
   archived?: boolean;
   pinned?: boolean;
+  /** T31: unread mark (already suppressed when muted by the caller). */
+  unread?: boolean;
+  /** T31: muted marker (BellOff). */
+  muted?: boolean;
+  /** T31: hidden badge + Unhide button (Search "Show hidden" rows). */
+  hidden?: boolean;
   /** T24 full-text hit: match count + snippets rendered under the title line. */
   search?: Pick<SessionSearchHit, 'match_count' | 'snippets'>;
   onOpen: (sessionId: string) => void;
   /** Present on Search rows when the session is archived (Unarchive button). */
   onUnarchive?: (sessionId: string) => void;
+  /** Present on Search rows when the session is hidden (Unhide button, T31). */
+  onUnhide?: (sessionId: string) => void;
   /** T27: open the existing session actions menu at the right-click pointer. */
   onOpenMenu?: (session: HomeSession, anchor: HTMLElement, point: ContextMenuPoint) => void;
 }) {
@@ -75,7 +99,11 @@ export function SessionResultRow({
   const hasSnippets = snippets.length > 0;
   return (
     <div
-      className={`session-result-wrap${archived ? ' is-archived' : ''}${hasSnippets ? ' has-snippets' : ''}`}
+      className={`session-result-wrap${archived ? ' is-archived' : ''}${
+        hidden ? ' is-hidden' : ''
+      }${unread ? ' is-unread' : ''}${muted ? ' is-muted' : ''}${
+        hasSnippets ? ' has-snippets' : ''
+      }`}
       onContextMenu={
         onOpenMenu
           ? (event) => {
@@ -91,7 +119,14 @@ export function SessionResultRow({
     >
       <button
         type="button"
-        className={`session-result-row${archived ? ' is-archived' : ''}${hasSnippets ? ' has-search' : ''}`}
+        className={`session-result-row${archived ? ' is-archived' : ''}${
+          hidden ? ' is-hidden' : ''
+        }${unread ? ' is-unread' : ''}${muted ? ' is-muted' : ''}${
+          hasSnippets ? ' has-search' : ''
+        }`}
+        data-unread={unread ? 'true' : undefined}
+        data-muted={muted ? 'true' : undefined}
+        data-hidden={hidden ? 'true' : undefined}
         onClick={() => onOpen(session.id)}
         onKeyDown={(event) => {
           if (
@@ -106,8 +141,12 @@ export function SessionResultRow({
         disabled={loading}
         title={`${title} — ${session.workspace_path} · ${formatRelativeTime(session.updated_at, now)}${
           archived ? ' · Archived' : ''
+        }${hidden ? ' · Hidden' : ''}${unread ? ' · Unread' : ''}${
+          muted ? ' · Muted' : ''
         }${search ? ` · ${matchLabel}` : ''}`}
         aria-label={`${title} — ${meta}${archived ? ' — Archived' : ''}${
+          hidden ? ' — Hidden' : ''
+        }${unread ? ' — Unread' : ''}${muted ? ' — Muted' : ''}${
           search ? ` — ${matchLabel}` : ''
         }`}
       >
@@ -116,19 +155,39 @@ export function SessionResultRow({
             <Loader2 size={14} className="spin" />
           ) : archived ? (
             <Archive size={14} />
+          ) : hidden ? (
+            <EyeOff size={14} />
           ) : (
             <MessageSquare size={14} />
           )}
         </span>
         <span className="session-result-content">
           <span className="session-result-line">
+            {unread && (
+              <span
+                className="session-result-unread-dot"
+                data-testid={`session-result-unread-dot-${session.id}`}
+                aria-hidden="true"
+              />
+            )}
             <span className="session-result-title">{title}</span>
             {pinned && (
               <span className="session-result-pin" aria-hidden="true" title="Pinned">
                 <Pin size={11} strokeWidth={1.8} />
               </span>
             )}
+            {muted && (
+              <span
+                className="session-result-muted"
+                data-testid={`session-result-muted-icon-${session.id}`}
+                aria-hidden="true"
+                title="Muted"
+              >
+                <BellOff size={11} strokeWidth={1.8} />
+              </span>
+            )}
             {archived && <span className="session-result-badge">Archived</span>}
+            {hidden && <span className="session-result-badge session-result-hidden-badge">Hidden</span>}
             {search && <span className="session-result-count">{matchLabel}</span>}
             <span className="session-result-project" title={session.workspace_path}>
               {loading ? 'Opening…' : project}
@@ -165,6 +224,18 @@ export function SessionResultRow({
         >
           <ArchiveRestore size={13} aria-hidden="true" />
           <span>Unarchive</span>
+        </button>
+      )}
+      {hidden && onUnhide && (
+        <button
+          type="button"
+          className="session-result-unarchive session-result-unhide"
+          aria-label={`Unhide ${title}`}
+          title="Show this session in the sidebar, Home and recents again"
+          onClick={() => onUnhide(session.id)}
+        >
+          <Eye size={13} aria-hidden="true" />
+          <span>Unhide</span>
         </button>
       )}
     </div>

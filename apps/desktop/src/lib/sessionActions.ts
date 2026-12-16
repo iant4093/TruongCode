@@ -1,13 +1,18 @@
-// Pure presentation helpers for the session row action menu (T6.2 + T20):
-// grouped Rename / Fork / Pin / Archive / Copy / Save JSON / Delete items and
-// the destructive-confirmation copy. No React/DOM/Tauri here so they stay
-// unit-testable.
+// Pure presentation helpers for the session row action menu (T6.2, T20, T31):
+// grouped Rename / Fork / Pin / Archive / Mark unread / Mute / Hide / Copy /
+// Save JSON / Delete items and the delete-confirmation copy. No React/DOM/Tauri
+// here so they stay unit-testable.
+
+import { DELETE_UNDO_SECONDS } from './pendingDelete';
 
 export type SessionActionId =
   | 'rename'
   | 'fork'
   | 'pin'
   | 'archive'
+  | 'unread'
+  | 'mute'
+  | 'hide'
   | 'copy-id'
   | 'copy-title'
   | 'copy-project'
@@ -23,7 +28,7 @@ export interface SessionActionItem {
 }
 
 export interface SessionMenuSection {
-  id: 'manage' | 'copy' | 'export' | 'danger';
+  id: 'manage' | 'organize' | 'copy' | 'export' | 'danger';
   /** Optional small uppercase group label above this section's items. */
   label?: string;
   items: SessionActionItem[];
@@ -34,9 +39,16 @@ export interface SessionMenuOptions {
   pinned: boolean;
   /** True when the row is currently archived (toggles the Archive label). */
   archived: boolean;
+  /** True when the session carries a manual/auto unread mark (T31). */
+  unread: boolean;
+  /** True when the session is muted (T31): label flips to Unmute. */
+  muted: boolean;
+  /** True when the session is hidden (T31): label flips to Unhide. */
+  hidden: boolean;
   /**
-   * Subagent child rows are nested under their parent: pinning/archiving them
-   * makes no sense, so those two real actions are omitted (never faked).
+   * Subagent child rows are nested under their parent: pinning/archiving and
+   * unread/mute/hide are for top-level threads, so those real actions are
+   * omitted for children (never faked).
    */
   isChild: boolean;
 }
@@ -79,8 +91,35 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
       },
     );
   }
+  // T31: local state actions taken from OpenCode's session menu (Mark as
+  // unread/read, Mute/Unmute, Hide/Unhide). Top-level threads only: children
+  // are not listed in Recent/Home/Search and are not notified on their own.
+  const organize: SessionActionItem[] = options.isChild
+    ? []
+    : [
+        {
+          id: 'unread',
+          label: options.unread ? 'Mark as read' : 'Mark as unread',
+          description: options.unread ? 'Clear the unread mark' : 'Show an unread dot',
+        },
+        {
+          id: 'mute',
+          label: options.muted ? 'Unmute' : 'Mute',
+          description: options.muted
+            ? 'Notify for this session again'
+            : 'No notifications or sounds for this session',
+        },
+        {
+          id: 'hide',
+          label: options.hidden ? 'Unhide' : 'Hide',
+          description: options.hidden
+            ? 'Show in sidebar, Home and Search again'
+            : 'Remove from sidebar, Home and Search. Nothing is deleted.',
+        },
+      ];
   return [
     { id: 'manage', items: manage },
+    ...(organize.length > 0 ? [{ id: 'organize' as const, items: organize }] : []),
     {
       id: 'copy',
       label: 'Copy',
@@ -133,10 +172,11 @@ export interface DeleteConfirmCopy {
 }
 
 /**
- * Copy for the destructive delete confirmation: names the session, states the
- * irreversibility (messages + snapshots) and explains what happens next for an
- * active vs non-active target. `remainingCount` is the number of other
- * top-level threads left in the workspace.
+ * Copy for the destructive delete confirmation: names the session, states what
+ * goes (messages + snapshots), says the 8-second undo window is available, and
+ * explains what happens next for an active vs non-active target.
+ * `remainingCount` is the number of other top-level threads left in the
+ * workspace. Nothing is sent to the backend until the undo window closes.
  */
 export function deleteConfirmCopy(
   title: string,
@@ -155,7 +195,7 @@ export function deleteConfirmCopy(
   }
   return {
     heading: 'Delete session?',
-    description: `“${name}” and its messages and snapshots will be permanently deleted. This cannot be undone.`,
+    description: `“${name}” and its messages and snapshots will be deleted. Undo for ${DELETE_UNDO_SECONDS} seconds.`,
     footnote,
   };
 }

@@ -1,8 +1,10 @@
-// Destructive confirmation for deleting a session (T6.2). Accessible
-// alertdialog with the template dialog styling: initial focus is on Cancel so
-// Enter never confirms by accident; Delete requires an explicit click or
-// Shift+Tab + Enter. Escape/backdrop cancel when not busy; the inline error
-// keeps the dialog open on failure. App handles focus handoff + the IPC call.
+// Destructive confirmation for deleting a session (T6.2, T31 undoable).
+// Accessible alertdialog with the template dialog styling: initial focus is on
+// Cancel so Enter never confirms by accident; Delete requires an explicit
+// click or Shift+Tab + Enter. Escape/backdrop cancel when not busy; inline
+// errors (a busy turn, a workspace change) keep the dialog open. Confirming
+// only arms the pending delete + Undo toast — App sends the delete IPC after
+// the 8-second window closes (`lib/pendingDelete.ts`).
 import { useEffect, useRef } from 'react';
 import { AlertTriangle, Trash2 } from 'lucide-react';
 import { deleteConfirmCopy } from '../lib/sessionActions';
@@ -136,7 +138,7 @@ export function DeleteSessionModal({
             className="button button-danger"
             onClick={onConfirm}
             disabled={busy}
-            title="Permanently delete this session"
+            title="Delete this session (undo for 8 seconds)"
           >
             {busy ? <Spinner size={14} /> : <Trash2 size={14} aria-hidden="true" />}
             {busy ? 'Deleting…' : 'Delete session'}

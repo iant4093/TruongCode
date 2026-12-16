@@ -1,19 +1,29 @@
-// Presentation-only local session state (T20): pinned and archived session ids.
+// Presentation-only local session state (T20 + T31): pinned, archived, unread,
+// muted and hidden session ids.
 //
-// OpenCode's session menu exposes pin/archive; the SQLite session schema is
-// frozen, so these are a validated UI overlay persisted in localStorage
-// (`truongcode.sessions.v1`) and never read by the Rust host. Archiving hides a
-// session from the sidebar, Home, Search (unless "Show archived" is on) and the
-// command palette without deleting anything; pinning orders a thread first.
+// OpenCode keeps per-session presentation preferences locally (its
+// `opencode.global.dat` / notification.manual-unread state): Pin/Archive hide
+// or order a thread; Mark unread is a local mark cleared when the thread is
+// viewed; Mute silences notifications and sounds and hides the unread dot;
+// Hide takes a thread out of Recent (search still offers Unhide). The SQLite
+// session schema is frozen, so these are a validated UI overlay persisted in
+// localStorage (`truongcode.sessions.v1`) and never read by the Rust host.
 //
-// Storage is defensive: a missing/corrupt/partial value falls back to the empty
-// state, only unique non-empty string ids are kept, lists are capped, and a
-// failing storage backend never breaks the app.
+// Storage is defensive: a missing/corrupt/partial value falls back per field,
+// only unique non-empty string ids are kept, lists are capped, older payloads
+// (pinned/archived only) still parse, and a failing storage backend never
+// breaks the app.
 
-/** Stored shape: two id lists, deduplicated and capped by `parseSessionState`. */
+/** Stored shape: five id lists, deduplicated and capped by `parseSessionState`. */
 export interface SessionUiState {
   pinned: string[];
   archived: string[];
+  /** Manual "Mark as unread" marks (T31); cleared when the thread is opened. */
+  unread: string[];
+  /** Muted threads (T31): no OS notifications, no sounds, no unread dot. */
+  muted: string[];
+  /** Hidden threads (T31): out of sidebar/Home/palette; Search has "Show hidden". */
+  hidden: string[];
 }
 
 export const SESSION_STATE_STORAGE_KEY = 'truongcode.sessions.v1';
@@ -23,7 +33,7 @@ export const MAX_SESSION_STATE_IDS = 500;
 
 /** Empty state (fresh object every call so callers can never share arrays). */
 export function emptySessionUiState(): SessionUiState {
-  return { pinned: [], archived: [] };
+  return { pinned: [], archived: [], unread: [], muted: [], hidden: [] };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -48,13 +58,17 @@ function normalizeIds(value: unknown): string[] {
 /**
  * Validate arbitrary parsed JSON into session UI state, falling back per list.
  * Unknown keys are ignored; non-string/empty/duplicate ids are dropped in first
- * occurrence order; each list is capped at `MAX_SESSION_STATE_IDS`.
+ * occurrence order; each list is capped at `MAX_SESSION_STATE_IDS`. A T20
+ * payload that only has `pinned`/`archived` parses with empty T31 lists.
  */
 export function parseSessionState(raw: unknown): SessionUiState {
   if (!isRecord(raw)) return emptySessionUiState();
   return {
     pinned: normalizeIds(raw.pinned),
     archived: normalizeIds(raw.archived),
+    unread: normalizeIds(raw.unread),
+    muted: normalizeIds(raw.muted),
+    hidden: normalizeIds(raw.hidden),
   };
 }
 
@@ -101,8 +115,12 @@ export function saveSessionState(
   }
 }
 
+function normalizeId(id: string): string {
+  return typeof id === 'string' ? id.trim() : '';
+}
+
 function toggleId(ids: readonly string[], id: string): string[] {
-  const key = id.trim();
+  const key = normalizeId(id);
   if (key.length === 0) return [...ids];
   if (ids.includes(key)) return ids.filter((entry) => entry !== key);
   return [...ids, key].slice(-MAX_SESSION_STATE_IDS);
@@ -118,12 +136,144 @@ export function toggleArchived(state: SessionUiState, id: string): SessionUiStat
   return { ...state, archived: toggleId(state.archived, id) };
 }
 
+/** Add/remove one manual unread mark; returns a new state and never mutates the input. */
+export function toggleUnread(state: SessionUiState, id: string): SessionUiState {
+  return { ...state, unread: toggleId(state.unread, id) };
+}
+
+/** Add/remove one muted id; returns a new state and never mutates the input. */
+export function toggleMuted(state: SessionUiState, id: string): SessionUiState {
+  return { ...state, muted: toggleId(state.muted, id) };
+}
+
+/** Add/remove one hidden id; returns a new state and never mutates the input. */
+export function toggleHidden(state: SessionUiState, id: string): SessionUiState {
+  return { ...state, hidden: toggleId(state.hidden, id) };
+}
+
 export function isSessionPinned(state: SessionUiState, id: string): boolean {
   return state.pinned.includes(id);
 }
 
 export function isSessionArchived(state: SessionUiState, id: string): boolean {
   return state.archived.includes(id);
+}
+
+/** True when the session carries a manual unread mark (even while muted). */
+export function isSessionUnread(state: SessionUiState, id: string): boolean {
+  return state.unread.includes(id);
+}
+
+export function isSessionMuted(state: SessionUiState, id: string): boolean {
+  return state.muted.includes(id);
+}
+
+export function isSessionHidden(state: SessionUiState, id: string): boolean {
+  return state.hidden.includes(id);
+}
+
+/**
+ * Whether a row should draw the unread indicator. OpenCode's recent-status
+ * mapping treats a muted session as read, so the dot is suppressed while the
+ * manual/auto mark itself is kept (unmuting shows it again if still unread).
+ */
+export function showsUnreadIndicator(state: SessionUiState, id: string): boolean {
+  return state.unread.includes(id) && !state.muted.includes(id);
+}
+
+/** Clear the manual unread mark for `id`; returns the same state when unchanged. */
+export function markSessionRead(state: SessionUiState, id: string): SessionUiState {
+  const key = normalizeId(id);
+  if (key.length === 0 || !state.unread.includes(key)) return state;
+  return { ...state, unread: state.unread.filter((entry) => entry !== key) };
+}
+
+/** Add the manual unread mark for `id`; returns the same state when already marked. */
+export function markSessionUnread(state: SessionUiState, id: string): SessionUiState {
+  const key = normalizeId(id);
+  if (key.length === 0 || state.unread.includes(key)) return state;
+  return { ...state, unread: [...state.unread, key].slice(-MAX_SESSION_STATE_IDS) };
+}
+
+/**
+ * Remove deleted session ids from every overlay list (pin/archive/unread/mute/
+ * hide). Called only when the backend delete commits, so an undone or failed
+ * delete leaves the user's marks untouched. Returns the same state when no
+ * list mentioned these ids.
+ */
+export function forgetSessions(
+  state: SessionUiState,
+  ids: readonly string[],
+): SessionUiState {
+  const gone = new Set(ids.map(normalizeId).filter((id) => id.length > 0));
+  if (gone.size === 0) return state;
+  const strip = (list: readonly string[]): readonly string[] =>
+    list.some((id) => gone.has(id)) ? list.filter((id) => !gone.has(id)) : list;
+  const pinned = strip(state.pinned);
+  const archived = strip(state.archived);
+  const unread = strip(state.unread);
+  const muted = strip(state.muted);
+  const hidden = strip(state.hidden);
+  if (
+    pinned === state.pinned &&
+    archived === state.archived &&
+    unread === state.unread &&
+    muted === state.muted &&
+    hidden === state.hidden
+  ) {
+    return state;
+  }
+  return {
+    pinned: [...pinned],
+    archived: [...archived],
+    unread: [...unread],
+    muted: [...muted],
+    hidden: [...hidden],
+  };
+}
+
+/**
+ * True when `sessionId` or any ancestor is muted. OpenCode silences a session
+ * muted itself or through its root (`preferences::silenced`), so a subagent's
+ * notifications and sounds are suppressed by a muted parent. `sessions` is any
+ * list with `id`/`parent_id` (board sessions or the Home overview).
+ */
+export function isSessionSilenced(
+  state: Pick<SessionUiState, 'muted'>,
+  sessionId: string | null | undefined,
+  sessions: readonly { id: string; parent_id?: string | null }[],
+): boolean {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return false;
+  const muted = new Set(state.muted);
+  const parents = new Map<string, string | null>();
+  for (const session of sessions) {
+    parents.set(session.id, session.parent_id ?? null);
+  }
+  const seen = new Set<string>();
+  let current: string | null = sessionId;
+  while (current !== null && !seen.has(current)) {
+    if (muted.has(current)) return true;
+    seen.add(current);
+    current = parents.get(current) ?? null;
+  }
+  return false;
+}
+
+/**
+ * Whether a finished turn should raise an unread mark when the user is not
+ * looking at it (OpenCode's server viewed watermark: a run completing while
+ * the thread is open and focused is seen; one completing on Home/Search/
+ * Settings or while the window is hidden stays unread). Cancelled turns never
+ * mark unread. Muting does not stop the mark itself — the muted row simply
+ * hides the indicator (OpenCode's recent-status mapping).
+ */
+export function shouldMarkUnreadOnTurnFinish(options: {
+  reason: string;
+  view: string;
+  documentHidden: boolean;
+}): boolean {
+  if (options.reason === 'cancelled') return false;
+  return options.documentHidden || options.view !== 'workbench';
 }
 
 /**
@@ -152,23 +302,62 @@ export function excludeArchived<T extends { id: string }>(
   return sessions.filter((session) => !archivedSet.has(session.id));
 }
 
+/** Remove hidden ids from a session list (Home recents and the palette). */
+export function excludeHidden<T extends { id: string }>(
+  sessions: readonly T[],
+  hidden: readonly string[],
+): T[] {
+  if (hidden.length === 0) return [...sessions];
+  const hiddenSet = new Set(hidden);
+  return sessions.filter((session) => !hiddenSet.has(session.id));
+}
+
 /**
- * Sidebar visibility: drop archived sessions and children of an archived
- * parent, except `keepId` — the active thread stays visible/active until the
- * user switches away (or unarchives it), so archiving the open thread never
- * yanks it out from under the transcript.
+ * Remove ids that must never show in a list: archived + hidden overlay ids,
+ * plus any pending-delete ids (optimistically removed from sidebar/Home/
+ * palette/Search until the undo window settles).
+ */
+export function excludeSessionOverlay<T extends { id: string }>(
+  sessions: readonly T[],
+  state: SessionUiState,
+  pendingDeletedIds: readonly string[] = [],
+): T[] {
+  const excluded = new Set([...state.archived, ...state.hidden, ...pendingDeletedIds]);
+  if (excluded.size === 0) return [...sessions];
+  return sessions.filter((session) => !excluded.has(session.id));
+}
+
+/**
+ * Sidebar visibility: drop archived/hidden sessions (and children of an
+ * archived/hidden parent) and pending-deleted sessions, except `keepId` — the
+ * active thread stays visible/active until the user switches away (or
+ * unarchives/unhides it), so archiving/hiding the open thread never yanks it
+ * out from under the transcript. A pending-deleted thread is never kept.
  */
 export function filterVisibleSessions<T extends { id: string; parent_id: string | null }>(
   sessions: readonly T[],
   state: SessionUiState,
   keepId: string | null = null,
+  pendingDeletedIds: readonly string[] = [],
 ): T[] {
-  if (state.archived.length === 0) return [...sessions];
   const archived = new Set(state.archived);
+  const hidden = new Set(state.hidden);
+  const pending = new Set(pendingDeletedIds);
+  if (archived.size === 0 && hidden.size === 0 && pending.size === 0) return [...sessions];
   return sessions.filter((session) => {
-    if (session.id === keepId) return true;
-    if (archived.has(session.id)) return false;
-    if (session.parent_id !== null && archived.has(session.parent_id)) return false;
+    if (session.id === keepId && !pending.has(session.id)) return true;
+    if (archived.has(session.id) || hidden.has(session.id) || pending.has(session.id)) {
+      return false;
+    }
+    if (session.parent_id !== null) {
+      if (
+        archived.has(session.parent_id) ||
+        hidden.has(session.parent_id) ||
+        pending.has(session.parent_id)
+      ) {
+        return false;
+      }
+    }
     return true;
   });
 }

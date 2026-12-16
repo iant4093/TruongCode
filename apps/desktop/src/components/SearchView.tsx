@@ -10,10 +10,12 @@
 //   host (title matches first, then match count, then recency); pinned
 //   sessions sort first (T20) and archived sessions are hidden unless
 //   "Show archived (N)" is pressed, which includes them with an Archived badge
-//   and an Unarchive action. Hits render match count + plain-text snippets
-//   with safe highlighted segments.
+//   and an Unarchive action. T31 adds the same pattern for hidden sessions:
+//   "Show hidden (N)" includes them with a Hidden badge and an Unhide action;
+//   pending-delete rows are always omitted. Hits render match count +
+//   plain-text snippets with safe highlighted segments.
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Archive, Search, X } from 'lucide-react';
+import { Archive, Eye, Search, X } from 'lucide-react';
 import type { HomeSession, SessionSearchHit } from '../contract';
 import { searchSessionTranscripts } from '../contract';
 import { describeError } from '../lib/format';
@@ -23,11 +25,12 @@ import {
   SEARCH_QUERY_MAX_CHARS,
   SEARCH_RESULT_LIMIT,
   archivedSearchHitCount,
+  hiddenSearchHitCount,
   searchQueryState,
   sessionCountLabel,
   visibleSearchHits,
 } from '../lib/search';
-import { excludeArchived } from '../lib/sessionState';
+import { excludeArchived, excludeHidden } from '../lib/sessionState';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { SessionResultRow } from './SessionResultRow';
 import { Spinner } from './ui';
@@ -51,8 +54,13 @@ export function SearchView({
   searchShortcut,
   pinnedIds = [],
   archivedIds = [],
+  unreadIds = [],
+  mutedIds = [],
+  hiddenIds = [],
+  pendingDeletedIds = [],
   onOpenSession,
   onUnarchive,
+  onUnhide,
   onRetry,
   onOpenSessionMenu,
 }: {
@@ -68,15 +76,26 @@ export function SearchView({
   pinnedIds?: readonly string[];
   /** Archived session ids (T20): hidden unless "Show archived" is on. */
   archivedIds?: readonly string[];
+  /** T31: unread marks; muted rows hide the unread dot. */
+  unreadIds?: readonly string[];
+  /** T31: muted ids (BellOff marker). */
+  mutedIds?: readonly string[];
+  /** T31: hidden session ids — hidden unless "Show hidden" is on. */
+  hiddenIds?: readonly string[];
+  /** T31: pending-delete ids — always omitted until the undo window settles. */
+  pendingDeletedIds?: readonly string[];
   onOpenSession: (sessionId: string) => void;
   /** Restore an archived session from a "Show archived" result row. */
   onUnarchive: (sessionId: string) => void;
+  /** Restore a hidden session from a "Show hidden" result row (T31). */
+  onUnhide: (sessionId: string) => void;
   onRetry: () => void;
   /** T27: open the existing session actions menu at the right-click pointer. */
   onOpenSessionMenu?: (session: HomeSession, anchor: HTMLElement, point: ContextMenuPoint) => void;
 }) {
   const [query, setQuery] = useState(initialQuery);
   const [showArchived, setShowArchived] = useState(false);
+  const [showHidden, setShowHidden] = useState(false);
   const [now] = useState(() => Date.now());
   const [search, setSearch] = useState<SearchState>({ status: 'idle' });
   const [retryNonce, setRetryNonce] = useState(0);
@@ -144,28 +163,45 @@ export function SearchView({
   );
 
   const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
+  const hiddenSet = useMemo(() => new Set(hiddenIds), [hiddenIds]);
+  const pendingSet = useMemo(() => new Set(pendingDeletedIds), [pendingDeletedIds]);
   const overviewArchivedCount = useMemo(
     () => sessions.filter((session) => archivedSet.has(session.id)).length,
     [sessions, archivedSet],
+  );
+  const overviewHiddenCount = useMemo(
+    () => sessions.filter((session) => hiddenSet.has(session.id)).length,
+    [sessions, hiddenSet],
   );
   const outcome: SearchOutcome | null =
     searching && search.status !== 'idle' && search.query === trimmed ? search : null;
   const searchLoading = searching && outcome === null;
   const searchError = outcome?.status === 'error' ? outcome : null;
   const searchReady = outcome?.status === 'ready' ? outcome : null;
-  const rawHits = searchReady?.hits ?? NO_HITS;
+  // Pending-delete rows never count or render, even under "Show hidden".
+  const rawHits = useMemo(
+    () => (searchReady?.hits ?? NO_HITS).filter((hit) => !pendingSet.has(hit.id)),
+    [searchReady, pendingSet],
+  );
   const hitsArchivedCount = useMemo(
     () => archivedSearchHitCount(rawHits, archivedIds),
     [rawHits, archivedIds],
   );
-  // During loading/empty/min-length the toggle shows the archived sessions in
-  // the Home overview; once a search settles it shows archived matching hits.
-  const archivedCount = searchReady !== null ? hitsArchivedCount : overviewArchivedCount;
-
-  const candidates = useMemo(
-    () => (showArchived ? [...sessions] : excludeArchived(sessions, archivedIds)),
-    [sessions, archivedIds, showArchived],
+  const hitsHiddenCount = useMemo(
+    () => hiddenSearchHitCount(rawHits, hiddenIds),
+    [rawHits, hiddenIds],
   );
+  // During loading/empty/min-length the toggles show the overlay sessions in
+  // the Home overview; once a search settles they show matching hits.
+  const archivedCount = searchReady !== null ? hitsArchivedCount : overviewArchivedCount;
+  const hiddenCount = searchReady !== null ? hitsHiddenCount : overviewHiddenCount;
+
+  const candidates = useMemo(() => {
+    let list = [...sessions];
+    if (!showArchived) list = excludeArchived(list, archivedIds);
+    if (!showHidden) list = excludeHidden(list, hiddenIds);
+    return list.filter((session) => !pendingSet.has(session.id));
+  }, [sessions, archivedIds, hiddenIds, showArchived, showHidden, pendingSet]);
   const recents = useMemo(
     () => searchHomeSessions(candidates, '', pinnedIds),
     [candidates, pinnedIds],
@@ -174,22 +210,47 @@ export function SearchView({
     () =>
       visibleSearchHits(rawHits, {
         archivedIds,
+        hiddenIds,
         pinnedIds,
         showArchived,
+        showHidden,
       }),
-    [rawHits, archivedIds, pinnedIds, showArchived],
+    [rawHits, archivedIds, hiddenIds, pinnedIds, showArchived, showHidden],
   );
   const initialLoading = loading && sessions.length === 0 && queryState === 'empty';
+  const allSessionsPending =
+    sessions.length > 0 && sessions.every((session) => pendingSet.has(session.id));
   const allArchivedHidden =
     !showArchived && overviewArchivedCount > 0 && candidates.length === 0;
+  const allSessionsArchived =
+    !showArchived &&
+    overviewArchivedCount > 0 &&
+    sessions.every((session) => archivedSet.has(session.id));
+  const allSessionsHidden =
+    !showHidden &&
+    overviewHiddenCount > 0 &&
+    sessions.every((session) => hiddenSet.has(session.id));
   const allSearchMatchesArchived =
-    !showArchived && hitsArchivedCount > 0 && visibleHits.length === 0;
+    !showArchived &&
+    hitsArchivedCount > 0 &&
+    visibleHits.length === 0 &&
+    rawHits.every((hit) => archivedSet.has(hit.id));
+  const allSearchMatchesHidden =
+    !showHidden &&
+    hitsHiddenCount > 0 &&
+    visibleHits.length === 0 &&
+    rawHits.every((hit) => hiddenSet.has(hit.id));
+  const allSearchMatchesFiltered =
+    visibleHits.length === 0 &&
+    rawHits.length > 0 &&
+    !allSearchMatchesArchived &&
+    !allSearchMatchesHidden;
 
   let summary = '';
   if (queryState === 'empty') {
     summary = `${sessionCountLabel(recents.length)}${
       showArchived && overviewArchivedCount > 0 ? ' · incl. archived' : ''
-    }`;
+    }${showHidden && overviewHiddenCount > 0 ? ' · incl. hidden' : ''}`;
   } else if (searchReady !== null) {
     summary =
       visibleHits.length === 0 ? 'No matches' : sessionCountLabel(visibleHits.length);
@@ -197,18 +258,31 @@ export function SearchView({
     summary = 'Searching…';
   }
 
-  const archivedToggle = (
-    <button
-      type="button"
-      className="search-archived-toggle"
-      aria-pressed={showArchived}
-      title="Include archived sessions"
-      onClick={() => setShowArchived((current) => !current)}
-    >
-      <Archive size={12} aria-hidden="true" />
-      <span>Show archived</span>
-      <span className="search-archived-count">({archivedCount})</span>
-    </button>
+  const filterToggles = (
+    <span className="search-filter-toggles">
+      <button
+        type="button"
+        className="search-archived-toggle"
+        aria-pressed={showArchived}
+        title="Include archived sessions"
+        onClick={() => setShowArchived((current) => !current)}
+      >
+        <Archive size={12} aria-hidden="true" />
+        <span>Show archived</span>
+        <span className="search-archived-count">({archivedCount})</span>
+      </button>
+      <button
+        type="button"
+        className="search-archived-toggle search-hidden-toggle"
+        aria-pressed={showHidden}
+        title="Include hidden sessions"
+        onClick={() => setShowHidden((current) => !current)}
+      >
+        <Eye size={12} aria-hidden="true" />
+        <span>Show hidden</span>
+        <span className="search-archived-count">({hiddenCount})</span>
+      </button>
+    </span>
   );
 
   return (
@@ -276,7 +350,7 @@ export function SearchView({
               <Spinner size={15} />
               <span>Loading…</span>
             </div>
-          ) : sessions.length === 0 ? (
+          ) : sessions.length === 0 || allSessionsPending ? (
             <p className="search-empty">No sessions yet.</p>
           ) : (
             <>
@@ -284,16 +358,33 @@ export function SearchView({
                 <div className="search-summary" role="status" aria-live="polite">
                   {summary}
                 </div>
-                {archivedToggle}
+                {filterToggles}
               </div>
               {recents.length === 0 ? (
-                allArchivedHidden ? (
+                allSessionsHidden ? (
+                  <div className="search-no-results">
+                    <p className="search-no-results-title">All sessions hidden</p>
+                    <p className="search-no-results-hint">Turn on “Show hidden” to restore one.</p>
+                  </div>
+                ) : allSessionsArchived ? (
                   <div className="search-no-results">
                     <p className="search-no-results-title">All sessions archived</p>
                     <p className="search-no-results-hint">Turn on “Show archived” to restore one.</p>
                   </div>
+                ) : allArchivedHidden ? (
+                  <div className="search-no-results">
+                    <p className="search-no-results-title">No sessions shown</p>
+                    <p className="search-no-results-hint">
+                      Turn on “Show archived” or “Show hidden” to see them.
+                    </p>
+                  </div>
                 ) : (
-                  <p className="search-empty">No sessions yet.</p>
+                  <div className="search-no-results">
+                    <p className="search-no-results-title">All sessions hidden or archived</p>
+                    <p className="search-no-results-hint">
+                      Turn on “Show archived” or “Show hidden” to see them.
+                    </p>
+                  </div>
                 )
               ) : (
                 <div className="search-results" role="list" aria-label="Recent sessions">
@@ -305,8 +396,14 @@ export function SearchView({
                         loading={pendingSessionId === session.id}
                         archived={archivedSet.has(session.id)}
                         pinned={pinnedIds.includes(session.id)}
+                        unread={
+                          unreadIds.includes(session.id) && !mutedIds.includes(session.id)
+                        }
+                        muted={mutedIds.includes(session.id)}
+                        hidden={hiddenSet.has(session.id)}
                         onOpen={onOpenSession}
                         onUnarchive={onUnarchive}
+                        onUnhide={onUnhide}
                         onOpenMenu={onOpenSessionMenu}
                       />
                     </div>
@@ -319,7 +416,7 @@ export function SearchView({
           <>
             <div className="search-tools">
               <div className="search-summary" role="status" aria-live="polite" />
-              {archivedToggle}
+              {filterToggles}
             </div>
             <p className="search-hint" role="status">
               Type at least 2 characters.
@@ -339,7 +436,7 @@ export function SearchView({
             </div>
             <div className="search-tools">
               <div className="search-summary" role="status" aria-live="polite" />
-              {archivedToggle}
+              {filterToggles}
             </div>
           </>
         ) : (
@@ -348,7 +445,7 @@ export function SearchView({
               <div className="search-summary" role="status" aria-live="polite">
                 {summary}
               </div>
-              {archivedToggle}
+              {filterToggles}
             </div>
             {searchLoading || searchReady === null ? (
               <div className="search-loading" role="status">
@@ -356,10 +453,22 @@ export function SearchView({
                 <span>Searching…</span>
               </div>
             ) : visibleHits.length === 0 ? (
-              allSearchMatchesArchived ? (
+              allSearchMatchesHidden ? (
+                <div className="search-no-results">
+                  <p className="search-no-results-title">All matches hidden</p>
+                  <p className="search-no-results-hint">Turn on “Show hidden” to restore one.</p>
+                </div>
+              ) : allSearchMatchesArchived ? (
                 <div className="search-no-results">
                   <p className="search-no-results-title">All matches archived</p>
                   <p className="search-no-results-hint">Turn on “Show archived” to restore one.</p>
+                </div>
+              ) : allSearchMatchesFiltered ? (
+                <div className="search-no-results">
+                  <p className="search-no-results-title">All matches hidden or archived</p>
+                  <p className="search-no-results-hint">
+                    Turn on “Show archived” or “Show hidden” to see them.
+                  </p>
                 </div>
               ) : (
                 <div className="search-no-results">
@@ -387,9 +496,13 @@ export function SearchView({
                       loading={pendingSessionId === hit.id}
                       archived={archivedSet.has(hit.id)}
                       pinned={pinnedIds.includes(hit.id)}
+                      unread={unreadIds.includes(hit.id) && !mutedIds.includes(hit.id)}
+                      muted={mutedIds.includes(hit.id)}
+                      hidden={hiddenSet.has(hit.id)}
                       search={hit}
                       onOpen={onOpenSession}
                       onUnarchive={onUnarchive}
+                      onUnhide={onUnhide}
                       onOpenMenu={onOpenSessionMenu}
                     />
                   </div>
