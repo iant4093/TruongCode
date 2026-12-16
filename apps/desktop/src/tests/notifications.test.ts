@@ -17,7 +17,21 @@ import {
   sanitizeNotificationText,
   shouldSendDesktopNotification,
 } from '../lib/notifications';
-import { SOUND_TOGGLES, playUiSound, soundEnabled, soundTones } from '../lib/sounds';
+import {
+  DEFAULT_SOUND_PACK,
+  DEFAULT_SOUND_VOLUME,
+  SOUND_PACKS,
+  SOUND_TOGGLES,
+  clampSoundVolume,
+  normalizeSoundPack,
+  playSoundForPreferences,
+  playUiSound,
+  soundEnabled,
+  soundPackFor,
+  soundTones,
+  soundVolumeLabel,
+  soundVolumeScale,
+} from '../lib/sounds';
 
 const toggles = {
   notifyAgent: true,
@@ -187,5 +201,145 @@ describe('sound effects (T10)', () => {
     expect(playUiSound('agent', () => null)).toBe(false);
     expect(playUiSound('interface', () => { throw new Error('no audio'); })).toBe(false);
     setTimeoutSpy.mockRestore();
+  });
+});
+
+describe('sound packs + volume (T40)', () => {
+  function recordingAudio() {
+    const frequencies: number[] = [];
+    const gainValues: number[] = [];
+    const connections: unknown[] = [];
+    const destination = { kind: 'destination' };
+    const context = {
+      currentTime: 2,
+      destination,
+      createOscillator: () => ({
+        type: 'sine',
+        frequency: { setValueAtTime: (value: number) => frequencies.push(value) },
+        connect: () => undefined,
+        start: () => undefined,
+        stop: () => undefined,
+      }),
+      createGain: () => ({
+        gain: {
+          setValueAtTime: (value: number) => gainValues.push(value),
+          exponentialRampToValueAtTime: (value: number) => gainValues.push(value),
+        },
+        connect: (target: unknown) => connections.push(target),
+      }),
+      close: () => Promise.resolve(),
+    } as unknown as AudioContext;
+    return { context, frequencies, gainValues, connections, destination };
+  }
+
+  it('offers three named packs with distinct patterns per event kind', () => {
+    expect(SOUND_PACKS.map((pack) => pack.id)).toEqual(['default', 'soft', 'crisp']);
+    expect(DEFAULT_SOUND_PACK).toBe('default');
+    expect(DEFAULT_SOUND_VOLUME).toBe(100);
+    for (const pack of SOUND_PACKS) {
+      expect(pack.label.trim().length).toBeGreaterThan(0);
+      expect(pack.description.trim().length).toBeGreaterThan(0);
+    }
+    expect(normalizeSoundPack('soft')).toBe('soft');
+    expect(normalizeSoundPack('crisp')).toBe('crisp');
+    expect(normalizeSoundPack('loud')).toBe('default');
+    expect(normalizeSoundPack(null)).toBe('default');
+    expect(soundPackFor('crisp').label).toBe('Crisp');
+    expect(soundPackFor('nope').id).toBe('default');
+
+    // Every pack has a real, bounded chime for all four kinds.
+    for (const pack of SOUND_PACKS) {
+      for (const kind of ['agent', 'permissions', 'errors', 'interface'] as const) {
+        const tones = soundTones(kind, pack.id);
+        expect(tones.length).toBeGreaterThan(0);
+        expect(tones.every((tone) => tone.frequency > 100 && tone.gain > 0 && tone.gain <= 0.06)).toBe(true);
+        expect(tones.every((tone) => tone.duration > 0 && tone.duration <= 0.25)).toBe(true);
+        const end = Math.max(...tones.map((tone) => tone.start + tone.duration));
+        expect(end).toBeLessThanOrEqual(0.5);
+      }
+    }
+    // Soft/Crisp are genuinely different patterns from Default (not just gain).
+    for (const kind of ['agent', 'permissions', 'errors', 'interface'] as const) {
+      const base = soundTones(kind);
+      const soft = soundTones(kind, 'soft');
+      const crisp = soundTones(kind, 'crisp');
+      expect(soft.map((tone) => tone.frequency)).not.toEqual(base.map((tone) => tone.frequency));
+      expect(crisp.map((tone) => tone.frequency)).not.toEqual(base.map((tone) => tone.frequency));
+      expect(soft.map((tone) => tone.frequency)).not.toEqual(crisp.map((tone) => tone.frequency));
+      expect(base.map((tone) => tone.type)).toEqual(soundTones(kind, 'default').map((tone) => tone.type));
+    }
+    // Default pack is the original T10 frequency set, unchanged.
+    expect(soundTones('agent').map((tone) => tone.frequency)).toEqual([660, 880]);
+    expect(soundTones('permissions').map((tone) => tone.frequency)).toEqual([520, 660]);
+    expect(soundTones('errors').map((tone) => tone.frequency)).toEqual([300, 220]);
+    expect(soundTones('interface').map((tone) => tone.frequency)).toEqual([440]);
+    // Returned tones are copies (registry cannot be mutated through callers).
+    const tones = soundTones('agent');
+    tones[0]!.frequency = 1;
+    expect(soundTones('agent')[0]!.frequency).toBe(660);
+  });
+
+  it('clamps volume 0–100 and labels mute at zero', () => {
+    expect(clampSoundVolume(0)).toBe(0);
+    expect(clampSoundVolume(55)).toBe(55);
+    expect(clampSoundVolume(100)).toBe(100);
+    expect(clampSoundVolume(-30)).toBe(0);
+    expect(clampSoundVolume(900)).toBe(100);
+    expect(clampSoundVolume(41.6)).toBe(42);
+    expect(clampSoundVolume(Number.NaN)).toBe(100);
+    expect(clampSoundVolume(Number.POSITIVE_INFINITY)).toBe(100);
+    expect(clampSoundVolume('80')).toBe(100);
+    expect(clampSoundVolume(undefined)).toBe(100);
+    expect(soundVolumeScale(0)).toBe(0);
+    expect(soundVolumeScale(50)).toBe(0.5);
+    expect(soundVolumeScale(250)).toBe(1);
+    expect(soundVolumeLabel(0)).toBe('Muted');
+    expect(soundVolumeLabel(65)).toBe('65%');
+    expect(soundVolumeLabel(140)).toBe('100%');
+  });
+
+  it('schedules the selected pack through a master gain node at the chosen volume', () => {
+    const defaultRun = recordingAudio();
+    expect(playUiSound('agent', () => defaultRun.context, { pack: 'default', volume: 40 })).toBe(true);
+    expect(defaultRun.frequencies).toEqual([660, 880]);
+    // First createGain call is the master gain; its gain = 40 / 100.
+    expect(defaultRun.gainValues[0]).toBeCloseTo(0.4, 6);
+    // Tone envelopes keep their relative gains after the master value.
+    expect(defaultRun.gainValues).toContain(0.045);
+    // Only the master connects to the destination; tone gains connect to it.
+    expect(defaultRun.connections.filter((target) => target === defaultRun.destination)).toHaveLength(1);
+    expect(defaultRun.connections).toContain(defaultRun.destination);
+
+    const softRun = recordingAudio();
+    expect(playUiSound('permissions', () => softRun.context, { pack: 'soft', volume: 100 })).toBe(true);
+    expect(softRun.frequencies).toEqual([392, 493.88]);
+    expect(softRun.gainValues[0]).toBe(1);
+
+    const crispRun = recordingAudio();
+    expect(playUiSound('agent', () => crispRun.context, { pack: 'crisp', volume: 99 })).toBe(true);
+    expect(crispRun.frequencies).toEqual([880, 1174.66]);
+    expect(crispRun.gainValues[0]).toBeCloseTo(0.99, 6);
+
+    // Out-of-range volume clamps to 1; invalid pack falls back to Default.
+    const clampedRun = recordingAudio();
+    expect(playUiSound('interface', () => clampedRun.context, { pack: 'bogus' as never, volume: 500 })).toBe(true);
+    expect(clampedRun.frequencies).toEqual([440]);
+    expect(clampedRun.gainValues[0]).toBe(1);
+  });
+
+  it('does not create audio at volume 0 (true mute) and delegates configured playback', () => {
+    const mutedFactory = vi.fn(() => recordingAudio().context);
+    expect(playUiSound('agent', mutedFactory, { pack: 'crisp', volume: 0 })).toBe(false);
+    expect(mutedFactory).not.toHaveBeenCalled();
+
+    const run = recordingAudio();
+    expect(
+      playSoundForPreferences('agent', { soundPack: 'crisp', soundVolume: 25 }, () => run.context),
+    ).toBe(true);
+    expect(run.frequencies).toEqual([880, 1174.66]);
+    expect(run.gainValues[0]).toBeCloseTo(0.25, 6);
+
+    // Missing Web Audio still fails soft, as before.
+    expect(playSoundForPreferences('agent', { soundPack: 'soft', soundVolume: 80 }, () => null)).toBe(false);
   });
 });

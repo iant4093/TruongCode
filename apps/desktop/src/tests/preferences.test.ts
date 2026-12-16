@@ -1,7 +1,7 @@
 // UI preferences (T9): defaults, validation, localStorage persistence, zoom /
 // reduce-motion / colour-scheme application, model visibility filtering and the
 // toggle helpers used by Settings → Preferences / Appearance / Models.
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ModelDto } from '../contract';
 import {
   DEFAULT_PREFERENCES,
@@ -55,6 +55,7 @@ describe('UI preference defaults', () => {
       spellcheck: true,
       autoAcceptPermissions: false,
       colorScheme: 'dark',
+      themePreset: 'default',
       zoom: 100,
       reduceMotion: 'system',
       uiFont: 'system',
@@ -66,6 +67,8 @@ describe('UI preference defaults', () => {
       soundPermissions: true,
       soundErrors: false,
       soundInterface: false,
+      soundPack: 'default',
+      soundVolume: 100,
       hiddenModels: [],
       favouriteModels: [],
       interfaceLayout: 'side',
@@ -135,6 +138,22 @@ describe('preference validation', () => {
     expect(parsePreferences({ uiFont: 'serif', codeFont: 'courier' })).toMatchObject({ uiFont: 'serif', codeFont: 'courier' });
     expect(parsePreferences({ uiFont: 'comic-sans', codeFont: 'papyrus' })).toMatchObject({ uiFont: 'system', codeFont: 'system' });
     expect(parsePreferences({ notifyAgent: false, notifyErrors: true, soundInterface: true })).toMatchObject({ notifyAgent: false, notifyErrors: true, soundInterface: true });
+    // T40: theme presets, sound pack + volume validate field by field.
+    expect(parsePreferences({ themePreset: 'midnight', soundPack: 'crisp', soundVolume: 65 })).toMatchObject({
+      themePreset: 'midnight',
+      soundPack: 'crisp',
+      soundVolume: 65,
+    });
+    expect(parsePreferences({ themePreset: 'neon', soundPack: 'loud', soundVolume: 'max' })).toMatchObject({
+      themePreset: 'default',
+      soundPack: 'default',
+      soundVolume: 100,
+    });
+    expect(parsePreferences({ soundVolume: -20 }).soundVolume).toBe(0);
+    expect(parsePreferences({ soundVolume: 700 }).soundVolume).toBe(100);
+    expect(parsePreferences({ soundVolume: 41.6 }).soundVolume).toBe(42);
+    expect(parsePreferences({ soundVolume: Number.NaN }).soundVolume).toBe(100);
+    expect(parsePreferences({ soundVolume: Number.POSITIVE_INFINITY }).soundVolume).toBe(100);
   });
 });
 
@@ -147,6 +166,9 @@ describe('localStorage persistence', () => {
       zoom: 110,
       reduceMotion: 'on',
       colorScheme: 'system',
+      themePreset: 'warm',
+      soundPack: 'soft',
+      soundVolume: 40,
       hiddenModels: ['claude-fable-5-2', 'gpt-4.1'],
       favouriteModels: ['big-pickle', 'openrouter/free'],
     };
@@ -240,6 +262,103 @@ describe('fonts + light scheme application (T10)', () => {
     // Defaults: system stacks mirror the theme's original variables.
     expect(root.props.get('--font-sans')).toContain('-apple-system');
     expect(root.props.get('--font-mono')).toContain('ui-monospace');
+  });
+});
+
+describe('theme preset + appearance event application (T40)', () => {
+  function fakeRoot() {
+    const props = new Map<string, string>();
+    return {
+      style: { setProperty: (name: string, value: string) => props.set(name, value) },
+      dataset: {} as Record<string, string>,
+      props,
+    };
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('sets data-theme-preset (default when absent/invalid) and keeps Light resolved as light', () => {
+    const root = fakeRoot();
+    const prefs = { zoom: 100 as const, reduceMotion: 'system' as const, colorScheme: 'dark' as const };
+    applyPreferencesToDocument(prefs, root as unknown as HTMLElement);
+    expect(root.dataset.themePreset).toBe('default');
+    expect(root.dataset.resolvedScheme).toBe('dark');
+
+    applyPreferencesToDocument(
+      { ...prefs, themePreset: 'midnight' },
+      root as unknown as HTMLElement,
+    );
+    expect(root.dataset.themePreset).toBe('midnight');
+    expect(root.dataset.resolvedScheme).toBe('dark');
+
+    // Light wins over a stored dark preset; the preset stays persisted for Dark.
+    applyPreferencesToDocument(
+      { ...prefs, colorScheme: 'light', themePreset: 'warm' },
+      root as unknown as HTMLElement,
+    );
+    expect(root.dataset.resolvedScheme).toBe('light');
+    expect(root.dataset.themePreset).toBe('warm');
+
+    // Corrupt/unknown preset values normalize to Default.
+    applyPreferencesToDocument(
+      { ...prefs, themePreset: 'bogus' as never },
+      root as unknown as HTMLElement,
+    );
+    expect(root.dataset.themePreset).toBe('default');
+  });
+
+  it('dispatches the appearance event only when resolved scheme or preset changes', () => {
+    const root = fakeRoot();
+    root.dataset.resolvedScheme = 'dark';
+    root.dataset.themePreset = 'default';
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal('window', {
+      matchMedia: () => ({ matches: false }),
+      dispatchEvent,
+    });
+    const base = {
+      zoom: 100 as const,
+      reduceMotion: 'system' as const,
+      colorScheme: 'dark' as const,
+      themePreset: 'default' as const,
+    };
+    applyPreferencesToDocument(base, root as unknown as HTMLElement);
+    expect(dispatchEvent).not.toHaveBeenCalled();
+
+    // Zoom-only changes are not appearance-theme changes (no needless Shiki re-render).
+    applyPreferencesToDocument({ ...base, zoom: 110 }, root as unknown as HTMLElement);
+    expect(dispatchEvent).not.toHaveBeenCalled();
+
+    applyPreferencesToDocument({ ...base, themePreset: 'midnight' }, root as unknown as HTMLElement);
+    expect(dispatchEvent).toHaveBeenCalledTimes(1);
+
+    applyPreferencesToDocument({ ...base, themePreset: 'midnight' }, root as unknown as HTMLElement);
+    expect(dispatchEvent).toHaveBeenCalledTimes(1);
+
+    applyPreferencesToDocument(
+      { ...base, themePreset: 'midnight', colorScheme: 'light' },
+      root as unknown as HTMLElement,
+    );
+    expect(dispatchEvent).toHaveBeenCalledTimes(2);
+    expect(root.dataset.resolvedScheme).toBe('light');
+  });
+
+  it('resolves System from matchMedia for the dataset and event', () => {
+    const root = fakeRoot();
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal('window', {
+      matchMedia: (query: string) => ({ matches: query.includes('prefers-color-scheme: light') }),
+      dispatchEvent,
+    });
+    applyPreferencesToDocument(
+      { zoom: 100, reduceMotion: 'system', colorScheme: 'system', themePreset: 'graphite' },
+      root as unknown as HTMLElement,
+    );
+    expect(root.dataset.resolvedScheme).toBe('light');
+    expect(root.dataset.themePreset).toBe('graphite');
+    expect(dispatchEvent).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -11,13 +11,33 @@
 // the highlighter is ready (or when a language is not in the bundled subset),
 // and callers fall back to escaped plaintext. Nothing here can block or break
 // streaming Markdown.
+//
+// T40: the highlighter loads a small curated set of themes and picks one per
+// resolved scheme / palette (light → `github-light-high-contrast`, never dark
+// syntax on a light code surface; dark presets → palette-matched themes; Default keeps
+// `houston`). `MarkdownView` listens for appearance changes and re-highlights
+// without a reload.
 
 import type { createHighlighterCore } from 'shiki/core';
+import { currentShikiTheme, type CodeThemeId } from './themes';
 
-/** Theme tuned for the ink code surface (`houston`: amber keywords, mint strings). */
+/** Default Codex Dark Shiki theme (`houston`: amber keywords, mint strings). */
 export const SHIKI_THEME = 'houston';
 
 type Highlighter = Awaited<ReturnType<typeof createHighlighterCore>>;
+
+// Curated theme set: one per dark preset + a dedicated light syntax theme.
+// Loaded with the highlighter (tiny, code-split with the first code block).
+const THEME_LOADERS: Record<CodeThemeId, () => Promise<unknown>> = {
+  houston: () => import('@shikijs/themes/houston'),
+  'tokyo-night': () => import('@shikijs/themes/tokyo-night'),
+  'github-dark': () => import('@shikijs/themes/github-dark'),
+  'gruvbox-dark-medium': () => import('@shikijs/themes/gruvbox-dark-medium'),
+  'github-light-high-contrast': () => import('@shikijs/themes/github-light-high-contrast'),
+};
+
+/** Shiki theme ids loaded by `ensureHighlighter` (for tests/diagnostics). */
+export const SHIKI_THEMES: readonly CodeThemeId[] = Object.keys(THEME_LOADERS) as CodeThemeId[];
 
 // Explicit static import thunks keep Vite/Rollup code-splitting per language.
 const LANGUAGE_LOADERS = [
@@ -63,16 +83,16 @@ export async function ensureHighlighter(): Promise<boolean> {
   if (loading === null) {
     loading = (async () => {
       try {
-        const [{ createHighlighterCore }, { createJavaScriptRegexEngine }, theme, ...langs] =
+        const [{ createHighlighterCore }, { createJavaScriptRegexEngine }, themes, langs] =
           await Promise.all([
             import('shiki/core'),
             import('shiki/engine/javascript'),
-            import('@shikijs/themes/houston'),
-            ...LANGUAGE_LOADERS.map((load) => load()),
+            Promise.all(Object.values(THEME_LOADERS).map((load) => load())),
+            Promise.all(LANGUAGE_LOADERS.map((load) => load())),
           ]);
         highlighter = await createHighlighterCore({
-          themes: [theme],
-          langs,
+          themes: themes as never,
+          langs: langs as never,
           engine: createJavaScriptRegexEngine(),
         });
         return true;
@@ -105,8 +125,10 @@ export function isPlainLanguage(rawLang: string | null | undefined): boolean {
 }
 
 /**
- * Highlight `code` with Shiki. Returns the highlighted `<pre>` HTML, or `null`
- * when the highlighter is still loading / the language is not bundled.
+ * Highlight `code` with Shiki using the theme for the current resolved scheme
+ * + preset (read from `<html data-resolved-scheme data-theme-preset>`).
+ * Returns the highlighted `<pre>` HTML, or `null` when the highlighter is
+ * still loading / the language is not bundled.
  */
 export function highlightCode(code: string, rawLang: string): string | null {
   if (highlighter === null) {
@@ -120,7 +142,7 @@ export function highlightCode(code: string, rawLang: string): string | null {
     if (!highlighter.getLoadedLanguages().includes(lang)) {
       return null;
     }
-    return highlighter.codeToHtml(code, { lang, theme: SHIKI_THEME });
+    return highlighter.codeToHtml(code, { lang, theme: currentShikiTheme() });
   } catch (error) {
     console.warn(`TruongCode: could not highlight \`${lang}\` code; using plain text.`, error);
     return null;
