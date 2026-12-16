@@ -22,7 +22,8 @@ use crate::attachments::{
 use crate::dto::{
     ComposerMenu, CustomAgentInputDto, CustomCommandInputDto, CustomSkillInputDto, HomeOverview,
     McpAuthStatusDto, McpImportApplyResult, McpImportPreview, McpPromptResultDto, ModelDto,
-    ProjectDto, SendPromptResult, SessionDetail, SessionDto, SessionReview, SettingsOverview,
+    MoveTargets, ProjectDto, SendPromptResult, SessionDetail, SessionDto, SessionReview,
+    SettingsOverview,
     SteerPromptResult, UndoResult, WorkspaceSnapshot,
 };
 use crate::open_in::OpenInEditor;
@@ -551,6 +552,34 @@ pub async fn open_session_anywhere(
     session_id: String,
 ) -> Result<WorkspaceSnapshot, String> {
     state.inner().open_session_anywhere(&session_id).await
+}
+
+/// T89: valid move targets for one session, grouped by project (project roots
+/// plus Git worktrees of every known project). `sessionId` is camelCase on the
+/// JS wire; the moved session's current workspace is flagged `is_current`.
+#[tauri::command]
+pub async fn move_session_targets(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+) -> Result<MoveTargets, String> {
+    state.inner().move_session_targets(&session_id).await
+}
+
+/// T89: move an idle session to a known project workspace or worktree.
+/// `sessionId` / `workspacePath` are camelCase on the JS wire. Refuses a running
+/// target session (`Turn is running. Stop it first, then move the session.`)
+/// without cancelling any turn; paths outside the known target catalog are
+/// rejected host-side. Resolves with the refreshed workspace snapshot.
+#[tauri::command]
+pub async fn move_session(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+    workspace_path: String,
+) -> Result<WorkspaceSnapshot, String> {
+    state
+        .inner()
+        .move_session(&session_id, &workspace_path)
+        .await
 }
 
 /// Built-in + custom slash commands and `@` workspace files for the composer.

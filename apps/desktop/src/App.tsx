@@ -64,6 +64,7 @@ import {
   installNativeUpdate,
   invokeMcpPrompt,
   listOpenInEditors,
+  listMoveTargets,
   listProjects,
   listWorktrees,
   listenAgentEvents,
@@ -78,6 +79,7 @@ import {
   pruneEmptySessions,
   openInEditor,
   openSessionAnywhere,
+  moveSession,
   openWorkspace,
   pendingQuestions,
   pickSessionExportPath,
@@ -181,6 +183,7 @@ import { FindBar } from './components/FindBar';
 import { HomeView } from './components/HomeView';
 import { Inspector } from './components/Inspector';
 import { ModelPickerDialog } from './components/ModelPickerDialog';
+import { MoveSessionModal } from './components/MoveSessionModal';
 import { NoticeBanner } from './components/Notice';
 import { PermissionModal } from './components/PermissionModal';
 import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
@@ -454,6 +457,7 @@ import {
   toggleUnread,
   type SessionUiState,
 } from './lib/sessionState';
+import { MOVE_BUSY_HINT, moveSuccessToast } from './lib/moveSession';
 import {
   DELETE_UNDO_LABEL,
   SESSION_DELETED_TOAST,
@@ -775,6 +779,14 @@ interface AppState {
   rewindTarget: { sessionId: string; messageId: string } | null;
   rewinding: boolean;
   rewindError: string | null;
+  /** T89: session whose Move to workspace… dialog is open (null when closed). */
+  moveTarget: { sessionId: string; title: string } | null;
+  /** T89: move_session IPC in flight. */
+  moving: boolean;
+  /** T89: last move host failure, shown inline in the dialog. */
+  moveError: string | null;
+  /** T89: target project/session to reveal in the sidebar after a move. */
+  sidebarReveal: { path: string; sessionId: string; nonce: number } | null;
   toasts: Toast[];
   followLatest: boolean;
   showJump: boolean;
@@ -1045,6 +1057,10 @@ function initialAppState(): AppState {
     rewindTarget: null,
     rewinding: false,
     rewindError: null,
+    moveTarget: null,
+    moving: false,
+    moveError: null,
+    sidebarReveal: null,
     toasts: [],
     followLatest: true,
     showJump: false,
@@ -3475,7 +3491,8 @@ export function App() {
     const modalOpenNow =
       currentPermission(cur.board.permissions) !== null ||
       cur.workspaceOpen ||
-      cur.modelPickerOpen;
+      cur.modelPickerOpen ||
+      cur.moveTarget !== null;
     if (
       cur.phase !== 'ready' ||
       cur.board.busy ||
@@ -3718,6 +3735,8 @@ export function App() {
       worktreeCreateError: null,
       worktreeActionError: null,
       sessionMenu: null,
+      moveTarget: s.moving ? s.moveTarget : null,
+      moveError: s.moving ? s.moveError : null,
       view: 'workbench',
     }));
     if (isNewArrival) {
@@ -3962,6 +3981,8 @@ export function App() {
         worktreeMenuAnchor: null,
         worktreeCreateError: null,
         worktreeActionError: null,
+        moveTarget: s.moving ? s.moveTarget : null,
+        moveError: s.moving ? s.moveError : null,
         view: 'workbench',
       }));
     }
@@ -5009,6 +5030,7 @@ export function App() {
       cur.workspaceOpen ||
       cur.renameOpen ||
       cur.deleteTarget !== null ||
+      cur.moveTarget !== null ||
       cur.paletteOpen ||
       cur.pendingSessionId !== null ||
       cur.resyncing ||
@@ -5087,6 +5109,11 @@ export function App() {
       case 'fork':
         void handleForkSession(sessionId);
         return;
+      case 'move':
+        // T89: the row/tab menu already disabled Move for a running session;
+        // `openMoveDialog` re-checks and shows the hint as a fallback.
+        openMoveDialog(sessionId, sessionTitle(session));
+        return;
       case 'pin':
         handleTogglePinned(sessionId);
         return;
@@ -5137,6 +5164,128 @@ export function App() {
         return;
       default:
         void handleOpenDelete(sessionId);
+    }
+  }
+
+  // --- T89: move session to another project workspace / worktree -----------
+  /**
+   * Open the Move session dialog for `sessionId` (from the row kebab,
+   * right-click menu, tab → Session actions or the top-bar ⋯ menu). The
+   * dialog loads its own target catalog from the host, so this works for
+   * cross-project rows too (no project switch first). A running/starting
+   * target is refused with the same hint the disabled menu item shows.
+   */
+  function openMoveDialog(sessionId: string, title: string) {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure || isUpdateInFlight(cur.update.phase)) {
+      return;
+    }
+    if (
+      runningSessionIdsOf(cur.board).includes(sessionId) ||
+      cur.stoppingSessionIds.includes(sessionId)
+    ) {
+      pushToast('info', MOVE_BUSY_HINT);
+      return;
+    }
+    update((s) => ({
+      ...s,
+      moveTarget: { sessionId, title },
+      moving: false,
+      moveError: null,
+      sessionMenu: null,
+      projectMenuAnchor: null,
+      worktreeMenuAnchor: null,
+    }));
+  }
+
+  /** Close the Move session dialog unless a move is already in flight. */
+  function closeMoveDialog() {
+    if (ref.current.moving) return;
+    update((s) =>
+      s.moveTarget === null && s.moveError === null && !s.moving
+        ? s
+        : { ...s, moveTarget: null, moving: false, moveError: null },
+    );
+  }
+
+  /**
+   * Confirm the Move dialog: call `move_session`, adopt the returned
+   * snapshot, refresh cross-project lists and reveal the moved session in the
+   * sidebar. A displayed session keeps its id, transcript, open tab and draft
+   * (the host rebuilt the display runtime for the target and the next prompt
+   * runs there); a background move leaves the displayed board untouched and
+   * the session leaves the active workspace's list. On failure the dialog
+   * stays open with the host's clean inline error.
+   */
+  async function confirmMoveSession(targetPath: string) {
+    flushPendingDeltas();
+    const cur = ref.current;
+    const target = cur.moveTarget;
+    if (
+      target === null ||
+      cur.moving ||
+      cur.phase !== 'ready' ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    if (
+      runningSessionIdsOf(cur.board).includes(target.sessionId) ||
+      cur.stoppingSessionIds.includes(target.sessionId)
+    ) {
+      update((s) => ({ ...s, moveError: MOVE_BUSY_HINT }));
+      return;
+    }
+    update((s) => ({ ...s, moving: true, moveError: null }));
+    try {
+      const snapshot = await moveSession(target.sessionId, targetPath);
+      const displayedMoved =
+        snapshot.session?.id === target.sessionId &&
+        sameProjectPath(snapshot.workspace_path, targetPath);
+      update((s) => {
+        // Same displayed session for a displayed move: non-fresh hydration
+        // keeps session-scoped todos/notices and other sessions' pending
+        // permission prompts; background moves keep the live streaming view.
+        const nextBoard = stateFromSnapshot(snapshot, s.board);
+        return {
+          ...s,
+          board: displayedMoved ? { ...nextBoard, diagnostics: {} } : nextBoard,
+          moving: false,
+          moveError: null,
+          moveTarget: null,
+          sessionMenu: null,
+          ...(displayedMoved
+            ? {
+                view: 'workbench' as const,
+                workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
+                followLatest: true,
+                showJump: false,
+                focusSignal: s.focusSignal + 1,
+              }
+            : {
+                // A background session moved to another project: show every
+                // project group so the target tree actually renders the row.
+                sessionScopeMode: 'all' as const,
+              }),
+          sidebarReveal: {
+            // The moved session's NEW workspace (the dialog's canonical
+            // target path). For a background move `snapshot.workspace_path`
+            // is still the old displayed workspace.
+            path: targetPath,
+            sessionId: target.sessionId,
+            nonce: (s.sidebarReveal?.nonce ?? 0) + 1,
+          },
+        };
+      });
+      lastResyncAtRef.current = Date.now();
+      lastTurnCountRef.current = 0;
+      lastSessionKeyRef.current = null;
+      void refreshProjects(true);
+      void refreshHomeOverview(true);
+      pushToast('success', moveSuccessToast(target.title, targetPath));
+    } catch (reason) {
+      update((s) => ({ ...s, moving: false, moveError: describeError(reason) }));
     }
   }
 
@@ -5293,6 +5442,7 @@ export function App() {
       !cur.workspaceBusy &&
       cur.renameOpen === false &&
       cur.deleteTarget === null &&
+      cur.moveTarget === null &&
       cur.workspaceOpen === false &&
       isUpdateInFlight(cur.update.phase) === false
     ) {
@@ -5381,6 +5531,7 @@ export function App() {
       cur.renameOpen ||
       cur.deleteTarget !== null ||
       cur.rewindTarget !== null ||
+      cur.moveTarget !== null ||
       cur.workspaceOpen ||
       isUpdateInFlight(cur.update.phase)
     ) {
@@ -5438,6 +5589,7 @@ export function App() {
       cur.renameOpen ||
       cur.deleteTarget !== null ||
       cur.rewindTarget !== null ||
+      cur.moveTarget !== null ||
       cur.workspaceOpen ||
       isUpdateInFlight(cur.update.phase)
     ) {
@@ -5532,6 +5684,7 @@ export function App() {
     if (
       cur.phase !== 'ready' ||
       cur.deleteTarget !== null ||
+      cur.moveTarget !== null ||
       cur.pendingSessionId !== null ||
       cur.resyncing ||
       isUpdateInFlight(cur.update.phase)
@@ -6388,6 +6541,7 @@ export function App() {
       cur.modelPickerOpen ||
       cur.renameOpen ||
       cur.deleteTarget !== null ||
+      cur.moveTarget !== null ||
       cur.workspaceOpen ||
       cur.pendingSessionId !== null ||
       cur.resyncing ||
@@ -7031,6 +7185,7 @@ export function App() {
       !cur.paletteOpen &&
       !cur.renameOpen &&
       cur.deleteTarget === null &&
+      cur.moveTarget === null &&
       !cur.workspaceOpen &&
       cur.pendingSessionId === null &&
       !cur.resyncing &&
@@ -8852,8 +9007,15 @@ export function App() {
       }
     }
 
-    // Permission/workspace/rename/delete/rewind dialogs own their Escape/Tab handling.
-    if (cur.renameOpen || cur.deleteTarget !== null || cur.rewindTarget !== null) return;
+    // Permission/workspace/rename/delete/rewind/move dialogs own their Escape/Tab handling.
+    if (
+      cur.renameOpen ||
+      cur.deleteTarget !== null ||
+      cur.rewindTarget !== null ||
+      cur.moveTarget !== null
+    ) {
+      return;
+    }
 
     // T28: while focus is inside the terminal panel the terminal owns the
     // keyboard — Ctrl+C/D/R/L, Esc, arrows and plain letters go to the shell.
@@ -10021,7 +10183,8 @@ export function App() {
     state.quickOpenOpen ||
     state.renameOpen ||
     state.deleteTarget !== null ||
-    state.rewindTarget !== null;
+    state.rewindTarget !== null ||
+    state.moveTarget !== null;
   // T38/T72: the native child webview floats above ALL HTML, so App-state
   // overlays that could cover the Browser tab must hide it while they are up.
   // The dock's own tabs/header are not "obscuring": the native view measures
@@ -10095,6 +10258,22 @@ export function App() {
     sessionMenuSession !== null && runningSessionIds.includes(sessionMenuSession.id);
   const sessionMenuStopping =
     sessionMenuRunning && stoppingSessionIds.includes(sessionMenuSession.id);
+  // T89: the Move session dialog is disabled while its target runs (or is
+  // stopping); the current-location line prefers the host's catalog path once
+  // loaded, with this render-scope fallback for the loading state.
+  const moveTargetRunning =
+    state.moveTarget !== null &&
+    (runningSessionIds.includes(state.moveTarget.sessionId) ||
+      stoppingSessionIds.includes(state.moveTarget.sessionId));
+  const moveSessionWorkspacePath =
+    state.moveTarget === null
+      ? ''
+      : board.sessions.some((session) => session.id === state.moveTarget?.sessionId) ||
+          board.activeSessionId === state.moveTarget.sessionId
+        ? board.workspacePath
+        : (state.overview?.sessions.find(
+            (session) => session.id === state.moveTarget?.sessionId,
+          )?.workspace_path ?? board.workspacePath);
   const deleteRemainingCount = state.deleteTarget
     ? board.sessions.filter(
         (session) =>
@@ -11594,6 +11773,7 @@ export function App() {
             onOpenSessionMenu={onOpenSessionMenuStable}
             onRetryOverview={() => void refreshHomeOverview(true)}
             onProjectContextMenu={openProjectSwitcherContextMenu}
+            reveal={state.sidebarReveal}
           />
         )}
         {showRail && (
@@ -11768,6 +11948,22 @@ export function App() {
           error={state.rewindError}
           onCancel={closeRewindModal}
           onConfirm={() => void confirmRewind()}
+        />
+      )}
+
+      {state.moveTarget !== null && state.phase === 'ready' && (
+        <MoveSessionModal
+          key={state.moveTarget.sessionId}
+          sessionTitle={state.moveTarget.title}
+          workspacePath={moveSessionWorkspacePath}
+          running={moveTargetRunning}
+          busy={state.moving}
+          error={state.moveError}
+          loadTargets={() => listMoveTargets(state.moveTarget?.sessionId ?? '')}
+          onCancel={closeMoveDialog}
+          onConfirm={(targetPath) => {
+            void confirmMoveSession(targetPath);
+          }}
         />
       )}
 

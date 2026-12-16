@@ -10,6 +10,7 @@ export type SessionActionId =
   | 'stop'
   | 'rename'
   | 'fork'
+  | 'move'
   | 'pin'
   | 'archive'
   | 'unread'
@@ -28,6 +29,13 @@ export interface SessionActionItem {
   description: string;
   /** Destructive items get the danger treatment in the row menu. */
   danger?: boolean;
+  /**
+   * T89: rendered disabled (not clickable, skipped by keyboard navigation).
+   * Used by Move to workspace… for a running session.
+   */
+  disabled?: boolean;
+  /** T89: short visible hint under a disabled item (e.g. Stop the turn before moving). */
+  hint?: string;
 }
 
 export interface SessionMenuSection {
@@ -72,7 +80,10 @@ export interface SessionMenuOptions {
 
 /** Quiet hint shown at the top of a cross-project row's action menu (T62). */
 export const CROSS_PROJECT_MENU_NOTE =
-  'Rename, fork, export and delete open this session’s project first. Stop turn works directly.';
+  'Rename, fork, export and delete open this session’s project first. Stop turn and Move work directly.';
+
+/** T89: visible hint on the disabled Move item of a running session. */
+export const MOVE_RUNNING_HINT = 'Stop the turn before moving';
 
 /**
  * Build the session menu's grouped items in fixed display order. All actions
@@ -116,6 +127,23 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
       label: 'Fork session',
       description: 'Copy thread and history',
     },
+    // T89: top-level threads only — moving a root cascades its subagent
+    // children, so child rows keep their transcript anchored to the parent.
+    ...(options.isChild
+      ? []
+      : [
+          {
+            id: 'move' as const,
+            label: 'Move to workspace…',
+            description:
+              options.running === true
+                ? MOVE_RUNNING_HINT
+                : 'Move this session to another project or worktree',
+            ...(options.running === true
+              ? { disabled: true, hint: MOVE_RUNNING_HINT }
+              : {}),
+          },
+        ]),
   ];
   if (!options.isChild) {
     manage.push(

@@ -29406,3 +29406,1296 @@ async fn custom_subagent_applies_its_own_permission_map_not_the_parents() {
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// T89: move a session to another project workspace / worktree
+// ---------------------------------------------------------------------------
+
+/// Canonical normalized workspace key, matching `Runtime::workspace_key`.
+fn workspace_key(path: &Path) -> String {
+    opencode_core::normalize_path(
+        &std::fs::canonicalize(path).expect("canonicalize test workspace directory"),
+    )
+}
+
+/// Create one history-only session row directly in the shared database so a
+/// second project exists (and becomes a known target) without displaying it.
+fn create_history_session(fixture: &WorkspaceFixture, workspace: &str, title: &str) -> Uuid {
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(import_file_path(fixture))
+            .expect("open shared repository");
+    repository
+        .create_session(
+            &opencode_storage::repository::NewSession::new(workspace, TEST_MODEL).with_title(title),
+        )
+        .expect("create history session")
+        .id
+}
+
+/// T89: create a subagent child session row in the shared database.
+fn create_history_child(
+    fixture: &WorkspaceFixture,
+    workspace: &str,
+    title: &str,
+    parent: Uuid,
+) -> Uuid {
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(import_file_path(fixture))
+            .expect("open shared repository");
+    repository
+        .create_session(
+            &opencode_storage::repository::NewSession::new(workspace, TEST_MODEL)
+                .with_title(title)
+                .with_parent_id(parent),
+        )
+        .expect("create history child session")
+        .id
+}
+
+/// T89: insert one persisted snapshot row (hidden-Git trees are not needed to
+/// assert that moving detaches old-workspace snapshot rows).
+fn add_snapshot_row(fixture: &WorkspaceFixture, session_id: Uuid, tree: &str, at: i64) {
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(import_file_path(fixture))
+            .expect("open shared repository");
+    repository
+        .insert_snapshot(&opencode_core::SnapshotRecord {
+            id: Uuid::new_v4(),
+            session_id,
+            message_id: Uuid::new_v4(),
+            git_tree_oid: tree.to_owned(),
+            files: vec!["old-only.txt".to_owned()],
+            created_at: at,
+        })
+        .expect("insert snapshot row");
+}
+
+fn session_row_workspace(fixture: &WorkspaceFixture, session_id: Uuid) -> Option<String> {
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(import_file_path(fixture))
+            .expect("open shared repository");
+    repository
+        .get_session(session_id)
+        .expect("read session row")
+        .map(|session| session.workspace_path)
+}
+
+fn session_row_parent(fixture: &WorkspaceFixture, session_id: Uuid) -> Option<Uuid> {
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(import_file_path(fixture))
+            .expect("open shared repository");
+    repository
+        .get_session(session_id)
+        .expect("read session row")
+        .and_then(|session| session.parent_id)
+}
+
+fn session_row_title(fixture: &WorkspaceFixture, session_id: Uuid) -> Option<String> {
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(import_file_path(fixture))
+            .expect("open shared repository");
+    repository
+        .get_session(session_id)
+        .expect("read session row")
+        .map(|session| session.title)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn move_session_to_worktree_keeps_history_runs_next_turn_in_target_and_detaches_snapshots() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("old-only.txt", "old\n")),
+        ScriptedTurn::new(text_turn("Old edit.")),
+        ScriptedTurn::new(write_tool_turn("target-only.txt", "new\n")),
+        ScriptedTurn::new(text_turn("New edit.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let source_key = workspace_key(&fixture.workspace);
+    assert_eq!(init_git_workspace(&fixture.workspace), "main");
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let worktree = runtime
+        .create_worktree("move-target", Some("main"))
+        .await
+        .expect("create worktree")
+        .worktree;
+    let target_path = PathBuf::from(&worktree.path);
+    assert!(target_path.is_dir(), "worktree checkout exists");
+    assert_eq!(worktree.branch.as_deref(), Some("truongcode/move-target"));
+
+    // First turn in the project root: edits old-only.txt and creates a real
+    // old-workspace snapshot row.
+    let session_id = drive_write_turn(&runtime, &sink, "edit old", "old-only.txt", "old\n").await;
+    assert_eq!(fixture.read_workspace_file("old-only.txt"), "old\n");
+    assert_eq!(snapshot_rows(&fixture, session_id), 1);
+
+    // A subagent child in the old workspace, an unrelated old-workspace
+    // session with a snapshot, and an untouched session in another project.
+    let child = create_history_child(&fixture, &source_key, "Subagent child", session_id);
+    add_snapshot_row(&fixture, child, "tree-child", 10);
+    let unrelated_old = create_history_session(&fixture, &source_key, "Unrelated old");
+    add_snapshot_row(&fixture, unrelated_old, "tree-unrelated-old", 20);
+    let other_key = workspace_key(&fixture.add_workspace("other-project"));
+    let other_session = create_history_session(&fixture, &other_key, "Other project thread");
+    add_snapshot_row(&fixture, other_session, "tree-other", 30);
+
+    let before = runtime.bootstrap().await.expect("bootstrap before move");
+    let messages_before = before.messages.len();
+    assert!(
+        messages_before >= 2,
+        "the first turn persisted its transcript"
+    );
+    assert!(before
+        .sessions
+        .iter()
+        .any(|session| session.id == session_id));
+    assert_eq!(before.workspace_path, source_key);
+
+    let moved = runtime
+        .move_session(&session_id.to_string(), &worktree.path)
+        .await
+        .expect("move session to worktree");
+
+    // The displayed session moved: snapshot workspace, session identity,
+    // transcript and workspace sessions all follow it to the worktree.
+    assert_eq!(moved.workspace_path, worktree.path);
+    let moved_session = moved.session.as_ref().expect("displayed session kept");
+    assert_eq!(moved_session.id, session_id);
+    assert_eq!(moved_session.title, "Mock session title");
+    assert_eq!(
+        moved.messages.len(),
+        messages_before,
+        "messages are preserved"
+    );
+    assert!(!moved.busy);
+    assert!(moved.running_session_ids.is_empty());
+    assert!(moved
+        .sessions
+        .iter()
+        .any(|session| session.id == session_id));
+    assert!(!moved
+        .sessions
+        .iter()
+        .any(|session| session.id == unrelated_old));
+    assert_eq!(
+        runtime
+            .workspace_root()
+            .await
+            .expect("active workspace root"),
+        target_path
+    );
+    let projects = runtime.list_projects().await.expect("list projects");
+    assert_eq!(
+        projects[0].path, worktree.path,
+        "target is the current project"
+    );
+    assert!(
+        projects.iter().any(|project| project.path == worktree.path),
+        "worktree appears as a project after the move: {projects:?}"
+    );
+
+    // Child cascade + isolation: the old-workspace child moved, the unrelated
+    // old-workspace and other-project sessions did not.
+    assert_eq!(
+        session_row_workspace(&fixture, session_id).as_deref(),
+        Some(worktree.path.as_str())
+    );
+    assert_eq!(
+        session_row_workspace(&fixture, child).as_deref(),
+        Some(worktree.path.as_str())
+    );
+    assert_eq!(session_row_parent(&fixture, child), Some(session_id));
+    assert_eq!(
+        session_row_workspace(&fixture, unrelated_old).as_deref(),
+        Some(source_key.as_str())
+    );
+    assert_eq!(
+        session_row_workspace(&fixture, other_session).as_deref(),
+        Some(other_key.as_str())
+    );
+
+    // Old-workspace snapshot rows of the moved subtree are detached; rows that
+    // belong to sessions staying in their workspace survive.
+    assert_eq!(snapshot_rows(&fixture, session_id), 0);
+    assert_eq!(snapshot_rows(&fixture, child), 0);
+    assert_eq!(snapshot_rows(&fixture, unrelated_old), 1);
+    assert_eq!(snapshot_rows(&fixture, other_session), 1);
+    assert_eq!(fixture.read_workspace_file("old-only.txt"), "old\n");
+    assert!(!target_path.join("old-only.txt").exists());
+    assert!(!fixture.workspace.join("target-only.txt").exists());
+
+    // The next prompt runs in the TARGET worktree: the write tool's relative
+    // path resolves there, not in the old project root.
+    let next_session =
+        drive_write_turn(&runtime, &sink, "edit target", "target-only.txt", "new\n").await;
+    assert_eq!(next_session, session_id);
+    assert_eq!(
+        std::fs::read_to_string(target_path.join("target-only.txt")).expect("target marker"),
+        "new\n"
+    );
+    assert!(
+        !fixture.workspace.join("target-only.txt").exists(),
+        "the old workspace must not receive target-turn files"
+    );
+    assert_eq!(
+        snapshot_rows(&fixture, session_id),
+        1,
+        "new target edit snapshots in target"
+    );
+
+    // Undo/redo work against fresh target-workspace snapshots only.
+    let undone = runtime.undo_snapshot(None).await.expect("undo target edit");
+    assert_eq!(undone.restored_files, vec!["target-only.txt".to_owned()]);
+    assert!(!target_path.join("target-only.txt").exists());
+    assert_eq!(fixture.read_workspace_file("old-only.txt"), "old\n");
+    assert!(!fixture.workspace.join("target-only.txt").exists());
+    let redone = runtime.redo_snapshot(None).await.expect("redo target edit");
+    assert_eq!(redone.restored_files, vec!["target-only.txt".to_owned()]);
+    assert_eq!(
+        std::fs::read_to_string(target_path.join("target-only.txt"))
+            .expect("target marker after redo"),
+        "new\n"
+    );
+    assert_eq!(fixture.read_workspace_file("old-only.txt"), "old\n");
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn move_session_refuses_a_running_target_without_cancelling_its_turn() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::delayed(text_turn("slow reply"), Duration::from_secs(2)),
+        ScriptedTurn::new(text_turn("not used")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let target_key = workspace_key(&fixture.add_workspace("move-target"));
+    let _history = create_history_session(&fixture, &target_key, "Target history");
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let session_id = runtime.new_session().await.expect("new session").session.id;
+    let accepted = runtime
+        .send_prompt("slow prompt")
+        .await
+        .expect("prompt accepted");
+    assert_eq!(accepted.session_id, session_id);
+    wait_for_requests(&provider, 1, EVENT_TIMEOUT).await;
+
+    let error = runtime
+        .move_session(&session_id.to_string(), &target_key)
+        .await
+        .expect_err("running session cannot move");
+    assert_eq!(error, crate::app::MOVE_SESSION_BUSY_ERROR);
+    assert_eq!(
+        error,
+        "Turn is running. Stop it first, then move the session."
+    );
+
+    // The refused move did not cancel the turn and left the session in place.
+    let while_running = runtime.bootstrap().await.expect("bootstrap while busy");
+    assert!(while_running.busy);
+    assert!(while_running
+        .running_session_ids
+        .contains(&session_id.to_string()));
+    assert_eq!(
+        while_running.workspace_path,
+        workspace_key(&fixture.workspace)
+    );
+    assert_eq!(
+        session_row_workspace(&fixture, session_id).as_deref(),
+        Some(workspace_key(&fixture.workspace).as_str())
+    );
+
+    // We cancel it ourselves; once idle, the same move succeeds.
+    assert!(runtime.cancel_turn().await.expect("cancel the turn"));
+    wait_for_turn_finished(&sink, session_id, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let moved = runtime
+        .move_session(&session_id.to_string(), &target_key)
+        .await
+        .expect("idle session moves");
+    assert_eq!(moved.workspace_path, target_key);
+    assert_eq!(
+        moved.session.as_ref().map(|session| session.id),
+        Some(session_id)
+    );
+    assert_eq!(
+        session_row_workspace(&fixture, session_id).as_deref(),
+        Some(target_key.as_str())
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moving_an_idle_displayed_session_rebuilds_the_display_while_a_background_turn_keeps_running(
+) {
+    let provider = MockProvider::start(vec![
+        // Background turn: provider waits, then asks to write bg-marker.txt.
+        ScriptedTurn::delayed(
+            write_tool_turn("bg-marker.txt", "bg\n"),
+            Duration::from_millis(500),
+        ),
+        ScriptedTurn::new(text_turn("Background done.")),
+        // Next turn in the moved displayed session: writes into the target.
+        ScriptedTurn::new(write_tool_turn("moved-marker.txt", "moved\n")),
+        ScriptedTurn::new(text_turn("Moved done.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let source_key = workspace_key(&fixture.workspace);
+    let target_root = fixture.add_workspace("move-target");
+    let target_key = workspace_key(&target_root);
+    let _history = create_history_session(&fixture, &target_key, "Target history");
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    // Displayed idle session in the source workspace.
+    let displayed = runtime.new_session().await.expect("new session").session.id;
+    let renamed = runtime
+        .rename_session("Idle displayed")
+        .await
+        .expect("rename");
+    assert_eq!(
+        renamed.session.as_ref().map(|session| session.id),
+        Some(displayed)
+    );
+    // A second, background session in the same workspace starts a slow turn.
+    let background = create_history_session(&fixture, &source_key, "Background writer");
+    let mark = sink.events().len();
+    let accepted = runtime
+        .send_prompt_to_session(&background.to_string(), "slow background write")
+        .await
+        .expect("background prompt accepted");
+    assert_eq!(accepted.session_id, background);
+    wait_for_requests(&provider, 1, EVENT_TIMEOUT).await;
+    let running = runtime.bootstrap().await.expect("bootstrap while bg runs");
+    assert!(!running.busy, "the displayed idle session is not busy");
+    assert_eq!(running.running_session_ids, vec![background.to_string()]);
+
+    // Moving the displayed idle session is allowed; the background turn keeps
+    // its own runtime in the old workspace.
+    let moved = runtime
+        .move_session(&displayed.to_string(), &target_key)
+        .await
+        .expect("displayed idle move");
+    assert_eq!(moved.workspace_path, target_key);
+    let moved_session = moved.session.as_ref().expect("displayed session");
+    assert_eq!(moved_session.id, displayed);
+    assert_eq!(moved_session.title, "Idle displayed");
+    assert!(!moved.busy);
+    assert_eq!(moved.running_session_ids, vec![background.to_string()]);
+    assert!(moved.sessions.iter().any(|session| session.id == displayed));
+    assert!(!moved
+        .sessions
+        .iter()
+        .any(|session| session.id == background));
+    assert_eq!(
+        session_row_workspace(&fixture, displayed).as_deref(),
+        Some(target_key.as_str())
+    );
+    assert_eq!(
+        session_row_workspace(&fixture, background).as_deref(),
+        Some(source_key.as_str())
+    );
+
+    // Allow the background turn's write and let it finish on its own.
+    let requested = wait_for_event_after(
+        &sink,
+        mark,
+        |event| matches!(event, AgentEvent::PermissionRequested { .. }),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("background permission request");
+    let request_id = match requested {
+        AgentEvent::PermissionRequested { request } => request.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    runtime
+        .reply_permission(&request_id.to_string(), PermissionDecision::Allow)
+        .await
+        .expect("allow background write");
+    let finished = wait_for_turn_finished(&sink, background, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    // The background turn wrote into the old workspace; the target is clean.
+    assert_eq!(fixture.read_workspace_file("bg-marker.txt"), "bg\n");
+    assert!(!target_root.join("bg-marker.txt").exists());
+    assert_eq!(
+        session_row_workspace(&fixture, background).as_deref(),
+        Some(source_key.as_str())
+    );
+    assert_eq!(
+        snapshot_rows(&fixture, background),
+        1,
+        "background snapshot stays in the old workspace"
+    );
+
+    // The displayed moved session's next turn runs in the target workspace.
+    let next = drive_write_turn(
+        &runtime,
+        &sink,
+        "edit target",
+        "moved-marker.txt",
+        "moved\n",
+    )
+    .await;
+    assert_eq!(next, displayed);
+    assert_eq!(
+        std::fs::read_to_string(target_root.join("moved-marker.txt")).expect("target marker"),
+        "moved\n"
+    );
+    assert!(!fixture.workspace.join("moved-marker.txt").exists());
+
+    // Switching away to an old-workspace session and back keeps the moved
+    // session anchored to the target worktree with its transcript intact.
+    let away = runtime
+        .load_session(&background.to_string())
+        .await
+        .expect("switch away to the old-workspace background session");
+    assert_eq!(away.session.id, background);
+    let away_snapshot = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap after switching away");
+    assert_eq!(away_snapshot.workspace_path, source_key);
+    assert_eq!(
+        away_snapshot.session.as_ref().map(|session| session.id),
+        Some(background)
+    );
+    let back = runtime
+        .load_session(&displayed.to_string())
+        .await
+        .expect("switch back to the moved session");
+    assert_eq!(back.session.id, displayed);
+    let back_snapshot = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap after switching back");
+    assert_eq!(back_snapshot.workspace_path, target_key);
+    assert_eq!(
+        back_snapshot.session.as_ref().map(|session| session.id),
+        Some(displayed)
+    );
+    assert!(
+        back.messages.len() >= 4,
+        "the moved transcript survives switching away and back: {}",
+        back.messages.len()
+    );
+    assert!(back_snapshot
+        .sessions
+        .iter()
+        .any(|session| session.id == displayed));
+    assert!(!back_snapshot
+        .sessions
+        .iter()
+        .any(|session| session.id == background));
+    assert_eq!(
+        session_row_workspace(&fixture, displayed).as_deref(),
+        Some(target_key.as_str())
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moving_an_idle_background_session_is_allowed_while_the_displayed_turn_runs() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::delayed(
+            text_turn("slow displayed reply"),
+            Duration::from_millis(900),
+        ),
+        ScriptedTurn::new(text_turn("not used")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let source_key = workspace_key(&fixture.workspace);
+    let target_key = workspace_key(&fixture.add_workspace("move-target"));
+    let _history = create_history_session(&fixture, &target_key, "Target history");
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let idle_background = create_history_session(&fixture, &source_key, "Idle background");
+
+    // Displayed session owns a slow turn.
+    let accepted = runtime
+        .send_prompt("slow displayed prompt")
+        .await
+        .expect("send");
+    let displayed = accepted.session_id;
+    wait_for_turn_requests(&provider, 1, EVENT_TIMEOUT).await;
+
+    // The displayed running session itself cannot move...
+    let refused = runtime
+        .move_session(&displayed.to_string(), &target_key)
+        .await
+        .expect_err("displayed running target refused");
+    assert_eq!(refused, crate::app::MOVE_SESSION_BUSY_ERROR);
+    // ...but an unrelated idle background session can, without cancelling the
+    // displayed turn and without changing the displayed workspace.
+    let moved = runtime
+        .move_session(&idle_background.to_string(), &target_key)
+        .await
+        .expect("idle background move while displayed turn runs");
+    assert_eq!(
+        moved.workspace_path, source_key,
+        "displayed workspace is unchanged"
+    );
+    assert_eq!(
+        moved.session.as_ref().map(|session| session.id),
+        Some(displayed)
+    );
+    assert!(moved.busy, "the displayed turn is still running");
+    assert_eq!(moved.running_session_ids, vec![displayed.to_string()]);
+    assert!(moved.sessions.iter().any(|session| session.id == displayed));
+    assert!(!moved
+        .sessions
+        .iter()
+        .any(|session| session.id == idle_background));
+    assert_eq!(
+        session_row_workspace(&fixture, idle_background).as_deref(),
+        Some(target_key.as_str())
+    );
+    assert_eq!(
+        session_row_workspace(&fixture, displayed).as_deref(),
+        Some(source_key.as_str())
+    );
+
+    // The displayed turn finishes on its own in the old workspace.
+    let finished = wait_for_turn_finished(&sink, displayed, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(idle.workspace_path, source_key);
+    assert!(idle.messages.len() >= 2, "displayed transcript is intact");
+    assert!(!idle
+        .sessions
+        .iter()
+        .any(|session| session.id == idle_background));
+
+    // The moved background session is listed in its target project and opens
+    // from there with its history intact.
+    let opened = runtime
+        .open_session_anywhere(&idle_background.to_string())
+        .await
+        .expect("open moved session");
+    assert_eq!(opened.workspace_path, target_key);
+    assert_eq!(
+        opened.session.as_ref().map(|session| session.id),
+        Some(idle_background)
+    );
+    assert!(opened
+        .sessions
+        .iter()
+        .any(|session| session.id == idle_background));
+    assert!(!opened
+        .sessions
+        .iter()
+        .any(|session| session.id == displayed));
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn move_session_rejects_unsafe_targets_and_keeps_the_session_unchanged() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let source_key = workspace_key(&fixture.workspace);
+    let project_b = fixture.add_workspace("project-b");
+    let project_b_key = workspace_key(&project_b);
+    let _history = create_history_session(&fixture, &project_b_key, "B history");
+    let outside = TempDir::new().expect("outside temp dir");
+    let outside_key = workspace_key(outside.path());
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let session_id = runtime.new_session().await.expect("new session").session.id;
+
+    let empty = runtime
+        .move_session(&session_id.to_string(), "   ")
+        .await
+        .expect_err("blank target");
+    assert_eq!(empty, crate::app::MOVE_SESSION_EMPTY_TARGET_ERROR);
+
+    let malformed = runtime
+        .move_session("not-a-uuid", project_b.to_str().expect("utf-8"))
+        .await
+        .expect_err("malformed session id");
+    assert!(malformed.contains("invalid session id"), "{malformed}");
+    let unknown = runtime
+        .move_session(
+            &Uuid::new_v4().to_string(),
+            project_b.to_str().expect("utf-8"),
+        )
+        .await
+        .expect_err("unknown session id");
+    assert!(unknown.contains("was not found"), "{unknown}");
+
+    let missing = project_b.join("does-not-exist");
+    let error = runtime
+        .move_session(&session_id.to_string(), missing.to_str().expect("utf-8"))
+        .await
+        .expect_err("missing target");
+    assert!(
+        error.contains("does not exist or cannot be opened"),
+        "missing-target error: {error}"
+    );
+
+    let file_target = fixture.workspace.join("opencode.toml");
+    let error = runtime
+        .move_session(
+            &session_id.to_string(),
+            file_target.to_str().expect("utf-8"),
+        )
+        .await
+        .expect_err("file target");
+    assert!(
+        error.contains("the target is not a folder"),
+        "file-target error: {error}"
+    );
+
+    let error = runtime
+        .move_session(
+            &session_id.to_string(),
+            outside.path().to_str().expect("utf-8"),
+        )
+        .await
+        .expect_err("arbitrary outside directory");
+    assert!(
+        error.contains("not a known project workspace or worktree"),
+        "outside-target error: {error}"
+    );
+    assert_eq!(outside_key, workspace_key(outside.path()));
+
+    let same = runtime
+        .move_session(&session_id.to_string(), &source_key)
+        .await
+        .expect_err("same location");
+    assert_eq!(same, crate::app::MOVE_SESSION_SAME_WORKSPACE_ERROR);
+    assert_eq!(same, "Session is already in this workspace.");
+    assert_eq!(
+        session_row_workspace(&fixture, session_id).as_deref(),
+        Some(source_key.as_str())
+    );
+    assert_eq!(
+        runtime.bootstrap().await.expect("bootstrap").workspace_path,
+        source_key,
+        "failed moves never change the displayed workspace"
+    );
+    assert_eq!(session_row_title(&fixture, session_id).as_deref(), Some(""));
+    assert!(fixture
+        .read_workspace_file("opencode.toml")
+        .contains("default_model"));
+
+    #[cfg(unix)]
+    {
+        let link = project_b.join("escape-link");
+        std::os::unix::fs::symlink(outside.path(), &link).expect("create symlink escape");
+        let error = runtime
+            .move_session(&session_id.to_string(), link.to_str().expect("utf-8"))
+            .await
+            .expect_err("symlink escape target");
+        assert!(
+            error.contains("not a known project workspace or worktree"),
+            "symlink-escape error: {error}"
+        );
+        assert_eq!(
+            session_row_workspace(&fixture, session_id).as_deref(),
+            Some(source_key.as_str())
+        );
+
+        // A symlink that canonicalizes to a KNOWN project location resolves to
+        // that location and is accepted (canonical comparison, not string equality).
+        let link_to_project = outside.path().join("to-project-b");
+        std::os::unix::fs::symlink(&project_b, &link_to_project).expect("create symlink to known");
+        let via_link = runtime
+            .move_session(
+                &session_id.to_string(),
+                link_to_project.to_str().expect("utf-8"),
+            )
+            .await
+            .expect("canonical symlink to known project is accepted");
+        assert_eq!(via_link.workspace_path, project_b_key);
+        assert_eq!(
+            via_link.session.as_ref().map(|session| session.id),
+            Some(session_id)
+        );
+        assert_eq!(
+            session_row_workspace(&fixture, session_id).as_deref(),
+            Some(project_b_key.as_str())
+        );
+
+        // Same-location is refused against the session's NEW current workspace.
+        let same_again = runtime
+            .move_session(&session_id.to_string(), &project_b_key)
+            .await
+            .expect_err("same location after move");
+        assert_eq!(same_again, crate::app::MOVE_SESSION_SAME_WORKSPACE_ERROR);
+
+        // Known projects come from `list_projects` (session history + active
+        // workspace). The source is a non-Git folder with no remaining sessions
+        // and is no longer open, so it has dropped out of the known catalog.
+        let dropped = runtime
+            .move_session(&session_id.to_string(), &source_key)
+            .await
+            .expect_err("empty non-git source is no longer a known project");
+        assert!(
+            dropped.contains("not a known project workspace or worktree"),
+            "dropped-source error: {dropped}"
+        );
+        assert!(!runtime
+            .list_projects()
+            .await
+            .expect("projects")
+            .iter()
+            .any(|project| project.path == source_key));
+    }
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn move_session_targets_lists_projects_worktrees_and_current_flags() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let source_key = workspace_key(&fixture.workspace);
+    assert_eq!(init_git_workspace(&fixture.workspace), "main");
+    let repo_b = fixture.add_workspace("repo-b");
+    assert_eq!(init_git_workspace(&repo_b), "main");
+    let plain_c = fixture.add_workspace("plain-c");
+    let repo_b_key = workspace_key(&repo_b);
+    let plain_c_key = workspace_key(&plain_c);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    let worktree_a = runtime
+        .create_worktree("target", Some("main"))
+        .await
+        .expect("worktree for active repo")
+        .worktree;
+    let worktree_b =
+        crate::worktrees::create_worktree(&repo_b, &fixture.paths.data_dir, "side", None)
+            .expect("worktree for second repo")
+            .worktree;
+    let worktree_a_key = workspace_key(Path::new(&worktree_a.path));
+    let worktree_b_key = workspace_key(Path::new(&worktree_b.path));
+    assert_ne!(worktree_a_key, source_key);
+    assert_ne!(worktree_b_key, repo_b_key);
+
+    // Known projects: the displayed session in repo A, sessions in repo B's
+    // worktree, repo B's root, a plain folder and repo A's worktree (the last
+    // one must not create a duplicate group).
+    let displayed = runtime.new_session().await.expect("new session").session.id;
+    let _wt_session = create_history_session(&fixture, &worktree_a_key, "Worktree thread");
+    let repo_b_session = create_history_session(&fixture, &repo_b_key, "Repo B thread");
+    let plain_session = create_history_session(&fixture, &plain_c_key, "Plain C thread");
+
+    let targets = runtime
+        .move_session_targets(&displayed.to_string())
+        .await
+        .expect("list targets");
+    assert_eq!(targets.session_id, displayed);
+    assert_eq!(targets.workspace_path, source_key);
+    assert!(
+        targets.warnings.is_empty(),
+        "no worktree warnings: {:?}",
+        targets.warnings
+    );
+    assert_eq!(
+        targets.groups[0].project_path, source_key,
+        "current project first"
+    );
+    assert!(targets.groups[0].is_current);
+    assert!(targets.groups[0].is_active);
+    let source_group = &targets.groups[0];
+    let source_root = source_group
+        .locations
+        .iter()
+        .find(|location| location.path == source_key)
+        .expect("source root listed");
+    assert_eq!(source_root.kind, crate::dto::MoveTargetKind::Root);
+    assert!(source_root.is_current);
+    assert!(source_root.is_active);
+    let wt_a = source_group
+        .locations
+        .iter()
+        .find(|location| location.path == worktree_a_key)
+        .expect("worktree A listed");
+    assert_eq!(wt_a.kind, crate::dto::MoveTargetKind::Worktree);
+    assert_eq!(wt_a.branch.as_deref(), Some("truongcode/target"));
+    assert!(!wt_a.is_current);
+    assert!(!wt_a.is_active);
+    assert_eq!(
+        source_group
+            .locations
+            .iter()
+            .filter(|location| location.path == worktree_a_key)
+            .count(),
+        1,
+        "a worktree that is itself a known project is listed once"
+    );
+
+    let group_b = targets
+        .groups
+        .iter()
+        .find(|group| group.project_path == repo_b_key)
+        .expect("repo B group");
+    assert!(!group_b.is_current);
+    assert!(!group_b.is_active);
+    assert!(group_b
+        .locations
+        .iter()
+        .any(|location| location.path == repo_b_key
+            && location.kind == crate::dto::MoveTargetKind::Root));
+    let wt_b = group_b
+        .locations
+        .iter()
+        .find(|location| location.path == worktree_b_key)
+        .expect("worktree of another project is listed");
+    assert_eq!(wt_b.kind, crate::dto::MoveTargetKind::Worktree);
+    assert_eq!(wt_b.branch.as_deref(), Some("truongcode/side"));
+    assert_eq!(
+        targets
+            .groups
+            .iter()
+            .filter(|group| group.project_path == worktree_a_key)
+            .count(),
+        0,
+        "the linked worktree is grouped under its repository, not duplicated"
+    );
+    let group_c = targets
+        .groups
+        .iter()
+        .find(|group| group.project_path == plain_c_key)
+        .expect("plain project group");
+    assert_eq!(group_c.locations.len(), 1);
+    assert_eq!(group_c.locations[0].path, plain_c_key);
+    assert_eq!(group_c.locations[0].kind, crate::dto::MoveTargetKind::Root);
+    assert_eq!(group_c.locations[0].branch, None);
+
+    // For a session in repo B, its own project comes first; the active
+    // workspace's group stays listed as a valid target.
+    let targets_b = runtime
+        .move_session_targets(&repo_b_session.to_string())
+        .await
+        .expect("targets for repo B session");
+    assert_eq!(targets_b.groups[0].project_path, repo_b_key);
+    assert!(targets_b.groups[0].is_current);
+    assert!(!targets_b.groups[0].is_active);
+    let group_a_from_b = targets_b
+        .groups
+        .iter()
+        .find(|group| group.project_path == source_key)
+        .expect("active repo A group");
+    assert!(group_a_from_b.is_active);
+    assert!(!group_a_from_b.is_current);
+    assert!(group_a_from_b
+        .locations
+        .iter()
+        .any(|location| location.path == worktree_a_key));
+
+    let malformed = runtime
+        .move_session_targets("not-a-uuid")
+        .await
+        .expect_err("malformed id");
+    assert!(malformed.contains("invalid session id"), "{malformed}");
+    let unknown = runtime
+        .move_session_targets(&Uuid::new_v4().to_string())
+        .await
+        .expect_err("unknown session");
+    assert!(unknown.contains("was not found"), "{unknown}");
+
+    // Removing a worktree makes it unavailable: the target list drops it and
+    // the host refuses a direct move to the removed path.
+    assert!(targets
+        .groups
+        .iter()
+        .flat_map(|group| group.locations.iter())
+        .any(|location| location.path == worktree_a_key));
+    runtime
+        .remove_worktree(&worktree_a.path)
+        .await
+        .expect("remove worktree a");
+    let after_remove = runtime
+        .move_session_targets(&displayed.to_string())
+        .await
+        .expect("targets after removal");
+    assert!(
+        !after_remove
+            .groups
+            .iter()
+            .flat_map(|group| group.locations.iter())
+            .any(|location| location.path == worktree_a_key),
+        "removed worktree is no longer listed"
+    );
+    let error = runtime
+        .move_session(&displayed.to_string(), &worktree_a.path)
+        .await
+        .expect_err("removed worktree target");
+    assert!(
+        error.contains("does not exist or cannot be opened")
+            || error.contains("not a known project workspace or worktree"),
+        "removed-worktree error: {error}"
+    );
+    assert_eq!(
+        session_row_workspace(&fixture, displayed).as_deref(),
+        Some(source_key.as_str())
+    );
+
+    // A worktree of another known project is a valid move target.
+    let moved = runtime
+        .move_session(&displayed.to_string(), &worktree_b.path)
+        .await
+        .expect("move to another project's worktree");
+    assert_eq!(moved.workspace_path, worktree_b_key);
+    assert_eq!(
+        session_row_workspace(&fixture, displayed).as_deref(),
+        Some(worktree_b_key.as_str())
+    );
+    let plain = runtime
+        .move_session(&plain_session.to_string(), &plain_c_key)
+        .await
+        .expect_err("moving to the current workspace is refused");
+    assert_eq!(plain, crate::app::MOVE_SESSION_SAME_WORKSPACE_ERROR);
+    let _ = plain_session;
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moved_session_snapshots_never_restore_old_workspace_files_and_new_rewinds_stay_in_target()
+{
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("a.txt", "a1\n")),
+        ScriptedTurn::new(text_turn("A edited.")),
+        ScriptedTurn::new(write_tool_turn("b.txt", "b1\n")),
+        ScriptedTurn::new(text_turn("B edited.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let source_key = workspace_key(&fixture.workspace);
+    let target_root = fixture.add_workspace("move-target");
+    let target_key = workspace_key(&target_root);
+    std::fs::write(target_root.join("b.txt"), "b0\n").expect("seed target file");
+    let _history = create_history_session(&fixture, &target_key, "Target history");
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let session_id = drive_write_turn(&runtime, &sink, "edit A", "a.txt", "a1\n").await;
+    assert_eq!(fixture.read_workspace_file("a.txt"), "a1\n");
+    assert_eq!(snapshot_rows(&fixture, session_id), 1);
+    let old_messages = runtime.bootstrap().await.expect("bootstrap").messages;
+    let first_user_message = old_messages
+        .iter()
+        .find(|message| message.role == Role::User)
+        .expect("first user message")
+        .id;
+
+    // Move to the target; old snapshots are detached with the move.
+    let moved = runtime
+        .move_session(&session_id.to_string(), &target_key)
+        .await
+        .expect("move session");
+    assert_eq!(moved.workspace_path, target_key);
+    assert_eq!(snapshot_rows(&fixture, session_id), 0);
+    assert_eq!(fixture.read_workspace_file("a.txt"), "a1\n");
+    assert_eq!(
+        std::fs::read_to_string(target_root.join("b.txt")).expect("b0"),
+        "b0\n"
+    );
+    assert!(!target_root.join("a.txt").exists());
+
+    // Undo right after the move is a clean "nothing to undo" error: no old
+    // snapshot can be planned or restored against the target workspace.
+    let undo_error = runtime
+        .undo_snapshot(None)
+        .await
+        .expect_err("no undo history in the target after move");
+    assert!(
+        undo_error.contains("nothing to undo"),
+        "undo-after-move error: {undo_error}"
+    );
+    assert_eq!(fixture.read_workspace_file("a.txt"), "a1\n");
+    assert_eq!(
+        std::fs::read_to_string(target_root.join("b.txt")).expect("b0"),
+        "b0\n"
+    );
+    assert!(!target_root.join("a.txt").exists());
+
+    // A new edit in the target creates a real target snapshot; undo/redo act
+    // only on target files.
+    let next = drive_write_turn(&runtime, &sink, "edit B", "b.txt", "b1\n").await;
+    assert_eq!(next, session_id);
+    assert_eq!(
+        std::fs::read_to_string(target_root.join("b.txt")).expect("b1"),
+        "b1\n"
+    );
+    assert_eq!(snapshot_rows(&fixture, session_id), 1);
+    let undone = runtime.undo_snapshot(None).await.expect("undo target edit");
+    assert_eq!(undone.restored_files, vec!["b.txt".to_owned()]);
+    assert_eq!(
+        std::fs::read_to_string(target_root.join("b.txt")).expect("b0"),
+        "b0\n"
+    );
+    assert_eq!(fixture.read_workspace_file("a.txt"), "a1\n");
+    let redone = runtime.redo_snapshot(None).await.expect("redo target edit");
+    assert_eq!(redone.restored_files, vec!["b.txt".to_owned()]);
+    assert_eq!(
+        std::fs::read_to_string(target_root.join("b.txt")).expect("b1"),
+        "b1\n"
+    );
+
+    // Forking from a pre-move message after the move stays safe: the fork is
+    // created in the target workspace, copies messages only and never touches
+    // old-workspace snapshots or files.
+    let forked = runtime
+        .fork_session_from_message(&session_id.to_string(), &first_user_message.to_string())
+        .await
+        .expect("fork from message after move");
+    let fork_id = forked.session.as_ref().expect("fork session").id;
+    assert_eq!(
+        session_row_workspace(&fixture, fork_id).as_deref(),
+        Some(target_key.as_str())
+    );
+    assert_eq!(
+        snapshot_rows(&fixture, fork_id),
+        0,
+        "a fork never inherits snapshot rows"
+    );
+    assert_eq!(fixture.read_workspace_file("a.txt"), "a1\n");
+    assert_eq!(
+        std::fs::read_to_string(target_root.join("b.txt")).expect("b1"),
+        "b1\n"
+    );
+    assert!(!target_root.join("a.txt").exists());
+    // Go back to the moved original for the rewind check.
+    runtime
+        .load_session(&session_id.to_string())
+        .await
+        .expect("re-display original session");
+
+    // Rewinding all the way to the pre-move first message is allowed and stays
+    // in the target: the only snapshot in the removed span is the target's
+    // b.txt pre-edit snapshot (b0); old-workspace `a.txt` is never touched.
+    let rewound = runtime
+        .rewind_session_to_message(&session_id.to_string(), &first_user_message.to_string())
+        .await
+        .expect("rewind to pre-move message");
+    assert_eq!(rewound.workspace_path, target_key);
+    assert_eq!(
+        rewound.session.as_ref().map(|session| session.id),
+        Some(session_id)
+    );
+    assert_eq!(fixture.read_workspace_file("a.txt"), "a1\n");
+    assert_eq!(
+        std::fs::read_to_string(target_root.join("b.txt")).expect("b0"),
+        "b0\n"
+    );
+    assert!(!target_root.join("a.txt").exists());
+    assert_eq!(snapshot_rows(&fixture, session_id), 0);
+    let remaining = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap after rewind")
+        .messages;
+    assert!(
+        remaining.is_empty(),
+        "rewinding the first turn removes the old plus post-move turns: {remaining:?}"
+    );
+    let _ = source_key;
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn move_session_ipc_commands_are_registered_with_the_documented_wire_shape() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    assert_eq!(init_git_workspace(&fixture.workspace), "main");
+    let source_key = workspace_key(&fixture.workspace);
+    let outside = fixture.add_workspace("not-known");
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    let created = invoke_ipc(&webview, "new_session", json!({})).expect("new session over IPC");
+    let session_id = created["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+    let renamed = invoke_ipc(
+        &webview,
+        "rename_session",
+        json!({"title": "Move over IPC"}),
+    )
+    .expect("rename over IPC");
+    assert_eq!(renamed["session"]["title"], "Move over IPC");
+
+    // A real Git worktree is a known target.
+    let worktree = invoke_ipc(
+        &webview,
+        "create_worktree",
+        json!({"name": "ipc-target", "base": null}),
+    )
+    .expect("create worktree over IPC");
+    let worktree_path = worktree["worktree"]["path"]
+        .as_str()
+        .expect("worktree path")
+        .to_owned();
+    let worktree_branch = worktree["worktree"]["branch"]
+        .as_str()
+        .expect("worktree branch")
+        .to_owned();
+    assert_eq!(worktree_branch, "truongcode/ipc-target");
+
+    // `move_session_targets` takes camelCase `{ sessionId }` and resolves with
+    // the grouped catalog; snake_case is not the JS contract.
+    let wrong_case = invoke_ipc(
+        &webview,
+        "move_session_targets",
+        json!({"session_id": session_id}),
+    )
+    .expect_err("snake_case session_id is not the wire contract");
+    assert!(
+        wrong_case.is_string() || wrong_case.is_object(),
+        "unexpected IPC error payload: {wrong_case}"
+    );
+    let targets = invoke_ipc(
+        &webview,
+        "move_session_targets",
+        json!({"sessionId": session_id}),
+    )
+    .expect("move_session_targets over IPC");
+    assert_eq!(targets["session_id"], session_id.as_str());
+    assert_eq!(targets["workspace_path"], source_key.as_str());
+    let groups = targets["groups"].as_array().expect("groups array");
+    let current_group = groups
+        .iter()
+        .find(|group| group["is_current"] == true)
+        .expect("current project group");
+    assert_eq!(current_group["project_path"], source_key.as_str());
+    let locations = current_group["locations"]
+        .as_array()
+        .expect("locations array");
+    let current_location = locations
+        .iter()
+        .find(|location| location["is_current"] == true)
+        .expect("current location");
+    assert_eq!(current_location["path"], source_key.as_str());
+    assert_eq!(current_location["kind"], "root");
+    let target_location = locations
+        .iter()
+        .find(|location| location["path"] == worktree_path.as_str())
+        .expect("worktree target listed");
+    assert_eq!(target_location["kind"], "worktree");
+    assert_eq!(target_location["branch"], worktree_branch.as_str());
+    assert_eq!(target_location["is_current"], false);
+    assert_eq!(target_location["is_active"], false);
+
+    // `move_session` takes camelCase `{ sessionId, workspacePath }`.
+    let wrong_arg = invoke_ipc(
+        &webview,
+        "move_session",
+        json!({"sessionId": session_id, "workspace_path": worktree_path}),
+    )
+    .expect_err("snake_case workspace_path is not the wire contract");
+    assert!(
+        wrong_arg.is_string() || wrong_arg.is_object(),
+        "unexpected IPC error payload: {wrong_arg}"
+    );
+    let moved = invoke_ipc(
+        &webview,
+        "move_session",
+        json!({"sessionId": session_id, "workspacePath": worktree_path}),
+    )
+    .expect("move_session over IPC");
+    assert_eq!(moved["workspace_path"], worktree_path.as_str());
+    assert_eq!(moved["session"]["id"], session_id.as_str());
+    assert_eq!(moved["session"]["title"], "Move over IPC");
+    assert_eq!(moved["sessions"][0]["id"], session_id.as_str());
+    assert!(moved["messages"].is_array());
+    for key in [
+        "workspace_path",
+        "model_id",
+        "mode",
+        "busy",
+        "session",
+        "sessions",
+        "messages",
+        "models",
+        "warnings",
+    ] {
+        assert!(
+            moved.get(key).is_some(),
+            "snapshot missing `{key}`: {moved}"
+        );
+    }
+
+    // Arbitrary existing directories are rejected host-side over IPC.
+    let rejected = invoke_ipc(
+        &webview,
+        "move_session",
+        json!({"sessionId": session_id, "workspacePath": outside.to_str().expect("utf-8")}),
+    )
+    .expect_err("unknown directory over IPC");
+    assert!(
+        rejected
+            .as_str()
+            .unwrap_or_default()
+            .contains("not a known project workspace or worktree"),
+        "outside-target payload: {rejected}"
+    );
+    let same = invoke_ipc(
+        &webview,
+        "move_session",
+        json!({"sessionId": session_id, "workspacePath": worktree_path}),
+    )
+    .expect_err("same workspace over IPC");
+    assert!(
+        same.as_str()
+            .unwrap_or_default()
+            .contains("already in this workspace"),
+        "same-location payload: {same}"
+    );
+
+    // Once the worktree is the only project with sessions (the source project
+    // root has none left), the main checkout is still a valid target because
+    // it is a worktree of the known worktree project: project root ↔ worktree
+    // round-trips work through the real host.
+    let back = invoke_ipc(
+        &webview,
+        "move_session",
+        json!({"sessionId": session_id, "workspacePath": source_key}),
+    )
+    .expect("move back to the project root over IPC");
+    assert_eq!(back["workspace_path"], source_key.as_str());
+    assert_eq!(back["session"]["id"], session_id.as_str());
+    assert_eq!(back["sessions"][0]["id"], session_id.as_str());
+    let stored = runtime
+        .list_sessions()
+        .await
+        .expect("list sessions after move back");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].id.to_string(), session_id);
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

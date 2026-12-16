@@ -186,6 +186,7 @@ function SidebarImpl({
   onOpenSessionMenu,
   onRetryOverview,
   onProjectContextMenu,
+  reveal = null,
 }: {
   /** Effective shortcut hints (follows user rebinds); defaults when omitted. */
   hints?: ShortcutHints;
@@ -271,6 +272,13 @@ function SidebarImpl({
   onRetryOverview?: () => void;
   /** T27: open the project-switcher context menu at the pointer. */
   onProjectContextMenu?: (anchor: HTMLElement, point: ContextMenuPoint) => void;
+  /**
+   * T89: after a Move session the App asks the rail to expand the target
+   * project group (even when it was collapsed or only just appeared from the
+   * refreshed overview) and scroll the moved row into view. One-shot per
+   * `nonce`; `null`/omitted keeps the normal navigation reveal behavior.
+   */
+  reveal?: { path: string; sessionId: string; nonce: number } | null;
 }) {
   // T71: remembered tree collapse (project groups + Inbox groups). `null`
   // means "no preference stored yet" → deterministic defaults applied once;
@@ -494,6 +502,51 @@ function SidebarImpl({
     // (plus the resulting collapse state) should re-run this effect.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSessionId, view, inboxMode, inboxModel, model.groups]);
+
+  // T89: reveal the target project group/session after a move. The target
+  // group may only appear once the refreshed cross-project overview arrives,
+  // so the request stays pending until the group exists; it is released once
+  // the group is expanded and the row has been scrolled to (or when the group
+  // exists but the row is filtered out of the rail, so a later user collapse
+  // is never undone).
+  const moveRevealRef = useRef<{ path: string; sessionId: string; nonce: number } | null>(null);
+  const moveRevealHandledRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (reveal === null) {
+      moveRevealRef.current = null;
+      moveRevealHandledRef.current = null;
+      return;
+    }
+    if (moveRevealHandledRef.current !== reveal.nonce) {
+      moveRevealHandledRef.current = reveal.nonce;
+      moveRevealRef.current = { ...reveal };
+    }
+    const pending = moveRevealRef.current;
+    if (pending === null) return;
+    if (inboxMode) {
+      // Inbox groups are status-based, not project-based; nothing to expand.
+      moveRevealRef.current = null;
+      return;
+    }
+    const group = model.groups.find((entry) => entry.path === pending.path);
+    if (group === undefined) return;
+    if (isGroupCollapsed(effectiveCollapse, 'projects', group.path)) {
+      persistCollapse(withGroupRevealed(effectiveCollapse, 'projects', group.path));
+      return;
+    }
+    const root = asideRef.current;
+    if (root !== null) {
+      const row = root.querySelector<HTMLElement>(
+        `.session-row[data-session-id="${pending.sessionId}"]`,
+      );
+      if (row && typeof row.scrollIntoView === 'function') {
+        row.scrollIntoView({ block: 'nearest' });
+      }
+    }
+    moveRevealRef.current = null;
+    // `moveRevealRef` is a guard ref; reveal requests change on a new nonce.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reveal, model.groups, effectiveCollapse, inboxMode]);
 
   // T71: keep the selected row in view when navigation reveals/reflows a group.
   const collapseKey = `${effectiveCollapse.projects.join('\u0000')}|${effectiveCollapse.inbox.join('\u0000')}`;

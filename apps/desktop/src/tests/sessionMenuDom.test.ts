@@ -198,3 +198,59 @@ describe('SessionMenu — T78 background Stop', () => {
     expect(menu().querySelector('.session-menu-flag')).toBeNull();
   });
 });
+
+describe('SessionMenu — T89 move to workspace/worktree', () => {
+  it('shows an enabled Move to workspace… item on idle rows and dispatches move', () => {
+    const props = render({ crossProject: false });
+    const move = items().find((item) => item.getAttribute('data-session-action') === 'move');
+    expect(move).toBeDefined();
+    expect(move?.querySelector('.project-menu-name')?.textContent).toBe('Move to workspace…');
+    expect(move?.disabled).toBe(false);
+    expect(move?.getAttribute('aria-disabled')).toBeNull();
+    expect(move?.querySelector('.session-menu-hint')).toBeNull();
+    act(() => move?.click());
+    expect(props.onAction).toHaveBeenCalledWith('move');
+  });
+
+  it('disables Move with the visible Stop-the-turn hint on a running row and never dispatches it', () => {
+    const props = render({ running: true, crossProject: false });
+    const move = items().find((item) => item.getAttribute('data-session-action') === 'move')!;
+    expect(move.disabled).toBe(true);
+    expect(move.getAttribute('aria-disabled')).toBe('true');
+    expect(move.classList.contains('is-disabled')).toBe(true);
+    expect(move.querySelector('.session-menu-hint')?.textContent).toBe(
+      'Stop the turn before moving',
+    );
+    expect(move.getAttribute('title')).toBe('Stop the turn before moving');
+    act(() => move.click());
+    expect(props.onAction).not.toHaveBeenCalled();
+
+    // Keyboard roving skips the disabled item entirely.
+    const enabledIds = items()
+      .filter((item) => !item.disabled)
+      .map((item) => item.getAttribute('data-session-action'));
+    expect(enabledIds).not.toContain('move');
+    const visited: Array<string | null> = [];
+    for (let step = 0; step < enabledIds.length; step += 1) {
+      const active = document.activeElement;
+      expect(active).toBeInstanceOf(HTMLButtonElement);
+      visited.push(active?.getAttribute('data-session-action') ?? null);
+      act(() => {
+        (active as HTMLElement).dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }),
+        );
+      });
+    }
+    expect(visited).not.toContain('move');
+    expect(new Set(visited)).toEqual(new Set(enabledIds));
+  });
+
+  it('keeps Move available on cross-project rows (it works directly) and omits it for children', () => {
+    render({ crossProject: true, running: false });
+    expect(actionIds()).toContain('move');
+    act(() => root.unmount());
+    root = createRoot(container);
+    render({ session: { ...SESSION, parent_id: 'b-parent', mode: 'explore' } });
+    expect(actionIds()).not.toContain('move');
+  });
+});

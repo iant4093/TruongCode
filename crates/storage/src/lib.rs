@@ -17,3 +17,6 @@ pub mod review;
 pub mod session_agents;
 pub mod snapshot_history;
 pub mod snapshots;
+
+#[cfg(test)]
+mod session_move_tests;

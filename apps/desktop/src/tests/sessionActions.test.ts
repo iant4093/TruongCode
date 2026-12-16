@@ -36,6 +36,7 @@ describe('sessionMenuSections', () => {
     expect(flat().map((item) => item.id)).toEqual([
       'rename',
       'fork',
+      'move',
       'pin',
       'archive',
       'unread',
@@ -51,6 +52,7 @@ describe('sessionMenuSections', () => {
     expect(flat().map((item) => item.label)).toEqual([
       'Rename',
       'Fork session',
+      'Move to workspace…',
       'Pin to top',
       'Archive session',
       'Mark as unread',
@@ -139,7 +141,9 @@ describe('sessionMenuSections', () => {
     expect(byId['import-json']?.label).toBe('Import session JSON…');
     expect(byId.archive?.description).toMatch(/nothing is deleted/i);
     expect(byId.archive?.description).toContain('Hide');
-    expect(flat({ ...TOP_LEVEL, archived: true })[3]?.description).toContain('Show in sidebar');
+    expect(
+      flat({ ...TOP_LEVEL, archived: true }).find((item) => item.id === 'archive')?.description,
+    ).toContain('Show in sidebar');
     // T31 organize actions: each description states the real local effect.
     expect(byId.unread?.description).toBe('Show an unread dot');
     expect(flat({ ...TOP_LEVEL, unread: true }).find((item) => item.id === 'unread')?.description).toBe(
@@ -163,6 +167,7 @@ describe('sessionMenuSections', () => {
       'open',
       'rename',
       'fork',
+      'move',
       'pin',
       'archive',
       'unread',
@@ -282,7 +287,53 @@ describe('sessionMenuSections — T78 background Stop', () => {
     expect(child[0]?.id).toBe('stop');
     const cross = flat({ ...TOP_LEVEL, crossProject: true, running: true });
     expect(cross.map((item) => item.id).slice(0, 2)).toEqual(['stop', 'open']);
-    // The cross-project note now explains that Stop works directly.
-    expect(CROSS_PROJECT_MENU_NOTE).toContain('Stop turn works directly');
+    // The cross-project note explains that Stop and Move work directly.
+    expect(CROSS_PROJECT_MENU_NOTE).toContain('Stop turn and Move work directly');
+  });
+});
+
+describe('sessionMenuSections — T89 move to workspace/worktree', () => {
+  it('offers Move to workspace… for top-level rows, enabled when idle', () => {
+    const idle = flat();
+    const move = idle.find((item) => item.id === 'move');
+    expect(move).toMatchObject({
+      label: 'Move to workspace…',
+      description: 'Move this session to another project or worktree',
+    });
+    expect(move?.disabled).toBeUndefined();
+    expect(move?.hint).toBeUndefined();
+    // It sits in the manage group right after Fork, before the organize actions.
+    expect(idle.findIndex((item) => item.id === 'move')).toBe(
+      idle.findIndex((item) => item.id === 'fork') + 1,
+    );
+    expect(move?.danger).toBeUndefined();
+  });
+
+  it('disables Move with the Stop-the-turn hint while the row is running', () => {
+    const running = flat({ ...TOP_LEVEL, running: true });
+    const move = running.find((item) => item.id === 'move');
+    expect(move).toMatchObject({
+      label: 'Move to workspace…',
+      disabled: true,
+      hint: 'Stop the turn before moving',
+      description: 'Stop the turn before moving',
+    });
+    // A stopping row is still running: the item stays disabled with the hint.
+    const stopping = flat({ ...TOP_LEVEL, running: true, stopping: true }).find(
+      (item) => item.id === 'move',
+    );
+    expect(stopping?.disabled).toBe(true);
+    expect(stopping?.hint).toBe('Stop the turn before moving');
+  });
+
+  it('keeps Move for cross-project rows (the host handles any session id) but omits it for children', () => {
+    const cross = flat({ ...TOP_LEVEL, crossProject: true });
+    const move = cross.find((item) => item.id === 'move');
+    expect(move?.disabled).toBeUndefined();
+    expect(move?.description).toContain('another project or worktree');
+    const child = flat({ ...TOP_LEVEL, isChild: true });
+    expect(child.some((item) => item.id === 'move')).toBe(false);
+    const crossRunning = flat({ ...TOP_LEVEL, crossProject: true, running: true });
+    expect(crossRunning.find((item) => item.id === 'move')?.disabled).toBe(true);
   });
 });
