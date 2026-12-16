@@ -314,15 +314,47 @@ export function permissionRulesLabel(setting: Pick<PermissionSetting, 'rules'>):
 }
 
 /**
- * Friendly label for the configured title-generation model (`null` =
- * Automatic). The Models select renders `Automatic` plus catalog options in
- * provider groups; this is used for summaries/toasts.
+ * Friendly label for one configured model preference (`null` = Automatic).
+ * The Models selects render `Automatic` plus catalog options in provider
+ * groups; this is used for summaries/toasts.
  */
-export function titleModelLabel(models: readonly ModelDto[], modelId: string | null): string {
+function modelChoiceLabel(models: readonly ModelDto[], modelId: string | null): string {
   if (modelId === null) return 'Automatic';
   const model = models.find((entry) => entry.id === modelId);
   if (!model) return modelDisplayName(modelId);
   return `${providerLabel(model.provider)} / ${modelDisplayName(modelId)}`;
+}
+
+/** Friendly label for the configured title-generation model (`null` = Automatic). */
+export function titleModelLabel(models: readonly ModelDto[], modelId: string | null): string {
+  return modelChoiceLabel(models, modelId);
+}
+
+/** Friendly label for the configured subagent (Explore) model (`null` = Automatic). */
+export function subagentModelLabel(models: readonly ModelDto[], modelId: string | null): string {
+  return modelChoiceLabel(models, modelId);
+}
+
+/** Largest accepted subagent model id length; mirrors the Rust host. */
+export const SUBAGENT_MODEL_MAX_CHARS = 200;
+
+/**
+ * Client-side validation for a subagent model id: trimmed, non-empty, bounded
+ * and free of control characters. The host additionally resolves the id
+ * against the live catalog and surfaces its error inline.
+ */
+export function validateSubagentModel(raw: string): string | null {
+  const model = raw.trim();
+  if (model.length === 0) {
+    return 'Choose a subagent model, or Automatic to follow the chat model.';
+  }
+  if ([...model].length > SUBAGENT_MODEL_MAX_CHARS) {
+    return `Subagent model ids must be ${SUBAGENT_MODEL_MAX_CHARS} characters or fewer.`;
+  }
+  if (/[\u0000-\u001f\u007f]/.test(model)) {
+    return 'Subagent model ids cannot contain control characters or line breaks.';
+  }
+  return null;
 }
 
 /** Friendly transport label for the MCP list (`stdio` / `HTTP`). */

@@ -11,7 +11,7 @@
 //!   errors. No arbitrary path can reach the OS launcher.
 //! * **No shell, no arbitrary programs.** Every launch is an argv vector passed
 //!   straight to [`std::process::Command`] — never a shell string. Editor ids
-//!   come from the fixed [`EDITOR_SPECS`] allowlist; the frontend can never
+//!   come from the fixed `EDITOR_SPECS` allowlist; the frontend can never
 //!   name a program, flag or argument. The target is always an absolute path
 //!   (never option-like) and is passed as the final argv element.
 //! * **Bounded discovery.** Availability checks only inspect `PATH` entries and

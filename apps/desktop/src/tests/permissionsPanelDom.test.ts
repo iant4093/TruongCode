@@ -55,6 +55,7 @@ function overview(mcpRules: PermissionPatternRule[]): SettingsOverview {
   return {
     config_path: '/home/tester/.config/opencode-rs/config.toml',
     title_model: null,
+    subagent_model: null,
     permissions,
     mcp_servers: [],
   };

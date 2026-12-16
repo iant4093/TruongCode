@@ -1106,6 +1106,7 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
     SettingsOverview {
         config_path: config_path.display().to_string(),
         title_model: title_model_setting(table),
+        subagent_model: subagent_model_setting(table),
         permissions: permission_settings(table),
         mcp_servers: mcp_server_settings(table),
     }
@@ -1144,6 +1145,112 @@ pub fn apply_title_model(table: &mut toml::Table, model: Option<&str>) -> Result
                 "title_model".to_owned(),
                 toml::Value::String(model.to_owned()),
             );
+        }
+    }
+    Ok(())
+}
+
+/// Largest accepted subagent-model id length (characters); mirrors the frontend
+/// (`SUBAGENT_MODEL_MAX_CHARS` in `apps/desktop/src/lib/settings.ts`).
+pub const SUBAGENT_MODEL_MAX_CHARS: usize = 200;
+
+/// Global subagent (Explore) model setting: `[agents.explore] model`.
+///
+/// Returns the trimmed non-empty model id, or `None` for **Automatic**
+/// (missing, blank, non-string or malformed `[agents]` values fall back to
+/// Automatic). Other `[agents.*]` entries are ignored here; a project
+/// `opencode.toml` `[agents.explore] model` still takes precedence at runtime.
+pub fn subagent_model_setting(table: &toml::Table) -> Option<String> {
+    table
+        .get("agents")
+        .and_then(toml::Value::as_table)
+        .and_then(|agents| agents.get("explore"))
+        .and_then(toml::Value::as_table)
+        .and_then(|explore| explore.get("model"))
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned)
+}
+
+/// Validate a desired subagent model id: trimmed, non-empty, bounded and free
+/// of control characters. Returns the trimmed id; the host command additionally
+/// resolves it against the live catalog before anything is written.
+pub fn validate_subagent_model(raw: &str) -> Result<String, String> {
+    let model = raw.trim();
+    if model.is_empty() {
+        return Err("Choose a subagent model, or Automatic to follow the chat model.".to_owned());
+    }
+    if model.chars().count() > SUBAGENT_MODEL_MAX_CHARS {
+        return Err(format!(
+            "Subagent model ids must be {SUBAGENT_MODEL_MAX_CHARS} characters or fewer."
+        ));
+    }
+    if model.chars().any(char::is_control) {
+        return Err(
+            "Subagent model ids cannot contain control characters or line breaks.".to_owned(),
+        );
+    }
+    Ok(model.to_owned())
+}
+
+/// Persist the global `[agents.explore] model` preference (`None` = Automatic).
+///
+/// Only `agents.explore.model` is touched: `None` removes it (and prunes empty
+/// `[agents.explore]` / `[agents]` tables), `Some(id)` writes the trimmed id
+/// into the existing `[agents.explore]` table (creating it when absent). Every
+/// other key — other modes, other `[agents.explore]` keys and all unrelated
+/// keys/tables — is preserved, and project config is never touched.
+pub fn apply_subagent_model(table: &mut toml::Table, model: Option<&str>) -> Result<(), String> {
+    match model {
+        None => {
+            let mut remove_agents = false;
+            if let Some(agents_value) = table.get_mut("agents") {
+                let Some(agents) = agents_value.as_table_mut() else {
+                    return Err(
+                        "`[agents]` in the global config is not a table; fix it before changing the subagent model."
+                            .to_owned(),
+                    );
+                };
+                if let Some(explore_value) = agents.get_mut("explore") {
+                    let Some(explore) = explore_value.as_table_mut() else {
+                        return Err(
+                            "`[agents.explore]` in the global config is not a table; fix it before changing the subagent model."
+                                .to_owned(),
+                        );
+                    };
+                    explore.remove("model");
+                    if explore.is_empty() {
+                        agents.remove("explore");
+                    }
+                }
+                remove_agents = agents.is_empty();
+            }
+            if remove_agents {
+                table.remove("agents");
+            }
+        }
+        Some(raw) => {
+            let model = validate_subagent_model(raw)?;
+            let agents = table
+                .entry("agents".to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            let Some(agents_table) = agents.as_table_mut() else {
+                return Err(
+                    "`[agents]` in the global config is not a table; fix it before changing the subagent model."
+                        .to_owned(),
+                );
+            };
+            let explore = agents_table
+                .entry("explore".to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            let Some(explore_table) = explore.as_table_mut() else {
+                return Err(
+                    "`[agents.explore]` in the global config is not a table; fix it before changing the subagent model."
+                        .to_owned(),
+                );
+            };
+            explore_table.insert("model".to_owned(), toml::Value::String(model));
         }
     }
     Ok(())
@@ -2648,6 +2755,181 @@ command = "demo"
             .expect_err("blank model")
             .contains("Choose a title-generation model"));
         assert_eq!(parsed, before);
+    }
+
+    // --- T41: subagent (Explore) model ------------------------------------
+
+    #[test]
+    fn subagent_model_setting_and_apply_preserve_every_other_key() {
+        let mut parsed = table(
+            r#"
+reasoning_effort = "high"
+future_key = "keep-me"
+
+[agents.build]
+model = "gpt-4.1"
+
+[agents.plan]
+model = "claude-sonnet-4-5"
+
+[agents.custom]
+model = "muse-ember-1.1"
+
+[agents.explore]
+temperature = 0.2
+
+[permissions]
+edit = "ask"
+"#,
+        );
+        assert_eq!(subagent_model_setting(&parsed), None);
+        assert_eq!(
+            build_settings_overview(Path::new("/tmp/config.toml"), &parsed).subagent_model,
+            None
+        );
+
+        apply_subagent_model(&mut parsed, Some("  claude-haiku-4-5  "))
+            .expect("set subagent model");
+        assert_eq!(
+            subagent_model_setting(&parsed).as_deref(),
+            Some("claude-haiku-4-5")
+        );
+        let overview = build_settings_overview(Path::new("/tmp/config.toml"), &parsed);
+        assert_eq!(overview.subagent_model.as_deref(), Some("claude-haiku-4-5"));
+        assert_eq!(overview.title_model, None, "title model stays Automatic");
+
+        // Other agent entries, other explore keys and unrelated keys survive.
+        let agents = parsed
+            .get("agents")
+            .and_then(toml::Value::as_table)
+            .expect("agents table");
+        assert_eq!(
+            agents
+                .get("build")
+                .and_then(toml::Value::as_table)
+                .and_then(|agent| agent.get("model"))
+                .and_then(toml::Value::as_str),
+            Some("gpt-4.1")
+        );
+        assert_eq!(
+            agents
+                .get("plan")
+                .and_then(toml::Value::as_table)
+                .and_then(|agent| agent.get("model"))
+                .and_then(toml::Value::as_str),
+            Some("claude-sonnet-4-5")
+        );
+        assert_eq!(
+            agents
+                .get("custom")
+                .and_then(toml::Value::as_table)
+                .and_then(|agent| agent.get("model"))
+                .and_then(toml::Value::as_str),
+            Some("muse-ember-1.1")
+        );
+        assert_eq!(
+            agents
+                .get("explore")
+                .and_then(toml::Value::as_table)
+                .and_then(|agent| agent.get("temperature"))
+                .and_then(toml::Value::as_float),
+            Some(0.2)
+        );
+        assert_eq!(
+            parsed.get("reasoning_effort").and_then(toml::Value::as_str),
+            Some("high")
+        );
+        assert_eq!(
+            parsed.get("future_key").and_then(toml::Value::as_str),
+            Some("keep-me")
+        );
+        assert!(parsed.get("permissions").is_some());
+
+        // Automatic removes only `agents.explore.model`; other explore keys stay.
+        let mut expected = parsed.clone();
+        expected
+            .get_mut("agents")
+            .and_then(toml::Value::as_table_mut)
+            .and_then(|agents| agents.get_mut("explore"))
+            .and_then(toml::Value::as_table_mut)
+            .expect("explore table")
+            .remove("model");
+        apply_subagent_model(&mut parsed, None).expect("automatic");
+        assert_eq!(parsed, expected);
+        assert_eq!(subagent_model_setting(&parsed), None);
+        assert!(parsed
+            .get("agents")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|agents| agents.contains_key("explore")));
+
+        // Clearing the last explore key prunes the empty `[agents.explore]`
+        // table, while other agents keep `[agents]` alive.
+        let mut pruned = table(
+            r#"
+[agents.explore]
+model = "claude-haiku-4-5"
+
+[agents.build]
+model = "gpt-4.1"
+"#,
+        );
+        apply_subagent_model(&mut pruned, None).expect("automatic explore only");
+        let agents = pruned
+            .get("agents")
+            .and_then(toml::Value::as_table)
+            .expect("agents table kept for build");
+        assert!(
+            !agents.contains_key("explore"),
+            "empty explore table pruned"
+        );
+        assert!(agents.contains_key("build"));
+
+        // Clearing the only agent prunes the empty `[agents]` table too.
+        let mut only_explore = table(
+            r#"
+future_key = "keep-me"
+
+[agents.explore]
+model = "claude-haiku-4-5"
+"#,
+        );
+        apply_subagent_model(&mut only_explore, None).expect("automatic only agent");
+        assert!(only_explore.get("agents").is_none(), "empty agents pruned");
+        assert_eq!(
+            only_explore.get("future_key").and_then(toml::Value::as_str),
+            Some("keep-me")
+        );
+
+        // A blank id is rejected without mutating the table.
+        let before = parsed.clone();
+        let blank = apply_subagent_model(&mut parsed, Some("   ")).expect_err("blank subagent");
+        assert!(blank.contains("Choose a subagent model"), "{blank}");
+        assert_eq!(parsed, before);
+
+        // Length and control-character validation mirror the frontend.
+        let long = "a".repeat(SUBAGENT_MODEL_MAX_CHARS + 1);
+        let too_long = apply_subagent_model(&mut parsed, Some(&long)).expect_err("too long");
+        assert!(too_long.contains("characters or fewer"), "{too_long}");
+        assert_eq!(parsed, before);
+        let control =
+            apply_subagent_model(&mut parsed, Some("bad\nmodel")).expect_err("control chars");
+        assert!(control.contains("control characters"), "{control}");
+        assert_eq!(parsed, before);
+        assert_eq!(
+            validate_subagent_model("  ok-model  ").as_deref(),
+            Ok("ok-model"),
+            "the shared validator trims"
+        );
+
+        // Malformed `[agents]` types are clean errors, never overwritten.
+        let mut malformed = table("agents = \"not-a-table\"\n");
+        assert!(apply_subagent_model(&mut malformed, Some("gpt-4.1"))
+            .expect_err("malformed agents")
+            .contains("[agents]"));
+        assert_eq!(
+            malformed.get("agents").and_then(toml::Value::as_str),
+            Some("not-a-table")
+        );
     }
 
     #[test]

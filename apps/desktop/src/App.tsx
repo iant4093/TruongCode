@@ -74,6 +74,7 @@ import {
   setMcpServerEnabled,
   setPermission,
   setReasoningEffort,
+  setSubagentModel,
   setTitleModel,
   switchMode,
   undoSnapshot,
@@ -197,7 +198,14 @@ import {
   type OpenTab,
   type TabView,
 } from './lib/tabs';
-import { permissionEffectLabel, permissionLabel, titleModelLabel, type SettingsTabId } from './lib/settings';
+import {
+  permissionEffectLabel,
+  permissionLabel,
+  subagentModelLabel,
+  titleModelLabel,
+  validateSubagentModel,
+  type SettingsTabId,
+} from './lib/settings';
 import { permissionActionLabel } from './lib/permission';
 import {
   ensureNotificationPermission,
@@ -409,6 +417,9 @@ interface AppState {
   /** Title-generation model change in flight + inline error (T19). */
   titleModelPending: boolean;
   titleModelError: string | null;
+  /** Subagent (Explore) model change in flight + inline error (T41). */
+  subagentModelPending: boolean;
+  subagentModelError: string | null;
   /** Persisted UI preferences (T9): Show agent, spellcheck, auto-accept, appearance, hidden models. */
   preferences: UiPreferences;
   /** Local session UI overlay (T20): pinned + archived ids, persisted in localStorage. */
@@ -620,6 +631,8 @@ function initialAppState(): AppState {
     permissionError: null,
     titleModelPending: false,
     titleModelError: null,
+    subagentModelPending: false,
+    subagentModelError: null,
     preferences,
     sessionUi,
     settingsSetup: null,
@@ -1851,6 +1864,7 @@ export function App() {
     if (
       cur.phase !== 'ready' ||
       cur.titleModelPending ||
+      cur.subagentModelPending ||
       cur.resyncing ||
       isUpdateInFlight(cur.update.phase)
     ) {
@@ -1886,6 +1900,64 @@ export function App() {
       const message = describeError(reason);
       update((s) => ({ ...s, titleModelPending: false, titleModelError: message }));
       pushToast('error', `Could not update the title-generation model: ${message}`);
+    }
+  }
+
+  // Settings → Models: subagent (Explore) model (T41). The host writes the
+  // global `[agents.explore] model` and rebuilds/adopts the runtime so Explore
+  // subagents (plus compaction and Automatic titling) use the chosen
+  // provider/model; the main chat model, mode, transcript and an explicit
+  // title-generation override are untouched (a running turn refuses the
+  // change). `null` = Automatic (the chat model).
+  async function handleSetSubagentModel(model: string | null) {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.titleModelPending ||
+      cur.subagentModelPending ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    if (cur.board.busy) {
+      update((s) => ({
+        ...s,
+        subagentModelError:
+          'A turn is running — stop it or wait for it to finish before changing the subagent model.',
+      }));
+      return;
+    }
+    const trimmed = model !== null ? model.trim() : '';
+    if (trimmed.length > 0) {
+      const invalid = validateSubagentModel(trimmed);
+      if (invalid !== null) {
+        update((s) => ({ ...s, subagentModelError: invalid }));
+        return;
+      }
+    }
+    const normalized = trimmed.length > 0 ? trimmed : null;
+    if (normalized === (cur.settingsOverview?.subagent_model ?? null)) return;
+    settingsSeqRef.current += 1; // invalidate any in-flight refresh
+    update((s) => ({ ...s, subagentModelPending: true, subagentModelError: null }));
+    try {
+      const overview = await setSubagentModel(normalized);
+      update((s) => ({
+        ...s,
+        settingsOverview: overview,
+        subagentModelPending: false,
+        subagentModelError: null,
+      }));
+      pushToast(
+        'success',
+        normalized === null
+          ? 'Subagent model set to Automatic.'
+          : `Subagent model set to ${subagentModelLabel(cur.board.models, normalized)}.`,
+      );
+    } catch (reason) {
+      const message = describeError(reason);
+      update((s) => ({ ...s, subagentModelPending: false, subagentModelError: message }));
+      pushToast('error', `Could not update the subagent model: ${message}`);
     }
   }
 
@@ -7186,6 +7258,8 @@ export function App() {
         permissionError={state.permissionError}
         titleModelPending={state.titleModelPending}
         titleModelError={state.titleModelError}
+        subagentModelPending={state.subagentModelPending}
+        subagentModelError={state.subagentModelError}
         preferences={state.preferences}
         onChangePreferences={updatePreferences}
         notificationsPermission={state.notificationsPermission}
@@ -7194,6 +7268,7 @@ export function App() {
         onShowAllModels={handleShowAllModels}
         onSetProviderVisibility={handleSetProviderVisibility}
         onSetTitleModel={(model) => void handleSetTitleModel(model)}
+        onSetSubagentModel={(model) => void handleSetSubagentModel(model)}
         setupInfo={state.settingsSetup}
         setupLoading={state.settingsSetupLoading}
         setupError={state.settingsSetupError}

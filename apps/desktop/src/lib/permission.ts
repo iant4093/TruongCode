@@ -95,6 +95,8 @@ export function permissionActionLabel(action: PermissionAction): string {
       return 'Subagent';
     case 'mcp':
       return 'MCP';
+    case 'browser':
+      return 'Browser';
   }
 }
 

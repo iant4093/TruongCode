@@ -330,8 +330,14 @@ pub struct Runtime {
     /// default variant (no explicit effort sent to the provider).
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Provider for the cheap explore/subagent/compaction/titling model.
+    ///
+    /// Comes from the merged `[agents.explore] model` (global setting
+    /// `[agents.explore] model`, which a project can override) using that
+    /// provider's own auth; when the key is omitted or the configured model is
+    /// unavailable at startup, this is the selected chat provider.
     pub explore_provider: Arc<dyn Provider>,
-    /// Cheap explore model catalog entry.
+    /// Cheap explore model catalog entry (T41). When no `[agents.explore]`
+    /// model resolves, this is the selected chat model.
     pub explore_model: ModelSpec,
     /// Optional dedicated title-generation provider/model override resolved
     /// from the `title_model` config key (T19).
@@ -420,21 +426,27 @@ impl Runtime {
         let api_key = loaded.resolve_api_key_for_provider(&provider_spec.id)?;
         let provider = build_provider(&provider_spec, &api_key);
 
-        // --- cheap explore model/provider -------------------------------------
-        // A separate `[agents.explore] model` is resolved through
-        // `resolve_mode_model`; when none is configured the selected model is
-        // the explore fallback.
-        let (explore_provider_spec, explore_model) = if loaded.config.agents.explore.is_some() {
-            let resolved = loaded.resolve_mode_model(AgentMode::Explore)?;
-            (resolved.provider.clone(), resolved.model.clone())
-        } else {
-            (provider_spec.clone(), model.clone())
-        };
-        let explore_provider = if explore_provider_spec.id == provider_spec.id {
-            Arc::clone(&provider)
-        } else {
-            let key = loaded.resolve_api_key_for_provider(&explore_provider_spec.id)?;
-            build_provider(&explore_provider_spec, &key)
+        // --- cheap explore model/provider (T41) ------------------------------
+        // `[agents.explore] model` is the Explore subagent / compaction /
+        // Automatic-title model. Missing = Automatic (the selected chat model).
+        // A stale preference (unknown model/provider or a provider key that is
+        // unavailable) must never block startup: log a warning and fall back to
+        // the selected chat model, exactly like an unavailable `title_model`.
+        let (explore_provider_spec, explore_provider, explore_model) = match resolve_explore_model(
+            &loaded,
+            &provider_spec,
+            &provider,
+        ) {
+            Ok(Some(wiring)) => (wiring.provider_spec, wiring.provider, wiring.model),
+            Ok(None) => (provider_spec.clone(), Arc::clone(&provider), model.clone()),
+            Err(reason) => {
+                tracing::warn!(
+                    model = loaded.config.agents.explore.as_deref().unwrap_or_default(),
+                    %reason,
+                    "configured subagent model is unavailable; falling back to Automatic (the chat model)"
+                );
+                (provider_spec.clone(), Arc::clone(&provider), model.clone())
+            }
         };
 
         // --- optional dedicated title-generation model (T19) -------------------
@@ -859,6 +871,51 @@ pub async fn undo(
         snapshot,
         restored_files,
     })
+}
+
+/// Resolved Explore subagent model wiring (T41): the catalog provider spec, the
+/// provider adapter (the main provider reused when the provider id matches, or
+/// a dedicated adapter with that provider's own auth) and the model entry.
+struct ExploreModelWiring {
+    provider_spec: ProviderSpec,
+    provider: Arc<dyn Provider>,
+    model: ModelSpec,
+}
+
+/// Resolve the optional `[agents.explore] model` override (T41).
+///
+/// `Ok(None)` means **Automatic** (no explore override is configured, so the
+/// selected chat model is used for Explore subagents, compaction and Automatic
+/// titling). When the override is set it must resolve in the catalog; the
+/// provider is reused when it is the main provider, otherwise that provider's
+/// own API key is resolved and a dedicated adapter is built. Any failure
+/// (unknown model, unknown provider, missing key) is a clean error so the caller
+/// can log a warning and fall back to the selected chat model instead of
+/// failing startup.
+fn resolve_explore_model(
+    loaded: &LoadedConfig,
+    main_provider_spec: &ProviderSpec,
+    main_provider: &Arc<dyn Provider>,
+) -> Result<Option<ExploreModelWiring>, String> {
+    if loaded.config.agents.explore.is_none() {
+        return Ok(None);
+    }
+    let resolved = loaded
+        .resolve_mode_model(AgentMode::Explore)
+        .map_err(|error| error.to_string())?;
+    let provider = if resolved.provider.id == main_provider_spec.id {
+        Arc::clone(main_provider)
+    } else {
+        let key = loaded
+            .resolve_api_key_for_provider(&resolved.provider.id)
+            .map_err(|error| error.to_string())?;
+        build_provider(resolved.provider, &key)
+    };
+    Ok(Some(ExploreModelWiring {
+        provider_spec: resolved.provider.clone(),
+        provider,
+        model: resolved.model.clone(),
+    }))
 }
 
 /// Resolve the optional `title_model` override to its provider instance and
