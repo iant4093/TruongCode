@@ -328,11 +328,11 @@ export function SearchView({
             >
               <X size={14} aria-hidden="true" />
             </button>
-          ) : (
+          ) : searchShortcut.length > 0 ? (
             <kbd className="search-field-kbd" aria-hidden="true">
               {searchShortcut}
             </kbd>
-          )}
+          ) : null}
         </div>
 
         {error !== null && queryState !== 'ready' && (

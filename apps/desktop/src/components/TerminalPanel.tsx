@@ -57,6 +57,7 @@ import {
   type TerminalOutputEvent,
 } from '../contract';
 import { copyToClipboard, readClipboardText } from '../lib/clipboard';
+import { eventMatchesChords } from '../lib/keymap';
 import { openExternalUrl } from '../lib/tauri';
 import { currentResolvedScheme, currentThemePreset, terminalThemeFor } from '../lib/themes';
 import {
@@ -72,7 +73,6 @@ import {
   decodeTerminalBase64,
   isTerminalCopyShortcut,
   isTerminalPasteShortcut,
-  isTerminalToggleShortcut,
   loadTerminalHeight,
   nextActiveKeyAfterClose,
   nextTerminalTabKey,
@@ -91,8 +91,14 @@ export interface TerminalPanelProps {
   visible: boolean;
   /** Active workspace root; changing it closes all terminals (no wrong cwd). */
   workspacePath: string;
-  /** Platform shortcut hint for tooltips (`⌘J` / `Ctrl+J`). */
+  /** Platform shortcut hint for tooltips (`⌘J` / `Ctrl+J`), '' when unbound. */
   shortcut: string;
+  /**
+   * T39 effective canonical chords for the editable terminal-toggle action.
+   * xterm must let these reach App's global keydown handler instead of typing
+   * them into the shell; defaults to the historical Mod+J when omitted.
+   */
+  toggleChords?: readonly string[];
   /** Hide the panel without closing its shells (X / Hide button). */
   onClosePanel: () => void;
 }
@@ -156,11 +162,14 @@ function terminalOptions() {
   };
 }
 
+const DEFAULT_TOGGLE_CHORDS: readonly string[] = ['Mod+J'];
+
 function TerminalPanelImpl({
   open,
   visible,
   workspacePath,
   shortcut,
+  toggleChords = DEFAULT_TOGGLE_CHORDS,
   onClosePanel,
 }: TerminalPanelProps) {
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
@@ -180,6 +189,8 @@ function TerminalPanelImpl({
   const openRef = useRef(open);
   const visibleRef = useRef(visible);
   const workspaceRef = useRef(workspacePath);
+  const toggleChordsRef = useRef<readonly string[]>(toggleChords);
+  toggleChordsRef.current = toggleChords;
   const mountedRef = useRef(true);
   const startingRef = useRef<Set<number>>(new Set());
   const suppressCreateRef = useRef(false);
@@ -320,10 +331,10 @@ function TerminalPanelImpl({
       });
       term.attachCustomKeyEventHandler((event) => {
         if (event.type !== 'keydown') return true;
-        // The panel toggle must reach the app-level keydown handler (and must
-        // not be typed into the shell, e.g. Ctrl+J on Linux/Windows).
-        if (isTerminalToggleShortcut(event)) return false;
+        // The effective panel toggle (T39 editable; default Mod+J) must reach
+        // the app-level keydown handler and must not be typed into the shell.
         const mac = isMacPlatform();
+        if (eventMatchesChords(event, toggleChordsRef.current, mac)) return false;
         if (isTerminalCopyShortcut(event, mac)) {
           const selection = term.getSelection();
           if (selection.length > 0) {
@@ -995,7 +1006,7 @@ function TerminalPanelImpl({
             type="button"
             className="terminal-panel-action"
             aria-label="Hide terminal"
-            title={`Hide terminal · ${shortcut}`}
+            title={shortcut.length > 0 ? `Hide terminal · ${shortcut}` : 'Hide terminal'}
             data-testid="terminal-hide-button"
             onClick={onClosePanel}
           >

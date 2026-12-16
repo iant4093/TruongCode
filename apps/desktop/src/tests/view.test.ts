@@ -12,6 +12,7 @@ import {
   toolStatusLabel,
   toolStatusTone,
   shortcutHints,
+  shortcutTitle,
   viewTitle,
   workspaceBasename,
 } from '../lib/view';
@@ -194,6 +195,7 @@ describe('shortcutHints', () => {
       home: '⌘B',
       search: '⇧⌘F',
       newSession: '⌘T',
+      newSessionAlt: '⌘N',
       settings: '⌘,',
       projectSwitch: '⇧⌘O',
       openProject: '⌘O',
@@ -216,6 +218,7 @@ describe('shortcutHints', () => {
       home: 'Ctrl+B',
       search: 'Ctrl+Shift+F',
       newSession: 'Ctrl+T',
+      newSessionAlt: 'Ctrl+N',
       settings: 'Ctrl+,',
       projectSwitch: 'Ctrl+Shift+O',
       openProject: 'Ctrl+O',
@@ -234,6 +237,43 @@ describe('shortcutHints', () => {
       files: 'Ctrl+\\',
       review: 'Ctrl+Shift+R',
     });
+  });
+});
+
+describe('shortcutHints with edits (T39)', () => {
+  it('follows effective overrides and reports unbound actions as empty hints', () => {
+    const custom = shortcutHints(true, {
+      commandPalette: ['Mod+Alt+P'],
+      toggleHome: [],
+      toggleReview: ['Mod+Shift+R'],
+      openProject: ['Mod+O'],
+    });
+    expect(custom.palette).toBe('⌥⌘P');
+    expect(custom.home).toBe('');
+    // Review override keeps only the ⇧⌘R chord from the macOS default pair.
+    expect(custom.review).toBe('⇧⌘R');
+    // projectSwitch falls back to the single remaining open-project chord.
+    expect(custom.openProject).toBe('⌘O');
+    expect(custom.projectSwitch).toBe('⌘O');
+    // Untouched actions keep their platform defaults.
+    expect(custom.quickOpen).toBe('⌘P');
+    expect(custom.newSession).toBe('⌘T');
+    expect(custom.newSessionAlt).toBe('⌘N');
+    // Fixed find-bar hints never follow the editable keymap.
+    expect(custom.findNext).toBe('⌘G');
+    expect(custom.findPrevious).toBe('⇧⌘G');
+
+    const win = shortcutHints(false, { commandPalette: ['Mod+Alt+P'], newSession: ['Mod+Shift+N'] });
+    expect(win.palette).toBe('Ctrl+Alt+P');
+    expect(win.newSession).toBe('Ctrl+Shift+N');
+    expect(win.newSessionAlt).toBe('');
+    expect(win.review).toBe('Ctrl+Shift+R');
+  });
+
+  it('formats tooltip titles without dangling parentheses for unbound actions', () => {
+    expect(shortcutTitle('Home', '⌘B')).toBe('Home (⌘B)');
+    expect(shortcutTitle('Home', '')).toBe('Home');
+    expect(shortcutTitle('Show files', '  ')).toBe('Show files');
   });
 });
 

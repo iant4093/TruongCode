@@ -32,8 +32,10 @@ import { layoutSessions, sessionTitle } from '../lib/sessions';
 import {
   sessionMeta,
   shortcutHints,
+  shortcutTitle,
   workspaceBasename,
   type AppView,
+  type ShortcutHints,
 } from '../lib/view';
 import { isTauri } from '../lib/tauri';
 import type { ContextMenuPoint } from '../lib/contextMenu';
@@ -44,11 +46,12 @@ import { SESSION_MENU_ID } from './SessionMenu';
 export type ShellPhase = 'loading' | 'setup' | 'ready';
 
 const nativeMacTitlebar = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
-const hints = shortcutHints(
-  typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent),
-);
+const isMacPlatform = typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent);
+/** Default hints; App passes the effective (rebound) hints as a prop. */
+const DEFAULT_HINTS = shortcutHints(isMacPlatform);
 
 function SidebarImpl({
+  hints = DEFAULT_HINTS,
   view,
   phase,
   sessions,
@@ -78,6 +81,8 @@ function SidebarImpl({
   onOpenTabMenu,
   onProjectContextMenu,
 }: {
+  /** Effective shortcut hints (follows user rebinds); defaults when omitted. */
+  hints?: ShortcutHints;
   view: AppView;
   phase: ShellPhase;
   sessions: readonly SessionDto[];
@@ -165,12 +170,12 @@ function SidebarImpl({
             aria-current={view === 'home' ? 'page' : undefined}
             aria-keyshortcuts="Meta+B Control+B"
             disabled={!ready || locked}
-            title={`Home (${hints.home})`}
+            title={shortcutTitle('Home', hints.home)}
             onClick={onOpenHome}
           >
             <Home size={16} strokeWidth={1.7} aria-hidden="true" />
             <span>Home</span>
-            <span className="nav-item-aside">{hints.home}</span>
+            {hints.home.length > 0 && <span className="nav-item-aside">{hints.home}</span>}
           </button>
           <button
             type="button"
@@ -190,11 +195,18 @@ function SidebarImpl({
             aria-keyshortcuts="Meta+T Meta+N Control+T Control+N"
             onClick={onNewSession}
             disabled={!ready || pending || locked}
-            title={`New session (${hints.newSession} or ${hints.newSession.replace('T', 'N')})`}
+            title={shortcutTitle(
+              'New session',
+              [hints.newSession, hints.newSessionAlt]
+                .filter((hint) => hint.length > 0)
+                .join(' or '),
+            )}
           >
             <Plus size={16} strokeWidth={1.8} aria-hidden="true" />
             <span>New session</span>
-            <span className="nav-item-aside">{hints.newSession}</span>
+            {hints.newSession.length > 0 && (
+              <span className="nav-item-aside">{hints.newSession}</span>
+            )}
           </button>
         </div>
 
@@ -296,7 +308,11 @@ function SidebarImpl({
             aria-expanded={projectMenuOpen}
             aria-controls={projectMenuOpen ? PROJECT_MENU_ID : undefined}
             aria-label={`Switch project. Current project: ${projectName}`}
-            title={workspacePath ? `${workspacePath} — switch project (${hints.projectSwitch})` : 'No workspace'}
+            title={
+              workspacePath
+                ? `${workspacePath} — ${shortcutTitle('switch project', hints.projectSwitch)}`
+                : 'No workspace'
+            }
             disabled={!canSwitchProject}
             onClick={(event) => onOpenProjectMenu(event.currentTarget)}
             onContextMenu={(event) => {

@@ -366,7 +366,12 @@ export function SettingsView({
             />
           )}
 
-          {activeTab === 'shortcuts' && <ShortcutsPanel />}
+          {activeTab === 'shortcuts' && (
+            <ShortcutsPanel
+              preferences={preferences}
+              onChangePreferences={onChangePreferences}
+            />
+          )}
 
           {activeTab === 'providers' && (
             <ProvidersPanel

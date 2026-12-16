@@ -36,7 +36,6 @@ import {
   permissionRulesLabel,
   providerKeySourceLabel,
   providerModelCount,
-  shortcutGroups,
   splitMcpArgs,
   splitProvidersByConnection,
   subagentModelLabel,
@@ -678,78 +677,6 @@ describe('OpenCode MCP import helpers (T29)', () => {
     expect(mcpImportReplacementCount(['docs'], preview)).toBe(1);
     expect(mcpImportReplacementCount(['Bad Name', 'ghost'], preview)).toBe(0);
     expect(mcpImportReplacementCount([], preview)).toBe(0);
-  });
-});
-
-describe('keyboard shortcuts reference', () => {
-  it('groups real shortcuts into General, Tabs, Sessions, Composer, Models and Terminal', () => {
-    const groups = shortcutGroups(true);
-    expect(groups.map((group) => group.title)).toEqual([
-      'General',
-      'Tabs',
-      'Sessions',
-      'Composer',
-      'Models',
-      'Terminal',
-    ]);
-    const all = groups.flatMap((group) => group.rows);
-    const keys = all.flatMap((row) => row.keys);
-    for (const expected of ['⇧⌘P', '⌘K', '⇧⌘D', '⌘.', '⇧⌘.', '⇧⌘A', '⌘=', '⌘-', '⌘0', 'Ctrl+G', '⇧⌘F', '⌘B', '⌘,', '⌘T', '⌘N', '⌥↑', '⌥↓', '⌃R', 'Enter', '⌘Enter', '/model', '⌘F', '⌘G', '⇧⌘G', '⌘P', '⌘\\', '⌥⌘B', '⌘W', '⇧⌘T', '⌘1…⌘9', 'Ctrl+Tab', 'Ctrl+Shift+Tab', '⇧⌘B', '⌘J', '⌘C', '⌘V']) {
-      expect(keys, expected).toContain(expected);
-    }
-    // Real command-palette and project-switcher chords.
-    expect(keys).toContain('⇧⌘P');
-    expect(keys).toContain('⌘O');
-    expect(keys).toContain('⇧⌘O');
-    // T28: the terminal group documents the real chords, and nothing is
-    // fabricated (no archive/attach shortcuts).
-    expect(keys.some((key) => /⌘U|⌘`/.test(key))).toBe(false);
-    expect(keys).toContain('⌘J');
-    const terminalGroup = groups.find((group) => group.id === 'terminal');
-    expect(terminalGroup?.title).toBe('Terminal');
-    expect(terminalGroup?.rows.find((row) => /Show or hide the integrated terminal/i.test(row.description))?.keys).toEqual(['⌘J']);
-    expect(terminalGroup?.rows.find((row) => /Copy selected terminal text/i.test(row.description))?.keys).toEqual(['⌘C']);
-    expect(terminalGroup?.rows.find((row) => /Paste into the terminal/i.test(row.description))?.keys).toEqual(['⌘V']);
-    expect(terminalGroup?.note).toMatch(/terminal has focus it owns the keyboard/i);
-    expect(all.some((row) => /archive/i.test(row.description))).toBe(false);
-    for (const row of all) {
-      expect(row.description.trim().length).toBeGreaterThan(0);
-      expect(row.keys.length).toBeGreaterThan(0);
-    }
-    // Model picker and command palette are distinct shortcuts now.
-    const palette = all.find((row) => row.description === 'Open the command palette');
-    expect(palette?.keys).toEqual(['⇧⌘P']);
-    const picker = all.find((row) => row.description === 'Open the composer model picker from any view');
-    expect(picker?.keys).toEqual(['⌘K']);
-    expect(groups.find((group) => group.id === 'models')?.note).toContain('non-reasoning models expose only Default');
-    expect(all.find((row) => /auto-accept permissions/i.test(row.description))?.keys).toEqual(['⇧⌘A']);
-    expect(all.find((row) => /stops? a running turn/i.test(row.description))?.keys).toEqual(['Esc', 'Ctrl+G']);
-    expect(all.find((row) => /Find in the current session transcript/i.test(row.description))?.keys).toEqual(['⌘F']);
-    expect(all.find((row) => /Find next \/ previous match/i.test(row.description))?.keys).toEqual(['⌘G', '⇧⌘G']);
-    expect(all.find((row) => /Quick Open a workspace file/i.test(row.description))?.keys).toEqual(['⌘P']);
-    // T32: the Files tree toggle is a real, documented chord.
-    expect(all.find((row) => /Toggle the workspace Files tree/i.test(row.description))?.keys).toEqual(['⌘\\']);
-    expect(all.find((row) => /closes find, Quick Open, the file viewer, the Files tree/i.test(row.description))).toBeTruthy();
-    expect(all.find((row) => /Review changes in the current session/i.test(row.description))?.keys).toEqual(['⌥⌘B']);
-    // T22 Tabs group: real tab chords, sidebar toggle in Side tabs.
-    const tabsGroup = groups.find((group) => group.id === 'tabs');
-    expect(tabsGroup?.title).toBe('Tabs');
-    expect(tabsGroup?.rows.find((row) => row.description === 'New tab / session')?.keys).toEqual(['⌘T', '⌘N']);
-    expect(tabsGroup?.rows.find((row) => row.description === 'Close active tab')?.keys).toEqual(['⌘W']);
-    expect(tabsGroup?.rows.find((row) => row.description === 'Reopen closed tab')?.keys).toEqual(['⇧⌘T']);
-    expect(tabsGroup?.rows.find((row) => row.description === 'Switch to tab 1–9')?.keys).toEqual(['⌘1…⌘9']);
-    expect(tabsGroup?.rows.find((row) => row.description === 'Next / previous tab')?.keys).toEqual(['Ctrl+Tab', 'Ctrl+Shift+Tab']);
-    expect(tabsGroup?.rows.find((row) => row.description === 'Toggle sidebar (Side tabs)')?.keys).toEqual(['⇧⌘B']);
-  });
-
-  it('uses Ctrl/Alt chords and Windows-style labels when not on macOS', () => {
-    const groups = shortcutGroups(false);
-    const keys = groups.flatMap((group) => group.rows).flatMap((row) => row.keys);
-    for (const expected of ['Ctrl+K', 'Ctrl+Shift+P', 'Ctrl+Shift+D', 'Ctrl+.', 'Ctrl+Shift+.', 'Ctrl+Shift+A', 'Ctrl+=', 'Ctrl+-', 'Ctrl+0', 'Ctrl+G', 'Ctrl+Shift+F', 'Ctrl+B', 'Ctrl+,', 'Ctrl+T', 'Ctrl+N', 'Alt+↑', 'Alt+↓', 'Ctrl+R', 'Ctrl+Enter', 'Ctrl+F', 'Ctrl+Shift+G', 'Ctrl+P', 'Ctrl+\\', 'Ctrl+Shift+R', 'Ctrl+W', 'Ctrl+Shift+T', 'Ctrl+1…9', 'Ctrl+Shift+B', 'Ctrl+J', 'Ctrl+Shift+C', 'Ctrl+Shift+V']) {
-      expect(keys, expected).toContain(expected);
-    }
-    expect(keys.some((key) => /[⌘⇧⌥⌃]/.test(key))).toBe(false);
-    expect(groups.find((group) => group.id === 'composer')?.rows.some((row) => row.keys.includes('Shift+Enter'))).toBe(true);
   });
 });
 

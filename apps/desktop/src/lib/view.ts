@@ -6,6 +6,13 @@
 
 import type { ModelDto, SessionDto } from '../contract';
 import { formatRelativeTime, modeLabel, modelDisplayName } from './format';
+import {
+  effectiveKeymap,
+  fixedShortcutLabel,
+  formatChord,
+  type KeymapActionId,
+  type KeymapOverrides,
+} from './keymap';
 import type { ToolStatus } from './ledger';
 
 /** Top-level shell views reachable from the sidebar. */
@@ -27,6 +34,8 @@ export interface ShortcutHints {
   search: string;
   /** mod+t (and mod+n) — new session. */
   newSession: string;
+  /** The second default new-session chord (mod+n), or '' when only one binding exists. */
+  newSessionAlt: string;
   /** mod+, — Settings. */
   settings: string;
   /** mod+shift+o — recent-project switcher. */
@@ -63,57 +72,50 @@ export interface ShortcutHints {
 }
 
 /**
- * Render the keyboard shortcuts in the platform's convention: compact glyphs
- * on macOS (`⌘B`, `⇧⌘F`, `⌘T`) and `Ctrl+…` chords elsewhere. Pure so the
- * sidebar, Home/Search views and tooltips share one source of truth.
+ * Render the effective keyboard shortcuts in the platform's convention:
+ * compact glyphs on macOS (`⌘B`, `⇧⌘F`, `⌘T`) and `Ctrl+…` chords elsewhere.
+ * Reads the same effective keymap as App's global keydown handler and the
+ * Settings → Shortcuts editor (`overrides` = persisted `keymapOverrides`), so
+ * hints/tooltips follow user rebinds; an unbound action yields `''`.
  */
-export function shortcutHints(isMac: boolean): ShortcutHints {
-  if (isMac) {
-    return {
-      home: '⌘B',
-      search: '⇧⌘F',
-      newSession: '⌘T',
-      settings: '⌘,',
-      projectSwitch: '⇧⌘O',
-      openProject: '⌘O',
-      palette: '⇧⌘P',
-      modelPicker: '⌘K',
-      cycleVariant: '⇧⌘D',
-      cycleMode: '⌘.',
-      previousSession: '⌥↑',
-      nextSession: '⌥↓',
-      rename: '⌃R',
-      find: '⌘F',
-      findNext: '⌘G',
-      findPrevious: '⇧⌘G',
-      quickOpen: '⌘P',
-      terminal: '⌘J',
-      files: '⌘\\',
-      review: '⌥⌘B',
-    };
-  }
-  return {
-    home: 'Ctrl+B',
-    search: 'Ctrl+Shift+F',
-    newSession: 'Ctrl+T',
-    settings: 'Ctrl+,',
-    projectSwitch: 'Ctrl+Shift+O',
-    openProject: 'Ctrl+O',
-    palette: 'Ctrl+Shift+P',
-    modelPicker: 'Ctrl+K',
-    cycleVariant: 'Ctrl+Shift+D',
-    cycleMode: 'Ctrl+.',
-    previousSession: 'Alt+↑',
-    nextSession: 'Alt+↓',
-    rename: 'Ctrl+R',
-    find: 'Ctrl+F',
-    findNext: 'Ctrl+G',
-    findPrevious: 'Ctrl+Shift+G',
-    quickOpen: 'Ctrl+P',
-    terminal: 'Ctrl+J',
-    files: 'Ctrl+\\',
-    review: 'Ctrl+Shift+R',
+export function shortcutHints(isMac: boolean, overrides: KeymapOverrides = {}): ShortcutHints {
+  const { bindings } = effectiveKeymap(overrides, isMac);
+  const label = (id: KeymapActionId, index = 0): string => {
+    const chord = bindings[id][index];
+    return chord === undefined ? '' : formatChord(chord, isMac);
   };
+  return {
+    home: label('toggleHome'),
+    search: label('searchSessions'),
+    newSession: label('newSession'),
+    newSessionAlt: label('newSession', 1),
+    settings: label('openSettings'),
+    projectSwitch: label('openProject', 1) || label('openProject'),
+    openProject: label('openProject'),
+    palette: label('commandPalette'),
+    modelPicker: label('pickModel'),
+    cycleVariant: label('cycleVariant'),
+    cycleMode: label('toggleMode'),
+    previousSession: label('previousSession'),
+    nextSession: label('nextSession'),
+    rename: label('renameSession'),
+    find: label('findInSession'),
+    findNext: fixedShortcutLabel('findNext', isMac),
+    findPrevious: fixedShortcutLabel('findPrevious', isMac),
+    quickOpen: label('quickOpen'),
+    terminal: label('toggleTerminal'),
+    files: label('toggleFiles'),
+    review: label('toggleReview'),
+  };
+}
+
+/**
+ * Format a label together with an optional shortcut hint: `Home (⌘B)` when a
+ * hint exists, plain `Home` when the action is unbound (never `Home ()`).
+ */
+export function shortcutTitle(label: string, hint: string): string {
+  const trimmed = hint.trim();
+  return trimmed.length > 0 ? `${label} (${trimmed})` : label;
 }
 
 /** One starter prompt shown in the empty workbench. Fills the composer only. */

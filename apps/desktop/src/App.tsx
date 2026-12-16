@@ -310,7 +310,7 @@ import {
 import { composerFallback, pointFromElement } from './lib/fieldEdit';
 import { subscribeToasts } from './lib/toastBus';
 import { isTauri } from './lib/tauri';
-import { isTerminalFocusTarget, isTerminalToggleShortcut } from './lib/terminal';
+import { isTerminalFocusTarget } from './lib/terminal';
 import {
   FALLBACK_OPEN_IN_EDITORS,
   OPEN_IN_INVALID_EDITOR_TOAST,
@@ -319,8 +319,19 @@ import {
   revealFailureToast,
   revealLabel,
 } from './lib/openIn';
-import { providerLabel, shortcutHints, workspaceBasename, type AppView } from './lib/view';
-import { isReviewShortcut } from './lib/review';
+import { providerLabel, shortcutHints, shortcutTitle, workspaceBasename, type AppView } from './lib/view';
+import {
+  chordFromEvent,
+  defaultSwallowChords,
+  effectiveKeymap,
+  fixedTabIndex,
+  fixedZoomStep,
+  matchesFixedFindNext,
+  matchesFixedFindPrevious,
+  matchesFixedReloadSwallow,
+  matchesFixedStopTurn,
+  resolveKeymapAction,
+} from './lib/keymap';
 import { composerWorktreeControl, worktreeNameFromPath } from './lib/worktrees';
 import {
   canCheckForUpdates,
@@ -587,8 +598,6 @@ const SUSPENDED_TERMINAL_KEYS = new Set([
 /** macOS detection used for platform-aware shortcut labels and chords. */
 const IS_MAC_PLATFORM = typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent);
 
-/** Platform-aware shortcut labels (⌘ on macOS, Ctrl+… elsewhere). */
-const SHORTCUTS = shortcutHints(IS_MAC_PLATFORM);
 
 /** T32: platform wording for reveal/open-in actions (Reveal in Finder, …). */
 const PLATFORM = platformKind();
@@ -717,6 +726,19 @@ export function App() {
     ref.current = next;
     setState(next);
   }, []);
+  // T39: effective shortcut hints follow the persisted keymap overrides so
+  // tooltips, palette shortcuts and the Settings editor all agree with the
+  // handler. Memoized on the overrides object so memoized children stay stable.
+  const shortcuts = useMemo(
+    () => shortcutHints(IS_MAC_PLATFORM, state.preferences.keymapOverrides),
+    [state.preferences.keymapOverrides],
+  );
+  // T39: canonical chords for the editable terminal toggle so the terminal
+  // panel lets the effective chord reach App's handler (xterm otherwise eats it).
+  const terminalToggleChords = useMemo(
+    () => effectiveKeymap(state.preferences.keymapOverrides, IS_MAC_PLATFORM).bindings.toggleTerminal,
+    [state.preferences.keymapOverrides],
+  );
 
   // T34: staged images belong to the thread they were attached to and live in
   // memory only. Switching sessions/tabs clears them so an image staged for
@@ -5892,21 +5914,34 @@ export function App() {
     }
   }
 
-  // --- Global shortcuts (OpenCode keymap) ----------------------------------
-  // OpenCode keymap: mod+k (and source-compat mod+') model picker · mod+shift+p
-  // command palette · mod+shift+f Search sessions · mod+b Home toggle · mod+t /
-  // mod+n new session · mod+, Settings · mod+o / mod+shift+o project switcher
-  // · mod+shift+d cycle reasoning variant · mod+. / mod+shift+. toggle
-  // Build/Plan · mod+shift+a toggle auto-accept permissions · mod+= / mod+- /
-  // mod+0 interface zoom · Ctrl+R rename (Ctrl on every platform; Cmd+R does
-  // not reload) · alt+up/down previous/next session · Esc or Ctrl+G stops a
-  // running turn (Esc after closing the palette; composer/menu/dialog Esc
-  // handlers win first).
+  // --- Global shortcuts (T39 editable keymap + fixed keys) -----------------
+  // Editable actions resolve from the effective keymap: platform defaults
+  // (mod+k / mod+' model picker · mod+shift+p palette · mod+shift+f Search
+  // sessions · mod+b Home · mod+t / mod+n new session · mod+, Settings · mod+o
+  // / mod+shift+o project switcher · mod+shift+d cycle variant · mod+. /
+  // mod+shift+. Build/Plan · mod+shift+a auto-accept · mod+shift+r review ·
+  // mod+j terminal · mod+\ Files · mod+p Quick Open · mod+f find · alt+up/down
+  // sessions · Ctrl+R rename · ctrl+tab tabs …) plus persisted per-action
+  // overrides. The old hardcoded default chords are gone: a rebound or unbound
+  // action no longer fires its default, and old default chords are swallowed
+  // so the WebView never prints/reloads/closes in their place.
+  //
+  // Fixed keys stay hardcoded and are labelled `Fixed` in Settings:
+  // Esc (close overlays / stop turn / cancel recording) · Ctrl+G (stop turn
+  // outside the find bar; ⌘G / ⇧⌘G step find while it is open) · mod+= / mod+-
+  // / mod+0 zoom · mod+1…mod+9 tab selection · composer-local Enter /
+  // Shift+Enter / mod+Enter / Alt+Enter, `/`, `@`, Esc · terminal-local
+  // copy/paste. Mod = Meta on macOS and Ctrl elsewhere; Ctrl+R stays Control+R
+  // on every platform (Cmd+R on macOS is swallowed so the WebView never reloads).
   function handleKeydown(event: KeyboardEvent) {
     const cur = ref.current;
     if (event.defaultPrevented || cur.phase !== 'ready') return;
+    // An IME composition owns the key event; never resolve shortcuts mid-compose.
+    if (event.isComposing || event.keyCode === 229) return;
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
+    const keymap = effectiveKeymap(cur.preferences.keymapOverrides, IS_MAC_PLATFORM);
+    const action = resolveKeymapAction(event, keymap, IS_MAC_PLATFORM);
 
     // The palette is modal: only its own search field (or the fallback Esc
     // below) handles keys; no shell shortcut fires behind it.
@@ -5934,14 +5969,15 @@ export function App() {
     if (cur.quickOpenOpen || cur.fileViewerOpen) return;
 
     // T17 in-session find: while the find bar is open it owns Esc (close before
-    // it can stop a turn), mod+f (re-focus/select the query), and mod+g /
-    // shift+mod+g (next / previous match, wrapping). Ctrl+G outside find stays
-    // OpenCode's prompt.stop below. While typing inside the find bar, other
-    // shell shortcuts are suppressed (normal text editing keys still work).
+    // it can stop a turn), the effective find action (re-focus/select the
+    // query) and the fixed mod+g / shift+mod+g find next/previous chords
+    // (wrapping). Ctrl+G outside find stays OpenCode's prompt.stop below.
+    // While typing inside the find bar, other shell shortcuts are suppressed
+    // (normal text editing keys still work).
     if (cur.findOpen) {
       const inFindBar =
         event.target instanceof Element && event.target.closest('.find-bar') !== null;
-      if (mod && key === 'f' && !event.shiftKey && !event.altKey) {
+      if (action === 'findInSession') {
         event.preventDefault();
         focusFindInput();
         return;
@@ -5951,22 +5987,32 @@ export function App() {
         closeFind();
         return;
       }
-      if (mod && key === 'g' && !event.altKey) {
+      if (matchesFixedFindPrevious(event, IS_MAC_PLATFORM)) {
         event.preventDefault();
-        stepFind(event.shiftKey ? -1 : 1);
+        stepFind(-1);
         return;
       }
-      if (
-        inFindBar &&
-        mod &&
-        key !== 'a' &&
-        key !== 'c' &&
-        key !== 'v' &&
-        key !== 'x' &&
-        key !== 'z'
-      ) {
+      if (matchesFixedFindNext(event, IS_MAC_PLATFORM)) {
         event.preventDefault();
+        stepFind(1);
         return;
+      }
+      if (inFindBar) {
+        if (action !== null) {
+          event.preventDefault();
+          return;
+        }
+        if (
+          mod &&
+          key !== 'a' &&
+          key !== 'c' &&
+          key !== 'v' &&
+          key !== 'x' &&
+          key !== 'z'
+        ) {
+          event.preventDefault();
+          return;
+        }
       }
     }
 
@@ -5975,11 +6021,11 @@ export function App() {
 
     // T28: while focus is inside the terminal panel the terminal owns the
     // keyboard — Ctrl+C/D/R/L, Esc, arrows and plain letters go to the shell.
-    // Only the ⌘J / Ctrl+J panel toggle stays active; every other app shortcut
-    // is suspended so typing can never open the model picker, palette or find,
-    // nor stop a turn. The terminal's own menus handle their keys locally.
+    // Only the effective terminal-toggle action stays active; every other app
+    // shortcut is suspended so typing can never open the model picker, palette
+    // or find, nor stop a turn. The terminal's own menus handle their keys locally.
     if (isTerminalFocusTarget(event.target)) {
-      if (isTerminalToggleShortcut(event)) {
+      if (action === 'toggleTerminal') {
         event.preventDefault();
         toggleTerminalPanel();
         return;
@@ -5997,11 +6043,11 @@ export function App() {
     }
 
     // T30: while the Review drawer is open it owns the keyboard. Esc closes it
-    // (and restores the previous focus), its own shortcut toggles it, and every
-    // other shell shortcut is suspended so keys never act on the workbench
+    // (and restores the previous focus), its effective shortcut toggles it, and
+    // every other shell shortcut is suspended so keys never act on the workbench
     // behind the panel. The drawer's own handler owns arrows/Home/End/Enter.
     if (cur.reviewOpen) {
-      if (isReviewShortcut(event, IS_MAC_PLATFORM)) {
+      if (action === 'toggleReview') {
         event.preventDefault();
         closeReview();
         return;
@@ -6015,9 +6061,11 @@ export function App() {
       return;
     }
 
-    // T22 Ctrl+Tab / Ctrl+Shift+Tab cycle open tabs (macOS Control, Linux/
-    // Windows Ctrl). ⌘Tab is left to the OS; plain Tab is untouched.
-    if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === 'Tab') {
+    // T22 next / previous tab (defaults Ctrl+Tab / Ctrl+Shift+Tab; editable).
+    // Keeps its old guards: never behind a permission/workspace modal or an
+    // open project/worktree/session/composer menu. ⌘Tab is left to the OS and
+    // is reserved from binding.
+    if (action === 'nextTab' || action === 'prevTab') {
       if (cur.workspaceOpen || currentPermission(cur.board.permissions) !== null) return;
       if (
         cur.projectMenuAnchor !== null ||
@@ -6028,7 +6076,7 @@ export function App() {
         return;
       }
       event.preventDefault();
-      cycleOpenTabs(event.shiftKey ? -1 : 1);
+      cycleOpenTabs(action === 'prevTab' ? -1 : 1);
       return;
     }
 
@@ -6048,14 +6096,10 @@ export function App() {
     // Ctrl+G: OpenCode's Emacs-style prompt.stop on macOS, extended here to
     // every platform. Stops a running turn only when no modal/popup owns the
     // screen (the palette, composer popups, dropdowns and menus handle their
-    // own keys); it never opens or closes anything else.
-    if (
-      key === 'g' &&
-      event.ctrlKey &&
-      !event.metaKey &&
-      !event.altKey &&
-      !event.shiftKey
-    ) {
+    // own keys); it never opens or closes anything else. On non-mac platforms
+    // Mod+G is the same physical chord (and find next takes precedence while
+    // the find bar is open, handled above).
+    if (matchesFixedStopTurn(event, IS_MAC_PLATFORM)) {
       if (
         currentPermission(cur.board.permissions) !== null ||
         cur.workspaceOpen ||
@@ -6088,14 +6132,11 @@ export function App() {
       cur.resyncing ||
       isUpdateInFlight(cur.update.phase);
 
-    // Alt+Up / Alt+Down: previous / next top-level session in this workspace.
-    // Skipped inside text fields so it never steals paragraph/word navigation.
-    if (
-      event.altKey &&
-      !mod &&
-      !event.shiftKey &&
-      (event.key === 'ArrowUp' || event.key === 'ArrowDown')
-    ) {
+    // Alt+Up / Alt+Down by default: previous / next top-level session in this
+    // workspace (editable). Skipped inside text fields so it never steals
+    // paragraph/word navigation, and blocked while a session row menu or busy
+    // state owns the screen.
+    if (action === 'previousSession' || action === 'nextSession') {
       if (busyGuard || cur.workspaceBusy || cur.sessionMenu !== null) return;
       const target = event.target;
       if (
@@ -6107,7 +6148,7 @@ export function App() {
       const nextId = adjacentSessionId(
         filterVisibleSessions(cur.board.sessions, cur.sessionUi, cur.board.activeSessionId),
         cur.board.activeSessionId,
-        event.key === 'ArrowUp' ? 'previous' : 'next',
+        action === 'previousSession' ? 'previous' : 'next',
         cur.sessionUi.pinned,
       );
       if (nextId === null) return;
@@ -6116,155 +6157,149 @@ export function App() {
       return;
     }
 
-    // T30: ⌥⌘B (and ⇧⌘R on macOS) / Ctrl+Shift+R toggles the session Review
-    // pane. Checked before the generic alt/mod guards so the ⌥⌘B chord is not
-    // dropped; read-only, so it stays available while a turn is running.
-    if (isReviewShortcut(event, IS_MAC_PLATFORM)) {
+    // T30: Review pane toggle (defaults ⌥⌘B / ⇧⌘R on macOS, ⇧⌘R elsewhere).
+    // Read-only, so it stays available while a turn is running; checked before
+    // the generic action dispatch so the ⌥⌘B chord is not dropped.
+    if (action === 'toggleReview') {
       if (busyGuard) return;
       event.preventDefault();
       toggleReview();
       return;
     }
 
-    if (!mod || event.altKey) return;
+    // Fixed keys that remain hardcoded: tab 1–9 selection, interface zoom,
+    // and the macOS Cmd+R reload swallow. They are reserved from binding, so
+    // they can never collide with an editable action.
+    const fixedTab = fixedTabIndex(event, IS_MAC_PLATFORM);
+    const zoomStep = fixedZoomStep(event, IS_MAC_PLATFORM);
+    const swallowReload = matchesFixedReloadSwallow(event, IS_MAC_PLATFORM);
+    if (action === null && fixedTab === null && zoomStep === null && !swallowReload) {
+      // No screen shortcut matched. Swallow the old default chords of editable
+      // actions so an unbound/rebound key never falls through to the WebView
+      // (native find/print/close/reload) — the old binding simply does nothing.
+      const chord = chordFromEvent(event, IS_MAC_PLATFORM);
+      if (chord !== null && defaultSwallowChords(IS_MAC_PLATFORM).has(chord)) {
+        event.preventDefault();
+      }
+      return;
+    }
+
     // A shell shortcut closes the row action menu before acting on the shell.
     if (cur.sessionMenu !== null) closeSessionMenu(false);
 
-    // T28: ⌘J / Ctrl+J toggles the integrated terminal from the composer and
-    // any other non-terminal focus (the guard above owns it while the terminal
-    // itself has focus; composer popovers/dialogs returned earlier).
-    if (!event.shiftKey && key === 'j') {
+    // T22: ⌘1…⌘9 / Ctrl+1…9 select a tab by index (fixed).
+    if (fixedTab !== null) {
       event.preventDefault();
-      toggleTerminalPanel();
+      selectTabByIndex(fixedTab);
       return;
     }
+    // mod+= / mod+- / mod+0 interface zoom (fixed; Shift turns them into + / _).
+    if (zoomStep !== null) {
+      event.preventDefault();
+      stepZoom(zoomStep);
+      return;
+    }
+    // Cmd+R on macOS is swallowed so the WebView never reloads (fixed).
+    if (swallowReload) {
+      event.preventDefault();
+      return;
+    }
+    if (action === null) return;
 
-    // T22: ⌘1…⌘9 select a tab by index; ⌘W closes the active tab. Both are
-    // handled before other shell shortcuts and never fire behind modals (the
-    // guards above returned already). Active-tab close/switch is blocked with
-    // "Turn is running." while a turn is active.
-    if (!event.shiftKey && key >= '1' && key <= '9') {
-      event.preventDefault();
-      selectTabByIndex(Number(key) - 1);
-      return;
-    }
-    if (key === 'w' && !event.shiftKey) {
-      event.preventDefault();
-      const activeTabId = cur.preferences.activeTabId;
-      if (activeTabId !== null) void closeTabById(activeTabId);
-      return;
-    }
-
-    // Ctrl+R (Ctrl on every platform, matching OpenCode) renames the current
-    // session. Cmd+R is swallowed so the webview never reloads.
-    if (key === 'r' && !event.shiftKey && (event.ctrlKey || event.metaKey)) {
-      event.preventDefault();
-      if (event.metaKey && !event.ctrlKey) return;
-      if (busyGuard || cur.workspaceBusy) return;
-      if (cur.board.activeSessionId === null) {
-        pushToast('info', 'Start a conversation before renaming.');
+    switch (action) {
+      case 'toggleTerminal': {
+        // Available from any shell view (brings the workbench forward), with
+        // no busyGuard — the terminal stays reachable during a running turn.
+        event.preventDefault();
+        toggleTerminalPanel();
         return;
       }
-      handleOpenRename();
-      return;
-    }
-
-    // mod+shift+p palette · mod+shift+f Search sessions · mod+shift+o project
-    // switcher · mod+shift+a auto-accept · mod+shift+d cycle variant ·
-    // mod+shift+. reverse agent cycle · mod+shift+= / mod+shift+- zoom.
-    if (event.shiftKey) {
-      // T22: ⇧⌘T reopens the last closed tab (or restores it without switching
-      // while busy); ⇧⌘B toggles the sidebar in Side tabs.
-      if (key === 't') {
+      case 'closeTab': {
+        event.preventDefault();
+        const activeTabId = cur.preferences.activeTabId;
+        if (activeTabId !== null) void closeTabById(activeTabId);
+        return;
+      }
+      case 'renameSession': {
+        // Default Ctrl+R (Control on every platform, matching OpenCode).
+        event.preventDefault();
+        if (busyGuard || cur.workspaceBusy) return;
+        if (cur.board.activeSessionId === null) {
+          pushToast('info', 'Start a conversation before renaming.');
+          return;
+        }
+        handleOpenRename();
+        return;
+      }
+      case 'reopenClosedTab': {
         event.preventDefault();
         void reopenClosedTab();
         return;
       }
-      if (key === 'b') {
+      case 'toggleSidebar': {
         event.preventDefault();
         toggleSidebar();
         return;
       }
-      if (key === 'p') {
+      case 'commandPalette': {
         if (busyGuard) return;
         event.preventDefault();
         openPalette();
         return;
       }
-      if (key === 'f') {
+      case 'searchSessions': {
         if (busyGuard) return;
         event.preventDefault();
         handleOpenSearch('');
         return;
       }
-      if (key === 'o') {
+      case 'openProject': {
         if (busyGuard) return;
         event.preventDefault();
         openProjectSwitcherFromShortcut();
         return;
       }
-      if (key === 'a') {
+      case 'toggleAutoAccept': {
         if (busyGuard) return;
         event.preventDefault();
         toggleAutoAcceptPermissions();
         return;
       }
-      if (key === 'd') {
+      case 'cycleVariant': {
         if (busyGuard || cur.workspaceBusy) return;
         if (cur.board.reasoningVariants.length <= 1) return;
         event.preventDefault();
         cycleReasoningVariant();
         return;
       }
-      // Shift turns '=' into '+' and '-' into '_' on US layouts; accept both
-      // spellings so zoom works on every layout and with the keypad.
-      if (key === '+' || key === '=') {
-        event.preventDefault();
-        stepZoom(1);
-        return;
-      }
-      if (key === '_' || key === '-') {
-        event.preventDefault();
-        stepZoom(-1);
-        return;
-      }
-      // Shift turns '.' into '>' on US layouts (OpenCode's mod+shift+.).
-      if (key === '>' || key === '.') {
+      case 'toggleMode': {
         if (busyGuard) return;
         if (cur.board.mode === 'explore' || cur.board.busy || cur.modePending) return;
         event.preventDefault();
         toggleBuildPlanMode();
+        return;
       }
-      return;
-    }
-
-    // T17: mod+f in-session find (mod+shift+f above remains global session
-    // search); mod+p Quick Open (mod+shift+p above remains the palette).
-    if (key === 'f' && !event.shiftKey) {
-      if (cur.view === 'workbench' && cur.phase === 'ready' && !cur.setupReconfigure) {
+      case 'findInSession': {
+        // Outside the find bar (the open-find case is handled above).
+        if (cur.view === 'workbench' && cur.phase === 'ready' && !cur.setupReconfigure) {
+          event.preventDefault();
+          openFind();
+        }
+        return;
+      }
+      case 'quickOpen': {
+        if (cur.view === 'workbench' && cur.phase === 'ready' && !cur.setupReconfigure) {
+          event.preventDefault();
+          openQuickOpen();
+        }
+        return;
+      }
+      case 'toggleFiles': {
         event.preventDefault();
-        openFind();
+        toggleFilesPanel();
+        return;
       }
-      return;
-    }
-    if (key === 'p' && !event.shiftKey) {
-      if (cur.view === 'workbench' && cur.phase === 'ready' && !cur.setupReconfigure) {
-        event.preventDefault();
-        openQuickOpen();
-      }
-      return;
-    }
-    // T32: ⌘\ / Ctrl+\ toggles the workspace Files tree (OpenCode's
-    // `fileTree.toggle`, hidden there; listed in Settings → Shortcuts here).
-    if (key === '\\' && !event.shiftKey) {
-      event.preventDefault();
-      toggleFilesPanel();
-      return;
-    }
-
-    switch (key) {
-      case 'k':
-      case "'": {
+      case 'pickModel': {
         if (busyGuard) return;
         event.preventDefault();
         // Leave no shell popover behind the composer picker.
@@ -6285,38 +6320,13 @@ export function App() {
         openModelPicker();
         return;
       }
-      case '.': {
-        if (busyGuard) return;
-        if (cur.board.mode === 'explore' || cur.board.busy || cur.modePending) return;
-        event.preventDefault();
-        toggleBuildPlanMode();
-        return;
-      }
-      case '=':
-      case '+': {
-        event.preventDefault();
-        stepZoom(1);
-        return;
-      }
-      case '-':
-      case '_': {
-        event.preventDefault();
-        stepZoom(-1);
-        return;
-      }
-      case '0': {
-        event.preventDefault();
-        stepZoom(0);
-        return;
-      }
-      case 'b': {
+      case 'toggleHome': {
         if (busyGuard) return;
         event.preventDefault();
         toggleHomeView();
         return;
       }
-      case 't':
-      case 'n': {
+      case 'newSession': {
         if (busyGuard) return;
         event.preventDefault();
         update((s) =>
@@ -6333,16 +6343,10 @@ export function App() {
         void handleNewSession();
         return;
       }
-      case ',': {
+      case 'openSettings': {
         if (busyGuard) return;
         event.preventDefault();
         handleOpenSettings();
-        return;
-      }
-      case 'o': {
-        if (busyGuard) return;
-        event.preventDefault();
-        openProjectSwitcherFromShortcut();
         return;
       }
       default:
@@ -6556,7 +6560,7 @@ export function App() {
       ).length
     : 0;
   const paletteCommandList = paletteCommands({
-    hints: SHORTCUTS,
+    hints: shortcuts,
     hasSession: board.activeSessionId !== null,
     busy: board.busy,
     inspectorOpen: state.inspectorOpen,
@@ -7142,8 +7146,8 @@ export function App() {
               aria-pressed={state.filesOpen}
               title={
                 state.filesOpen
-                  ? 'Hide files'
-                  : `Show files (${SHORTCUTS.files})`
+                  ? shortcutTitle('Hide files', shortcuts.files)
+                  : shortcutTitle('Show files', shortcuts.files)
               }
               onClick={toggleFilesPanel}
               data-files-toggle
@@ -7158,8 +7162,8 @@ export function App() {
               aria-pressed={state.reviewOpen}
               title={
                 state.reviewOpen
-                  ? `Close review (${SHORTCUTS.review})`
-                  : `Review changes (${SHORTCUTS.review})`
+                  ? shortcutTitle('Close review', shortcuts.review)
+                  : shortcutTitle('Review changes', shortcuts.review)
               }
               onClick={toggleReview}
             >
@@ -7395,7 +7399,7 @@ export function App() {
           onImagesChange={handleImagesChange}
           terminalOpen={state.terminalOpen}
           onToggleTerminal={onToggleTerminalStable}
-          terminalShortcut={SHORTCUTS.terminal}
+          terminalShortcut={shortcuts.terminal}
           workspacePath={board.workspacePath}
           projectMenuOpen={projectMenuOpen}
           projectDisabled={projectSwitchLocked}
@@ -7584,7 +7588,7 @@ export function App() {
         open={state.reviewOpen}
         sessionId={board.activeSessionId}
         refreshKey={state.reviewRefreshKey}
-        shortcut={SHORTCUTS.review}
+        shortcut={shortcuts.review}
         onClose={() => closeReview()}
       />
     </div>
@@ -7604,8 +7608,8 @@ export function App() {
         state.setupReconfigure ||
         state.phase !== 'ready'
       }
-      newSessionShortcut={SHORTCUTS.newSession}
-      searchShortcut={SHORTCUTS.search}
+      newSessionShortcut={shortcuts.newSession}
+      searchShortcut={shortcuts.search}
       onCreateSession={onNewSessionStable}
       onOpenProject={handleSelectProject}
       onOpenFolder={openWorkspaceDialog}
@@ -7632,7 +7636,7 @@ export function App() {
       initialQuery={state.searchInitialQuery}
       focusSignal={state.searchFocusSignal}
       pendingSessionId={state.pendingSessionId}
-      searchShortcut={SHORTCUTS.search}
+      searchShortcut={shortcuts.search}
       pinnedIds={state.sessionUi.pinned}
       archivedIds={state.sessionUi.archived}
       unreadIds={state.sessionUi.unread}
@@ -7687,6 +7691,7 @@ export function App() {
         )}
         {showSidebar && (
           <Sidebar
+            hints={shortcuts}
             view={state.view}
             phase={state.phase}
             sessions={visibleSessions}
@@ -7745,7 +7750,8 @@ export function App() {
               open={state.terminalOpen}
               visible={state.view === 'workbench'}
               workspacePath={board.workspacePath}
-              shortcut={SHORTCUTS.terminal}
+              shortcut={shortcuts.terminal}
+              toggleChords={terminalToggleChords}
               onClosePanel={onCloseTerminalPanelStable}
             />
           )}
