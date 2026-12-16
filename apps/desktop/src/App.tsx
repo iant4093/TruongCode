@@ -238,6 +238,11 @@ import {
 } from './lib/followups';
 import type { SessionActionId } from './lib/sessionActions';
 import {
+  IMAGE_ERRORS,
+  attachmentInputs,
+  type PendingImage,
+} from './lib/attachments';
+import {
   defaultSessionExportPath,
   sessionExportSavedToast,
 } from './lib/sessionExport';
@@ -358,6 +363,13 @@ interface AppState {
   historyCursor: number | null;
   /** Composer text saved when history browsing started (restored after newest). */
   historyDraft: string;
+  /**
+   * Staged image attachments (T34). In-memory only: never written to
+   * localStorage and never restored after a reload. Cleared on a successful
+   * send or when the active session changes; restored when `send_prompt`
+   * rejects (mirroring the text draft).
+   */
+  pendingImages: PendingImage[];
   /** Bumped only on real history recall/restore so typing never moves the caret. */
   historyNavSignal: number;
   focusSignal: number;
@@ -556,6 +568,7 @@ function initialAppState(): AppState {
     draft: '',
     historyCursor: null,
     historyDraft: '',
+    pendingImages: [],
     historyNavSignal: 0,
     focusSignal: 0,
     searchFocusSignal: 0,
@@ -642,6 +655,16 @@ export function App() {
     ref.current = next;
     setState(next);
   }, []);
+
+  // T34: staged images belong to the thread they were attached to and live in
+  // memory only. Switching sessions/tabs clears them so an image staged for
+  // one thread can never be sent into another; a reload loses them by design.
+  const imagesSessionRef = useRef<string | null>(state.board.activeSessionId);
+  useEffect(() => {
+    if (imagesSessionRef.current === state.board.activeSessionId) return;
+    imagesSessionRef.current = state.board.activeSessionId;
+    update((s) => (s.pendingImages.length > 0 ? { ...s, pendingImages: [] } : s));
+  }, [state.board.activeSessionId, update]);
 
   // --- Composer drafts + prompt history store (T18) -----------------------
   // Loaded once synchronously at mount so the first session switch / reload
@@ -1187,6 +1210,16 @@ export function App() {
   function handleQueueDraft() {
     flushPendingDeltas();
     const cur = ref.current;
+    // T34: the queue is text-only. Never enqueue (or silently drop) a prompt
+    // while images are staged; the composer blocks Enter/Alt+Enter/Queue with
+    // the same short toast, and this is the App-side guard for any caller.
+    if (cur.pendingImages.length > 0) {
+      pushToast(
+        'error',
+        cur.board.busy || cur.board.cancelling ? IMAGE_ERRORS.busy : IMAGE_ERRORS.notQueueable,
+      );
+      return;
+    }
     if (
       cur.phase !== 'ready' ||
       cur.resyncing ||
@@ -2294,6 +2327,7 @@ export function App() {
       ...s,
       board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
       draft: nextDraft,
+      pendingImages: [],
       historyCursor: sameSession ? s.historyCursor : null,
       historyDraft: sameSession ? s.historyDraft : '',
       startupError: '',
@@ -2324,11 +2358,15 @@ export function App() {
       cur.resyncing ||
       cur.pendingSessionId !== null ||
       currentPermission(cur.board.permissions) !== null ||
-      cur.draft.trim().length === 0
+      (cur.draft.trim().length === 0 && cur.pendingImages.length === 0)
     ) {
       return;
     }
     const prompt = cur.draft;
+    // T34: snapshot the staged images for this send. They are cleared
+    // optimistically below (like the draft) and restored if `send_prompt`
+    // rejects; the host re-validates every image regardless.
+    const images = cur.pendingImages;
     // Captured before the send: a `session_created` event may adopt a freshly
     // created session while `send_prompt` is still in flight, so the board's
     // active id at resolution time is not a reliable "was new thread" signal.
@@ -2348,12 +2386,18 @@ export function App() {
     // Sending clears the current session's saved draft immediately (the host
     // now owns the prompt). History is only recorded after a successful send.
     persistDraftForSession(cur.board.activeSessionId, '');
-    const optimistic = beginOptimisticTurn(cur.board, prompt, Date.now());
+    const optimistic = beginOptimisticTurn(
+      cur.board,
+      prompt,
+      Date.now(),
+      attachmentInputs(images),
+    );
     const turnId = optimistic.turns[optimistic.turns.length - 1]?.id ?? null;
     update((s) => ({
       ...s,
       board: optimistic,
       draft: '',
+      pendingImages: [],
       historyCursor: null,
       historyDraft: '',
       followLatest: true,
@@ -2361,7 +2405,12 @@ export function App() {
       focusSignal: s.focusSignal + 1,
     }));
     try {
-      const result = await sendPrompt(prompt);
+      // Image-only sends pass an empty prompt plus attachments; text-only
+      // sends keep the exact historical `sendPrompt(prompt)` payload.
+      const result =
+        images.length > 0
+          ? await sendPrompt(prompt, attachmentInputs(images))
+          : await sendPrompt(prompt);
       // Remember real prompts (trimmed, newest first, consecutive duplicates
       // collapsed). Slash commands never reach handleSend.
       const nextHistory = recordPrompt(promptHistoryRef.current, prompt);
@@ -2394,6 +2443,10 @@ export function App() {
         ...s,
         board: next,
         draft: s.draft.length === 0 ? prompt : s.draft,
+        // Failed send keeps the staged images so the user can retry without
+        // re-attaching. If new images were staged while the send was in
+        // flight, keep those instead (never merge beyond the caps).
+        pendingImages: s.pendingImages.length === 0 ? images : s.pendingImages,
         historyCursor: null,
         historyDraft: '',
       }));
@@ -4858,6 +4911,14 @@ export function App() {
   }, [update]);
 
   /**
+   * Replace the staged image list (composer picker/paste/drop/remove).
+   * In-memory only: nothing is written to localStorage.
+   */
+  const handleImagesChange = useCallback((next: PendingImage[]) => {
+    update((s) => (s.pendingImages === next ? s : { ...s, pendingImages: next }));
+  }, [update]);
+
+  /**
    * Prompt-history navigation (ArrowUp/Down from the composer). `older` enters
    * at the newest prompt (keeping the in-progress draft), walks to the oldest
    * and clamps there; `newer` walks back and restores the in-progress draft
@@ -5911,7 +5972,7 @@ export function App() {
     !board.busy &&
     !state.resyncing &&
     permissionRequest === null &&
-    state.draft.trim().length > 0;
+    (state.draft.trim().length > 0 || state.pendingImages.length > 0);
   const totalTokens = telemetry.inputTokens + telemetry.outputTokens;
   const composerCommands = useMemo(
     () => buildDesktopCommands(state.composerMenu),
@@ -6650,6 +6711,8 @@ export function App() {
           reasoningPending={state.switchingEffort}
           onReasoningEffort={onReasoningEffortStable}
           onAttachError={onAttachErrorStable}
+          images={state.pendingImages}
+          onImagesChange={handleImagesChange}
           terminalOpen={state.terminalOpen}
           onToggleTerminal={onToggleTerminalStable}
           terminalShortcut={SHORTCUTS.terminal}

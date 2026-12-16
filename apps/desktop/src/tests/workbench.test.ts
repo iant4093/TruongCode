@@ -32,6 +32,7 @@ import {
   SESSION_ID,
   SESSION_ID_2,
   assistantMessage,
+  imagePart,
   model,
   session,
   snapshot,
@@ -160,6 +161,45 @@ describe('optimistic send lifecycle', () => {
     expect(rolledBack.turns).toEqual([]);
     expect(rolledBack.busy).toBe(false);
     expect(rolledBack.streamingTurnId).toBeNull();
+  });
+
+  it('carries staged images on the optimistic request only when present', () => {
+    const withImages = beginOptimisticTurn(baseState(), '', NOW, [
+      { media_type: 'image/png', name: 'red.png', data: 'iVBORw0KGgo=' },
+    ]);
+    expect(withImages.turns[0].request).toEqual({
+      id: null,
+      text: '',
+      createdAt: NOW,
+      images: [{ media_type: 'image/png', name: 'red.png', data: 'iVBORw0KGgo=' }],
+    });
+    expect(withImages.busy).toBe(true);
+
+    const textOnly = beginOptimisticTurn(baseState(), 'hello', NOW);
+    expect(textOnly.turns[0].request).toEqual({ id: null, text: 'hello', createdAt: NOW });
+    expect('images' in (textOnly.turns[0].request ?? {})).toBe(false);
+  });
+
+  it('rebuilds request images from a resynced snapshot for image-only user turns', () => {
+    const message = {
+      ...userMessage('u1', ''),
+      parts: [imagePart('image/png', 'iVBORw0KGgo=', 'red.png')],
+    };
+    const state = stateFromSnapshot(
+      snapshot({
+        messages: [message, assistantMessage(MESSAGE_ID, [textPart('A red square.')])],
+      }),
+      undefined,
+      { fresh: true },
+    );
+    expect(state.turns).toHaveLength(1);
+    expect(state.turns[0].request).toEqual({
+      id: 'u1',
+      text: '',
+      createdAt: NOW,
+      images: [{ media_type: 'image/png', data: 'iVBORw0KGgo=', name: 'red.png' }],
+    });
+    expect(state.turns[0].blocks.map((block) => block.kind)).toEqual(['text']);
   });
 
   it('adopts the session returned by send_prompt only when none is active', () => {

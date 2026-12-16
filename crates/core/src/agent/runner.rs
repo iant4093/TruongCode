@@ -180,6 +180,21 @@ use super::{AgentError, CANCELLED_BY_USER_OUTPUT};
 /// ([`AgentRunnerConfig::max_steps_per_turn`]).
 pub const DEFAULT_MAX_STEPS_PER_TURN: usize = 50;
 
+/// One user-supplied image attachment for [`AgentRunner::run_turn_with_images`].
+///
+/// `media_type` is an image MIME type (for example `image/png`), `data` is raw
+/// base64 (no `data:` URL prefix) and `name` is a display filename hint only,
+/// never a filesystem path. The runner maps every attachment to a
+/// [`MessagePart::Image`] on the persisted user message. Validation and size
+/// limits live in the caller (the desktop host), because this module is
+/// transport-agnostic and simply carries already-validated parts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageAttachment {
+    pub media_type: String,
+    pub data: String,
+    pub name: Option<String>,
+}
+
 /// Complete configuration for one [`AgentRunner`].
 ///
 /// Every field is public so callers can build the configuration with a struct
@@ -795,6 +810,27 @@ impl AgentRunner {
     /// Cancellation is not an error: it returns
     /// `Ok(TurnOutcome { reason: TurnStopReason::Cancelled, .. })`.
     pub async fn run_turn(&self, prompt: &str) -> Result<TurnOutcome, AgentError> {
+        self.run_turn_with_images(prompt, Vec::new()).await
+    }
+
+    /// Run one user turn that may also carry image attachments.
+    ///
+    /// Identical to [`AgentRunner::run_turn`] except that the persisted user
+    /// message contains one [`MessagePart::Image`] per attachment after the
+    /// prompt text. Text-only calls behave exactly like `run_turn` (a single
+    /// `Text` part). When `prompt` is empty and at least one image is supplied
+    /// the user message omits the `Text` part entirely, which is how an
+    /// image-only prompt is represented in history and on the provider wire.
+    ///
+    /// Image parts are included in provider requests, prompt-cache breakpoint
+    /// computation treats them as non-cacheable (they never receive a cache
+    /// marker), and the compaction summarizer receives a short text placeholder
+    /// instead of the bytes so cheap text-only summarizer models still work.
+    pub async fn run_turn_with_images(
+        &self,
+        prompt: &str,
+        images: Vec<ImageAttachment>,
+    ) -> Result<TurnOutcome, AgentError> {
         let config = &self.config;
         let session_id = config.session_id;
 
@@ -820,7 +856,21 @@ impl AgentRunner {
             Ok(messages) => messages,
             Err(error) => return Err(self.abort_turn(0, error)),
         };
-        let user_message = Message::text(session_id, Role::User, prompt, now_millis());
+        let user_message = {
+            let mut parts = Vec::with_capacity(1 + images.len());
+            // A text-only prompt keeps its single `Text` part exactly as before
+            // (including an empty string, which direct callers may pass). With
+            // images, an empty prompt means "image-only": omit the Text part.
+            if !prompt.is_empty() || images.is_empty() {
+                parts.push(MessagePart::text(prompt));
+            }
+            parts.extend(images.into_iter().map(|image| MessagePart::Image {
+                media_type: image.media_type,
+                data: image.data,
+                name: image.name,
+            }));
+            Message::new(session_id, Role::User, parts, now_millis())
+        };
         if let Err(error) = config.store.save_message(&user_message) {
             return Err(self.abort_turn(0, error));
         }
@@ -1318,14 +1368,53 @@ fn message_text(message: &Message) -> Option<String> {
 ///
 /// Compaction messages are `Role::User` but carry only a `Compaction` part, so
 /// they are skipped; the fallback scans seeded user messages before the current
-/// prompt, then the current prompt itself. Returns `None` only when no user
-/// message has non-whitespace text (the title fallback then uses
-/// [`super::UNTITLED_FALLBACK_TITLE`]).
+/// prompt, then the current prompt itself. An image-only user message has no
+/// text; it contributes a short display hint built from the first attachment's
+/// `name` (`Image: photo.png`) or the bare word `Image` so image-only sessions
+/// still get a meaningful title instead of the generic untitled fallback.
+/// Returns `None` only when no user message has non-whitespace text or an
+/// image (the title fallback then uses [`super::UNTITLED_FALLBACK_TITLE`]).
 fn first_user_prompt(history: &[Message]) -> Option<String> {
     history.iter().find_map(|message| {
         if message.role != Role::User {
             return None;
         }
-        message_text(message).filter(|text| !text.trim().is_empty())
+        message_text(message)
+            .filter(|text| !text.trim().is_empty())
+            .or_else(|| image_title_hint(message))
     })
 }
+
+/// Short title hint for an image-only user message: `Image: <name>` when the
+/// first image carries a display name, otherwise `Image`.
+fn image_title_hint(message: &Message) -> Option<String> {
+    let mut has_image = false;
+    let mut name: Option<&str> = None;
+    for part in &message.parts {
+        if let MessagePart::Image {
+            name: part_name, ..
+        } = part
+        {
+            has_image = true;
+            if name.is_none() {
+                name = part_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|candidate| !candidate.is_empty());
+            }
+        }
+    }
+    if !has_image {
+        return None;
+    }
+    Some(match name {
+        Some(name) => {
+            let bounded: String = name.chars().take(TITLE_NAME_HINT_CHARS).collect();
+            format!("Image: {bounded}")
+        }
+        None => "Image".to_owned(),
+    })
+}
+
+/// Maximum characters of an image filename used in the title fallback hint.
+const TITLE_NAME_HINT_CHARS: usize = 40;

@@ -1,16 +1,17 @@
-// OpenCode-style composer "+" menu (T6.2): a compact upward portal popover
-// anchored to the quiet + button, offering Commands (/), Context (@) and
-// Attach file… (native picker → workspace-relative @mention). Only real
-// actions are listed — no fake Images/Shell entries. Focus moves to the first
-// item, arrows/Home/End move, Enter/Space activate, Esc/click-away/Tab close
-// and return focus to the + button.
+// OpenCode-style composer "+" menu (T6.2, T34): a compact upward portal popover
+// anchored to the quiet + button, offering Commands (/), Context (@),
+// Attach file… (native picker → workspace-relative @mention) and Attach
+// image… (native multi-select image picker → staged thumbnails). Only real
+// actions are listed. Focus moves to the first item, arrows/Home/End move,
+// Enter/Space activate, Esc/click-away/Tab close and return focus to the +
+// button.
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { AtSign, Paperclip, Terminal } from 'lucide-react';
+import { AtSign, ImagePlus, Paperclip, Terminal } from 'lucide-react';
 import { placePopover } from '../lib/popover';
 
-export type PlusMenuAction = 'commands' | 'context' | 'attach';
+export type PlusMenuAction = 'commands' | 'context' | 'attach' | 'attach-image';
 
 export const PLUS_MENU_ID = 'composer-plus-menu';
 
@@ -42,6 +43,13 @@ const ITEMS: ReadonlyArray<{
     description: 'Add a file',
     icon: Paperclip,
   },
+  {
+    id: 'attach-image',
+    label: 'Attach image…',
+    hint: null,
+    description: 'Add an image',
+    icon: ImagePlus,
+  },
 ];
 
 export function PlusMenu({
@@ -51,8 +59,8 @@ export function PlusMenu({
   onClose,
 }: {
   anchor: HTMLElement;
-  /** True while the native file picker is open (Attach shows a busy state). */
-  attaching: boolean;
+  /** Which native picker is currently open (that item shows a busy state). */
+  attaching: PlusMenuAction | null;
   onSelect: (action: PlusMenuAction) => void;
   /** `restoreFocus` true for Esc/Tab, false for click-away/focus-out. */
   onClose: (restoreFocus: boolean) => void;
@@ -72,7 +80,7 @@ export function PlusMenu({
       const placement = placePopover(
         anchor.getBoundingClientRect(),
         { width: window.innerWidth, height: window.innerHeight },
-        { minWidth: 272, preferredWidth: 288, maxHeight: 220, estimatedHeight: 160 },
+        { minWidth: 272, preferredWidth: 288, maxHeight: 280, estimatedHeight: 210 },
       );
       setPosition({
         left: placement.left,
@@ -165,7 +173,8 @@ export function PlusMenu({
       </div>
       {ITEMS.map((item, index) => {
         const Icon = item.icon;
-        const busyItem = item.id === 'attach' && attaching;
+        const busyItem = item.id === attaching;
+        const busyLabel = item.id === 'attach-image' ? 'Choosing image…' : 'Choosing file…';
         return (
           <button
             key={item.id}
@@ -184,7 +193,7 @@ export function PlusMenu({
               <Icon size={15} strokeWidth={1.7} />
             </span>
             <span className="project-menu-item-copy">
-              <span className="project-menu-name">{busyItem ? 'Choosing file…' : item.label}</span>
+              <span className="project-menu-name">{busyItem ? busyLabel : item.label}</span>
               <span className="project-menu-path">{item.description}</span>
             </span>
             {item.hint !== null && (

@@ -149,7 +149,9 @@ pub use compaction::{
 };
 pub use error::AgentError;
 pub use request::compute_cost_usd;
-pub use runner::{AgentRunner, AgentRunnerConfig, TurnOutcome, DEFAULT_MAX_STEPS_PER_TURN};
+pub use runner::{
+    AgentRunner, AgentRunnerConfig, ImageAttachment, TurnOutcome, DEFAULT_MAX_STEPS_PER_TURN,
+};
 pub use store::{InMemoryMessageStore, MessageStore, SessionInfo, SessionSpec};
 pub use subagent::{
     SubagentConfig, DEFAULT_EXPLORE_SYSTEM_PROMPT, EXPLORE_AGENT, SUBAGENT_TOOL_NAME,

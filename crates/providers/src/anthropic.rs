@@ -529,6 +529,10 @@ fn build_wire_messages(
                 push_wire_message(&mut converted, "user", tool_results);
             }
             Role::User | Role::Tool | Role::System => {
+                // Images are valid only on user turns. A stray image persisted
+                // on a tool/system row is skipped rather than emitting an image
+                // block where Anthropic does not accept one.
+                let is_user = matches!(message.role, Role::User);
                 let mut content = Vec::new();
                 for (index, part) in message.parts.iter().enumerate() {
                     let cache_control = is_marked(index).then_some(EPHEMERAL);
@@ -541,11 +545,15 @@ fn build_wire_messages(
                             text: summary.clone(),
                             cache_control,
                         }),
-                        MessagePart::Image { media_type, data, .. } => {
-                            content.push(WireBlock::Image {
-                                source: WireImageSource::base64(media_type, data),
-                                cache_control,
-                            });
+                        MessagePart::Image {
+                            media_type, data, ..
+                        } => {
+                            if is_user {
+                                content.push(WireBlock::Image {
+                                    source: WireImageSource::base64(media_type, data),
+                                    cache_control,
+                                });
+                            }
                         }
                         MessagePart::ToolResult {
                             call_id,
@@ -1360,6 +1368,163 @@ mod tests {
                 {"type": "tool_result", "tool_use_id": "toolu_1", "content": "content", "is_error": true}
             ]})
         );
+    }
+
+    #[test]
+    fn user_text_and_images_serialize_as_ordered_anthropic_content_blocks() {
+        let mut request = request();
+        request.messages = vec![message(
+            1,
+            Role::User,
+            vec![
+                MessagePart::text("What colour is this?"),
+                MessagePart::image("image/png", "iVBORw0KGgo=", Some("red.png".to_owned())),
+                MessagePart::image("image/jpeg", "/9j/4AAQ", None),
+            ],
+        )];
+        let prepared = PreparedRequest::build(&config(), &request).expect("build request");
+        let body = serde_json::to_value(&prepared.body).expect("serialize body");
+        assert_eq!(
+            body["messages"],
+            json!([{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What colour is this?"},
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": "iVBORw0KGgo="
+                        }
+                    },
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": "/9j/4AAQ"
+                        }
+                    }
+                ]
+            }])
+        );
+    }
+
+    #[test]
+    fn image_only_user_turn_emits_only_image_blocks_without_an_empty_text_block() {
+        let mut request = request();
+        request.messages = vec![message(
+            1,
+            Role::User,
+            vec![MessagePart::image("image/png", "iVBORw0KGgo=", None)],
+        )];
+        let prepared = PreparedRequest::build(&config(), &request).expect("build request");
+        let body = serde_json::to_value(&prepared.body).expect("serialize body");
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([{
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}
+            }])
+        );
+        // No text block was invented for the image-only prompt.
+        assert!(body["messages"][0]["content"]
+            .as_array()
+            .expect("content array")
+            .iter()
+            .all(|block| block["type"] != "text"));
+    }
+
+    #[test]
+    fn cache_breakpoints_on_image_carrying_messages_stay_on_the_marked_part() {
+        let user_id = Uuid::from_u128(1);
+        let mut request = request();
+        request.messages = vec![message(
+            1,
+            Role::User,
+            vec![
+                MessagePart::text("describe"),
+                MessagePart::image("image/png", "iVBORw0KGgo=", Some("a.png".to_owned())),
+                MessagePart::image("image/png", "iVBORw0KGgo=", Some("b.png".to_owned())),
+            ],
+        )];
+        // The core runtime marks only cacheable parts (the text at index 0);
+        // the images after it stay uncached but still serialize intact.
+        request.prompt_cache_breakpoints = vec![
+            PromptCacheBreakpoint::SystemPrompt,
+            PromptCacheBreakpoint::Message {
+                message_id: user_id,
+                part_index: 0,
+            },
+        ];
+        let prepared = PreparedRequest::build(&config(), &request).expect("build request");
+        let body = serde_json::to_value(&prepared.body).expect("serialize body");
+        let content = body["messages"][0]["content"]
+            .as_array()
+            .expect("content array");
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[0]["cache_control"], json!({"type": "ephemeral"}));
+        assert!(content[1].get("cache_control").is_none());
+        assert!(content[2].get("cache_control").is_none());
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[2]["type"], "image");
+
+        // A caller that explicitly marks an image part gets the marker on that
+        // image block (Anthropic accepts cache_control on image blocks).
+        let mut image_marked = request;
+        image_marked.prompt_cache_breakpoints = vec![PromptCacheBreakpoint::Message {
+            message_id: user_id,
+            part_index: 2,
+        }];
+        let prepared = PreparedRequest::build(&config(), &image_marked).expect("build request");
+        let body = serde_json::to_value(&prepared.body).expect("serialize body");
+        let content = body["messages"][0]["content"]
+            .as_array()
+            .expect("content array");
+        assert!(content[0].get("cache_control").is_none());
+        assert!(content[1].get("cache_control").is_none());
+        assert_eq!(content[2]["cache_control"], json!({"type": "ephemeral"}));
+    }
+
+    #[test]
+    fn stray_images_on_assistant_and_tool_rows_are_ignored() {
+        let mut request = request();
+        request.messages = vec![
+            message(1, Role::User, vec![MessagePart::text("hi")]),
+            message(
+                2,
+                Role::Assistant,
+                vec![
+                    MessagePart::text("answer"),
+                    MessagePart::image("image/png", "iVBORw0KGgo=", None),
+                ],
+            ),
+            message(
+                3,
+                Role::Tool,
+                vec![
+                    MessagePart::tool_result("toolu_1", "read", "content", false, false),
+                    MessagePart::image("image/png", "iVBORw0KGgo=", None),
+                ],
+            ),
+        ];
+        let prepared = PreparedRequest::build(&config(), &request).expect("build request");
+        let body = serde_json::to_value(&prepared.body).expect("serialize body");
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([{"type": "text", "text": "answer"}])
+        );
+        assert_eq!(
+            body["messages"][2]["content"],
+            json!([{
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "content",
+                "is_error": false
+            }])
+        );
+        assert!(!body.to_string().contains("\"image\""));
     }
 
     #[test]

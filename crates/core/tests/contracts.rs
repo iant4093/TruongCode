@@ -62,6 +62,8 @@ fn every_message_part_variant_survives_json_round_trip() {
         MessagePart::reasoning("unsigned", None),
         MessagePart::tool_call("call-1", "read", json!({ "path": "a.txt" })),
         MessagePart::tool_result("call-1", "read", "1: hello", false, false),
+        MessagePart::image("image/png", "iVBORw0KGgo=", Some("red.png".to_owned())),
+        MessagePart::image("image/jpeg", "/9j/4AAQ", None),
         MessagePart::compaction("short summary", target),
         MessagePart::step_meta("claude-sonnet-4-5", 10, 20, 3, 4, 0.25),
     ];
@@ -79,6 +81,44 @@ fn every_message_part_variant_survives_json_round_trip() {
     assert!(unsigned.get("signature").is_none());
     let signed = serde_json::to_value(&parts[1]).expect("serialize signed reasoning");
     assert_eq!(signed["signature"], json!("sig-123"));
+}
+
+#[test]
+fn image_part_has_the_image_kind_and_optional_name_shape() {
+    let named = MessagePart::image("image/png", "iVBORw0KGgo=", Some("red.png".to_owned()));
+    assert_eq!(named.kind(), "image");
+    assert_eq!(
+        serde_json::to_value(&named).expect("serialize named image"),
+        json!({
+            "type": "image",
+            "media_type": "image/png",
+            "data": "iVBORw0KGgo=",
+            "name": "red.png"
+        })
+    );
+    let unnamed = MessagePart::image("image/webp", "UklGRg==", None);
+    assert_eq!(unnamed.kind(), "image");
+    let encoded = serde_json::to_value(&unnamed).expect("serialize unnamed image");
+    assert_eq!(
+        encoded,
+        json!({"type": "image", "media_type": "image/webp", "data": "UklGRg=="})
+    );
+    assert!(encoded.get("name").is_none());
+    // `name` is optional when deserializing older/hand-written payloads.
+    let decoded: MessagePart = serde_json::from_value(json!({
+        "type": "image",
+        "media_type": "image/gif",
+        "data": "R0lGODlh"
+    }))
+    .expect("deserialize image without name");
+    assert_eq!(
+        decoded,
+        MessagePart::Image {
+            media_type: "image/gif".to_owned(),
+            data: "R0lGODlh".to_owned(),
+            name: None
+        }
+    );
 }
 
 #[test]

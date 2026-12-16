@@ -25,6 +25,7 @@
 //! [`AppRuntime::shutdown`] before replacing the application bundle.
 
 pub mod app;
+pub mod attachments;
 pub mod bridge;
 pub mod clipboard;
 pub mod commands;
@@ -46,6 +47,7 @@ mod terminal_tests;
 mod tests;
 
 pub use app::{AppRuntime, DesktopOptions, WORKSPACE_ENV_VAR};
+pub use attachments::{AttachmentInput, ReadImageAttachment};
 pub use bridge::{EventSink, TauriEventSink, AGENT_EVENT_NAME};
 pub use commands::{
     add_permission_rule, apply_opencode_mcp_import, bootstrap, cancel_turn, compact_now,
@@ -53,8 +55,8 @@ pub use commands::{
     get_composer_menu, get_home_overview, get_settings_overview, get_setup_info, list_models,
     list_projects, list_sessions, list_workspace_tree, load_session, new_session, open_in_editor,
     open_in_editors, open_session_anywhere, open_workspace, preview_opencode_mcp_import,
-    read_clipboard_text, read_workspace_file, remove_permission_rule, rename_session,
-    reply_permission, reveal_in_file_manager, review_session, search_sessions,
+    read_clipboard_text, read_image_attachment, read_workspace_file, remove_permission_rule,
+    rename_session, reply_permission, reveal_in_file_manager, review_session, search_sessions,
     search_workspace_files, send_prompt, set_mcp_server_enabled, set_model, set_permission,
     set_reasoning_effort, set_title_model, switch_mode, undo_snapshot, upsert_mcp_server,
     workspace_relative_path, write_session_export,
@@ -192,6 +194,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             send_prompt,
+            read_image_attachment,
             cancel_turn,
             reply_permission,
             switch_mode,

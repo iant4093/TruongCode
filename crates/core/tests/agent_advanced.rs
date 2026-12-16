@@ -31,9 +31,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use opencode_core::agent::{
-    AgentError, AgentRunner, AgentRunnerConfig, AllowAllPermissionRequester, MessageStore,
-    NoopFileTracker, NoopSnapshotManager, SessionInfo, SessionSpec, SubagentConfig, TurnOutcome,
-    DEFAULT_EXPLORE_SYSTEM_PROMPT, EXPLORE_AGENT, SUBAGENT_TOOL_NAME, TITLE_FALLBACK_CHARS,
+    AgentError, AgentRunner, AgentRunnerConfig, AllowAllPermissionRequester, ImageAttachment,
+    MessageStore, NoopFileTracker, NoopSnapshotManager, SessionInfo, SessionSpec, SubagentConfig,
+    TurnOutcome, DEFAULT_EXPLORE_SYSTEM_PROMPT, EXPLORE_AGENT, SUBAGENT_TOOL_NAME,
+    TITLE_FALLBACK_CHARS,
 };
 use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
 use opencode_core::message::{Message, MessagePart, Role, TokenUsage};
@@ -910,6 +911,16 @@ impl Harness {
 
     async fn run(&mut self, prompt: &str) -> Result<TurnOutcome, AgentError> {
         let outcome = self.runner.run_turn(prompt).await;
+        self.drain_events();
+        outcome
+    }
+
+    async fn run_with_images(
+        &mut self,
+        prompt: &str,
+        images: Vec<ImageAttachment>,
+    ) -> Result<TurnOutcome, AgentError> {
+        let outcome = self.runner.run_turn_with_images(prompt, images).await;
         self.drain_events();
         outcome
     }
@@ -2242,6 +2253,85 @@ async fn auto_compaction_uses_the_configured_cheap_explore_model() {
 // ===========================================================================
 
 #[tokio::test]
+async fn compaction_summarizer_replaces_image_parts_with_text_notes() {
+    let probe = ProbeTool::new("probe");
+    let cheap_model = cheap_model();
+    let cheap = Arc::new(ScriptedProvider::new(vec![Script::ok(vec![
+        text("SUMMARY OF IMAGE TURN"),
+        done(),
+    ])]));
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("c1", "probe"),
+                call_args("c1", "{}"),
+                usage(700, 100),
+                done(),
+            ]),
+            Script::ok(vec![text("final"), usage(10, 5), done()]),
+        ])
+        .with_model(model_with_context(1000))
+        .with_compaction_threshold(0.8)
+        .with_tools(vec![probe.tool()])
+        .with_subagent(SubagentConfig::new(
+            Arc::clone(&cheap) as Arc<dyn Provider>,
+            cheap_model.clone(),
+        )),
+    );
+
+    let outcome = h
+        .run_with_images(
+            "look at this diagram",
+            vec![ImageAttachment {
+                media_type: "image/png".to_owned(),
+                data: "iVBORw0KGgo=".to_owned(),
+                name: Some("diagram.png".to_owned()),
+            }],
+        )
+        .await
+        .expect("turn completes");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+
+    // The text-only cheap summarizer never sees image bytes; the attachment is
+    // represented by a short textual note instead.
+    let cheap_requests = cheap.requests();
+    assert_eq!(cheap_requests.len(), 1);
+    assert!(cheap_requests[0]
+        .messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .all(|part| !matches!(part, MessagePart::Image { .. })));
+    assert!(cheap_requests[0]
+        .messages
+        .iter()
+        .any(|message| text_of(message).contains("[image attachment: diagram.png]")));
+    // After compaction the provider view is the summary + post-cutoff messages
+    // (the image-bearing prompt is now covered by the summary and no longer
+    // resent); the original image part stays persisted in the canonical history.
+    let post = &h.requests()[1];
+    assert!(post
+        .messages
+        .iter()
+        .any(|message| message.parts.iter().any(|part| matches!(
+            part,
+            MessagePart::Compaction { summary, .. } if summary.contains("SUMMARY OF IMAGE TURN")
+        ))));
+    assert!(post
+        .messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .all(|part| !matches!(part, MessagePart::Image { .. })));
+    assert!(h
+        .messages(h.session_id)
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .any(|part| matches!(
+            part,
+            MessagePart::Image { name: Some(name), .. } if name == "diagram.png"
+        )));
+}
+
+#[tokio::test]
 async fn explicit_compact_now_with_empty_history_returns_none() {
     let h = harness(Options::new(vec![]));
     let result = h
@@ -2624,6 +2714,75 @@ async fn first_completed_turn_generates_and_persists_a_title() {
         vec![(1, TurnStopReason::Completed)]
     );
     assert!(errors(h.events()).is_empty());
+}
+
+#[tokio::test]
+async fn image_only_first_turn_uses_the_image_name_for_the_title_fallback() {
+    let store = Arc::new(TestStore::new());
+    let session_id = Uuid::new_v4();
+    store.seed_session(session_id, "", AgentMode::Build);
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("A red square."), done()])])
+            .with_store(store)
+            .with_session_id(session_id),
+    );
+
+    let outcome = h
+        .run_with_images(
+            "",
+            vec![ImageAttachment {
+                media_type: "image/png".to_owned(),
+                data: "iVBORw0KGgo=".to_owned(),
+                name: Some("red.png".to_owned()),
+            }],
+        )
+        .await
+        .expect("image-only turn completes");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+
+    let updated = h.wait_for_session_updated().await;
+    match updated {
+        AgentEvent::SessionUpdated { title, .. } => {
+            assert_eq!(title.as_deref(), Some("Image: red.png"));
+        }
+        other => panic!("expected SessionUpdated, got {other:?}"),
+    }
+    assert_eq!(
+        h.store.title(h.session_id).as_deref(),
+        Some("Image: red.png")
+    );
+}
+
+#[tokio::test]
+async fn image_only_first_turn_without_a_name_uses_the_generic_image_title() {
+    let store = Arc::new(TestStore::new());
+    let session_id = Uuid::new_v4();
+    store.seed_session(session_id, "", AgentMode::Build);
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("An image."), done()])])
+            .with_store(store)
+            .with_session_id(session_id),
+    );
+
+    let outcome = h
+        .run_with_images(
+            "",
+            vec![ImageAttachment {
+                media_type: "image/png".to_owned(),
+                data: "iVBORw0KGgo=".to_owned(),
+                name: None,
+            }],
+        )
+        .await
+        .expect("image-only turn completes");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    let updated = h.wait_for_session_updated().await;
+    match updated {
+        AgentEvent::SessionUpdated { title, .. } => {
+            assert_eq!(title.as_deref(), Some("Image"));
+        }
+        other => panic!("expected SessionUpdated, got {other:?}"),
+    }
 }
 
 #[tokio::test]

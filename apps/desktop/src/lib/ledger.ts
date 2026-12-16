@@ -7,6 +7,7 @@
 // a bootstrapped transcript render with the exact same components.
 
 import type {
+  ImageAttachmentInput,
   LspDiagnostic,
   MessageDto,
   PermissionRequest,
@@ -118,6 +119,13 @@ export interface TurnRequest {
   id: string | null;
   text: string;
   createdAt: number | null;
+  /**
+   * User image parts attached to this request (T34), in message order.
+   * Omitted for text-only turns so existing request shapes stay unchanged.
+   * Optimistic turns carry the staged images and the resynced turn carries
+   * the persisted `image` parts (raw base64 + MIME + optional display name).
+   */
+  images?: ImageAttachmentInput[];
 }
 
 /** One ledger card: a user request and everything the assistant did for it. */
@@ -509,11 +517,28 @@ export function buildTurnsFromMessages(
         (part): part is Extract<MessageDto['parts'][number], { type: 'step_meta' }> =>
           part.type === 'step_meta',
       );
-      if (texts.length > 0) {
+      const images = message.parts.filter(
+        (part): part is Extract<MessageDto['parts'][number], { type: 'image' }> =>
+          part.type === 'image' &&
+          typeof part.data === 'string' &&
+          part.data.length > 0 &&
+          typeof part.media_type === 'string' &&
+          part.media_type.length > 0,
+      );
+      if (texts.length > 0 || images.length > 0) {
         const request: TurnRequest = {
           id: message.id,
           text: texts.map((part) => part.text).join('\n\n'),
           createdAt: message.created_at,
+          ...(images.length > 0
+            ? {
+                images: images.map((image) => ({
+                  media_type: image.media_type,
+                  data: image.data,
+                  ...(image.name ? { name: image.name } : {}),
+                })),
+              }
+            : {}),
         };
         const turn = startTurn(`turn-${message.id}`, request, message.created_at);
         for (const compaction of compactions) {
@@ -563,6 +588,10 @@ export function buildTurnsFromMessages(
           case 'step_meta':
             addStepMetaDraft(turn, part);
             break;
+          // Images are user attachments only; a stray assistant image part is
+          // ignored rather than rendered as assistant prose.
+          case 'image':
+            break;
         }
       }
       continue;
@@ -580,6 +609,8 @@ export function buildTurnsFromMessages(
             break;
           case 'compaction':
             appendBlockDraft(turn, { kind: 'compaction', summary: part.summary });
+            break;
+          case 'image':
             break;
           default:
             break;

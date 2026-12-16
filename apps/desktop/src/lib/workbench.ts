@@ -19,6 +19,7 @@
 import type {
   AgentEvent,
   AgentMode,
+  ImageAttachmentInput,
   LspDiagnostic,
   ModelDto,
   PermissionRequest,
@@ -470,10 +471,24 @@ export function beginOptimisticTurn(
   state: WorkbenchState,
   prompt: string,
   now: number = Date.now(),
+  images: readonly ImageAttachmentInput[] = [],
 ): WorkbenchState {
   const counter = state.counter + 1;
   const id = `optimistic-${counter}`;
-  const turn = createTurn(id, { id: null, text: prompt, createdAt: now }, now);
+  const request =
+    images.length > 0
+      ? {
+          id: null,
+          text: prompt,
+          createdAt: now,
+          images: images.map((image) => ({
+            media_type: image.media_type,
+            data: image.data,
+            ...(image.name ? { name: image.name } : {}),
+          })),
+        }
+      : { id: null, text: prompt, createdAt: now };
+  const turn = createTurn(id, request, now);
   return {
     ...state,
     counter,

@@ -374,6 +374,9 @@ fn convert_message(message: &Message, out: &mut Vec<WireMessage>) {
         Role::Tool => "user",
     };
     let is_assistant = matches!(message.role, Role::Assistant);
+    // Image parts are only meaningful on user turns; ignore stray images on
+    // assistant, tool and system rows.
+    let is_user = matches!(message.role, Role::User);
     let mut aggregate = PendingWireMessage::new(role, is_assistant);
 
     for part in &message.parts {
@@ -393,8 +396,10 @@ fn convert_message(message: &Message, out: &mut Vec<WireMessage>) {
                 },
             }),
             MessagePart::Compaction { summary, .. } => aggregate.text.push(summary.clone()),
-            MessagePart::Image { media_type, data, .. } => {
-                if !is_assistant {
+            MessagePart::Image {
+                media_type, data, ..
+            } => {
+                if is_user {
                     aggregate.images.push(WireContentPart::ImageUrl {
                         image_url: WireImageUrl {
                             url: format!("data:{media_type};base64,{data}"),
@@ -1088,6 +1093,179 @@ fn jitter_fraction() -> f64 {
         .unwrap_or(0);
     let mixed = nanos.wrapping_mul(2_654_435_761);
     0.5 + f64::from(mixed % 1000) / 2000.0
+}
+
+#[cfg(test)]
+mod image_wire_tests {
+    use super::build_request_body;
+    use opencode_core::message::{Message, MessagePart, Role};
+    use opencode_core::provider::CompletionRequest;
+    use serde_json::{json, Value};
+    use uuid::Uuid;
+
+    fn message(id: u128, role: Role, parts: Vec<MessagePart>) -> Message {
+        Message {
+            id: Uuid::from_u128(id),
+            session_id: Uuid::from_u128(0x0a11_a000),
+            role,
+            parts,
+            created_at: 1_700_000_000_000,
+        }
+    }
+
+    fn request(messages: Vec<Message>) -> CompletionRequest {
+        CompletionRequest {
+            model_id: "gpt-4.1".to_owned(),
+            system_prompt: "You are helpful.".to_owned(),
+            messages,
+            tools: Vec::new(),
+            max_tokens: 1_024,
+            temperature: None,
+            reasoning_effort: None,
+            prompt_cache_breakpoints: Vec::new(),
+        }
+    }
+
+    fn body(messages: Vec<Message>) -> Value {
+        serde_json::to_value(build_request_body(&request(messages))).expect("serialize body")
+    }
+
+    #[test]
+    fn user_text_and_images_use_ordered_content_parts_with_data_urls() {
+        let body = body(vec![message(
+            1,
+            Role::User,
+            vec![
+                MessagePart::text("What colour is this?"),
+                MessagePart::image("image/png", "iVBORw0KGgo=", Some("red.png".to_owned())),
+                MessagePart::image("image/webp", "UklGRg==", None),
+            ],
+        )]);
+        assert_eq!(body["messages"][0]["role"], "system");
+        // Text-only system content keeps the historical plain-string shape.
+        assert_eq!(body["messages"][0]["content"], "You are helpful.");
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([
+                {"type": "text", "text": "What colour is this?"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/webp;base64,UklGRg=="}
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn image_only_user_turn_has_no_text_part() {
+        let body = body(vec![message(
+            1,
+            Role::User,
+            vec![MessagePart::image("image/png", "iVBORw0KGgo=", None)],
+        )]);
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([{
+                "type": "image_url",
+                "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}
+            }])
+        );
+    }
+
+    #[test]
+    fn text_only_messages_keep_plain_string_content() {
+        let body = body(vec![
+            message(1, Role::User, vec![MessagePart::text("hello")]),
+            message(2, Role::Assistant, vec![MessagePart::text("hi there")]),
+        ]);
+        assert_eq!(body["messages"][1]["content"], "hello");
+        assert_eq!(body["messages"][2]["content"], "hi there");
+        assert!(body["messages"][1]["content"].is_string());
+        assert!(body["messages"][2]["content"].is_string());
+    }
+
+    #[test]
+    fn stray_images_on_assistant_and_tool_rows_are_ignored_and_tool_messages_stay_text() {
+        let body = body(vec![
+            message(1, Role::User, vec![MessagePart::text("hi")]),
+            message(
+                2,
+                Role::Assistant,
+                vec![
+                    MessagePart::text("calling tool"),
+                    MessagePart::image("image/png", "iVBORw0KGgo=", None),
+                ],
+            ),
+            message(
+                3,
+                Role::Tool,
+                vec![
+                    MessagePart::tool_result("call_1", "read", "file body", false, false),
+                    MessagePart::image("image/png", "iVBORw0KGgo=", None),
+                ],
+            ),
+        ]);
+        // Assistant with text keeps the plain string and drops the stray image.
+        assert_eq!(body["messages"][2]["role"], "assistant");
+        assert_eq!(body["messages"][2]["content"], "calling tool");
+        // Tool results keep their dedicated role + plain string content.
+        assert_eq!(
+            body["messages"][3],
+            json!({
+                "role": "tool",
+                "content": "file body",
+                "tool_call_id": "call_1"
+            })
+        );
+        assert!(!body.to_string().contains("image_url"));
+        assert!(!body.to_string().contains("data:image/png"));
+    }
+
+    #[test]
+    fn adjacent_user_messages_keep_their_own_image_parts() {
+        let body = body(vec![
+            message(
+                1,
+                Role::User,
+                vec![
+                    MessagePart::text("first"),
+                    MessagePart::image("image/png", "iVBORw0KGgo=", None),
+                ],
+            ),
+            message(
+                2,
+                Role::User,
+                vec![
+                    MessagePart::text("second"),
+                    MessagePart::image("image/jpeg", "/9j/4AAQ", None),
+                ],
+            ),
+        ]);
+        let first = body["messages"][1]["content"]
+            .as_array()
+            .expect("content parts array");
+        let second = body["messages"][2]["content"]
+            .as_array()
+            .expect("content parts array");
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0], json!({"type": "text", "text": "first"}));
+        assert_eq!(first[1]["type"], "image_url");
+        assert_eq!(
+            first[1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0], json!({"type": "text", "text": "second"}));
+        assert_eq!(second[1]["type"], "image_url");
+        assert_eq!(
+            second[1]["image_url"]["url"],
+            "data:image/jpeg;base64,/9j/4AAQ"
+        );
+    }
 }
 
 #[cfg(test)]

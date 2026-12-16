@@ -16,6 +16,9 @@ use opencode_core::permission::PermissionDecision;
 use tauri::State;
 
 use crate::app::AppRuntime;
+use crate::attachments::{
+    read_image_attachment as read_image_attachment_file, AttachmentInput, ReadImageAttachment,
+};
 use crate::dto::{
     ComposerMenu, HomeOverview, McpImportApplyResult, McpImportPreview, ModelDto, ProjectDto,
     SendPromptResult, SessionDetail, SessionDto, SessionReview, SettingsOverview, UndoResult,
@@ -34,13 +37,33 @@ pub async fn bootstrap(state: State<'_, Arc<AppRuntime>>) -> Result<WorkspaceSna
     state.inner().bootstrap().await
 }
 
-/// Start a turn for `prompt`; events stream over `"agent-event"`.
+/// Start a turn for `prompt` with optional image attachments; events stream
+/// over `"agent-event"`. `attachments` may be omitted by older callers.
 #[tauri::command]
 pub async fn send_prompt(
     state: State<'_, Arc<AppRuntime>>,
     prompt: String,
+    attachments: Option<Vec<AttachmentInput>>,
 ) -> Result<SendPromptResult, String> {
-    state.inner().send_prompt(&prompt).await
+    match attachments {
+        Some(attachments) if !attachments.is_empty() => {
+            state
+                .inner()
+                .send_prompt_with_attachments(&prompt, &attachments)
+                .await
+        }
+        _ => state.inner().send_prompt(&prompt).await,
+    }
+}
+
+/// Read one dialog-selected image file into validated base64 for composer
+/// staging (T34). Local Tauri command only; the remote server never exposes
+/// it. The path must be absolute, point at a regular PNG/JPEG/WebP/GIF file
+/// within the size cap and match its extension's signature. Image bytes are
+/// never logged.
+#[tauri::command]
+pub async fn read_image_attachment(path: String) -> Result<ReadImageAttachment, String> {
+    read_image_attachment_file(&path)
 }
 
 /// Cancel the active turn (idempotent; `true` when a turn was signalled).

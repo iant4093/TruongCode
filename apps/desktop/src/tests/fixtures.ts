@@ -64,6 +64,17 @@ export function compactionPart(summary: string, cutoff = MESSAGE_ID): MessagePar
   return { type: 'compaction', summary, compacted_up_to_message_id: cutoff };
 }
 
+/** T34: a persisted user image part (raw base64 + MIME, optional filename). */
+export function imagePart(
+  mediaType = 'image/png',
+  data = 'iVBORw0KGgo=',
+  name?: string,
+): MessagePart {
+  return name === undefined
+    ? { type: 'image', media_type: mediaType, data }
+    : { type: 'image', media_type: mediaType, data, name };
+}
+
 export function userMessage(
   id: string,
   text: string,
