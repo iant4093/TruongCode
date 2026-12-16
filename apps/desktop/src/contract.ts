@@ -3242,8 +3242,40 @@ export interface BrowserConsoleEntry {
   stack?: string;
 }
 
-/** T76: network entry kind — fetch, XMLHttpRequest, or failed subresource. */
-export type BrowserNetworkKind = 'fetch' | 'xhr' | 'resource';
+/** T76/T94: network entry kind — fetch, XMLHttpRequest, failed subresource,
+ * or a WebSocket connection (one entry per connection, updated in place). */
+export type BrowserNetworkKind = 'fetch' | 'xhr' | 'resource' | 'websocket';
+
+/** T94: WebSocket connection state (host-validated enum). */
+export type BrowserWebSocketState =
+  | 'connecting'
+  | 'open'
+  | 'closing'
+  | 'closed'
+  | 'error'
+  | 'failed';
+
+/** T94: WebSocket connection metadata. Counts and payload BYTE SIZES only —
+ * message payloads/frames/headers are never captured. UNTRUSTED page data
+ * (`protocol`, `closeReason`, generic `error`); rendered as plain text. */
+export interface BrowserWebSocketInfo {
+  state: BrowserWebSocketState;
+  /** Negotiated subprotocol label (empty when none was negotiated). */
+  protocol: string;
+  /** Successfully sent messages (a `send()` that threw is not counted). */
+  sentMessages: number;
+  receivedMessages: number;
+  /** UTF-8 / binary payload bytes sent (clamped host-side). */
+  sentBytes: number;
+  receivedBytes: number;
+  /** Close code (0 = not closed; 1005/1006 are browser pseudo-codes). */
+  closeCode: number;
+  /** Close reason: untrusted text, control-escaped, single-line, ≤200 chars. */
+  closeReason: string;
+  /** Generic error label (`WebSocket error`, `WebSocket closed abnormally`,
+   * `WebSocket construction failed`) — never raw error text. */
+  error?: string;
+}
 
 /** T88: why a text-like response body snippet was not captured. */
 export type BrowserNetworkBodySkip =
@@ -3255,12 +3287,14 @@ export type BrowserNetworkBodySkip =
   | 'unreadable'
   | 'error';
 
-/** T76/T88: one captured network entry. No request headers, cookies or request
+/** T76/T88/T94: one captured network entry. No request headers, cookies or request
  * bodies exist here; response headers are reduced to a safe content-type label.
  * T88 body fields (`contentType`, `bodySnippet`, `bodyTruncated`, `bodyBytes`,
  * `bodySkipped`) are returned ONLY when the caller asked for `includeBodies`
  * (default false), are text-like responses only, redacted best-effort and
- * capped at 2,000 chars / 2 KiB. UNTRUSTED page data — plain text only. */
+ * capped at 2,000 chars / 2 KiB. T94 adds `ws` metadata for
+ * `kind: 'websocket'` entries only (absent for all other kinds); payload
+ * contents are never captured. UNTRUSTED page data — plain text only. */
 export interface BrowserNetworkEntry {
   id: string;
   seq: number;
@@ -3284,6 +3318,8 @@ export interface BrowserNetworkEntry {
   resourceType?: string;
   /** True when `sizeBytes` is a capped/partial measurement. */
   sizeCapped?: boolean;
+  /** T94: WebSocket metadata; present only for `kind: 'websocket'`. */
+  ws?: BrowserWebSocketInfo;
   /** T88: sanitized response content-type essence (e.g. `application/json`);
    * only with `includeBodies: true`. */
   contentType?: string;

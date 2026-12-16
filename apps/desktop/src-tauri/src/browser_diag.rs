@@ -18,6 +18,14 @@
 //! responses: at most 2,000 characters and 2 KiB of raw body, best-effort
 //! redacted in the page and **re-redacted, re-bounded and re-validated here**
 //! (the host never trusts a snippet, a content type or a truncation flag).
+//! T94 adds **WebSocket connection diagnostics** on the same 250-entry network
+//! ring (one entry per connection, updated in place): `kind: "websocket"` with
+//! a bounded `ws` sub-object (`state` connecting/open/closing/closed/error/
+//! failed, negotiated `protocol`, sent/received message counts and payload
+//! byte sizes, close code/reason and a generic error label). Message payloads
+//! are never stored or read — only their byte length is measured in the page;
+//! the host re-validates every state/count/byte/code/reason and ignores any
+//! body fields a tampered page tries to attach to a WebSocket entry.
 //! Snippets exist on the wire only when the caller passes `include_bodies`
 //! (agent tool / Tauri command) and are omitted entirely by default. Binary,
 //! media, event-stream and >512 KiB bodies are never read; a body is read from
@@ -88,7 +96,51 @@ pub const MAX_DROPPED_REPORTED: usize = 1_000_000;
 /// Console levels accepted from the page and by the `level` filter.
 pub const CONSOLE_LEVELS: [&str; 6] = ["log", "info", "warn", "error", "debug", "exception"];
 /// Network entry kinds accepted from the page.
-pub const NETWORK_KINDS: [&str; 3] = ["fetch", "xhr", "resource"];
+pub const NETWORK_KINDS: [&str; 4] = ["fetch", "xhr", "resource", "websocket"];
+/// T94: WebSocket connection states accepted from the page (and emitted).
+pub const WS_STATES: [&str; 6] = ["connecting", "open", "closing", "closed", "error", "failed"];
+/// T94: maximum characters kept for a WebSocket close reason.
+pub const MAX_WS_REASON_CHARS: usize = 200;
+/// T94: maximum characters kept for a negotiated WebSocket subprotocol label.
+pub const MAX_WS_PROTOCOL_CHARS: usize = 64;
+/// T94: maximum message count accepted per direction (sent / received).
+pub const MAX_WS_MESSAGES: u64 = 1_000_000;
+/// T94: largest WebSocket close code accepted (application range end).
+pub const MAX_WS_CLOSE_CODE: u16 = 4999;
+/// T94: the only generic WebSocket error labels accepted from the page. Raw
+/// error text is never stored for a WebSocket (the browser's error event has
+/// no detail, and a tampered page must not smuggle secrets through it).
+pub const WS_ERROR_LABELS: [&str; 3] = [
+    "WebSocket error",
+    "WebSocket closed abnormally",
+    "WebSocket construction failed",
+];
+
+/// T94: WebSocket connection metadata stored on one network entry. No message
+/// payloads, frames, headers or protocol extension data exist here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSocketInfo {
+    /// `connecting` | `open` | `closing` | `closed` | `error` | `failed`.
+    pub state: String,
+    /// Negotiated subprotocol (`Sec-WebSocket-Protocol`), label-filtered/capped.
+    pub protocol: String,
+    /// Successfully sent messages (a `send()` that threw is not counted).
+    pub sent_messages: u64,
+    /// Received `message` events observed on the socket.
+    pub received_messages: u64,
+    /// UTF-8 / binary payload bytes sent, clamped to [`MAX_SIZE_BYTES`].
+    pub sent_bytes: u64,
+    /// UTF-8 / binary payload bytes received, clamped to [`MAX_SIZE_BYTES`].
+    pub received_bytes: u64,
+    /// Close code (0 = not closed; 1005/1006 are browser pseudo-codes).
+    pub close_code: u16,
+    /// Close reason: untrusted text, control-escaped, single-line, ≤200 chars.
+    pub close_reason: String,
+    /// Generic error label (one of [`WS_ERROR_LABELS`]); never raw error text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
 
 /// One console/exception entry as exposed to tools and the Browser dock.
 /// Field names are camelCase on the wire (matching the in-page payload).
@@ -146,6 +198,11 @@ pub struct NetworkEntry {
     pub resource_type: Option<String>,
     /// True when `size_bytes` is a capped/partial measurement.
     pub size_capped: bool,
+    /// T94: WebSocket metadata — present only for `kind: "websocket"` entries
+    /// (skipped entirely for fetch/XHR/resource entries, so the T76 JSON shape
+    /// is unchanged). Counts/bytes only: no message payloads exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws: Option<WebSocketInfo>,
     /// T88: sanitized essence of the response `content-type` header (e.g.
     /// `application/json`), when bodies were requested and the page saw one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1197,6 +1254,76 @@ fn parse_console_entry(value: &Value, index: usize) -> Option<ConsoleEntry> {
     })
 }
 
+/// T94: sanitize a negotiated WebSocket subprotocol into a small display
+/// label. Only token-ish characters survive; anything else is dropped.
+fn sanitize_ws_protocol(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '/' | '+'))
+        .take(MAX_WS_PROTOCOL_CHARS)
+        .collect()
+}
+
+/// T94: normalize and bound an untrusted WebSocket close reason. Control
+/// characters are escaped (via [`sanitize_text`]) and newlines/tabs become
+/// spaces so the reason stays a single bounded line (≤200 chars).
+fn sanitize_ws_reason(raw: &str) -> String {
+    sanitize_text(raw, MAX_WS_REASON_CHARS).replace(['\n', '\t'], " ")
+}
+
+/// T94: parse and re-validate the WebSocket metadata sub-object. A missing or
+/// malformed `ws` (or an unknown state) drops the whole entry. Counts/bytes are
+/// clamped, the close code is bounded, the protocol/reason are sanitized and
+/// the error is limited to the three generic labels (never raw error text).
+fn parse_ws_info(value: Option<&Value>) -> Option<WebSocketInfo> {
+    let obj = value?.as_object()?;
+    let state = obj
+        .get("state")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    if !WS_STATES.contains(&state.as_str()) {
+        return None;
+    }
+    let protocol = obj
+        .get("protocol")
+        .and_then(Value::as_str)
+        .map(sanitize_ws_protocol)
+        .unwrap_or_default();
+    let count = |key: &str, max: u64| obj.get(key).and_then(Value::as_u64).unwrap_or(0).min(max);
+    let sent_messages = count("sentMessages", MAX_WS_MESSAGES);
+    let received_messages = count("receivedMessages", MAX_WS_MESSAGES);
+    let sent_bytes = count("sentBytes", MAX_SIZE_BYTES);
+    let received_bytes = count("receivedBytes", MAX_SIZE_BYTES);
+    let close_code = obj
+        .get("closeCode")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(MAX_WS_CLOSE_CODE as u64) as u16;
+    let close_reason = obj
+        .get("closeReason")
+        .and_then(Value::as_str)
+        .map(sanitize_ws_reason)
+        .unwrap_or_default();
+    let error = obj
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|label| WS_ERROR_LABELS.contains(label))
+        .map(str::to_owned);
+    Some(WebSocketInfo {
+        state,
+        protocol,
+        sent_messages,
+        received_messages,
+        sent_bytes,
+        received_bytes,
+        close_code,
+        close_reason,
+        error,
+    })
+}
+
 fn parse_network_entry(
     value: &Value,
     index: usize,
@@ -1216,25 +1343,61 @@ fn parse_network_entry(
     if url.is_empty() {
         return None;
     }
-    let method = sanitize_method(obj.get("method").and_then(Value::as_str).unwrap_or("GET"));
-    let pending = obj.get("pending").and_then(Value::as_bool).unwrap_or(false);
-    let status = obj
+    let is_websocket = kind == "websocket";
+    // T94: a websocket entry without a valid `ws` metadata object is corrupt
+    // and dropped; every value in it is re-validated/re-bounded below.
+    let ws = if is_websocket {
+        Some(parse_ws_info(obj.get("ws"))?)
+    } else {
+        None
+    };
+    let method = if is_websocket {
+        // A WebSocket handshake is an HTTP GET; the network row/tool shows WS.
+        "WS".to_owned()
+    } else {
+        sanitize_method(obj.get("method").and_then(Value::as_str).unwrap_or("GET"))
+    };
+    let raw_status = obj
         .get("status")
         .and_then(Value::as_u64)
         .unwrap_or(0)
         .min(999) as u16;
-    // Never trust the page's `ok`: recompute from the bounded status.
-    let ok = !pending && (200..=299).contains(&status);
+    let (pending, status, ok) = match ws.as_ref() {
+        Some(info) => {
+            // State drives pending/ok for WebSockets. Status is normalized so
+            // a connection that never opened cannot claim 101, and an opened
+            // one (open/closing/closed) always reports 101.
+            let pending = matches!(info.state.as_str(), "connecting" | "closing");
+            let status = match info.state.as_str() {
+                "open" | "closing" | "closed" => 101,
+                "error" if raw_status == 101 => 101,
+                _ => 0,
+            };
+            let ok = status == 101 && matches!(info.state.as_str(), "open" | "closed");
+            (pending, status, ok)
+        }
+        None => {
+            let pending = obj.get("pending").and_then(Value::as_bool).unwrap_or(false);
+            // Never trust the page's `ok`: recompute from the bounded status.
+            let ok = !pending && (200..=299).contains(&raw_status);
+            (pending, raw_status, ok)
+        }
+    };
     let duration_ms = obj
         .get("durationMs")
         .and_then(Value::as_u64)
         .unwrap_or(0)
         .min(MAX_DURATION_MS);
-    let size_bytes = obj
-        .get("sizeBytes")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .min(MAX_SIZE_BYTES);
+    // WebSocket payload bytes live in `ws.sentBytes` / `ws.receivedBytes`;
+    // `sizeBytes` is always 0 for a WS entry (never a content length).
+    let size_bytes = if is_websocket {
+        0
+    } else {
+        obj.get("sizeBytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(MAX_SIZE_BYTES)
+    };
     let started_at = clamp_timestamp(obj.get("startedAt"));
     let seq = obj
         .get("seq")
@@ -1244,19 +1407,28 @@ fn parse_network_entry(
         obj.get("id").and_then(Value::as_str).unwrap_or(""),
         format!("n{}", index.saturating_add(1)),
     );
-    let error = obj
-        .get("error")
-        .and_then(Value::as_str)
-        .map(|error| sanitize_text(error, MAX_ERROR_CHARS))
-        .filter(|error| !error.is_empty());
-    let resource_type = obj
-        .get("resourceType")
-        .and_then(Value::as_str)
-        .and_then(sanitize_label);
-    let size_capped = obj
-        .get("sizeCapped")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    // T94: WebSocket errors are only the generic label accepted in `ws.error`;
+    // any raw top-level `error` text is ignored so secrets cannot leak there.
+    let error = if is_websocket {
+        ws.as_ref().and_then(|info| info.error.clone())
+    } else {
+        obj.get("error")
+            .and_then(Value::as_str)
+            .map(|error| sanitize_text(error, MAX_ERROR_CHARS))
+            .filter(|error| !error.is_empty())
+    };
+    let resource_type = if is_websocket {
+        None
+    } else {
+        obj.get("resourceType")
+            .and_then(Value::as_str)
+            .and_then(sanitize_label)
+    };
+    let size_capped = !is_websocket
+        && obj
+            .get("sizeCapped")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     // T88: body fields are parsed ONLY when the caller opted in, and are
     // re-validated/re-redacted/re-bounded here regardless of what the page
     // claims (text-like content type required; unknown skip reasons dropped).
@@ -1265,7 +1437,7 @@ fn parse_network_entry(
     let mut body_truncated = false;
     let mut body_bytes = 0u64;
     let mut body_skipped = None;
-    if include_bodies {
+    if include_bodies && !is_websocket {
         content_type = obj
             .get("contentType")
             .and_then(Value::as_str)
@@ -1327,6 +1499,7 @@ fn parse_network_entry(
         error,
         resource_type,
         size_capped,
+        ws,
         content_type,
         body_snippet,
         body_truncated,
@@ -1587,7 +1760,8 @@ mod tests {
         // The script is embedded at compile time; keep it self-contained and
         // well under a size that would bloat every webview initialization.
         assert!(DIAGNOSTICS_INIT_SCRIPT.len() > 8_000);
-        assert!(DIAGNOSTICS_INIT_SCRIPT.len() < 64_000);
+        // T94 WebSocket capture adds ~12 KB of self-contained wrapper code.
+        assert!(DIAGNOSTICS_INIT_SCRIPT.len() < 80_000);
         for needle in [
             "window.__tcDiag",
             "console[level]",
@@ -1604,6 +1778,10 @@ mod tests {
             "MAX_CONSOLE = 400",
             "MAX_NETWORK = 250",
             "Object.defineProperty(window, '__tcDiag'",
+            "TracedWebSocket",
+            "recordFailedWebSocket",
+            "WebSocket construction failed",
+            "Payload contents are never stored",
         ] {
             assert!(
                 DIAGNOSTICS_INIT_SCRIPT.contains(needle),
@@ -2590,5 +2768,327 @@ mod tests {
             assert!(entry.get(key).is_some(), "missing entry.{key}");
         }
         assert!(entry.get("stack").is_none());
+    }
+
+    fn ws_entry(id: &str, state: &str, status: u16) -> Value {
+        json!({
+            "id": id,
+            "seq": 1,
+            "kind": "websocket",
+            "method": "POST",
+            "url": "ws://user:pass@127.0.0.1:3000/socket?token=abc&room=1#frag",
+            "status": status,
+            "ok": false,
+            "durationMs": 1200,
+            "sizeBytes": 999,
+            "startedAt": 1700000000000u64,
+            "pending": true,
+            "ws": {
+                "state": state,
+                "protocol": "chat",
+                "sentMessages": 2,
+                "receivedMessages": 3,
+                "sentBytes": 17,
+                "receivedBytes": 42,
+                "closeCode": 1000,
+                "closeReason": "bye"
+            }
+        })
+    }
+
+    #[test]
+    fn websocket_entries_parse_state_counts_close_and_recompute_ok() {
+        let mut open = ws_entry("w1", "open", 200);
+        open["ok"] = json!(false);
+        open["pending"] = json!(true);
+        open["ws"]["closeCode"] = json!(0);
+        open["ws"]["closeReason"] = json!("");
+        let mut clean_closed = ws_entry("w2", "closed", 101);
+        clean_closed["ok"] = json!(false);
+        clean_closed["ws"]["closeCode"] = json!(1000);
+        let mut errored = ws_entry("w3", "error", 101);
+        errored["ok"] = json!(true);
+        errored["error"] = json!("raw top-level secret must be ignored");
+        errored["ws"]["error"] = json!("WebSocket error");
+        errored["ws"]["closeCode"] = json!(1006);
+        let mut failed = ws_entry("w4", "failed", 101);
+        failed["ok"] = json!(true);
+        failed["error"] = json!("TypeError: SECRET_WS_PAYLOAD");
+        failed["ws"]["error"] = json!("WebSocket construction failed");
+        failed["ws"]["closeCode"] = json!(0);
+        let mut closing = ws_entry("w5", "closing", 101);
+        closing["ws"]["closeCode"] = json!(0);
+        let mut connecting = ws_entry("w6", "connecting", 101);
+        connecting["ws"]["closeCode"] = json!(0);
+        let missing_ws = json!({
+            "id": "w7", "seq": 7, "kind": "websocket", "url": "ws://127.0.0.1:3000/x",
+            "status": 101, "ok": false, "durationMs": 0, "sizeBytes": 0,
+            "startedAt": 1700000000000u64, "pending": false
+        });
+        let bad_state = json!({
+            "id": "w8", "seq": 8, "kind": "websocket", "url": "ws://127.0.0.1:3000/y",
+            "status": 101, "ok": false, "durationMs": 0, "sizeBytes": 0,
+            "startedAt": 1700000000000u64, "pending": false,
+            "ws": { "state": "hijacked", "protocol": "", "sentMessages": 0,
+                    "receivedMessages": 0, "sentBytes": 0, "receivedBytes": 0,
+                    "closeCode": 0, "closeReason": "" }
+        });
+        let payload = json!({
+            "available": true,
+            "pageUrl": "http://127.0.0.1:3000/",
+            "pageTitle": "WS fixture",
+            "total": 8,
+            "matched": 8,
+            "errors": 0,
+            "dropped": 0,
+            "entries": [open, clean_closed, errored, failed, closing, connecting, missing_ws, bad_state]
+        });
+        let result = parse_network_diagnostics(&payload, "tab_1", &network_query(None, false));
+        assert!(result.instrumented);
+        assert_eq!(
+            result.entries.len(),
+            6,
+            "missing/invalid ws metadata drops the entry"
+        );
+        assert_eq!(result.total, 8);
+        assert_eq!(
+            result.errors, 2,
+            "only error/failed WS entries count as failed"
+        );
+
+        let open = &result.entries[0];
+        assert_eq!(open.kind, "websocket");
+        assert_eq!(open.method, "WS", "host normalizes WS method");
+        assert_eq!(
+            open.url, "ws://127.0.0.1:3000/socket?token=REDACTED&room=1",
+            "WS URL uses the same T76 redaction"
+        );
+        assert_eq!(open.status, 101, "host forces 101 for an open WS");
+        assert!(open.ok, "host recomputes ok from state/status");
+        assert!(!open.pending);
+        assert_eq!(
+            open.size_bytes, 0,
+            "WS payload bytes live in ws, not sizeBytes"
+        );
+        assert_eq!(open.duration_ms, 1200);
+        let ws = open.ws.as_ref().expect("ws metadata");
+        assert_eq!(ws.state, "open");
+        assert_eq!(ws.protocol, "chat");
+        assert_eq!(ws.sent_messages, 2);
+        assert_eq!(ws.received_messages, 3);
+        assert_eq!(ws.sent_bytes, 17);
+        assert_eq!(ws.received_bytes, 42);
+        assert_eq!(ws.close_code, 0);
+        assert_eq!(ws.close_reason, "");
+        assert!(ws.error.is_none());
+        assert!(open.error.is_none());
+
+        let closed = &result.entries[1];
+        assert_eq!(closed.status, 101);
+        assert!(closed.ok);
+        assert!(!closed.pending);
+        assert_eq!(
+            closed.ws.as_ref().map(|ws| ws.state.as_str()),
+            Some("closed")
+        );
+        assert_eq!(closed.ws.as_ref().map(|ws| ws.close_code), Some(1000));
+        assert_eq!(
+            closed.ws.as_ref().map(|ws| ws.close_reason.as_str()),
+            Some("bye")
+        );
+
+        let error = &result.entries[2];
+        assert_eq!(
+            error.status, 101,
+            "an error after open keeps the 101 handshake"
+        );
+        assert!(!error.ok);
+        assert!(!error.pending);
+        assert_eq!(error.error.as_deref(), Some("WebSocket error"));
+        assert_eq!(
+            error.ws.as_ref().and_then(|ws| ws.error.as_deref()),
+            Some("WebSocket error")
+        );
+        assert_eq!(error.ws.as_ref().map(|ws| ws.close_code), Some(1006));
+        assert!(!serde_json::to_string(error)
+            .expect("json")
+            .contains("raw top-level secret"));
+
+        let failed = &result.entries[3];
+        assert_eq!(failed.status, 0);
+        assert!(!failed.ok);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("WebSocket construction failed")
+        );
+        let failed_json = serde_json::to_string(failed).expect("json");
+        assert!(!failed_json.contains("SECRET_WS_PAYLOAD"));
+
+        let closing = &result.entries[4];
+        assert_eq!(closing.status, 101);
+        assert!(closing.pending, "closing is still in flight");
+        assert!(!closing.ok);
+        let connecting = &result.entries[5];
+        assert_eq!(connecting.status, 0);
+        assert!(connecting.pending);
+        assert!(!connecting.ok);
+
+        // failed_only: error + failed only; connecting/closing/open/clean-closed excluded.
+        let failed_only = parse_network_diagnostics(&payload, "tab_1", &network_query(None, true));
+        assert_eq!(
+            failed_only
+                .entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["w3", "w4"]
+        );
+
+        // JSON shape: ws is camelCase; non-WS entries never carry a ws key.
+        let ws_json = serde_json::to_value(open).expect("json");
+        for key in [
+            "state",
+            "protocol",
+            "sentMessages",
+            "receivedMessages",
+            "sentBytes",
+            "receivedBytes",
+            "closeCode",
+            "closeReason",
+        ] {
+            assert!(ws_json["ws"].get(key).is_some(), "missing ws.{key}");
+        }
+        assert!(ws_json.get("ws").is_some());
+        let fetch_payload = json!({
+            "available": true,
+            "entries": [
+                {"id": "n1", "seq": 1, "kind": "fetch", "method": "GET", "url": "http://127.0.0.1:3000/",
+                 "status": 200, "ok": true, "durationMs": 1, "sizeBytes": 2,
+                 "startedAt": 1700000000000u64, "pending": false}
+            ]
+        });
+        let fetch = parse_network_diagnostics(&fetch_payload, "tab_1", &network_query(None, false));
+        let fetch_json = serde_json::to_value(&fetch.entries[0]).expect("json");
+        assert!(fetch_json.get("ws").is_none(), "non-WS entries omit ws");
+    }
+
+    #[test]
+    fn websocket_values_are_bounded_sanitized_and_reject_smuggled_fields() {
+        let long_reason = format!("control\u{0007}\n{}tail", "r".repeat(500));
+        let long_protocol = format!("{}\n<b>", "p".repeat(100));
+        let payload = json!({
+            "available": true,
+            "entries": [
+                {
+                    "id": "w1", "seq": 1, "kind": "websocket", "method": "POST",
+                    "url": "ws://user:pass@127.0.0.1:3000/s?token=abc&x=1#frag",
+                    "status": 999, "ok": true, "durationMs": u64::MAX,
+                    "sizeBytes": u64::MAX, "startedAt": u64::MAX, "pending": false,
+                    "error": "ignored raw error",
+                    "resourceType": "image", "sizeCapped": true,
+                    "contentType": "text/plain", "bodySnippet": "SECRET_WS_PAYLOAD",
+                    "bodyTruncated": true, "bodyBytes": 18, "bodySkipped": "error",
+                    "ws": {
+                        "state": "closed",
+                        "protocol": long_protocol,
+                        "sentMessages": u64::MAX,
+                        "receivedMessages": u64::MAX,
+                        "sentBytes": u64::MAX,
+                        "receivedBytes": u64::MAX,
+                        "closeCode": u64::MAX,
+                        "closeReason": long_reason,
+                        "error": "raw error text that is not a generic label"
+                    }
+                },
+                {
+                    "id": "w2", "seq": 2, "kind": "websocket", "method": "WS",
+                    "url": "ws://[",
+                    "status": 200, "ok": true, "durationMs": 5, "sizeBytes": 0,
+                    "startedAt": 1700000000000u64, "pending": false,
+                    "ws": {
+                        "state": "error", "protocol": 7, "sentMessages": "9",
+                        "receivedMessages": -1, "sentBytes": 1.5, "receivedBytes": null,
+                        "closeCode": -3, "closeReason": 9, "error": "SECRET_WS_PAYLOAD"
+                    }
+                },
+                {
+                    "id": "w3", "seq": 3, "kind": "websocket", "method": "WS",
+                    "url": "ws://127.0.0.1:3000/x",
+                    "status": 101, "ok": false, "durationMs": 5, "sizeBytes": 0,
+                    "startedAt": 1700000000000u64, "pending": false,
+                    "ws": "not-an-object"
+                },
+                {
+                    "id": "w4", "seq": 4, "kind": "websocket", "method": "WS",
+                    "url": "ws://127.0.0.1:3000/y",
+                    "status": 0, "ok": false, "durationMs": 0, "sizeBytes": 0,
+                    "startedAt": 1700000000000u64, "pending": false,
+                    "ws": { "state": "failed" }
+                }
+            ]
+        });
+        let result = parse_network_diagnostics(&payload, "tab_1", &network_body_query(None, None));
+        assert_eq!(result.entries.len(), 3, "non-object ws metadata is dropped");
+        let bounded = &result.entries[0];
+        assert_eq!(bounded.url, "ws://127.0.0.1:3000/s?token=REDACTED&x=1");
+        assert_eq!(bounded.status, 101, "closed forces 101");
+        assert!(bounded.ok);
+        assert_eq!(bounded.duration_ms, MAX_DURATION_MS);
+        assert_eq!(bounded.size_bytes, 0, "sizeBytes is forced to 0 for WS");
+        assert!(bounded.resource_type.is_none());
+        assert!(!bounded.size_capped);
+        assert_eq!(bounded.started_at, MAX_TIMESTAMP_MS);
+        assert!(
+            bounded.error.is_none(),
+            "non-generic ws.error and raw top-level error are dropped"
+        );
+        // include_bodies never applies to WS entries: no body/content-type fields.
+        assert!(bounded.content_type.is_none());
+        assert!(bounded.body_snippet.is_none());
+        assert!(!bounded.body_truncated);
+        assert_eq!(bounded.body_bytes, 0);
+        assert!(bounded.body_skipped.is_none());
+        let ws = bounded.ws.as_ref().expect("ws");
+        assert_eq!(ws.protocol.len(), MAX_WS_PROTOCOL_CHARS);
+        assert!(!ws.protocol.contains('\n'));
+        assert!(!ws.protocol.contains('<'));
+        assert_eq!(ws.sent_messages, MAX_WS_MESSAGES);
+        assert_eq!(ws.received_messages, MAX_WS_MESSAGES);
+        assert_eq!(ws.sent_bytes, MAX_SIZE_BYTES);
+        assert_eq!(ws.received_bytes, MAX_SIZE_BYTES);
+        assert_eq!(ws.close_code, MAX_WS_CLOSE_CODE);
+        assert!(ws.close_reason.chars().count() <= MAX_WS_REASON_CHARS);
+        assert!(ws.close_reason.ends_with('…'));
+        assert!(!ws.close_reason.contains('\n'));
+        assert!(ws.close_reason.contains("\\u0007"));
+        assert!(ws.error.is_none());
+        let serialized = serde_json::to_string(&result).expect("json");
+        assert!(!serialized.contains("SECRET_WS_PAYLOAD"));
+
+        // Malformed field types fall back to safe defaults (no panic).
+        let fallback = &result.entries[1];
+        assert_eq!(
+            fallback.status, 0,
+            "error with non-101 raw status normalizes to 0"
+        );
+        assert!(!fallback.ok);
+        let ws = fallback.ws.as_ref().expect("ws");
+        assert_eq!(ws.protocol, "");
+        assert_eq!(ws.sent_messages, 0);
+        assert_eq!(ws.received_messages, 0);
+        assert_eq!(ws.sent_bytes, 0);
+        assert_eq!(ws.received_bytes, 0);
+        assert_eq!(ws.close_code, 0);
+        assert_eq!(ws.close_reason, "");
+        assert!(ws.error.is_none());
+        assert!(fallback.error.is_none());
+
+        // Minimal ws object: missing optional fields default safely.
+        let minimal = &result.entries[2];
+        assert_eq!(
+            minimal.ws.as_ref().map(|ws| ws.state.as_str()),
+            Some("failed")
+        );
+        assert_eq!(minimal.ws.as_ref().map(|ws| ws.sent_messages), Some(0));
     }
 }

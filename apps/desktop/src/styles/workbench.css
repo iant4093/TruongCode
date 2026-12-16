@@ -21861,6 +21861,15 @@ html[data-resolved-scheme='light'] .review-comment-confirm {
   color: var(--text-muted);
 }
 
+/* T94: cleanly closed WebSocket connection — neutral, not a failure. */
+.browser-diag-status.is-muted {
+  color: var(--text-muted);
+}
+
+.browser-diag-row--network.is-muted {
+  border-left-color: var(--border-subtle);
+}
+
 .browser-diag-main {
   flex: 1;
   min-width: 0;
@@ -22067,6 +22076,30 @@ html[data-resolved-scheme='light'] .review-comment-confirm {
 .browser-diag-muted {
   color: var(--text-muted);
   font-style: italic;
+}
+
+/* T94: WebSocket counts/bytes/close summary and the no-payload note. */
+.browser-diag-ws-counts,
+.browser-diag-ws-close {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  -webkit-user-select: text;
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+
+.browser-diag-ws-note {
+  min-width: 0;
+  font-size: 9.5px;
+  overflow-wrap: anywhere;
+}
+
+.browser-diag-ws-protocol {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .browser-diag-empty {

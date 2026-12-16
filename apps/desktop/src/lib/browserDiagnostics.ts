@@ -11,6 +11,7 @@ import type {
   BrowserConsoleLevel,
   BrowserNetworkDiagnostics,
   BrowserNetworkEntry,
+  BrowserWebSocketInfo,
 } from '../contract';
 
 /** Console filter: everything, errors+exceptions, or one exact level. */
@@ -62,6 +63,11 @@ export function filterConsoleEntries(
 /** True for a settled failed network request (network error, timeout, non-2xx).
  * Pending requests are never "failed" yet; opaque/0-status settled entries are. */
 export function networkEntryFailed(entry: BrowserNetworkEntry): boolean {
+  if (entry.kind === 'websocket' && entry.ws) {
+    // failed = error event / abnormal close / failed construction.
+    // connecting/closing are pending; open/cleanly-closed are not failures.
+    return entry.ws.state === 'error' || entry.ws.state === 'failed';
+  }
   return !entry.pending && !entry.ok;
 }
 
@@ -142,19 +148,42 @@ export function formatNetworkSize(entry: BrowserNetworkEntry): string {
   return formatDiagBytes(entry.sizeBytes, Boolean(entry.sizeCapped));
 }
 
-/** Semantic status tone for colouring the network status/row. */
-export type NetworkStatusTone = 'ok' | 'warn' | 'error' | 'pending';
+/** Semantic status tone for colouring the network status/row. `muted` is the
+ * T94 cleanly-closed WebSocket state (neither success nor failure). */
+export type NetworkStatusTone = 'ok' | 'warn' | 'error' | 'pending' | 'muted';
 
-/** 2xx = ok (green); 3xx/4xx = warn (amber); 0/5xx/failed = error (red). */
+/** 2xx = ok (green); 3xx/4xx = warn (amber); 0/5xx/failed = error (red).
+ * T94 WebSockets: open = ok (101 green); connecting/closing = pending;
+ * cleanly closed = muted; failed = error (red); error with a close code
+ * (abnormal closure) = warn (amber); error without one = error (red). */
 export function networkStatusTone(entry: BrowserNetworkEntry): NetworkStatusTone {
+  if (entry.kind === 'websocket' && entry.ws) {
+    const { state, closeCode } = entry.ws;
+    if (state === 'connecting' || state === 'closing') return 'pending';
+    if (state === 'open') return 'ok';
+    if (state === 'closed') return 'muted';
+    if (state === 'failed') return 'error';
+    return closeCode > 0 ? 'warn' : 'error';
+  }
   if (entry.pending) return 'pending';
   if (entry.ok) return 'ok';
   if (entry.status === 0 || entry.status >= 500) return 'error';
   return 'warn';
 }
 
-/** Status cell text: the HTTP code, `failed` for status 0, `pending` in flight. */
+/** Status cell text: the HTTP code, `failed` for status 0, `pending` in flight.
+ * T94 WebSockets show 101 when open, the close code once closed/abnormal,
+ * `failed` for a failed construction and the state while transitional. */
 export function networkStatusLabel(entry: BrowserNetworkEntry): string {
+  if (entry.kind === 'websocket' && entry.ws) {
+    const { state, closeCode } = entry.ws;
+    if (state === 'connecting') return 'pending';
+    if (state === 'open') return '101';
+    if (state === 'closing') return 'closing';
+    if (state === 'failed') return 'failed';
+    if (state === 'closed') return closeCode > 0 ? String(closeCode) : 'closed';
+    return closeCode > 0 ? String(closeCode) : 'error';
+  }
   if (entry.pending) return 'pending';
   if (entry.status === 0) return 'failed';
   return String(entry.status);
@@ -166,12 +195,72 @@ export function consoleSourceLabel(entry: BrowserConsoleEntry): string {
   return entry.line ? `${entry.source}:${entry.line}` : entry.source;
 }
 
-/** Kind badge text for a network row (`fetch`, `xhr`, `resource/image`, …). */
+/** Kind badge text for a network row (`fetch`, `xhr`, `resource/image`, `WS`). */
 export function networkKindLabel(entry: BrowserNetworkEntry): string {
+  if (entry.kind === 'websocket') return 'WS';
   return entry.kind === 'resource' && entry.resourceType
     ? `resource/${entry.resourceType}`
     : entry.kind;
 }
+
+/** T94: the WebSocket metadata for a WS row, or `undefined` for other kinds. */
+export function networkWebSocketInfo(
+  entry: BrowserNetworkEntry,
+): BrowserWebSocketInfo | undefined {
+  return entry.kind === 'websocket' ? entry.ws : undefined;
+}
+
+/** T94: `sent 2 msgs / 17 B · recv 3 msgs / 42 B` (counts + payload byte sizes
+ * only; no payload content exists to show). Empty for non-WS rows. */
+export function networkWebSocketCountsLabel(entry: BrowserNetworkEntry): string {
+  const ws = networkWebSocketInfo(entry);
+  if (!ws) return '';
+  const sent = `${ws.sentMessages} ${ws.sentMessages === 1 ? 'msg' : 'msgs'} / ${formatDiagBytes(ws.sentBytes)}`;
+  const received = `${ws.receivedMessages} ${ws.receivedMessages === 1 ? 'msg' : 'msgs'} / ${formatDiagBytes(ws.receivedBytes)}`;
+  return `sent ${sent} · recv ${received}`;
+}
+
+/** T94: `close 1000 (bye)` when a close code/reason is known, else ''. */
+export function networkWebSocketCloseLabel(entry: BrowserNetworkEntry): string {
+  const ws = networkWebSocketInfo(entry);
+  if (!ws) return '';
+  const code = ws.closeCode > 0 ? `close ${ws.closeCode}` : '';
+  const reason = ws.closeReason.length > 0 ? `(${ws.closeReason})` : '';
+  const parts = [code, reason].filter((part) => part.length > 0);
+  return parts.join(' ');
+}
+
+/** T94: `protocol json` when a subprotocol was negotiated, else ''. */
+export function networkWebSocketProtocolLabel(entry: BrowserNetworkEntry): string {
+  const ws = networkWebSocketInfo(entry);
+  if (!ws || ws.protocol.length === 0) return '';
+  return `protocol ${ws.protocol}`;
+}
+
+/** T94: human state label for a WS row title/tooltip. */
+export function networkWebSocketStateLabel(entry: BrowserNetworkEntry): string {
+  const ws = networkWebSocketInfo(entry);
+  if (!ws) return '';
+  switch (ws.state) {
+    case 'connecting':
+      return 'Connecting (handshake in flight)';
+    case 'open':
+      return 'Open (handshake succeeded, 101)';
+    case 'closing':
+      return 'Closing (close handshake in flight)';
+    case 'closed':
+      return 'Closed cleanly';
+    case 'error':
+      return ws.closeCode > 0
+        ? `Abnormal close (${ws.closeCode})`
+        : 'WebSocket error';
+    case 'failed':
+      return 'WebSocket construction failed';
+  }
+}
+
+/** T94: explicit note shown on WS rows — payloads are never captured. */
+export const WEB_SOCKET_NO_PAYLOAD_NOTE = 'WebSocket payloads are not captured.';
 
 /** T88: response content-type essence shown as a badge (empty when absent). */
 export function networkContentTypeLabel(entry: BrowserNetworkEntry): string {
@@ -214,6 +303,7 @@ export function networkBodyDetailNote(entry: BrowserNetworkEntry): string {
 
 /** True when the entry carries an expandable body snippet (T88). */
 export function networkEntryHasBody(entry: BrowserNetworkEntry): boolean {
+  if (entry.kind === 'websocket') return false;
   return typeof entry.bodySnippet === 'string' && entry.bodySnippet.length > 0;
 }
 
@@ -233,8 +323,8 @@ export function networkEmptyCopy(
   total: number,
   filter: BrowserNetworkFilter,
 ): string {
-  if (total === 0 || filter === 'all') return 'No network requests yet.';
-  return 'No failed network requests.';
+  if (total === 0 || filter === 'all') return 'No network activity yet.';
+  return 'No failed network activity.';
 }
 
 /** One-line summary for the diagnostics footer ("3 messages · 1 error"). */

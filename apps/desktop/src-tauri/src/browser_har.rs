@@ -8,13 +8,20 @@
 //! * **HAR 1.2 schema** — `log.version: "1.2"`, `log.creator {name, version}`,
 //!   one `pages[]` entry for the current tab (sanitized URL/title metadata),
 //!   and one `entries[]` item per captured network request (fetch / XHR /
-//!   failed subresource), oldest → newest. `request` has empty headers/cookies
+//!   failed subresource / WebSocket connection), oldest → newest. `request` has empty headers/cookies
 //!   and `bodySize: -1`; `response.headers` carries at most a re-validated
 //!   `content-type`; `response.content.text` is the redacted, bounded body
 //!   snippet **only when one was captured** (with `_truncated`/`comment` when
 //!   cut and `_bodySkipped` when skipped); failed entries keep `status: 0` plus
 //!   an `_error` custom field. No request headers/cookies/auth/body and no
 //!   response headers other than the safe content type are ever written.
+//!   T94 WebSocket entries are written as a HAR request `GET` to the redacted
+//!   `ws://`/`wss://` URL with response status 101 (0 when it never opened),
+//!   `content.mimeType: "websocket"`, empty content, and T94 **summary-only**
+//!   extension fields: `_resourceType: "websocket"` and `_webSocket: {state,
+//!   protocol, sentMessages, receivedMessages, sentBytes, receivedBytes,
+//!   closeCode, closeReason, error?}`. No frames, payloads, close frames or
+//!   headers are included (there is no payload data to export).
 //! * **Deterministic materialization** — timestamps are formatted from the
 //!   captured epoch milliseconds (no wall-clock "now" is mixed in), so the same
 //!   diagnostics always produce the same HAR bytes.
@@ -99,8 +106,17 @@ fn har_query_string(url: &str) -> Vec<Value> {
 }
 
 fn har_entry(entry: &NetworkEntry) -> Value {
+    let is_websocket = entry.kind == "websocket";
     let mut request = Map::new();
-    request.insert("method".into(), json!(entry.method));
+    // A WebSocket handshake is an HTTP GET; HAR's `method` stays standard.
+    request.insert(
+        "method".into(),
+        json!(if is_websocket {
+            "GET"
+        } else {
+            entry.method.as_str()
+        }),
+    );
     request.insert("url".into(), json!(entry.url));
     request.insert("httpVersion".into(), json!(""));
     request.insert("cookies".into(), json!([]));
@@ -112,7 +128,9 @@ fn har_entry(entry: &NetworkEntry) -> Value {
     request.insert("headersSize".into(), json!(-1));
     request.insert("bodySize".into(), json!(-1));
 
-    let response_size = if entry.size_bytes > 0 {
+    let response_size = if is_websocket {
+        0
+    } else if entry.size_bytes > 0 {
         entry.size_bytes
     } else {
         entry.body_bytes
@@ -127,7 +145,11 @@ fn har_entry(entry: &NetworkEntry) -> Value {
     content.insert("size".into(), json!(response_size));
     content.insert(
         "mimeType".into(),
-        json!(entry.content_type.clone().unwrap_or_default()),
+        json!(if is_websocket {
+            "websocket".to_owned()
+        } else {
+            entry.content_type.clone().unwrap_or_default()
+        }),
     );
     if let Some(snippet) = entry.body_snippet.as_deref() {
         content.insert("text".into(), json!(snippet));
@@ -171,7 +193,26 @@ fn har_entry(entry: &NetworkEntry) -> Value {
     // Custom HAR fields (the spec reserves `_`-prefixed names). They keep the
     // diagnostics context that a standard HAR has no slot for.
     item.insert("_kind".into(), json!(entry.kind));
-    if let Some(resource_type) = entry.resource_type.as_deref() {
+    if is_websocket {
+        // T94: non-standard summary fields only — counts/bytes/state/close.
+        // No frames or payloads are captured or emitted.
+        item.insert("_resourceType".into(), json!("websocket"));
+        if let Some(ws) = entry.ws.as_ref() {
+            let mut summary = Map::new();
+            summary.insert("state".into(), json!(ws.state));
+            summary.insert("protocol".into(), json!(ws.protocol));
+            summary.insert("sentMessages".into(), json!(ws.sent_messages));
+            summary.insert("receivedMessages".into(), json!(ws.received_messages));
+            summary.insert("sentBytes".into(), json!(ws.sent_bytes));
+            summary.insert("receivedBytes".into(), json!(ws.received_bytes));
+            summary.insert("closeCode".into(), json!(ws.close_code));
+            summary.insert("closeReason".into(), json!(ws.close_reason));
+            if let Some(error) = ws.error.as_deref() {
+                summary.insert("error".into(), json!(error));
+            }
+            item.insert("_webSocket".into(), Value::Object(summary));
+        }
+    } else if let Some(resource_type) = entry.resource_type.as_deref() {
         item.insert("_resourceType".into(), json!(resource_type));
     }
     if entry.pending {
@@ -797,5 +838,178 @@ mod tests {
         assert_eq!(default_query.limit, DEFAULT_NETWORK_LIMIT);
         assert_eq!(MAX_HAR_ENTRIES, MAX_NETWORK_ENTRIES);
         assert_eq!(HAR_VERSION, "1.2");
+    }
+
+    #[test]
+    fn har_websocket_entries_use_summary_extension_and_never_payloads() {
+        let payload = json!({
+            "available": true,
+            "pageUrl": "http://127.0.0.1:3000/ws-fixture",
+            "pageTitle": "T94 WS fixture",
+            "entries": [
+                {
+                    "id": "n1", "seq": 1, "kind": "fetch", "method": "GET",
+                    "url": "http://127.0.0.1:3000/api/ok", "status": 200, "ok": true,
+                    "durationMs": 12, "sizeBytes": 34, "startedAt": 1700000000000u64,
+                    "pending": false
+                },
+                {
+                    "id": "n2", "seq": 2, "kind": "websocket", "method": "WS",
+                    "url": "ws://user:pass@127.0.0.1:3000/socket?token=abc&room=1#frag",
+                    "status": 101, "ok": true, "durationMs": 1200, "sizeBytes": 0,
+                    "startedAt": 1700000000100u64, "pending": false,
+                    "ws": {"state": "open", "protocol": "chat", "sentMessages": 2,
+                           "receivedMessages": 3, "sentBytes": 17, "receivedBytes": 42,
+                           "closeCode": 0, "closeReason": ""}
+                },
+                {
+                    "id": "n3", "seq": 3, "kind": "websocket", "method": "WS",
+                    "url": "ws://127.0.0.1:3000/chat", "status": 101, "ok": true,
+                    "durationMs": 2500, "sizeBytes": 0, "startedAt": 1700000000200u64,
+                    "pending": false,
+                    "ws": {"state": "closed", "protocol": "chat", "sentMessages": 1,
+                           "receivedMessages": 0, "sentBytes": 5, "receivedBytes": 0,
+                           "closeCode": 1000, "closeReason": "bye"}
+                },
+                {
+                    "id": "n4", "seq": 4, "kind": "websocket", "method": "WS",
+                    "url": "ws://127.0.0.1:3000/abnormal", "status": 101, "ok": false,
+                    "durationMs": 300, "sizeBytes": 0, "startedAt": 1700000000300u64,
+                    "pending": false,
+                    "ws": {"state": "error", "protocol": "", "sentMessages": 0,
+                           "receivedMessages": 0, "sentBytes": 0, "receivedBytes": 0,
+                           "closeCode": 1006, "closeReason": "reset by peer",
+                           "error": "WebSocket error"}
+                },
+                {
+                    "id": "n5", "seq": 5, "kind": "websocket", "method": "WS",
+                    "url": "ws://127.0.0.1:3000/bad?token=SECRET_WS_PAYLOAD",
+                    "status": 0, "ok": false, "durationMs": 0, "sizeBytes": 0,
+                    "startedAt": 1700000000400u64, "pending": false,
+                    "contentType": "text/plain", "bodySnippet": "SECRET_WS_PAYLOAD",
+                    "ws": {"state": "failed", "protocol": "", "sentMessages": 0,
+                           "receivedMessages": 0, "sentBytes": 0, "receivedBytes": 0,
+                           "closeCode": 0, "closeReason": "",
+                           "error": "WebSocket construction failed"}
+                }
+            ]
+        });
+        let diag = parse_network_diagnostics(
+            &payload,
+            "tab_1",
+            &NetworkQuery::new(None, Some(250), None, Some(true), None).expect("query"),
+        );
+        assert_eq!(diag.entries.len(), 5);
+        let har = build_har(&diag, "0.1.92");
+        assert_eq!(har["log"]["version"], "1.2");
+        assert_eq!(har["log"]["creator"]["name"], "TruongCode");
+        assert_eq!(har["log"]["creator"]["version"], "0.1.92");
+        let entries = har["log"]["entries"].as_array().expect("entries");
+        assert_eq!(entries.len(), 5);
+
+        // Non-WS entry keeps the T88 shape: no `_webSocket`, standard method.
+        let fetch = &entries[0];
+        assert_eq!(fetch["_kind"], "fetch");
+        assert!(fetch.get("_webSocket").is_none());
+        assert_eq!(fetch["request"]["method"], "GET");
+        assert_eq!(fetch["response"]["status"], 200);
+
+        // Open WebSocket: HAR request is a standard GET; response 101 websocket.
+        let open = &entries[1];
+        assert_eq!(open["request"]["method"], "GET");
+        assert_eq!(
+            open["request"]["url"],
+            "ws://127.0.0.1:3000/socket?token=REDACTED&room=1"
+        );
+        assert_eq!(open["request"]["headers"], json!([]));
+        assert_eq!(open["request"]["cookies"], json!([]));
+        assert_eq!(open["request"]["bodySize"], -1);
+        assert_eq!(
+            open["request"]["queryString"],
+            json!([
+                {"name": "token", "value": "REDACTED"},
+                {"name": "room", "value": "1"}
+            ])
+        );
+        assert_eq!(open["response"]["status"], 101);
+        assert_eq!(open["response"]["headers"], json!([]));
+        assert_eq!(open["response"]["content"]["mimeType"], "websocket");
+        assert_eq!(open["response"]["content"]["size"], 0);
+        assert_eq!(open["response"]["bodySize"], 0);
+        assert!(open["response"]["content"].get("text").is_none());
+        assert_eq!(open["_kind"], "websocket");
+        assert_eq!(open["_resourceType"], "websocket");
+        assert!(open.get("_error").is_none());
+        let summary = open["_webSocket"].as_object().expect("_webSocket summary");
+        assert_eq!(summary["state"], "open");
+        assert_eq!(summary["protocol"], "chat");
+        assert_eq!(summary["sentMessages"], 2);
+        assert_eq!(summary["receivedMessages"], 3);
+        assert_eq!(summary["sentBytes"], 17);
+        assert_eq!(summary["receivedBytes"], 42);
+        assert_eq!(summary["closeCode"], 0);
+        assert_eq!(summary["closeReason"], "");
+        assert!(summary.get("error").is_none());
+        for forbidden in [
+            "frames",
+            "messages",
+            "sentPayload",
+            "receivedPayload",
+            "data",
+        ] {
+            assert!(!summary.contains_key(forbidden), "unexpected {forbidden}");
+        }
+        assert_eq!(open["startedDateTime"], format_har_timestamp(1700000000100));
+        assert_eq!(open["time"], 1200);
+        assert_eq!(open["timings"]["wait"], 1200);
+
+        // Cleanly closed WebSocket: close code/reason in the summary, no error.
+        let closed = &entries[2];
+        assert_eq!(closed["response"]["status"], 101);
+        assert_eq!(closed["_webSocket"]["state"], "closed");
+        assert_eq!(closed["_webSocket"]["closeCode"], 1000);
+        assert_eq!(closed["_webSocket"]["closeReason"], "bye");
+        assert!(closed.get("_error").is_none());
+
+        // Abnormal close: HTTP status stays 101, `_error` carries the generic label.
+        let abnormal = &entries[3];
+        assert_eq!(abnormal["response"]["status"], 101);
+        assert_eq!(abnormal["_webSocket"]["state"], "error");
+        assert_eq!(abnormal["_webSocket"]["closeCode"], 1006);
+        assert_eq!(abnormal["_webSocket"]["error"], "WebSocket error");
+        assert_eq!(abnormal["_error"], "WebSocket error");
+
+        // Failed construction: status 0, `_error`, summary state failed, URL redacted.
+        let failed = &entries[4];
+        assert_eq!(failed["request"]["method"], "GET");
+        assert_eq!(
+            failed["request"]["url"],
+            "ws://127.0.0.1:3000/bad?token=REDACTED"
+        );
+        assert_eq!(failed["response"]["status"], 0);
+        assert_eq!(failed["response"]["content"]["mimeType"], "websocket");
+        assert_eq!(failed["_webSocket"]["state"], "failed");
+        assert_eq!(failed["_error"], "WebSocket construction failed");
+        assert_eq!(
+            failed["_webSocket"]["error"],
+            "WebSocket construction failed"
+        );
+
+        // No payloads anywhere in the serialized HAR; deterministic across builds.
+        let json = har_json(&diag, "0.1.92").expect("har json");
+        assert!(!json.contains("SECRET_WS_PAYLOAD"));
+        assert!(!json.contains("user:pass"));
+        assert!(!json.contains("token=abc"));
+        assert!(!json.contains("_webSocketMessages"));
+        assert_eq!(json, har_json(&diag, "0.1.92").expect("har json"));
+        assert_eq!(har, build_har(&diag, "0.1.92"));
+        // The HAR still validates as HAR 1.2 JSON through the writer's validation.
+        let root = tempfile::tempdir().expect("tempdir");
+        let saved = root.path().join("ws.har");
+        let written = write_har_file(&saved.to_string_lossy(), &json).expect("write har");
+        assert_eq!(written, saved);
+        let persisted = fs::read_to_string(&saved).expect("read back");
+        assert_eq!(persisted, json);
+        assert!(!persisted.contains("SECRET_WS_PAYLOAD"));
     }
 }

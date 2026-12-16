@@ -1,4 +1,4 @@
-/* TruongCode browser diagnostics instrumentation (T76, T88 bodies).
+/* TruongCode browser diagnostics instrumentation (T76, T88 bodies, T94 WebSocket).
  *
  * Installed by the host as a child-webview initialization script (document
  * start, before any page script) and re-evaluated after load as a fallback.
@@ -15,7 +15,12 @@
  *     token patterns and sensitive JSON keys. Binary/media/streaming bodies
  *     are skipped, bodies over 512 KiB are never read, and the snippet is
  *     only returned when the caller passes `includeBodies: true`,
- *   - failed subresources (`img`/`script`/`link`/media capture-phase error).
+ *   - failed subresources (`img`/`script`/`link`/media capture-phase error),
+ *   - WebSocket connections (T94, same 250-entry network ring, one entry per
+ *     connection): open/send/receive/close/error state, message counts and
+ *     payload byte sizes, close code/reason and duration. Message payloads
+ *     (text or binary) are NEVER stored — only their byte length is measured;
+ *     `close()`/`send()` wrap the native methods and rethrow unchanged.
  *
  * Stored URLs strip credentials, the fragment, and token-like query values;
  * text has control characters escaped and is length-capped. Nothing here is
@@ -31,7 +36,7 @@
     return;
   }
 
-  const VERSION = 2;
+  const VERSION = 3;
   const MAX_CONSOLE = 400;
   const MAX_NETWORK = 250;
   const MAX_TEXT = 2000;
@@ -42,6 +47,15 @@
   const MAX_KEYS = 20;
   const MAX_ARRAY = 20;
   const MAX_ERROR = 300;
+  // T94 WebSocket metadata: counts/bytes are clamped, close reasons are
+  // control-escaped and single-line-capped, subprotocols are label-filtered.
+  const MAX_WS_REASON = 200;
+  const MAX_WS_PROTOCOL = 64;
+  const MAX_WS_MESSAGES = 1000000;
+  const MAX_WS_BYTES = 1000000000;
+  const WS_ERR_GENERIC = 'WebSocket error';
+  const WS_ERR_ABNORMAL = 'WebSocket closed abnormally';
+  const WS_ERR_FAILED = 'WebSocket construction failed';
   const SIZE_READ_CAP = 65536;
   const SIZE_READ_TIMEOUT_MS = 1500;
   // T88 response-body snippets: bounded, text-like only, opt-in on read.
@@ -1405,6 +1419,342 @@
     }
   } catch (_) {}
 
+  // -- WebSocket capture (T94) ----------------------------------------------
+  //
+  // One network entry per connection (same 250-entry ring, updated in place
+  // for every open/message/close/error transition so a long-lived socket never
+  // evicts other entries). Only metadata is captured: state, negotiated
+  // protocol, message counts, UTF-8/binary payload byte sizes and close
+  // code/reason. Payload contents are never stored, inspected or copied.
+  //
+  // `window.WebSocket` is replaced by a thin subclass so the native
+  // constructor/methods stay in charge: `send`/`close` call `super` with the
+  // original arguments and return/throw exactly what the native method does.
+  // Static constants are inherited (and copied defensively); instance handler
+  // properties, `addEventListener`/`removeEventListener`, `instanceof`,
+  // binaryType/readyState/url/protocol/extensions/bufferedAmount are all the
+  // native ones. Our open/message/close/error listeners are added in the
+  // constructor (before any user listener) and never call preventDefault,
+  // stopPropagation or mutate the event.
+
+  const wsClamp = (value, max) => {
+    try {
+      if (typeof value !== 'number' || !isFinite(value) || value < 0) return 0;
+      return Math.min(max, Math.floor(value));
+    } catch (_) {
+      return 0;
+    }
+  };
+
+  const wsPending = (entry) => {
+    try {
+      return entry.ws.state === 'connecting' || entry.ws.state === 'closing';
+    } catch (_) {
+      return false;
+    }
+  };
+
+  // `ok` keeps the T76 meaning "useful success": a WS entry is ok once its
+  // handshake opened (101) and it did not end in an error/abnormal close.
+  const wsOk = (entry) => {
+    try {
+      return (
+        entry.status === 101 && (entry.ws.state === 'open' || entry.ws.state === 'closed')
+      );
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const wsSync = (entry) => {
+    try {
+      entry.pending = wsPending(entry);
+      entry.ok = wsOk(entry);
+      if (
+        entry.ws.state === 'connecting' ||
+        entry.ws.state === 'open' ||
+        entry.ws.state === 'closing'
+      ) {
+        entry.durationMs = Math.max(0, Math.min(86400000, now() - entry.startedAt));
+      }
+    } catch (_) {}
+  };
+
+  const wsProtocolLabel = (value) => {
+    let text = '';
+    try {
+      text = String(value === null || value === undefined ? '' : value).trim();
+    } catch (_) {
+      return '';
+    }
+    text = text.replace(/[^A-Za-z0-9._\-/+]/g, '').slice(0, MAX_WS_PROTOCOL);
+    return text;
+  };
+
+  const wsReasonLabel = (value) => {
+    let text = '';
+    try {
+      text = cleanText(value, MAX_WS_REASON);
+    } catch (_) {
+      return '';
+    }
+    return text.replace(/[\n\t]/g, ' ');
+  };
+
+  // Byte length of a sent/received payload without retaining its content.
+  // text -> UTF-8 bytes; Blob -> .size; ArrayBuffer/ArrayBufferView ->
+  // .byteLength; anything else -> 0 (unknown size, never guessed).
+  const wsPayloadBytes = (data) => {
+    try {
+      if (typeof data === 'string') return Math.min(MAX_WS_BYTES, utf8Length(data));
+      if (BlobCtor && data instanceof BlobCtor) return wsClamp(data.size, MAX_WS_BYTES);
+      if (data && typeof data.byteLength === 'number') {
+        return wsClamp(data.byteLength, MAX_WS_BYTES);
+      }
+      if (data && typeof data.size === 'number') return wsClamp(data.size, MAX_WS_BYTES);
+    } catch (_) {}
+    return 0;
+  };
+
+  const wsCloseCode = (value) => {
+    try {
+      if (typeof value !== 'number' || !isFinite(value) || value <= 0) return 0;
+      return Math.max(0, Math.min(4999, Math.floor(value)));
+    } catch (_) {
+      return 0;
+    }
+  };
+
+  const newWsMeta = () => ({
+    state: 'connecting',
+    protocol: '',
+    sentMessages: 0,
+    receivedMessages: 0,
+    sentBytes: 0,
+    receivedBytes: 0,
+    closeCode: 0,
+    closeReason: '',
+    error: '',
+  });
+
+  const newWebSocketEntry = (rawUrl) => {
+    const entry = startNetwork('websocket', 'WS', rawUrl);
+    entry.pending = true;
+    entry.ok = false;
+    entry.ws = newWsMeta();
+    return entry;
+  };
+
+  // A constructor that throws still records one failed attempt with the
+  // sanitized URL it was given (no URL at all -> nothing useful to record).
+  const recordFailedWebSocket = (rawUrl) => {
+    try {
+      if (!sanitizeUrl(rawUrl)) return;
+      const entry = newWebSocketEntry(rawUrl);
+      entry.pending = false;
+      entry.ok = false;
+      entry.status = 0;
+      entry.ws.state = 'failed';
+      entry.ws.error = WS_ERR_FAILED;
+      entry.error = WS_ERR_FAILED;
+      wsSync(entry);
+    } catch (_) {}
+  };
+
+  // Observe one live socket. Listeners are attached in the constructor, before
+  // page code can add its own; they only count and never alter the event.
+  const observeWebSocket = (socket, rawUrl, meta) => {
+    const entry = newWebSocketEntry('');
+    try {
+      // Prefer the normalized absolute URL the native socket exposes.
+      let absolute = '';
+      try {
+        if (typeof socket.url === 'string' && socket.url) absolute = socket.url;
+      } catch (_) {}
+      entry.url = sanitizeUrl(absolute || rawUrl);
+      if (meta) meta.set(socket, entry);
+      socket.addEventListener('open', function () {
+        try {
+          const ws = entry.ws;
+          ws.state = 'open';
+          try {
+            ws.protocol = wsProtocolLabel(socket.protocol);
+          } catch (_) {}
+          entry.status = 101;
+          wsSync(entry);
+        } catch (_) {}
+      });
+      socket.addEventListener('message', function (event) {
+        try {
+          const ws = entry.ws;
+          let data;
+          try {
+            data = event ? event.data : undefined;
+          } catch (_) {
+            data = undefined;
+          }
+          ws.receivedMessages = Math.min(MAX_WS_MESSAGES, ws.receivedMessages + 1);
+          ws.receivedBytes = Math.min(MAX_WS_BYTES, ws.receivedBytes + wsPayloadBytes(data));
+          if (ws.state === 'connecting') {
+            ws.state = 'open';
+            entry.status = 101;
+          }
+          if (!ws.protocol) {
+            try {
+              ws.protocol = wsProtocolLabel(socket.protocol);
+            } catch (_) {}
+          }
+          wsSync(entry);
+        } catch (_) {}
+      });
+      socket.addEventListener('error', function () {
+        try {
+          const ws = entry.ws;
+          if (ws.state !== 'closed' && ws.state !== 'failed') {
+            ws.state = 'error';
+            if (!ws.error) ws.error = WS_ERR_GENERIC;
+            entry.error = ws.error;
+          }
+          wsSync(entry);
+        } catch (_) {}
+      });
+      socket.addEventListener('close', function (event) {
+        try {
+          const ws = entry.ws;
+          let code = 0;
+          let reason = '';
+          let wasClean = false;
+          try {
+            code = wsCloseCode(event ? event.code : 0);
+            reason = wsReasonLabel(event ? event.reason : '');
+            wasClean = !!(event && event.wasClean === true);
+          } catch (_) {}
+          ws.closeCode = code;
+          ws.closeReason = reason;
+          if (!ws.protocol) {
+            try {
+              ws.protocol = wsProtocolLabel(socket.protocol);
+            } catch (_) {}
+          }
+          if (!wasClean) {
+            ws.state = 'error';
+            if (!ws.error) ws.error = WS_ERR_ABNORMAL;
+            entry.error = ws.error;
+          } else if (ws.state !== 'error') {
+            ws.state = 'closed';
+          }
+          if (ws.state === 'error' && !entry.error && ws.error) entry.error = ws.error;
+          entry.pending = false;
+          entry.durationMs = Math.max(0, Math.min(86400000, now() - entry.startedAt));
+          entry.ok = wsOk(entry);
+        } catch (_) {}
+      });
+    } catch (_) {}
+    return entry;
+  };
+
+  const wsArgsUrl = (args) => {
+    try {
+      const first = args && args.length > 0 ? args[0] : '';
+      if (typeof first === 'string') return first;
+      if (first && typeof first === 'object') {
+        if (typeof first.href === 'string') return first.href;
+        if (typeof first.url === 'string') return first.url;
+      }
+      return String(first === null || first === undefined ? '' : first);
+    } catch (_) {
+      return '';
+    }
+  };
+
+  try {
+    const NativeWebSocket = window.WebSocket;
+    if (typeof NativeWebSocket === 'function' && NativeWebSocket.prototype) {
+      const wsMeta = new WeakMap();
+      class TracedWebSocket extends NativeWebSocket {
+        constructor(...args) {
+          let socket;
+          try {
+            socket = super(...args);
+          } catch (error) {
+            try {
+              recordFailedWebSocket(wsArgsUrl(args));
+            } catch (_) {}
+            throw error;
+          }
+          try {
+            observeWebSocket(socket, wsArgsUrl(args), wsMeta);
+          } catch (_) {}
+        }
+
+        send(...args) {
+          const result = super.send(...args);
+          try {
+            const entry = wsMeta.get(this);
+            if (entry && entry.ws) {
+              const data = args.length > 0 ? args[0] : undefined;
+              entry.ws.sentMessages = Math.min(
+                MAX_WS_MESSAGES,
+                entry.ws.sentMessages + 1,
+              );
+              entry.ws.sentBytes = Math.min(
+                MAX_WS_BYTES,
+                entry.ws.sentBytes + wsPayloadBytes(data),
+              );
+              wsSync(entry);
+            }
+          } catch (_) {}
+          return result;
+        }
+
+        close(...args) {
+          const result = super.close(...args);
+          try {
+            const entry = wsMeta.get(this);
+            if (entry && entry.ws) {
+              const ws = entry.ws;
+              if (ws.state === 'open' || ws.state === 'connecting') {
+                ws.state = 'closing';
+              }
+              if (!ws.protocol) {
+                try {
+                  ws.protocol = wsProtocolLabel(this.protocol);
+                } catch (_) {}
+              }
+              wsSync(entry);
+            }
+          } catch (_) {}
+          return result;
+        }
+      }
+      // Static constants are inherited through `extends`; copy defensively in
+      // case a runtime does not chain them. `instanceof` works both ways
+      // (`ws instanceof WebSocket` and `ws instanceof NativeWebSocket`).
+      const wsConstants = ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'];
+      for (let i = 0; i < wsConstants.length; i += 1) {
+        const key = wsConstants[i];
+        try {
+          if (typeof TracedWebSocket[key] !== 'number') {
+            Object.defineProperty(TracedWebSocket, key, {
+              value: NativeWebSocket[key],
+              enumerable: true,
+              configurable: true,
+            });
+          }
+        } catch (_) {}
+      }
+      try {
+        if (TracedWebSocket.name !== 'WebSocket') {
+          Object.defineProperty(TracedWebSocket, 'name', {
+            value: 'WebSocket',
+            configurable: true,
+          });
+        }
+      } catch (_) {}
+      window.WebSocket = TracedWebSocket;
+    }
+  } catch (_) {}
+
   // -- read / clear API -----------------------------------------------------
 
   // Shape one network entry for `read()` output. Body fields (snippet,
@@ -1428,6 +1778,30 @@
     if (entry.error) out.error = entry.error;
     if (entry.resourceType) out.resourceType = entry.resourceType;
     if (entry.sizeCapped) out.sizeCapped = true;
+    // T94: WebSocket metadata only — counts/bytes/state/close info. Message
+    // payloads are never part of an entry, so includeBodies cannot expose them.
+    if (entry.kind === 'websocket' && entry.ws) {
+      out.pending = wsPending(entry);
+      out.ok = wsOk(entry);
+      if (
+        entry.ws.state === 'connecting' ||
+        entry.ws.state === 'open' ||
+        entry.ws.state === 'closing'
+      ) {
+        out.durationMs = Math.max(0, Math.min(86400000, now() - entry.startedAt));
+      }
+      out.ws = {
+        state: entry.ws.state,
+        protocol: entry.ws.protocol || '',
+        sentMessages: wsClamp(entry.ws.sentMessages, MAX_WS_MESSAGES),
+        receivedMessages: wsClamp(entry.ws.receivedMessages, MAX_WS_MESSAGES),
+        sentBytes: wsClamp(entry.ws.sentBytes, MAX_WS_BYTES),
+        receivedBytes: wsClamp(entry.ws.receivedBytes, MAX_WS_BYTES),
+        closeCode: wsCloseCode(entry.ws.closeCode),
+        closeReason: wsReasonLabel(entry.ws.closeReason),
+      };
+      if (entry.ws.error) out.ws.error = entry.ws.error;
+    }
     if (includeBodies) {
       if (entry.contentType) out.contentType = entry.contentType;
       if (entry.bodySkipped) out.bodySkipped = entry.bodySkipped;
