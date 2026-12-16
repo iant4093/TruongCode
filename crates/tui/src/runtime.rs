@@ -88,7 +88,9 @@ use opencode_integrations::config::{
 use opencode_integrations::lsp::{LspConfig, LspManager};
 use opencode_integrations::mcp::{
     render_instructions_section, ListMcpResourcesTool, McpManager, McpServerConfig,
-    McpServerOutcome, ReadMcpResourceTool, LIST_MCP_RESOURCES_TOOL, READ_MCP_RESOURCE_TOOL,
+    McpServerOutcome, ReadMcpResourceTool, SubscribeMcpResourceTool, UnsubscribeMcpResourceTool,
+    LIST_MCP_RESOURCES_TOOL, READ_MCP_RESOURCE_TOOL, SUBSCRIBE_MCP_RESOURCE_TOOL,
+    UNSUBSCRIBE_MCP_RESOURCE_TOOL,
 };
 use opencode_providers::anthropic::{AnthropicConfig, AnthropicProvider};
 use opencode_providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
@@ -472,6 +474,12 @@ pub struct Runtime {
     /// One outcome per requested MCP server, in config order. `Failed` entries
     /// should be surfaced as warnings on stderr by the frontend.
     pub mcp_outcomes: Vec<McpServerOutcome>,
+    /// T87: names of the MCP server and MCP-resource tools that were part of
+    /// [`Runtime::tools`] when the runtime was built. [`Runtime::runner_for`]
+    /// removes these and appends the manager's current live tools, so a server
+    /// `notifications/*/list_changed` refresh takes effect on the next turn
+    /// without a runtime rebuild.
+    mcp_managed_tool_names: BTreeSet<String>,
     tool_output_dir: PathBuf,
 }
 
@@ -739,13 +747,30 @@ impl Runtime {
         } else {
             mcp.connect_all(&enabled_servers).await
         };
+        let mut mcp_managed_tool_names: BTreeSet<String> = mcp
+            .tools()
+            .iter()
+            .map(|tool| tool.name().to_owned())
+            .collect();
         tools.extend(mcp.tools());
         // T57: read-only MCP resource tools exist only when at least one server
         // connected, so a workspace without MCP keeps the exact built-in tool
         // list. They are read-only, so Plan/Explore keep them.
+        // T87: the subscription tools are mutating (non-read-only, `Mcp`
+        // permission), so Plan/Explore never advertise them.
         if !mcp.servers().is_empty() {
             tools.push(Arc::new(ListMcpResourcesTool::new(mcp.clone())));
             tools.push(Arc::new(ReadMcpResourceTool::new(mcp.clone())));
+            tools.push(Arc::new(SubscribeMcpResourceTool::new(mcp.clone())));
+            tools.push(Arc::new(UnsubscribeMcpResourceTool::new(mcp.clone())));
+            for name in [
+                LIST_MCP_RESOURCES_TOOL,
+                READ_MCP_RESOURCE_TOOL,
+                SUBSCRIBE_MCP_RESOURCE_TOOL,
+                UNSUBSCRIBE_MCP_RESOURCE_TOOL,
+            ] {
+                mcp_managed_tool_names.insert(name.to_owned());
+            }
         }
         // T57: bounded server instructions go after skills and before layered
         // AGENTS.md (which stays last). Sorted by server name; absent when no
@@ -791,6 +816,7 @@ impl Runtime {
             lsp,
             mcp,
             mcp_outcomes,
+            mcp_managed_tool_names,
             tool_output_dir,
         })
     }
@@ -800,6 +826,32 @@ impl Runtime {
     /// instructions.
     pub fn mcp_instructions_section(&self) -> Option<String> {
         render_instructions_section(&self.mcp.instructions())
+    }
+
+    /// T87: the current main tool set — built-ins, skills, browser/question
+    /// tools plus the MCP manager's **live** tools and, while at least one
+    /// server is connected, the MCP resource tools (list/read/subscribe/
+    /// unsubscribe).
+    ///
+    /// [`Runtime::tools`] is the startup snapshot (kept for compatibility and
+    /// tests). A server `notifications/*/list_changed` refresh replaces the
+    /// manager's cache; the next [`Runtime::runner_for`] call reads this method
+    /// so the new tool list is effective on the next turn without a rebuild.
+    pub fn live_tools(&self) -> Vec<Arc<dyn Tool>> {
+        let mut tools: Vec<Arc<dyn Tool>> = self
+            .tools
+            .iter()
+            .filter(|tool| !self.mcp_managed_tool_names.contains(tool.name()))
+            .cloned()
+            .collect();
+        tools.extend(self.mcp.tools());
+        if !self.mcp.servers().is_empty() {
+            tools.push(Arc::new(ListMcpResourcesTool::new(self.mcp.clone())));
+            tools.push(Arc::new(ReadMcpResourceTool::new(self.mcp.clone())));
+            tools.push(Arc::new(SubscribeMcpResourceTool::new(self.mcp.clone())));
+            tools.push(Arc::new(UnsubscribeMcpResourceTool::new(self.mcp.clone())));
+        }
+        tools
     }
 
     /// Publish the `SessionCreated` event for an already-persisted session
@@ -920,7 +972,12 @@ impl Runtime {
         if mcp_connected {
             mcp_tool_names.insert(LIST_MCP_RESOURCES_TOOL.to_owned());
             mcp_tool_names.insert(READ_MCP_RESOURCE_TOOL.to_owned());
+            mcp_tool_names.insert(SUBSCRIBE_MCP_RESOURCE_TOOL.to_owned());
+            mcp_tool_names.insert(UNSUBSCRIBE_MCP_RESOURCE_TOOL.to_owned());
         }
+        // T87: the next turn reads the manager's live MCP tools/caches; the
+        // current runner keeps the tool list it was built with.
+        let live_tools = self.live_tools();
         let with_mcp = |prompt: String| -> String {
             match &mcp_section {
                 Some(section) => compose_system_prompt(&prompt, section),
@@ -942,7 +999,7 @@ impl Runtime {
             system_prompt,
         ) = match primary {
             Some(primary) => {
-                let tools = filter_primary_tools(&self.tools, &primary.definition.tools);
+                let tools = filter_primary_tools(&live_tools, &primary.definition.tools);
                 let system_prompt = self.primary_system_prompt(primary, mcp_section.as_deref());
                 (
                     Arc::clone(&primary.provider),
@@ -962,7 +1019,7 @@ impl Runtime {
                 self.model.clone(),
                 None,
                 self.loaded.config.max_steps_per_turn,
-                self.tools.clone(),
+                live_tools,
                 true,
                 self.system_prompt.clone(),
             ),

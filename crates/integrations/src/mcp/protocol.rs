@@ -2,6 +2,7 @@
 
 use serde_json::{json, Value};
 
+use super::limits::{valid_identifier, MAX_RESOURCE_URI_CHARS};
 use super::{McpError, MCP_PROTOCOL_VERSION};
 
 const CLIENT_NAME: &str = "opencode-rs";
@@ -129,6 +130,94 @@ pub(crate) fn server_request_reply(value: &Value) -> Option<Value> {
             },
         }))
     }
+}
+
+/// One server-initiated JSON-RPC notification (T87), normalized for the manager.
+///
+/// Only the four catalog/resource notifications the client reacts to are distinguished; every
+/// other notification (`notifications/message`, `notifications/progress`,
+/// `notifications/cancelled`, …) and any notification with malformed `params` becomes
+/// [`McpNotification::Ignored`] so it can never fail the connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum McpNotification {
+    /// `notifications/tools/list_changed`: the server's tool list changed.
+    ToolsListChanged,
+    /// `notifications/prompts/list_changed`: prompt definitions changed.
+    PromptsListChanged,
+    /// `notifications/resources/list_changed`: resources/templates changed.
+    ResourcesListChanged,
+    /// `notifications/resources/updated`: a subscribed resource's content changed.
+    ResourceUpdated {
+        /// Exact resource URI from the notification params.
+        uri: String,
+        /// Optional `subscriptionId` (newer protocol revisions); opaque, bounded hint only.
+        subscription_id: Option<String>,
+    },
+    /// Unknown or malformed notification — deliberately ignored.
+    Ignored,
+}
+
+/// Return the `(method, params)` of a server notification: a JSON-RPC message with a string
+/// `method` and no non-null `id`. Server-initiated requests (which carry an `id`) are excluded.
+pub(crate) fn notification_parts(value: &Value) -> Option<(&str, &Value)> {
+    let method = value.get("method").and_then(Value::as_str)?;
+    match value.get("id") {
+        None | Some(Value::Null) => Some((method, value.get("params").unwrap_or(&Value::Null))),
+        Some(_) => None,
+    }
+}
+
+/// Parse one notification's method + params into an [`McpNotification`].
+///
+/// `resources/updated` requires a non-empty, bounded, control-free `uri`; a malformed payload is
+/// ignored rather than treated as a change for an arbitrary/bogus URI.
+pub(crate) fn parse_notification(method: &str, params: &Value) -> McpNotification {
+    match method {
+        "notifications/tools/list_changed" => McpNotification::ToolsListChanged,
+        "notifications/prompts/list_changed" => McpNotification::PromptsListChanged,
+        "notifications/resources/list_changed" => McpNotification::ResourcesListChanged,
+        "notifications/resources/updated" => {
+            let Some(uri) = params
+                .get("uri")
+                .and_then(Value::as_str)
+                .and_then(|uri| valid_identifier(uri, MAX_RESOURCE_URI_CHARS))
+            else {
+                tracing::debug!(
+                    target: "opencode_integrations::mcp",
+                    "ignoring notifications/resources/updated without a valid `uri`"
+                );
+                return McpNotification::Ignored;
+            };
+            let subscription_id = params
+                .get("subscriptionId")
+                .or_else(|| params.get("subscription_id"))
+                .and_then(Value::as_str)
+                .and_then(|value| valid_identifier(value, 256))
+                .map(str::to_owned);
+            McpNotification::ResourceUpdated {
+                uri: uri.to_owned(),
+                subscription_id,
+            }
+        }
+        _ => McpNotification::Ignored,
+    }
+}
+
+/// Extract every server notification from a single JSON-RPC message or a JSON-RPC batch payload.
+///
+/// Order is preserved; responses and server-initiated requests contribute nothing. A malformed
+/// notification becomes [`McpNotification::Ignored`] (the caller drops it harmlessly).
+pub(crate) fn notifications_in_payload(payload: &Value) -> Vec<McpNotification> {
+    let candidates: Vec<&Value> = match payload {
+        Value::Array(items) => items.iter().collect(),
+        other => vec![other],
+    };
+    candidates
+        .iter()
+        .filter_map(|candidate| {
+            notification_parts(candidate).map(|(method, params)| parse_notification(method, params))
+        })
+        .collect()
 }
 
 /// One tool advertised by `tools/list`.

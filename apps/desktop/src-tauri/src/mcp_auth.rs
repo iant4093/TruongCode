@@ -15,6 +15,39 @@ use serde::{Deserialize, Serialize};
 
 /// Tauri event carrying an MCP auth state change (T67).
 pub const MCP_AUTH_CHANGED_EVENT: &str = "mcp-auth-changed";
+/// Tauri event carrying a live MCP catalog change (T87).
+pub const MCP_CATALOG_CHANGED_EVENT: &str = "mcp-catalog-changed";
+
+/// Kind of live MCP catalog change carried by [`McpCatalogChangedEvent`] (T87).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpCatalogEventKind {
+    /// `notifications/tools/list_changed` was applied: the tool list was replaced.
+    Tools,
+    /// `notifications/prompts/list_changed` was applied: the prompt cache was replaced.
+    Prompts,
+    /// `notifications/resources/list_changed` was applied: resources/templates were replaced.
+    Resources,
+    /// `notifications/resources/updated` arrived for one resource URI.
+    ResourceUpdated,
+    /// The resource subscription set changed (subscribe/unsubscribe).
+    Subscriptions,
+}
+
+/// Payload of the `mcp-catalog-changed` event (T87, secret-free: server name, change kind,
+/// monotonic generation and optionally the resource URI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpCatalogChangedEvent {
+    /// Configured MCP server name.
+    pub server: String,
+    /// What changed on that server.
+    pub change: McpCatalogEventKind,
+    /// Manager-wide monotonic generation after the change was applied.
+    pub generation: u64,
+    /// Resource URI for `resource_updated` / subscription changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+}
 
 /// Payload of the `mcp-auth-changed` event (secret-free).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +64,10 @@ pub struct McpAuthChangedEvent {
 /// [`TauriMcpAuthSink`]; tests record events in memory.
 pub trait McpAuthEventSink: Send + Sync {
     fn changed(&self, event: &McpAuthChangedEvent);
+
+    /// T87: forward one applied live MCP catalog change. Sinks that only care about auth state
+    /// keep the default no-op.
+    fn catalog_changed(&self, _event: &McpCatalogChangedEvent) {}
 }
 
 /// Emits `mcp-auth-changed` only to the `main` webview (`AppHandle::emit`
@@ -55,6 +92,17 @@ impl<R: tauri::Runtime> McpAuthEventSink for TauriMcpAuthSink<R> {
             event,
         ) {
             tracing::warn!(%error, "failed to emit mcp-auth-changed to the desktop frontend");
+        }
+    }
+
+    fn catalog_changed(&self, event: &McpCatalogChangedEvent) {
+        use tauri::Emitter;
+        if let Err(error) = self.app.emit_to(
+            tauri::EventTarget::webview("main"),
+            MCP_CATALOG_CHANGED_EVENT,
+            event,
+        ) {
+            tracing::warn!(%error, "failed to emit mcp-catalog-changed to the desktop frontend");
         }
     }
 }

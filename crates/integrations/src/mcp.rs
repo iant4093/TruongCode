@@ -165,18 +165,22 @@ pub use limits::{
     MAX_RESOURCE_READ_BYTES, MAX_RESOURCE_TEMPLATES_PER_SERVER, MAX_RESOURCE_URI_CHARS,
 };
 pub use manager::{
-    render_instructions_section, McpManager, McpServerInfo, McpServerInstructions,
-    McpServerOutcome, DEFAULT_REQUEST_TIMEOUT,
+    render_instructions_section, McpCatalogChange, McpCatalogChangeKind, McpManager,
+    McpResourceSubscription, McpServerInfo, McpServerInstructions, McpServerOutcome,
+    DEFAULT_REQUEST_TIMEOUT,
 };
 pub use oauth::{
-    McpAuthState, McpAuthStatus, McpOAuthFlow, OAuthBrowserOpener, OAuthError, OAuthTokenStore,
-    StoredOAuthClient, StoredServerAuth, StoredTokens, MCP_OAUTH_FILE_NAME,
+    revoke_stored_tokens, McpAuthState, McpAuthStatus, McpOAuthFlow, OAuthBrowserOpener,
+    OAuthError, OAuthTokenStore, RevocationOutcome, StoredOAuthClient, StoredServerAuth,
+    StoredTokens, MCP_OAUTH_FILE_NAME, REVOCATION_TIMEOUT,
 };
 pub use prompts::{
     McpPromptArgument, McpPromptInfo, McpPromptMessage, McpPromptResult, McpPromptRole,
 };
 pub use resource_tool::{
-    ListMcpResourcesTool, ReadMcpResourceTool, LIST_MCP_RESOURCES_TOOL, READ_MCP_RESOURCE_TOOL,
+    ListMcpResourcesTool, ReadMcpResourceTool, SubscribeMcpResourceTool,
+    UnsubscribeMcpResourceTool, LIST_MCP_RESOURCES_TOOL, READ_MCP_RESOURCE_TOOL,
+    SUBSCRIBE_MCP_RESOURCE_TOOL, UNSUBSCRIBE_MCP_RESOURCE_TOOL,
 };
 pub use resources::{
     McpResourceCatalog, McpResourceContent, McpResourceInfo, McpResourceRead,

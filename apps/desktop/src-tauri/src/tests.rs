@@ -99,7 +99,7 @@ fn message_stop() -> String {
 }
 
 /// One assistant text turn: `text_delta` frames followed by `end_turn`.
-fn text_turn(text: &str) -> Vec<String> {
+pub(crate) fn text_turn(text: &str) -> Vec<String> {
     let midpoint = text.len().saturating_div(2);
     let (first, second) = text.split_at(midpoint);
     vec![
@@ -351,7 +351,7 @@ fn general_tool_turn(prompt: &str) -> Vec<String> {
 
 /// One assistant tool-use turn calling any named tool with JSON arguments
 /// (T43 question tests and generic tool-call scenarios).
-fn tool_use_turn(call_id: &str, name: &str, arguments: &Value) -> Vec<String> {
+pub(crate) fn tool_use_turn(call_id: &str, name: &str, arguments: &Value) -> Vec<String> {
     let arguments = serde_json::to_string(arguments).expect("tool args");
     vec![
         message_start(),
@@ -490,7 +490,7 @@ impl MockProvider {
         }
     }
 
-    fn requests(&self) -> Vec<String> {
+    pub(crate) fn requests(&self) -> Vec<String> {
         match self.requests.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
@@ -1142,7 +1142,7 @@ async fn wait_for_turn_requests(provider: &MockProvider, count: usize, timeout: 
     }
 }
 
-async fn wait_until_idle(runtime: &AppRuntime, timeout: Duration) -> WorkspaceSnapshot {
+pub(crate) async fn wait_until_idle(runtime: &AppRuntime, timeout: Duration) -> WorkspaceSnapshot {
     let deadline = Instant::now() + timeout;
     loop {
         let snapshot = runtime.bootstrap().await.expect("bootstrap while waiting");

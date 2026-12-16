@@ -264,6 +264,25 @@ impl McpClient {
         resources::parse_read_result(&self.server, uri, &result)
     }
 
+    /// Subscribe to change notifications for one resource URI (`resources/subscribe`, T87).
+    ///
+    /// The server acknowledges with an empty result; subsequent `notifications/resources/updated`
+    /// messages arrive on the transport notification path.
+    pub(crate) async fn subscribe_resource(&self, uri: &str) -> Result<(), McpError> {
+        self.transport
+            .request("resources/subscribe", Some(json!({ "uri": uri })))
+            .await?;
+        Ok(())
+    }
+
+    /// Stop change notifications for one resource URI (`resources/unsubscribe`, T87).
+    pub(crate) async fn unsubscribe_resource(&self, uri: &str) -> Result<(), McpError> {
+        self.transport
+            .request("resources/unsubscribe", Some(json!({ "uri": uri })))
+            .await?;
+        Ok(())
+    }
+
     /// Call one MCP tool by its original (un-namespaced) name.
     pub(crate) async fn call_tool(
         &self,

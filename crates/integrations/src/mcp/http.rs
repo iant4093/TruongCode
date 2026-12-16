@@ -11,10 +11,11 @@ use reqwest::header::{
 };
 use reqwest::StatusCode;
 use serde_json::Value;
+use tokio::task::JoinHandle;
 
 use super::oauth::{HttpOAuth, OAuthError};
 use super::protocol::{self, SseDecoder};
-use super::transport::RpcTransport;
+use super::transport::{NotificationHandler, RpcTransport};
 use super::{McpError, McpServerConfig, MCP_PROTOCOL_VERSION};
 
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -34,8 +35,13 @@ pub(crate) struct HttpTransport {
     oauth: Option<Arc<HttpOAuth>>,
     session_id: StdMutex<Option<String>>,
     protocol_version: StdMutex<Option<String>>,
+    /// T87: handler for server notifications received on SSE/JSON payloads.
+    notification_handler: StdMutex<Option<NotificationHandler>>,
+    /// T87: background standalone `GET` SSE stream task (opened when the server advertises
+    /// `listChanged`/`subscribe` capabilities; aborted on close/shutdown).
+    event_stream: StdMutex<Option<JoinHandle<()>>>,
     next_id: AtomicU64,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
 }
 
 impl HttpTransport {
@@ -106,8 +112,10 @@ impl HttpTransport {
             oauth,
             session_id: StdMutex::new(None),
             protocol_version: StdMutex::new(None),
+            notification_handler: StdMutex::new(None),
+            event_stream: StdMutex::new(None),
             next_id: AtomicU64::new(1),
-            closed: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -188,6 +196,9 @@ impl HttpTransport {
         self.remember_session(response.headers());
         let result = self.read_response(response, id, "initialize").await?;
         self.remember_protocol_version(&result);
+        if advertised_notification_stream(&result) {
+            self.start_event_stream();
+        }
         // The initialized notification must carry the new session id, so `notify` runs after the
         // session/protocol headers have been recorded above.
         self.notify("notifications/initialized", None).await
@@ -209,7 +220,10 @@ impl HttpTransport {
             McpError::Http(format!("failed to read `{method}` response body: {error}"))
         })?;
         match serde_json::from_str::<Value>(&text) {
-            Ok(payload) => protocol::take_response_from_payload(&payload, expected_id),
+            Ok(payload) => {
+                self.dispatch_notifications(&payload);
+                protocol::take_response_from_payload(&payload, expected_id)
+            }
             Err(error) => match self.take_sse_payloads(text.as_bytes(), expected_id)? {
                 Some(value) => Ok(value),
                 None => Err(McpError::Protocol(format!(
@@ -362,6 +376,150 @@ impl HttpTransport {
             .to_ascii_lowercase()
     }
 
+    /// T87: hand every server notification in a JSON-RPC payload (single message or batch) to
+    /// the installed handler. Malformed notifications are ignored by the parser.
+    fn dispatch_notifications(&self, payload: &Value) {
+        let notifications = protocol::notifications_in_payload(payload);
+        if notifications.is_empty() {
+            return;
+        }
+        let handler = self
+            .notification_handler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(handler) = handler {
+            for notification in notifications {
+                handler(notification);
+            }
+        }
+    }
+
+    /// T87: open the optional standalone `GET` SSE stream after `initialize` when the server
+    /// advertises `listChanged` on tools/prompts/resources or `resources.subscribe`.
+    ///
+    /// The stream is best-effort: a `405`/non-SSE answer, or a stream that keeps closing right
+    /// away, ends the task silently (the server may only send notifications on POST response
+    /// streams). The task is aborted on `close`/`close_sync`/drop and restarted after a session
+    /// re-initialization. It never blocks requests.
+    fn start_event_stream(&self) {
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(previous) = self
+            .event_stream
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            previous.abort();
+        }
+        let Some(handler) = self
+            .notification_handler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            // Nobody is listening for notifications: no reason to hold a stream open.
+            return;
+        };
+        let client = self.client.clone();
+        let url = self.url.clone();
+        let oauth = self.oauth.clone();
+        let closed = Arc::clone(&self.closed);
+        let custom_headers = self.custom_headers.clone();
+        let session = self.session_id();
+        let protocol_version = self.protocol_version();
+        let handle = tokio::spawn(async move {
+            let mut quick_closes = 0u32;
+            loop {
+                if closed.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut headers = custom_headers.clone();
+                headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+                if let Some(session) = session.as_deref() {
+                    if let Ok(value) = HeaderValue::from_str(session) {
+                        headers.insert(HeaderName::from_static(SESSION_HEADER), value);
+                    }
+                }
+                if let Some(version) = protocol_version.as_deref() {
+                    if let Ok(value) = HeaderValue::from_str(version) {
+                        headers.insert(HeaderName::from_static(PROTOCOL_HEADER), value);
+                    }
+                }
+                if let Some(token) = oauth.as_ref().and_then(|oauth| oauth.peek_access_token()) {
+                    if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
+                        headers.insert(AUTHORIZATION, value);
+                    }
+                }
+                let started = tokio::time::Instant::now();
+                let response = match client.get(url.clone()).headers(headers).send().await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        tracing::debug!(
+                            target: "opencode_integrations::mcp",
+                            "MCP notification stream connection failed: {}",
+                            error.without_url()
+                        );
+                        break;
+                    }
+                };
+                let status = response.status();
+                let content_type = response
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !status.is_success() || !content_type.contains("text/event-stream") {
+                    tracing::debug!(
+                        target: "opencode_integrations::mcp",
+                        status = status.as_u16(),
+                        "MCP server did not open a standalone notification stream; notifications rely on POST response streams"
+                    );
+                    break;
+                }
+                let mut decoder = SseDecoder::new();
+                let mut stream = response.bytes_stream();
+                while let Some(chunk) = stream.next().await {
+                    match chunk {
+                        Ok(chunk) => {
+                            decoder.push(&chunk);
+                            while let Some(payload) = decoder.next_event() {
+                                let Ok(value) = serde_json::from_str::<Value>(&payload) else {
+                                    continue;
+                                };
+                                for notification in protocol::notifications_in_payload(&value) {
+                                    handler(notification);
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if closed.load(Ordering::SeqCst) {
+                    break;
+                }
+                // The server ended the stream. Reconnect after a short pause unless it keeps
+                // closing immediately (then stop rather than spin).
+                if started.elapsed() < Duration::from_secs(2) {
+                    quick_closes += 1;
+                    if quick_closes >= 3 {
+                        break;
+                    }
+                } else {
+                    quick_closes = 0;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
+        *self
+            .event_stream
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(handle);
+    }
+
     /// Feed one SSE `data` payload; returns the response result once our request id arrives.
     fn handle_sse_payload(
         &self,
@@ -379,6 +537,9 @@ impl HttpTransport {
                 return Ok(None);
             }
         };
+        // Notifications may precede (or follow) the response inside the same SSE stream; route
+        // them before looking for our response id.
+        self.dispatch_notifications(&value);
         let candidates: Vec<&Value> = match &value {
             Value::Array(items) => items.iter().collect(),
             other => vec![other],
@@ -493,6 +654,9 @@ impl RpcTransport for HttpTransport {
             let result = self.read_response(response, id, method).await?;
             if method == "initialize" {
                 self.remember_protocol_version(&result);
+                if advertised_notification_stream(&result) {
+                    self.start_event_stream();
+                }
             }
             return Ok(result);
         }
@@ -521,9 +685,24 @@ impl RpcTransport for HttpTransport {
         Ok(())
     }
 
+    fn set_notification_handler(&self, handler: Option<NotificationHandler>) {
+        *self
+            .notification_handler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = handler;
+    }
+
     async fn close(&self) {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
+        }
+        if let Some(handle) = self
+            .event_stream
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
         }
         let Some(session) = self.session_id() else {
             return;
@@ -566,5 +745,46 @@ impl RpcTransport for HttpTransport {
 
     fn close_sync(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        if let Some(handle) = self
+            .event_stream
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
+        }
     }
+}
+
+impl Drop for HttpTransport {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.event_stream.try_lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
+}
+
+/// T87: true when an `initialize` result advertises that the server may push catalog/resource
+/// notifications (tools/prompts/resources `listChanged`, or resource `subscribe`). Only then is
+/// the optional standalone `GET` SSE stream opened.
+fn advertised_notification_stream(result: &Value) -> bool {
+    let Some(capabilities) = result.get("capabilities").and_then(Value::as_object) else {
+        return false;
+    };
+    let list_changed = |kind: &str| {
+        capabilities
+            .get(kind)
+            .and_then(|value| value.get("listChanged"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    let subscribe = capabilities
+        .get("resources")
+        .and_then(|value| value.get("subscribe"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    list_changed("tools") || list_changed("prompts") || list_changed("resources") || subscribe
 }

@@ -55,6 +55,8 @@ pub mod worktrees;
 #[cfg(test)]
 mod mcp_auth_tests;
 #[cfg(test)]
+mod mcp_live_tests;
+#[cfg(test)]
 mod terminal_tests;
 #[cfg(test)]
 mod tests;
@@ -98,8 +100,8 @@ pub use dto::{
     WorkspaceSnapshot,
 };
 pub use mcp_auth::{
-    McpAuthChangedEvent, McpAuthEventSink, NullMcpAuthSink, TauriMcpAuthSink,
-    MCP_AUTH_CHANGED_EVENT,
+    McpAuthChangedEvent, McpAuthEventSink, McpCatalogChangedEvent, McpCatalogEventKind,
+    NullMcpAuthSink, TauriMcpAuthSink, MCP_AUTH_CHANGED_EVENT, MCP_CATALOG_CHANGED_EVENT,
 };
 pub use open_in::OpenInEditor;
 pub use question_tools::{QuestionTool, QUESTION_TOOL_NAME};

@@ -2783,3 +2783,303 @@ async fn valid_stored_token_on_an_unreachable_server_stays_authorized() {
     assert!(!outcomes[0].is_connected());
     assert_eq!(manager.auth_status("remote").state, McpAuthState::None);
 }
+
+// ---------------------------------------------------------------------------
+// T87: RFC 7009 token revocation on sign-out
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct RevocationRecord {
+    method: String,
+    target: String,
+    form: BTreeMap<String, String>,
+    authorization: Option<String>,
+}
+
+struct RevocationMock {
+    endpoint: String,
+    requests: Arc<Mutex<Vec<RevocationRecord>>>,
+    handle: JoinHandle<()>,
+}
+
+impl RevocationMock {
+    async fn start(status: u16, delay: Option<Duration>) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind revocation mock");
+        let port = listener.local_addr().expect("revocation mock addr").port();
+        let requests: Arc<Mutex<Vec<RevocationRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let Some(request) = read_request(&mut stream).await else {
+                        return;
+                    };
+                    let form = parse_form(&request.body);
+                    let authorization = request.headers.get("authorization").cloned();
+                    recorded
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(RevocationRecord {
+                            method: request.method,
+                            target: request.target,
+                            form,
+                            authorization,
+                        });
+                    if let Some(delay) = delay {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let body = if status == 200 {
+                        "{}"
+                    } else {
+                        r#"{"error":"invalid_token"}"#
+                    };
+                    write_mock_response(
+                        &mut stream,
+                        status,
+                        if status == 200 { "OK" } else { "Bad Request" },
+                        &[("Content-Type", "application/json".to_owned())],
+                        body.as_bytes(),
+                    )
+                    .await;
+                });
+            }
+        });
+        Self {
+            endpoint: format!("http://127.0.0.1:{port}/revoke"),
+            requests,
+            handle,
+        }
+    }
+
+    fn recorded(&self) -> Vec<RevocationRecord> {
+        self.requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Drop for RevocationMock {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+fn revocation_auth(
+    revocation_endpoint: Option<&str>,
+    refresh: Option<&str>,
+    client: Option<StoredOAuthClient>,
+) -> StoredServerAuth {
+    StoredServerAuth {
+        server_url: "http://127.0.0.1:9/mcp".to_owned(),
+        resource: None,
+        tokens: StoredTokens {
+            access_token: "at-secret-123".to_owned(),
+            refresh_token: refresh.map(str::to_owned),
+            token_type: Some("Bearer".to_owned()),
+            scope: None,
+            expires_at: None,
+        },
+        client,
+        discovery: Some(StoredDiscovery {
+            authorization_endpoint: "http://127.0.0.1:9/authorize".to_owned(),
+            token_endpoint: "http://127.0.0.1:9/token".to_owned(),
+            registration_endpoint: None,
+            revocation_endpoint: revocation_endpoint.map(str::to_owned),
+            issuer: None,
+            resource: None,
+        }),
+        updated_at: 0,
+    }
+}
+
+#[tokio::test]
+async fn revocation_posts_refresh_token_with_hint_and_public_client_id() {
+    let mock = RevocationMock::start(200, None).await;
+    let auth = revocation_auth(
+        Some(&mock.endpoint),
+        Some("rt-secret-456"),
+        Some(StoredOAuthClient {
+            client_id: "client-1".to_owned(),
+            client_secret: None,
+            redirect_uris: Vec::new(),
+            token_endpoint_auth_method: Some("none".to_owned()),
+        }),
+    );
+    let outcome = revoke_stored_tokens("remote", &auth, Duration::from_secs(3)).await;
+    assert_eq!(
+        outcome,
+        RevocationOutcome {
+            attempted: true,
+            revoked: true,
+            message: None
+        }
+    );
+    let recorded = mock.recorded();
+    assert_eq!(recorded.len(), 1, "exactly one RFC 7009 POST");
+    let record = &recorded[0];
+    let (form, authorization) = (&record.form, &record.authorization);
+    assert_eq!(record.method, "POST");
+    assert_eq!(record.target, "/revoke");
+    assert_eq!(form.get("token").map(String::as_str), Some("rt-secret-456"));
+    assert_eq!(
+        form.get("token_type_hint").map(String::as_str),
+        Some("refresh_token")
+    );
+    assert_eq!(form.get("client_id").map(String::as_str), Some("client-1"));
+    assert!(
+        !form.contains_key("client_secret"),
+        "public client must not send a client secret"
+    );
+    assert!(authorization.is_none());
+
+    // Debug output and messages never echo the token or client material.
+    let debug = format!("{outcome:?}");
+    assert!(!debug.contains("rt-secret-456") && !debug.contains("at-secret-123"));
+    assert!(!debug.to_ascii_lowercase().contains("secret-"));
+}
+
+#[tokio::test]
+async fn revocation_uses_access_token_without_refresh_and_basic_or_post_client_auth() {
+    // Basic client authentication (confidential client, access-token fallback).
+    let mock = RevocationMock::start(200, None).await;
+    let basic = revocation_auth(
+        Some(&mock.endpoint),
+        None,
+        Some(StoredOAuthClient {
+            client_id: "client-1".to_owned(),
+            client_secret: Some("client-secret".to_owned()),
+            redirect_uris: Vec::new(),
+            token_endpoint_auth_method: Some("client_secret_basic".to_owned()),
+        }),
+    );
+    let outcome = revoke_stored_tokens("remote", &basic, Duration::from_secs(3)).await;
+    assert!(outcome.attempted && outcome.revoked, "{outcome:?}");
+    let recorded = mock.recorded();
+    assert_eq!(recorded.len(), 1);
+    let (form, authorization) = (&recorded[0].form, &recorded[0].authorization);
+    assert_eq!(form.get("token").map(String::as_str), Some("at-secret-123"));
+    assert_eq!(
+        form.get("token_type_hint").map(String::as_str),
+        Some("access_token")
+    );
+    assert!(!form.contains_key("client_secret"));
+    assert_eq!(
+        authorization.as_deref(),
+        Some(format!("Basic {}", base64_standard(b"client-1:client-secret")).as_str())
+    );
+    let debug = format!("{outcome:?}");
+    assert!(!debug.contains("at-secret-123") && !debug.contains("client-secret"));
+
+    // client_secret_post client authentication.
+    let mock = RevocationMock::start(200, None).await;
+    let post = revocation_auth(
+        Some(&mock.endpoint),
+        Some("rt-secret-456"),
+        Some(StoredOAuthClient {
+            client_id: "client-2".to_owned(),
+            client_secret: Some("post-secret".to_owned()),
+            redirect_uris: Vec::new(),
+            token_endpoint_auth_method: Some("client_secret_post".to_owned()),
+        }),
+    );
+    let outcome = revoke_stored_tokens("remote", &post, Duration::from_secs(3)).await;
+    assert!(outcome.attempted && outcome.revoked, "{outcome:?}");
+    let recorded = mock.recorded();
+    let (form, authorization) = (&recorded[0].form, &recorded[0].authorization);
+    assert_eq!(form.get("token").map(String::as_str), Some("rt-secret-456"));
+    assert_eq!(form.get("client_id").map(String::as_str), Some("client-2"));
+    assert_eq!(
+        form.get("client_secret").map(String::as_str),
+        Some("post-secret")
+    );
+    assert!(authorization.is_none());
+}
+
+#[tokio::test]
+async fn revocation_failure_and_timeout_keep_messages_clean_and_secret_free() {
+    // Non-2xx answer: reported, never fatal, body never echoed.
+    let mock = RevocationMock::start(400, None).await;
+    let auth = revocation_auth(
+        Some(&mock.endpoint),
+        Some("rt-secret-456"),
+        Some(StoredOAuthClient {
+            client_id: "client-1".to_owned(),
+            client_secret: None,
+            redirect_uris: Vec::new(),
+            token_endpoint_auth_method: Some("none".to_owned()),
+        }),
+    );
+    let outcome = revoke_stored_tokens("remote", &auth, Duration::from_secs(3)).await;
+    assert!(outcome.attempted);
+    assert!(!outcome.revoked);
+    let message = outcome.message.expect("clean failure detail");
+    assert!(message.contains("HTTP 400"), "{message}");
+    assert!(!message.contains("rt-secret-456") && !message.contains("at-secret-123"));
+    assert_eq!(mock.recorded().len(), 1);
+
+    // Timeout: one bounded attempt, no retry.
+    let slow = RevocationMock::start(200, Some(Duration::from_millis(400))).await;
+    let auth = revocation_auth(Some(&slow.endpoint), Some("rt-secret-456"), None);
+    let started = Instant::now();
+    let outcome = revoke_stored_tokens("remote", &auth, Duration::from_millis(100)).await;
+    assert!(
+        started.elapsed() < Duration::from_millis(380),
+        "timeout must bound the request"
+    );
+    assert!(outcome.attempted);
+    assert!(!outcome.revoked);
+    let message = outcome.message.expect("timeout detail");
+    assert!(message.contains("timed out"), "{message}");
+    assert!(!message.contains("rt-secret-456") && !message.contains("at-secret-123"));
+    assert_eq!(slow.recorded().len(), 1, "never retries revocation");
+}
+
+#[tokio::test]
+async fn revocation_without_endpoint_is_local_only_and_unsafe_endpoints_are_skipped() {
+    let no_endpoint = revocation_auth(None, Some("rt-secret-456"), None);
+    let outcome = revoke_stored_tokens("remote", &no_endpoint, Duration::from_secs(3)).await;
+    assert_eq!(outcome, RevocationOutcome::local_only());
+    assert!(!outcome.attempted);
+
+    let missing_discovery = StoredServerAuth {
+        server_url: "http://127.0.0.1:9/mcp".to_owned(),
+        resource: None,
+        tokens: StoredTokens {
+            access_token: "at-secret-123".to_owned(),
+            refresh_token: Some("rt-secret-456".to_owned()),
+            token_type: None,
+            scope: None,
+            expires_at: None,
+        },
+        client: None,
+        discovery: None,
+        updated_at: 0,
+    };
+    let outcome = revoke_stored_tokens("remote", &missing_discovery, Duration::from_secs(3)).await;
+    assert_eq!(outcome, RevocationOutcome::local_only());
+
+    // A non-loopback plain-HTTP (or otherwise invalid) revocation endpoint is never contacted.
+    for unsafe_endpoint in [
+        "http://example.com/revoke",
+        "not-a-url",
+        "https://user:pw@example.com/revoke",
+    ] {
+        let auth = revocation_auth(Some(unsafe_endpoint), Some("rt-secret-456"), None);
+        let outcome = revoke_stored_tokens("remote", &auth, Duration::from_secs(3)).await;
+        assert!(!outcome.attempted, "{unsafe_endpoint}");
+        assert!(!outcome.revoked);
+        let message = outcome.message.unwrap_or_default();
+        assert!(
+            message.contains("not a safe URL"),
+            "{unsafe_endpoint}: {message}"
+        );
+        assert!(!message.contains("rt-secret-456"));
+    }
+}

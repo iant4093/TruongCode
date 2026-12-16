@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead as _, Write as _};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -26,11 +27,13 @@ use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
 use opencode_core::tool::{Tool, ToolContext, ToolError};
 use opencode_integrations::mcp::{
     namespaced_tool_name, render_instructions_section, sanitize_server_name, sanitize_tool_name,
-    ListMcpResourcesTool, McpError, McpManager, McpPromptRole, McpServerConfig,
-    McpServerInstructions, McpServerOutcome, McpTransport, ReadMcpResourceTool,
-    DEFAULT_STARTUP_TIMEOUT, LIST_MCP_RESOURCES_TOOL, MAX_INSTRUCTIONS_BYTES,
-    MAX_INSTRUCTIONS_TOTAL_BYTES, MAX_PROMPT_TOTAL_BYTES, MAX_RESOURCE_READ_BYTES,
-    READ_MCP_RESOURCE_TOOL,
+    ListMcpResourcesTool, McpCatalogChange, McpCatalogChangeKind, McpError, McpManager,
+    McpPromptRole, McpResourceSubscription, McpServerConfig, McpServerInstructions,
+    McpServerOutcome, McpTransport, ReadMcpResourceTool, SubscribeMcpResourceTool,
+    UnsubscribeMcpResourceTool, DEFAULT_STARTUP_TIMEOUT, LIST_MCP_RESOURCES_TOOL,
+    MAX_INSTRUCTIONS_BYTES, MAX_INSTRUCTIONS_TOTAL_BYTES, MAX_PROMPT_TOTAL_BYTES,
+    MAX_RESOURCE_READ_BYTES, READ_MCP_RESOURCE_TOOL, SUBSCRIBE_MCP_RESOURCE_TOOL,
+    UNSUBSCRIBE_MCP_RESOURCE_TOOL,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -105,6 +108,10 @@ fn run_mock_stdio_server(mode: &str) {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
+    // T87: `live*` modes start with a small catalog, then push the four catalog/resource
+    // notifications right after the first `tools/call` and serve the updated lists afterwards.
+    let live = matches!(mode, "live" | "live_broken" | "live_slow");
+    let mut live_changed = false;
     for line in stdin.lock().lines() {
         let Ok(line) = line else {
             break;
@@ -122,19 +129,30 @@ fn run_mock_stdio_server(mode: &str) {
             continue;
         };
         let params = message.get("params").cloned().unwrap_or(Value::Null);
-        let response = match method {
-            "initialize" => rpc_result(&id, mock_initialize_response(mode)),
-            "tools/list" => mock_tools_list_response(&id, mode, &params),
-            "tools/call" => mock_tools_call_response(&id, &params, &label),
-            "prompts/list" => mock_prompts_list_response(&id, mode, &params),
-            "prompts/get" => mock_prompts_get_response(&id, &params, &label),
-            "resources/list" => mock_resources_list_response(&id, mode, &params),
-            "resources/templates/list" => mock_resource_templates_response(&id, mode),
-            "resources/read" => mock_resources_read_response(&id, mode, &params),
-            other => rpc_error(&id, -32601, &format!("unknown method: {other}")),
+        let response = if live {
+            live_response(mode, &id, method, &params, live_changed)
+        } else {
+            match method {
+                "initialize" => rpc_result(&id, mock_initialize_response(mode)),
+                "tools/list" => mock_tools_list_response(&id, mode, &params),
+                "tools/call" => mock_tools_call_response(&id, &params, &label),
+                "prompts/list" => mock_prompts_list_response(&id, mode, &params),
+                "prompts/get" => mock_prompts_get_response(&id, &params, &label),
+                "resources/list" => mock_resources_list_response(&id, mode, &params),
+                "resources/templates/list" => mock_resource_templates_response(&id, mode),
+                "resources/read" => mock_resources_read_response(&id, mode, &params),
+                other => rpc_error(&id, -32601, &format!("unknown method: {other}")),
+            }
         };
         let _ = writeln!(out, "{response}");
         let _ = out.flush();
+        if live && method == "tools/call" && !live_changed {
+            live_changed = true;
+            for notification in live_notifications() {
+                let _ = writeln!(out, "{notification}");
+            }
+            let _ = out.flush();
+        }
     }
     drop(lifeline);
 }
@@ -321,6 +339,172 @@ fn mock_tools_call_response(id: &Value, params: &Value, label: &str) -> Value {
         "Dup-Tool" => rpc_result(id, text_result(format!("dup hyphen from {label}"))),
         "dup_tool" => rpc_result(id, text_result(format!("dup lower from {label}"))),
         other => rpc_error(id, -32602, &format!("unknown tool: {other}")),
+    }
+}
+
+// --- T87 live catalog mock (notifications + subscriptions) -----------------
+
+fn live_tool(name: &str) -> Value {
+    json!({
+        "name": name,
+        "description": format!("Live mock tool {name}."),
+        "inputSchema": { "type": "object", "properties": {} },
+    })
+}
+
+fn live_prompt(name: &str) -> Value {
+    json!({
+        "name": name,
+        "description": format!("Live mock prompt {name}"),
+        "arguments": [{ "name": "topic", "required": false }],
+    })
+}
+
+fn live_resource(uri: &str, name: &str) -> Value {
+    json!({
+        "uri": uri,
+        "name": name,
+        "mimeType": "text/plain",
+    })
+}
+
+fn live_notifications() -> Vec<Value> {
+    vec![
+        json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/prompts/list_changed" }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/resources/list_changed" }),
+        // Unknown, cancelled/progress and malformed notifications must be ignored without
+        // breaking the connection or replacing caches.
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/resources/updated",
+            "params": { "uri": 42 }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 99 } }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progress": 1 } }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/unknown/thing", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/resources/updated",
+            "params": { "uri": "file:///new.txt" }
+        }),
+    ]
+}
+
+/// Responses for the `live*` mock modes. `changed` is `false` until the first `tools/call` has
+/// been answered and the notifications pushed; afterwards the lists grow and (for `live_broken`)
+/// every refresh answers an RPC error so the old cache must be kept.
+fn live_response(mode: &str, id: &Value, method: &str, params: &Value, changed: bool) -> Value {
+    match method {
+        "initialize" => rpc_result(
+            id,
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": { "tools": {}, "prompts": {}, "resources": {} },
+                "serverInfo": { "name": "live-mock", "version": "0.1.0" },
+                "instructions": "Live mock server instructions.",
+            }),
+        ),
+        "tools/list" => {
+            if changed && mode == "live_broken" {
+                return rpc_error(id, -32000, "tools/list refresh failed");
+            }
+            if changed && mode == "live_slow" {
+                std::thread::sleep(Duration::from_millis(450));
+            }
+            let tools = if changed {
+                vec![live_tool("ping"), live_tool("pong")]
+            } else {
+                vec![live_tool("ping")]
+            };
+            rpc_result(id, json!({ "tools": tools }))
+        }
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            match name {
+                "ping" => rpc_result(id, text_result("pong")),
+                "pong" => rpc_result(id, text_result("ping")),
+                other => rpc_error(id, -32602, &format!("unknown tool: {other}")),
+            }
+        }
+        "prompts/list" => {
+            if changed && mode == "live_broken" {
+                return rpc_error(id, -32000, "prompts/list refresh failed");
+            }
+            let prompts = if changed {
+                vec![live_prompt("review"), live_prompt("summary")]
+            } else {
+                vec![live_prompt("review")]
+            };
+            rpc_result(id, json!({ "prompts": prompts }))
+        }
+        "prompts/get" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            if name != "review" && name != "summary" {
+                return rpc_error(id, -32602, &format!("unknown prompt: {name}"));
+            }
+            rpc_result(
+                id,
+                json!({
+                    "messages": [{
+                        "role": "user",
+                        "content": { "type": "text", "text": format!("Live prompt {name} body.") }
+                    }]
+                }),
+            )
+        }
+        "resources/list" => {
+            if changed && mode == "live_broken" {
+                return rpc_error(id, -32000, "resources/list refresh failed");
+            }
+            let resources = if changed {
+                vec![
+                    live_resource("file:///demo.txt", "demo"),
+                    live_resource("file:///new.txt", "new"),
+                ]
+            } else {
+                vec![live_resource("file:///demo.txt", "demo")]
+            };
+            rpc_result(id, json!({ "resources": resources }))
+        }
+        "resources/templates/list" => {
+            if changed && mode == "live_broken" {
+                return rpc_error(id, -32000, "resources/templates/list refresh failed");
+            }
+            let templates = if changed {
+                vec![json!({
+                    "uriTemplate": "file:///{name}.txt",
+                    "name": "live-template",
+                    "mimeType": "text/plain",
+                })]
+            } else {
+                Vec::new()
+            };
+            rpc_result(id, json!({ "resourceTemplates": templates }))
+        }
+        "resources/read" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            let text = match uri {
+                "file:///demo.txt" => "demo resource body",
+                "file:///new.txt" => "new resource body",
+                other => return rpc_error(id, -32602, &format!("unknown resource URI: {other}")),
+            };
+            rpc_result(
+                id,
+                json!({
+                    "contents": [{ "uri": uri, "mimeType": "text/plain", "text": text }]
+                }),
+            )
+        }
+        "resources/subscribe" | "resources/unsubscribe" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            if matches!(uri, "file:///demo.txt" | "file:///new.txt") {
+                rpc_result(id, json!({}))
+            } else {
+                rpc_error(id, -32602, &format!("unknown resource URI: {uri}"))
+            }
+        }
+        other => rpc_error(id, -32601, &format!("unknown method: {other}")),
     }
 }
 
@@ -603,12 +787,23 @@ enum HttpMode {
     /// T57: the first `resources/read` answers 404 (expired session); after re-initialization
     /// the retry succeeds.
     SessionExpiredRead,
+    /// T87: `tools/call` answers with an SSE response that carries tools/prompts/resources
+    /// `list_changed` notifications before the tool result; later list requests serve a grown
+    /// catalog. The server advertises `listChanged` capabilities.
+    LiveSse,
+    /// T87: like `LiveSse`, but the three `list_changed` notifications are pushed on the
+    /// standalone `GET` SSE stream the client opens when the server advertises `listChanged`.
+    LiveGet,
 }
 
 fn http_extras_mode(mode: HttpMode) -> bool {
     matches!(
         mode,
-        HttpMode::Extras | HttpMode::SessionExpiredPrompt | HttpMode::SessionExpiredRead
+        HttpMode::Extras
+            | HttpMode::SessionExpiredPrompt
+            | HttpMode::SessionExpiredRead
+            | HttpMode::LiveSse
+            | HttpMode::LiveGet
     )
 }
 
@@ -626,10 +821,12 @@ impl HttpMock {
             .expect("bind mock HTTP listener");
         let addr = listener.local_addr().expect("mock HTTP listener address");
         let requests: Arc<Mutex<Vec<RecordedHttpRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let notified = Arc::new(AtomicBool::new(false));
         let shutdown = CancellationToken::new();
         let task = tokio::spawn({
             let shutdown = shutdown.clone();
             let requests = requests.clone();
+            let notified = notified.clone();
             async move {
                 loop {
                     tokio::select! {
@@ -637,7 +834,8 @@ impl HttpMock {
                         accepted = listener.accept() => {
                             let Ok((stream, _)) = accepted else { break; };
                             let requests = requests.clone();
-                            if let Err(error) = handle_http_connection(stream, mode, requests).await {
+                            let notified = notified.clone();
+                            if let Err(error) = handle_http_connection(stream, mode, requests, notified).await {
                                 eprintln!("mock HTTP connection error: {error}");
                             }
                         }
@@ -717,6 +915,7 @@ async fn handle_http_connection(
     mut stream: TcpStream,
     mode: HttpMode,
     requests: Arc<Mutex<Vec<RecordedHttpRequest>>>,
+    notified: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     let Some(request) = read_http_request(&mut stream).await? else {
         return Ok(());
@@ -747,13 +946,37 @@ async fn handle_http_connection(
         .iter()
         .filter(|prior| prior.rpc_method() == Some("initialize"))
         .count();
-
     if http_method == "DELETE" {
         let status = if has_session && authorized { 204 } else { 400 };
         return write_empty(&mut stream, status).await;
     }
     if !authorized {
         return write_text(&mut stream, 401, "Unauthorized", "missing bearer token").await;
+    }
+    if http_method == "GET" {
+        // T87: the optional standalone SSE stream. Only `LiveGet` answers it; every other mode
+        // keeps the pre-T87 405 so the client's event-stream task ends quietly.
+        if mode != HttpMode::LiveGet {
+            return write_text(&mut stream, 405, "Method Not Allowed", "method not allowed").await;
+        }
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        stream.write_all(head.as_bytes()).await?;
+        stream.flush().await?;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let mut body = String::new();
+        for method in [
+            "notifications/tools/list_changed",
+            "notifications/prompts/list_changed",
+            "notifications/resources/list_changed",
+        ] {
+            let note = json!({ "jsonrpc": "2.0", "method": method });
+            body.push_str("event: message\n");
+            body.push_str(&format!("data: {note}\n\n"));
+        }
+        stream.write_all(body.as_bytes()).await?;
+        stream.flush().await?;
+        notified.store(true, Ordering::SeqCst);
+        return Ok(());
     }
     if http_method != "POST" {
         return write_text(&mut stream, 405, "Method Not Allowed", "method not allowed").await;
@@ -828,11 +1051,21 @@ async fn handle_http_connection(
         .await;
     }
 
-    let (response, session) = match rpc_method.as_str() {
+    let (mut response, session) = match rpc_method.as_str() {
         "initialize" => (
             rpc_result(
                 &id,
-                if http_extras_mode(mode) {
+                if matches!(mode, HttpMode::LiveSse | HttpMode::LiveGet) {
+                    json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {
+                            "tools": { "listChanged": true },
+                            "prompts": { "listChanged": true },
+                            "resources": { "listChanged": true, "subscribe": true },
+                        },
+                        "serverInfo": { "name": "mock-http-live", "version": "0.1.0" },
+                    })
+                } else if http_extras_mode(mode) {
                     json!({
                         "protocolVersion": "2025-06-18",
                         "capabilities": { "tools": {}, "prompts": {}, "resources": {} },
@@ -897,6 +1130,53 @@ async fn handle_http_connection(
             None,
         ),
     };
+    // T87: after any `tools/call`, the live HTTP mock serves the grown catalogs on the
+    // follow-up list requests made by the notification refresh.
+    if matches!(mode, HttpMode::LiveSse | HttpMode::LiveGet) && notified.load(Ordering::SeqCst) {
+        if let Some(result) = response.get_mut("result") {
+            match rpc_method.as_str() {
+                "tools/list" => {
+                    if let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut) {
+                        tools.push(json!({
+                            "name": "live_extra",
+                            "description": "Tool added after tools/list_changed over HTTP SSE.",
+                            "inputSchema": { "type": "object", "properties": {} },
+                        }));
+                    }
+                }
+                "prompts/list" => {
+                    if let Some(prompts) = result.get_mut("prompts").and_then(Value::as_array_mut) {
+                        prompts.push(json!({
+                            "name": "live_summary",
+                            "description": "Prompt added after prompts/list_changed over HTTP SSE",
+                        }));
+                    }
+                }
+                "resources/list" => {
+                    if let Some(resources) =
+                        result.get_mut("resources").and_then(Value::as_array_mut)
+                    {
+                        resources.push(json!({
+                            "uri": "file:///live.txt",
+                            "name": "live",
+                            "mimeType": "text/plain",
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if mode == HttpMode::LiveSse && rpc_method == "tools/call" {
+        let body = live_sse_body(&response);
+        let headers = vec![
+            ("Content-Type", "text/event-stream"),
+            ("Cache-Control", "no-cache"),
+        ];
+        write_split_http_response(&mut stream, 200, "OK", &headers, body.as_bytes()).await?;
+        notified.store(true, Ordering::SeqCst);
+        return Ok(());
+    }
     let framing = if mode == HttpMode::Sse {
         HttpMode::Sse
     } else {
@@ -1053,6 +1333,26 @@ fn sse_body(response: &Value) -> String {
     body.push_str("event: message\n");
     body.push_str(&format!("data: {first}\n"));
     body.push_str(&format!("data: {second}\n\n"));
+    body
+}
+
+/// T87: an SSE body that pushes the three catalog `list_changed` notifications before the
+/// JSON-RPC response. The client must apply them (refetching tools/prompts/resources) without
+/// losing the `tools/call` response that follows in the same stream.
+fn live_sse_body(response: &Value) -> String {
+    let mut body = String::new();
+    for method in [
+        "notifications/tools/list_changed",
+        "notifications/prompts/list_changed",
+        "notifications/resources/list_changed",
+    ] {
+        let note = json!({ "jsonrpc": "2.0", "method": method });
+        body.push_str("event: message\n");
+        body.push_str(&format!("data: {note}\n\n"));
+    }
+    let json = serde_json::to_string(response).unwrap_or_default();
+    body.push_str("event: message\n");
+    body.push_str(&format!("data: {json}\n\n"));
     body
 }
 
@@ -3591,6 +3891,657 @@ async fn http_extras_prompts_resources_instructions_and_session_expiry_reinit() 
             .count(),
         2,
         "expected one re-initialize: {methods:?}"
+    );
+    manager.shutdown().await;
+    mock.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// T87: live catalog notifications, refresh and resource subscriptions
+// ---------------------------------------------------------------------------
+
+/// Collect broadcast changes until the manager's generation reaches `target`.
+async fn collect_catalog_changes(
+    receiver: &mut tokio::sync::broadcast::Receiver<McpCatalogChange>,
+    target: u64,
+) -> Vec<McpCatalogChange> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut seen: Vec<McpCatalogChange> = Vec::new();
+    loop {
+        if seen
+            .last()
+            .is_some_and(|change| change.generation >= target && change.generation == target)
+        {
+            return seen;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for MCP catalog generation {target}; saw {seen:?}"
+        );
+        match tokio::time::timeout(remaining, receiver.recv()).await {
+            Ok(Ok(change)) => seen.push(change),
+            Ok(Err(error)) => panic!("MCP catalog change channel failed: {error}"),
+            Err(_) => panic!("timed out waiting for MCP catalog generation {target}; saw {seen:?}"),
+        }
+    }
+}
+
+/// Wait for the first broadcast change matching `predicate`.
+async fn wait_for_catalog_change(
+    receiver: &mut tokio::sync::broadcast::Receiver<McpCatalogChange>,
+    what: &str,
+    predicate: impl Fn(&McpCatalogChange) -> bool,
+) -> McpCatalogChange {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for {what}");
+        match tokio::time::timeout(remaining, receiver.recv()).await {
+            Ok(Ok(change)) if predicate(&change) => return change,
+            Ok(Ok(_)) => continue,
+            Ok(Err(error)) => {
+                panic!("MCP catalog change channel failed while waiting for {what}: {error}")
+            }
+            Err(_) => panic!("timed out waiting for {what}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_list_changed_refreshes_catalog_without_reconnect_and_publishes_generation() {
+    let (manager, info) =
+        connected_manager(stdio_config("live", "live", None), SMALL_TIMEOUT).await;
+    assert_eq!(
+        info.tool_count, 1,
+        "connect-time cache starts with one tool"
+    );
+    assert_eq!(info.prompt_count, 1);
+    assert_eq!(info.resource_count, 1);
+    assert_eq!(info.resource_template_count, 0);
+    assert_eq!(manager.catalog_generation(), 0);
+    assert_eq!(
+        tool_names(&manager.tools()),
+        BTreeSet::from(["live_ping".to_owned()])
+    );
+    assert_eq!(
+        manager
+            .cached_resources(Some("live"))
+            .iter()
+            .map(|resource| resource.uri.as_str())
+            .collect::<Vec<_>>(),
+        vec!["file:///demo.txt"]
+    );
+    let mut changes = manager.subscribe_changes();
+
+    // The first tools/call makes the mock push tools/prompts/resources list_changed,
+    // resources/updated plus unknown/malformed notifications. The connection is not reopened.
+    let temp = TempDir::new().expect("temp dir");
+    let (ctx, _) = allowing_context(&temp);
+    let ping = find_tool(&manager.tools(), "live_ping");
+    let first = ping.execute(json!({}), &ctx).await.expect("first ping");
+    assert_eq!(first.content, "pong");
+
+    let applied = collect_catalog_changes(&mut changes, 4).await;
+    assert_eq!(
+        applied
+            .iter()
+            .map(|change| (change.kind, change.generation, change.server.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (McpCatalogChangeKind::Tools, 1, "live"),
+            (McpCatalogChangeKind::Prompts, 2, "live"),
+            (McpCatalogChangeKind::Resources, 3, "live"),
+            (McpCatalogChangeKind::ResourceUpdated, 4, "live"),
+        ],
+        "malformed/unknown/cancelled notifications must not publish changes: {applied:?}"
+    );
+    let updated = &applied[3];
+    assert_eq!(updated.uri.as_deref(), Some("file:///new.txt"));
+    assert_eq!(updated.subscription_id, None);
+    assert_eq!(manager.catalog_generation(), 4);
+
+    // Tools: the cache was replaced in place (same manager, same connection) and the new tool is callable.
+    let names = tool_names(&manager.tools());
+    assert_eq!(
+        names,
+        BTreeSet::from(["live_ping".to_owned(), "live_pong".to_owned()])
+    );
+    let pong = find_tool(&manager.tools(), "live_pong");
+    assert_eq!(
+        pong.execute(json!({}), &ctx)
+            .await
+            .expect("new tool call")
+            .content,
+        "ping"
+    );
+
+    // Prompts: new prompt is cached and callable through get_prompt.
+    let prompt_names: Vec<String> = manager
+        .prompts()
+        .into_iter()
+        .map(|prompt| prompt.name)
+        .collect();
+    assert_eq!(
+        prompt_names,
+        vec!["review".to_owned(), "summary".to_owned()]
+    );
+    let prompt = manager
+        .get_prompt("live", "summary", &BTreeMap::new())
+        .await
+        .expect("new prompt get");
+    assert!(prompt
+        .submission_text()
+        .contains("Live prompt summary body."));
+
+    // Resources/templates: refreshed cache, live read of the new resource.
+    let resources = manager.cached_resources(Some("live"));
+    assert_eq!(
+        resources
+            .iter()
+            .map(|resource| resource.uri.as_str())
+            .collect::<Vec<_>>(),
+        vec!["file:///demo.txt", "file:///new.txt"]
+    );
+    assert_eq!(manager.cached_resource_templates(Some("live")).len(), 1);
+    let live = manager
+        .servers()
+        .into_iter()
+        .find(|server| server.name == "live")
+        .expect("live server info");
+    assert_eq!(live.tool_count, 2);
+    assert_eq!(live.prompt_count, 2);
+    assert_eq!(live.resource_count, 2);
+    assert_eq!(live.resource_template_count, 1);
+    let read = manager
+        .read_resource("live", "file:///new.txt")
+        .await
+        .expect("read new resource");
+    assert_eq!(
+        read.contents.first().and_then(|part| part.text.as_deref()),
+        Some("new resource body")
+    );
+
+    // Subscriptions: subscribe/unsubscribe update manager state and publish changes.
+    manager
+        .subscribe_resource("live", "file:///new.txt")
+        .await
+        .expect("subscribe new resource");
+    let subscribed = wait_for_catalog_change(&mut changes, "subscription change", |change| {
+        change.kind == McpCatalogChangeKind::Subscriptions
+    })
+    .await;
+    assert_eq!(subscribed.generation, 5);
+    assert_eq!(subscribed.uri.as_deref(), Some("file:///new.txt"));
+    assert_eq!(
+        manager.subscriptions(None),
+        vec![McpResourceSubscription {
+            server: "live".to_owned(),
+            uri: "file:///new.txt".to_owned()
+        }]
+    );
+    manager
+        .unsubscribe_resource("live", "file:///new.txt")
+        .await
+        .expect("unsubscribe new resource");
+    let unsubscribed = wait_for_catalog_change(&mut changes, "unsubscribe change", |change| {
+        change.kind == McpCatalogChangeKind::Subscriptions
+    })
+    .await;
+    assert_eq!(unsubscribed.generation, 6);
+    assert!(manager.subscriptions(None).is_empty());
+
+    manager.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_failed_refresh_keeps_previous_cache_and_connection_survives_malformed_notifications()
+{
+    let (manager, _) =
+        connected_manager(stdio_config("live", "live_broken", None), SMALL_TIMEOUT).await;
+    let mut changes = manager.subscribe_changes();
+    let temp = TempDir::new().expect("temp dir");
+    let (ctx, _) = allowing_context(&temp);
+    let ping = find_tool(&manager.tools(), "live_ping");
+    assert_eq!(
+        ping.execute(json!({}), &ctx)
+            .await
+            .expect("first ping")
+            .content,
+        "pong"
+    );
+
+    // The three list refetches fail (`-32000`); only the resources/updated notification is applied.
+    let updated = wait_for_catalog_change(
+        &mut changes,
+        "resource updated after failed refreshes",
+        |change| change.kind == McpCatalogChangeKind::ResourceUpdated,
+    )
+    .await;
+    assert_eq!(updated.uri.as_deref(), Some("file:///new.txt"));
+    assert_eq!(updated.generation, 1);
+    assert_eq!(
+        manager.catalog_generation(),
+        1,
+        "failed refetches never bump the generation"
+    );
+
+    let names = tool_names(&manager.tools());
+    assert_eq!(names, BTreeSet::from(["live_ping".to_owned()]));
+    assert_eq!(
+        manager
+            .prompts()
+            .into_iter()
+            .map(|prompt| prompt.name)
+            .collect::<Vec<_>>(),
+        vec!["review".to_owned()]
+    );
+    assert_eq!(manager.cached_resources(Some("live")).len(), 1);
+    assert!(manager.cached_resource_templates(Some("live")).is_empty());
+    let info = manager
+        .servers()
+        .into_iter()
+        .find(|server| server.name == "live")
+        .expect("live server info");
+    assert_eq!(
+        (info.tool_count, info.prompt_count, info.resource_count),
+        (1, 1, 1)
+    );
+
+    // Unknown/malformed notifications did not kill the connection: the old tool still works.
+    let (ctx2, _) = allowing_context(&temp);
+    assert_eq!(
+        find_tool(&manager.tools(), "live_ping")
+            .execute(json!({}), &ctx2)
+            .await
+            .expect("ping after failed refresh")
+            .content,
+        "pong"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_slow_refresh_keeps_old_tools_until_the_new_list_is_applied() {
+    let (manager, _) =
+        connected_manager(stdio_config("live", "live_slow", None), SMALL_TIMEOUT).await;
+    let mut changes = manager.subscribe_changes();
+    let temp = TempDir::new().expect("temp dir");
+    let (ctx, _) = allowing_context(&temp);
+    find_tool(&manager.tools(), "live_ping")
+        .execute(json!({}), &ctx)
+        .await
+        .expect("first ping");
+
+    // While the slow tools/list refetch is in flight the previous tool list stays readable and
+    // the generation has not moved yet.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        tool_names(&manager.tools()),
+        BTreeSet::from(["live_ping".to_owned()]),
+        "old cache must stay until the refresh apply"
+    );
+    assert_eq!(manager.catalog_generation(), 0);
+
+    let applied = collect_catalog_changes(&mut changes, 4).await;
+    assert_eq!(applied.len(), 4);
+    assert_eq!(
+        tool_names(&manager.tools()),
+        BTreeSet::from(["live_ping".to_owned(), "live_pong".to_owned()])
+    );
+    assert_eq!(manager.catalog_generation(), 4);
+    manager.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resource_subscription_errors_and_agent_tools_follow_mcp_permission_and_read_only_rules() {
+    let (manager, _) = connected_manager(stdio_config("live", "live", None), SMALL_TIMEOUT).await;
+    // Unknown server / malformed URI / URI rejected by the server are clean errors.
+    assert_eq!(
+        manager
+            .subscribe_resource("missing", "file:///demo.txt")
+            .await,
+        Err(McpError::ServerNotConnected {
+            server: "missing".to_owned()
+        })
+    );
+    assert!(matches!(
+        manager.subscribe_resource("live", "").await,
+        Err(McpError::InvalidResourceUri { .. })
+    ));
+    match manager.subscribe_resource("live", "file:///missing").await {
+        Err(McpError::ResourceNotAvailable { uri, message }) => {
+            assert_eq!(uri, "file:///missing");
+            assert!(message.contains("rejected"), "{message}");
+        }
+        other => panic!("expected ResourceNotAvailable, got {other:?}"),
+    }
+    match manager
+        .unsubscribe_resource("live", "file:///missing")
+        .await
+    {
+        Err(McpError::ResourceNotAvailable { uri, .. }) => assert_eq!(uri, "file:///missing"),
+        other => panic!("expected ResourceNotAvailable, got {other:?}"),
+    }
+    assert!(
+        manager.subscriptions(None).is_empty(),
+        "failed subscriptions are never recorded"
+    );
+
+    // Agent tools: mutating, Plan/Explore-excluded, `Mcp`-action gated, schema present.
+    let temp = TempDir::new().expect("temp dir");
+    let subscribe = SubscribeMcpResourceTool::new(manager.clone());
+    let unsubscribe = UnsubscribeMcpResourceTool::new(manager.clone());
+    assert_eq!(subscribe.name(), SUBSCRIBE_MCP_RESOURCE_TOOL);
+    assert_eq!(unsubscribe.name(), UNSUBSCRIBE_MCP_RESOURCE_TOOL);
+    assert!(!subscribe.is_read_only());
+    assert!(!unsubscribe.is_read_only());
+    assert_eq!(subscribe.permission_action(), Some(PermissionAction::Mcp));
+    assert_eq!(unsubscribe.permission_action(), Some(PermissionAction::Mcp));
+    let schema = subscribe.definition().parameters;
+    assert_eq!(schema["required"], json!(["server", "uri"]));
+    assert!(subscribe
+        .definition()
+        .description
+        .contains("resources/subscribe"));
+
+    // Plan mode refuses before any permission prompt or `resources/subscribe` request.
+    let (mut plan_ctx, plan_requester) = allowing_context(&temp);
+    plan_ctx.agent_mode = AgentMode::Plan;
+    let blocked = subscribe
+        .execute(
+            json!({"server": "live", "uri": "file:///demo.txt"}),
+            &plan_ctx,
+        )
+        .await
+        .expect_err("Plan must not subscribe");
+    assert!(matches!(blocked, ToolError::Unsupported(_)), "{blocked:?}");
+    assert!(plan_requester.recorded().is_empty());
+    assert!(manager.subscriptions(None).is_empty());
+
+    // Denied `Mcp` permission: no request reaches the server.
+    let deny = Arc::new(RecordingPermissionRequester::new(PermissionDecision::Deny));
+    let deny_ctx = tool_context(&temp, deny.clone(), CancellationToken::new());
+    let denied = subscribe
+        .execute(
+            json!({"server": "live", "uri": "file:///demo.txt"}),
+            &deny_ctx,
+        )
+        .await
+        .expect_err("denied subscribe");
+    assert!(
+        matches!(denied, ToolError::PermissionDenied { .. }),
+        "{denied:?}"
+    );
+    let request = deny.recorded();
+    assert_eq!(request[0].action, PermissionAction::Mcp);
+    assert_eq!(request[0].target, "mcp subscribe: live:file:///demo.txt");
+    assert!(manager.subscriptions(None).is_empty());
+
+    // Allowed: subscribe then unsubscribe through the tools.
+    let (ctx, requester) = allowing_context(&temp);
+    let outcome = subscribe
+        .execute(json!({"server": "live", "uri": "file:///demo.txt"}), &ctx)
+        .await
+        .expect("subscribe tool");
+    assert!(outcome.content.contains("Subscribed"));
+    assert_eq!(
+        manager.subscriptions(Some("live")),
+        vec![McpResourceSubscription {
+            server: "live".to_owned(),
+            uri: "file:///demo.txt".to_owned()
+        }]
+    );
+    let outcome = unsubscribe
+        .execute(json!({"server": "live", "uri": "file:///demo.txt"}), &ctx)
+        .await
+        .expect("unsubscribe tool");
+    assert!(outcome.content.contains("Unsubscribed"));
+    assert!(manager.subscriptions(None).is_empty());
+    let recorded = requester.recorded();
+    assert_eq!(recorded[0].action, PermissionAction::Mcp);
+    assert_eq!(recorded[0].target, "mcp subscribe: live:file:///demo.txt");
+    assert_eq!(recorded[1].action, PermissionAction::Mcp);
+    assert_eq!(recorded[1].target, "mcp unsubscribe: live:file:///demo.txt");
+
+    // Invalid arguments keep the contract message shape.
+    let invalid = subscribe
+        .execute(json!({"server": "live"}), &ctx)
+        .await
+        .expect_err("missing uri");
+    assert!(
+        matches!(invalid, ToolError::InvalidArguments(_)),
+        "{invalid:?}"
+    );
+    let empty = subscribe
+        .execute(json!({"server": "live", "uri": "  "}), &ctx)
+        .await
+        .expect_err("empty uri");
+    assert!(matches!(empty, ToolError::InvalidInput(_)), "{empty:?}");
+    manager.shutdown().await;
+
+    // A resource-capable server that does not implement subscribe/unsubscribe answers -32601:
+    // both calls become a clean "does not support resource subscriptions" error.
+    let (extras, _) =
+        connected_manager(stdio_config("extras", "extras", None), SMALL_TIMEOUT).await;
+    for error in [
+        extras
+            .subscribe_resource("extras", "file:///demo.txt")
+            .await,
+        extras
+            .unsubscribe_resource("extras", "file:///demo.txt")
+            .await,
+    ] {
+        match error {
+            Err(McpError::ResourceNotAvailable { uri, message }) => {
+                assert_eq!(uri, "file:///demo.txt");
+                assert!(
+                    message.contains("does not support resource subscriptions"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected ResourceNotAvailable, got {other:?}"),
+        }
+    }
+    // A tools/prompts-only server (no resources capability) is rejected before any request.
+    let (no_resources, _) = connected_manager(
+        stdio_config("prompts_only", "extras_no_resources", None),
+        SMALL_TIMEOUT,
+    )
+    .await;
+    match no_resources
+        .subscribe_resource("prompts_only", "file:///demo.txt")
+        .await
+    {
+        Err(McpError::ResourceNotAvailable { message, .. }) => {
+            assert!(message.contains("does not expose resources"), "{message}");
+        }
+        other => panic!("expected ResourceNotAvailable, got {other:?}"),
+    }
+    extras.shutdown().await;
+    no_resources.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_sse_response_notifications_refresh_catalogs_without_reconnect() {
+    let mock = HttpMock::start(HttpMode::LiveSse).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let outcomes = manager.connect_all(&[mock.config("live")]).await;
+    assert!(
+        outcomes[0].is_connected(),
+        "live HTTP mock should connect: {outcomes:?}"
+    );
+    assert_eq!(manager.cached_resources(Some("live")).len(), 3);
+    let mut changes = manager.subscribe_changes();
+    let temp = TempDir::new().expect("temp dir");
+    let (ctx, _) = allowing_context(&temp);
+
+    // The `tools/call` SSE response carries tools/prompts/resources list_changed before the tool
+    // result. The response itself must still resolve (the tool call succeeds) and the manager
+    // must refetch all three catalogs on the same HTTP session.
+    let echo = find_tool(&manager.tools(), "live_echo");
+    let outcome = echo
+        .execute(json!({ "text": "over sse" }), &ctx)
+        .await
+        .expect("tools/call with interleaved notifications");
+    assert_eq!(outcome.content, "echo[http]: over sse");
+
+    let applied = collect_catalog_changes(&mut changes, 3).await;
+    assert_eq!(
+        applied.iter().map(|change| change.kind).collect::<Vec<_>>(),
+        vec![
+            McpCatalogChangeKind::Tools,
+            McpCatalogChangeKind::Prompts,
+            McpCatalogChangeKind::Resources,
+        ],
+        "all three list_changed notifications were applied: {applied:?}"
+    );
+    let names = tool_names(&manager.tools());
+    assert!(
+        names.contains("live_live_extra"),
+        "new HTTP tool missing after refresh: {names:?}"
+    );
+    assert!(
+        manager
+            .prompts()
+            .iter()
+            .any(|prompt| prompt.name == "live_summary"),
+        "new HTTP prompt missing after refresh"
+    );
+    assert!(
+        manager
+            .cached_resources(Some("live"))
+            .iter()
+            .any(|resource| resource.uri == "file:///live.txt"),
+        "new HTTP resource missing after refresh"
+    );
+    let info = manager
+        .servers()
+        .into_iter()
+        .find(|server| server.name == "live")
+        .expect("live server info");
+    assert_eq!(info.tool_count, names.len());
+    assert!(
+        mock.recorded()
+            .iter()
+            .filter(|request| request.rpc_method() == Some("initialize"))
+            .count()
+            == 1,
+        "the refresh reused the existing HTTP session (no re-initialize)"
+    );
+    // The connection is still usable after the interleaved-notification response.
+    assert_eq!(
+        find_tool(&manager.tools(), "live_echo")
+            .execute(json!({ "text": "again" }), &ctx)
+            .await
+            .expect("second echo")
+            .content,
+        "echo[http]: again"
+    );
+    manager.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_get_notification_stream_refreshes_catalogs_without_reconnect() {
+    let mock = HttpMock::start(HttpMode::LiveGet).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    // Subscribe before connecting: the GET stream can deliver the notifications while the
+    // connect-time extras are still being fetched, so capture every change from the start.
+    let mut changes = manager.subscribe_changes();
+    let outcomes = manager.connect_all(&[mock.config("live")]).await;
+    assert!(
+        outcomes[0].is_connected(),
+        "live GET-stream HTTP mock should connect: {outcomes:?}"
+    );
+    assert!(manager.cached_resources(Some("live")).len() >= 3);
+
+    // The server advertises listChanged, so the client opens the standalone GET SSE stream after
+    // initialize; the three list_changed notifications arrive there (no tools/call involved).
+    let applied = collect_catalog_changes(&mut changes, 3).await;
+    assert_eq!(
+        applied.iter().map(|change| change.kind).collect::<Vec<_>>(),
+        vec![
+            McpCatalogChangeKind::Tools,
+            McpCatalogChangeKind::Prompts,
+            McpCatalogChangeKind::Resources,
+        ],
+        "GET stream notifications refreshed all three catalogs: {applied:?}"
+    );
+    let names = tool_names(&manager.tools());
+    assert!(
+        names.contains("live_live_extra"),
+        "new tool missing after GET-stream refresh: {names:?}"
+    );
+    assert!(
+        manager
+            .prompts()
+            .iter()
+            .any(|prompt| prompt.name == "live_summary"),
+        "new prompt missing after GET-stream refresh"
+    );
+    assert!(
+        manager
+            .cached_resources(Some("live"))
+            .iter()
+            .any(|resource| resource.uri == "file:///live.txt"),
+        "new resource missing after GET-stream refresh"
+    );
+    let recorded = mock.recorded();
+    let get_requests: Vec<_> = recorded
+        .iter()
+        .filter(|request| request.method == "GET")
+        .collect();
+    assert!(
+        !get_requests.is_empty(),
+        "the client opened the standalone notification stream"
+    );
+    let get = get_requests[0];
+    assert_eq!(get.path, "/mcp");
+    assert_eq!(get.header("accept"), Some("text/event-stream"));
+    assert_eq!(get.header("authorization"), Some("Bearer test-token"));
+    assert_eq!(get.header("mcp-session-id"), Some("sess-test-123"));
+    assert_eq!(get.header("mcp-protocol-version"), Some("2025-06-18"));
+    assert!(
+        recorded
+            .iter()
+            .filter(|request| request.rpc_method() == Some("initialize"))
+            .count()
+            == 1,
+        "the refresh reused the existing session (no re-initialize)"
+    );
+    // The connection still serves regular requests after the stream refresh.
+    assert!(manager
+        .resource_catalog(Some("live"))
+        .await
+        .expect("resource catalog after GET refresh")
+        .resources
+        .iter()
+        .any(|resource| resource.uri == "file:///live.txt"));
+    manager.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_server_without_list_changed_capabilities_gets_no_notification_stream() {
+    // Existing modes advertise only `{}` capabilities: the client must not open a GET stream
+    // (and the pre-T87 request/response behaviour stays byte-for-byte the same).
+    let mock = HttpMock::start(HttpMode::Json).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let outcomes = manager.connect_all(&[mock.config("plain")]).await;
+    assert!(outcomes[0].is_connected());
+    let temp = TempDir::new().expect("temp dir");
+    let (ctx, _) = allowing_context(&temp);
+    find_tool(&manager.tools(), "plain_echo")
+        .execute(json!({ "text": "hello" }), &ctx)
+        .await
+        .expect("plain echo");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        mock.recorded()
+            .iter()
+            .all(|request| request.method != "GET"),
+        "no standalone GET stream for servers without listChanged/subscribe capabilities"
     );
     manager.shutdown().await;
     mock.stop().await;

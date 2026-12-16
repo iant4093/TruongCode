@@ -3,10 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use opencode_core::tool::Tool;
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
 
 use super::client::{McpClient, ServerCapabilities};
 use super::http::HttpTransport;
@@ -15,6 +18,7 @@ use super::oauth::{
     stored_authorized, HttpOAuth, McpAuthRegistry, McpAuthStatus, OAuthErrorKind, OAuthTokenStore,
 };
 use super::prompts::{self, McpPromptInfo, McpPromptResult};
+use super::protocol::{McpNotification, McpToolDescriptor};
 use super::resources::{
     McpResourceCatalog, McpResourceInfo, McpResourceRead, McpResourceTemplateInfo, McpServerFailure,
 };
@@ -29,6 +33,55 @@ use super::{
 /// Default per-call timeout for `prompts/get`, `resources/list`, `resources/templates/list`,
 /// `resources/read` and `tools/call` (30 seconds).
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the per-server notification worker coalesces bursts of `list_changed` notifications
+/// before refetching (T87). One debounce window per batch; notifications that arrive while a
+/// refresh is running stay queued and collapse into one follow-up refresh.
+const NOTIFICATION_DEBOUNCE: Duration = Duration::from_millis(50);
+
+/// Capacity of the manager-wide catalog-change broadcast channel.
+const CATALOG_CHANGE_CAPACITY: usize = 64;
+
+/// Kind of live MCP catalog change reported by [`McpManager::subscribe_changes`] (T87).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum McpCatalogChangeKind {
+    /// `notifications/tools/list_changed` was applied: the server's tool list was replaced.
+    Tools,
+    /// `notifications/prompts/list_changed` was applied: the prompt cache was replaced.
+    Prompts,
+    /// `notifications/resources/list_changed` was applied: resources/templates were replaced.
+    Resources,
+    /// `notifications/resources/updated` arrived for one resource URI (content is read live; the
+    /// cached catalog is unchanged).
+    ResourceUpdated,
+    /// The subscription set for a server changed (`subscribe_resource`/`unsubscribe_resource`).
+    Subscriptions,
+}
+
+/// One observable live MCP catalog change (T87).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpCatalogChange {
+    /// Configured server name that reported the change.
+    pub server: String,
+    /// What changed.
+    pub kind: McpCatalogChangeKind,
+    /// Monotonic manager-wide generation, bumped once per applied change. A failed refresh does
+    /// not bump it and keeps the previous cache.
+    pub generation: u64,
+    /// Resource URI for [`McpCatalogChangeKind::ResourceUpdated`] / subscription changes.
+    pub uri: Option<String>,
+    /// Optional `subscriptionId` from `notifications/resources/updated`.
+    pub subscription_id: Option<String>,
+}
+
+/// One active resource subscription (`resources/subscribe`), per server + URI (T87).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpResourceSubscription {
+    /// Configured server name.
+    pub server: String,
+    /// Subscribed resource URI.
+    pub uri: String,
+}
 
 /// Summary of one connected MCP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +207,10 @@ struct ServerEntry {
     templates: Vec<McpResourceTemplateInfo>,
     instructions: Option<String>,
     capabilities: ServerCapabilities,
+    /// T87: resource URIs subscribed with `resources/subscribe` on this connection.
+    subscriptions: BTreeSet<String>,
+    /// T87: per-server notification worker (aborted on shutdown/drop).
+    worker: JoinHandle<()>,
 }
 
 #[derive(Default)]
@@ -177,6 +234,10 @@ struct ManagerInner {
     /// Serializes token refreshes within this manager (one refresh per 401
     /// burst, then the other requests reuse the new token).
     oauth_refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    /// T87: monotonic counter bumped whenever a catalog refresh or resource update is applied.
+    catalog_generation: AtomicU64,
+    /// T87: broadcast channel for live catalog changes (generation, kind, server, URI).
+    catalog_tx: broadcast::Sender<McpCatalogChange>,
 }
 
 impl Drop for ManagerInner {
@@ -184,6 +245,7 @@ impl Drop for ManagerInner {
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         let entries = std::mem::take(&mut state.entries);
         for entry in &entries {
+            entry.worker.abort();
             entry.client.close_sync();
         }
     }
@@ -243,6 +305,8 @@ impl McpManager {
                 oauth_store: OAuthTokenStore::default_store(),
                 auth: Arc::new(McpAuthRegistry::default()),
                 oauth_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+                catalog_generation: AtomicU64::new(0),
+                catalog_tx: broadcast::channel(CATALOG_CHANGE_CAPACITY).0,
             }),
         }
     }
@@ -290,6 +354,50 @@ impl McpManager {
     /// The per-call timeout used for prompts, resources and tools.
     pub fn request_timeout(&self) -> Duration {
         self.inner.request_timeout
+    }
+
+    /// T87: monotonic generation of applied live catalog changes.
+    ///
+    /// Starts at `0` and is bumped once for every successful `list_changed` refresh, every
+    /// `resources/updated` notification and every subscribe/unsubscribe. A failed refetch keeps
+    /// the previous cache and leaves the generation unchanged.
+    pub fn catalog_generation(&self) -> u64 {
+        self.inner.catalog_generation.load(Ordering::SeqCst)
+    }
+
+    /// T87: subscribe to live catalog changes (tool/prompt/resource refreshes, resource updates
+    /// and subscription changes).
+    ///
+    /// The channel is broadcast and bounded: a slow receiver that lags behind is told it missed
+    /// events (`RecvError::Lagged`) and can recover by reading the current manager state (the
+    /// caches are authoritative). There is no replay for events sent before subscribing; compare
+    /// [`McpManager::catalog_generation`] to detect changes that happened earlier.
+    pub fn subscribe_changes(&self) -> broadcast::Receiver<McpCatalogChange> {
+        self.inner.catalog_tx.subscribe()
+    }
+
+    /// T87: currently subscribed resource URIs (optionally for one server), in server then URI
+    /// order. Subscriptions are per live connection and are cleared when the connection closes.
+    pub fn subscriptions(&self, server: Option<&str>) -> Vec<McpResourceSubscription> {
+        let state = self.lock_state();
+        let mut entries: Vec<&ServerEntry> = state
+            .entries
+            .iter()
+            .filter(|entry| server.is_none_or(|name| entry.info.name == name))
+            .collect();
+        entries.sort_by(|left, right| left.info.name.cmp(&right.info.name));
+        entries
+            .into_iter()
+            .flat_map(|entry| {
+                entry
+                    .subscriptions
+                    .iter()
+                    .map(|uri| McpResourceSubscription {
+                        server: entry.info.name.clone(),
+                        uri: uri.clone(),
+                    })
+            })
+            .collect()
     }
 
     /// Connect one server, discover its tools and prompt/resource catalog, and register them.
@@ -723,6 +831,106 @@ impl McpManager {
         })
     }
 
+    /// Subscribe to `notifications/resources/updated` for one resource URI (T87
+    /// `resources/subscribe`).
+    ///
+    /// The server must be connected, advertise the `resources` capability and accept the URI under
+    /// the per-call timeout. The subscription is recorded in [`McpManager::subscriptions`] and
+    /// published as [`McpCatalogChangeKind::Subscriptions`]; later `resources/updated`
+    /// notifications for it are published as [`McpCatalogChangeKind::ResourceUpdated`]. Unknown
+    /// servers yield [`McpError::ServerNotConnected`]; a server without the capability, a
+    /// `-32601` answer or a rejected URI yields a clean [`McpError::ResourceNotAvailable`].
+    pub async fn subscribe_resource(&self, server: &str, uri: &str) -> Result<(), McpError> {
+        let (server, uri, target) = self.subscription_target(server, uri)?;
+        let timeout = self.inner.request_timeout;
+        call_with_timeout(
+            timeout,
+            &server,
+            "resources/subscribe",
+            target.client.subscribe_resource(&uri),
+        )
+        .await
+        .map_err(|error| subscription_error(&server, &uri, "resources/subscribe", error))?;
+        {
+            let mut state = self.lock_state();
+            if let Some(entry) = state
+                .entries
+                .iter_mut()
+                .find(|entry| entry.info.name == server)
+            {
+                entry.subscriptions.insert(uri.clone());
+            }
+        }
+        self.publish_change(
+            &server,
+            McpCatalogChangeKind::Subscriptions,
+            Some(uri),
+            None,
+        );
+        Ok(())
+    }
+
+    /// Stop `notifications/resources/updated` for one resource URI (T87 `resources/unsubscribe`).
+    ///
+    /// The request is sent to the connected server under the per-call timeout; on success the URI
+    /// is removed from [`McpManager::subscriptions`] and a
+    /// [`McpCatalogChangeKind::Subscriptions`] change is published.
+    pub async fn unsubscribe_resource(&self, server: &str, uri: &str) -> Result<(), McpError> {
+        let (server, uri, target) = self.subscription_target(server, uri)?;
+        let timeout = self.inner.request_timeout;
+        call_with_timeout(
+            timeout,
+            &server,
+            "resources/unsubscribe",
+            target.client.unsubscribe_resource(&uri),
+        )
+        .await
+        .map_err(|error| subscription_error(&server, &uri, "resources/unsubscribe", error))?;
+        {
+            let mut state = self.lock_state();
+            if let Some(entry) = state
+                .entries
+                .iter_mut()
+                .find(|entry| entry.info.name == server)
+            {
+                entry.subscriptions.remove(&uri);
+            }
+        }
+        self.publish_change(
+            &server,
+            McpCatalogChangeKind::Subscriptions,
+            Some(uri),
+            None,
+        );
+        Ok(())
+    }
+
+    /// Validate `(server, uri)` for a subscription request and return the connected target.
+    fn subscription_target(
+        &self,
+        server: &str,
+        uri: &str,
+    ) -> Result<(String, String, CatalogTarget), McpError> {
+        let server = server.trim();
+        let Some(uri) =
+            super::limits::valid_identifier(uri, MAX_RESOURCE_URI_CHARS).map(str::to_owned)
+        else {
+            return Err(McpError::InvalidResourceUri {
+                message: format!(
+                    "resource URI is empty, longer than {MAX_RESOURCE_URI_CHARS} characters or contains control characters"
+                ),
+            });
+        };
+        let target = self.catalog_target(server)?;
+        if !target.capabilities.resources {
+            return Err(McpError::ResourceNotAvailable {
+                uri,
+                message: format!("server `{server}` does not expose resources"),
+            });
+        }
+        Ok((server.to_owned(), uri, target))
+    }
+
     fn catalog_targets(&self) -> Vec<CatalogTarget> {
         let state = self.lock_state();
         state
@@ -807,6 +1015,9 @@ impl McpManager {
             std::mem::take(&mut state.entries)
         };
         let closes = entries.iter().map(|entry| entry.client.close());
+        for entry in &entries {
+            entry.worker.abort();
+        }
         futures::future::join_all(closes).await;
     }
 
@@ -817,6 +1028,18 @@ impl McpManager {
         namespace: &str,
     ) -> Result<McpServerInfo, McpError> {
         let transport = self.create_transport(config, name)?;
+        // T87: install the notification path before the handshake so a server that reports a
+        // catalog change while connecting is not lost. The worker waits briefly for the entry to
+        // appear in manager state before refreshing.
+        let (notification_tx, notification_rx) = mpsc::unbounded_channel::<McpNotification>();
+        let worker = spawn_notification_worker(
+            name.to_owned(),
+            notification_rx,
+            Arc::downgrade(&self.inner),
+        );
+        transport.set_notification_handler(Some(Arc::new(move |notification| {
+            let _ = notification_tx.send(notification);
+        })));
         let client = Arc::new(McpClient::new(name.to_owned(), transport.clone()));
         let startup = async {
             let initialized = client.initialize().await?;
@@ -843,29 +1066,13 @@ impl McpManager {
             .fetch_extras(&client, name, initialized.capabilities)
             .await;
 
-        let mut seen_names = BTreeSet::new();
-        let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
-        for descriptor in &descriptors {
-            // Distinct raw names can normalize to the same provider-facing name (for example
-            // `Dup.Tool` and `Dup/Tool`). Keep every discovered tool: the first keeps the base
-            // name and later collisions get `_2`, `_3`, ... appended, mirroring how colliding
-            // server namespaces are resolved above.
-            let base = format!("{namespace}_{}", sanitize_tool_name(&descriptor.name));
-            let mut tool_name = base.clone();
-            let mut suffix = 2u64;
-            while !seen_names.insert(tool_name.clone()) {
-                tool_name = format!("{base}_{suffix}");
-                suffix += 1;
-            }
-            let tool = McpTool::from_descriptor(
-                client.clone(),
-                name,
-                &tool_name,
-                descriptor,
-                self.inner.request_timeout,
-            );
-            tools.push(Arc::new(tool));
-        }
+        let tools = build_mcp_tools(
+            &client,
+            name,
+            namespace,
+            &descriptors,
+            self.inner.request_timeout,
+        );
 
         let info = McpServerInfo {
             name: name.to_owned(),
@@ -888,6 +1095,8 @@ impl McpManager {
             templates: extras.templates,
             instructions: initialized.instructions,
             capabilities: initialized.capabilities,
+            subscriptions: BTreeSet::new(),
+            worker,
         });
         Ok(info)
     }
@@ -1155,5 +1364,355 @@ fn server_label(config: &McpServerConfig) -> String {
         "server".to_owned()
     } else {
         name.to_owned()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T87: live catalog notifications, refresh and subscriptions
+// ---------------------------------------------------------------------------
+
+/// Build the provider-facing tool handles for one server's descriptors.
+///
+/// Distinct raw names can normalize to the same provider-facing name (for example `Dup.Tool` and
+/// `Dup/Tool`), so collisions get deterministic `_2`, `_3`, ... suffixes. Used both at connect
+/// time and by the live `tools/list_changed` refresh so tool names stay stable across refreshes.
+fn build_mcp_tools(
+    client: &Arc<McpClient>,
+    server: &str,
+    namespace: &str,
+    descriptors: &[McpToolDescriptor],
+    request_timeout: Duration,
+) -> Vec<Arc<dyn Tool>> {
+    let mut seen_names = BTreeSet::new();
+    let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+    for descriptor in descriptors {
+        let base = format!("{namespace}_{}", sanitize_tool_name(&descriptor.name));
+        let mut tool_name = base.clone();
+        let mut suffix = 2u64;
+        while !seen_names.insert(tool_name.clone()) {
+            tool_name = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        let tool = McpTool::from_descriptor(
+            client.clone(),
+            server,
+            &tool_name,
+            descriptor,
+            request_timeout,
+        );
+        tools.push(Arc::new(tool));
+    }
+    tools
+}
+
+/// Map a `resources/subscribe` / `resources/unsubscribe` failure onto a clean error.
+fn subscription_error(
+    server: &str,
+    uri: &str,
+    operation: &'static str,
+    error: McpError,
+) -> McpError {
+    match error {
+        McpError::Rpc { code, message } if code == -32602 || code == -32002 => {
+            McpError::ResourceNotAvailable {
+                uri: uri.to_owned(),
+                message: format!("server `{server}` rejected the resource URI: {message}"),
+            }
+        }
+        error if is_method_not_found(&error) => McpError::ResourceNotAvailable {
+            uri: uri.to_owned(),
+            message: format!("server `{server}` does not support resource subscriptions"),
+        },
+        other => contextualize(server, operation, other),
+    }
+}
+
+/// Notifications collected for one debounce window.
+#[derive(Default)]
+struct DirtyCatalog {
+    tools: bool,
+    prompts: bool,
+    resources: bool,
+    updated: Vec<(String, Option<String>)>,
+}
+
+impl DirtyCatalog {
+    fn record(&mut self, notification: McpNotification) {
+        match notification {
+            McpNotification::ToolsListChanged => self.tools = true,
+            McpNotification::PromptsListChanged => self.prompts = true,
+            McpNotification::ResourcesListChanged => self.resources = true,
+            McpNotification::ResourceUpdated {
+                uri,
+                subscription_id,
+            } => {
+                if !self.updated.iter().any(|(seen, _)| seen == &uri) {
+                    self.updated.push((uri, subscription_id));
+                }
+            }
+            McpNotification::Ignored => {}
+        }
+    }
+
+    fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
+}
+
+/// One server's serialized notification worker.
+///
+/// Bursts are coalesced into one debounce window; each refresh runs sequentially (never two
+/// concurrent refetches for one server, and none for the manager as a whole while a lock is
+/// held). Notifications that arrive during a refresh stay queued and collapse into one follow-up
+/// refresh. The worker holds only a `Weak` manager reference so it can never keep a dropped
+/// manager alive; a failed/empty channel drains and exits.
+fn spawn_notification_worker(
+    server: String,
+    mut receiver: mpsc::UnboundedReceiver<McpNotification>,
+    inner: std::sync::Weak<ManagerInner>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut dirty = DirtyCatalog::default();
+        loop {
+            let Some(first) = receiver.recv().await else {
+                break;
+            };
+            dirty.record(first);
+            let deadline = tokio::time::sleep(NOTIFICATION_DEBOUNCE);
+            tokio::pin!(deadline);
+            let mut channel_closed = false;
+            loop {
+                tokio::select! {
+                    _ = &mut deadline => break,
+                    next = receiver.recv() => match next {
+                        Some(notification) => dirty.record(notification),
+                        None => {
+                            channel_closed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(inner) = inner.upgrade() else {
+                break;
+            };
+            let manager = McpManager { inner };
+            manager.apply_catalog_refresh(&server, &mut dirty).await;
+            if channel_closed {
+                break;
+            }
+        }
+    })
+}
+
+/// Snapshot of the connection facts a refresh needs (never holds the state lock across awaits).
+struct RefreshTarget {
+    client: Arc<McpClient>,
+    capabilities: ServerCapabilities,
+    namespace: String,
+}
+
+impl McpManager {
+    /// Publish one applied catalog change: bump the generation and broadcast it.
+    fn publish_change(
+        &self,
+        server: &str,
+        kind: McpCatalogChangeKind,
+        uri: Option<String>,
+        subscription_id: Option<String>,
+    ) {
+        let generation = self.inner.catalog_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.inner.catalog_tx.send(McpCatalogChange {
+            server: server.to_owned(),
+            kind,
+            generation,
+            uri,
+            subscription_id,
+        });
+    }
+
+    fn refresh_snapshot(&self, server: &str) -> Option<RefreshTarget> {
+        let state = self.lock_state();
+        state
+            .entries
+            .iter()
+            .find(|entry| entry.info.name == server)
+            .map(|entry| RefreshTarget {
+                client: Arc::clone(&entry.client),
+                capabilities: entry.capabilities,
+                namespace: entry.info.namespace.clone(),
+            })
+    }
+
+    /// Apply one debounced batch of notifications for `server`. Each kind refetches only on
+    /// success (a slow/error refetch keeps the previous cache and does not bump the generation);
+    /// `resources/updated` is published without refetching because resource content is always
+    /// read live and only the URI catalog is cached.
+    async fn apply_catalog_refresh(&self, server: &str, dirty: &mut DirtyCatalog) {
+        let pending = dirty.take();
+        if pending.tools || pending.prompts || pending.resources {
+            // A notification can arrive between `initialize` and the entry being pushed by
+            // `connect_reserved`; wait briefly for the connection to become visible.
+            let mut waited = 0;
+            while self.refresh_snapshot(server).is_none() && waited < 20 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                waited += 1;
+            }
+            if pending.tools {
+                self.refresh_tools(server).await;
+            }
+            if pending.prompts {
+                self.refresh_prompts(server).await;
+            }
+            if pending.resources {
+                self.refresh_resources(server).await;
+            }
+        }
+        for (uri, subscription_id) in pending.updated {
+            self.publish_change(
+                server,
+                McpCatalogChangeKind::ResourceUpdated,
+                Some(uri),
+                subscription_id,
+            );
+        }
+    }
+
+    async fn refresh_tools(&self, server: &str) {
+        let Some(target) = self.refresh_snapshot(server) else {
+            return;
+        };
+        let timeout = self.inner.request_timeout;
+        let descriptors = match call_with_timeout(
+            timeout,
+            server,
+            "tools/list",
+            target.client.list_tools(),
+        )
+        .await
+        {
+            Ok(descriptors) => descriptors,
+            Err(error) => {
+                tracing::debug!(
+                    target: "opencode_integrations::mcp",
+                    server = %server,
+                    error = %short_error(&error),
+                    "MCP tools/list_changed refresh failed; keeping the previous tools"
+                );
+                return;
+            }
+        };
+        let tools = build_mcp_tools(
+            &target.client,
+            server,
+            &target.namespace,
+            &descriptors,
+            timeout,
+        );
+        let applied = {
+            let mut state = self.lock_state();
+            match state.entries.iter_mut().find(|entry| {
+                entry.info.name == server && Arc::ptr_eq(&entry.client, &target.client)
+            }) {
+                Some(entry) => {
+                    entry.info.tool_count = tools.len();
+                    entry.tools = tools;
+                    true
+                }
+                None => false,
+            }
+        };
+        if applied {
+            self.publish_change(server, McpCatalogChangeKind::Tools, None, None);
+        }
+    }
+
+    async fn refresh_prompts(&self, server: &str) {
+        let Some(target) = self.refresh_snapshot(server) else {
+            return;
+        };
+        if !target.capabilities.prompts {
+            return;
+        }
+        let timeout = self.inner.request_timeout;
+        let prompts = match call_with_timeout(
+            timeout,
+            server,
+            "prompts/list",
+            target.client.list_prompts(),
+        )
+        .await
+        {
+            Ok(prompts) => prompts,
+            Err(error) => {
+                tracing::debug!(
+                    target: "opencode_integrations::mcp",
+                    server = %server,
+                    error = %short_error(&error),
+                    "MCP prompts/list_changed refresh failed; keeping the previous prompts"
+                );
+                return;
+            }
+        };
+        let applied = {
+            let mut state = self.lock_state();
+            match state.entries.iter_mut().find(|entry| {
+                entry.info.name == server && Arc::ptr_eq(&entry.client, &target.client)
+            }) {
+                Some(entry) => {
+                    entry.info.prompt_count = prompts.len();
+                    entry.prompts = prompts;
+                    true
+                }
+                None => false,
+            }
+        };
+        if applied {
+            self.publish_change(server, McpCatalogChangeKind::Prompts, None, None);
+        }
+    }
+
+    async fn refresh_resources(&self, server: &str) {
+        let Some(target) = self.refresh_snapshot(server) else {
+            return;
+        };
+        if !target.capabilities.resources {
+            return;
+        }
+        let catalog_target = CatalogTarget {
+            server: server.to_owned(),
+            client: Arc::clone(&target.client),
+            capabilities: target.capabilities,
+        };
+        let (resources, templates) = match self.fetch_catalog(&catalog_target).await {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                tracing::debug!(
+                    target: "opencode_integrations::mcp",
+                    server = %server,
+                    error = %short_error(&error),
+                    "MCP resources/list_changed refresh failed; keeping the previous resources"
+                );
+                return;
+            }
+        };
+        let applied = {
+            let mut state = self.lock_state();
+            match state.entries.iter_mut().find(|entry| {
+                entry.info.name == server && Arc::ptr_eq(&entry.client, &target.client)
+            }) {
+                Some(entry) => {
+                    entry.info.resource_count = resources.len();
+                    entry.info.resource_template_count = templates.len();
+                    entry.resources = resources;
+                    entry.templates = templates;
+                    true
+                }
+                None => false,
+            }
+        };
+        if applied {
+            self.publish_change(server, McpCatalogChangeKind::Resources, None, None);
+        }
     }
 }

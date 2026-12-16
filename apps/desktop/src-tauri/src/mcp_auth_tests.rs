@@ -75,6 +75,12 @@ struct MockOAuthState {
     last_authorize: BTreeMap<String, String>,
     last_token_form: BTreeMap<String, String>,
     last_mcp_auth: Option<String>,
+    // T87: RFC 7009 revocation endpoint state.
+    revocation_requests: u32,
+    last_revocation_form: BTreeMap<String, String>,
+    last_revocation_auth: Option<String>,
+    revocation_status: u16,
+    revocation_delay_ms: u64,
 }
 
 impl MockOAuthState {
@@ -96,6 +102,11 @@ impl MockOAuthState {
             last_authorize: BTreeMap::new(),
             last_token_form: BTreeMap::new(),
             last_mcp_auth: None,
+            revocation_requests: 0,
+            last_revocation_form: BTreeMap::new(),
+            last_revocation_auth: None,
+            revocation_status: 200,
+            revocation_delay_ms: 0,
         }
     }
 
@@ -136,6 +147,7 @@ impl MockOAuthMcp {
             .route("/register", post(register))
             .route("/authorize", get(authorize))
             .route("/token", post(token))
+            .route("/revoke", post(revoke))
             .route("/mcp", post(mcp).delete(mcp_delete))
             .with_state(Arc::clone(&state));
         let handle = tokio::spawn(async move {
@@ -188,6 +200,7 @@ async fn authorization_server_metadata(State(state): State<MockHandle>) -> Json<
         "issuer": base,
         "authorization_endpoint": format!("{base}/authorize"),
         "token_endpoint": format!("{base}/token"),
+        "revocation_endpoint": format!("{base}/revoke"),
         "registration_endpoint": format!("{base}/register"),
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
@@ -356,6 +369,35 @@ async fn token(
             Json(json!({"error": "unsupported_grant_type"})),
         )
             .into_response(),
+    }
+}
+
+/// T87: RFC 7009 revocation endpoint. Records the form + client auth (never logged) and answers
+/// the configured status after an optional delay so tests can exercise success, non-2xx and
+/// timeout without touching real servers.
+async fn revoke(
+    State(state): State<MockHandle>,
+    headers: HeaderMap,
+    Form(form): Form<BTreeMap<String, String>>,
+) -> Response {
+    let (status, delay) = {
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.revocation_requests += 1;
+        guard.last_revocation_form = form;
+        guard.last_revocation_auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        (guard.revocation_status, guard.revocation_delay_ms)
+    };
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if code.is_success() {
+        (code, Json(json!({}))).into_response()
+    } else {
+        (code, Json(json!({"error": "invalid_token"}))).into_response()
     }
 }
 
@@ -955,6 +997,41 @@ async fn mcp_oauth_ipc_sign_in_reconnects_tools_and_sign_out() {
         !token_path.exists(),
         "sign-out deletes the token file when empty"
     );
+    // T87: sign-out revoked at the authorization server's RFC 7009 endpoint first: the refresh
+    // token + hint + public client id, never a token/secret on the event/overview wire.
+    let (revocations, revocation_form, revocation_auth) = lab.mock.with(|state| {
+        (
+            state.revocation_requests,
+            state.last_revocation_form.clone(),
+            state.last_revocation_auth.clone(),
+        )
+    });
+    assert_eq!(
+        revocations, 1,
+        "sign-out sends exactly one revocation request"
+    );
+    assert_eq!(
+        revocation_form.get("token").map(String::as_str),
+        Some(refresh_token.as_str()),
+        "the refresh token is revoked"
+    );
+    assert_eq!(
+        revocation_form.get("token_type_hint").map(String::as_str),
+        Some("refresh_token")
+    );
+    assert_eq!(
+        revocation_form.get("client_id").map(String::as_str),
+        Some("pre-client")
+    );
+    assert!(
+        revocation_auth.is_none(),
+        "public client with token_endpoint_auth_method none uses no Authorization header"
+    );
+    let events_wire = format!("{:?}", lab.auth_sink.events());
+    assert!(
+        !events_wire.contains(&refresh_token) && !events_wire.contains(&access_token),
+        "sign-out events never carry tokens"
+    );
     assert!(
         !lab.runtime
             .active_tool_names()
@@ -1265,6 +1342,82 @@ async fn mcp_oauth_stdio_servers_and_bad_inputs_are_refused_cleanly() {
             .iter()
             .all(|row| row["name"] != "remote"),
         "invalid OAuth input writes nothing"
+    );
+    lab.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_oauth_sign_out_still_deletes_local_tokens_when_revocation_fails() {
+    let _env = ENV_LOCK.lock().await;
+    let mut lab = start_lab().await;
+    // The authorization server advertises `/revoke` but answers it with HTTP 500.
+    lab.mock.with(|state| {
+        state.revocation_status = 500;
+        state.clients.insert("pre-client".to_owned(), None);
+    });
+    lab.add_server(
+        "remote",
+        json!({"auto": true, "clientId": "pre-client", "scope": "mcp:tools"}),
+    );
+    let pending = invoke_ipc(&lab.webview, "start_mcp_oauth", json!({"server": "remote"}))
+        .expect("start_mcp_oauth IPC");
+    assert_eq!(pending["auth"], "pending");
+    lab.follow_current_authorization().await;
+    let _ = wait_for_overview(&lab, "authorized + connected", |overview| {
+        let row = &overview["mcp_servers"][0];
+        row["name"] == "remote" && row["auth"] == "authorized" && row["connected"] == true
+    })
+    .await;
+    let store = lab.token_store_json().expect("token store json");
+    let refresh_token = store["servers"]["remote"]["tokens"]["refresh_token"]
+        .as_str()
+        .expect("stored refresh token")
+        .to_owned();
+    let token_path = lab.token_file();
+    assert!(token_path.exists(), "signed in: local token entry exists");
+
+    // Revocation answers 500 but sign-out still succeeds and deletes the local entry.
+    let signed_out = invoke_ipc(&lab.webview, "sign_out_mcp", json!({"server": "remote"}))
+        .expect("sign-out must succeed even when revocation fails");
+    let row = lab.auth_row(&signed_out, "remote");
+    assert_eq!(row["auth"], "needs_auth");
+    assert_eq!(row["connected"], false);
+    assert!(
+        !token_path.exists(),
+        "local tokens are deleted even when the revocation endpoint fails"
+    );
+    let (requests, form, auth_header) = lab.mock.with(|state| {
+        (
+            state.revocation_requests,
+            state.last_revocation_form.clone(),
+            state.last_revocation_auth.clone(),
+        )
+    });
+    assert_eq!(requests, 1, "one RFC 7009 revocation POST was attempted");
+    assert_eq!(
+        form.get("token").map(String::as_str),
+        Some(refresh_token.as_str()),
+        "the failed revocation request still targeted the refresh token"
+    );
+    assert_eq!(
+        form.get("token_type_hint").map(String::as_str),
+        Some("refresh_token")
+    );
+    assert!(auth_header.is_none());
+    // Neither the auth event stream nor the returned overview carries the token.
+    let events_wire = format!("{:?}", lab.auth_sink.events());
+    let overview_wire = signed_out.to_string();
+    assert!(!events_wire.contains(&refresh_token) && !overview_wire.contains(&refresh_token));
+    assert!(!overview_wire.contains("client-secret"));
+
+    // Idempotent second sign-out: nothing stored, so no second revocation request.
+    let again = invoke_ipc(&lab.webview, "sign_out_mcp", json!({"server": "remote"}))
+        .expect("second sign-out");
+    assert_eq!(lab.auth_row(&again, "remote")["auth"], "needs_auth");
+    assert_eq!(
+        lab.mock.with(|state| state.revocation_requests),
+        1,
+        "no stored token means local-only sign-out"
     );
     lab.runtime.shutdown().await;
 }

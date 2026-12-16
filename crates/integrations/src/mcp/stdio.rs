@@ -14,7 +14,7 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
 use super::protocol;
-use super::transport::RpcTransport;
+use super::transport::{NotificationHandler, RpcTransport};
 use super::{McpError, McpServerConfig};
 
 /// How long `close` waits for a child to exit after its stdin is closed before killing it.
@@ -27,6 +27,8 @@ struct StdioShared {
     server: String,
     stdin: AsyncMutex<Option<ChildStdin>>,
     pending: StdMutex<HashMap<u64, oneshot::Sender<Result<Value, McpError>>>>,
+    /// T87: handler for server notifications (set by the manager).
+    notification_handler: StdMutex<Option<NotificationHandler>>,
     next_id: AtomicU64,
     closed: AtomicBool,
 }
@@ -162,6 +164,7 @@ impl StdioTransport {
             server: server.to_owned(),
             stdin: AsyncMutex::new(Some(stdin)),
             pending: StdMutex::new(HashMap::new()),
+            notification_handler: StdMutex::new(None),
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
         });
@@ -214,24 +217,47 @@ impl StdioTransport {
                                 continue;
                             }
                         };
-                        if let Some(reply) = protocol::server_request_reply(&value) {
-                            if let Err(error) = reader_shared.write_value(&reply).await {
-                                tracing::debug!(
-                                    target: "opencode_integrations::mcp",
-                                    server = %reader_shared.server,
-                                    "failed to answer server request: {error}"
-                                );
-                            }
-                            continue;
-                        }
-                        let Some(id) = protocol::response_id(&value) else {
-                            // Server notification (for example logging) or an unrelated message.
-                            continue;
+                        // A line can be one message or a JSON-RPC batch. Route each candidate:
+                        // answer server requests, dispatch server notifications (T87), then
+                        // resolve pending request responses. Unknown/malformed notifications are
+                        // ignored and never break the read loop.
+                        let candidates: Vec<&Value> = match &value {
+                            Value::Array(items) => items.iter().collect(),
+                            other => vec![other],
                         };
-                        let sender = reader_shared.pending_guard().remove(&id);
-                        if let Some(sender) = sender {
-                            if let Some(outcome) = protocol::take_response(&value, id) {
-                                let _ = sender.send(outcome);
+                        for candidate in candidates {
+                            if let Some(reply) = protocol::server_request_reply(candidate) {
+                                if let Err(error) = reader_shared.write_value(&reply).await {
+                                    tracing::debug!(
+                                        target: "opencode_integrations::mcp",
+                                        server = %reader_shared.server,
+                                        "failed to answer server request: {error}"
+                                    );
+                                }
+                                continue;
+                            }
+                            if let Some((method, params)) = protocol::notification_parts(candidate)
+                            {
+                                let notification = protocol::parse_notification(method, params);
+                                let handler = reader_shared
+                                    .notification_handler
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .clone();
+                                if let Some(handler) = handler {
+                                    handler(notification);
+                                }
+                                continue;
+                            }
+                            let Some(id) = protocol::response_id(candidate) else {
+                                // Unrelated message.
+                                continue;
+                            };
+                            let sender = reader_shared.pending_guard().remove(&id);
+                            if let Some(sender) = sender {
+                                if let Some(outcome) = protocol::take_response(candidate, id) {
+                                    let _ = sender.send(outcome);
+                                }
                             }
                         }
                     }
@@ -370,6 +396,14 @@ impl RpcTransport for StdioTransport {
         }
         let message = protocol::notification_message(method, params);
         self.shared.write_value(&message).await
+    }
+
+    fn set_notification_handler(&self, handler: Option<NotificationHandler>) {
+        *self
+            .shared
+            .notification_handler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = handler;
     }
 
     async fn close(&self) {
