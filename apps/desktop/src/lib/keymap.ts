@@ -10,7 +10,7 @@
 //    stored as their *base* key plus the Shift modifier (`Mod+Shift+P`), so a
 //    recorded chord is layout-canonical (event.code is preferred when the
 //    browser provides it, with event.key as fallback for synthetic events).
-//  * Each editable action has 1–2 chords. An override is stored as a list of
+//  * Each editable action has 1–4 chords. An override is stored as a list of
 //    canonical chord strings; `[]` means "explicitly unbound". Actions with no
 //    override follow the platform defaults below. `shortcutHints` and the
 //    Settings → Shortcuts editor both read the effective bindings, so the UI
@@ -78,7 +78,7 @@ export type KeymapActionId =
   | 'toggleTerminal';
 
 /** Maximum chords bound to one action (defaults use at most two). */
-export const MAX_CHORDS_PER_ACTION = 2;
+export const MAX_CHORDS_PER_ACTION = 4;
 
 export interface KeymapAction {
   id: KeymapActionId;
@@ -671,6 +671,80 @@ export function formatChords(chords: readonly string[], isMac: boolean): string[
   return chords.map((chord) => formatChord(chord, isMac));
 }
 
+const ARIA_KEY_NAMES: Readonly<Record<string, string>> = {
+  arrowup: 'ArrowUp',
+  arrowdown: 'ArrowDown',
+  arrowleft: 'ArrowLeft',
+  arrowright: 'ArrowRight',
+  escape: 'Escape',
+  enter: 'Enter',
+  tab: 'Tab',
+  space: 'Space',
+  backspace: 'Backspace',
+  delete: 'Delete',
+  home: 'Home',
+  end: 'End',
+  pageup: 'PageUp',
+  pagedown: 'PageDown',
+};
+
+/**
+ * One canonical chord as an ARIA `aria-keyshortcuts` token (`Meta+Shift+P`,
+ * `Control+Tab`, `Alt+ArrowUp`), or `null` when the chord is malformed. This
+ * is the machine-readable spelling for assistive tech; visible keycaps still
+ * use the platform glyphs from `formatChord`. `Mod` resolves to `Meta` on
+ * macOS and `Control` elsewhere, and the explicit `Ctrl` token becomes
+ * `Control` on every platform.
+ */
+export function ariaKeyshortcutsForChord(chord: string, isMac: boolean): string | null {
+  const parsed = parseChord(chord);
+  if (parsed === null) return null;
+  const physical = physicalFromParsed(parsed, isMac);
+  if ('error' in physical) return null;
+  const mods: string[] = [];
+  if (physical.meta) mods.push('Meta');
+  if (physical.ctrl) mods.push('Control');
+  if (physical.alt) mods.push('Alt');
+  if (physical.shift) mods.push('Shift');
+  let key = ARIA_KEY_NAMES[physical.key];
+  if (key === undefined) {
+    if (physical.key.length === 1 && /[a-z]/.test(physical.key)) key = physical.key.toUpperCase();
+    else if (/^f([1-9]|1[0-2])$/.test(physical.key)) key = physical.key.toUpperCase();
+    else key = physical.key;
+  }
+  return [...mods, key].join('+');
+}
+
+/**
+ * `aria-keyshortcuts` value for an effective binding list: space-separated
+ * ARIA tokens (`Meta+K Meta+' Control+K Control+'`). Returns `undefined` when
+ * nothing is bound so callers omit the attribute entirely instead of
+ * advertising a stale historical default.
+ */
+export function ariaKeyshortcuts(
+  chords: readonly string[],
+  isMac: boolean,
+): string | undefined {
+  const tokens: string[] = [];
+  for (const chord of chords) {
+    const token = ariaKeyshortcutsForChord(chord, isMac);
+    if (token !== null && !tokens.includes(token)) tokens.push(token);
+  }
+  return tokens.length === 0 ? undefined : tokens.join(' ');
+}
+
+/**
+ * Effective `aria-keyshortcuts` string for one editable action under the
+ * persisted overrides; `undefined` when the action is unbound.
+ */
+export function ariaKeyshortcutsForAction(
+  actionId: KeymapActionId,
+  overrides: KeymapOverrides,
+  isMac: boolean,
+): string | undefined {
+  return ariaKeyshortcuts(effectiveKeymap(overrides, isMac).bindings[actionId], isMac);
+}
+
 /** Map a physical `KeyboardEvent.code` to a normalized base key. */
 function keyFromCode(code: string): string | null {
   if (code.length === 0) return null;
@@ -1188,7 +1262,7 @@ function validateCandidateChord(
  * Check whether assigning `chord` to `actionId` is allowed against the current
  * overrides. `replaceIndex` is the binding slot being replaced, or `null` when
  * adding a new chord. Returns the first issue (invalid, reserved, duplicate in
- * the same action, conflict with another action, or the 2-chord limit).
+ * the same action, conflict with another action, or the 4-chord limit).
  */
 export function checkKeymapChord(
   chord: string,
@@ -1246,7 +1320,7 @@ export type KeymapEditResult =
 
 /**
  * Apply one recorded chord to an action. With `replaceIndex` the chord at that
- * slot is replaced; with `null` it is appended (up to 2). Overrides that end up
+ * slot is replaced; with `null` it is appended (up to 4). Overrides that end up
  * identical to the defaults are dropped so "customized" always means "differs
  * from the platform defaults".
  */
@@ -1278,9 +1352,41 @@ export function applyKeymapChord(
 }
 
 /**
+ * Remove one chord from an action's effective bindings. Removing the last
+ * remaining chord unbinds the action (`[]`, the same state as Unbind);
+ * removing one of several keeps the others in order. A shortened list that
+ * matches the platform defaults again drops the override (Reset semantics),
+ * otherwise it becomes the new override list. Removing an out-of-range slot is
+ * rejected without touching the stored keymap.
+ */
+export function removeKeymapChord(
+  overrides: KeymapOverrides,
+  actionId: KeymapActionId,
+  index: number,
+  isMac: boolean,
+): KeymapEditResult {
+  const effective = effectiveKeymap(overrides, isMac);
+  const current = effective.bindings[actionId];
+  if (!Number.isInteger(index) || index < 0 || index >= current.length) {
+    return {
+      ok: false,
+      issue: { kind: 'invalid', chord: null, message: 'That shortcut is no longer bound.' },
+    };
+  }
+  const next = current.filter((_, slot) => slot !== index);
+  if (next.length === 0) {
+    return { ok: true, overrides: unbindKeymapAction(overrides, actionId) };
+  }
+  if (sameChords(next, defaultsFor(actionId, isMac))) {
+    return { ok: true, overrides: resetKeymapAction(overrides, actionId) };
+  }
+  return { ok: true, overrides: { ...overrides, [actionId]: next } };
+}
+
+/**
  * "Edit" semantics for a multi-chord action: replace *all* of the action's
  * current chords with the one recorded chord (use `applyKeymapChord` with a
- * `replaceIndex` to change one slot, or `null` to append a second chord).
+ * `replaceIndex` to change one slot, or `null` to add another chord).
  * The action's own existing bindings are ignored for conflict detection, then
  * every other action is checked exactly like a single-slot edit. A result
  * identical to the platform defaults drops the override.

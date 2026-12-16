@@ -3,6 +3,7 @@
 import type { RefObject } from 'react';
 import { ChevronDown, ChevronUp, Search, X } from 'lucide-react';
 import { findStatusLabel } from '../lib/find';
+import { detectMacPlatform, fixedShortcutLabel } from '../lib/keymap';
 
 export function FindBar({
   query,
@@ -24,6 +25,11 @@ export function FindBar({
   onClose: () => void;
 }) {
   const status = findStatusLabel(current, total, query);
+  // Find next/previous are fixed keys, but their labels are platform-aware
+  // (⌘G/⇧⌘G on macOS, Ctrl+G/Ctrl+Shift+G elsewhere) — T50 hint consistency.
+  const isMac = detectMacPlatform();
+  const nextLabel = fixedShortcutLabel('findNext', isMac);
+  const previousLabel = fixedShortcutLabel('findPrevious', isMac);
   return (
     <div className="find-bar" role="search" aria-label="Find in session">
       <Search size={14} className="find-bar-icon" aria-hidden="true" />
@@ -63,7 +69,7 @@ export function FindBar({
           type="button"
           className="find-button"
           aria-label="Previous match"
-          title="Previous match (⇧⌘G / Shift+Enter)"
+          title={`Previous match (${previousLabel} / Shift+Enter)`}
           onClick={onPrevious}
           disabled={total === 0}
         >
@@ -73,7 +79,7 @@ export function FindBar({
           type="button"
           className="find-button"
           aria-label="Next match"
-          title="Next match (⌘G / Enter)"
+          title={`Next match (${nextLabel} / Enter)`}
           onClick={onNext}
           disabled={total === 0}
         >

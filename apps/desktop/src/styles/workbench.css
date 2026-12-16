@@ -6425,6 +6425,55 @@
   border-color: var(--text-muted);
 }
 
+/* T50 per-chord editing: each keycap is paired with a small × that removes
+   just that chord. Quiet at rest, revealed by hovering or focusing anywhere
+   in the row; always visible on touch/coarse pointers so it is reachable
+   without hover. Keyboard users reach it by Tab and focus-within reveals it. */
+.shortcut-chord-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  min-width: 0;
+}
+
+.shortcut-chord-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.shortcut-row:hover .shortcut-chord-remove,
+.shortcut-row:focus-within .shortcut-chord-remove {
+  opacity: 1;
+}
+
+.shortcut-chord-remove:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
+}
+
+.shortcut-chord-remove:focus-visible {
+  opacity: 1;
+  outline: 2px solid #aaa;
+  outline-offset: 1px;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .shortcut-chord-remove {
+    opacity: 1;
+  }
+}
+
 .shortcut-key.is-recording {
   gap: 5px;
   border-style: dashed;
@@ -8882,6 +8931,7 @@ html[data-resolved-scheme='light'] .button-quiet { background: transparent; bord
 html[data-resolved-scheme='light'] .button-quiet:hover:not(:disabled) { background: #efebe5; border-color: #ccc7bc; }
 html[data-resolved-scheme='light'] .shortcut-key { background: #f7f5f0; border-color: #cfcac0; color: #2b2a25; }
 html[data-resolved-scheme='light'] .shortcut-key-button:hover { background: #eae6de; border-color: #a9a499; }
+html[data-resolved-scheme='light'] .shortcut-chord-remove:hover { background: #eae6de; color: #2b2a25; }
 html[data-resolved-scheme='light'] .shortcut-row.is-recording { background: #f4f1eb; }
 html[data-resolved-scheme='light'] .button-danger { background: #b6493f; border-color: #b6493f; color: #ffffff; }
 html[data-resolved-scheme='light'] .button-danger:hover:not(:disabled) { background: #9d3b32; border-color: #9d3b32; }

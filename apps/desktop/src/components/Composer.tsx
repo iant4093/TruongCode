@@ -116,7 +116,7 @@ import {
   type MessageQuote,
 } from '../lib/messageQuotes';
 import { isTauri } from '../lib/tauri';
-import { modelDisplayLabel, workspaceBasename } from '../lib/view';
+import { modelDisplayLabel, workspaceBasename, type ShortcutAria } from '../lib/view';
 import { Dropdown } from './Dropdown';
 import { PLUS_MENU_ID, PlusMenu, type PlusMenuAction } from './PlusMenu';
 import { PROJECT_MENU_ID } from './ProjectMenu';
@@ -181,6 +181,7 @@ function ComposerImpl({
   terminalOpen = false,
   onToggleTerminal,
   terminalShortcut = '',
+  ariaShortcuts,
   onSend,
   onQueue,
   queuedCount,
@@ -272,6 +273,8 @@ function ComposerImpl({
   onToggleTerminal?: () => void;
   /** Platform shortcut hint for the terminal button tooltip (⌘J / Ctrl+J). */
   terminalShortcut?: string;
+  /** T50: effective `aria-keyshortcuts` per editable action (unbound omitted). */
+  ariaShortcuts?: ShortcutAria;
   onSend: () => void;
   /** Queue the current draft as a follow-up (busy Enter / Alt+Enter / Queue). */
   onQueue: () => void;
@@ -1341,7 +1344,7 @@ function ComposerImpl({
               className={`icon-button composer-terminal${terminalOpen ? ' is-active' : ''}`}
               aria-label={terminalOpen ? 'Hide terminal' : 'Show terminal'}
               aria-pressed={terminalOpen}
-              aria-keyshortcuts="Meta+J Control+J"
+              aria-keyshortcuts={ariaShortcuts?.toggleTerminal}
               title={terminalShortcut ? `Terminal · ${terminalShortcut}` : 'Terminal'}
               data-testid="composer-terminal-button"
               disabled={locked}
@@ -1422,6 +1425,7 @@ function ComposerImpl({
               aria-haspopup="dialog"
               aria-expanded={modelPickerOpen}
               aria-label={`Model: ${modelDisplayLabel(models, modelId)}`}
+              aria-keyshortcuts={ariaShortcuts?.pickModel}
               title={modelId || 'No model selected'}
               data-testid="composer-model-button"
               disabled={modelBusy || locked || visibleModels.length === 0}

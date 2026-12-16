@@ -7,6 +7,8 @@
 import type { ModelDto, SessionDto } from '../contract';
 import { formatRelativeTime, modeLabel, modelDisplayName } from './format';
 import {
+  KEYMAP_ACTIONS,
+  ariaKeyshortcuts,
   effectiveKeymap,
   fixedShortcutLabel,
   formatChord,
@@ -71,6 +73,12 @@ export interface ShortcutHints {
   review: string;
   /** mod+shift+e — toggle the in-app Browser panel (T38). */
   browser: string;
+  /** mod+w — close the active tab. */
+  closeTab: string;
+  /** mod+shift+t — reopen the most recently closed tab. */
+  reopenClosedTab: string;
+  /** mod+shift+b — toggle the sidebar (Side tabs: full sidebar ↔ icon rail). */
+  toggleSidebar: string;
 }
 
 /**
@@ -109,7 +117,31 @@ export function shortcutHints(isMac: boolean, overrides: KeymapOverrides = {}): 
     files: label('toggleFiles'),
     review: label('toggleReview'),
     browser: label('toggleBrowser'),
+    closeTab: label('closeTab'),
+    reopenClosedTab: label('reopenClosedTab'),
+    toggleSidebar: label('toggleSidebar'),
   };
+}
+
+/**
+ * Effective `aria-keyshortcuts` strings per editable action (T50). Unlike the
+ * compact display hints above, these list **every** effective chord in ARIA
+ * token form (`Meta+T Meta+N Control+T Control+N` on macOS) and omit unbound
+ * actions, so a component can pass `undefined` to drop the attribute instead
+ * of advertising a stale default. Components that show an editable shortcut
+ * in a tooltip, title or `aria-keyshortcuts` read from this map alongside
+ * `shortcutHints`, so both follow the persisted keymap overrides.
+ */
+export type ShortcutAria = Partial<Record<KeymapActionId, string>>;
+
+export function shortcutAria(isMac: boolean, overrides: KeymapOverrides = {}): ShortcutAria {
+  const { bindings } = effectiveKeymap(overrides, isMac);
+  const aria: ShortcutAria = {};
+  for (const action of KEYMAP_ACTIONS) {
+    const value = ariaKeyshortcuts(bindings[action.id], isMac);
+    if (value !== undefined) aria[action.id] = value;
+  }
+  return aria;
 }
 
 /**

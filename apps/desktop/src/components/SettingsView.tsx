@@ -86,6 +86,7 @@ export function SettingsView({
   subagentModelPending,
   subagentModelError,
   preferences,
+  sidebarShortcut,
   onChangePreferences,
   notificationsPermission,
   onRequestNotificationPermission,
@@ -165,6 +166,8 @@ export function SettingsView({
   subagentModelPending: boolean;
   subagentModelError: string | null;
   preferences: UiPreferences;
+  /** T50: effective toggle-sidebar hint (`''` when unbound). */
+  sidebarShortcut?: string;
   onChangePreferences: (patch: Partial<UiPreferences>) => void;
   notificationsPermission: 'unknown' | 'granted' | 'denied' | 'unsupported';
   onRequestNotificationPermission: () => void;
@@ -343,6 +346,7 @@ export function SettingsView({
               board={board}
               locked={inFlight}
               preferences={preferences}
+              sidebarShortcut={sidebarShortcut}
               onChangePreferences={onChangePreferences}
               onOpenWorkspace={onOpenWorkspace}
               onOpenSetup={onOpenSetup}

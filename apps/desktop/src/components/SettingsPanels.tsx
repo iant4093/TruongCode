@@ -36,6 +36,8 @@ import {
   chordFromEvent,
   customizedActionCount,
   detectMacPlatform,
+  effectiveKeymap,
+  removeKeymapChord,
   resetKeymapAction,
   setKeymapActionChord,
   shortcutGroups,
@@ -905,7 +907,7 @@ type ShortcutFixedRow = Extract<KeymapRow, { kind: 'fixed' }>;
 
 interface ShortcutRecording {
   actionId: KeymapActionId;
-  /** `replace` re-records an existing chord; `add` appends a second chord. */
+  /** `replace` re-records an existing chord; `add` appends another chord. */
   mode: 'replace' | 'add';
   /** Slot being replaced in `replace` mode (`null` when adding). */
   index: number | null;
@@ -925,16 +927,18 @@ function afterPaint(callback: () => void): void {
 }
 
 /**
- * T39 Settings → Shortcuts: a real editable keymap editor for the shortcuts
- * App's global keydown handler actually resolves. Edit/click a keycap to
- * record a replacement, Add records a second chord (max 2), Unbind clears the
- * action, Reset restores its platform default, Reset all clears every
- * override. Recording captures the next chord on window (capture phase, so
- * the shell handler never sees it); Esc cancels, Backspace/Delete unbinds.
- * Invalid/reserved/conflicting chords are refused with inline + toast errors
- * and never touch the stored keymap. Fixed rows are marked `Fixed` and have no
- * edit controls. Changes persist immediately through the existing validated
- * UI preferences (`keymapOverrides`).
+ * T39/T50 Settings → Shortcuts: a real editable keymap editor for the
+ * shortcuts App's global keydown handler actually resolves. Edit/click a
+ * keycap to record a replacement, Add adds another chord (up to 4), each
+ * keycap has a small × remove control that deletes just that chord (removing
+ * the last one unbinds the action), Unbind clears the action, Reset restores
+ * its platform default, Reset all clears every override. Recording captures
+ * the next chord on window (capture phase, so the shell handler never sees
+ * it); Esc cancels, Backspace/Delete unbinds. Invalid/reserved/conflicting
+ * chords are refused with inline + toast errors and never touch the stored
+ * keymap. Fixed rows are marked `Fixed` and have no edit controls. Changes
+ * persist immediately through the existing validated UI preferences
+ * (`keymapOverrides`).
  */
 export function ShortcutsPanel({
   preferences,
@@ -995,6 +999,38 @@ export function ShortcutsPanel({
     focusRowControl(actionId, '[data-shortcut-edit]');
   }
 
+  /**
+   * T50 per-chord delete: drop exactly one chord from the action's effective
+   * bindings. Removing the last remaining chord unbinds the action (same
+   * override as Unbind); removing one of several leaves the others in place.
+   * Focus stays in the row — on the remove control now at the same slot, else
+   * the last remaining remove control, else the row's Record/Edit button.
+   */
+  function removeChord(actionId: KeymapActionId, index: number): void {
+    const result = removeKeymapChord(overridesRef.current, actionId, index, isMac);
+    if (!result.ok) {
+      setError({ actionId, message: result.issue.message });
+      emitToast('error', result.issue.message);
+      return;
+    }
+    setRecording(null);
+    setError(null);
+    onChangePreferences({ keymapOverrides: result.overrides });
+    const remaining = effectiveKeymap(result.overrides, isMac).bindings[actionId];
+    afterPaint(() => {
+      const row = rowRefs.current.get(actionId);
+      if (row === undefined) return;
+      if (remaining.length === 0) {
+        row.querySelector<HTMLButtonElement>('[data-shortcut-edit]')?.focus();
+        return;
+      }
+      const slot = Math.min(index, remaining.length - 1);
+      row
+        .querySelector<HTMLButtonElement>(`[data-shortcut-remove="${actionId}:${slot}"]`)
+        ?.focus();
+    });
+  }
+
   function resetAll(): void {
     setRecording(null);
     setError(null);
@@ -1040,7 +1076,7 @@ export function ShortcutsPanel({
       // chords; keep recording so the user can finish the combination.
       if (chord === null) return;
       // Edit on a multi-chord action replaces all its chords; a keycap click
-      // replaces one slot; Add appends (up to two).
+      // replaces one slot; Add appends another chord (up to four).
       const result =
         mode === 'replace' && replaceAll
           ? setKeymapActionChord(overridesRef.current, actionId, chord, isMac)
@@ -1123,17 +1159,32 @@ export function ShortcutsPanel({
                       </span>
                     );
                   }
+                  const keyLabel = keys[index] ?? chord;
                   return (
-                    <button
-                      key={`${chord}-${index}`}
-                      type="button"
-                      className="shortcut-key shortcut-key-button"
-                      aria-label={`Change ${action.label} shortcut ${keys[index] ?? ''}`.trim()}
-                      title={`Click to record a replacement for ${action.label}`}
-                      onClick={() => startRecording(action.id, 'replace', index, false)}
-                    >
-                      {keys[index] ?? chord}
-                    </button>
+                    <span key={`${chord}-${index}`} className="shortcut-chord-edit">
+                      <button
+                        type="button"
+                        className="shortcut-key shortcut-key-button"
+                        data-shortcut-keycap={`${action.id}:${index}`}
+                        aria-label={`Change ${action.label} shortcut ${keyLabel}`}
+                        title={`Click to record a replacement for ${action.label}`}
+                        onClick={() => startRecording(action.id, 'replace', index, false)}
+                      >
+                        {keyLabel}
+                      </button>
+                      {!isRecording && (
+                        <button
+                          type="button"
+                          className="shortcut-chord-remove"
+                          data-shortcut-remove={`${action.id}:${index}`}
+                          aria-label={`Remove ${keyLabel} from ${action.label}`}
+                          title={`Remove ${keyLabel} from ${action.label}`}
+                          onClick={() => removeChord(action.id, index)}
+                        >
+                          <X size={10} aria-hidden="true" />
+                        </button>
+                      )}
+                    </span>
                   );
                 })}
                 {adding && (
@@ -1186,7 +1237,7 @@ export function ShortcutsPanel({
                   className="button shortcut-action-btn"
                   data-shortcut-add={action.id}
                   aria-label={`Add another shortcut for ${action.label}`}
-                  title={`Add a second shortcut for ${action.label} (up to ${MAX_CHORDS_PER_ACTION})`}
+                  title={`Add another shortcut for ${action.label} (up to ${MAX_CHORDS_PER_ACTION})`}
                   onClick={() => startRecording(action.id, 'add', null, false)}
                 >
                   <Plus size={12} aria-hidden="true" />
@@ -1269,9 +1320,9 @@ export function ShortcutsPanel({
       <div className="shortcuts-toolbar">
         <p className="shortcuts-intro">
           Select a keycap or <strong>Edit</strong> to record a replacement; <strong>Add</strong>{' '}
-          records a second chord (up to {MAX_CHORDS_PER_ACTION}). Esc cancels a recording,
-          Backspace or Delete unbinds. Changes save immediately. <strong>Fixed</strong> keys are
-          context-local or reserved and cannot be rebound.
+          adds another chord (up to {MAX_CHORDS_PER_ACTION}); the × removes one chord. Esc cancels
+          a recording, Backspace or Delete unbinds. Changes save immediately.{' '}
+          <strong>Fixed</strong> keys are context-local or reserved and cannot be rebound.
         </p>
         <div className="shortcuts-toolbar-actions">
           <span className="shortcuts-custom-count" aria-live="polite">

@@ -145,6 +145,7 @@ export function PreferencesPanel({
   onOpenWorkspace,
   onOpenSetup,
   canChangeSetup,
+  sidebarShortcut = '',
 }: {
   phase: ShellPhase;
   board: WorkbenchState;
@@ -154,6 +155,8 @@ export function PreferencesPanel({
   onOpenWorkspace: () => void;
   onOpenSetup: () => void;
   canChangeSetup: boolean;
+  /** T50: effective toggle-sidebar hint (`''` when unbound). */
+  sidebarShortcut?: string;
 }) {
   const activeModel = board.models.find((model) => model.id === board.modelId) ?? null;
   const provider = activeModel === null ? null : providerLabel(activeModel.provider);
@@ -182,7 +185,12 @@ export function PreferencesPanel({
           />
         </Row>
         {preferences.interfaceLayout === 'side' && (
-          <Row title="Sidebar" description="Toggle with ⇧⌘B.">
+          <Row
+            title="Sidebar"
+            description={
+              sidebarShortcut ? `Toggle with ${sidebarShortcut}.` : 'Toggle the sidebar.'
+            }
+          >
             <ToggleSwitch
               checked={preferences.sidebarVisible}
               onChange={(next) => onChangePreferences({ sidebarVisible: next })}

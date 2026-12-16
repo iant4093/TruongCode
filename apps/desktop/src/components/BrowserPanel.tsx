@@ -428,7 +428,7 @@ export function BrowserPanel({ open, active, shortcut, onClose }: BrowserPanelPr
               type="button"
               className="icon-button browser-action"
               aria-label="Close browser"
-              title={`Close browser (${shortcut})`}
+              title={shortcut ? `Close browser (${shortcut})` : 'Close browser'}
               onClick={onClose}
             >
               <X size={15} aria-hidden="true" />

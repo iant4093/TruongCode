@@ -354,7 +354,14 @@ import {
   revealFailureToast,
   revealLabel,
 } from './lib/openIn';
-import { providerLabel, shortcutHints, shortcutTitle, workspaceBasename, type AppView } from './lib/view';
+import {
+  providerLabel,
+  shortcutAria,
+  shortcutHints,
+  shortcutTitle,
+  workspaceBasename,
+  type AppView,
+} from './lib/view';
 import {
   chordFromEvent,
   defaultSwallowChords,
@@ -780,6 +787,14 @@ export function App() {
   // handler. Memoized on the overrides object so memoized children stay stable.
   const shortcuts = useMemo(
     () => shortcutHints(IS_MAC_PLATFORM, state.preferences.keymapOverrides),
+    [state.preferences.keymapOverrides],
+  );
+  // T50: machine-readable aria-keyshortcuts (every effective chord, ARIA
+  // tokens) for the shell buttons that advertise an editable shortcut. Built
+  // from the same effective keymap so a rebind/unbind updates the attribute
+  // and an unbound action omits it instead of advertising a stale default.
+  const shortcutAriaMap = useMemo(
+    () => shortcutAria(IS_MAC_PLATFORM, state.preferences.keymapOverrides),
     [state.preferences.keymapOverrides],
   );
   // T39: canonical chords for the editable terminal toggle so the terminal
@@ -7668,6 +7683,7 @@ export function App() {
               className={`icon-button topbar-action${state.filesOpen ? ' is-active' : ''}`}
               aria-label={state.filesOpen ? 'Hide files' : 'Show files'}
               aria-pressed={state.filesOpen}
+              aria-keyshortcuts={shortcutAriaMap?.toggleFiles}
               title={
                 state.filesOpen
                   ? shortcutTitle('Hide files', shortcuts.files)
@@ -7684,10 +7700,11 @@ export function App() {
               className={`icon-button topbar-action browser-trigger${state.browserOpen ? ' is-active' : ''}`}
               aria-label={state.browserOpen ? 'Hide browser' : 'Open browser'}
               aria-pressed={state.browserOpen}
+              aria-keyshortcuts={shortcutAriaMap?.toggleBrowser}
               title={
                 state.browserOpen
-                  ? `Hide browser (${shortcuts.browser})`
-                  : `Open browser (${shortcuts.browser})`
+                  ? shortcutTitle('Hide browser', shortcuts.browser)
+                  : shortcutTitle('Open browser', shortcuts.browser)
               }
               onClick={toggleBrowser}
               data-browser-toggle
@@ -7700,6 +7717,7 @@ export function App() {
               className={`icon-button topbar-action review-trigger${state.reviewOpen ? ' is-active' : ''}`}
               aria-label="Review changes"
               aria-pressed={state.reviewOpen}
+              aria-keyshortcuts={shortcutAriaMap?.toggleReview}
               title={
                 state.reviewOpen
                   ? shortcutTitle('Close review', shortcuts.review)
@@ -7807,6 +7825,7 @@ export function App() {
         subagentModelPending={state.subagentModelPending}
         subagentModelError={state.subagentModelError}
         preferences={state.preferences}
+        sidebarShortcut={shortcuts.toggleSidebar}
         onChangePreferences={updatePreferences}
         notificationsPermission={state.notificationsPermission}
         onRequestNotificationPermission={() => void requestNotificationPermission()}
@@ -7955,6 +7974,7 @@ export function App() {
           terminalOpen={state.terminalOpen}
           onToggleTerminal={onToggleTerminalStable}
           terminalShortcut={shortcuts.terminal}
+          ariaShortcuts={shortcutAriaMap}
           workspacePath={board.workspacePath}
           projectMenuOpen={projectMenuOpen}
           projectDisabled={projectSwitchLocked}
@@ -8175,6 +8195,7 @@ export function App() {
         state.phase !== 'ready'
       }
       newSessionShortcut={shortcuts.newSession}
+      ariaShortcuts={shortcutAriaMap}
       searchShortcut={shortcuts.search}
       onCreateSession={onNewSessionStable}
       onOpenProject={handleSelectProject}
@@ -8236,6 +8257,8 @@ export function App() {
       <div className={frameClass} inert={modalOpen}>
         {topLayoutActive && (
           <TopTabsBar
+            hints={shortcuts}
+            ariaShortcuts={shortcutAriaMap}
             tabs={tabViews}
             view={state.view}
             nativeTitlebar={nativeMacTitlebar}
@@ -8257,6 +8280,7 @@ export function App() {
         {showSidebar && (
           <Sidebar
             hints={shortcuts}
+            ariaShortcuts={shortcutAriaMap}
             view={state.view}
             phase={state.phase}
             sessions={visibleSessions}
@@ -8291,6 +8315,8 @@ export function App() {
         )}
         {showRail && (
           <SidebarRail
+            hints={shortcuts}
+            ariaShortcuts={shortcutAriaMap}
             view={state.view}
             phase={state.phase}
             locked={updateBusy || state.setupReconfigure}

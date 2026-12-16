@@ -16,13 +16,20 @@ import {
   Settings as SettingsIcon,
   X,
 } from 'lucide-react';
-import type { AppView } from '../lib/view';
+import {
+  shortcutTitle,
+  type AppView,
+  type ShortcutAria,
+  type ShortcutHints,
+} from '../lib/view';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
 import type { TabView } from '../lib/tabs';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
 
 export function TopTabsBar({
+  hints,
+  ariaShortcuts,
   tabs,
   view,
   nativeTitlebar,
@@ -40,6 +47,10 @@ export function TopTabsBar({
   onCloseAll,
   onOpenTabMenu,
 }: {
+  /** T50: effective shortcut hints (follows user rebinds). */
+  hints?: ShortcutHints;
+  /** T50: effective `aria-keyshortcuts` per editable action (unbound omitted). */
+  ariaShortcuts?: ShortcutAria;
   tabs: readonly TabView[];
   view: AppView;
   nativeTitlebar: boolean;
@@ -110,7 +121,8 @@ export function TopTabsBar({
             className={`top-tabs-icon-button${view === 'home' ? ' is-active' : ''}`}
             aria-label="Home"
             aria-current={view === 'home' ? 'page' : undefined}
-            title="Home (⌘B)"
+            aria-keyshortcuts={ariaShortcuts?.toggleHome}
+            title={shortcutTitle('Home', hints?.home ?? '')}
             disabled={disabled}
             onClick={onHome}
           >
@@ -121,7 +133,8 @@ export function TopTabsBar({
             className={`top-tabs-icon-button${view === 'search' ? ' is-active' : ''}`}
             aria-label="Search sessions"
             aria-current={view === 'search' ? 'page' : undefined}
-            title="Search sessions (⇧⌘F)"
+            aria-keyshortcuts={ariaShortcuts?.searchSessions}
+            title={shortcutTitle('Search sessions', hints?.search ?? '')}
             disabled={disabled}
             onClick={onSearch}
           >
@@ -176,7 +189,7 @@ export function TopTabsBar({
                   type="button"
                   className="top-tab-close"
                   aria-label={`Close ${tab.title}`}
-                  title="Close tab (⌘W)"
+                  title={shortcutTitle('Close tab', hints?.closeTab ?? '')}
                   onClick={(event) => {
                     event.stopPropagation();
                     onCloseTab(tab.id);
@@ -191,7 +204,8 @@ export function TopTabsBar({
             type="button"
             className="top-tabs-add"
             aria-label="New tab"
-            title="New tab (⌘T)"
+            aria-keyshortcuts={ariaShortcuts?.newSession}
+            title={shortcutTitle('New tab', hints?.newSession ?? '')}
             disabled={disabled}
             onClick={onNewTab}
           >
@@ -273,7 +287,8 @@ export function TopTabsBar({
           className={`top-tabs-icon-button${view === 'settings' ? ' is-active' : ''}`}
           aria-label="Settings"
           aria-current={view === 'settings' ? 'page' : undefined}
-          title="Settings (⌘,)"
+          aria-keyshortcuts={ariaShortcuts?.openSettings}
+          title={shortcutTitle('Settings', hints?.settings ?? '')}
           disabled={disabled}
           onClick={onSettings}
         >

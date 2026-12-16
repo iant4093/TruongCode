@@ -10,7 +10,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ShortcutsPanel } from '../components/SettingsPanels';
 import { DEFAULT_PREFERENCES, type UiPreferences } from '../lib/preferences';
-import type { KeymapOverrides } from '../lib/keymap';
+import { applyKeymapChord, type KeymapOverrides } from '../lib/keymap';
 import { subscribeToasts, type ToastKind } from '../lib/toastBus';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -197,7 +197,8 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     const palette = row('commandPalette');
     const keycaps = Array.from(palette.querySelectorAll<HTMLButtonElement>('.shortcut-key-button'));
     expect(keycaps.map((el) => el.textContent)).toEqual(['⇧⌘P', '⌥⌘P']);
-    expect(palette.querySelector('[data-shortcut-add="commandPalette"]')).toBeNull();
+    // T50: two chords is below the four-chord ceiling, so Add stays available.
+    expect(palette.querySelector('[data-shortcut-add="commandPalette"]')).not.toBeNull();
     expect(palette.querySelectorAll('[data-shortcut-edit="commandPalette"]')).toHaveLength(1);
 
     // Clicking the second keycap records a replacement for that slot only.
@@ -405,7 +406,8 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
         (el) => el.textContent,
       ),
     ).toEqual(['⌘T', '⌥⌘N']);
-    expect(row('newSession').querySelector('[data-shortcut-add="newSession"]')).toBeNull();
+    // T50: a two-chord override still has room to add up to four.
+    expect(row('newSession').querySelector('[data-shortcut-add="newSession"]')).not.toBeNull();
     expect(container.querySelector('.shortcuts-custom-count')?.textContent).toBe('3 customized');
 
     // A conflicting override persisted outside the editor is ignored for display.
@@ -415,5 +417,156 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     expect(row('commandPalette').textContent).toContain('⇧⌘P');
     expect(row('commandPalette').textContent).not.toContain('Custom');
     expect(container.querySelector('.shortcuts-custom-count')?.textContent).toBe('All defaults');
+  });
+
+  it('adds a third and fourth chord with Add, then hides Add at the four-chord limit', () => {
+    renderPanel();
+    const add = () => button('[data-shortcut-add="commandPalette"]');
+    click(add());
+    press({ key: 'P', code: 'KeyP', metaKey: true, altKey: true });
+    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Shift+P', 'Mod+Alt+P'] });
+    expect(row('commandPalette').querySelector('[data-shortcut-add="commandPalette"]')).not.toBeNull();
+    click(add());
+    press({ key: 'O', code: 'KeyO', metaKey: true, altKey: true });
+    expect(lastOverrides()).toEqual({
+      commandPalette: ['Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+O'],
+    });
+    click(add());
+    press({ key: 'I', code: 'KeyI', metaKey: true, altKey: true });
+    expect(lastOverrides()).toEqual({
+      commandPalette: ['Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+O', 'Mod+Alt+I'],
+    });
+    const keycaps = Array.from(
+      row('commandPalette').querySelectorAll<HTMLButtonElement>('.shortcut-key-button'),
+    );
+    expect(keycaps.map((el) => el.textContent)).toEqual(['⇧⌘P', '⌥⌘P', '⌥⌘O', '⌥⌘I']);
+    // At four chords Add disappears: the UI offers no path to a fifth chord.
+    expect(row('commandPalette').querySelector('[data-shortcut-add="commandPalette"]')).toBeNull();
+    // The bounded helper refuses a fifth chord and names the four-chord limit.
+    const fifth = applyKeymapChord(lastOverrides() ?? {}, 'commandPalette', 'Mod+Alt+U', null, true);
+    expect(fifth.ok).toBe(false);
+    if (!fifth.ok) {
+      expect(fifth.issue.kind).toBe('limit');
+      expect(fifth.issue.message).toContain('4 shortcuts');
+    }
+    // Keycap click still replaces just that slot while at the limit.
+    click(keycaps[3]);
+    press({ key: 'U', code: 'KeyU', metaKey: true, altKey: true });
+    expect(lastOverrides()).toEqual({
+      commandPalette: ['Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+O', 'Mod+Alt+U'],
+    });
+    // Reset restores the single default chord and Add comes back.
+    click(button('[data-shortcut-reset="commandPalette"]'));
+    expect(lastOverrides()).toEqual({});
+    expect(row('commandPalette').querySelector('[data-shortcut-add="commandPalette"]')).not.toBeNull();
+    expect(
+      Array.from(row('commandPalette').querySelectorAll('.shortcut-key-button')).map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(['⇧⌘P']);
+  });
+
+  it('removes a single chord with the per-chord × control, leaving the rest and unbinding on the last', () => {
+    renderPanel();
+    // Start from one default chord and add three more to reach four.
+    for (const [key, code] of [
+      ['P', 'KeyP'],
+      ['O', 'KeyO'],
+      ['I', 'KeyI'],
+    ] as const) {
+      click(button('[data-shortcut-add="commandPalette"]'));
+      press({ key, code, metaKey: true, altKey: true });
+    }
+    const removeButtons = Array.from(
+      row('commandPalette').querySelectorAll<HTMLButtonElement>('[data-shortcut-remove]'),
+    );
+    expect(removeButtons.map((el) => el.getAttribute('aria-label'))).toEqual([
+      'Remove ⇧⌘P from Command palette',
+      'Remove ⌥⌘P from Command palette',
+      'Remove ⌥⌘O from Command palette',
+      'Remove ⌥⌘I from Command palette',
+    ]);
+    // The remove control is a real, focusable button (keyboard/touch reachable).
+    expect(removeButtons[1]?.tabIndex).toBe(0);
+    expect(removeButtons[1]?.type).toBe('button');
+    removeButtons[1]?.focus();
+    expect(document.activeElement).toBe(removeButtons[1]);
+
+    // Clicking × removes only that chord and never starts recording.
+    click(removeButtons[1] ?? null);
+    expect(row('commandPalette').classList.contains('is-recording')).toBe(false);
+    expect(lastOverrides()).toEqual({
+      commandPalette: ['Mod+Shift+P', 'Mod+Alt+O', 'Mod+Alt+I'],
+    });
+    expect(
+      Array.from(row('commandPalette').querySelectorAll('.shortcut-key-button')).map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(['⇧⌘P', '⌥⌘O', '⌥⌘I']);
+    expect(row('commandPalette').textContent).toContain('Custom');
+    expect(row('commandPalette').querySelector('[data-shortcut-add="commandPalette"]')).not.toBeNull();
+
+    // Remove the first, then the last of the custom chords: the default stays.
+    click(button('[data-shortcut-remove="commandPalette:0"]'));
+    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Alt+O', 'Mod+Alt+I'] });
+    click(button('[data-shortcut-remove="commandPalette:1"]'));
+    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Alt+O'] });
+    expect(row('commandPalette').textContent).not.toContain('⇧⌘P');
+
+    // Removing the last remaining chord leaves the action explicitly unbound.
+    click(button('[data-shortcut-remove="commandPalette:0"]'));
+    expect(lastOverrides()).toEqual({ commandPalette: [] });
+    expect(row('commandPalette').textContent).toContain('Not bound');
+    expect(row('commandPalette').querySelectorAll('[data-shortcut-remove]')).toHaveLength(0);
+    expect(
+      row('commandPalette').querySelector('[data-shortcut-edit="commandPalette"]')?.textContent,
+    ).toContain('Record');
+    expect(
+      row('commandPalette').querySelector('[data-shortcut-reset="commandPalette"]'),
+    ).not.toBeNull();
+    expect(container.querySelector('.shortcuts-custom-count')?.textContent).toBe('1 customized');
+
+    // Recording after the unbind adds the first chord again.
+    click(button('[data-shortcut-edit="commandPalette"]'));
+    press({ key: 'P', code: 'KeyP', metaKey: true, altKey: true });
+    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Alt+P'] });
+
+    // Reset restores the default chord.
+    click(button('[data-shortcut-reset="commandPalette"]'));
+    expect(lastOverrides()).toEqual({});
+    expect(row('commandPalette').textContent).toContain('⇧⌘P');
+    expect(row('commandPalette').textContent).not.toContain('Custom');
+  });
+
+  it('removes individual chords from a two-chord default and Reset restores both', () => {
+    renderPanel();
+    const keycaps = () =>
+      Array.from(row('newSession').querySelectorAll('.shortcut-key-button')).map(
+        (el) => el.textContent,
+      );
+    expect(keycaps()).toEqual(['⌘T', '⌘N']);
+    const removes = Array.from(
+      row('newSession').querySelectorAll<HTMLButtonElement>('[data-shortcut-remove]'),
+    );
+    expect(removes.map((el) => el.getAttribute('aria-label'))).toEqual([
+      'Remove ⌘T from New session',
+      'Remove ⌘N from New session',
+    ]);
+    // Remove the second default chord: the first stays, the row is Custom.
+    click(removes[1] ?? null);
+    expect(lastOverrides()).toEqual({ newSession: ['Mod+T'] });
+    expect(keycaps()).toEqual(['⌘T']);
+    expect(row('newSession').textContent).toContain('Custom');
+    expect(row('newSession').querySelector('[data-shortcut-reset="newSession"]')).not.toBeNull();
+    // Removing the remaining chord unbinds (same state as Unbind).
+    click(button('[data-shortcut-remove="newSession:0"]'));
+    expect(lastOverrides()).toEqual({ newSession: [] });
+    expect(row('newSession').textContent).toContain('Not bound');
+    expect(row('newSession').querySelectorAll('[data-shortcut-remove]')).toHaveLength(0);
+    // Reset restores both default chords.
+    click(button('[data-shortcut-reset="newSession"]'));
+    expect(lastOverrides()).toEqual({});
+    expect(keycaps()).toEqual(['⌘T', '⌘N']);
+    expect(row('newSession').textContent).not.toContain('Custom');
   });
 });
