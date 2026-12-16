@@ -40,7 +40,7 @@ export interface AccessModeOption {
   description: string;
 }
 
-/** Storage key for the per-chat map (separate from `truongcode.ui.preferences.v1`). */
+/** Storage key for the per-chat map (separate from the UI preferences blob, `truongcode.ui.preferences.v2`). */
 export const ACCESS_MODE_STORAGE_KEY = 'truongcode.ui.accessModes.v1';
 
 /** Bucket used while the composer is on a brand-new thread (no session id yet). */

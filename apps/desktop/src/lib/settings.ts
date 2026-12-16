@@ -52,8 +52,9 @@ export interface SettingsTab {
  * Models; T82 adds the real Agents manager right after Commands; T86 adds the
  * real Skills manager right after Agents. Unimplemented OpenCode categories
  * (Extensions, Pairing, Browser, Experimental) are omitted rather than faked;
- * Notifications only exposes real toggles for this app's events (no
- * Questions, no named sound packs).
+ * Notifications only exposes real controls for this app's events (desktop
+ * toggles for Agent/Permissions/Questions/Errors + T99 per-event sound
+ * choices with an Interface toggle; no Extensions/Pairing/Browser/Experimental).
  */
 export const SETTINGS_TABS: readonly SettingsTab[] = [
   { id: 'preferences', label: 'Preferences' },

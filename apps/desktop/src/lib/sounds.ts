@@ -1,62 +1,92 @@
-// Small synthesized in-app chimes (T10, extended by T40) — Web Audio only, no
-// binary assets. Each event has a short, quiet tone sequence; toggles, the
-// sound pack and the master volume live in Settings → Notifications (Sound
-// effects). `soundEnabled` / `soundTones` are pure; `playUiSound` is a
-// best-effort no-op when Web Audio is unavailable (never throws).
+// Small synthesized in-app chimes (T10, extended by T40 and T99) — Web Audio
+// only, no binary assets. Each event has a short, quiet tone sequence; the
+// sound choice, sound pack and master volume live in Settings → Notifications
+// (Sound effects). `soundEnabled` / `resolveSoundChoice` / `soundTonesFor` are
+// pure; `playUiSound` is a best-effort no-op when Web Audio is unavailable
+// (never throws).
 //
 // T40 adds three named packs (Default = the original chimes, Soft, Crisp) with
 // distinct synthesized patterns per event kind plus a 0–100 volume applied
 // through a Web Audio master GainNode. Volume 0 is a true mute: no context is
 // created and `playUiSound` returns false. No audio-file import is supported.
-
-import type { UiPreferences } from './preferences';
+//
+// T99 adds per-event selection for Agent / Permissions / Questions / Errors:
+// each can follow the master pack ('pack'), pin one of the three built-in
+// packs ('default' / 'soft' / 'crisp'), or be silent ('none'). The Interface
+// chime stays a boolean toggle and follows the master pack, as in T40.
 
 export type UiSoundKind = 'agent' | 'permissions' | 'questions' | 'errors' | 'interface';
 
-export type SoundToggleKey =
-  | 'soundAgent'
-  | 'soundPermissions'
-  | 'soundQuestions'
-  | 'soundErrors'
-  | 'soundInterface';
+/** T99: the four event kinds with a per-event sound choice. */
+export type SoundEventKind = 'agent' | 'permissions' | 'questions' | 'errors';
+export const SOUND_EVENT_KINDS: readonly SoundEventKind[] = [
+  'agent',
+  'permissions',
+  'questions',
+  'errors',
+];
 
-export const SOUND_TOGGLES: ReadonlyArray<{
-  kind: UiSoundKind;
-  key: SoundToggleKey;
+/**
+ * T99: per-event choice.
+ * - `pack` — follow the master Sound pack's motif for this event (T40 behavior).
+ * - `default` / `soft` / `crisp` — play that built-in pack's motif for this event
+ *   regardless of the master pack.
+ * - `none` — silent.
+ */
+export type SoundChoice = 'pack' | 'default' | 'soft' | 'crisp' | 'none';
+
+/** T99: every event kind always has a choice (missing/corrupt → `pack`). */
+export type SoundChoices = Record<SoundEventKind, SoundChoice>;
+
+/** T99: default choices — every event follows the master sound pack. */
+export const DEFAULT_SOUND_CHOICES: SoundChoices = {
+  agent: 'pack',
+  permissions: 'pack',
+  questions: 'pack',
+  errors: 'pack',
+};
+
+/** Interface sounds stay a plain on/off toggle (T10/T40/T99) rather than a choice. */
+export type SoundToggleKey = 'soundInterface';
+
+export const SOUND_EVENT_ROWS: ReadonlyArray<{
+  kind: SoundEventKind;
   label: string;
   description: string;
 }> = [
   {
     kind: 'agent',
-    key: 'soundAgent',
     label: 'Agent',
     description: 'Chime when the agent finishes.',
   },
   {
     kind: 'permissions',
-    key: 'soundPermissions',
     label: 'Permissions',
     description: 'Chime when permission is required.',
   },
   {
     kind: 'questions',
-    key: 'soundQuestions',
     label: 'Questions',
     description: 'Chime when the agent asks a question.',
   },
   {
     kind: 'errors',
-    key: 'soundErrors',
     label: 'Errors',
     description: 'Chime on errors.',
   },
-  {
-    kind: 'interface',
-    key: 'soundInterface',
-    label: 'Interface',
-    description: 'Play a subtle chime when the wordmark appears on a new thread.',
-  },
 ];
+
+export const SOUND_INTERFACE_ROW: {
+  kind: 'interface';
+  key: SoundToggleKey;
+  label: string;
+  description: string;
+} = {
+  kind: 'interface',
+  key: 'soundInterface',
+  label: 'Interface',
+  description: 'Play a subtle chime when the wordmark appears on a new thread.',
+};
 
 // ---------------------------------------------------------------------------
 // Packs + volume (T40)
@@ -107,6 +137,106 @@ export function soundPackFor(value: unknown): SoundPack {
   return SOUND_PACKS.find((pack) => pack.id === id) ?? SOUND_PACKS[0]!;
 }
 
+// ---------------------------------------------------------------------------
+// Per-event choices (T99)
+// ---------------------------------------------------------------------------
+
+/** T99: selectable per-event options, in menu order. */
+export const SOUND_CHOICE_OPTIONS: ReadonlyArray<{ id: SoundChoice; label: string }> = [
+  { id: 'pack', label: 'Use sound pack' },
+  { id: 'default', label: 'Default' },
+  { id: 'soft', label: 'Soft' },
+  { id: 'crisp', label: 'Crisp' },
+  { id: 'none', label: 'None' },
+];
+
+export const SOUND_CHOICE_IDS: readonly SoundChoice[] = SOUND_CHOICE_OPTIONS.map(
+  (option) => option.id,
+);
+
+/**
+ * Validate a stored per-event choice. Unknown/missing/corrupt values clamp to
+ * the default `'pack'` (follow the master pack) rather than throwing.
+ */
+export function normalizeSoundChoice(value: unknown): SoundChoice {
+  return typeof value === 'string' && (SOUND_CHOICE_IDS as readonly string[]).includes(value)
+    ? (value as SoundChoice)
+    : 'pack';
+}
+
+/**
+ * Label for one option in a per-event select. `'pack'` names the current master
+ * pack so each row shows what “Use sound pack” will actually play.
+ */
+export function soundChoiceLabel(
+  choice: SoundChoice,
+  masterPack: unknown = DEFAULT_SOUND_PACK,
+): string {
+  switch (normalizeSoundChoice(choice)) {
+    case 'pack':
+      return `Use sound pack — ${soundPackFor(masterPack).label}`;
+    case 'default':
+      return 'Default';
+    case 'soft':
+      return 'Soft';
+    case 'crisp':
+      return 'Crisp';
+    default:
+      return 'None';
+  }
+}
+
+/**
+ * Preferences consumed by sound resolution. Every field is optional so legacy
+ * callers/tests that only pass pack + volume keep working (missing
+ * `soundByEvent` resolves to `'pack'`, the T40 behavior).
+ */
+export interface SoundPreferenceInput {
+  soundPack?: SoundPackId | string | null;
+  soundVolume?: number;
+  soundByEvent?: Partial<Record<SoundEventKind, SoundChoice>> | null;
+  soundInterface?: boolean;
+}
+
+/**
+ * T99: effective choice for one event kind. Event kinds read
+ * `soundByEvent[kind]` (missing/invalid → `'pack'`); Interface keeps its T10
+ * boolean toggle: on → follow the master pack, off → silent.
+ */
+export function resolveSoundChoice(prefs: SoundPreferenceInput, kind: UiSoundKind): SoundChoice {
+  if (kind === 'interface') return prefs.soundInterface === true ? 'pack' : 'none';
+  return normalizeSoundChoice(prefs.soundByEvent?.[kind]);
+}
+
+/**
+ * T99: the concrete pack that will play for `kind`, or null when silent.
+ * `'pack'` resolves to the master pack; a pinned choice ignores the master.
+ */
+export function resolveSoundPack(
+  prefs: SoundPreferenceInput,
+  kind: UiSoundKind,
+): SoundPackId | null {
+  const choice = resolveSoundChoice(prefs, kind);
+  if (choice === 'none') return null;
+  if (choice === 'pack') return normalizeSoundPack(prefs.soundPack);
+  return choice;
+}
+
+/**
+ * T99: tone sequence for an explicit choice + master pack. `'none'` → `[]`,
+ * `'pack'` → the master pack's motif for `kind`, a pinned pack → that pack's
+ * motif for `kind`. Always returns fresh copies.
+ */
+export function soundTonesFor(
+  kind: UiSoundKind,
+  choice: SoundChoice,
+  masterPack: unknown = DEFAULT_SOUND_PACK,
+): SoundTone[] {
+  const resolved = normalizeSoundChoice(choice);
+  if (resolved === 'none') return [];
+  return soundTones(kind, resolved === 'pack' ? masterPack : resolved);
+}
+
 /**
  * Validate + clamp a stored volume to an integer 0–100. Non-numbers, NaN,
  * infinities and out-of-range values fall back / clamp rather than throw.
@@ -127,10 +257,13 @@ export function soundVolumeLabel(volume: number): string {
   return clamped === 0 ? 'Muted' : `${clamped}%`;
 }
 
-/** True when the user enabled the sound for this event. */
-export function soundEnabled(prefs: Pick<UiPreferences, SoundToggleKey>, kind: UiSoundKind): boolean {
-  const entry = SOUND_TOGGLES.find((toggle) => toggle.kind === kind);
-  return entry ? prefs[entry.key] : false;
+/**
+ * True when this event will make a sound — its resolved choice is not `'none'`
+ * (T99), or the Interface toggle is on. Volume 0 is a separate master mute;
+ * `playUiSound` returns false without creating an AudioContext.
+ */
+export function soundEnabled(prefs: SoundPreferenceInput, kind: UiSoundKind): boolean {
+  return resolveSoundChoice(prefs, kind) !== 'none';
 }
 
 export interface SoundTone {
@@ -239,10 +372,15 @@ function defaultAudioContext(): AudioContext | null {
 }
 
 export interface PlayUiSoundOptions {
-  /** Pack to synthesize with (invalid → Default). */
-  pack?: SoundPackId;
+  /** Master pack used for the `'pack'` choice (and Interface); invalid → Default. */
+  pack?: SoundPackId | string | null;
   /** Master volume 0–100 (clamped; 0 = muted, no audio context is created). */
   volume?: number;
+  /**
+   * T99: explicit per-event choice. Defaults to `'pack'` (the master pack), so
+   * pre-T99 callers keep their behavior. `'none'` is a true mute.
+   */
+  choice?: SoundChoice;
 }
 
 /**
@@ -256,15 +394,15 @@ export function playUiSound(
   createContext: () => AudioContext | null = defaultAudioContext,
   options: PlayUiSoundOptions = {},
 ): boolean {
-  const pack = normalizeSoundPack(options.pack);
+  const choice = normalizeSoundChoice(options.choice ?? 'pack');
   const volume = clampSoundVolume(options.volume ?? DEFAULT_SOUND_VOLUME);
-  if (volume <= 0) return false;
+  if (choice === 'none' || volume <= 0) return false;
   let context: AudioContext | null = null;
   try {
     context = createContext();
     if (context === null) return false;
     const now = context.currentTime;
-    const tones = soundTones(kind, pack);
+    const tones = soundTonesFor(kind, choice, options.pack);
     // Master gain carries the user's volume (0–1); per-tone envelopes stay
     // relative so changing volume never reshapes the chime.
     const master = context.createGain();
@@ -306,14 +444,33 @@ export function playUiSound(
 }
 
 /**
- * Play `kind` using the stored pack + volume. The per-event enable toggle and
- * session mute are gated by the caller (`soundEnabled` / App `maybePlaySound`),
- * exactly as before T40.
+ * Play `kind` using the stored per-event choice, master pack + volume (T99).
+ * A `'none'` choice (or Interface toggle off) is silent; `'pack'` follows
+ * `soundPack`; a pinned pack ignores it. Session mute is still gated by the
+ * caller (App `maybePlaySound`).
  */
 export function playSoundForPreferences(
   kind: UiSoundKind,
-  prefs: Pick<UiPreferences, 'soundPack' | 'soundVolume'>,
+  prefs: SoundPreferenceInput,
   createContext: () => AudioContext | null = defaultAudioContext,
 ): boolean {
-  return playUiSound(kind, createContext, { pack: prefs.soundPack, volume: prefs.soundVolume });
+  return playUiSound(kind, createContext, {
+    choice: resolveSoundChoice(prefs, kind),
+    pack: prefs.soundPack,
+    volume: prefs.soundVolume,
+  });
+}
+
+/**
+ * T99: Settings → Notifications per-row Preview. Auditions the motif the
+ * currently stored choice resolves to for `kind` (master pack for `'pack'`, the
+ * pinned pack for `'default' | 'soft' | 'crisp'`, nothing for `'none'`) at the
+ * master volume. A `None` row or volume 0 is a true mute (no AudioContext).
+ */
+export function previewSoundForEvent(
+  kind: SoundEventKind,
+  prefs: SoundPreferenceInput,
+  createContext: () => AudioContext | null = defaultAudioContext,
+): boolean {
+  return playSoundForPreferences(kind, prefs, createContext);
 }

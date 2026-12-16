@@ -10,10 +10,12 @@ import {
   FOLLOW_UP_BEHAVIOR_OPTIONS,
   INTERFACE_LAYOUT_NOTE,
   INTERFACE_LAYOUT_OPTIONS,
+  LEGACY_PREFS_STORAGE_KEY,
   PREFS_STORAGE_KEY,
   interfaceLayoutHasSidebar,
   ZOOM_OPTIONS,
   applyPreferencesToDocument,
+  defaultPreferences,
   filterVisibleModels,
   isModelHidden,
   loadPreferences,
@@ -30,6 +32,7 @@ import {
   type PreferenceStorage,
   type UiPreferences,
 } from '../lib/preferences';
+import { DEFAULT_SOUND_CHOICES } from '../lib/sounds';
 
 function memoryStorage(initial: Record<string, string> = {}): PreferenceStorage & { data: Map<string, string> } {
   const data = new Map(Object.entries(initial));
@@ -73,10 +76,7 @@ describe('UI preference defaults', () => {
       notifyPermissions: true,
       notifyQuestions: true,
       notifyErrors: false,
-      soundAgent: true,
-      soundPermissions: true,
-      soundQuestions: true,
-      soundErrors: false,
+      soundByEvent: { agent: 'pack', permissions: 'pack', questions: 'pack', errors: 'pack' },
       soundInterface: false,
       soundPack: 'default',
       soundVolume: 100,
@@ -212,19 +212,19 @@ describe('preference validation', () => {
     );
   });
 
-  it('T69 validates the Questions notify/sound toggles (default on, explicit off round-trips)', () => {
+  it('T69/T99: Questions notify defaults on, sound choice defaults to pack; legacy soundQuestions:false migrates to None', () => {
     expect(DEFAULT_PREFERENCES.notifyQuestions).toBe(true);
-    expect(DEFAULT_PREFERENCES.soundQuestions).toBe(true);
+    expect(DEFAULT_PREFERENCES.soundByEvent.questions).toBe('pack');
     expect(parsePreferences({}).notifyQuestions).toBe(true);
-    expect(parsePreferences({}).soundQuestions).toBe(true);
+    expect(parsePreferences({}).soundByEvent.questions).toBe('pack');
     expect(parsePreferences({ notifyQuestions: false, soundQuestions: false })).toMatchObject({
       notifyQuestions: false,
-      soundQuestions: false,
+      soundByEvent: { questions: 'none' },
     });
-    // Corrupt/non-boolean values fall back to the default (on), not to "off".
+    // Corrupt/non-boolean legacy values fall back to the default (pack = on), not to "off".
     expect(parsePreferences({ notifyQuestions: 'no', soundQuestions: 0 })).toMatchObject({
       notifyQuestions: true,
-      soundQuestions: true,
+      soundByEvent: { questions: 'pack' },
     });
   });
 });
@@ -248,15 +248,21 @@ describe('localStorage persistence', () => {
       themePreset: 'warm',
       soundPack: 'soft',
       soundVolume: 40,
+      soundByEvent: { agent: 'soft', permissions: 'none', questions: 'pack', errors: 'default' },
       questionSubmitKey: 'modEnter',
       notifyQuestions: false,
-      soundQuestions: false,
       hiddenModels: ['claude-fable-5-2', 'gpt-4.1'],
       favouriteModels: ['big-pickle', 'openrouter/free'],
     };
     expect(savePreferences(prefs, storage)).toBe(true);
     expect(storage.data.has(PREFS_STORAGE_KEY)).toBe(true);
     expect(loadPreferences(storage)).toEqual(prefs);
+    // T99: the new key is v2 (the legacy v1 key is only a migration source).
+    expect(PREFS_STORAGE_KEY).toBe('truongcode.ui.preferences.v2');
+    expect(PREFS_STORAGE_KEY).not.toBe(LEGACY_PREFS_STORAGE_KEY);
+    expect(JSON.parse(storage.getItem(PREFS_STORAGE_KEY) ?? '{}')).toMatchObject({
+      soundByEvent: prefs.soundByEvent,
+    });
   });
 
   it('returns defaults for missing or corrupt JSON and never throws on storage failure', () => {
@@ -275,6 +281,188 @@ describe('localStorage persistence', () => {
     };
     expect(loadPreferences(broken)).toEqual(DEFAULT_PREFERENCES);
     expect(savePreferences(DEFAULT_PREFERENCES, broken)).toBe(false);
+  });
+});
+
+describe('per-event sound choices + v1 → v2 migration (T99)', () => {
+  it('defaults every event to “Use sound pack” (pack) and never shares the default map', () => {
+    expect(DEFAULT_PREFERENCES.soundByEvent).toEqual({
+      agent: 'pack',
+      permissions: 'pack',
+      questions: 'pack',
+      errors: 'pack',
+    });
+    expect(DEFAULT_PREFERENCES.soundInterface).toBe(false);
+    // Fresh copies: mutating one caller's map cannot leak into defaults or others.
+    const first = defaultPreferences();
+    first.soundByEvent.agent = 'soft';
+    expect(defaultPreferences().soundByEvent).toEqual(DEFAULT_SOUND_CHOICES);
+    expect(DEFAULT_PREFERENCES.soundByEvent.agent).toBe('pack');
+    expect(loadPreferences(memoryStorage()).soundByEvent).toEqual(DEFAULT_SOUND_CHOICES);
+    expect(parsePreferences({ soundByEvent: { agent: 'crisp' } }).soundByEvent).toEqual({
+      agent: 'crisp',
+      permissions: 'pack',
+      questions: 'pack',
+      errors: 'pack',
+    });
+  });
+
+  it('migrates legacy boolean toggles: false → none, true/missing → pack (Interface stays a toggle)', () => {
+    const legacy = parsePreferences({
+      soundAgent: false,
+      soundPermissions: true,
+      soundQuestions: false,
+      soundErrors: false,
+      soundInterface: true,
+      spellcheck: false,
+    });
+    expect(legacy.soundByEvent).toEqual({
+      agent: 'none',
+      permissions: 'pack',
+      questions: 'none',
+      errors: 'none',
+    });
+    expect(legacy.soundInterface).toBe(true);
+    expect(legacy.spellcheck).toBe(false);
+    // Missing legacy toggles and corrupt non-boolean values → 'pack' (the default).
+    expect(parsePreferences({}).soundByEvent).toEqual(DEFAULT_SOUND_CHOICES);
+    expect(
+      parsePreferences({ soundAgent: 'no', soundErrors: 0, soundQuestions: null }).soundByEvent,
+    ).toEqual(DEFAULT_SOUND_CHOICES);
+    // Legacy boolean fields are migrated away, not duplicated on the result.
+    expect('soundAgent' in legacy).toBe(false);
+    expect('soundErrors' in legacy).toBe(false);
+  });
+
+  it('prefers an explicit soundByEvent entry over legacy toggles, clamps invalid choices to pack and drops unknown keys', () => {
+    const parsed = parsePreferences({
+      soundAgent: false,
+      soundPermissions: false,
+      soundByEvent: {
+        agent: 'soft',
+        permissions: 'crisp',
+        questions: 'none',
+        errors: 'default',
+        // Unknown / non-event keys (Interface is a toggle, not a choice) are dropped.
+        interface: 'none',
+        bogus: 'soft',
+      },
+    });
+    expect(parsed.soundByEvent).toEqual({
+      agent: 'soft',
+      permissions: 'crisp',
+      questions: 'none',
+      errors: 'default',
+    });
+    expect(Object.keys(parsed.soundByEvent).sort()).toEqual([
+      'agent',
+      'errors',
+      'permissions',
+      'questions',
+    ]);
+    // Partial map: missing kinds fall back to legacy toggles, then 'pack'.
+    expect(
+      parsePreferences({
+        soundPermissions: false,
+        soundErrors: false,
+        soundByEvent: { agent: 'crisp' },
+      }).soundByEvent,
+    ).toEqual({ agent: 'crisp', permissions: 'none', questions: 'pack', errors: 'none' });
+    // Corrupt/invalid values for explicit kinds clamp to 'pack' — never the legacy
+    // toggle or another pack.
+    expect(
+      parsePreferences({
+        soundAgent: false,
+        soundByEvent: { agent: 'loud', permissions: 7, questions: null, errors: {} },
+      }).soundByEvent,
+    ).toEqual(DEFAULT_SOUND_CHOICES);
+    // A non-object map is ignored; legacy toggles still migrate.
+    for (const bad of ['nope', [], null, 7]) {
+      expect(parsePreferences({ soundErrors: false, soundByEvent: bad }).soundByEvent).toEqual({
+        ...DEFAULT_SOUND_CHOICES,
+        errors: 'none',
+      });
+    }
+  });
+
+  it('loads a legacy v1 blob, migrates the toggles into soundByEvent, writes v2 and leaves v1 untouched', () => {
+    const legacyBlob = {
+      spellcheck: false,
+      zoom: 110,
+      soundAgent: false,
+      soundPermissions: true,
+      soundQuestions: true,
+      soundErrors: false,
+      soundInterface: true,
+      soundPack: 'crisp',
+      soundVolume: 55,
+    };
+    const storage = memoryStorage({ [LEGACY_PREFS_STORAGE_KEY]: JSON.stringify(legacyBlob) });
+    const loaded = loadPreferences(storage);
+    expect(loaded.soundByEvent).toEqual({
+      agent: 'none',
+      permissions: 'pack',
+      questions: 'pack',
+      errors: 'none',
+    });
+    expect(loaded.soundInterface).toBe(true);
+    expect(loaded.soundPack).toBe('crisp');
+    expect(loaded.soundVolume).toBe(55);
+    expect(loaded.zoom).toBe(110);
+    expect(loaded.spellcheck).toBe(false);
+    // Migrated blob is written under the v2 key; the v1 source is preserved.
+    expect(storage.data.get(LEGACY_PREFS_STORAGE_KEY)).toBe(JSON.stringify(legacyBlob));
+    const migratedRaw = JSON.parse(storage.data.get(PREFS_STORAGE_KEY) ?? '{}');
+    expect(migratedRaw.soundByEvent).toEqual(loaded.soundByEvent);
+    expect(migratedRaw).not.toHaveProperty('soundAgent');
+    expect(migratedRaw).not.toHaveProperty('soundErrors');
+    // Subsequent loads read v2 and return the same choices.
+    expect(loadPreferences(storage)).toEqual(loaded);
+  });
+
+  it('round-trips choices through v2, prefers v2 over v1 and recovers from a corrupt v2 via v1', () => {
+    const storage = memoryStorage({
+      [LEGACY_PREFS_STORAGE_KEY]: JSON.stringify({ soundAgent: false, zoom: 90 }),
+    });
+    const saved: UiPreferences = {
+      ...DEFAULT_PREFERENCES,
+      zoom: 120,
+      soundPack: 'crisp',
+      soundVolume: 35,
+      soundByEvent: { agent: 'crisp', permissions: 'soft', questions: 'none', errors: 'default' },
+    };
+    expect(savePreferences(saved, storage)).toBe(true);
+    // v2 wins even though the legacy v1 blob still has soundAgent:false.
+    expect(loadPreferences(storage)).toEqual(saved);
+    expect(loadPreferences(storage).soundByEvent).toEqual(saved.soundByEvent);
+    // Corrupt v2 → fall back to the still-valid v1 blob and re-migrate it.
+    storage.data.set(PREFS_STORAGE_KEY, '{broken');
+    const recovered = loadPreferences(storage);
+    expect(recovered.zoom).toBe(90);
+    expect(recovered.soundByEvent).toEqual({
+      agent: 'none',
+      permissions: 'pack',
+      questions: 'pack',
+      errors: 'pack',
+    });
+    expect(JSON.parse(storage.data.get(PREFS_STORAGE_KEY) ?? '{}').zoom).toBe(90);
+    // Both corrupt → defaults.
+    const bothBad = memoryStorage({
+      [PREFS_STORAGE_KEY]: '{broken',
+      [LEGACY_PREFS_STORAGE_KEY]: 'not json',
+    });
+    expect(loadPreferences(bothBad)).toEqual(DEFAULT_PREFERENCES);
+    // A failing migration write never breaks the loaded (migrated) preferences.
+    const readOnly: PreferenceStorage = {
+      getItem: (key) =>
+        key === LEGACY_PREFS_STORAGE_KEY ? JSON.stringify({ soundAgent: false }) : null,
+      setItem: () => {
+        throw new Error('quota');
+      },
+    };
+    const migrated = loadPreferences(readOnly);
+    expect(migrated.soundByEvent.agent).toBe('none');
+    expect(migrated.soundByEvent.permissions).toBe('pack');
   });
 });
 

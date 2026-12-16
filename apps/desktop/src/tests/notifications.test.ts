@@ -18,19 +18,32 @@ import {
   shouldSendDesktopNotification,
 } from '../lib/notifications';
 import {
+  DEFAULT_SOUND_CHOICES,
   DEFAULT_SOUND_PACK,
   DEFAULT_SOUND_VOLUME,
+  SOUND_CHOICE_IDS,
+  SOUND_CHOICE_OPTIONS,
+  SOUND_EVENT_ROWS,
+  SOUND_INTERFACE_ROW,
   SOUND_PACKS,
-  SOUND_TOGGLES,
   clampSoundVolume,
+  normalizeSoundChoice,
   normalizeSoundPack,
   playSoundForPreferences,
   playUiSound,
+  previewSoundForEvent,
+  resolveSoundChoice,
+  resolveSoundPack,
+  soundChoiceLabel,
   soundEnabled,
   soundPackFor,
   soundTones,
+  soundTonesFor,
   soundVolumeLabel,
   soundVolumeScale,
+  type SoundChoice,
+  type SoundPackId,
+  type SoundPreferenceInput,
 } from '../lib/sounds';
 
 const toggles = {
@@ -168,28 +181,83 @@ describe('font stacks (T10)', () => {
   });
 });
 
+function recordingAudio() {
+  const frequencies: number[] = [];
+  const gainValues: number[] = [];
+  const connections: unknown[] = [];
+  const destination = { kind: 'destination' };
+  const context = {
+    currentTime: 2,
+    destination,
+    createOscillator: () => ({
+      type: 'sine',
+      frequency: { setValueAtTime: (value: number) => frequencies.push(value) },
+      connect: () => undefined,
+      start: () => undefined,
+      stop: () => undefined,
+    }),
+    createGain: () => ({
+      gain: {
+        setValueAtTime: (value: number) => gainValues.push(value),
+        exponentialRampToValueAtTime: (value: number) => gainValues.push(value),
+      },
+      connect: (target: unknown) => connections.push(target),
+    }),
+    close: () => Promise.resolve(),
+  } as unknown as AudioContext;
+  return { context, frequencies, gainValues, connections, destination };
+}
+
 describe('sound effects (T10)', () => {
+  // T99: per-event choices replace the boolean Agent/Permissions/Questions/Errors
+  // toggles; a stored legacy `soundErrors: false` migrates to `'none'`.
   const sounds = {
-    soundAgent: true,
-    soundPermissions: true,
-    soundQuestions: true,
-    soundErrors: false,
+    soundByEvent: { agent: 'pack', permissions: 'pack', questions: 'pack', errors: 'none' } as const,
     soundInterface: false,
   };
 
-  it('maps sound toggles and defaults (Agent/Permissions/Questions on, Errors/Interface off)', () => {
-    // T69: Questions sits between Permissions and Errors, matching OpenCode's order.
-    expect(SOUND_TOGGLES.map((entry) => entry.kind)).toEqual(['agent', 'permissions', 'questions', 'errors', 'interface']);
+  it('maps per-event choices (T99) and the Interface toggle, keeping T69 event order', () => {
+    // T69 order: Agent / Permissions / Questions / Errors, then the Interface row.
+    expect(SOUND_EVENT_ROWS.map((entry) => entry.kind)).toEqual([
+      'agent',
+      'permissions',
+      'questions',
+      'errors',
+    ]);
+    expect(SOUND_INTERFACE_ROW).toMatchObject({
+      kind: 'interface',
+      key: 'soundInterface',
+      label: 'Interface',
+    });
     expect(soundEnabled(sounds, 'agent')).toBe(true);
     expect(soundEnabled(sounds, 'permissions')).toBe(true);
     expect(soundEnabled(sounds, 'questions')).toBe(true);
     expect(soundEnabled(sounds, 'errors')).toBe(false);
     expect(soundEnabled(sounds, 'interface')).toBe(false);
-    expect(soundEnabled({ ...sounds, soundErrors: true, soundInterface: true }, 'errors')).toBe(true);
-    expect(soundEnabled({ ...sounds, soundInterface: true }, 'interface')).toBe(true);
-    expect(soundEnabled({ ...sounds, soundQuestions: false }, 'questions')).toBe(false);
-    expect(SOUND_TOGGLES.find((entry) => entry.kind === 'questions')?.label).toBe('Questions');
-    expect(SOUND_TOGGLES.find((entry) => entry.kind === 'questions')?.key).toBe('soundQuestions');
+    const withSounds = {
+      ...sounds,
+      soundByEvent: { ...sounds.soundByEvent, errors: 'pack' },
+      soundInterface: true,
+    } as const;
+    expect(soundEnabled(withSounds, 'errors')).toBe(true);
+    expect(soundEnabled(withSounds, 'interface')).toBe(true);
+    // A pinned pack counts as enabled even though it is not the master pack.
+    expect(
+      soundEnabled(
+        { ...sounds, soundByEvent: { ...sounds.soundByEvent, questions: 'crisp' } },
+        'questions',
+      ),
+    ).toBe(true);
+    expect(
+      soundEnabled(
+        { ...sounds, soundByEvent: { ...sounds.soundByEvent, questions: 'none' } },
+        'questions',
+      ),
+    ).toBe(false);
+    expect(SOUND_EVENT_ROWS.find((entry) => entry.kind === 'questions')?.label).toBe('Questions');
+    expect(SOUND_EVENT_ROWS.find((entry) => entry.kind === 'questions')?.description).toBe(
+      'Chime when the agent asks a question.',
+    );
   });
 
   it('uses short, quiet synthesized tone sequences (no assets, no alarms)', () => {
@@ -232,33 +300,6 @@ describe('sound effects (T10)', () => {
 });
 
 describe('sound packs + volume (T40)', () => {
-  function recordingAudio() {
-    const frequencies: number[] = [];
-    const gainValues: number[] = [];
-    const connections: unknown[] = [];
-    const destination = { kind: 'destination' };
-    const context = {
-      currentTime: 2,
-      destination,
-      createOscillator: () => ({
-        type: 'sine',
-        frequency: { setValueAtTime: (value: number) => frequencies.push(value) },
-        connect: () => undefined,
-        start: () => undefined,
-        stop: () => undefined,
-      }),
-      createGain: () => ({
-        gain: {
-          setValueAtTime: (value: number) => gainValues.push(value),
-          exponentialRampToValueAtTime: (value: number) => gainValues.push(value),
-        },
-        connect: (target: unknown) => connections.push(target),
-      }),
-      close: () => Promise.resolve(),
-    } as unknown as AudioContext;
-    return { context, frequencies, gainValues, connections, destination };
-  }
-
   it('offers three named packs with distinct patterns per event kind', () => {
     expect(SOUND_PACKS.map((pack) => pack.id)).toEqual(['default', 'soft', 'crisp']);
     expect(DEFAULT_SOUND_PACK).toBe('default');
@@ -373,5 +414,217 @@ describe('sound packs + volume (T40)', () => {
 
     // Missing Web Audio still fails soft, as before.
     expect(playSoundForPreferences('agent', { soundPack: 'soft', soundVolume: 80 }, () => null)).toBe(false);
+  });
+});
+
+describe('per-event sound selection (T99)', () => {
+  const kinds = ['agent', 'permissions', 'questions', 'errors'] as const;
+  const packs = ['default', 'soft', 'crisp'] as const;
+  const choices = ['pack', 'default', 'soft', 'crisp', 'none'] as const;
+
+  function prefsFor(
+    kind: (typeof kinds)[number],
+    choice: SoundChoice,
+    master: SoundPackId,
+    overrides: Partial<SoundPreferenceInput> = {},
+  ): SoundPreferenceInput {
+    return {
+      soundPack: master,
+      soundVolume: 100,
+      soundByEvent: { ...DEFAULT_SOUND_CHOICES, [kind]: choice },
+      soundInterface: false,
+      ...overrides,
+    };
+  }
+
+  it('defaults every event to “Use sound pack”, exposes the five options and clamps invalid choices', () => {
+    expect(DEFAULT_SOUND_CHOICES).toEqual({
+      agent: 'pack',
+      permissions: 'pack',
+      questions: 'pack',
+      errors: 'pack',
+    });
+    expect(SOUND_CHOICE_IDS).toEqual(['pack', 'default', 'soft', 'crisp', 'none']);
+    expect(SOUND_CHOICE_OPTIONS.map((option) => option.id)).toEqual([
+      'pack',
+      'default',
+      'soft',
+      'crisp',
+      'none',
+    ]);
+    expect(normalizeSoundChoice('soft')).toBe('soft');
+    expect(normalizeSoundChoice('none')).toBe('none');
+    for (const invalid of ['loud', 'mute', '', null, undefined, 0, true, {}]) {
+      expect(normalizeSoundChoice(invalid)).toBe('pack');
+    }
+    // Missing / corrupt map entries clamp to 'pack' (the default).
+    expect(resolveSoundChoice({}, 'agent')).toBe('pack');
+    expect(resolveSoundChoice({ soundByEvent: { agent: 'bogus' as never } }, 'agent')).toBe('pack');
+    expect(resolveSoundChoice({ soundByEvent: null }, 'permissions')).toBe('pack');
+    // Interface stays a boolean toggle: on follows the master pack, off is silent.
+    expect(resolveSoundChoice({ soundInterface: false }, 'interface')).toBe('none');
+    expect(resolveSoundChoice({ soundInterface: true }, 'interface')).toBe('pack');
+    expect(resolveSoundPack({ soundPack: 'crisp', soundInterface: true }, 'interface')).toBe('crisp');
+    expect(resolveSoundPack({ soundPack: 'crisp', soundInterface: false }, 'interface')).toBeNull();
+  });
+
+  it('resolves every kind × choice × master pack to the right concrete pack and tones', () => {
+    for (const kind of kinds) {
+      for (const master of packs) {
+        for (const choice of choices) {
+          const prefs = prefsFor(kind, choice, master);
+          const expectedPack = choice === 'none' ? null : choice === 'pack' ? master : choice;
+          expect(resolveSoundChoice(prefs, kind)).toBe(choice);
+          expect(resolveSoundPack(prefs, kind)).toBe(expectedPack);
+          expect(soundEnabled(prefs, kind)).toBe(choice !== 'none');
+          const expectedTones = expectedPack === null ? [] : soundTones(kind, expectedPack);
+          expect(soundTonesFor(kind, choice, master)).toEqual(expectedTones);
+          // Every other event still follows its own (default 'pack') choice.
+          for (const other of kinds) {
+            if (other === kind) continue;
+            expect(resolveSoundPack(prefs, other)).toBe(master);
+          }
+        }
+      }
+    }
+    expect(soundTonesFor('agent', 'none', 'crisp')).toEqual([]);
+    expect(soundTonesFor('agent', 'pack', 'crisp').map((tone) => tone.frequency)).toEqual([
+      880, 1174.66,
+    ]);
+    expect(soundTonesFor('agent', 'soft', 'crisp').map((tone) => tone.frequency)).toEqual([
+      523.25, 659.25,
+    ]);
+    expect(soundTonesFor('errors', 'default', 'soft').map((tone) => tone.frequency)).toEqual([
+      300, 220,
+    ]);
+  });
+
+  it('plays the selected motif for the event regardless of the master pack, and None is silent', () => {
+    const prefs: SoundPreferenceInput = {
+      soundPack: 'crisp',
+      soundVolume: 80,
+      soundByEvent: { agent: 'soft', permissions: 'none', questions: 'pack', errors: 'default' },
+    };
+    const softAgent = recordingAudio();
+    expect(playSoundForPreferences('agent', prefs, () => softAgent.context)).toBe(true);
+    expect(softAgent.frequencies).toEqual([523.25, 659.25]);
+    expect(softAgent.gainValues[0]).toBeCloseTo(0.8, 6);
+
+    const mutedFactory = vi.fn(() => recordingAudio().context);
+    expect(playSoundForPreferences('permissions', prefs, mutedFactory)).toBe(false);
+    expect(mutedFactory).not.toHaveBeenCalled();
+
+    const packQuestion = recordingAudio();
+    expect(playSoundForPreferences('questions', prefs, () => packQuestion.context)).toBe(true);
+    expect(packQuestion.frequencies).toEqual(
+      soundTones('questions', 'crisp').map((tone) => tone.frequency),
+    );
+
+    const defaultErrors = recordingAudio();
+    expect(playSoundForPreferences('errors', prefs, () => defaultErrors.context)).toBe(true);
+    expect(defaultErrors.frequencies).toEqual([300, 220]);
+  });
+
+  it('honours volume 0 as a true mute for every choice, and playUiSound accepts an explicit choice', () => {
+    const factory = vi.fn(() => recordingAudio().context);
+    for (const kind of kinds) {
+      for (const choice of choices) {
+        expect(
+          playSoundForPreferences(
+            kind,
+            prefsFor(kind, choice, 'crisp', { soundVolume: 0 }),
+            factory,
+          ),
+        ).toBe(false);
+      }
+    }
+    expect(factory).not.toHaveBeenCalled();
+
+    const run = recordingAudio();
+    expect(
+      playUiSound('agent', () => run.context, { pack: 'crisp', volume: 100, choice: 'soft' }),
+    ).toBe(true);
+    expect(run.frequencies).toEqual([523.25, 659.25]);
+
+    const noneFactory = vi.fn(() => recordingAudio().context);
+    expect(
+      playUiSound('agent', noneFactory, { pack: 'crisp', volume: 100, choice: 'none' }),
+    ).toBe(false);
+    expect(noneFactory).not.toHaveBeenCalled();
+  });
+
+  it('keeps Interface on its toggle and the master pack', () => {
+    const on = recordingAudio();
+    expect(
+      playSoundForPreferences(
+        'interface',
+        {
+          soundPack: 'crisp',
+          soundVolume: 50,
+          soundByEvent: { ...DEFAULT_SOUND_CHOICES, agent: 'soft' },
+          soundInterface: true,
+        },
+        () => on.context,
+      ),
+    ).toBe(true);
+    expect(on.frequencies).toEqual(
+      soundTones('interface', 'crisp').map((tone) => tone.frequency),
+    );
+    expect(on.gainValues[0]).toBeCloseTo(0.5, 6);
+
+    const offFactory = vi.fn(() => recordingAudio().context);
+    expect(
+      playSoundForPreferences(
+        'interface',
+        { soundPack: 'crisp', soundVolume: 50, soundByEvent: DEFAULT_SOUND_CHOICES, soundInterface: false },
+        offFactory,
+      ),
+    ).toBe(false);
+    expect(offFactory).not.toHaveBeenCalled();
+  });
+
+  it('preview helper auditions the event’s selected motif and respects None / volume 0', () => {
+    const soft = recordingAudio();
+    const prefs: SoundPreferenceInput = {
+      soundPack: 'crisp',
+      soundVolume: 60,
+      soundByEvent: { ...DEFAULT_SOUND_CHOICES, agent: 'soft' },
+    };
+    expect(previewSoundForEvent('agent', prefs, () => soft.context)).toBe(true);
+    expect(soft.frequencies).toEqual([523.25, 659.25]);
+    expect(soft.gainValues[0]).toBeCloseTo(0.6, 6);
+
+    const masterPack = recordingAudio();
+    expect(
+      previewSoundForEvent(
+        'permissions',
+        { ...prefs, soundByEvent: { ...DEFAULT_SOUND_CHOICES, permissions: 'pack' } },
+        () => masterPack.context,
+      ),
+    ).toBe(true);
+    expect(masterPack.frequencies).toEqual(
+      soundTones('permissions', 'crisp').map((tone) => tone.frequency),
+    );
+
+    const factory = vi.fn(() => recordingAudio().context);
+    expect(
+      previewSoundForEvent(
+        'errors',
+        { ...prefs, soundByEvent: { ...DEFAULT_SOUND_CHOICES, errors: 'none' } },
+        factory,
+      ),
+    ).toBe(false);
+    expect(previewSoundForEvent('agent', { ...prefs, soundVolume: 0 }, factory)).toBe(false);
+    expect(factory).not.toHaveBeenCalled();
+  });
+
+  it('labels each option, naming the current master pack on “Use sound pack”', () => {
+    expect(soundChoiceLabel('pack', 'default')).toBe('Use sound pack — Default');
+    expect(soundChoiceLabel('pack', 'crisp')).toBe('Use sound pack — Crisp');
+    expect(soundChoiceLabel('default', 'crisp')).toBe('Default');
+    expect(soundChoiceLabel('soft', 'crisp')).toBe('Soft');
+    expect(soundChoiceLabel('crisp', 'default')).toBe('Crisp');
+    expect(soundChoiceLabel('none', 'soft')).toBe('None');
+    expect(soundChoiceLabel('bogus' as never, 'soft')).toBe('Use sound pack — Soft');
   });
 });
