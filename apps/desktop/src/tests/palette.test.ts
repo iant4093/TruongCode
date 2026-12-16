@@ -70,6 +70,7 @@ describe('paletteCommands', () => {
       'delete-session',
       'undo',
       'toggle-inspector',
+      'review',
       'toggle-terminal',
       'toggle-mode',
       'compact',
@@ -97,6 +98,9 @@ describe('paletteCommands', () => {
     expect(byId['rename-session']?.shortcut).toBe('⌃R');
     expect(byId['open-model']?.shortcut).toBe('⌘K');
     expect(byId['cycle-variant']?.shortcut).toBe('⇧⌘D');
+    expect(byId.review?.label).toBe('Review changes');
+    expect(byId.review?.shortcut).toBe('⌥⌘B');
+    expect(byId.review?.disabled).toBeFalsy();
     expect(byId['toggle-terminal']?.label).toBe('Toggle terminal');
     expect(byId['toggle-terminal']?.shortcut).toBe('⌘J');
     expect(byId['toggle-terminal']?.disabled).toBeFalsy();
@@ -117,6 +121,7 @@ describe('paletteCommands', () => {
     expect(win.find((c) => c.id === 'previous-session')?.shortcut).toBe('Alt+↑');
     expect(win.find((c) => c.id === 'rename-session')?.shortcut).toBe('Ctrl+R');
     expect(win.find((c) => c.id === 'toggle-terminal')?.shortcut).toBe('Ctrl+J');
+    expect(win.find((c) => c.id === 'review')?.shortcut).toBe('Ctrl+Shift+R');
     expect(win.find((c) => c.id === 'open-model')?.shortcut).toBe('Ctrl+K');
     expect(win.find((c) => c.id === 'cycle-variant')?.shortcut).toBe('Ctrl+Shift+D');
     expect(win.find((c) => c.id === 'find-in-session')?.shortcut).toBe('Ctrl+F');
@@ -135,6 +140,7 @@ describe('paletteCommands', () => {
       'delete-session',
       'undo',
       'toggle-inspector',
+      'review',
       'compact',
     ]) {
       expect(byId[id]?.disabled, id).toBe(true);
@@ -184,6 +190,7 @@ describe('paletteCommands', () => {
       'fork-session',
       'delete-session',
       'toggle-inspector',
+      'review',
       'open-model',
     ]) {
       expect(byId[id]?.disabled, id).toBeFalsy();

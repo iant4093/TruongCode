@@ -288,6 +288,54 @@ export interface UndoResult {
 }
 
 // ---------------------------------------------------------------------------
+// T30 — session-wide Review (`review_session`)
+// ---------------------------------------------------------------------------
+
+/** Change status of one reviewed file, relative to the earliest snapshot tree. */
+export type ReviewFileStatus = 'added' | 'modified' | 'deleted';
+
+/** Baseline metadata: the earliest snapshot row of the reviewed session. */
+export interface ReviewBaseline {
+  snapshot_id: string;
+  /** Unix epoch milliseconds of the baseline snapshot. */
+  created_at: number;
+  /** Total snapshot rows the session has. */
+  snapshots: number;
+}
+
+/** One changed file plus its bounded unified diff (read-only). */
+export interface ReviewFile {
+  /** Workspace-relative path with `/` separators. */
+  path: string;
+  status: ReviewFileStatus;
+  additions: number;
+  deletions: number;
+  /** Unified patch; empty for binary files or when omitted by a bound. */
+  diff: string;
+  /** True for Git-detected binary files (no diff text is sent). */
+  binary: boolean;
+  /** True when this file's patch hit a size, line or total bound. */
+  truncated: boolean;
+}
+
+/** Aggregate counts across the returned files. */
+export interface ReviewTotals {
+  files: number;
+  additions: number;
+  deletions: number;
+  /** True when any file, line, count or total bound was hit. */
+  truncated: boolean;
+}
+
+/** Returned by `review_session`: baseline + changed files + totals. */
+export interface SessionReview {
+  session_id: string;
+  baseline: ReviewBaseline | null;
+  files: ReviewFile[];
+  totals: ReviewTotals;
+}
+
+// ---------------------------------------------------------------------------
 // Desktop composer menu + `/compact` (T3.7) — `get_composer_menu` / `compact_now`
 // ---------------------------------------------------------------------------
 
@@ -1078,6 +1126,15 @@ export function compactNow(): Promise<boolean> {
 /** Restore the latest snapshot of the active (or given) session. Pass `null` for the active session. */
 export function undoSnapshot(sessionId: string | null = null): Promise<UndoResult> {
   return invoke<UndoResult>('undo_snapshot', { sessionId });
+}
+
+/**
+ * T30: bounded, read-only review of the active (or given) session's changes —
+ * earliest snapshot tree (baseline) → current workspace, scoped to the union of
+ * paths the session's snapshots recorded. Pass `null` for the active session.
+ */
+export function reviewSession(sessionId: string | null = null): Promise<SessionReview> {
+  return invoke<SessionReview>('review_session', { sessionId });
 }
 
 /** Subscribe to every runtime `AgentEvent`; resolves to an unlisten function. */

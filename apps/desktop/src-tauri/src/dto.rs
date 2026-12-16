@@ -503,6 +503,16 @@ pub struct ComposerMenu {
     pub files: Vec<String>,
 }
 
+// ---------------------------------------------------------------------------
+// T30 — session-wide Review (types live in `opencode-storage::review` so the
+// snapshot manager can build them under its own lock; re-exported here as the
+// desktop wire DTO).
+// ---------------------------------------------------------------------------
+
+pub use opencode_storage::review::{
+    ReviewBaseline, ReviewFile, ReviewFileStatus, ReviewTotals, SessionReview,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

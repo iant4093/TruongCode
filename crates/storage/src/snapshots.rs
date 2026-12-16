@@ -178,6 +178,22 @@ impl GitSnapshotManager {
     pub fn db_path(&self) -> &Path {
         &self.inner.db_path
     }
+
+    /// T30: bounded, read-only session review.
+    ///
+    /// Compares the session's earliest snapshot tree (its pre-first-edit
+    /// baseline) with the current workspace for the union of every path the
+    /// session's snapshots recorded. Runs on a blocking worker and serializes
+    /// on the same lock as snapshots/restores so a review never races a
+    /// snapshot write; it never writes the workspace, the hidden index or the
+    /// user's `.git` (only a temporary index file is created and removed).
+    pub async fn review_session(
+        &self,
+        session_id: Uuid,
+    ) -> Result<crate::review::SessionReview, SnapshotError> {
+        let manager = self.clone();
+        run_blocking(move || manager.inner.review_blocking(session_id)).await
+    }
 }
 
 /// `${XDG_STATE_HOME:-$HOME/.local/state}` for the current process.
@@ -436,6 +452,24 @@ impl Inner {
         Ok(())
     }
 
+    /// T30: build a bounded session review (earliest tree → worktree) under the
+    /// snapshot lock. Read-only: only a temporary index file in the OS temp
+    /// directory is created and removed before returning.
+    fn review_blocking(
+        &self,
+        session_id: Uuid,
+    ) -> Result<crate::review::SessionReview, SnapshotError> {
+        let _guard = self.acquire_lock()?;
+        let connection = self.open_database()?;
+        crate::review::review_session(
+            &self.git_dir,
+            &self.git_work_tree,
+            &self.canonical_workspace_root,
+            &connection,
+            session_id,
+        )
+    }
+
     fn latest_blocking(&self, session_id: Uuid) -> Result<Option<SnapshotRecord>, SnapshotError> {
         let _guard = self.acquire_lock()?;
         let connection = self.open_database()?;
@@ -688,7 +722,7 @@ impl Inner {
 /// With `work_tree` set, the command is pointed at the hidden repository and
 /// that workspace work tree; without it, `git init` operates purely on its
 /// path argument.
-fn git_command(git_dir: &Path, work_tree: Option<&Path>) -> Command {
+pub(crate) fn git_command(git_dir: &Path, work_tree: Option<&Path>) -> Command {
     let mut command = Command::new("git");
     command.env("GIT_CONFIG_NOSYSTEM", "1");
     command.env("GIT_CONFIG_GLOBAL", null_device());
@@ -893,7 +927,7 @@ fn write_restored_file(
 
 /// Validate a stored normalized workspace-relative path before joining it to
 /// the workspace root.
-fn validate_relative_path(relative: &str) -> Result<PathBuf, SnapshotError> {
+pub(crate) fn validate_relative_path(relative: &str) -> Result<PathBuf, SnapshotError> {
     if relative.is_empty() || relative.contains('\\') {
         return Err(SnapshotError::Other(format!(
             "invalid snapshot path `{relative}`"

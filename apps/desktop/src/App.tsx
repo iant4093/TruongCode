@@ -18,6 +18,7 @@ import {
   ChevronsUpDown,
   CircleAlert,
   Copy,
+  FileDiff,
   Folder,
   FolderOpen,
   FolderTree,
@@ -127,6 +128,7 @@ import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
 import { QuickOpen } from './components/QuickOpen';
 import { QueuedFollowUps } from './components/QueuedFollowUps';
 import { RenameSessionModal } from './components/RenameSessionModal';
+import { ReviewPanel } from './components/ReviewPanel';
 import { SearchView } from './components/SearchView';
 import { SESSION_MENU_ID, SessionMenu } from './components/SessionMenu';
 import { SettingsView } from './components/SettingsView';
@@ -269,6 +271,7 @@ import {
   revealLabel,
 } from './lib/openIn';
 import { providerLabel, shortcutHints, workspaceBasename, type AppView } from './lib/view';
+import { isReviewShortcut } from './lib/review';
 import {
   canCheckForUpdates,
   canInstallUpdate,
@@ -385,6 +388,9 @@ interface AppState {
   /** True while `compact_now` is summarizing the active session. */
   compacting: boolean;
   inspectorOpen: boolean;
+  /** T30: read-only session-wide Review drawer + its refresh trigger. */
+  reviewOpen: boolean;
+  reviewRefreshKey: number;
   narrow: boolean;
   workspaceOpen: boolean;
   workspaceBusy: boolean;
@@ -484,10 +490,11 @@ const SUSPENDED_TERMINAL_KEYS = new Set([
   '1', '2', '3', '4', '5', '6', '7', '8', '9',
 ]);
 
+/** macOS detection used for platform-aware shortcut labels and chords. */
+const IS_MAC_PLATFORM = typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent);
+
 /** Platform-aware shortcut labels (⌘ on macOS, Ctrl+… elsewhere). */
-const SHORTCUTS = shortcutHints(
-  typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent),
-);
+const SHORTCUTS = shortcutHints(IS_MAC_PLATFORM);
 
 /** T32: platform wording for reveal/open-in actions (Reveal in Finder, …). */
 const PLATFORM = platformKind();
@@ -552,6 +559,8 @@ function initialAppState(): AppState {
     settingsTab: 'preferences',
     compacting: false,
     inspectorOpen: false,
+    reviewOpen: false,
+    reviewRefreshKey: 0,
     narrow,
     workspaceOpen: false,
     workspaceBusy: false,
@@ -705,6 +714,9 @@ export function App() {
   const findReturnFocusRef = useRef<HTMLElement | null>(null);
   const quickOpenReturnFocusRef = useRef<HTMLElement | null>(null);
   const fileViewerReturnFocusRef = useRef<HTMLElement | null>(null);
+  const reviewReturnFocusRef = useRef<HTMLElement | null>(null);
+  const reviewTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const reviewWasBusyRef = useRef(false);
   const fileViewerRequestRef = useRef(0);
   const filesButtonRef = useRef<HTMLButtonElement | null>(null);
   const reducedMotionRef = useRef(false);
@@ -3947,11 +3959,21 @@ export function App() {
         void handleUndo();
         return;
       case 'toggle-inspector':
-        update((s) => ({ ...s, view: 'workbench', inspectorOpen: !s.inspectorOpen }));
+        update((s) => ({
+          ...s,
+          view: 'workbench',
+          inspectorOpen: !s.inspectorOpen,
+          reviewOpen: false,
+        }));
         return;
+AD
       case 'toggle-files':
         update((s) => ({ ...s, view: 'workbench', filesOpen: !s.filesOpen }));
         return;
+      case 'review': {
+        openReview(paletteAnchor);
+        return;
+      }
       case 'toggle-terminal':
         toggleTerminalPanel();
         return;
@@ -4261,7 +4283,11 @@ export function App() {
         board: commandFailed(s.board, `Could not undo: ${describeError(reason)}`),
       }));
     } finally {
-      update((s) => ({ ...s, undoing: false }));
+      update((s) => ({
+        ...s,
+        undoing: false,
+        reviewRefreshKey: s.reviewOpen ? s.reviewRefreshKey + 1 : s.reviewRefreshKey,
+      }));
     }
   }
 
@@ -4328,6 +4354,7 @@ export function App() {
       ...s,
       board: selectTool(s.board, callId),
       inspectorOpen: true,
+      reviewOpen: false,
     }));
   }, [update]);
 
@@ -4336,8 +4363,55 @@ export function App() {
   }, [update]);
 
   const toggleInspector = useCallback(() => {
-    update((s) => ({ ...s, inspectorOpen: !s.inspectorOpen }));
+    update((s) => ({ ...s, inspectorOpen: !s.inspectorOpen, reviewOpen: false }));
   }, [update]);
+
+  // --- T30 Review pane ------------------------------------------------------
+  // A focused, read-only drawer. Opening it closes the Inspector; the return
+  // focus is remembered so Esc/X close restores the trigger/composer/palette
+  // anchor. `openReview` accepts an explicit anchor (palette command) because
+  // the palette input unmounts before focus can be read back.
+  function openReview(returnFocus?: HTMLElement | null) {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    if (cur.reviewOpen) return;
+    const active = document.activeElement;
+    reviewReturnFocusRef.current =
+      returnFocus ??
+      (active instanceof HTMLElement && active !== document.body
+        ? active
+        : reviewTriggerRef.current);
+    update((s) => ({
+      ...s,
+      // The palette command and ⌥⌘B work from Home / Search / Settings: bring
+      // the workbench forward with the focused drawer.
+      view: 'workbench',
+      reviewOpen: true,
+      inspectorOpen: false,
+      sessionMenu: null,
+      projectMenuAnchor: null,
+    }));
+  }
+
+  function closeReview(restoreFocus = true) {
+    if (!ref.current.reviewOpen) return;
+    const remembered = reviewReturnFocusRef.current;
+    const anchor =
+      remembered !== null && remembered.isConnected ? remembered : reviewTriggerRef.current;
+    reviewReturnFocusRef.current = null;
+    update((s) => (s.reviewOpen ? { ...s, reviewOpen: false } : s));
+    if (restoreFocus && anchor) {
+      // One tick so the frame's `inert` attribute is removed before focusing.
+      window.setTimeout(() => {
+        if (anchor.isConnected) anchor.focus({ preventScroll: true });
+      }, 0);
+    }
+  }
+
+  function toggleReview() {
+    if (ref.current.reviewOpen) closeReview();
+    else openReview();
+  }
 
   // Drafts (T18): every edit persists under the active session's key (or the
   // new-thread bucket) and leaves history-browsing mode. History recall itself
@@ -4848,6 +4922,25 @@ export function App() {
       return;
     }
 
+    // T30: while the Review drawer is open it owns the keyboard. Esc closes it
+    // (and restores the previous focus), its own shortcut toggles it, and every
+    // other shell shortcut is suspended so keys never act on the workbench
+    // behind the panel. The drawer's own handler owns arrows/Home/End/Enter.
+    if (cur.reviewOpen) {
+      if (isReviewShortcut(event, IS_MAC_PLATFORM)) {
+        event.preventDefault();
+        closeReview();
+        return;
+      }
+      if (event.key === 'Escape' && !mod && !event.altKey && !event.shiftKey) {
+        if (currentPermission(cur.board.permissions) !== null || cur.workspaceOpen) return;
+        event.preventDefault();
+        closeReview();
+        return;
+      }
+      return;
+    }
+
     // T22 Ctrl+Tab / Ctrl+Shift+Tab cycle open tabs (macOS Control, Linux/
     // Windows Ctrl). ⌘Tab is left to the OS; plain Tab is untouched.
     if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === 'Tab') {
@@ -4944,6 +5037,16 @@ export function App() {
       if (nextId === null) return;
       event.preventDefault();
       void handleSelectSession(nextId, { focusComposer: false });
+      return;
+    }
+
+    // T30: ⌥⌘B (and ⇧⌘R on macOS) / Ctrl+Shift+R toggles the session Review
+    // pane. Checked before the generic alt/mod guards so the ⌥⌘B chord is not
+    // dropped; read-only, so it stays available while a turn is running.
+    if (isReviewShortcut(event, IS_MAC_PLATFORM)) {
+      if (busyGuard) return;
+      event.preventDefault();
+      toggleReview();
       return;
     }
 
@@ -5225,6 +5328,25 @@ export function App() {
   const onComposerCommandStable = useCallback((command: ComposerCommand) => {
     handleComposerCommand(command);
   }, []);
+
+  // T30: leaving the workbench (Home / Search / Settings) closes the Review
+  // drawer so returning to a session never resurrects a stale panel.
+  useEffect(() => {
+    if (state.reviewOpen && state.view !== 'workbench') {
+      reviewReturnFocusRef.current = null;
+      update((s) => (s.reviewOpen ? { ...s, reviewOpen: false } : s));
+    }
+  }, [state.reviewOpen, state.view, update]);
+
+  // T30: an open Review refreshes when a running turn finishes (the worktree
+  // changed while the drawer was open). Undo bumps the same key in handleUndo.
+  useEffect(() => {
+    const wasBusy = reviewWasBusyRef.current;
+    reviewWasBusyRef.current = state.board.busy;
+    if (wasBusy && !state.board.busy) {
+      update((s) => (s.reviewOpen ? { ...s, reviewRefreshKey: s.reviewRefreshKey + 1 } : s));
+    }
+  }, [state.board.busy, update]);
 
   // T22: keep persisted tabs/active tab in step with the live backend session.
   // Explicit tab actions set activeTabId first; this effect adds/reuses tabs
@@ -5816,6 +5938,7 @@ export function App() {
         {workbenchActionsVisible && (
           <div className="session-header-actions-group" role="group" aria-label="Session actions">
             <button
+AD
               ref={filesButtonRef}
               type="button"
               className={`icon-button topbar-action${state.filesOpen ? ' is-active' : ''}`}
@@ -5830,6 +5953,22 @@ export function App() {
               data-files-toggle
             >
               <FolderTree size={15} aria-hidden="true" />
+            </button>
+            <button
+              ref={reviewTriggerRef}
+              type="button"
+              className={`icon-button topbar-action review-trigger${state.reviewOpen ? ' is-active' : ''}`}
+              aria-label="Review changes"
+              aria-pressed={state.reviewOpen}
+              title={
+                state.reviewOpen
+                  ? `Close review (${SHORTCUTS.review})`
+                  : `Review changes (${SHORTCUTS.review})`
+              }
+              onClick={toggleReview}
+            >
+              <FileDiff size={15} aria-hidden="true" />
+              <span className="topbar-action-label">Review</span>
             </button>
             <button
               type="button"
@@ -6066,6 +6205,7 @@ export function App() {
     <div
       className={`workspace-body${state.inspectorOpen ? ' with-inspector' : ''}${
         state.filesOpen ? ' with-files' : ''
+        state.reviewOpen ? ' with-review' : ''
       }`}
     >
       <div className="content-viewport workbench-viewport">
@@ -6214,6 +6354,14 @@ export function App() {
         warnings={board.warnings}
         diagnostics={board.diagnostics}
         onClose={closeInspector}
+      />
+
+      <ReviewPanel
+        open={state.reviewOpen}
+        sessionId={board.activeSessionId}
+        refreshKey={state.reviewRefreshKey}
+        shortcut={SHORTCUTS.review}
+        onClose={() => closeReview()}
       />
     </div>
   );

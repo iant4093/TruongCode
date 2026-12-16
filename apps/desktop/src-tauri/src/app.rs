@@ -57,6 +57,7 @@ use opencode_integrations::config::{
 };
 use opencode_integrations::mcp::McpServerOutcome;
 use opencode_storage::repository::{NewSession, SessionRecord};
+use opencode_storage::review::SessionReview;
 use opencode_tui::runtime::{
     canonicalize_workspace, config_paths, Runtime, RuntimeError, RuntimeOptions,
 };
@@ -2270,6 +2271,55 @@ impl AppRuntime {
         .await;
         self.inner.lock().await.transitioning = false;
         result
+    }
+
+    /// T30: bounded, read-only session review.
+    ///
+    /// Compares the earliest snapshot tree of the active (or given) session —
+    /// its pre-first-edit baseline — with the current workspace, scoped to the
+    /// union of paths that session's snapshots recorded. Never writes the
+    /// workspace, the hidden index or the user's `.git`; never accepts
+    /// arbitrary paths from the caller. Malformed, unknown and cross-workspace
+    /// ids are clean errors; a valid session without snapshots resolves to an
+    /// empty review (`files: []`). Refused only when the runtime is gone.
+    pub async fn review_session(&self, session_id: Option<&str>) -> Result<SessionReview, String> {
+        let requested = match session_id {
+            Some(raw) => Some(
+                Uuid::parse_str(raw.trim())
+                    .map_err(|error| format!("invalid session id `{raw}`: {error}"))?,
+            ),
+            None => None,
+        };
+        let (runtime, target) = {
+            let state = self.inner.lock().await;
+            if state.retired {
+                return Err("the TruongCode runtime has been shut down".to_owned());
+            }
+            let runtime = match &state.runtime {
+                Some(runtime) => Arc::clone(runtime),
+                None => return Err(state.unavailable_error()),
+            };
+            let target = requested
+                .or_else(|| state.session.as_ref().map(|session| session.id))
+                .ok_or_else(|| "no active session to review".to_owned())?;
+            (runtime, target)
+        };
+        let session = runtime
+            .repository
+            .get_session(target)
+            .map_err(|error| format!("failed to load session `{target}`: {error}"))?
+            .ok_or_else(|| format!("session `{target}` was not found"))?;
+        if session.workspace_path != runtime.workspace_key {
+            return Err(format!(
+                "session `{target}` belongs to a different workspace (`{}`)",
+                session.workspace_path
+            ));
+        }
+        runtime
+            .snapshot_manager
+            .review_session(target)
+            .await
+            .map_err(|error| format!("failed to review session changes: {error}"))
     }
 
     /// Best-effort cancellation and cleanup for app shutdown.

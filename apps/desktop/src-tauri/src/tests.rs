@@ -5113,6 +5113,251 @@ async fn undo_snapshot_restores_the_workspace_and_reports_restored_files() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_session_reports_changes_against_the_earliest_snapshot_and_is_guarded() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("note.txt", "after\n")),
+        ScriptedTurn::new(text_turn("Done editing.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    fixture.write_workspace_file("note.txt", "before\n");
+    fixture.write_workspace_file("untouched.txt", "untouched\n");
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let accepted = runtime
+        .send_prompt("update note.txt")
+        .await
+        .expect("prompt accepted");
+    let requested = wait_for_event(
+        &sink,
+        |event| matches!(event, AgentEvent::PermissionRequested { .. }),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("permission requested");
+    let request_id = match requested {
+        AgentEvent::PermissionRequested { request } => request.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    assert!(runtime
+        .reply_permission(&request_id.to_string(), PermissionDecision::Allow)
+        .await
+        .expect("reply accepted"));
+    wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(fixture.read_workspace_file("note.txt"), "after\n");
+
+    // Omitted id reviews the active session: the write tool's pre-edit snapshot
+    // is the baseline, the worktree holds the post-edit bytes, and only the
+    // session's recorded path appears.
+    let review = runtime
+        .review_session(None)
+        .await
+        .expect("review the active session");
+    assert_eq!(review.session_id, accepted.session_id);
+    let baseline = review.baseline.as_ref().expect("baseline metadata");
+    assert!(
+        baseline.snapshots >= 1,
+        "expected at least one snapshot row"
+    );
+    assert_eq!(review.files.len(), 1, "files: {:?}", review.files);
+    let file = &review.files[0];
+    assert_eq!(file.path, "note.txt");
+    assert_eq!(
+        file.status,
+        opencode_storage::review::ReviewFileStatus::Modified
+    );
+    assert_eq!((file.additions, file.deletions), (1, 1));
+    assert!(file.diff.contains("-before"), "diff: {}", file.diff);
+    assert!(file.diff.contains("+after"), "diff: {}", file.diff);
+    assert!(!file.binary && !file.truncated);
+    assert_eq!(
+        (
+            review.totals.files,
+            review.totals.additions,
+            review.totals.deletions,
+            review.totals.truncated,
+        ),
+        (1, 1, 1, false)
+    );
+    // Review is read-only: the workspace file, untouched neighbour and absence
+    // of a user `.git` are unchanged.
+    assert_eq!(fixture.read_workspace_file("note.txt"), "after\n");
+    assert_eq!(fixture.read_workspace_file("untouched.txt"), "untouched\n");
+    assert!(!fixture.workspace.join(".git").exists());
+
+    // Explicit session ids work while another session is active.
+    let explicit = runtime
+        .review_session(Some(&accepted.session_id.to_string()))
+        .await
+        .expect("explicit review still works");
+    assert_eq!(explicit.files.len(), 1);
+
+    // A fresh session with no snapshots resolves to an empty, clean review.
+    runtime.new_session().await.expect("fresh session");
+    let fresh = runtime
+        .review_session(None)
+        .await
+        .expect("fresh session review");
+    assert!(fresh.files.is_empty());
+    assert!(fresh.baseline.is_none());
+    assert_eq!(fresh.totals.files, 0);
+    assert!(!fresh.totals.truncated);
+
+    // Malformed, unknown and cross-workspace ids are clean errors.
+    let malformed = runtime
+        .review_session(Some("not-a-uuid"))
+        .await
+        .expect_err("malformed session id");
+    assert!(malformed.contains("invalid session id"), "{malformed}");
+    let unknown = runtime
+        .review_session(Some(&Uuid::new_v4().to_string()))
+        .await
+        .expect_err("unknown session id");
+    assert!(unknown.contains("was not found"), "{unknown}");
+    let db_path = fixture
+        .paths
+        .data_dir
+        .join(opencode_tui::runtime::DB_FILENAME);
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("open repo");
+    let foreign = repository
+        .create_session(
+            &opencode_storage::repository::NewSession::new("/somewhere/else", TEST_MODEL)
+                .with_title("Foreign review"),
+        )
+        .expect("foreign session");
+    drop(repository);
+    let rejected = runtime
+        .review_session(Some(&foreign.id.to_string()))
+        .await
+        .expect_err("cross-workspace review");
+    assert!(
+        rejected.contains("belongs to a different workspace"),
+        "{rejected}"
+    );
+
+    runtime.shutdown().await;
+    let gone = runtime
+        .review_session(None)
+        .await
+        .expect_err("runtime is gone");
+    assert!(gone.contains("shut down"), "{gone}");
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_session_ipc_command_is_registered_with_the_documented_wire_shape() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("ipc-review.txt", "after\n")),
+        ScriptedTurn::new(text_turn("Done editing.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    fixture.write_workspace_file("ipc-review.txt", "before\n");
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink = Arc::new(RecordingSink::new());
+    let event_sink: Arc<dyn EventSink> = sink.clone();
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), event_sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // Produce a real snapshot + worktree edit through a write-tool turn.
+    let accepted = runtime
+        .send_prompt("update ipc-review.txt")
+        .await
+        .expect("prompt accepted");
+    let requested = wait_for_event(
+        &sink,
+        |event| matches!(event, AgentEvent::PermissionRequested { .. }),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("permission requested");
+    let request_id = match requested {
+        AgentEvent::PermissionRequested { request } => request.id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    assert!(runtime
+        .reply_permission(&request_id.to_string(), PermissionDecision::Allow)
+        .await
+        .expect("reply accepted"));
+    wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    // `review_session` takes `{ sessionId }`, returns snake_case DTO fields and
+    // is registered in the invoke handler.
+    let wire = invoke_ipc(&webview, "review_session", json!({"sessionId": null}))
+        .expect("review_session IPC ok");
+    assert_eq!(wire["session_id"], accepted.session_id.to_string());
+    let baseline = wire["baseline"].as_object().expect("baseline object");
+    assert!(baseline["snapshot_id"].is_string());
+    assert!(baseline["created_at"].is_i64());
+    assert!(baseline["snapshots"].as_u64().expect("snapshots") >= 1);
+    let files = wire["files"].as_array().expect("files array");
+    assert_eq!(files.len(), 1);
+    let file = &files[0];
+    assert_eq!(file["path"], "ipc-review.txt");
+    assert_eq!(file["status"], "modified");
+    assert_eq!(file["additions"], 1);
+    assert_eq!(file["deletions"], 1);
+    assert!(file["diff"].as_str().expect("diff text").contains("+after"));
+    assert_eq!(file["binary"], false);
+    assert_eq!(file["truncated"], false);
+    assert_eq!(
+        wire["totals"],
+        json!({"files": 1, "additions": 1, "deletions": 1, "truncated": false})
+    );
+
+    // Explicit id form.
+    let explicit = invoke_ipc(
+        &webview,
+        "review_session",
+        json!({"sessionId": accepted.session_id.to_string()}),
+    )
+    .expect("explicit review_session IPC ok");
+    assert_eq!(
+        explicit["files"].as_array().map(|files| files.len()),
+        Some(1)
+    );
+
+    // An empty active session returns `files: []` and no baseline.
+    runtime.new_session().await.expect("fresh session");
+    let empty = invoke_ipc(&webview, "review_session", json!({"sessionId": null}))
+        .expect("empty review_session IPC ok");
+    assert_eq!(empty["files"], json!([]));
+    assert_eq!(empty["baseline"], serde_json::Value::Null);
+    assert_eq!(
+        empty["totals"],
+        json!({"files": 0, "additions": 0, "deletions": 0, "truncated": false})
+    );
+
+    // Malformed ids reject cleanly over IPC too.
+    let error = invoke_ipc(
+        &webview,
+        "review_session",
+        json!({"sessionId": "not-a-uuid"}),
+    )
+    .expect_err("malformed session id rejected over IPC");
+    assert!(
+        error.to_string().contains("invalid session id"),
+        "unexpected IPC error: {error}"
+    );
+
+    // The IPC review stayed read-only: edits intact, no user `.git`.
+    assert_eq!(fixture.read_workspace_file("ipc-review.txt"), "after\n");
+    assert!(!fixture.workspace.join(".git").exists());
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_cancels_the_active_turn_and_makes_the_runtime_unavailable() {
     let provider = MockProvider::start(vec![ScriptedTurn::delayed(
         text_turn("late reply"),

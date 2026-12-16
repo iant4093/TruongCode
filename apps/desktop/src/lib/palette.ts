@@ -30,6 +30,7 @@ export type PaletteCommandId =
   | 'delete-session'
   | 'undo'
   | 'toggle-inspector'
+  | 'review'
   | 'toggle-terminal'
   | 'toggle-mode'
   | 'compact'
@@ -111,7 +112,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       id: 'open-file',
       label: 'Open file…',
       description: 'Quick open a file',
-      keywords: ['quick', 'open', 'file', 'workspace', 'view', 'preview', 'browse'],
+      keywords: ['quick', 'open', 'file', 'workspace', 'view', 'browse'],
       shortcut: hints.quickOpen,
     },
     {
@@ -207,6 +208,15 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       label: inspectorOpen ? 'Hide inspector' : 'Show inspector',
       description: 'Toggle inspector',
       keywords: ['diff', 'tools', 'panel', 'drawer'],
+      disabled: !hasSession,
+      disabledReason: noSession,
+    },
+    {
+      id: 'review',
+      label: 'Review changes',
+      description: 'Changed files and diffs',
+      keywords: ['review', 'changes', 'changed', 'diff', 'files', 'snapshot', 'patch'],
+      shortcut: hints.review,
       disabled: !hasSession,
       disabledReason: noSession,
     },
