@@ -27,6 +27,16 @@
 // are optional (uncontrolled fallback) so the component remains testable in
 // isolation. The dock is the only close affordance; `onClose` is still called
 // by Escape and by the dock's close button through App.
+//
+// T77: inline review line comments. Every diff line gets a quiet comment
+// button in the gutter; comments render as a chronological thread under the
+// line (multiple per line allowed), with an inline composer for add/edit, an
+// inline delete confirmation, and `Send to chat` reusing the T46/T49 quote
+// pipeline (`Review comment · path:line`). Comments are local-only per
+// workspace (validated/bounded localStorage), survive reload/reopen/session and
+// source switches, and are flagged `changed` / `moved` / detached when the
+// diff no longer matches the anchored line text. The pure model lives in
+// `lib/reviewComments.ts`; the diff renderer is `ReviewDiff.tsx`.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -36,6 +46,7 @@ import {
   FilePlus,
   GitBranch,
   Maximize2,
+  MessageSquare,
   Minimize2,
   Quote as QuoteIcon,
   RefreshCw,
@@ -67,7 +78,33 @@ import {
   resolveReviewQuoteSelection,
   type ReviewSelectionQuote,
 } from '../lib/messageQuotesDom';
-import { DiffView } from './DiffView';
+import {
+  addReviewComment,
+  buildReviewAnchors,
+  commentsForWorkspace,
+  countCommentsForPath,
+  detachedReviewComments,
+  editReviewComment,
+  formatReviewCommentTime,
+  formatReviewCommentTimestamp,
+  loadReviewComments,
+  MAX_REVIEW_COMMENT_BODY,
+  nextReviewCommentId,
+  normalizeCommentPath,
+  removeReviewComment,
+  resolveReviewComments,
+  REVIEW_COMMENT_ERRORS,
+  reviewCommentBodyLength,
+  reviewCommentCountLabel,
+  reviewCommentLineLabel,
+  reviewCommentQuoteDraft,
+  reviewCommentStatusLabel,
+  saveReviewComments,
+  type ResolvedReviewComment,
+  type ReviewAnchorLine,
+  type ReviewComment,
+} from '../lib/reviewComments';
+import { ReviewDiff } from './ReviewDiff';
 import { NoticeBanner } from './Notice';
 import { Spinner } from './ui';
 
@@ -76,6 +113,11 @@ export interface ReviewPanelProps {
   open: boolean;
   /** Active workspace session; `null` on a fresh draft thread. */
   sessionId: string | null;
+  /**
+   * T77: workspace whose comments are shown. Comments are local-only and
+   * scoped per workspace path; switching workspaces filters the store.
+   */
+  workspacePath?: string;
   /** Bumped by the shell after undo / a finished turn so an open review refreshes. */
   refreshKey: number;
   onClose: () => void;
@@ -89,6 +131,21 @@ export interface ReviewPanelProps {
 }
 
 type ReviewPhase = 'idle' | 'loading' | 'ready' | 'error';
+
+/** Inline comment composer state (new comment or edit of an existing one). */
+interface ReviewComposerState {
+  mode: 'new' | 'edit';
+  /** Row anchor for new comments and anchored edits; `null` for detached edits. */
+  anchor: ReviewAnchorLine | null;
+  /** Where the composer renders: the anchor key or `detached:<commentId>`. */
+  targetKey: string;
+  commentId: string | null;
+  /** Human `path:line` (original anchor for edits) shown in the composer head. */
+  detailLabel: string;
+  body: string;
+  /** Validation error from the last save attempt (cleared on edit). */
+  error: string;
+}
 
 const STATUS_MARK: Record<ReviewFileStatus, string> = {
   modified: 'M',
@@ -107,6 +164,7 @@ const GROUP_ICONS: Record<ReviewFileStatus, typeof FilePen> = {
 export function ReviewPanel({
   open,
   sessionId,
+  workspacePath,
   refreshKey,
   onClose,
   onQuote,
@@ -122,6 +180,28 @@ export function ReviewPanel({
   // reopen and session change (default: Session / automatic base).
   const [source, setSource] = useState<ReviewSource>('session');
   const [base, setBase] = useState<string | null>(null);
+  // T77: all local review comments (every workspace) + per-workspace view.
+  const workspace = workspacePath ?? '';
+  const [allComments, setAllComments] = useState<ReviewComment[]>(() =>
+    loadReviewComments(),
+  );
+  const allCommentsRef = useRef<ReviewComment[]>(allComments);
+  const workspaceComments = useMemo(
+    () => commentsForWorkspace(allComments, workspace),
+    [allComments, workspace],
+  );
+  const [storageWarning, setStorageWarning] = useState(false);
+  const [showComments, setShowComments] = useState(true);
+  const [composer, setComposer] = useState<ReviewComposerState | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [focusRequest, setFocusRequest] = useState<
+    | { kind: 'line'; key: string }
+    | { kind: 'comment'; commentId: string; action: string }
+    | null
+  >(null);
+  const panelRef = useRef<HTMLElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const cancelDeleteRef = useRef<HTMLButtonElement | null>(null);
   // T61: Review can temporarily take the full workbench width so long paths and
   // wide diffs are readable. T72 controls this from App (the dock itself gets
   // the `is-expanded` width); the local state keeps standalone renders working.
@@ -148,7 +228,12 @@ export function ReviewPanel({
     changeExpanded(false);
     setSource('session');
     setBase(null);
-  }, [sessionId, changeExpanded]);
+    // T77: unsaved composer / pending delete belong to the old scope; comments
+    // themselves are workspace-scoped and filtered (never cleared) on switch.
+    setComposer(null);
+    setConfirmDeleteId(null);
+    setShowComments(true);
+  }, [sessionId, workspace, changeExpanded]);
 
   // Reopening the tab starts fresh; closing (dock closed, tab switched or
   // session changed) drops the old selection, source, base and expansion.
@@ -158,13 +243,24 @@ export function ReviewPanel({
       changeExpanded(false);
       setSource('session');
       setBase(null);
+      setComposer(null);
+      setConfirmDeleteId(null);
     }
   }, [open, changeExpanded]);
 
   // Switching source or base starts at the new source's first file.
   useEffect(() => {
     setSelectedPath(null);
+    setComposer(null);
+    setConfirmDeleteId(null);
   }, [source, base]);
+
+  // Switching files drops any half-written composer / delete confirmation so a
+  // draft can never be saved against the wrong file.
+  useEffect(() => {
+    setComposer(null);
+    setConfirmDeleteId(null);
+  }, [selectedPath]);
 
   // Fetch whenever the drawer opens, the session changes, the source/base
   // changes, or the shell asks for a refresh. Stale responses (quick session
@@ -204,7 +300,7 @@ export function ReviewPanel({
     return () => {
       cancelled = true;
     };
-  }, [open, sessionId, source, base, refreshKey, reloadKey]);
+  }, [open, sessionId, source, base, refreshKey, reloadKey, workspace]);
 
   // T72: surface the changed-file count for the dock's Review tab badge. The
   // last known count stays while a refetch is in flight; zero hides the badge.
@@ -261,6 +357,271 @@ export function ReviewPanel({
   );
   const activeIndex = selected === null ? -1 : flat.findIndex((file) => file.path === selected.path);
 
+  // --- T77: inline review comments -----------------------------------------
+  // Anchors come from the selected file's real parsed diff; comments are
+  // resolved against them (current / changed / moved / detached) on every
+  // render so a refresh (undo, finished turn, source switch) re-evaluates
+  // stale anchors instead of showing a comment on the wrong line.
+  const selectedAnchors = useMemo(
+    () =>
+      selected === null
+        ? []
+        : buildReviewAnchors(selected.path, selected.old_path ?? null, selected.diff),
+    [selected],
+  );
+  const resolvedComments = useMemo(
+    () =>
+      selected === null
+        ? []
+        : resolveReviewComments(workspaceComments, selected.path, selectedAnchors),
+    [workspaceComments, selected, selectedAnchors],
+  );
+  const detachedComments = useMemo(
+    () => detachedReviewComments(resolvedComments),
+    [resolvedComments],
+  );
+  const fileCommentCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const file of files) {
+      counts.set(file.path, countCommentsForPath(workspaceComments, file.path));
+    }
+    return counts;
+  }, [files, workspaceComments]);
+  const workspaceCommentCount = workspaceComments.length;
+
+  const commitComments = useCallback((next: ReviewComment[]) => {
+    allCommentsRef.current = next;
+    setAllComments(next);
+    // localStorage is best-effort: the comment still shows for this tab when
+    // the write fails (quota/private mode) and a warning explains the limit.
+    const saved = saveReviewComments(next);
+    setStorageWarning(!saved);
+  }, []);
+
+  // Autofocus the composer textarea whenever a new composer target opens (and
+  // when switching between add/edit on the same line).
+  const composerTargetKey = composer?.targetKey ?? null;
+  const composerMode = composer?.mode ?? null;
+  useEffect(() => {
+    if (composerTargetKey === null) return;
+    const node = textareaRef.current;
+    if (node === null) return;
+    node.focus({ preventScroll: true });
+    const end = node.value.length;
+    try {
+      node.setSelectionRange(end, end);
+    } catch {
+      // Some embedded webviews/jsdom builds lack setSelectionRange; focus is enough.
+    }
+  }, [composerTargetKey, composerMode]);
+
+  // Inline delete confirmation focuses Cancel (not Delete) so Enter alone can
+  // never remove a comment; the destructive button needs a deliberate move.
+  useEffect(() => {
+    if (confirmDeleteId === null) return;
+    cancelDeleteRef.current?.focus({ preventScroll: true });
+  }, [confirmDeleteId]);
+
+  // Return keyboard focus to the line's gutter button (or a comment action)
+  // after save/cancel/delete, once the re-render has put the target back.
+  useEffect(() => {
+    if (focusRequest === null) return;
+    const node =
+      focusRequest.kind === 'line'
+        ? panelRef.current?.querySelector<HTMLButtonElement>(
+            `[data-review-comment-button="${focusRequest.key}"]`,
+          )
+        : panelRef.current?.querySelector<HTMLButtonElement>(
+            `[data-review-comment-id="${focusRequest.commentId}"] [data-review-comment-action="${focusRequest.action}"]`,
+          );
+    node?.focus({ preventScroll: true });
+    setFocusRequest(null);
+  }, [focusRequest]);
+
+  const openComposerForLine = (anchor: ReviewAnchorLine) => {
+    setShowComments(true);
+    setConfirmDeleteId(null);
+    if (composer !== null && composer.mode === 'new' && composer.targetKey === anchor.key) {
+      textareaRef.current?.focus();
+      return;
+    }
+    setComposer({
+      mode: 'new',
+      anchor,
+      targetKey: anchor.key,
+      commentId: null,
+      detailLabel: reviewCommentLineLabel({
+        path: normalizeCommentPath(anchor.path),
+        line: anchor.line,
+        side: anchor.side,
+      }),
+      body: '',
+      error: '',
+    });
+  };
+
+  const startEditComment = (comment: ReviewComment, anchor: ReviewAnchorLine | null) => {
+    setShowComments(true);
+    setConfirmDeleteId(null);
+    const targetKey = anchor !== null ? anchor.key : `detached:${comment.id}`;
+    if (composer !== null && composer.mode === 'edit' && composer.commentId === comment.id) {
+      textareaRef.current?.focus();
+      return;
+    }
+    setComposer({
+      mode: 'edit',
+      anchor,
+      targetKey,
+      commentId: comment.id,
+      detailLabel: reviewCommentLineLabel(comment),
+      body: comment.body,
+      error: '',
+    });
+  };
+
+  const cancelComposer = () => {
+    const active = composer;
+    if (active === null) return;
+    setComposer(null);
+    if (active.anchor !== null) {
+      setFocusRequest({ kind: 'line', key: active.anchor.key });
+    } else {
+      diffRef.current?.focus({ preventScroll: true });
+    }
+  };
+
+  const updateComposerBody = (body: string) => {
+    setComposer((current) =>
+      current === null || (current.body === body && current.error.length === 0)
+        ? current
+        : { ...current, body, error: '' },
+    );
+  };
+
+  const saveComposer = () => {
+    const active = composer;
+    if (active === null) return;
+    if (active.mode === 'edit') {
+      const commentId = active.commentId;
+      if (commentId === null) {
+        setComposer({ ...active, error: REVIEW_COMMENT_ERRORS.missing });
+        return;
+      }
+      const result = editReviewComment(
+        allCommentsRef.current,
+        commentId,
+        active.body,
+        Date.now(),
+      );
+      if (!result.ok) {
+        setComposer({ ...active, error: result.message });
+        textareaRef.current?.focus();
+        return;
+      }
+      if (result.changed) commitComments(result.comments);
+      setComposer(null);
+      if (active.anchor !== null) setFocusRequest({ kind: 'line', key: active.anchor.key });
+      return;
+    }
+    if (active.anchor === null) {
+      setComposer(null);
+      return;
+    }
+    const result = addReviewComment(
+      allCommentsRef.current,
+      {
+        anchor: active.anchor,
+        scope: { workspacePath: workspace, sessionId, source },
+        body: active.body,
+      },
+      { id: nextReviewCommentId(), now: Date.now() },
+    );
+    if (!result.ok) {
+      setComposer({ ...active, error: result.message });
+      textareaRef.current?.focus();
+      return;
+    }
+    commitComments(result.comments);
+    setShowComments(true);
+    setComposer(null);
+    setFocusRequest({ kind: 'line', key: active.anchor.key });
+  };
+
+  const cancelDelete = () => {
+    const id = confirmDeleteId;
+    setConfirmDeleteId(null);
+    if (id !== null) setFocusRequest({ kind: 'comment', commentId: id, action: 'delete' });
+  };
+
+  const confirmDeleteComment = (commentId: string) => {
+    const before = allCommentsRef.current;
+    const target = before.find((comment) => comment.id === commentId) ?? null;
+    const next = removeReviewComment(before, commentId);
+    if (next !== before) commitComments(next);
+    setConfirmDeleteId(null);
+    if (composer !== null && composer.commentId === commentId) setComposer(null);
+    if (target !== null) {
+      const resolved = resolvedComments.find((item) => item.comment.id === commentId);
+      if (resolved?.anchor != null) {
+        setFocusRequest({ kind: 'line', key: resolved.anchor.key });
+      }
+    }
+  };
+
+  const sendCommentToChat = (comment: ReviewComment) => {
+    const draft = reviewCommentQuoteDraft(comment);
+    if (draft !== null) onQuote(draft);
+  };
+
+  const toggleComments = () => {
+    const next = !showComments;
+    setShowComments(next);
+    if (!next) {
+      setComposer(null);
+      setConfirmDeleteId(null);
+    }
+  };
+
+  const onComposerKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing) return;
+    if (
+      event.key === 'Escape' &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.shiftKey
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      cancelComposer();
+      return;
+    }
+    if (
+      event.key === 'Enter' &&
+      (event.metaKey || event.ctrlKey) &&
+      !event.altKey &&
+      !event.shiftKey
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      saveComposer();
+    }
+  };
+
+  const onConfirmKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (
+      event.key === 'Escape' &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.shiftKey
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      cancelDelete();
+    }
+  };
+
   // Keep the active row visible while arrowing through a long list. Only the
   // group list scrolls: `scrollIntoView` would also scroll the drawer's
   // ancestors (including the sliding panel) while its entrance transform is
@@ -297,6 +658,16 @@ export function ReviewPanel({
     if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
       event.preventDefault();
       event.stopPropagation();
+      // T77: Esc backs out of the innermost comment UI first (composer, then
+      // delete confirmation), so it can never close the panel and lose a draft.
+      if (composer !== null) {
+        cancelComposer();
+        return;
+      }
+      if (confirmDeleteId !== null) {
+        cancelDelete();
+        return;
+      }
       // T61: Esc leaves the full-width state first, then a second Esc closes.
       if (expanded) {
         changeExpanded(false);
@@ -305,6 +676,9 @@ export function ReviewPanel({
       onClose();
       return;
     }
+    // T77: arrow/Home/End/Enter inside the comment thread/composer are ordinary
+    // control navigation, never changed-file selection.
+    if (target !== null && target.closest('[data-review-comment-ui]') !== null) return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     if (files.length === 0) return;
     if (event.key === 'ArrowDown') {
@@ -355,8 +729,231 @@ export function ReviewPanel({
     return REVIEW_SOURCE_TITLES[option];
   };
 
+  // --- T77 comment UI renderers --------------------------------------------
+  const renderComposer = () => {
+    const active = composer;
+    if (active === null) return null;
+    const length = reviewCommentBodyLength(active.body);
+    const overLimit = length > MAX_REVIEW_COMMENT_BODY;
+    const error = active.error.length > 0
+      ? active.error
+      : overLimit
+        ? REVIEW_COMMENT_ERRORS.tooLong
+        : '';
+    const errorId = `review-comment-error-${active.targetKey.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+    const inputLabel =
+      active.mode === 'edit'
+        ? `Edit comment on ${active.detailLabel}`
+        : `Comment on ${active.detailLabel}`;
+    return (
+      <div
+        className={`review-comment-composer${overLimit ? ' is-over-limit' : ''}`}
+        data-review-composer={active.targetKey}
+        data-review-composer-mode={active.mode}
+        data-review-comment-ui
+        role="group"
+        aria-label={inputLabel}
+      >
+        <div className="review-comment-composer-head">
+          <span className="review-comment-composer-title">
+            {active.mode === 'edit' ? 'Edit comment' : 'Add comment'}
+          </span>
+          <span className="review-comment-composer-loc mono" title={active.detailLabel}>
+            {active.detailLabel}
+          </span>
+        </div>
+        <textarea
+          ref={textareaRef}
+          className="review-comment-input"
+          data-review-comment-input
+          value={active.body}
+          aria-label={inputLabel}
+          aria-invalid={error.length > 0}
+          aria-describedby={error.length > 0 ? errorId : undefined}
+          placeholder={
+            active.mode === 'edit'
+              ? 'Edit your comment…'
+              : 'Write a comment about this line…'
+          }
+          rows={3}
+          spellCheck
+          onChange={(event) => updateComposerBody(event.target.value)}
+          onKeyDown={onComposerKeyDown}
+        />
+        {error.length > 0 && (
+          <div className="review-comment-error" id={errorId} role="alert" data-review-comment-error>
+            <AlertTriangle size={11} aria-hidden="true" />
+            <span>{error}</span>
+          </div>
+        )}
+        <div className="review-comment-composer-foot">
+          <div className="review-comment-composer-meta">
+            <span
+              className={`review-comment-length muted tabular${overLimit ? ' is-over' : ''}`}
+              aria-hidden="true"
+            >
+              {length.toLocaleString('en-US')}/{MAX_REVIEW_COMMENT_BODY.toLocaleString('en-US')}
+            </span>
+            <span className="review-comment-hint muted" aria-hidden="true">
+              ⌘/Ctrl+Enter to save · Esc to cancel
+            </span>
+          </div>
+          <div className="review-comment-composer-actions">
+            <button
+              type="button"
+              className="button button-quiet review-comment-cancel"
+              data-review-comment-action="cancel-composer"
+              onClick={cancelComposer}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="button button-primary review-comment-save"
+              data-review-comment-action="save-comment"
+              title="Save comment (⌘/Ctrl+Enter)"
+              onClick={saveComposer}
+            >
+              Save
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const renderCommentCard = (resolved: ResolvedReviewComment) => {
+    const comment = resolved.comment;
+    const loc = reviewCommentLineLabel(comment);
+    const editing =
+      composer !== null && composer.mode === 'edit' && composer.commentId === comment.id;
+    const editingDetached = editing && composer !== null && composer.anchor === null;
+    const confirming = confirmDeleteId === comment.id;
+    return (
+      <article
+        key={comment.id}
+        className={`review-comment${resolved.status !== 'current' ? ' is-outdated' : ''}${
+          editing ? ' is-editing' : ''
+        }`}
+        data-review-comment-id={comment.id}
+        data-review-comment-status={resolved.status}
+        data-review-comment-ui
+        aria-label={`Comment by ${comment.author} on ${loc}`}
+      >
+        <div className="review-comment-head">
+          <span className="review-comment-author">{comment.author}</span>
+          <span
+            className="review-comment-time muted"
+            title={formatReviewCommentTimestamp(comment.createdAt)}
+          >
+            {formatReviewCommentTime(comment.createdAt)}
+          </span>
+          {comment.updatedAt > comment.createdAt && (
+            <span
+              className="review-comment-edited muted"
+              title={`Edited ${formatReviewCommentTimestamp(comment.updatedAt)}`}
+            >
+              edited
+            </span>
+          )}
+          {resolved.status !== 'current' && (
+            <span
+              className="review-comment-outdated"
+              data-review-comment-outdated={resolved.status}
+              title="The diff line this comment was anchored to no longer matches exactly."
+            >
+              <AlertTriangle size={11} aria-hidden="true" />
+              <span>{reviewCommentStatusLabel(resolved)}</span>
+            </span>
+          )}
+          <span className="review-comment-loc mono muted" title={loc}>
+            {loc}
+          </span>
+        </div>
+        {!editing && <div className="review-comment-body">{comment.body}</div>}
+        {!confirming && (
+          <div className="review-comment-actions">
+            <button
+              type="button"
+              className="review-comment-action review-comment-action-quote"
+              data-review-comment-action="quote"
+              aria-label={`Send comment on ${loc} to chat`}
+              title="Add this comment to the chat composer as a quote"
+              onClick={() => sendCommentToChat(comment)}
+            >
+              <QuoteIcon size={11} strokeWidth={1.9} aria-hidden="true" />
+              Send to chat
+            </button>
+            <button
+              type="button"
+              className="review-comment-action"
+              data-review-comment-action="edit"
+              aria-label={`Edit comment on ${loc}`}
+              onClick={() => startEditComment(comment, resolved.anchor)}
+            >
+              Edit
+            </button>
+            <button
+              type="button"
+              className="review-comment-action review-comment-action-danger"
+              data-review-comment-action="delete"
+              aria-label={`Delete comment on ${loc}`}
+              onClick={() => setConfirmDeleteId(comment.id)}
+            >
+              Delete
+            </button>
+          </div>
+        )}
+        {confirming && (
+          <div
+            className="review-comment-confirm"
+            data-review-comment-confirm
+            data-review-comment-ui
+            role="group"
+            aria-label="Confirm delete comment"
+            onKeyDown={onConfirmKeyDown}
+          >
+            <span className="review-comment-confirm-text">Delete this comment?</span>
+            <button
+              type="button"
+              className="button button-danger review-comment-confirm-delete"
+              data-review-comment-action="confirm-delete"
+              aria-label={`Delete comment on ${loc} permanently`}
+              onClick={() => confirmDeleteComment(comment.id)}
+            >
+              Delete comment
+            </button>
+            <button
+              type="button"
+              ref={cancelDeleteRef}
+              className="button button-quiet review-comment-confirm-cancel"
+              data-review-comment-action="cancel-delete"
+              onClick={cancelDelete}
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+        {editingDetached && renderComposer()}
+      </article>
+    );
+  };
+
+  const renderCommentSlot = (
+    anchor: ReviewAnchorLine,
+    lineComments: readonly ResolvedReviewComment[],
+  ) => (
+    <>
+      {lineComments.map((resolved) => renderCommentCard(resolved))}
+      {composer !== null && composer.anchor !== null && composer.anchor.key === anchor.key
+        ? renderComposer()
+        : null}
+    </>
+  );
+
   return (
     <section
+      ref={panelRef}
       className={`dock-panel review-panel${expanded ? ' is-expanded' : ''}`}
       id="dock-panel-review"
       role="tabpanel"
@@ -366,6 +963,7 @@ export function ReviewPanel({
       tabIndex={-1}
       data-dock-panel="review"
       data-review-expanded={expanded ? 'true' : 'false'}
+      data-review-comments-shown={showComments ? 'true' : 'false'}
       onKeyDown={onPanelKeyDown}
     >
         <div
@@ -441,6 +1039,27 @@ export function ReviewPanel({
             <div className="review-toolbar-actions" role="group" aria-label="Review actions">
               <button
                 type="button"
+                className={`icon-button review-action review-comments-toggle${
+                  showComments ? ' is-active' : ''
+                }`}
+                aria-label={showComments ? 'Hide comments' : 'Show comments'}
+                aria-pressed={showComments}
+                title={`${showComments ? 'Hide' : 'Show'} inline comments · ${reviewCommentCountLabel(
+                  workspaceCommentCount,
+                )} saved for this workspace`}
+                data-testid="review-comments-toggle"
+                data-review-comment-total={workspaceCommentCount}
+                onClick={toggleComments}
+              >
+                <MessageSquare size={14} strokeWidth={1.9} aria-hidden="true" />
+                {workspaceCommentCount > 0 && (
+                  <span className="review-comments-count tabular" aria-hidden="true">
+                    {workspaceCommentCount}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
                 className="icon-button review-action review-quote-action"
                 aria-label={QUOTE_COPY.quoteSelection}
                 title="Quote selection into chat"
@@ -492,6 +1111,13 @@ export function ReviewPanel({
           </div>
         </div>
 
+        {storageWarning && (
+          <div className="review-storage-warning" role="alert" data-review-storage-warning>
+            <AlertTriangle size={12} aria-hidden="true" />
+            <span>{REVIEW_COMMENT_ERRORS.storage}</span>
+          </div>
+        )}
+
         {loading ? (
           <div className="review-state" role="status">
             <Spinner size={16} />
@@ -512,6 +1138,15 @@ export function ReviewPanel({
           <div className="review-empty" role="status" data-review-empty={source}>
             <FileDiff size={22} aria-hidden="true" />
             <div className="review-empty-title">{emptyMessage}</div>
+            {workspaceCommentCount > 0 && (
+              <div className="review-empty-comments muted" data-review-comments-kept>
+                <MessageSquare size={12} aria-hidden="true" />
+                <span>
+                  {reviewCommentCountLabel(workspaceCommentCount)} saved locally for this
+                  workspace — they reappear when the file is in view.
+                </span>
+              </div>
+            )}
           </div>
         ) : (
           <div className="review-body">
@@ -567,6 +1202,20 @@ export function ReviewPanel({
                             {STATUS_MARK[file.status]}
                           </span>
                           <span className="review-row-path mono">{file.path}</span>
+                          {(fileCommentCounts.get(file.path) ?? 0) > 0 && (
+                            <span
+                              className="review-row-comment-count tabular"
+                              title={`${reviewCommentCountLabel(
+                                fileCommentCounts.get(file.path) ?? 0,
+                              )} on this file`}
+                              data-review-file-comment-count={fileCommentCounts.get(file.path)}
+                            >
+                              <MessageSquare size={10} aria-hidden="true" />
+                              <span aria-hidden="true">
+                                {fileCommentCounts.get(file.path)}
+                              </span>
+                            </span>
+                          )}
                           <span className="review-row-stats tabular">
                             <span className="diff-stat-add">+{file.additions}</span>
                             <span className="diff-stat-del">−{file.deletions}</span>
@@ -596,9 +1245,21 @@ export function ReviewPanel({
                     >
                       {selected.old_path ? `${selected.old_path} → ${selected.path}` : selected.path}
                     </span>
-                    <span className="review-diff-stats tabular" aria-hidden="true">
-                      <span className="diff-stat-add">+{selected.additions}</span>
-                      <span className="diff-stat-del">−{selected.deletions}</span>
+                    <span className="review-diff-meta">
+                      <span className="review-diff-stats tabular" aria-hidden="true">
+                        <span className="diff-stat-add">+{selected.additions}</span>
+                        <span className="diff-stat-del">−{selected.deletions}</span>
+                      </span>
+                      {resolvedComments.length > 0 && (
+                        <span
+                          className="review-diff-comment-total muted tabular"
+                          data-review-diff-comment-total={resolvedComments.length}
+                          title={`${reviewCommentCountLabel(resolvedComments.length)} on this file`}
+                        >
+                          <MessageSquare size={11} aria-hidden="true" />
+                          <span>{resolvedComments.length}</span>
+                        </span>
+                      )}
                     </span>
                   </div>
                   {selected.binary ? (
@@ -619,9 +1280,39 @@ export function ReviewPanel({
                         />
                       )}
                       <div className="review-diff">
-                        <DiffView diff={selected.diff} hideFileHeader />
+                        <ReviewDiff
+                          path={selected.path}
+                          oldPath={selected.old_path ?? null}
+                          diff={selected.diff}
+                          comments={resolvedComments}
+                          showComments={showComments}
+                          activeAnchorKey={composer?.anchor?.key ?? null}
+                          onCommentClick={openComposerForLine}
+                          renderCommentSlot={renderCommentSlot}
+                        />
                       </div>
                     </>
+                  )}
+                  {showComments && detachedComments.length > 0 && (
+                    <section
+                      className="review-comments-detached"
+                      data-review-comments-detached
+                      data-review-comment-ui
+                      aria-label="Comments not shown in this diff"
+                    >
+                      <div className="review-comments-detached-head">
+                        <AlertTriangle size={12} aria-hidden="true" />
+                        <span>
+                          {detachedComments.length === 1
+                            ? '1 comment isn’t on a line in this diff'
+                            : `${detachedComments.length} comments aren’t on a line in this diff`}
+                        </span>
+                        <span className="muted">
+                          Kept locally — they reappear when the line does.
+                        </span>
+                      </div>
+                      {detachedComments.map((resolved) => renderCommentCard(resolved))}
+                    </section>
                   )}
                 </>
               ) : (
