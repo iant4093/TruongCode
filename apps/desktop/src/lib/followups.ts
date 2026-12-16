@@ -1,0 +1,457 @@
+// Queued follow-ups (T23) — pure, validated per-session prompt queue persisted
+// in localStorage under a versioned key.
+//
+// * Buckets use the same shape as composer drafts: `new` for the zero-session
+//   new-thread composer and `session:<id>` for an existing thread.
+// * Each item is `{ id, text, createdAt }`; text is trimmed and capped, ids are
+//   unique per bucket and order is FIFO (enqueue appends at the tail, drain
+//   sends the head). Corrupt, wrong-version, oversized or duplicate storage is
+//   dropped defensively so the queue can never grow unbounded.
+// * Only real turn results drive auto-drain: a completed / errored / max-steps
+//   turn may send the next queued prompt once the workspace has settled; a
+//   cancelled turn, an explicit Stop, a busy workspace, a pending permission or
+//   a session mismatch never auto-sends. A manual Stop leaves the queue intact
+//   for the user to resume ("Send next" / Alt+Enter) or clear.
+// * `Alt+Enter` is queue-first: it enqueues even while idle (the caller drains
+//   immediately when the turn is idle). While busy, plain Enter and
+//   Cmd/Ctrl+Enter queue too instead of dropping the prompt; Shift+Enter keeps
+//   its newline meaning.
+//
+// No React/DOM/Tauri here so the logic is unit-testable in isolation.
+
+export interface FollowUpStorage {
+  getItem: (key: string) => string | null;
+  setItem: (key: string, value: string) => void;
+}
+
+/** One queued prompt (id is unique within its bucket). */
+export interface QueuedPrompt {
+  id: string;
+  text: string;
+  createdAt: number;
+}
+
+/** Bucket key (`new` or `session:<id>`) → ordered prompts, oldest first. */
+export type QueueStore = Record<string, QueuedPrompt[]>;
+
+export const FOLLOWUPS_STORAGE_KEY = 'truongcode.composer.queue.v1';
+/** Bucket key for the composer shown before any session exists. */
+export const NEW_THREAD_QUEUE_KEY = 'new';
+/** Most queued prompts kept per session (oldest are kept; new enqueues fail). */
+export const MAX_QUEUE_ITEMS = 20;
+/** Longest single queued prompt (matches the composer draft cap). */
+export const MAX_QUEUE_PROMPT_LENGTH = 50_000;
+/** Most per-session buckets persisted (oldest buckets are pruned first). */
+export const MAX_QUEUE_BUCKETS = 40;
+/** Stop reasons that may auto-send the next queued follow-up. */
+export const AUTO_DRAIN_STOP_REASONS = ['completed', 'error', 'max_steps'] as const;
+
+const SCHEMA_VERSION = 1;
+
+export type QueueDirection = 'up' | 'down';
+export type EnqueueFailure = 'empty' | 'too-long' | 'full';
+export type QueueEditFailure = 'empty' | 'too-long' | 'missing';
+export type ComposerSubmitAction = 'newline' | 'queue' | 'send' | 'ignore';
+
+export interface EnqueueOptions {
+  /** Deterministic id (tests / callers that already own an id). */
+  id?: string;
+  /** Injectable clock for deterministic createdAt values. */
+  now?: number;
+}
+
+export type EnqueueResult =
+  | { ok: true; store: QueueStore; item: QueuedPrompt }
+  | { ok: false; reason: EnqueueFailure; store: QueueStore };
+
+export interface QueueEditResult {
+  ok: boolean;
+  store: QueueStore;
+  reason?: QueueEditFailure;
+}
+
+export interface QueueMigrationResult {
+  store: QueueStore;
+  moved: number;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function defaultStorage(): FollowUpStorage | null {
+  try {
+    if (typeof window === 'undefined' || window.localStorage === undefined) return null;
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+/** Bucket key for a session (`null` / blank → the new-thread bucket). */
+export function queueStorageKey(sessionId: string | null | undefined): string {
+  const id = typeof sessionId === 'string' ? sessionId.trim() : '';
+  return id.length > 0 ? `session:${id}` : NEW_THREAD_QUEUE_KEY;
+}
+
+/** True for `new` and non-empty `session:<id>` bucket keys. */
+export function isQueueBucketKey(key: string): boolean {
+  const trimmed = key.trim();
+  if (trimmed === NEW_THREAD_QUEUE_KEY) return true;
+  return (
+    trimmed.startsWith('session:') && trimmed.slice('session:'.length).trim().length > 0
+  );
+}
+
+/** Normalise one stored item; `null` drops invalid or duplicate entries. */
+function cleanItem(value: unknown, seen: Set<string>): QueuedPrompt | null {
+  if (!isRecord(value)) return null;
+  const rawId = typeof value.id === 'string' ? value.id.trim() : '';
+  const rawText = typeof value.text === 'string' ? value.text.trim() : '';
+  if (rawId.length === 0 || rawText.length === 0) return null;
+  if (rawText.length > MAX_QUEUE_PROMPT_LENGTH) return null;
+  if (seen.has(rawId)) return null;
+  seen.add(rawId);
+  const createdAt =
+    typeof value.createdAt === 'number' &&
+    Number.isFinite(value.createdAt) &&
+    value.createdAt >= 0
+      ? Math.trunc(value.createdAt)
+      : 0;
+  return { id: rawId, text: rawText, createdAt };
+}
+
+function cleanItems(source: unknown): QueuedPrompt[] {
+  if (!Array.isArray(source)) return [];
+  const seen = new Set<string>();
+  const result: QueuedPrompt[] = [];
+  for (const entry of source) {
+    const item = cleanItem(entry, seen);
+    if (item === null) continue;
+    result.push(item);
+    if (result.length >= MAX_QUEUE_ITEMS) break;
+  }
+  return result;
+}
+
+function cleanStore(source: Record<string, unknown>): QueueStore {
+  const entries: Array<[string, QueuedPrompt[]]> = [];
+  for (const [rawKey, value] of Object.entries(source)) {
+    const key = rawKey.trim();
+    if (!isQueueBucketKey(key)) continue;
+    const items = cleanItems(value);
+    if (items.length === 0) continue;
+    entries.push([key, items]);
+  }
+  // Object insertion order tracks recency; keep the newest buckets only.
+  while (entries.length > MAX_QUEUE_BUCKETS) entries.shift();
+  return Object.fromEntries(entries);
+}
+
+/**
+ * Validate arbitrary parsed JSON into a queue store. Accepts only the
+ * versioned `{ version: 1, queues: { bucket: item[] } }` shape; invalid keys,
+ * items, empty/oversized text, duplicate ids, entries beyond the per-session
+ * cap and stale buckets are dropped.
+ */
+export function parseQueueStore(raw: unknown): QueueStore {
+  if (!isRecord(raw) || raw.version !== SCHEMA_VERSION || !isRecord(raw.queues)) {
+    return {};
+  }
+  return cleanStore(raw.queues);
+}
+
+/** Load the validated queue store (empty on missing/corrupt values or errors). */
+export function loadQueueStore(
+  storage: FollowUpStorage | null = defaultStorage(),
+): QueueStore {
+  if (storage === null) return {};
+  try {
+    const raw = storage.getItem(FOLLOWUPS_STORAGE_KEY);
+    if (raw === null || raw.trim().length === 0) return {};
+    return parseQueueStore(JSON.parse(raw) as unknown);
+  } catch {
+    return {};
+  }
+}
+
+/** Persist the queue store; returns false when storage is unavailable/throws. */
+export function saveQueueStore(
+  store: QueueStore,
+  storage: FollowUpStorage | null = defaultStorage(),
+): boolean {
+  if (storage === null) return false;
+  try {
+    storage.setItem(
+      FOLLOWUPS_STORAGE_KEY,
+      JSON.stringify({ version: SCHEMA_VERSION, queues: cleanStore(store) }),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function setBucket(store: QueueStore, key: string, items: QueuedPrompt[]): QueueStore {
+  if (items.length === 0) {
+    if (!Object.prototype.hasOwnProperty.call(store, key)) return store;
+    const next = { ...store };
+    delete next[key];
+    return next;
+  }
+  const next: QueueStore = { ...store, [key]: items };
+  // Adding a new bucket must not grow the store without bound: drop the
+  // oldest buckets (never the one just written).
+  const keys = Object.keys(next);
+  const overflow = keys.length - MAX_QUEUE_BUCKETS;
+  if (overflow > 0) {
+    for (const oldKey of keys.filter((candidate) => candidate !== key).slice(0, overflow)) {
+      delete next[oldKey];
+    }
+  }
+  return next;
+}
+
+/** Ordered queued prompts for a session (empty array when none). */
+export function queueForSession(
+  store: QueueStore,
+  sessionId: string | null | undefined,
+): QueuedPrompt[] {
+  return store[queueStorageKey(sessionId)] ?? [];
+}
+
+let queueIdSeq = 0;
+
+function uniqueQueueId(
+  current: readonly QueuedPrompt[],
+  now: number,
+  preferred?: string,
+): string {
+  const taken = new Set(current.map((item) => item.id));
+  const candidate = typeof preferred === 'string' ? preferred.trim() : '';
+  if (candidate.length > 0 && !taken.has(candidate)) return candidate;
+  let id = '';
+  do {
+    queueIdSeq += 1;
+    id = `q-${Math.trunc(now).toString(36)}-${queueIdSeq.toString(36)}`;
+  } while (taken.has(id));
+  return id;
+}
+
+/**
+ * Append one prompt to the tail of a session's queue. Empty text, oversized
+ * text and a full queue (20 items) are rejected without touching the store.
+ */
+export function enqueuePrompt(
+  store: QueueStore,
+  sessionId: string | null | undefined,
+  rawText: string,
+  options: EnqueueOptions = {},
+): EnqueueResult {
+  const key = queueStorageKey(sessionId);
+  const text = typeof rawText === 'string' ? rawText.trim() : '';
+  if (text.length === 0) return { ok: false, reason: 'empty', store };
+  if (text.length > MAX_QUEUE_PROMPT_LENGTH) {
+    return { ok: false, reason: 'too-long', store };
+  }
+  const current = store[key] ?? [];
+  if (current.length >= MAX_QUEUE_ITEMS) return { ok: false, reason: 'full', store };
+  const now =
+    typeof options.now === 'number' && Number.isFinite(options.now)
+      ? Math.trunc(options.now)
+      : Date.now();
+  const item: QueuedPrompt = {
+    id: uniqueQueueId(current, now, options.id),
+    text,
+    createdAt: now,
+  };
+  return { ok: true, store: setBucket(store, key, [...current, item]), item };
+}
+
+/** Remove one prompt from a session's queue (missing id is a no-op). */
+export function removeQueuedPrompt(
+  store: QueueStore,
+  sessionId: string | null | undefined,
+  itemId: string,
+): QueueStore {
+  const key = queueStorageKey(sessionId);
+  const current = store[key] ?? [];
+  const next = current.filter((item) => item.id !== itemId);
+  if (next.length === current.length) return store;
+  return setBucket(store, key, next);
+}
+
+/**
+ * Replace one queued prompt's text in place (order, id and createdAt kept).
+ * Empty / oversized text and unknown ids are rejected untouched.
+ */
+export function updateQueuedPrompt(
+  store: QueueStore,
+  sessionId: string | null | undefined,
+  itemId: string,
+  rawText: string,
+): QueueEditResult {
+  const key = queueStorageKey(sessionId);
+  const current = store[key] ?? [];
+  const index = current.findIndex((item) => item.id === itemId);
+  if (index < 0) return { ok: false, reason: 'missing', store };
+  const text = typeof rawText === 'string' ? rawText.trim() : '';
+  if (text.length === 0) return { ok: false, reason: 'empty', store };
+  if (text.length > MAX_QUEUE_PROMPT_LENGTH) {
+    return { ok: false, reason: 'too-long', store };
+  }
+  const existing = current[index];
+  if (existing === undefined || existing.text === text) return { ok: true, store };
+  const next = current.slice();
+  next[index] = { ...existing, text };
+  return { ok: true, store: setBucket(store, key, next) };
+}
+
+/**
+ * Move one prompt one slot up (towards the head) or down (towards the tail).
+ * Moving past either end is a no-op returning the same store reference.
+ */
+export function moveQueuedPrompt(
+  store: QueueStore,
+  sessionId: string | null | undefined,
+  itemId: string,
+  direction: QueueDirection,
+): QueueStore {
+  const key = queueStorageKey(sessionId);
+  const current = store[key] ?? [];
+  const index = current.findIndex((item) => item.id === itemId);
+  if (index < 0) return store;
+  const target = direction === 'up' ? index - 1 : index + 1;
+  if (target < 0 || target >= current.length) return store;
+  const next = current.slice();
+  const item = next[index];
+  const swapped = next[target];
+  if (item === undefined || swapped === undefined) return store;
+  next[index] = swapped;
+  next[target] = item;
+  return setBucket(store, key, next);
+}
+
+/** Drop every queued prompt for one session (missing bucket is a no-op). */
+export function clearQueuedPrompts(
+  store: QueueStore,
+  sessionId: string | null | undefined,
+): QueueStore {
+  return setBucket(store, queueStorageKey(sessionId), []);
+}
+
+/**
+ * Put a failed prompt back at the head of its bucket (preserving original
+ * order when an auto-send rejects). Already-present ids are left untouched.
+ */
+export function restoreQueuedPrompt(
+  store: QueueStore,
+  sessionId: string | null | undefined,
+  item: QueuedPrompt,
+): QueueStore {
+  const key = queueStorageKey(sessionId);
+  const current = store[key] ?? [];
+  if (current.some((existing) => existing.id === item.id)) return store;
+  const next = [item, ...current];
+  while (next.length > MAX_QUEUE_ITEMS) next.pop();
+  return setBucket(store, key, next);
+}
+
+/**
+ * Move every follow-up queued under the new-thread bucket onto the session
+ * that `send_prompt` just created. Migrated items keep their order and become
+ * the head of the new session's queue; any existing session items follow.
+ * Returns the same store when there is nothing to migrate.
+ */
+export function migrateNewThreadQueue(
+  store: QueueStore,
+  sessionId: string | null | undefined,
+): QueueMigrationResult {
+  const targetKey = queueStorageKey(sessionId);
+  if (targetKey === NEW_THREAD_QUEUE_KEY) return { store, moved: 0 };
+  const source = store[NEW_THREAD_QUEUE_KEY];
+  if (source === undefined || source.length === 0) return { store, moved: 0 };
+  const target = store[targetKey] ?? [];
+  const seen = new Set<string>();
+  const merged: QueuedPrompt[] = [];
+  for (const item of [...source, ...target]) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    merged.push(item);
+    if (merged.length >= MAX_QUEUE_ITEMS) break;
+  }
+  const next: QueueStore = { ...store };
+  delete next[NEW_THREAD_QUEUE_KEY];
+  next[targetKey] = merged;
+  return { store: next, moved: source.length };
+}
+
+/** Collapse whitespace and cap a one/two-line preview (full text stays in `title`). */
+export function queuePreview(text: string, maxLength = 180): string {
+  const collapsed = text.replace(/\s+/g, ' ').trim();
+  if (maxLength <= 0) return '';
+  if (collapsed.length <= maxLength) return collapsed;
+  return `${collapsed.slice(0, Math.max(0, maxLength - 1)).trimEnd()}…`;
+}
+
+export interface AutoDrainInput {
+  /** `turn_finished` reason: completed / error / max_steps / cancelled. */
+  reason: string;
+  /** Number of prompts waiting for the session the turn belonged to. */
+  queueCount: number;
+  /** True only when the finished turn belongs to the active session. */
+  sessionActive: boolean;
+  /** True when the user explicitly stopped this turn (Stop / Esc / Ctrl+G). */
+  manualStop: boolean;
+  busy: boolean;
+  cancelling: boolean;
+  resyncing: boolean;
+  permissionPending: boolean;
+}
+
+/**
+ * Decide whether a finished turn may auto-send the next queued prompt.
+ *
+ * Auto-drain happens only for natural completions (`completed`, `error`,
+ * `max_steps`) of the active session, when a prompt is waiting, no manual Stop
+ * was requested and the workspace has settled (not busy, cancelling, resyncing
+ * or blocked on a permission prompt). Cancelled turns never auto-drain.
+ */
+export function shouldAutoDrainFollowUp(input: AutoDrainInput): boolean {
+  if (!(AUTO_DRAIN_STOP_REASONS as readonly string[]).includes(input.reason)) {
+    return false;
+  }
+  if (input.manualStop) return false;
+  if (!input.sessionActive) return false;
+  if (input.queueCount <= 0) return false;
+  if (input.busy || input.cancelling || input.resyncing) return false;
+  if (input.permissionPending) return false;
+  return true;
+}
+
+export interface ComposerSubmitInput {
+  key: string;
+  shiftKey: boolean;
+  altKey: boolean;
+  metaOrCtrl: boolean;
+  busy: boolean;
+  locked: boolean;
+  hasText: boolean;
+}
+
+/**
+ * Resolve what an Enter keypress in the composer means (T23):
+ *  * Shift+Enter (no Alt/Cmd/Ctrl) keeps its newline meaning.
+ *  * While a turn is running — or with Alt+Enter, the queue-first chord — a
+ *    non-empty draft is queued instead of dropped. Alt+Enter queues even when
+ *    idle (the caller drains immediately when no turn is running).
+ *  * While idle, plain Enter / Cmd+Ctrl+Enter sends directly as before.
+ *  * Locked composers and empty drafts are ignored (normal newline/no-op).
+ */
+export function resolveComposerSubmitAction(input: ComposerSubmitInput): ComposerSubmitAction {
+  if (input.key !== 'Enter') return 'ignore';
+  if (input.shiftKey && !input.altKey && !input.metaOrCtrl) return 'newline';
+  if (input.locked || !input.hasText) return 'ignore';
+  if (input.altKey || input.busy) return 'queue';
+  return 'send';
+}

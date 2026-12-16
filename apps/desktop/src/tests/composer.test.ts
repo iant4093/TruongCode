@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import type { ComposerCommand, ComposerMenu } from '../contract';
 import {
   COMPOSER_PLACEHOLDER,
+  COMPOSER_QUEUE_PLACEHOLDER,
   INIT_PROMPT,
   MAX_COMPOSER_ITEMS,
   MAX_SLASH_ITEMS,
@@ -393,6 +394,8 @@ describe('desktop command list', () => {
 
   it('prefills review and init prompts and exposes the opencode placeholder', () => {
     expect(COMPOSER_PLACEHOLDER).toBe('Ask anything…');
+    expect(COMPOSER_QUEUE_PLACEHOLDER).toBe('Queue a follow-up…');
+    expect(COMPOSER_QUEUE_PLACEHOLDER).not.toBe(COMPOSER_PLACEHOLDER);
     expect(commandPrefill('review')).toBe(REVIEW_PROMPT);
     expect(commandPrefill('INIT')).toBe(INIT_PROMPT);
     expect(commandPrefill('plan')).toBeNull();

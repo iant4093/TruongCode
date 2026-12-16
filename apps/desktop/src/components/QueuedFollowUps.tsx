@@ -1,0 +1,304 @@
+// T23: compact "Queued (N)" strip above the composer. Lists the active
+// session's follow-ups in send order with a one/two-line preview (full text in
+// the tooltip), inline edit, reorder, remove, clear-all and an explicit
+// "Send next" action for queues held after a manual Stop (or restored after a
+// reload). Auto-drain after a naturally finished turn is orchestrated by App;
+// this component is presentation + local edit state only.
+import { useEffect, useRef, useState } from 'react';
+import type { KeyboardEvent } from 'react';
+import {
+  ChevronDown,
+  ChevronUp,
+  ListOrdered,
+  Pencil,
+  Play,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  MAX_QUEUE_PROMPT_LENGTH,
+  queuePreview,
+  type QueuedPrompt,
+  type QueueDirection,
+} from '../lib/followups';
+
+const EDIT_TOO_LONG = 'Prompt is too long to queue.';
+const EDIT_EMPTY = 'Prompt cannot be empty.';
+
+export interface QueuedFollowUpsProps {
+  items: readonly QueuedPrompt[];
+  /** A turn is running (the strip says it sends after this turn). */
+  busy: boolean;
+  /** The running turn is being cancelled (Stop in flight). */
+  cancelling: boolean;
+  /** Composer is locked (workspace resync / update in flight). */
+  locked: boolean;
+  onRemove: (id: string) => void;
+  /** Validate + save an edited prompt; returns an error message or null. */
+  onEdit: (id: string, text: string) => string | null;
+  onMove: (id: string, direction: QueueDirection) => void;
+  onClear: () => void;
+  onSendNext: () => void;
+}
+
+export function QueuedFollowUps({
+  items,
+  busy,
+  cancelling,
+  locked,
+  onRemove,
+  onEdit,
+  onMove,
+  onClear,
+  onSendNext,
+}: QueuedFollowUpsProps) {
+  const rootRef = useRef<HTMLElement>(null);
+  const editRef = useRef<HTMLTextAreaElement>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editText, setEditText] = useState('');
+  const [editError, setEditError] = useState<string | null>(null);
+
+  // A queued prompt can leave the strip while it is being edited (auto-drain
+  // after a turn finishes, or a clear): drop the stale editor.
+  useEffect(() => {
+    if (editingId !== null && !items.some((item) => item.id === editingId)) {
+      setEditingId(null);
+      setEditText('');
+      setEditError(null);
+    }
+  }, [items, editingId]);
+
+  // Focus the inline editor and place the caret at the end once it mounts.
+  useEffect(() => {
+    if (editingId === null) return;
+    const textarea = editRef.current;
+    if (textarea === null) return;
+    textarea.focus();
+    const end = textarea.value.length;
+    textarea.setSelectionRange(end, end);
+  }, [editingId]);
+
+  function focusEditButton(id: string) {
+    requestAnimationFrame(() => {
+      const button = rootRef.current?.querySelector<HTMLButtonElement>(
+        `[data-queue-edit="${id}"]`,
+      );
+      button?.focus();
+    });
+  }
+
+  function beginEdit(item: QueuedPrompt) {
+    setEditingId(item.id);
+    setEditText(item.text);
+    setEditError(null);
+  }
+
+  function closeEdit(id: string) {
+    setEditingId(null);
+    setEditText('');
+    setEditError(null);
+    focusEditButton(id);
+  }
+
+  function saveEdit(id: string) {
+    const text = editText.trim();
+    if (text.length === 0) {
+      setEditError(EDIT_EMPTY);
+      return;
+    }
+    if (text.length > MAX_QUEUE_PROMPT_LENGTH) {
+      setEditError(EDIT_TOO_LONG);
+      return;
+    }
+    const error = onEdit(id, editText);
+    if (error !== null) {
+      setEditError(error);
+      return;
+    }
+    closeEdit(id);
+  }
+
+  function handleEditKeyDown(event: KeyboardEvent<HTMLTextAreaElement>, id: string) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeEdit(id);
+      return;
+    }
+    if (event.key === 'Enter' && !event.shiftKey) {
+      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      event.stopPropagation();
+      saveEdit(id);
+    }
+  }
+
+  const editing = editingId !== null;
+  const canSendNext = !busy && !cancelling && !locked && !editing;
+  const sendNextTitle = busy
+    ? 'Sends after this turn'
+    : cancelling
+      ? 'Stopping the current turn…'
+      : locked
+        ? 'Refreshing workspace state…'
+        : 'Send the first queued prompt now';
+
+  return (
+    <section
+      ref={rootRef}
+      className="followup-queue"
+      aria-label="Queued follow-ups"
+      data-testid="followup-queue"
+    >
+      <div className="followup-queue-head">
+        <span className="followup-queue-title" role="status" aria-live="polite">
+          <ListOrdered size={13} strokeWidth={1.8} aria-hidden="true" />
+          <span className="followup-queue-count">Queued ({items.length})</span>
+        </span>
+        {busy && !cancelling && (
+          <span className="followup-queue-note">Sends after this turn</span>
+        )}
+        <div className="followup-queue-head-actions">
+          {!busy && (
+            <button
+              type="button"
+              className="followup-queue-action followup-queue-send-next"
+              onClick={onSendNext}
+              disabled={!canSendNext}
+              title={sendNextTitle}
+              aria-label="Send next queued prompt"
+            >
+              <Play size={11} fill="currentColor" aria-hidden="true" />
+              <span>Send next</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="followup-queue-action followup-queue-clear"
+            onClick={onClear}
+            disabled={locked || editing}
+            title="Remove all queued prompts"
+            aria-label="Clear queued prompts"
+          >
+            <Trash2 size={12} strokeWidth={1.8} aria-hidden="true" />
+            <span>Clear</span>
+          </button>
+        </div>
+      </div>
+      <ol className="followup-queue-list">
+        {items.map((item, index) => {
+          const isEditing = editingId === item.id;
+          const position = index + 1;
+          if (isEditing) {
+            return (
+              <li
+                key={item.id}
+                className="followup-queue-row is-editing"
+                data-queue-item={item.id}
+              >
+                <textarea
+                  ref={editRef}
+                  className="followup-queue-edit-input"
+                  aria-label={`Edit queued prompt ${position}`}
+                  value={editText}
+                  rows={2}
+                  spellCheck={false}
+                  onChange={(event) => {
+                    setEditText(event.target.value);
+                    if (editError !== null) setEditError(null);
+                  }}
+                  onKeyDown={(event) => handleEditKeyDown(event, item.id)}
+                />
+                <div className="followup-queue-edit-actions">
+                  {editError !== null && (
+                    <span className="followup-queue-error" role="alert">
+                      {editError}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="button followup-queue-edit-cancel"
+                    onClick={() => closeEdit(item.id)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-primary followup-queue-edit-save"
+                    onClick={() => saveEdit(item.id)}
+                    disabled={editText.trim().length === 0}
+                    title="Save · Enter"
+                  >
+                    Save
+                  </button>
+                </div>
+              </li>
+            );
+          }
+          return (
+            <li
+              key={item.id}
+              className="followup-queue-row"
+              data-queue-item={item.id}
+              data-queue-index={index}
+            >
+              <span className="followup-queue-index" aria-hidden="true">
+                {position}
+              </span>
+              <span
+                className="followup-queue-text"
+                title={item.text}
+                data-queue-text={queuePreview(item.text)}
+              >
+                {queuePreview(item.text)}
+              </span>
+              <div className="followup-queue-row-actions">
+                <button
+                  type="button"
+                  className="followup-queue-icon followup-queue-move-up"
+                  aria-label={`Move queued prompt ${position} up`}
+                  title="Move up"
+                  disabled={index === 0 || editing}
+                  onClick={() => onMove(item.id, 'up')}
+                >
+                  <ChevronUp size={13} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="followup-queue-icon followup-queue-move-down"
+                  aria-label={`Move queued prompt ${position} down`}
+                  title="Move down"
+                  disabled={index === items.length - 1 || editing}
+                  onClick={() => onMove(item.id, 'down')}
+                >
+                  <ChevronDown size={13} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="followup-queue-icon followup-queue-edit"
+                  data-queue-edit={item.id}
+                  aria-label={`Edit queued prompt ${position}`}
+                  title="Edit queued prompt"
+                  disabled={editing}
+                  onClick={() => beginEdit(item)}
+                >
+                  <Pencil size={12} strokeWidth={1.8} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="followup-queue-icon followup-queue-remove"
+                  aria-label={`Remove queued prompt ${position}`}
+                  title="Remove from queue"
+                  disabled={editing}
+                  onClick={() => onRemove(item.id)}
+                >
+                  <X size={13} strokeWidth={1.9} aria-hidden="true" />
+                </button>
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+    </section>
+  );
+}

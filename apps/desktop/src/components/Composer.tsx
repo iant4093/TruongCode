@@ -1,6 +1,8 @@
 // Composer docked at the bottom of the workbench column: auto-growing textarea,
-// Send / Stop button, keyboard conventions (Enter sends, Shift+Enter newline,
-// Cmd/Ctrl+Enter sends), opencode-style `/` command and `@` workspace-file
+// Send / Queue / Stop buttons, keyboard conventions (Enter sends, Shift+Enter
+// newline, Cmd/Ctrl+Enter sends, Alt+Enter queues first; while a turn is
+// running Enter/Alt+Enter queue the prompt for auto-send after the turn —
+// T23), opencode-style `/` command and `@` workspace-file
 // popups, focus handling driven by `focusSignal`, and the composer-centric
 // toolbar: the optional Build/Plan agent dropdown, the model trigger (opens
 // the App-owned searchable model picker dialog) and the reasoning-variant
@@ -10,7 +12,9 @@
 // and ArrowDown on the last line walks forward again; multi-line caret
 // movement is never hijacked. Keyboard hints live in the textarea tooltip/aria
 // instead of persistent footer chatter; the footer's right side appears only
-// while a turn is busy or the view is syncing.
+// while a turn is busy or the view is syncing. While busy it also carries a
+// short `Enter queues · Shift+Enter newline` hint and a quiet Queue button next
+// to Stop, so queueing is discoverable without confusing it with Send.
 import {
   memo,
   useCallback,
@@ -29,6 +33,7 @@ import {
   ChevronsUpDown,
   FileText,
   Folder,
+  ListPlus,
   Plus,
   Square,
   Terminal,
@@ -44,6 +49,7 @@ import {
 } from '../contract';
 import {
   COMPOSER_PLACEHOLDER,
+  COMPOSER_QUEUE_PLACEHOLDER,
   MAX_COMPOSER_ITEMS,
   MAX_SLASH_ITEMS,
   applyMention,
@@ -53,6 +59,7 @@ import {
 } from '../lib/composer';
 import { caretOnFirstLine, caretOnLastLine, type HistoryDirection } from '../lib/drafts';
 import { describeError } from '../lib/format';
+import { MAX_QUEUE_ITEMS, resolveComposerSubmitAction } from '../lib/followups';
 import { isTauri } from '../lib/tauri';
 import { modelDisplayLabel, workspaceBasename } from '../lib/view';
 import { Dropdown } from './Dropdown';
@@ -108,6 +115,8 @@ function ComposerImpl({
   onMenuOpen,
   onAttachError,
   onSend,
+  onQueue,
+  queuedCount,
   onCancel,
   showProjectRow = false,
   showAgent = false,
@@ -166,6 +175,10 @@ function ComposerImpl({
   /** Surface an attach failure (outside workspace, unreadable file) as a toast. */
   onAttachError: (message: string) => void;
   onSend: () => void;
+  /** Queue the current draft as a follow-up (busy Enter / Alt+Enter / Queue). */
+  onQueue: () => void;
+  /** Number of prompts already queued for the active session (T23). */
+  queuedCount: number;
   onCancel: () => void;
   /** Show the OpenCode project/path row under the composer (new-thread drafts only). */
   showProjectRow?: boolean;
@@ -201,6 +214,8 @@ function ComposerImpl({
     [models, hiddenModelIds],
   );
   const projectName = workspaceBasename(workspacePath);
+  const hasText = value.trim().length > 0;
+  const queueFull = queuedCount >= MAX_QUEUE_ITEMS;
 
   // Close the compact agent menu on outside interaction; closing the pref
   // (Show agent OFF) also dismisses it so state never lingers.
@@ -595,11 +610,29 @@ function ComposerImpl({
 
     if (event.key !== 'Enter') return;
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-    const modifier = event.metaKey || event.ctrlKey;
-    if (event.shiftKey && !modifier) return;
-    if (event.altKey) return;
-    // While a turn is running, while syncing, or with an empty draft, Enter is
-    // an ordinary newline: sending is guarded, drafting stays possible.
+    // T23 queue semantics (pure + tested in lib/followups):
+    //  * Shift+Enter keeps its newline meaning (even while busy).
+    //  * While busy, Enter / Cmd/Ctrl+Enter / Alt+Enter queue the draft; the
+    //    send guard never drops it. Alt+Enter is the queue-first chord even
+    //    when idle (App enqueues and drains it immediately while idle).
+    //  * While idle, plain Enter / Cmd/Ctrl+Enter still sends directly.
+    const action = resolveComposerSubmitAction({
+      key: event.key,
+      shiftKey: event.shiftKey,
+      altKey: event.altKey,
+      metaOrCtrl: event.metaKey || event.ctrlKey,
+      busy,
+      locked,
+      hasText: value.trim().length > 0,
+    });
+    if (action === 'newline' || action === 'ignore') return;
+    if (action === 'queue') {
+      event.preventDefault();
+      onQueue();
+      return;
+    }
+    // Direct send while idle stays guarded by the existing canSend checks
+    // (syncing, pending permission, empty draft).
     if (busy || locked || !canSend) return;
     event.preventDefault();
     onSend();
@@ -674,7 +707,7 @@ function ComposerImpl({
           ref={textareaRef}
           className="composer-input"
           rows={1}
-          placeholder={COMPOSER_PLACEHOLDER}
+          placeholder={busy ? COMPOSER_QUEUE_PLACEHOLDER : COMPOSER_PLACEHOLDER}
           aria-label="Prompt"
           aria-autocomplete="list"
           aria-expanded={popupOpen}
@@ -682,7 +715,12 @@ function ComposerImpl({
           aria-activedescendant={
             popupOpen ? `${listId}-option-${active}` : undefined
           }
-          aria-keyshortcuts="Enter Meta+Enter Control+Enter"
+          aria-keyshortcuts="Enter Meta+Enter Control+Enter Alt+Enter"
+          title={
+            busy
+              ? 'Enter queues · Shift+Enter newline'
+              : 'Enter sends · Shift+Enter newline'
+          }
           spellCheck={spellcheck}
           value={value}
           onChange={(event) => {
@@ -823,20 +861,37 @@ function ComposerImpl({
           </div>
           <div className="composer-actions">
             {busy ? (
-              <button
-                type="button"
-                className="button button-danger-quiet composer-stop"
-                onClick={onCancel}
-                disabled={cancelling}
-                aria-label={cancelling ? 'Stopping…' : 'Stop'}
-                title="Stop the active turn"
-              >
-                {cancelling ? (
-                  <Spinner size={13} />
-                ) : (
-                  <Square size={10} fill="currentColor" aria-hidden="true" />
-                )}
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="button composer-queue"
+                  onClick={onQueue}
+                  disabled={locked || !hasText || queueFull}
+                  aria-label={queueFull ? 'Queue full' : 'Queue follow-up'}
+                  title={
+                    queueFull
+                      ? `Queue is full (${MAX_QUEUE_ITEMS})`
+                      : 'Queue follow-up · Enter'
+                  }
+                >
+                  <ListPlus size={14} strokeWidth={1.8} aria-hidden="true" />
+                  <span>Queue</span>
+                </button>
+                <button
+                  type="button"
+                  className="button button-danger-quiet composer-stop"
+                  onClick={onCancel}
+                  disabled={cancelling}
+                  aria-label={cancelling ? 'Stopping…' : 'Stop'}
+                  title="Stop the active turn"
+                >
+                  {cancelling ? (
+                    <Spinner size={13} />
+                  ) : (
+                    <Square size={10} fill="currentColor" aria-hidden="true" />
+                  )}
+                </button>
+              </>
             ) : (
               <button
                 type="submit"
@@ -852,7 +907,11 @@ function ComposerImpl({
         </div>
       </form>
       {(showProjectRow || busy || locked) && (
-        <div className={`composer-meta${showProjectRow ? '' : ' is-status-only'}`}>
+        <div
+          className={`composer-meta${
+            showProjectRow || (busy && !locked) ? '' : ' is-status-only'
+          }`}
+        >
           {showProjectRow && (
             <div className="composer-project">
               <button
@@ -877,6 +936,9 @@ function ComposerImpl({
                 {workspacePath || 'No workspace'}
               </span>
             </div>
+          )}
+          {busy && !locked && (
+            <span className="composer-hint">Enter queues · Shift+Enter newline</span>
           )}
           {(busy || locked) && (
             <span className="composer-status" role="status" aria-live="polite">
