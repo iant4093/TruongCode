@@ -83,7 +83,7 @@ pub use commands::{
     set_mcp_server_enabled, set_model, set_permission, set_reasoning_effort, set_subagent_model,
     set_title_model, set_worktree_startup, sign_out_mcp, skip_question, start_mcp_oauth,
     steer_prompt, steer_session_prompt, stop_session_turn, switch_mode, undo_snapshot,
-    upsert_mcp_server, workspace_relative_path, write_session_export,
+    upsert_mcp_server, workspace_file_stat, workspace_relative_path, write_session_export,
 };
 pub use dto::{
     ComposerCommand, ComposerMcpPrompt, ComposerMcpPromptArgument, ComposerMenu,
@@ -125,7 +125,8 @@ pub use updater::{
     check_update_feed, install_native_update, UpdateFeedStatus, UPDATE_PROGRESS_EVENT,
 };
 pub use workspace_files::{
-    WorkspaceFileContent, WorkspaceFileMatch, WorkspaceMedia, WorkspaceTreeListing,
+    WorkspaceFileContent, WorkspaceFileMatch, WorkspaceFileStat, WorkspaceMedia,
+    WorkspaceTreeListing,
 };
 pub use worktrees::{
     WorktreeCreateResult, WorktreeError, WorktreeInfo, WorktreeList, WorktreeSettings,
@@ -337,6 +338,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             search_workspace_files,
             read_workspace_file,
             read_workspace_media,
+            workspace_file_stat,
             list_workspace_tree,
             open_in_editors,
             open_in_editor,

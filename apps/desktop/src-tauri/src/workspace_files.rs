@@ -16,6 +16,15 @@
 //!   exact same workspace containment, validates the extension allowlist and
 //!   sniffs the magic bytes (PNG/JPEG/GIF/WebP/BMP/SVG) before returning
 //!   standard padded base64. Over-cap files are rejected, never truncated.
+//! * T83 extends the same command to audio (MP3/WAV/M4A/OGG/FLAC, 24 MiB cap),
+//!   video (MP4/WebM/MOV, 32 MiB cap) and PDF (32 MiB cap). Extension and
+//!   sniffed magic must still agree (an HTML page named `.mp3` is rejected),
+//!   and every category keeps its own clean over-cap error.
+//! * [`stat_file`] (T83) is a tiny, path-guarded `{path, exists, size,
+//!   mtime_ms}` probe the FileViewer polls for live refresh; it never returns
+//!   file bytes and rejects the same outside/traversal/symlink-escape paths.
+//!   [`read_file`] and [`read_media`] also report `mtime_ms` so the viewer can
+//!   detect changes without re-reading content.
 //!
 //! No writes, no shell, no arbitrary absolute paths, no network.
 
@@ -35,8 +44,20 @@ pub const MAX_QUICK_OPEN_RESULTS: usize = 50;
 pub const MAX_READ_BYTES: usize = 512 * 1024;
 /// Maximum bytes returned by the media preview read: 8 MiB (rejected above it).
 pub const MAX_MEDIA_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum bytes returned by the audio preview read: 24 MiB (rejected above it).
+pub const MAX_AUDIO_BYTES: usize = 24 * 1024 * 1024;
+/// Maximum bytes returned by the video preview read: 32 MiB (rejected above it).
+pub const MAX_VIDEO_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum bytes returned by the PDF preview read: 32 MiB (rejected above it).
+pub const MAX_PDF_BYTES: usize = 32 * 1024 * 1024;
 /// Clean error for an image over the media preview cap.
 pub const ERR_MEDIA_TOO_LARGE: &str = "File is too large to preview (max 8 MiB).";
+/// Clean error for audio over the preview cap.
+pub const ERR_AUDIO_TOO_LARGE: &str = "File is too large to preview (max 24 MiB).";
+/// Clean error for video over the preview cap.
+pub const ERR_VIDEO_TOO_LARGE: &str = "File is too large to preview (max 32 MiB).";
+/// Clean error for a PDF over the preview cap.
+pub const ERR_PDF_TOO_LARGE: &str = "File is too large to preview (max 32 MiB).";
 /// Maximum files returned by the T32 workspace Files tree listing.
 pub const MAX_TREE_FILES: usize = 2000;
 
@@ -69,6 +90,8 @@ pub struct WorkspaceFileContent {
     pub extension: Option<String>,
     pub language: Option<String>,
     pub size: u64,
+    /// File modification time in Unix epoch milliseconds (0 when unavailable).
+    pub mtime_ms: u64,
     pub truncated: bool,
     pub binary: bool,
     pub content: String,
@@ -77,18 +100,34 @@ pub struct WorkspaceFileContent {
 /// T59 image preview payload returned by `read_workspace_media`.
 ///
 /// `base64` is standard padded base64 of the whole file (no `data:` prefix);
-/// `bytes` is the decoded byte count. `mime` is always one of the allowlisted
-/// image types (`image/png`, `image/jpeg`, `image/gif`, `image/webp`,
-/// `image/bmp`, `image/svg+xml`) and matches both the extension and the
-/// sniffed magic bytes. Over-cap files are rejected, so there is no
-/// truncated media state.
+/// `bytes` is the decoded byte count and `mtime_ms` the file modification time
+/// in Unix epoch milliseconds. `mime` is always one of the allowlisted preview
+/// types (images, audio, video, PDF) and matches both the extension and the
+/// sniffed magic bytes. Over-cap files are rejected, so there is no truncated
+/// media state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceMedia {
     pub path: String,
     pub name: String,
     pub mime: String,
     pub bytes: u64,
+    /// File modification time in Unix epoch milliseconds (0 when unavailable).
+    pub mtime_ms: u64,
     pub base64: String,
+}
+
+/// T83 lightweight stat payload for the FileViewer live-refresh poll.
+///
+/// A missing or non-regular path inside the workspace is reported as
+/// `exists: false` with zero size/mtime. Paths outside the workspace,
+/// traversal attempts and symlinks escaping the workspace are rejected with the
+/// same clean containment errors as [`read_file`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFileStat {
+    pub path: String,
+    pub exists: bool,
+    pub size: u64,
+    pub mtime_ms: u64,
 }
 
 fn split_path(path: &str) -> (String, String) {
@@ -212,18 +251,20 @@ fn outside_error(raw: &str) -> String {
     format!("`{raw}` is outside the workspace; only workspace-relative files can be opened.")
 }
 
-/// Shared strict containment guard for the read-only file viewer and the T59
-/// media preview.
-///
-/// Relative paths only; no `..`/root/prefix components up front; the candidate
-/// is canonicalized and must stay under the canonical workspace root (so a
-/// symlink pointing outside is rejected); missing paths, the workspace root
-/// itself and directories are clean errors. Returns the canonical target, the
-/// normalized workspace-relative path and the target metadata.
-fn resolve_workspace_file(
-    root: &Path,
-    raw: &str,
-) -> Result<(PathBuf, String, fs::Metadata), String> {
+/// File modification time in Unix epoch milliseconds (0 when unavailable).
+fn modified_ms(metadata: &fs::Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Lexical half of the workspace containment guard: non-empty, relative only,
+/// no `..`/root/prefix components. Existence and symlink containment are
+/// checked after canonicalization by the callers.
+fn validate_relative_input(raw: &str) -> Result<(), String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("Choose a file to open.".to_owned());
@@ -241,9 +282,27 @@ fn resolve_workspace_file(
     {
         return Err(outside_error(raw));
     }
+    Ok(())
+}
+
+/// Shared strict containment guard for the read-only file viewer and the T59
+/// media preview.
+///
+/// Relative paths only; no `..`/root/prefix components up front; the candidate
+/// is canonicalized and must stay under the canonical workspace root (so a
+/// symlink pointing outside is rejected); missing paths, the workspace root
+/// itself and directories are clean errors. Returns the canonical target, the
+/// normalized workspace-relative path and the target metadata.
+fn resolve_workspace_file(
+    root: &Path,
+    raw: &str,
+) -> Result<(PathBuf, String, fs::Metadata), String> {
+    let raw = raw.trim();
+    validate_relative_input(raw)?;
     let root = fs::canonicalize(root).map_err(|_| {
         "The workspace folder is not available, so files cannot be opened.".to_owned()
     })?;
+    let input = Path::new(raw);
     let candidate = root.join(input);
     let canonical = fs::canonicalize(&candidate)
         .map_err(|_| format!("`{raw}` was not found in the workspace."))?;
@@ -307,22 +366,73 @@ pub fn read_file(root: &Path, raw: &str) -> Result<WorkspaceFileContent, String>
         extension,
         language,
         size,
+        mtime_ms: modified_ms(&metadata),
         truncated: truncated && !binary,
         binary,
         content: decoded.unwrap_or_default(),
     })
 }
 
-/// Map an allowlisted image extension to its MIME type.
-fn media_mime_for_extension(extension: &str) -> Option<&'static str> {
+/// Preview media category; each category has its own byte cap and error copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaCategory {
+    Image,
+    Audio,
+    Video,
+    Pdf,
+}
+
+impl MediaCategory {
+    /// Hard cap for one preview read (never truncated; over-cap is rejected).
+    fn max_bytes(self) -> usize {
+        match self {
+            MediaCategory::Image => MAX_MEDIA_BYTES,
+            MediaCategory::Audio => MAX_AUDIO_BYTES,
+            MediaCategory::Video => MAX_VIDEO_BYTES,
+            MediaCategory::Pdf => MAX_PDF_BYTES,
+        }
+    }
+
+    /// Human label used in the extension/magic mismatch error.
+    fn label(self) -> &'static str {
+        match self {
+            MediaCategory::Image => "image",
+            MediaCategory::Audio => "audio",
+            MediaCategory::Video => "video",
+            MediaCategory::Pdf => "PDF",
+        }
+    }
+}
+
+/// Map an allowlisted preview extension to its MIME type and category.
+fn media_type_for_extension(extension: &str) -> Option<(&'static str, MediaCategory)> {
     match extension {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
-        "webp" => Some("image/webp"),
-        "bmp" => Some("image/bmp"),
-        "svg" => Some("image/svg+xml"),
+        "png" => Some(("image/png", MediaCategory::Image)),
+        "jpg" | "jpeg" => Some(("image/jpeg", MediaCategory::Image)),
+        "gif" => Some(("image/gif", MediaCategory::Image)),
+        "webp" => Some(("image/webp", MediaCategory::Image)),
+        "bmp" => Some(("image/bmp", MediaCategory::Image)),
+        "svg" => Some(("image/svg+xml", MediaCategory::Image)),
+        "mp3" => Some(("audio/mpeg", MediaCategory::Audio)),
+        "wav" => Some(("audio/wav", MediaCategory::Audio)),
+        "m4a" => Some(("audio/mp4", MediaCategory::Audio)),
+        "ogg" => Some(("audio/ogg", MediaCategory::Audio)),
+        "flac" => Some(("audio/flac", MediaCategory::Audio)),
+        "mp4" => Some(("video/mp4", MediaCategory::Video)),
+        "webm" => Some(("video/webm", MediaCategory::Video)),
+        "mov" => Some(("video/quicktime", MediaCategory::Video)),
+        "pdf" => Some(("application/pdf", MediaCategory::Pdf)),
         _ => None,
+    }
+}
+
+/// Clean over-cap error for one media category.
+fn too_large_error(category: MediaCategory) -> String {
+    match category {
+        MediaCategory::Image => ERR_MEDIA_TOO_LARGE.to_owned(),
+        MediaCategory::Audio => ERR_AUDIO_TOO_LARGE.to_owned(),
+        MediaCategory::Video => ERR_VIDEO_TOO_LARGE.to_owned(),
+        MediaCategory::Pdf => ERR_PDF_TOO_LARGE.to_owned(),
     }
 }
 
@@ -370,7 +480,121 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
     }
 }
 
-/// MIME type implied by the first bytes of an allowlisted image, if any.
+/// MPEG audio frame sync: 11 set bits, a valid MPEG version/layer, a real
+/// bitrate index and a non-reserved sample-rate index. ID3v2-tagged files are
+/// accepted by their `ID3` header instead (a frame sync follows the tag).
+fn looks_like_mp3(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"ID3") {
+        return true;
+    }
+    if bytes.len() < 4 {
+        return false;
+    }
+    let first = bytes[0];
+    let second = bytes[1];
+    if first != 0xFF || (second & 0xE0) != 0xE0 {
+        return false;
+    }
+    let version = (second >> 3) & 0x03;
+    let layer = (second >> 1) & 0x03;
+    let bitrate_index = (bytes[2] >> 4) & 0x0F;
+    let sample_rate_index = (bytes[2] >> 2) & 0x03;
+    version != 0x01 && layer != 0x00 && bitrate_index != 0x0F && sample_rate_index != 0x03
+}
+
+/// RIFF/WAVE container (distinct from the RIFF/WEBP image).
+fn looks_like_wav(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE"
+}
+
+/// Ogg container (`OggS` capture pattern).
+fn looks_like_ogg(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"OggS")
+}
+
+/// Native FLAC stream marker.
+fn looks_like_flac(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"fLaC")
+}
+
+/// Audio-only ISO-BMFF major/compatible brands accepted for `.m4a`.
+const M4A_BRANDS: [&[u8; 4]; 5] = [b"M4A ", b"M4B ", b"M4P ", b"F4A ", b"F4B "];
+/// Video/generic ISO-BMFF major/compatible brands accepted for `.mp4`.
+const MP4_BRANDS: [&[u8; 4]; 18] = [
+    b"isom", b"iso2", b"iso3", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"M4V ",
+    b"M4VH", b"M4VP", b"dash", b"msnv", b"MSNV", b"F4V ", b"3gp4", b"3gp5",
+];
+
+/// ISO base media file format brands from an `ftyp` box at the start of the
+/// file: the major brand followed by any compatible brands (box-bounded).
+fn iso_ftyp_brands(bytes: &[u8]) -> Option<Vec<[u8; 4]>> {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return None;
+    }
+    let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if box_size < 12 || box_size > bytes.len() {
+        return None;
+    }
+    let mut major = [0u8; 4];
+    major.copy_from_slice(&bytes[8..12]);
+    let mut brands = vec![major];
+    let mut offset = 16;
+    let end = box_size.min(256);
+    while offset + 4 <= end {
+        let mut compatible = [0u8; 4];
+        compatible.copy_from_slice(&bytes[offset..offset + 4]);
+        brands.push(compatible);
+        offset += 4;
+    }
+    Some(brands)
+}
+
+/// True when an `ftyp` box lists at least one of `allowed` as major or
+/// compatible brand.
+fn iso_brand_listed(bytes: &[u8], allowed: &[&[u8; 4]]) -> bool {
+    iso_ftyp_brands(bytes).is_some_and(|brands| brands.iter().any(|brand| allowed.contains(&brand)))
+}
+
+/// `.m4a`: an MP4 container with an audio-only brand (`M4A `, `M4B `, …).
+fn looks_like_m4a(bytes: &[u8]) -> bool {
+    iso_brand_listed(bytes, &M4A_BRANDS)
+}
+
+/// `.mp4`: an ISO-BMFF `ftyp` box with a video/generic brand.
+fn looks_like_mp4(bytes: &[u8]) -> bool {
+    iso_brand_listed(bytes, &MP4_BRANDS)
+}
+
+/// `.mov`: an `ftyp` box with the QuickTime brand, or a classic QuickTime
+/// top-level atom (`moov`/`mdat`/`wide`/`free`/`skip`) when there is no `ftyp`.
+fn looks_like_mov(bytes: &[u8]) -> bool {
+    if iso_brand_listed(bytes, &[b"qt  "]) {
+        return true;
+    }
+    bytes.len() >= 8
+        && matches!(
+            &bytes[4..8],
+            b"moov" | b"mdat" | b"wide" | b"free" | b"skip"
+        )
+}
+
+/// WebM/Matroska EBML header magic (`1A 45 DF A3`).
+fn looks_like_webm(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
+}
+
+/// PDF header magic (`%PDF-`).
+fn looks_like_pdf(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"%PDF-")
+}
+
+/// MIME type implied by the first bytes of an allowlisted preview media file.
+///
+/// Every allowlisted MIME has a distinct signature here. The ISO-BMFF (`ftyp`)
+/// brands distinguish `.m4a` (audio brands) from `.mp4` (video/generic brands)
+/// and `.mov` (`qt  `), so renaming an MP4 to `.m4a` (or a generic `isom` M4A
+/// to `.mp4`) is a clean mismatch. WebM sniffing is the shared EBML header
+/// (Matroska-family files share it); the WebView still decides codec support.
 fn sniff_media_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         return Some("image/png");
@@ -387,20 +611,50 @@ fn sniff_media_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 14 && bytes.starts_with(b"BM") {
         return Some("image/bmp");
     }
+    if looks_like_mp3(bytes) {
+        return Some("audio/mpeg");
+    }
+    if looks_like_wav(bytes) {
+        return Some("audio/wav");
+    }
+    if looks_like_m4a(bytes) {
+        return Some("audio/mp4");
+    }
+    if looks_like_ogg(bytes) {
+        return Some("audio/ogg");
+    }
+    if looks_like_flac(bytes) {
+        return Some("audio/flac");
+    }
+    if looks_like_mp4(bytes) {
+        return Some("video/mp4");
+    }
+    if looks_like_mov(bytes) {
+        return Some("video/quicktime");
+    }
+    if looks_like_webm(bytes) {
+        return Some("video/webm");
+    }
+    if looks_like_pdf(bytes) {
+        return Some("application/pdf");
+    }
     if looks_like_svg(bytes) {
         return Some("image/svg+xml");
     }
     None
 }
 
-/// Read an allowlisted image for the T59 FileViewer Preview mode.
+/// Read an allowlisted image/audio/video/PDF file for the FileViewer Preview
+/// mode (T59 images + T83 audio/video/PDF).
 ///
 /// Same strict workspace containment as [`read_file`] (symlink escapes,
-/// absolute/`..` paths, missing files and directories are rejected). Only
-/// PNG/JPEG/GIF/WebP/BMP/SVG files are served; the file must be a regular
-/// file no larger than [`MAX_MEDIA_BYTES`] (over-cap files are rejected with
-/// [`ERR_MEDIA_TOO_LARGE`], never truncated) and its bytes must match the
-/// extension's MIME type. Returns standard padded base64; nothing is logged.
+/// absolute/`..` paths, missing files and directories are rejected). The
+/// extension allowlist maps to a MIME type and category-specific byte cap:
+/// images (PNG/JPEG/GIF/WebP/BMP/SVG) 8 MiB, audio (MP3/WAV/M4A/OGG/FLAC)
+/// 24 MiB, video (MP4/WebM/MOV) 32 MiB, PDF 32 MiB. Over-cap files are
+/// rejected with the category's clean error, never truncated, and the read
+/// itself is bounded at cap + 1 bytes. The bytes must sniff to the extension's
+/// MIME type. Returns standard padded base64; nothing is logged.
 pub fn read_media(root: &Path, raw: &str) -> Result<WorkspaceMedia, String> {
     let raw = raw.trim();
     let (canonical, path, metadata) = resolve_workspace_file(root, raw)?;
@@ -413,37 +667,98 @@ pub fn read_media(root: &Path, raw: &str) -> Result<WorkspaceMedia, String> {
         .and_then(|value| value.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let Some(mime) = media_mime_for_extension(&extension) else {
+    let Some((mime, category)) = media_type_for_extension(&extension) else {
         return Err(format!(
-            "`{raw}` isn't a supported image type. Only PNG, JPEG, GIF, WebP, BMP and SVG images can be previewed."
+            "`{raw}` isn't a supported preview type. Only images (PNG, JPEG, GIF, WebP, BMP, SVG), audio (MP3, WAV, M4A, OGG, FLAC), video (MP4, WebM, MOV) and PDF files can be previewed."
         ));
     };
-    if metadata.len() > MAX_MEDIA_BYTES as u64 {
-        return Err(ERR_MEDIA_TOO_LARGE.to_owned());
+    let max_bytes = category.max_bytes();
+    if metadata.len() > max_bytes as u64 {
+        return Err(too_large_error(category));
     }
     let mut file =
         fs::File::open(&canonical).map_err(|error| format!("Could not open `{raw}`: {error}"))?;
-    let mut bytes: Vec<u8> =
-        Vec::with_capacity(metadata.len().min(MAX_MEDIA_BYTES as u64) as usize);
+    let mut bytes: Vec<u8> = Vec::with_capacity(metadata.len().min(max_bytes as u64) as usize);
     file.by_ref()
-        .take((MAX_MEDIA_BYTES + 1) as u64)
+        .take((max_bytes + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("Could not read `{raw}`: {error}"))?;
-    if bytes.len() > MAX_MEDIA_BYTES {
-        return Err(ERR_MEDIA_TOO_LARGE.to_owned());
+    if bytes.len() > max_bytes {
+        return Err(too_large_error(category));
     }
     if bytes.is_empty() {
         return Err(format!("`{raw}` is empty."));
     }
     if sniff_media_mime(&bytes) != Some(mime) {
-        return Err(format!("`{raw}` does not match its image file type."));
+        return Err(format!(
+            "`{raw}` does not match its {} file type.",
+            category.label()
+        ));
     }
     Ok(WorkspaceMedia {
         path,
         name,
         mime: mime.to_owned(),
         bytes: bytes.len() as u64,
+        mtime_ms: modified_ms(&metadata),
         base64: encode_base64(&bytes),
+    })
+}
+
+/// T83 lightweight stat probe for the FileViewer live-refresh poll.
+///
+/// Same lexical + canonical workspace containment as [`read_file`] (absolute
+/// and `..` paths rejected up front; symlink escapes rejected after
+/// canonicalization). A missing or non-regular path inside the workspace
+/// returns `exists: false` with zero `size`/`mtime_ms`, so a poll can notice a
+/// deletion without treating it as an error. Never reads file bytes and never
+/// returns anything outside the workspace.
+pub fn stat_file(root: &Path, raw: &str) -> Result<WorkspaceFileStat, String> {
+    let raw = raw.trim();
+    validate_relative_input(raw)?;
+    let root = fs::canonicalize(root).map_err(|_| {
+        "The workspace folder is not available, so files cannot be opened.".to_owned()
+    })?;
+    let normalized =
+        opencode_core::normalize_path(&opencode_core::path_util::normalize_lexical(Path::new(raw)));
+    let missing = |path: String| WorkspaceFileStat {
+        path,
+        exists: false,
+        size: 0,
+        mtime_ms: 0,
+    };
+    let candidate = root.join(Path::new(raw));
+    let canonical = match fs::canonicalize(&candidate) {
+        Ok(path) => path,
+        // Missing inside the workspace (or a broken symlink): a clean
+        // `exists: false` rather than an error. Non-NotFound failures (e.g.
+        // permissions) are reported the same way so polling stays quiet.
+        Err(_) => return Ok(missing(normalized)),
+    };
+    if !canonical.starts_with(&root) {
+        return Err(outside_error(raw));
+    }
+    let relative = canonical
+        .strip_prefix(&root)
+        .map_err(|_| outside_error(raw))?;
+    if relative.as_os_str().is_empty() {
+        return Err(
+            "Choose a file inside the workspace, not the workspace folder itself.".to_owned(),
+        );
+    }
+    let path = opencode_core::normalize_path(relative);
+    let metadata = match fs::metadata(&canonical) {
+        Ok(metadata) => metadata,
+        Err(_) => return Ok(missing(path)),
+    };
+    if !metadata.is_file() {
+        return Ok(missing(path));
+    }
+    Ok(WorkspaceFileStat {
+        path,
+        exists: true,
+        size: metadata.len(),
+        mtime_ms: modified_ms(&metadata),
     })
 }
 
@@ -530,6 +845,7 @@ mod tests {
             "export function App() {\n  return <div>Hello</div>;\n}\n"
         );
         assert_eq!(file.size, file.content.len() as u64);
+        assert!(file.mtime_ms > 0, "read_file reports the file mtime");
         assert!(!file.truncated && !file.binary);
 
         let readme = read_file(root.path(), "README.md").expect("read readme");
@@ -757,11 +1073,12 @@ mod tests {
         let root = media_fixture();
         let unsupported = read_media(root.path(), "notes.txt").expect_err("txt rejected");
         assert!(
-            unsupported.contains("isn't a supported image type"),
+            unsupported.contains("isn't a supported preview type"),
             "{unsupported}"
         );
         assert!(
-            unsupported.contains("PNG, JPEG, GIF, WebP, BMP and SVG"),
+            unsupported
+                .contains("audio (MP3, WAV, M4A, OGG, FLAC), video (MP4, WebM, MOV) and PDF"),
             "{unsupported}"
         );
         let extensionless = read_media(root.path(), "notes").expect_err("missing rejected");
@@ -906,5 +1223,466 @@ mod tests {
         let alias = read_media(root.path(), "alias.png").expect("inside symlink allowed");
         assert_eq!(alias.path, "pixel.png");
         assert_eq!(alias.mime, "image/png");
+    }
+
+    // -----------------------------------------------------------------------
+    // T83 — audio, video and PDF preview media + live-refresh stat
+    // -----------------------------------------------------------------------
+
+    /// Minimal ID3v2-tagged MP3 header plus one MPEG-1 Layer III frame sync.
+    const MP3_ID3: &[u8] = b"ID3\x04\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x00";
+    /// MPEG-1 Layer III frame-sync-only MP3 start (`FF FB 90 00`).
+    const MP3_FRAME: &[u8] = &[0xFF, 0xFB, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00];
+    /// RIFF/WAVE header.
+    const WAV_BYTES: &[u8] = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00";
+    /// 24-byte `ftyp` box: major brand `M4A `, compatible `M4A ` + `isom`.
+    const M4A_BYTES: &[u8] = &[
+        0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'M', b'4', b'A', b' ', 0x00, 0x00, 0x00,
+        0x00, b'M', b'4', b'A', b' ', b'i', b's', b'o', b'm',
+    ];
+    /// Ogg capture pattern + minimal page header.
+    const OGG_BYTES: &[u8] = b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00";
+    /// Native FLAC stream marker + STREAMINFO size prefix.
+    const FLAC_BYTES: &[u8] = b"fLaC\x00\x00\x00\x22";
+    /// 24-byte `ftyp` box: major brand `isom`, compatible `isom` + `mp42`.
+    const MP4_BYTES: &[u8] = &[
+        0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0x00, 0x00, 0x02,
+        0x00, b'i', b's', b'o', b'm', b'm', b'p', b'4', b'2',
+    ];
+    /// EBML header with a `webm` DocType.
+    const WEBM_BYTES: &[u8] = &[
+        0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01, 0x42, 0x82, 0x84, b'w', b'e', b'b',
+        b'm',
+    ];
+    /// 20-byte `ftyp` box with the QuickTime `qt  ` brand.
+    const MOV_BYTES: &[u8] = &[
+        0x00, 0x00, 0x00, 0x14, b'f', b't', b'y', b'p', b'q', b't', b' ', b' ', 0x00, 0x00, 0x00,
+        0x00, b'q', b't', b' ', b' ',
+    ];
+    /// Minimal PDF document header/body.
+    const PDF_BYTES: &[u8] =
+        b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n";
+
+    fn t83_media_fixture() -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("root");
+        for (name, bytes) in [
+            ("song.mp3", MP3_ID3),
+            ("frame.mp3", MP3_FRAME),
+            ("sound.wav", WAV_BYTES),
+            ("track.m4a", M4A_BYTES),
+            ("clip.ogg", OGG_BYTES),
+            ("lossless.flac", FLAC_BYTES),
+            ("movie.mp4", MP4_BYTES),
+            ("clip.webm", WEBM_BYTES),
+            ("film.mov", MOV_BYTES),
+            ("doc.pdf", PDF_BYTES),
+        ] {
+            fs::write(root.path().join(name), bytes).expect("write media fixture");
+        }
+        root
+    }
+
+    #[test]
+    fn media_serves_audio_video_and_pdf_with_matching_mime_base64_and_mtime() {
+        let root = t83_media_fixture();
+        let cases: [(&str, &str, &[u8]); 10] = [
+            ("song.mp3", "audio/mpeg", MP3_ID3),
+            ("frame.mp3", "audio/mpeg", MP3_FRAME),
+            ("sound.wav", "audio/wav", WAV_BYTES),
+            ("track.m4a", "audio/mp4", M4A_BYTES),
+            ("clip.ogg", "audio/ogg", OGG_BYTES),
+            ("lossless.flac", "audio/flac", FLAC_BYTES),
+            ("movie.mp4", "video/mp4", MP4_BYTES),
+            ("clip.webm", "video/webm", WEBM_BYTES),
+            ("film.mov", "video/quicktime", MOV_BYTES),
+            ("doc.pdf", "application/pdf", PDF_BYTES),
+        ];
+        for (name, mime, raw) in cases {
+            let media = read_media(root.path(), name).expect(name);
+            assert_eq!(media.path, name);
+            assert_eq!(media.name, name);
+            assert_eq!(media.mime, mime, "mime for {name}");
+            assert_eq!(media.bytes, raw.len() as u64, "bytes for {name}");
+            assert!(media.mtime_ms > 0, "mtime for {name}");
+            assert_eq!(media.base64, encode_base64(raw), "base64 for {name}");
+            assert_eq!(
+                crate::attachments::decode_base64(&media.base64).expect("valid base64"),
+                raw,
+                "decoded bytes for {name}"
+            );
+        }
+        // Uppercase extensions are accepted via the lowercased extension.
+        fs::write(root.path().join("TRACK.MP4"), MP4_BYTES).expect("upper mp4");
+        assert_eq!(
+            read_media(root.path(), "TRACK.MP4").expect("upper").mime,
+            "video/mp4"
+        );
+        fs::write(root.path().join("DOC.PDF"), PDF_BYTES).expect("upper pdf");
+        assert_eq!(
+            read_media(root.path(), "DOC.PDF").expect("upper").mime,
+            "application/pdf"
+        );
+        // Classic QuickTime without an ftyp box (top-level mdat atom) is
+        // accepted for .mov only.
+        let classic_mov = b"\x00\x00\x00\x14mdat\x00\x00\x00\x00";
+        fs::write(root.path().join("classic.mov"), classic_mov).expect("classic mov");
+        assert_eq!(
+            read_media(root.path(), "classic.mov")
+                .expect("classic mov")
+                .mime,
+            "video/quicktime"
+        );
+    }
+
+    #[test]
+    fn media_sniffs_audio_video_and_pdf_magic_strictly() {
+        // MP3: ID3 tag or a valid MPEG frame sync; reserved fields are rejected.
+        assert!(looks_like_mp3(MP3_ID3));
+        assert!(looks_like_mp3(&[0xFF, 0xFB, 0x90, 0x00]));
+        assert!(looks_like_mp3(&[0xFF, 0xF3, 0x44, 0x00]));
+        assert!(looks_like_mp3(&[0xFF, 0xFA, 0x90, 0x00]));
+        assert!(!looks_like_mp3(&[0xFF, 0xF8, 0x00, 0x00]), "reserved layer");
+        assert!(
+            !looks_like_mp3(&[0xFF, 0xFB, 0xF0, 0x00]),
+            "invalid bitrate index"
+        );
+        assert!(
+            !looks_like_mp3(&[0xFF, 0xFB, 0x9C, 0x00]),
+            "reserved sample rate"
+        );
+        assert!(!looks_like_mp3(&[0xFF, 0xD8, 0xFF, 0xE0]), "jpeg not mp3");
+        assert!(
+            !looks_like_mp3(&[0xFF, 0xE9, 0x90, 0x00]),
+            "reserved version"
+        );
+        // RIFF distinguishes WAVE audio from WEBP images.
+        assert!(looks_like_wav(WAV_BYTES));
+        assert!(!looks_like_wav(b"RIFF\x24\x00\x00\x00WEBPVP8 "));
+        assert!(!looks_like_wav(b"RIFF\x24\x00\x00\x00AVI LIST"));
+        assert!(looks_like_ogg(OGG_BYTES));
+        assert!(!looks_like_ogg(b"Ogg"));
+        assert!(looks_like_flac(FLAC_BYTES));
+        assert!(!looks_like_flac(b"fLa"));
+        // ISO-BMFF brands separate audio M4A, generic/video MP4 and QuickTime.
+        assert!(looks_like_m4a(M4A_BYTES));
+        // An audio-only M4A (no generic `isom` compatible brand) is not an
+        // MP4; the shared fixture also lists `isom`, but sniffing checks the
+        // audio brand first so it is still served as `audio/mp4`.
+        let audio_only_m4a = &[
+            0x00, 0x00, 0x00, 0x14, b'f', b't', b'y', b'p', b'M', b'4', b'A', b' ', 0x00, 0x00,
+            0x00, 0x00, b'M', b'4', b'A', b' ',
+        ];
+        assert!(looks_like_m4a(audio_only_m4a));
+        assert!(!looks_like_mp4(audio_only_m4a));
+        assert!(looks_like_mp4(MP4_BYTES));
+        assert!(!looks_like_m4a(MP4_BYTES), "isom is not M4A");
+        assert!(looks_like_mov(MOV_BYTES));
+        assert!(!looks_like_mp4(MOV_BYTES));
+        assert!(!looks_like_m4a(MOV_BYTES));
+        assert!(looks_like_mov(b"\x00\x00\x00\x14mdat\x00\x00\x00\x00"));
+        assert!(!looks_like_mov(b"<html><body>hi</body></html>"));
+        // A bogus ftyp box (size past EOF) never matches.
+        let mut bogus = MP4_BYTES.to_vec();
+        bogus[0..4].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        assert!(!looks_like_mp4(&bogus));
+        assert!(!looks_like_m4a(&bogus));
+        // EBML and PDF headers.
+        assert!(looks_like_webm(WEBM_BYTES));
+        assert!(!looks_like_webm(b"<html></html>"));
+        assert!(looks_like_pdf(PDF_BYTES));
+        assert!(!looks_like_pdf(b"%PDF"));
+        assert_eq!(sniff_media_mime(M4A_BYTES), Some("audio/mp4"));
+        assert_eq!(sniff_media_mime(MP4_BYTES), Some("video/mp4"));
+        assert_eq!(sniff_media_mime(MOV_BYTES), Some("video/quicktime"));
+        assert_eq!(sniff_media_mime(PDF_BYTES), Some("application/pdf"));
+    }
+
+    #[test]
+    fn media_rejects_audio_video_pdf_extension_magic_mismatches_and_corrupt_files() {
+        let root = t83_media_fixture();
+        // Every cross-type rename / HTML masquerade is rejected with the
+        // offending category in the error and no payload returned.
+        let mismatch_cases: [(&str, &[u8], &str); 17] = [
+            (
+                "fake.mp3",
+                b"<html><script>alert(1)</script></html>",
+                "does not match its audio file type",
+            ),
+            (
+                "png.mp3",
+                &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+                "does not match its audio file type",
+            ),
+            (
+                "html.wav",
+                b"<html></html>",
+                "does not match its audio file type",
+            ),
+            (
+                "webp.wav",
+                b"RIFF\x24\x00\x00\x00WEBPVP8 ",
+                "does not match its audio file type",
+            ),
+            ("mp4.m4a", MP4_BYTES, "does not match its audio file type"),
+            ("mov.m4a", MOV_BYTES, "does not match its audio file type"),
+            ("mp3.ogg", MP3_ID3, "does not match its audio file type"),
+            ("ogg.flac", OGG_BYTES, "does not match its audio file type"),
+            (
+                "fake.mp4",
+                b"<html></html>",
+                "does not match its video file type",
+            ),
+            ("m4a.mp4", M4A_BYTES, "does not match its video file type"),
+            ("mov.mp4", MOV_BYTES, "does not match its video file type"),
+            ("webm.mp4", WEBM_BYTES, "does not match its video file type"),
+            ("mp4.webm", MP4_BYTES, "does not match its video file type"),
+            ("mp3.mov", MP3_ID3, "does not match its video file type"),
+            (
+                "png.pdf",
+                &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+                "does not match its PDF file type",
+            ),
+            (
+                "html.pdf",
+                b"<html></html>",
+                "does not match its PDF file type",
+            ),
+            ("mp3.png", MP3_ID3, "does not match its image file type"),
+        ];
+        for (name, bytes, expected) in mismatch_cases {
+            fs::write(root.path().join(name), bytes).expect("mismatch fixture");
+            let error = read_media(root.path(), name).expect_err("mismatch rejected");
+            assert!(
+                error.contains(expected),
+                "{name}: expected {expected:?}, got {error:?}"
+            );
+            assert!(!error.contains("base64"), "{name}: no payload in error");
+        }
+        // Truncated / corrupt containers are clean mismatches or empty errors.
+        for (name, bytes) in [
+            ("truncated.mp4", b"ftyp".as_slice()),
+            ("short.m4a", b"\x00\x00\x00\x0cftyp".as_slice()),
+            ("truncated.mp3", &[0xFF, 0xFB][..]),
+            ("header.pdf", b"%PDF".as_slice()),
+            ("garbage.mov", b"not a movie".as_slice()),
+        ] {
+            fs::write(root.path().join(name), bytes).expect("corrupt fixture");
+            let error = read_media(root.path(), name).expect_err("corrupt rejected");
+            assert!(
+                error.contains("does not match its"),
+                "{name}: expected mismatch, got {error:?}"
+            );
+        }
+        for name in ["empty.mp3", "empty.mp4", "empty.pdf"] {
+            fs::write(root.path().join(name), []).expect("empty fixture");
+            let error = read_media(root.path(), name).expect_err("empty rejected");
+            assert!(error.contains("is empty"), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn media_audio_video_pdf_reject_over_cap_and_accept_exactly_the_cap() {
+        let root = tempfile::tempdir().expect("root");
+        let cases: [(&str, usize, &[u8], &str, &str); 3] = [
+            (
+                "big.mp3",
+                MAX_AUDIO_BYTES,
+                MP3_ID3,
+                "audio/mpeg",
+                ERR_AUDIO_TOO_LARGE,
+            ),
+            (
+                "big.mp4",
+                MAX_VIDEO_BYTES,
+                MP4_BYTES,
+                "video/mp4",
+                ERR_VIDEO_TOO_LARGE,
+            ),
+            (
+                "big.pdf",
+                MAX_PDF_BYTES,
+                PDF_BYTES,
+                "application/pdf",
+                ERR_PDF_TOO_LARGE,
+            ),
+        ];
+        for (name, cap, prefix, mime, expected_error) in cases {
+            let mut oversized = vec![0u8; cap + 1];
+            oversized[..prefix.len()].copy_from_slice(prefix);
+            fs::write(root.path().join(name), &oversized).expect("oversized");
+            let error = read_media(root.path(), name).expect_err("over cap rejected");
+            assert_eq!(error, expected_error, "{name}");
+            drop(oversized);
+
+            // Exactly at the cap is accepted whole (never truncated).
+            let mut at_cap = vec![0u8; cap];
+            at_cap[..prefix.len()].copy_from_slice(prefix);
+            fs::write(root.path().join(name), &at_cap).expect("at cap");
+            let media = read_media(root.path(), name).expect("at cap allowed");
+            assert_eq!(media.bytes, cap as u64, "{name}");
+            assert_eq!(media.mime, mime, "{name}");
+            assert_eq!(
+                crate::attachments::decode_base64(&media.base64)
+                    .expect("valid base64")
+                    .len(),
+                cap,
+                "{name}"
+            );
+            drop(at_cap);
+            fs::remove_file(root.path().join(name)).expect("cleanup");
+        }
+        assert_eq!(
+            ERR_AUDIO_TOO_LARGE,
+            "File is too large to preview (max 24 MiB)."
+        );
+        assert_eq!(
+            ERR_VIDEO_TOO_LARGE,
+            "File is too large to preview (max 32 MiB)."
+        );
+        assert_eq!(
+            ERR_PDF_TOO_LARGE,
+            "File is too large to preview (max 32 MiB)."
+        );
+    }
+
+    #[test]
+    fn media_t83_rejects_outside_missing_directory_and_symlink_escapes() {
+        let root = t83_media_fixture();
+        let outside = tempfile::tempdir().expect("outside");
+        for (name, bytes) in [
+            ("secret.mp3", MP3_ID3),
+            ("secret.mp4", MP4_BYTES),
+            ("secret.pdf", PDF_BYTES),
+        ] {
+            let outside_file = outside.path().join(name);
+            fs::write(&outside_file, bytes).expect("outside fixture");
+            let raw = outside_file.to_str().expect("utf8 path");
+            for bad in [
+                raw.to_owned(),
+                format!("../outside/{name}"),
+                format!("sub/../../outside/{name}"),
+            ] {
+                let error = read_media(root.path(), &bad).expect_err("outside rejected");
+                assert!(
+                    error.contains("outside the workspace"),
+                    "bad {bad}: {error}"
+                );
+            }
+            let missing = read_media(root.path(), &format!("missing-{name}")).expect_err("missing");
+            assert!(missing.contains("was not found"), "{missing}");
+        }
+        fs::create_dir(root.path().join("folder.mp4")).expect("dir named mp4");
+        let folder = read_media(root.path(), "folder.mp4").expect_err("directory rejected");
+        assert!(folder.contains("folder, not a file"), "{folder}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let secret_pdf = outside.path().join("secret.pdf");
+            symlink(&secret_pdf, root.path().join("escape.pdf")).expect("symlink pdf");
+            let error = read_media(root.path(), "escape.pdf").expect_err("symlink escape");
+            assert!(error.contains("outside the workspace"), "{error}");
+            let secret_mp3 = outside.path().join("secret.mp3");
+            symlink(&secret_mp3, root.path().join("escape.mp3")).expect("symlink mp3");
+            let error = read_media(root.path(), "escape.mp3").expect_err("symlink escape");
+            assert!(error.contains("outside the workspace"), "{error}");
+            // A symlink that stays inside the workspace resolves to its
+            // canonical workspace-relative target.
+            symlink(root.path().join("doc.pdf"), root.path().join("alias.pdf")).expect("alias pdf");
+            let alias = read_media(root.path(), "alias.pdf").expect("inside symlink allowed");
+            assert_eq!(alias.path, "doc.pdf");
+            assert_eq!(alias.mime, "application/pdf");
+        }
+    }
+
+    #[test]
+    fn stat_file_reports_size_mtime_existence_and_guards_paths() {
+        let root = media_fixture();
+        let before = stat_file(root.path(), "notes.txt").expect("stat notes");
+        assert_eq!(before.path, "notes.txt");
+        assert!(before.exists);
+        assert_eq!(before.size, 10);
+        assert!(before.mtime_ms > 0);
+        let metadata = fs::metadata(root.path().join("notes.txt")).expect("metadata");
+        let expected_mtime = metadata
+            .modified()
+            .expect("modified")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("epoch")
+            .as_millis() as u64;
+        assert_eq!(before.mtime_ms, expected_mtime, "mtime_ms matches fs");
+        // `./` is normalized and resolves to the same workspace-relative path.
+        let dotted = stat_file(root.path(), "./notes.txt").expect("stat dotted");
+        assert_eq!(dotted.path, "notes.txt");
+        assert!(dotted.exists);
+        // Rewriting the file changes size; mtime never goes backwards.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(root.path().join("notes.txt"), "plain text, updated!").expect("rewrite");
+        let after = stat_file(root.path(), "notes.txt").expect("stat after");
+        assert!(after.exists);
+        assert_eq!(after.size, 20);
+        assert!(after.mtime_ms >= before.mtime_ms);
+        // Missing paths and non-regular paths are `exists: false`, not errors.
+        let missing = stat_file(root.path(), "gone.txt").expect("missing stat");
+        assert!(!missing.exists);
+        assert_eq!(missing.path, "gone.txt");
+        assert_eq!(missing.size, 0);
+        assert_eq!(missing.mtime_ms, 0);
+        fs::create_dir(root.path().join("subdir")).expect("subdir");
+        let dir = stat_file(root.path(), "subdir").expect("dir stat");
+        assert!(!dir.exists);
+        assert_eq!(dir.path, "subdir");
+        let empty = stat_file(root.path(), "   ").expect_err("blank rejected");
+        assert_eq!(empty, "Choose a file to open.");
+        let root_itself = stat_file(root.path(), ".").expect_err("root rejected");
+        assert!(
+            root_itself.contains("workspace folder itself"),
+            "{root_itself}"
+        );
+
+        // Containment: absolute, traversal and outside symlinks are rejected
+        // exactly like read_file/read_media.
+        let outside = tempfile::tempdir().expect("outside");
+        let outside_file = outside.path().join("secret.txt");
+        fs::write(&outside_file, "secret").expect("outside secret");
+        for bad in [
+            "/etc/passwd",
+            outside_file.to_str().expect("utf8 path"),
+            "../outside/secret.txt",
+            "src/../../outside.txt",
+        ] {
+            let error = stat_file(root.path(), bad).expect_err("outside rejected");
+            assert!(
+                error.contains("outside the workspace"),
+                "bad {bad:?} → {error}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&outside_file, root.path().join("escape.txt")).expect("escape symlink");
+            let error = stat_file(root.path(), "escape.txt").expect_err("escape rejected");
+            assert!(error.contains("outside the workspace"), "{error}");
+            symlink(root.path().join("notes.txt"), root.path().join("alias.txt"))
+                .expect("alias symlink");
+            let alias = stat_file(root.path(), "alias.txt").expect("inside symlink");
+            assert!(alias.exists);
+            assert_eq!(alias.path, "notes.txt");
+            assert_eq!(alias.size, after.size);
+            symlink(
+                root.path().join("nowhere.txt"),
+                root.path().join("dangling.txt"),
+            )
+            .expect("dangling symlink");
+            let dangling = stat_file(root.path(), "dangling.txt").expect("dangling stat");
+            assert!(!dangling.exists);
+        }
+        // A missing workspace root is a clean error (not a fake stat).
+        let no_root = stat_file(&root.path().join("no-such-root"), "notes.txt")
+            .expect_err("missing workspace rejected");
+        assert!(
+            no_root.contains("workspace folder is not available"),
+            "{no_root}"
+        );
     }
 }

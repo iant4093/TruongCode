@@ -7085,6 +7085,52 @@ export function App() {
     if (ref.current.fileViewerPath.length > 0) void loadFileViewer(ref.current.fileViewerPath);
   }
 
+  /**
+   * T83 live refresh: re-read the open FileViewer file in place without
+   * clearing the current snapshot (so the preview doesn't flash empty and the
+   * Preview/Source choice survives). Shares `fileViewerRequestRef` with
+   * load/switch/close so a stale refresh can never overwrite a newer file, and
+   * returns the fresh snapshot so the viewer can rebase its stat poll at once.
+   */
+  async function refreshFileViewer(): Promise<WorkspaceFileContent | null> {
+    const cur = ref.current;
+    const path = cur.fileViewerPath;
+    if (!cur.fileViewerOpen || path.length === 0) return null;
+    const token = ++fileViewerRequestRef.current;
+    try {
+      const file = await readWorkspaceFile(path);
+      if (
+        token !== fileViewerRequestRef.current ||
+        !ref.current.fileViewerOpen ||
+        ref.current.fileViewerPath !== path
+      ) {
+        return null;
+      }
+      update((s) => ({
+        ...s,
+        fileViewerLoading: false,
+        fileViewerFile: file,
+        fileViewerError: null,
+      }));
+      return file;
+    } catch (reason) {
+      if (
+        token !== fileViewerRequestRef.current ||
+        !ref.current.fileViewerOpen ||
+        ref.current.fileViewerPath !== path
+      ) {
+        return null;
+      }
+      update((s) => ({
+        ...s,
+        fileViewerLoading: false,
+        fileViewerFile: null,
+        fileViewerError: describeError(reason),
+      }));
+      return null;
+    }
+  }
+
   function closeFileViewer() {
     if (!ref.current.fileViewerOpen) return;
     fileViewerRequestRef.current += 1;
@@ -11477,6 +11523,7 @@ export function App() {
               revealLabel={REVEAL_LABEL}
               onClose={closeFileViewer}
               onRetry={retryFileViewer}
+              onRefresh={refreshFileViewer}
               onOpenInEditor={(path, editorId) => {
                 void handleOpenInEditor(path, editorId);
               }}

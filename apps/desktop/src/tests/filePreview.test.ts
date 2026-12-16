@@ -3,19 +3,36 @@
 import { describe, expect, it } from 'vitest';
 import type { WorkspaceFileContent } from '../contract';
 import {
+  AUDIO_PLAYBACK_ERROR,
   HTML_SANDBOX_NOTICE,
   MALFORMED_TABLE_NOTICE,
   MAX_TABLE_COLUMNS,
   MAX_TABLE_ROWS,
+  PDF_VIEWER_NOTICE,
+  PREVIEW_AUDIO_MIMES,
+  PREVIEW_PDF_MIMES,
+  PREVIEW_VIDEO_MIMES,
+  QUICKTIME_MIME,
   TRUNCATED_PREVIEW_NOTICE,
+  VIDEO_PLAYBACK_ERROR,
+  autoRefreshAllowed,
   classifyPreviewLink,
   defaultFileViewMode,
+  formatMediaDuration,
   htmlPreviewModel,
   imagePreviewMeta,
+  isMediaPreviewKind,
+  isPreviewAudioMime,
   isPreviewImageMime,
+  isPreviewMediaMime,
+  isPreviewPdfMime,
+  isPreviewVideoMime,
   markdownPreviewModel,
   mediaDataUrl,
+  mediaKindForMime,
+  mediaPreviewMeta,
   parseDelimitedTable,
+  quicktimeBlobUrl,
   previewKindForFile,
   previewKindLabel,
   previewToggleVisible,
@@ -33,6 +50,7 @@ const file = (overrides: Partial<WorkspaceFileContent> = {}): WorkspaceFileConte
   extension: 'md',
   language: 'Markdown',
   size: 128,
+  mtime_ms: 1_700_000_000_000,
   truncated: false,
   binary: false,
   content: '# Demo\n',
@@ -77,11 +95,33 @@ describe('T59 preview kind detection', () => {
   });
 
   it('keeps unsupported files, binary text files and missing files on the raw Source view', () => {
-    for (const name of ['notes.txt', 'main.rs', 'data.json', 'config.toml', 'doc.pdf', 'book.xlsx']) {
+    for (const name of ['notes.txt', 'main.rs', 'data.json', 'config.toml', 'book.xlsx', 'archive.zip', 'song.aac']) {
       expect(previewKindForFile(csvFile(name, 'plain'))).toBe('none');
     }
     expect(previewKindForFile(file({ name: 'README.md', extension: 'md', binary: true }))).toBe('none');
     expect(previewKindForFile(null)).toBe('none');
+  });
+
+  it('T83 maps audio extensions to the audio preview even when binary', () => {
+    for (const name of ['song.mp3', 'sound.wav', 'track.m4a', 'clip.ogg', 'lossless.flac', 'SONG.MP3']) {
+      const audio = csvFile(name, '', { binary: true, language: null });
+      expect(previewKindForFile(audio), name).toBe('audio');
+    }
+    // A text-ish `.mp3` still asks for the audio preview; the backend then
+    // rejects the extension/magic mismatch (Preview error + Source fallback).
+    expect(previewKindForFile(csvFile('fake.mp3', 'not audio', { binary: false }))).toBe('audio');
+  });
+
+  it('T83 maps video and PDF extensions to their previews even when binary', () => {
+    for (const name of ['movie.mp4', 'clip.webm', 'film.mov', 'FILM.MOV']) {
+      const video = csvFile(name, '', { binary: true, language: null });
+      expect(previewKindForFile(video), name).toBe('video');
+    }
+    // A PDF is binary for read_workspace_file, but still previews; a UTF-8
+    // ASCII PDF is not binary and still gets the PDF preview.
+    expect(previewKindForFile(csvFile('doc.pdf', '', { binary: true, language: null }))).toBe('pdf');
+    expect(previewKindForFile(csvFile('doc.pdf', '%PDF-1.7', { binary: false }))).toBe('pdf');
+    expect(previewKindForFile(csvFile('DOC.PDF', '%PDF-1.7', { binary: false }))).toBe('pdf');
   });
 
   it('infers the extension from the name when the backend extension is null', () => {
@@ -101,6 +141,9 @@ describe('T59 preview kind detection', () => {
     expect(previewKindLabel('table')).toBe('Table preview');
     expect(previewKindLabel('html')).toBe('HTML preview');
     expect(previewKindLabel('image')).toBe('Image preview');
+    expect(previewKindLabel('audio')).toBe('Audio preview');
+    expect(previewKindLabel('video')).toBe('Video preview');
+    expect(previewKindLabel('pdf')).toBe('PDF preview');
     expect(previewKindLabel('none')).toBe('Source');
   });
 });
@@ -111,9 +154,15 @@ describe('T59 preview mode state', () => {
     expect(defaultFileViewMode('table')).toBe('preview');
     expect(defaultFileViewMode('html')).toBe('preview');
     expect(defaultFileViewMode('image')).toBe('preview');
+    expect(defaultFileViewMode('audio')).toBe('preview');
+    expect(defaultFileViewMode('video')).toBe('preview');
+    expect(defaultFileViewMode('pdf')).toBe('preview');
     expect(defaultFileViewMode('none')).toBe('source');
     expect(previewToggleVisible('markdown')).toBe(true);
     expect(previewToggleVisible('image')).toBe(true);
+    expect(previewToggleVisible('audio')).toBe(true);
+    expect(previewToggleVisible('video')).toBe(true);
+    expect(previewToggleVisible('pdf')).toBe(true);
     expect(previewToggleVisible('none')).toBe(false);
   });
 
@@ -125,6 +174,10 @@ describe('T59 preview mode state', () => {
     expect(resolveFileViewMode('image', 'source')).toBe('source');
     expect(resolveFileViewMode('html', 'source')).toBe('source');
     expect(resolveFileViewMode('table', 'auto')).toBe('preview');
+    expect(resolveFileViewMode('audio', 'auto')).toBe('preview');
+    expect(resolveFileViewMode('video', 'source')).toBe('source');
+    expect(resolveFileViewMode('pdf', 'auto')).toBe('preview');
+    expect(resolveFileViewMode('pdf', 'source')).toBe('source');
     // A non-previewable file always stays on Source, even with a stale choice.
     expect(resolveFileViewMode('none', 'auto')).toBe('source');
     expect(resolveFileViewMode('none', 'preview')).toBe('source');
@@ -421,6 +474,144 @@ describe('T59 image media helpers', () => {
     expect(imagePreviewMeta({ mime: 'image/jpeg', bytes: 100 }, { width: 10.6, height: 20.2 })).toBe(
       '100 B · image/jpeg · 11 × 20 px',
     );
+  });
+});
+
+describe('T83 audio / video / PDF media helpers', () => {
+  it('allows only the backend audio, video and PDF MIME allowlists', () => {
+    const audio = [...PREVIEW_AUDIO_MIMES];
+    expect(audio).toEqual(['audio/mpeg', 'audio/wav', 'audio/mp4', 'audio/ogg', 'audio/flac']);
+    for (const mime of audio) {
+      expect(isPreviewAudioMime(mime), mime).toBe(true);
+      expect(isPreviewAudioMime(mime.toUpperCase()), mime).toBe(true);
+      expect(isPreviewMediaMime(mime), mime).toBe(true);
+      expect(mediaKindForMime(mime)).toBe('audio');
+      expect(isPreviewImageMime(mime)).toBe(false);
+    }
+    const video = [...PREVIEW_VIDEO_MIMES];
+    expect(video).toEqual(['video/mp4', 'video/webm', 'video/quicktime']);
+    for (const mime of video) {
+      expect(isPreviewVideoMime(mime), mime).toBe(true);
+      expect(isPreviewMediaMime(mime), mime).toBe(true);
+      expect(mediaKindForMime(mime)).toBe('video');
+    }
+    expect([...PREVIEW_PDF_MIMES]).toEqual(['application/pdf']);
+    expect(isPreviewPdfMime('application/pdf')).toBe(true);
+    expect(isPreviewPdfMime(' APPLICATION/PDF ')).toBe(true);
+    expect(isPreviewMediaMime('application/pdf')).toBe(true);
+    expect(mediaKindForMime('application/pdf')).toBe('pdf');
+    expect(mediaKindForMime('image/png')).toBe('image');
+    // Near-misses and non-allowlisted MIME types stay rejected.
+    for (const mime of [
+      'audio/mp3',
+      'audio/x-wav',
+      'audio/aac',
+      'audio/x-m4a',
+      'video/x-matroska',
+      'video/ogg',
+      'application/x-pdf',
+      'text/html',
+      'application/javascript',
+      'image/jpg',
+      '',
+    ]) {
+      expect(isPreviewMediaMime(mime), mime).toBe(false);
+      expect(mediaKindForMime(mime), mime).toBeNull();
+    }
+  });
+
+  it('builds data URLs for allowlisted audio/video/PDF MIME types and valid base64 only', () => {
+    expect(mediaDataUrl('audio/mpeg', 'SUQz')).toBe('data:audio/mpeg;base64,SUQz');
+    expect(mediaDataUrl('AUDIO/WAV', 'UklGRg==')).toBe('data:audio/wav;base64,UklGRg==');
+    expect(mediaDataUrl('audio/mp4', 'AAAA')).toBe('data:audio/mp4;base64,AAAA');
+    expect(mediaDataUrl('audio/ogg', 'T2dnUw==')).toBe('data:audio/ogg;base64,T2dnUw==');
+    expect(mediaDataUrl('audio/flac', 'ZkxhQw==')).toBe('data:audio/flac;base64,ZkxhQw==');
+    expect(mediaDataUrl('video/mp4', 'AAAA')).toBe('data:video/mp4;base64,AAAA');
+    expect(mediaDataUrl('video/webm', 'GkXfow==')).toBe('data:video/webm;base64,GkXfow==');
+    expect(mediaDataUrl('video/quicktime', 'AAAA')).toBe(
+      'data:video/quicktime;base64,AAAA',
+    );
+    expect(mediaDataUrl('application/pdf', 'JVBERg==')).toBe(
+      'data:application/pdf;base64,JVBERg==',
+    );
+    // An arbitrary/HTML payload can never become a data URL.
+    expect(mediaDataUrl('text/html', 'PHNjcmlwdD4=')).toBeNull();
+    expect(mediaDataUrl('application/octet-stream', 'AAAA')).toBeNull();
+    // Base64 must be non-empty, correctly padded and made of standard chars.
+    expect(mediaDataUrl('audio/mpeg', '')).toBeNull();
+    expect(mediaDataUrl('audio/mpeg', 'abc')).toBeNull();
+    expect(mediaDataUrl('audio/mpeg', 'abc$')).toBeNull();
+    expect(mediaDataUrl('application/pdf', 'YWJj\n')).toBeNull();
+    expect(mediaDataUrl('video/mp4', '====')).toBeNull();
+  });
+
+  it('formats media durations and size/MIME captions', () => {
+    expect(formatMediaDuration(0)).toBe('0:00');
+    expect(formatMediaDuration(7.4)).toBe('0:07');
+    expect(formatMediaDuration(65)).toBe('1:05');
+    expect(formatMediaDuration(3599)).toBe('59:59');
+    expect(formatMediaDuration(3600)).toBe('1:00:00');
+    expect(formatMediaDuration(3725)).toBe('1:02:05');
+    // HTMLMediaElement reports NaN/Infinity for unknown durations; omit them.
+    expect(formatMediaDuration(Number.NaN)).toBeNull();
+    expect(formatMediaDuration(Number.POSITIVE_INFINITY)).toBeNull();
+    expect(formatMediaDuration(-1)).toBeNull();
+    expect(mediaPreviewMeta({ mime: 'audio/mpeg', bytes: 1536 }, 7.4)).toBe(
+      '1.5 KB · audio/mpeg · 0:07',
+    );
+    expect(mediaPreviewMeta({ mime: 'video/mp4', bytes: 2048 }, null)).toBe(
+      '2.0 KB · video/mp4',
+    );
+    expect(mediaPreviewMeta({ mime: 'video/webm', bytes: 2048 }, Number.NaN)).toBe(
+      '2.0 KB · video/webm',
+    );
+    expect(mediaPreviewMeta({ mime: 'application/pdf', bytes: 1024 }, null)).toBe(
+      '1.0 KB · application/pdf',
+    );
+  });
+
+  it('exposes explicit PDF and playback-error notice copy', () => {
+    expect(PDF_VIEWER_NOTICE).toContain('built-in viewer');
+    expect(PDF_VIEWER_NOTICE).toContain('isolated data URL');
+    expect(PDF_VIEWER_NOTICE).toContain('never run in the app origin');
+    expect(AUDIO_PLAYBACK_ERROR).toContain('audio file could not be played');
+    expect(VIDEO_PLAYBACK_ERROR).toContain('video file could not be played');
+  });
+
+  it('uses a blob URL for QuickTime only (Chromium rejects data:video/quicktime)', () => {
+    expect(QUICKTIME_MIME).toBe('video/quicktime');
+    const url = quicktimeBlobUrl('AAAA');
+    expect(url).not.toBeNull();
+    expect(url!.startsWith('blob:')).toBe(true);
+    URL.revokeObjectURL(url!);
+    // Invalid base64 never reaches createObjectURL.
+    expect(quicktimeBlobUrl('')).toBeNull();
+    expect(quicktimeBlobUrl('abc')).toBeNull();
+    expect(quicktimeBlobUrl('abc$')).toBeNull();
+    expect(quicktimeBlobUrl('YWJj\n')).toBeNull();
+  });
+});
+
+describe('T83 live-refresh auto-refresh policy', () => {
+  it('auto-refreshes text previews and Source, never media previews', () => {
+    for (const kind of ['markdown', 'table', 'html'] as const) {
+      expect(autoRefreshAllowed(kind, 'preview'), kind).toBe(true);
+    }
+    for (const kind of ['image', 'audio', 'video', 'pdf'] as const) {
+      expect(autoRefreshAllowed(kind, 'preview'), kind).toBe(false);
+      // Source for a media file is only the binary/size hint, so replacing it
+      // in place cannot interrupt playback and is safe to auto-refresh.
+      expect(autoRefreshAllowed(kind, 'source'), kind).toBe(true);
+    }
+    expect(autoRefreshAllowed('none', 'source')).toBe(true);
+    expect(isMediaPreviewKind('image')).toBe(true);
+    expect(isMediaPreviewKind('audio')).toBe(true);
+    expect(isMediaPreviewKind('video')).toBe(true);
+    expect(isMediaPreviewKind('pdf')).toBe(true);
+    expect(isMediaPreviewKind('markdown')).toBe(false);
+    expect(isMediaPreviewKind('table')).toBe(false);
+    expect(isMediaPreviewKind('html')).toBe(false);
+    expect(isMediaPreviewKind('none')).toBe(false);
   });
 });
 

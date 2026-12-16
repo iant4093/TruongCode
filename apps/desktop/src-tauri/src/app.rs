@@ -2764,15 +2764,28 @@ impl AppRuntime {
         crate::workspace_files::read_file(&runtime.workspace_root, path)
     }
 
-    /// T59 FileViewer image preview: read an allowlisted workspace-relative
-    /// image as base64 with the same strict containment as `read_workspace_file`
-    /// and an 8 MiB cap. Over-cap files are rejected cleanly, never truncated.
+    /// T59/T83 FileViewer media preview: read an allowlisted workspace-relative
+    /// image, audio, video or PDF file as base64 with the same strict
+    /// containment as `read_workspace_file` and per-category caps. Over-cap
+    /// files are rejected cleanly, never truncated.
     pub async fn read_workspace_media(
         &self,
         path: &str,
     ) -> Result<crate::workspace_files::WorkspaceMedia, String> {
         let runtime = self.require_runtime().await?;
         crate::workspace_files::read_media(&runtime.workspace_root, path)
+    }
+
+    /// T83 FileViewer live refresh: lightweight path-guarded stat probe
+    /// (`{path, exists, size, mtime_ms}`). Never reads file bytes; missing and
+    /// non-regular paths inside the workspace are `exists: false`; outside,
+    /// traversal and symlink-escape paths are clean errors.
+    pub async fn stat_workspace_file(
+        &self,
+        path: &str,
+    ) -> Result<crate::workspace_files::WorkspaceFileStat, String> {
+        let runtime = self.require_runtime().await?;
+        crate::workspace_files::stat_file(&runtime.workspace_root, path)
     }
 
     /// T32 workspace Files tree: bounded (≤2000), sorted, `.gitignore`-aware

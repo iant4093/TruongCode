@@ -16,34 +16,63 @@
 //    and a checkerboard backdrop; SVG is rendered as an image, never inline;
 //  * HTML → `<iframe sandbox="" srcDoc>` with an empty allow-list (no scripts,
 //    same-origin, forms, popups or top navigation) and a visible notice.
-// The Preview/Source segmented control only appears when a preview exists;
-// default is Preview for previewable files, Source for everything else. The
-// loaded file snapshot is what previews render (no watcher, matching T17).
+//
+// T83 extends the same media command to audio (MP3/WAV/M4A/OGG/FLAC, 24 MiB),
+// video (MP4/WebM/MOV, 32 MiB) and PDF (32 MiB). Audio/video render through the
+// WebView's native `<audio controls>` / `<video controls>` players on a
+// checkerboard stage (playback errors + Retry; metadata duration when the
+// WebView reports one). PDFs render in the WebView's built-in viewer via an
+// `<iframe src=data:application/pdf;...>`: Chromium's built-in viewer refuses
+// to render inside a sandboxed frame (verified), and a `data:` URL has an
+// opaque origin so the document never shares the app origin. A visible notice
+// says so, with an "Open in default app" fallback. Source stays the unchanged
+// T17 view (media files show the binary hint unless the bytes are UTF-8 text).
+//
+// T83 live refresh: while the viewer is open, visible and focused it polls the
+// lightweight `workspace_file_stat` probe (~1.8 s) and compares `size` +
+// `mtime_ms` with the rendered snapshot. Markdown/table/HTML previews and the
+// Source view auto-refresh in place; media previews (image/audio/video/PDF)
+// only mark themselves stale (`File changed — Refresh`) so playback and large
+// payloads are never replaced under the user. The toolbar Refresh icon and the
+// stale badge re-read on demand; blur/visibility pause polling; closing the
+// viewer unregisters everything; a stale fetch guard means a file switch/close
+// always wins.
 import { useEffect, useRef, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent, SyntheticEvent } from 'react';
 import {
   Check,
   ChevronDown,
+  CircleAlert,
   Copy,
   ExternalLink,
+  Film,
   FileText,
   FolderOpen,
   Loader2,
+  Music2,
   RefreshCw,
   X,
 } from 'lucide-react';
 import type { OpenInEditor, WorkspaceFileContent, WorkspaceMedia } from '../contract';
-import { readWorkspaceMedia } from '../contract';
+import { readWorkspaceMedia, workspaceFileStat } from '../contract';
 import { describeError } from '../lib/format';
 import {
+  AUDIO_PLAYBACK_ERROR,
+  PDF_VIEWER_NOTICE,
+  QUICKTIME_MIME,
+  VIDEO_PLAYBACK_ERROR,
+  autoRefreshAllowed,
   classifyPreviewLink,
   htmlPreviewModel,
   imagePreviewMeta,
+  isMediaPreviewKind,
   markdownPreviewModel,
   mediaDataUrl,
+  mediaPreviewMeta,
   previewKindForFile,
   previewKindLabel,
   previewToggleVisible,
+  quicktimeBlobUrl,
   resolveFileViewMode,
   tablePreviewModel,
   tableShapeLabel,
@@ -51,6 +80,19 @@ import {
   type FileViewModeChoice,
   type ImageDimensions,
 } from '../lib/filePreview';
+import {
+  FILE_STAT_POLL_MS,
+  REFRESHING_LABEL,
+  UPDATED_BADGE_MS,
+  UPDATED_LABEL,
+  compareFileStat,
+  filePollAction,
+  freshnessBadgeLabel,
+  shouldPollFileStat,
+  statBaselineFromFile,
+  type FileFreshness,
+  type FileStatBaseline,
+} from '../lib/fileLiveRefresh';
 import {
   formatFileSize,
   splitFileLines,
@@ -76,7 +118,7 @@ import {
 type MediaState =
   | { status: 'idle' }
   | { status: 'loading' }
-  | { status: 'ready'; media: WorkspaceMedia }
+  | { status: 'ready'; media: WorkspaceMedia; playbackUrl: string | null }
   | { status: 'error'; error: string };
 
 function isSvgFile(file: WorkspaceFileContent): boolean {
@@ -92,6 +134,7 @@ export function FileViewer({
   revealLabel,
   onClose,
   onRetry,
+  onRefresh,
   onOpenInEditor,
   onReveal,
   onOpenFile,
@@ -107,6 +150,12 @@ export function FileViewer({
   revealLabel: string;
   onClose: () => void;
   onRetry: () => void;
+  /**
+   * T83: re-read the open file in place (auto refresh or the Refresh button).
+   * Resolves with the fresh snapshot when this request won the stale guard, or
+   * `null` when a newer switch/close superseded it or the read failed.
+   */
+  onRefresh: () => Promise<WorkspaceFileContent | null>;
   /** Open the loaded file in an editor (`null` = the host's default choice). */
   onOpenInEditor: (path: string, editorId: string | null) => void;
   /** Reveal the loaded file in Finder / File Explorer / the file manager. */
@@ -135,30 +184,91 @@ export function FileViewer({
   const showModeToggle = previewToggleVisible(previewKind);
   const [mediaState, setMediaState] = useState<MediaState>({ status: 'idle' });
   const [mediaAttempt, setMediaAttempt] = useState(0);
+  // Bumped on every successful manual/auto refresh so media payloads are
+  // re-read even when mtime/size did not change (e.g. a same-metadata rewrite
+  // the poll cannot see, or a Refresh with nothing detected).
+  const [mediaRefreshKey, setMediaRefreshKey] = useState(0);
   const [dimensions, setDimensions] = useState<ImageDimensions | null>(null);
-  const wantsImage =
-    previewKind === 'image' && mode === 'preview' && file !== null && !loading && error === null;
-  const imagePath = wantsImage && file !== null ? file.path : '';
+  const [duration, setDuration] = useState<number | null>(null);
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
+  const [pdfLoaded, setPdfLoaded] = useState(false);
+  // T83 live refresh state.
+  const [freshness, setFreshness] = useState<FileFreshness>('current');
+  const [refreshing, setRefreshing] = useState(false);
+  const [justUpdated, setJustUpdated] = useState(false);
+
+  const isMediaKind = isMediaPreviewKind(previewKind);
+  const wantsMedia =
+    isMediaKind && mode === 'preview' && file !== null && !loading && error === null;
+  const mediaPath = wantsMedia && file !== null ? file.path : '';
+  const autoRefresh = autoRefreshAllowed(previewKind, mode);
+  const statBaseline =
+    file !== null && !loading && error === null ? statBaselineFromFile(file) : null;
+  const baselineKey =
+    statBaseline !== null ? `${statBaseline.size}:${statBaseline.mtime_ms ?? 'x'}` : '';
+
+  // Refs read by async callbacks so the poll interval never needs to restart
+  // for a changing callback identity; the baseline is rebased synchronously
+  // right after a successful refresh (before React re-renders the prop).
+  const activePathRef = useRef(displayPath);
+  activePathRef.current = displayPath;
+  const refreshHandlerRef = useRef(onRefresh);
+  refreshHandlerRef.current = onRefresh;
+  const liveRef = useRef<{ baseline: FileStatBaseline | null; autoRefresh: boolean }>({
+    baseline: statBaseline,
+    autoRefresh,
+  });
+  liveRef.current = { baseline: statBaseline, autoRefresh };
+  const refreshInFlightRef = useRef(false);
+  const justUpdatedTimerRef = useRef<number | null>(null);
+  const refreshCurrentRef = useRef<(auto: boolean) => Promise<void>>(async () => undefined);
 
   // A different file always starts from its default mode (Preview for
   // previewable kinds). App keys the viewer by path as well; this keeps the
   // reset correct if FileViewer is mounted for a new path in place.
   useEffect(() => {
     setModeChoice('auto');
+    setFreshness('current');
+    setJustUpdated(false);
+    setRefreshing(false);
+    setMediaRefreshKey(0);
   }, [path]);
 
+  // Clear the `Updated just now` timer when the viewer closes.
+  useEffect(
+    () => () => {
+      if (justUpdatedTimerRef.current !== null) {
+        window.clearTimeout(justUpdatedTimerRef.current);
+        justUpdatedTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
   useEffect(() => {
-    if (imagePath.length === 0) {
+    if (mediaPath.length === 0) {
       setMediaState((current) => (current.status === 'idle' ? current : { status: 'idle' }));
       setDimensions(null);
+      setDuration(null);
+      setPlaybackError(null);
+      setPdfLoaded(false);
       return undefined;
     }
     let cancelled = false;
+    let blobUrl: string | null = null;
     setMediaState({ status: 'loading' });
     setDimensions(null);
-    readWorkspaceMedia(imagePath)
+    setDuration(null);
+    setPlaybackError(null);
+    setPdfLoaded(false);
+    readWorkspaceMedia(mediaPath)
       .then((media) => {
-        if (!cancelled) setMediaState({ status: 'ready', media });
+        if (cancelled) return;
+        // Chromium refuses `data:video/quicktime` by content type but plays
+        // the same MOV bytes from an object URL; every other type stays on
+        // the opaque data: URL. The blob URL is revoked below.
+        if (media.mime === QUICKTIME_MIME) blobUrl = quicktimeBlobUrl(media.base64);
+        setMediaState({ status: 'ready', media, playbackUrl: blobUrl });
       })
       .catch((reason: unknown) => {
         if (!cancelled) {
@@ -167,12 +277,143 @@ export function FileViewer({
       });
     return () => {
       cancelled = true;
+      if (blobUrl !== null) {
+        URL.revokeObjectURL(blobUrl);
+        blobUrl = null;
+      }
     };
-  }, [imagePath, mediaAttempt]);
+  }, [mediaPath, mediaRefreshKey, mediaAttempt]);
 
   useEffect(() => {
     closeRef.current?.focus();
   }, [path]);
+
+  // T83 stat poll: only while the snapshot is loaded, the viewer is mounted,
+  // the document is visible and the window has focus. Blur/visibility changes
+  // stop the timer; focus starts it again with an immediate check.
+  useEffect(() => {
+    if (baselineKey.length === 0 || displayPath.trim().length === 0) {
+      setFreshness((current) => (current === 'current' ? current : 'current'));
+      return undefined;
+    }
+    let disposed = false;
+    let timer: number | null = null;
+    let pollSeq = 0;
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const poll = async () => {
+      if (disposed || refreshInFlightRef.current) return;
+      if (!shouldPollFileStat(document.visibilityState, document.hasFocus())) return;
+      const baseline = liveRef.current.baseline;
+      if (baseline === null) return;
+      const target = activePathRef.current;
+      if (target.trim().length === 0) return;
+      const seq = ++pollSeq;
+      let stat: Awaited<ReturnType<typeof workspaceFileStat>> | null = null;
+      try {
+        stat = await workspaceFileStat(target);
+      } catch {
+        // A poll failure is quiet: a transient stat error must never replace
+        // the preview. Manual Refresh / Retry surfaces real errors.
+        return;
+      }
+      if (disposed || seq !== pollSeq || activePathRef.current !== target) return;
+      // Defensive: a malformed/empty response is treated like a failed poll.
+      if (stat === null || typeof stat !== 'object' || typeof stat.exists !== 'boolean') {
+        return;
+      }
+      const latest = liveRef.current.baseline;
+      if (latest === null) return;
+      const reading = compareFileStat(latest, stat);
+      const action = filePollAction(reading, liveRef.current.autoRefresh);
+      if (action === 'none') {
+        setFreshness((current) => (current === 'current' ? current : 'current'));
+        return;
+      }
+      setFreshness(reading);
+      if (action === 'auto-refresh') {
+        void refreshCurrentRef.current(true);
+      }
+    };
+    const start = () => {
+      if (disposed || timer !== null) return;
+      if (!shouldPollFileStat(document.visibilityState, document.hasFocus())) return;
+      void poll();
+      timer = window.setInterval(() => {
+        void poll();
+      }, FILE_STAT_POLL_MS);
+    };
+    const onFocus = () => start();
+    const onBlur = () => stop();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') start();
+      else stop();
+    };
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibility);
+    start();
+    return () => {
+      disposed = true;
+      stop();
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [baselineKey, displayPath]);
+
+  function markJustUpdated() {
+    setJustUpdated(true);
+    if (justUpdatedTimerRef.current !== null) {
+      window.clearTimeout(justUpdatedTimerRef.current);
+    }
+    justUpdatedTimerRef.current = window.setTimeout(() => {
+      justUpdatedTimerRef.current = null;
+      setJustUpdated(false);
+    }, UPDATED_BADGE_MS);
+  }
+
+  /**
+   * Re-read the loaded file through the parent. `auto` is the quiet poll
+   * refresh (no spinner); the manual/toolbar path shows `Refreshing…`. A stale
+   * request (file switched or viewer closed while reading) is ignored.
+   */
+  async function refreshCurrent(auto: boolean) {
+    if (refreshInFlightRef.current) return;
+    const pathNow = activePathRef.current;
+    if (pathNow.trim().length === 0) return;
+    refreshInFlightRef.current = true;
+    if (!auto) setRefreshing(true);
+    try {
+      let next: WorkspaceFileContent | null = null;
+      try {
+        next = await refreshHandlerRef.current();
+      } catch {
+        next = null;
+      }
+      if (activePathRef.current !== pathNow) return;
+      if (next !== null) {
+        liveRef.current = {
+          baseline: statBaselineFromFile(next),
+          autoRefresh: liveRef.current.autoRefresh,
+        };
+        setMediaRefreshKey((value) => value + 1);
+        setFreshness('current');
+        markJustUpdated();
+      } else {
+        // A failed refresh surfaces through the parent's error state.
+        setFreshness('current');
+      }
+    } finally {
+      refreshInFlightRef.current = false;
+      if (activePathRef.current === pathNow) setRefreshing(false);
+    }
+  }
+  refreshCurrentRef.current = refreshCurrent;
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -264,7 +505,9 @@ export function FileViewer({
     }
   }
 
-  function retryImage() {
+  /** Retry a failed media preview: refetch the payload and clear playback errors. */
+  function retryMedia() {
+    setPlaybackError(null);
     setMediaAttempt((value) => value + 1);
   }
 
@@ -293,7 +536,19 @@ export function FileViewer({
     setDimensions({ width: image.naturalWidth, height: image.naturalHeight });
   }
 
+  function handleLoadedMetadata(event: SyntheticEvent<HTMLMediaElement>) {
+    const value = event.currentTarget.duration;
+    setDuration(Number.isFinite(value) && value >= 0 ? value : null);
+  }
+
+  function handleMediaError() {
+    setPlaybackError(previewKind === 'audio' ? AUDIO_PLAYBACK_ERROR : VIDEO_PLAYBACK_ERROR);
+  }
+
   const lines = file && !file.binary ? splitFileLines(file.content) : [];
+  const staleLabel = freshnessBadgeLabel(freshness);
+  const liveStatusVisible = staleLabel !== null || refreshing || justUpdated;
+  const HeaderIcon = previewKind === 'audio' ? Music2 : previewKind === 'video' ? Film : FileText;
 
   function renderMarkdownPreview(loaded: WorkspaceFileContent) {
     const model = markdownPreviewModel(loaded.content, loaded.truncated);
@@ -452,7 +707,7 @@ export function FileViewer({
           <div className="file-viewer-message is-error" role="alert" data-image-error="true">
             <p className="file-viewer-message-title">Could not preview this image</p>
             <p>{message}</p>
-            <button type="button" className="button" onClick={retryImage}>
+            <button type="button" className="button" onClick={retryMedia}>
               <RefreshCw size={13} aria-hidden="true" /> Retry
             </button>
           </div>
@@ -486,6 +741,247 @@ export function FileViewer({
     );
   }
 
+  function renderAudioPreview(loaded: WorkspaceFileContent) {
+    if (mediaState.status === 'idle' || mediaState.status === 'loading') {
+      return (
+        <div className="file-preview file-preview-audio-wrap" data-preview-kind="audio">
+          <div className="file-viewer-message" role="status" data-audio-loading="true">
+            <Loader2 size={18} className="spin" aria-hidden="true" />
+            <p>Loading audio preview…</p>
+          </div>
+        </div>
+      );
+    }
+    const readyMedia = mediaState.status === 'ready' ? mediaState.media : null;
+    const dataUrl = readyMedia ? mediaDataUrl(readyMedia.mime, readyMedia.base64) : null;
+    if (
+      mediaState.status === 'error' ||
+      readyMedia === null ||
+      dataUrl === null ||
+      playbackError !== null
+    ) {
+      const message =
+        mediaState.status === 'error'
+          ? mediaState.error
+          : readyMedia === null || dataUrl === null
+            ? 'The audio preview data was invalid.'
+            : (playbackError ?? AUDIO_PLAYBACK_ERROR);
+      return (
+        <div className="file-preview file-preview-audio-wrap" data-preview-kind="audio">
+          <div className="file-viewer-message is-error" role="alert" data-audio-error="true">
+            <p className="file-viewer-message-title">Could not preview this audio file</p>
+            <p>{message}</p>
+            <button type="button" className="button" onClick={retryMedia}>
+              <RefreshCw size={13} aria-hidden="true" /> Retry
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div className="file-preview file-preview-audio-wrap" data-preview-kind="audio">
+        <div className="file-preview-scroll file-preview-audio-scroll">
+          <figure className="file-preview-audio-figure">
+            <div className="file-preview-audio-stage" data-audio-stage>
+              <div className="file-preview-media-head">
+                <span className="file-preview-media-icon" aria-hidden="true">
+                  <Music2 size={22} strokeWidth={1.6} />
+                </span>
+                <div className="file-preview-media-heading">
+                  <div className="file-preview-media-name" title={loaded.name}>
+                    {loaded.name}
+                  </div>
+                  <div className="file-preview-media-kind">Audio preview · built-in player</div>
+                </div>
+              </div>
+              <audio
+                className="file-preview-audio"
+                controls
+                preload="metadata"
+                src={dataUrl}
+                onLoadedMetadata={handleLoadedMetadata}
+                onError={handleMediaError}
+                data-audio-preview
+              />
+            </div>
+            <figcaption className="file-preview-media-meta mono" data-audio-meta>
+              {mediaPreviewMeta(readyMedia, duration)}
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    );
+  }
+
+  function renderVideoPreview(loaded: WorkspaceFileContent) {
+    if (mediaState.status === 'idle' || mediaState.status === 'loading') {
+      return (
+        <div className="file-preview file-preview-video-wrap" data-preview-kind="video">
+          <div className="file-viewer-message" role="status" data-video-loading="true">
+            <Loader2 size={18} className="spin" aria-hidden="true" />
+            <p>Loading video preview…</p>
+          </div>
+        </div>
+      );
+    }
+    const readyMedia = mediaState.status === 'ready' ? mediaState.media : null;
+    // QuickTime plays from a blob URL (Chromium rejects data:video/quicktime);
+    // all other video types use the opaque data: URL.
+    const playbackUrl = mediaState.status === 'ready' ? mediaState.playbackUrl : null;
+    const dataUrl = readyMedia
+      ? (playbackUrl ?? mediaDataUrl(readyMedia.mime, readyMedia.base64))
+      : null;
+    if (
+      mediaState.status === 'error' ||
+      readyMedia === null ||
+      dataUrl === null ||
+      playbackError !== null
+    ) {
+      const message =
+        mediaState.status === 'error'
+          ? mediaState.error
+          : readyMedia === null || dataUrl === null
+            ? 'The video preview data was invalid.'
+            : (playbackError ?? VIDEO_PLAYBACK_ERROR);
+      return (
+        <div className="file-preview file-preview-video-wrap" data-preview-kind="video">
+          <div className="file-viewer-message is-error" role="alert" data-video-error="true">
+            <p className="file-viewer-message-title">Could not preview this video file</p>
+            <p>{message}</p>
+            <button type="button" className="button" onClick={retryMedia}>
+              <RefreshCw size={13} aria-hidden="true" /> Retry
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div className="file-preview file-preview-video-wrap" data-preview-kind="video">
+        <div className="file-preview-scroll file-preview-video-scroll">
+          <figure className="file-preview-video-figure">
+            <div className="file-preview-video-stage" data-video-stage>
+              <video
+                className="file-preview-video"
+                controls
+                playsInline
+                preload="metadata"
+                src={dataUrl}
+                onLoadedMetadata={handleLoadedMetadata}
+                onError={handleMediaError}
+                data-video-preview
+              />
+            </div>
+            <figcaption className="file-preview-media-caption">
+              <span className="file-preview-media-name" title={loaded.name}>
+                {loaded.name}
+              </span>
+              <span className="file-preview-media-meta mono" data-video-meta>
+                {mediaPreviewMeta(readyMedia, duration)}
+              </span>
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    );
+  }
+
+  function renderPdfPreview(loaded: WorkspaceFileContent) {
+    if (mediaState.status === 'idle' || mediaState.status === 'loading') {
+      return (
+        <div className="file-preview file-preview-pdf-wrap" data-preview-kind="pdf">
+          <div className="file-viewer-message" role="status" data-pdf-loading="true">
+            <Loader2 size={18} className="spin" aria-hidden="true" />
+            <p>Loading PDF preview…</p>
+          </div>
+        </div>
+      );
+    }
+    const readyMedia = mediaState.status === 'ready' ? mediaState.media : null;
+    const dataUrl = readyMedia ? mediaDataUrl(readyMedia.mime, readyMedia.base64) : null;
+    if (mediaState.status === 'error' || readyMedia === null || dataUrl === null) {
+      const message =
+        mediaState.status === 'error' ? mediaState.error : 'The PDF preview data was invalid.';
+      return (
+        <div className="file-preview file-preview-pdf-wrap" data-preview-kind="pdf">
+          <div className="file-viewer-message is-error" role="alert" data-pdf-error="true">
+            <p className="file-viewer-message-title">Could not preview this PDF</p>
+            <p>{message}</p>
+            <button type="button" className="button" onClick={retryMedia}>
+              <RefreshCw size={13} aria-hidden="true" /> Retry
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div className="file-preview file-preview-pdf-wrap" data-preview-kind="pdf">
+        <div
+          className="file-viewer-notice file-preview-pdf-notice"
+          role="status"
+          data-pdf-notice="true"
+        >
+          {PDF_VIEWER_NOTICE}
+        </div>
+        <div className="file-preview-pdf-frame-wrap">
+          {!pdfLoaded && (
+            <div
+              className="file-preview-pdf-loading"
+              role="status"
+              data-pdf-frame-loading="true"
+            >
+              <Loader2 size={15} className="spin" aria-hidden="true" />
+              <span>Opening PDF in the built-in viewer…</span>
+            </div>
+          )}
+          {/*
+            Deliberately NOT `sandbox`: Chromium's built-in PDF viewer refuses
+            to render in a sandboxed frame (the document icon shows instead).
+            The `data:` URL has an opaque origin, so the PDF never shares the
+            app origin; the notice above says so and the fallback opens the
+            file in the system default app.
+          */}
+          <iframe
+            className="file-preview-pdf-frame"
+            title={`PDF preview of ${loaded.path}`}
+            src={dataUrl}
+            referrerPolicy="no-referrer"
+            onLoad={() => setPdfLoaded(true)}
+            data-pdf-preview
+          />
+        </div>
+        <div className="file-preview-pdf-bar">
+          <span className="file-preview-media-meta mono" data-pdf-meta>
+            {mediaPreviewMeta(readyMedia, null)}
+          </span>
+          <button
+            type="button"
+            className="button button-quiet file-preview-pdf-open"
+            onClick={() => onOpenInEditor(loaded.path, null)}
+            title="Open this PDF in the system default app"
+            data-pdf-open-external
+          >
+            <ExternalLink size={13} aria-hidden="true" /> Open in default app
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  function binaryPreviewHint(): string {
+    switch (previewKind) {
+      case 'image':
+        return 'Switch to Preview for an image preview, or open it in an external app.';
+      case 'audio':
+        return 'Switch to Preview for an audio preview, or open it in an external app.';
+      case 'video':
+        return 'Switch to Preview for a video preview, or open it in an external app.';
+      case 'pdf':
+        return 'Switch to Preview for a PDF preview, or open it in an external app.';
+      default:
+        return 'Only read-only text previews are available.';
+    }
+  }
+
   return (
     <div className="file-viewer-layer" role="presentation">
       <div
@@ -497,7 +993,7 @@ export function FileViewer({
       >
         <header className="file-viewer-head">
           <span className="file-viewer-icon" aria-hidden="true">
-            <FileText size={17} strokeWidth={1.7} />
+            <HeaderIcon size={17} strokeWidth={1.7} />
           </span>
           <div className="file-viewer-title-wrap">
             <div className="file-viewer-name-row">
@@ -517,6 +1013,21 @@ export function FileViewer({
             </div>
           </div>
           <div className="file-viewer-actions">
+            <button
+              type="button"
+              className="icon-button file-viewer-refresh"
+              onClick={() => void refreshCurrent(false)}
+              disabled={loading || refreshing || displayPath.trim().length === 0}
+              aria-label={refreshing ? 'Refreshing file' : 'Refresh file'}
+              title={refreshing ? 'Refreshing file…' : 'Refresh file'}
+              data-refresh-file
+            >
+              <RefreshCw
+                size={14}
+                aria-hidden="true"
+                className={refreshing ? 'spin' : undefined}
+              />
+            </button>
             {showModeToggle && (
               <div
                 className="segmented-control file-viewer-mode"
@@ -602,6 +1113,38 @@ export function FileViewer({
           </div>
         </header>
 
+        {liveStatusVisible && (
+          <div
+            className="file-viewer-live"
+            aria-live="polite"
+            data-file-live-status={freshness}
+          >
+            {staleLabel !== null ? (
+              <button
+                type="button"
+                className="file-viewer-live-badge is-stale"
+                onClick={() => void refreshCurrent(false)}
+                disabled={refreshing}
+                title="Reload this file from disk"
+                data-file-stale={freshness}
+              >
+                <CircleAlert size={12} aria-hidden="true" />
+                <span>{staleLabel}</span>
+              </button>
+            ) : refreshing ? (
+              <span className="file-viewer-live-badge" role="status" data-file-refreshing="true">
+                <Loader2 size={12} className="spin" aria-hidden="true" />
+                <span>{REFRESHING_LABEL}</span>
+              </span>
+            ) : (
+              <span className="file-viewer-live-badge is-updated" role="status" data-file-updated="true">
+                <Check size={12} aria-hidden="true" />
+                <span>{UPDATED_LABEL}</span>
+              </span>
+            )}
+          </div>
+        )}
+
         <div className="file-viewer-body">
           {loading ? (
             <div className="file-viewer-message" role="status">
@@ -623,8 +1166,14 @@ export function FileViewer({
               renderTablePreview(file)
             ) : previewKind === 'html' ? (
               renderHtmlPreview(file)
-            ) : (
+            ) : previewKind === 'image' ? (
               renderImagePreview(file)
+            ) : previewKind === 'audio' ? (
+              renderAudioPreview(file)
+            ) : previewKind === 'video' ? (
+              renderVideoPreview(file)
+            ) : (
+              renderPdfPreview(file)
             )
           ) : file && file.binary ? (
             <div className="file-viewer-message" role="status" data-file-binary="true">
@@ -632,9 +1181,7 @@ export function FileViewer({
               <p>
                 This looks like a binary file (image, archive or non-UTF-8 data), so it can’t be
                 shown as text.{' '}
-                {previewKind === 'image'
-                  ? 'Switch to Preview for an image preview, or open it in an external app.'
-                  : 'Only read-only text previews are available.'}
+                {binaryPreviewHint()}
               </p>
               <p className="mono file-viewer-message-meta">
                 {file.path} · {formatFileSize(file.size)}

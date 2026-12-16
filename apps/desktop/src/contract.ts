@@ -2434,6 +2434,12 @@ export interface WorkspaceFileContent {
   language: string | null;
   /** Full on-disk size in bytes (even when content is truncated). */
   size: number;
+  /**
+   * T83: file modification time in Unix epoch milliseconds (0 when the host
+   * could not read it). The FileViewer uses it (with `size`) as the baseline
+   * for its live-refresh stat poll.
+   */
+  mtime_ms: number;
   /** True when content was capped at 512 KiB. */
   truncated: boolean;
   /** True for NUL/invalid-UTF-8 data; `content` is empty in that case. */
@@ -2455,26 +2461,57 @@ export function readWorkspaceFile(path: string): Promise<WorkspaceFileContent> {
 }
 
 /**
- * T59 image preview payload from `read_workspace_media`: an allowlisted image
- * (PNG/JPEG/GIF/WebP/BMP/SVG) as standard padded base64 (no `data:` prefix).
- * `bytes` is the decoded byte count; files over 8 MiB are rejected, never
- * truncated. The command shares `read_workspace_file`'s path guard.
+ * T59/T83 preview media payload from `read_workspace_media`: an allowlisted
+ * image (PNG/JPEG/GIF/WebP/BMP/SVG), audio (MP3/WAV/M4A/OGG/FLAC), video
+ * (MP4/WebM/MOV) or PDF file as standard padded base64 (no `data:` prefix).
+ * `bytes` is the decoded byte count and `mtime_ms` the file modification time
+ * in Unix epoch milliseconds. Per-category caps (images 8 MiB, audio 24 MiB,
+ * video/PDF 32 MiB) reject over-cap files, never truncate them. The command
+ * shares `read_workspace_file`'s path guard.
  */
 export interface WorkspaceMedia {
   path: string;
   name: string;
-  /** One of image/png, image/jpeg, image/gif, image/webp, image/bmp, image/svg+xml. */
+  /**
+   * One of image/png, image/jpeg, image/gif, image/webp, image/bmp,
+   * image/svg+xml, audio/mpeg, audio/wav, audio/mp4, audio/ogg, audio/flac,
+   * video/mp4, video/webm, video/quicktime or application/pdf.
+   */
   mime: string;
   bytes: number;
+  /** File modification time in Unix epoch milliseconds (0 when unavailable). */
+  mtime_ms: number;
   base64: string;
 }
 
 /**
- * T59: read an allowlisted workspace-relative image for the FileViewer's
- * Preview mode (8 MiB cap; path-guarded; content sniffed against the type).
+ * T59/T83: read an allowlisted workspace-relative image/audio/video/PDF for
+ * the FileViewer's Preview mode (per-category caps; path-guarded; content
+ * sniffed against the extension).
  */
 export function readWorkspaceMedia(path: string): Promise<WorkspaceMedia> {
   return invoke<WorkspaceMedia>('read_workspace_media', { path });
+}
+
+/**
+ * T83 live-refresh stat payload from `workspace_file_stat`: a tiny path-guarded
+ * probe of the open file. `exists` is false for a missing/non-regular path
+ * inside the workspace (size/mtime then 0); outside/traversal/symlink-escape
+ * paths are clean errors. Never contains file bytes.
+ */
+export interface WorkspaceFileStat {
+  path: string;
+  exists: boolean;
+  size: number;
+  mtime_ms: number;
+}
+
+/**
+ * T83: lightweight stat probe polled by the open FileViewer (~1.8 s while
+ * focused) to detect file changes without re-reading content. Local-only.
+ */
+export function workspaceFileStat(path: string): Promise<WorkspaceFileStat> {
+  return invoke<WorkspaceFileStat>('workspace_file_stat', { path });
 }
 
 // ---------------------------------------------------------------------------
