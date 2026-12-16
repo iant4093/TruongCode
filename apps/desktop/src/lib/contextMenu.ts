@@ -4,6 +4,8 @@
 // surface (message, edit, link, tab, project, generic). No React/DOM/Tauri
 // here so every decision is unit-testable.
 
+import { QUOTE_COPY } from './messageQuotes';
+
 export interface ContextMenuPoint {
   x: number;
   y: number;
@@ -349,6 +351,21 @@ export interface MessageHistoryMenuOptions {
   messageId: string | null;
 }
 
+/**
+ * T46 quote rows for the message menu. Both fields are already scoped to what
+ * can honestly be quoted: `messageText` is empty unless the right-click landed
+ * on a user message or assistant prose (tool-only output and reasoning do not
+ * offer Quote message), and `selectionText` is empty unless a transcript
+ * selection resolves to one message. Empty fields hide their row; omitting
+ * `quote` entirely keeps the pre-T46 menu unchanged.
+ */
+export interface MessageQuoteMenuOptions {
+  /** Plain text for Quote message (full message text, capped when added). */
+  messageText: string;
+  /** Quotable selection text for Quote selection. */
+  selectionText: string;
+}
+
 export interface MessageMenuOptions {
   /** Plain text of the right-clicked message (request text or assistant prose). */
   messageText: string;
@@ -360,14 +377,17 @@ export interface MessageMenuOptions {
   hasContent: boolean;
   /** T36: when present, appends the Fork from here / Rewind to here… actions. */
   history?: MessageHistoryMenuOptions;
+  /** T46: adds Quote message / Quote selection for transcript quoting. */
+  quote?: MessageQuoteMenuOptions;
 }
 
 /**
  * Transcript message menu: Copy message (plain text), Copy selection when a
  * selection exists, Copy code when right-clicking a code block, Select all
- * (the message's text), and — when `history` is provided — T36's Fork from
- * here / Rewind to here… actions. Returns [] when there is nothing real to
- * offer.
+ * (the message's text), T46's Quote message / Quote selection (when `quote`
+ * is provided and the surface can honestly be quoted), and — when `history`
+ * is provided — T36's Fork from here / Rewind to here… actions. Returns []
+ * when there is nothing real to offer.
  */
 export function messageMenuSections(options: MessageMenuOptions): MenuSectionSpec[] {
   const message = options.messageText.trim().length > 0;
@@ -375,7 +395,18 @@ export function messageMenuSections(options: MessageMenuOptions): MenuSectionSpe
   const code = options.codeText.trim().length > 0;
   const anchor = options.history?.messageId ?? null;
   const historyAvailable = anchor !== null && anchor.trim().length > 0;
-  if (!options.hasContent && !selection && !code && !historyAvailable) return [];
+  const quoteMessage = (options.quote?.messageText ?? '').trim();
+  const quoteSelection = (options.quote?.selectionText ?? '').trim();
+  if (
+    !options.hasContent &&
+    !selection &&
+    !code &&
+    !historyAvailable &&
+    quoteMessage.length === 0 &&
+    quoteSelection.length === 0
+  ) {
+    return [];
+  }
   const copy: MenuItemSpec[] = [];
   if (options.hasContent || message) {
     copy.push({
@@ -403,6 +434,28 @@ export function messageMenuSections(options: MessageMenuOptions): MenuSectionSpe
   }
   const sections: MenuSectionSpec[] = [];
   if (copy.length > 0) sections.push(section('copy', copy));
+  // T46: quote rows sit between the copy actions and Select all (the copy
+  // group itself is unchanged). Quote message is offered only for real user /
+  // assistant prose text; Quote selection only when the selection resolved to
+  // a quotable transcript message.
+  const quote: MenuItemSpec[] = [];
+  if (quoteMessage.length > 0) {
+    quote.push({
+      id: 'quote-message',
+      label: QUOTE_COPY.quoteMessage,
+      description: 'Quote this message into your next prompt',
+      enabled: true,
+    });
+  }
+  if (quoteSelection.length > 0) {
+    quote.push({
+      id: 'quote-selection',
+      label: QUOTE_COPY.quoteSelection,
+      description: 'Quote the selected text into your next prompt',
+      enabled: true,
+    });
+  }
+  if (quote.length > 0) sections.push(section('quote', quote));
   if (options.hasContent) {
     sections.push(
       section('select', [

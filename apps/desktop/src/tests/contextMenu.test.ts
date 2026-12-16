@@ -430,6 +430,134 @@ describe('messageMenuSections', () => {
   });
 });
 
+describe('T46 message menu quote rows', () => {
+  it('adds Quote message and Quote selection after the copy rows and before Select all', () => {
+    const sections = messageMenuSections({
+      messageText: 'Full assistant answer',
+      selectionText: 'quick sentence',
+      codeText: 'const x = 1;',
+      hasContent: true,
+      quote: { messageText: 'Full assistant answer', selectionText: 'quick sentence' },
+    });
+    expect(ids(sections)).toEqual([
+      'copy-message',
+      'copy-selection',
+      'copy-code',
+      'quote-message',
+      'quote-selection',
+      'select-all',
+    ]);
+    const messageQuote = item(sections, 'quote-message');
+    expect(messageQuote?.label).toBe('Quote message');
+    expect(messageQuote?.description).toBe('Quote this message into your next prompt');
+    expect(messageQuote?.enabled).toBe(true);
+    const selectionQuote = item(sections, 'quote-selection');
+    expect(selectionQuote?.label).toBe('Quote selection');
+    expect(selectionQuote?.description).toBe('Quote the selected text into your next prompt');
+    expect(selectionQuote?.enabled).toBe(true);
+    expect(sections.find((entry) => entry.id === 'quote')?.items.map((entry) => entry.id)).toEqual(
+      ['quote-message', 'quote-selection'],
+    );
+    // Every existing copy row is preserved, enabled and in its original order.
+    expect(sections.find((entry) => entry.id === 'copy')?.items.map((entry) => entry.id)).toEqual([
+      'copy-message',
+      'copy-selection',
+      'copy-code',
+    ]);
+    expect(flat(sections).every((entry) => entry.enabled)).toBe(true);
+  });
+
+  it('offers Quote message only (no Quote selection) without a selection', () => {
+    const sections = messageMenuSections({
+      messageText: 'User request text',
+      selectionText: '',
+      codeText: '',
+      hasContent: true,
+      quote: { messageText: 'User request text', selectionText: '' },
+    });
+    expect(ids(sections)).toEqual(['copy-message', 'quote-message', 'select-all']);
+    expect(item(sections, 'quote-selection')).toBeUndefined();
+  });
+
+  it('offers Quote selection on a tool-only message and no Quote message', () => {
+    const sections = messageMenuSections({
+      messageText: '',
+      selectionText: 'selected tool output',
+      codeText: '',
+      hasContent: false,
+      quote: { messageText: '', selectionText: 'selected tool output' },
+    });
+    expect(ids(sections)).toEqual(['copy-selection', 'quote-selection']);
+    expect(item(sections, 'quote-message')).toBeUndefined();
+    expect(item(sections, 'quote-selection')?.enabled).toBe(true);
+  });
+
+  it('keeps quote rows out when the T46 quote option is empty or omitted', () => {
+    const empty = messageMenuSections({
+      messageText: '',
+      selectionText: 'selected tool output',
+      codeText: '',
+      hasContent: false,
+      quote: { messageText: '   ', selectionText: '   ' },
+    });
+    expect(ids(empty)).toEqual(['copy-selection']);
+    expect(item(empty, 'quote-message')).toBeUndefined();
+    expect(item(empty, 'quote-selection')).toBeUndefined();
+
+    // No quote option: the exact pre-T46 menu/shape is untouched.
+    const legacy = messageMenuSections({
+      messageText: 'Plain answer',
+      selectionText: '',
+      codeText: '',
+      hasContent: true,
+    });
+    expect(ids(legacy)).toEqual(['copy-message', 'select-all']);
+  });
+
+  it('keeps history actions last after the quote rows', () => {
+    const sections = messageMenuSections({
+      messageText: 'Hello',
+      selectionText: '',
+      codeText: '',
+      hasContent: true,
+      quote: { messageText: 'Hello', selectionText: '' },
+      history: { messageId: 'message-1' },
+    });
+    expect(ids(sections)).toEqual([
+      'copy-message',
+      'quote-message',
+      'select-all',
+      'fork-message',
+      'rewind-message',
+    ]);
+    expect(sections[sections.length - 1]?.id).toBe('history');
+  });
+
+  it('yields a quote-only menu when the only real action is quoting a selection', () => {
+    const sections = messageMenuSections({
+      messageText: '',
+      selectionText: '',
+      codeText: '',
+      hasContent: false,
+      quote: { messageText: '', selectionText: 'only selected passage' },
+    });
+    expect(ids(sections)).toEqual(['quote-selection']);
+    expect(item(sections, 'quote-selection')?.enabled).toBe(true);
+  });
+
+  it('returns [] when a blank quote option is the only input', () => {
+    expect(
+      messageMenuSections({
+        messageText: '',
+        selectionText: '',
+        codeText: '',
+        hasContent: false,
+        quote: { messageText: ' ', selectionText: '' },
+      }),
+    ).toEqual([]);
+  });
+});
+
 describe('link menu + open allowlist', () => {
   it('only offers Open link for URLs the existing helper can open', () => {
     const external = linkMenuSections({ url: 'https://example.com/docs', tauri: true });

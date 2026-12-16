@@ -63,6 +63,7 @@ import {
   type EditableField,
 } from '../lib/fieldEdit';
 import { copyToClipboard } from '../lib/clipboard';
+import { keyboardMessageMenuTrigger } from '../lib/messageQuotesDom';
 import { openExternalUrl } from '../lib/tauri';
 import { emitToast } from '../lib/toastBus';
 
@@ -846,16 +847,33 @@ export function ContextMenuHost({ onOpen }: { onOpen?: () => void }) {
 
     // Keyboard-triggered edit menu: Shift+F10 / the ContextMenu key on a
     // focused text field opens the same Cut/Copy/Paste/Select all menu.
+    // T46: the same keys with a transcript selection (or focus inside a
+    // message) synthesise the message `contextmenu` event, so Quote selection /
+    // Quote message are reachable without a pointer.
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
       if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
       const target = event.target instanceof Element ? event.target : null;
-      if (!target || isTerminalTarget(target)) return;
-      const field = target.closest('input, textarea');
-      if (!isTextField(field)) return;
+      if (target && isTerminalTarget(target)) return;
+      const field = target?.closest('input, textarea') ?? null;
+      if (isTextField(field)) {
+        event.preventDefault();
+        event.stopPropagation();
+        openEditContextMenu(field, pointFromElement(field), null);
+        return;
+      }
+      const messageTrigger = keyboardMessageMenuTrigger(target);
+      if (messageTrigger === null) return;
       event.preventDefault();
       event.stopPropagation();
-      openEditContextMenu(field, pointFromElement(field), null);
+      messageTrigger.target.dispatchEvent(
+        new MouseEvent('contextmenu', {
+          bubbles: true,
+          cancelable: true,
+          clientX: messageTrigger.x,
+          clientY: messageTrigger.y,
+        }),
+      );
     };
 
     document.addEventListener('pointerdown', onPointerDown, true);
