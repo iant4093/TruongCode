@@ -1,23 +1,33 @@
 // Pure composer popup logic: `/` command detection + filtering, `@` workspace
 // file mentions, fuzzy ranking, draft insertion and the desktop command list.
 import { describe, expect, it } from 'vitest';
-import type { ComposerCommand, ComposerMenu } from '../contract';
+import type { ComposerCommand, ComposerMenu, ComposerSkill } from '../contract';
 import {
   COMPOSER_PLACEHOLDER,
   COMPOSER_QUEUE_PLACEHOLDER,
   INIT_PROMPT,
   MAX_COMPOSER_ITEMS,
+  MAX_SKILL_ITEMS,
   MAX_SLASH_ITEMS,
+  MENTION_EMPTY_LABEL,
+  MENTION_EMPTY_LABEL_FILES_ONLY,
+  MENTION_GROUP_LABELS,
   REVIEW_PROMPT,
   applyMention,
   applySlash,
   buildDesktopCommands,
+  buildMentionItems,
   commandPrefill,
   detectComposerTrigger,
   filterCommands,
+  filterSkills,
   filterWorkspaceFiles,
+  groupMentionItems,
+  isMentionableSkillId,
+  mentionEmptyLabel,
   mentionQuery,
   slashQuery,
+  stepMentionIndex,
   subsequenceMatch,
 } from '../lib/composer';
 
@@ -296,6 +306,7 @@ describe('desktop command list', () => {
       }),
     ],
     files: ['README.md'],
+    skills: [],
   };
 
   it('merges host built-ins with opencode-like desktop names and custom templates', () => {
@@ -358,7 +369,7 @@ describe('desktop command list', () => {
     for (const entry of commands) {
       expect(entry.description.trim().length).toBeGreaterThan(0);
     }
-    expect(buildDesktopCommands({ commands: [], files: [] }).map((entry) => entry.name)).toEqual(
+    expect(buildDesktopCommands({ commands: [], files: [], skills: [] }).map((entry) => entry.name)).toEqual(
       commands.map((entry) => entry.name),
     );
   });
@@ -405,5 +416,194 @@ describe('desktop command list', () => {
     // Prefill prompts are editable drafts, never shell commands.
     expect(REVIEW_PROMPT.startsWith('/')).toBe(false);
     expect(INIT_PROMPT.startsWith('/')).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T33: `@` skills mentions (grouped Skills + Files)
+// ---------------------------------------------------------------------------
+
+function skill(
+  id: string,
+  name: string,
+  description: string | null,
+  overrides: Partial<ComposerSkill> = {},
+): ComposerSkill {
+  return {
+    id,
+    name,
+    description,
+    scope: 'project',
+    path: `/work/.opencode/skills/${id}/SKILL.md`,
+    ...overrides,
+  };
+}
+
+const SKILLS: ComposerSkill[] = [
+  skill('commit-messages', 'Commit Messages', 'Draft concise conventional commit messages.', {
+    scope: 'global',
+    path: '/home/u/.config/opencode-rs/skills/commit-messages/SKILL.md',
+  }),
+  skill('release-notes', 'Release Notes', 'Write user-facing release notes from the pending diff.'),
+  skill('deploy-check', 'Deploy Checklist', 'Pre-flight checks before a production deploy.'),
+];
+
+const MENTION_FILES = ['README.md', 'src/main.rs', 'docs/deploy.md', 'src/release.ts', 'crates/tui/src/tui.rs'];
+
+function skillIds(items: ReturnType<typeof buildMentionItems>): string[] {
+  return items.filter((item) => item.kind === 'skill').map((item) => item.skill.id);
+}
+
+function filePaths(items: ReturnType<typeof buildMentionItems>): string[] {
+  return items.filter((item) => item.kind === 'file').map((item) => item.path);
+}
+
+describe('skill mention helpers', () => {
+  it('filters skills by hyphenated id, name and description, case-insensitively', () => {
+    expect(filterSkills(SKILLS, '').map((entry) => entry.id)).toEqual([
+      'commit-messages',
+      'release-notes',
+      'deploy-check',
+    ]);
+    expect(filterSkills(SKILLS, 'rel').map((entry) => entry.id)).toEqual(['release-notes']);
+    expect(filterSkills(SKILLS, 'release-notes').map((entry) => entry.id)).toEqual(['release-notes']);
+    expect(filterSkills(SKILLS, 'notes').map((entry) => entry.id)).toEqual(['release-notes']);
+    expect(filterSkills(SKILLS, 'MESSAGES').map((entry) => entry.id)).toEqual(['commit-messages']);
+    // Description matches are the fallback: "production deploy" only exists in a description.
+    expect(filterSkills(SKILLS, 'production deploy').map((entry) => entry.id)).toEqual(['deploy-check']);
+    expect(filterSkills(SKILLS, 'conventional').map((entry) => entry.id)).toEqual(['commit-messages']);
+    // Fuzzy subsequence fallback across all three fields.
+    expect(filterSkills(SKILLS, 'rln')).toContainEqual(SKILLS[1]);
+    expect(filterSkills(SKILLS, 'zzzz')).toEqual([]);
+  });
+
+  it('caps skill rows, keeps host order for an empty query and tolerates a zero limit', () => {
+    expect(filterSkills(SKILLS, '', 2).map((entry) => entry.id)).toEqual([
+      'commit-messages',
+      'release-notes',
+    ]);
+    expect(filterSkills(SKILLS, '')).toHaveLength(3);
+    expect(filterSkills(SKILLS, '', 0)).toEqual([]);
+    const many = Array.from({ length: MAX_SKILL_ITEMS + 4 }, (_, index) =>
+      skill(`skill-${index}`, `Skill ${index}`, 'x'),
+    );
+    expect(filterSkills(many, '')).toHaveLength(MAX_SKILL_ITEMS);
+    expect(filterSkills(many, 'skill', 3)).toHaveLength(3);
+  });
+
+  it('only offers mention-safe ids in the popup, keeping odd ids available to the model', () => {
+    expect(isMentionableSkillId('release-notes')).toBe(true);
+    expect(isMentionableSkillId('web.perf_v2')).toBe(true);
+    expect(isMentionableSkillId('技能')).toBe(true);
+    expect(isMentionableSkillId('')).toBe(false);
+    expect(isMentionableSkillId('has space')).toBe(false);
+    expect(isMentionableSkillId('line\nbreak')).toBe(false);
+    expect(isMentionableSkillId('@already')).toBe(false);
+    const odd = skill('has space', 'Space Skill', 'Cannot be one @token.');
+    const items = buildMentionItems([], [odd], '');
+    expect(items).toEqual([]);
+    expect(mentionEmptyLabel([odd])).toBe(MENTION_EMPTY_LABEL_FILES_ONLY);
+  });
+
+  it('puts matching Skills before matching Files and keeps host order for empty queries', () => {
+    const empty = buildMentionItems(MENTION_FILES, SKILLS, '', { skills: 2, files: 3 });
+    expect(empty.map((item) => item.kind)).toEqual(['skill', 'skill', 'file', 'file', 'file']);
+    expect(skillIds(empty)).toEqual(['commit-messages', 'release-notes']);
+    expect(filePaths(empty)).toEqual(['README.md', 'src/main.rs', 'docs/deploy.md']);
+
+    const release = buildMentionItems(MENTION_FILES, SKILLS, 'rel');
+    expect(release.map((item) => item.kind)).toEqual(['skill', 'file']);
+    expect(skillIds(release)).toEqual(['release-notes']);
+    // File matching is unchanged: the same filter/ranking as before T33.
+    expect(filePaths(release)).toEqual(filterWorkspaceFiles(MENTION_FILES, 'rel'));
+
+    const deploy = buildMentionItems(MENTION_FILES, SKILLS, 'deploy');
+    expect(skillIds(deploy)).toEqual(['deploy-check']);
+    expect(filePaths(deploy)).toEqual(filterWorkspaceFiles(MENTION_FILES, 'deploy'));
+    expect(deploy.map((item) => item.kind)).toEqual(['skill', 'file']);
+  });
+
+  it('keeps files-only matches unchanged when no skill matches a query', () => {
+    const items = buildMentionItems(MENTION_FILES, SKILLS, 'README');
+    expect(skillIds(items)).toEqual([]);
+    expect(filePaths(items)).toEqual(['README.md']);
+    const filesOnly = buildMentionItems(MENTION_FILES, [], 'main');
+    expect(filesOnly.every((item) => item.kind === 'file')).toBe(true);
+    expect(filePaths(filesOnly)).toEqual(filterWorkspaceFiles(MENTION_FILES, 'main'));
+  });
+
+  it('groups the flat list into Skills and Files sections with flat keyboard start indexes', () => {
+    const items = buildMentionItems(MENTION_FILES, SKILLS, '', { skills: 3, files: 2 });
+    const groups = groupMentionItems(items);
+    expect(groups.map((group) => [group.kind, group.label, group.start, group.items.length])).toEqual([
+      ['skill', MENTION_GROUP_LABELS.skill, 0, 3],
+      ['file', MENTION_GROUP_LABELS.file, 3, 2],
+    ]);
+    expect(groups[0].label).toBe('Skills');
+    expect(groups[1].label).toBe('Files');
+
+    // A files-only result renders just the Files section, starting at index 0.
+    const filesOnly = groupMentionItems(buildMentionItems(MENTION_FILES, SKILLS, 'README'));
+    expect(filesOnly).toHaveLength(1);
+    expect(filesOnly[0].kind).toBe('file');
+    expect(filesOnly[0].start).toBe(0);
+    expect(groupMentionItems([])).toEqual([]);
+  });
+
+  it('keyboard stepping crosses group boundaries and wraps at both ends', () => {
+    const items = buildMentionItems(MENTION_FILES, SKILLS, '', { skills: 2, files: 2 });
+    // [skill, skill, file, file]: index 1 → 2 enters the Files group.
+    expect(items.map((item) => item.kind)).toEqual(['skill', 'skill', 'file', 'file']);
+    expect(stepMentionIndex(0, 1, items.length)).toBe(1);
+    expect(stepMentionIndex(1, 1, items.length)).toBe(2);
+    expect(stepMentionIndex(2, 1, items.length)).toBe(3);
+    expect(stepMentionIndex(3, 1, items.length)).toBe(0);
+    expect(stepMentionIndex(0, -1, items.length)).toBe(3);
+    expect(stepMentionIndex(2, -1, items.length)).toBe(1);
+    // Out-of-range state clamps first; empty lists stay at zero.
+    expect(stepMentionIndex(99, 1, items.length)).toBe(0);
+    expect(stepMentionIndex(0, 1, 0)).toBe(0);
+  });
+
+  it('shows a non-selectable no-results empty state with skill-aware wording', () => {
+    expect(buildMentionItems(MENTION_FILES, SKILLS, 'zzzz')).toEqual([]);
+    expect(groupMentionItems([])).toEqual([]);
+    expect(mentionEmptyLabel(SKILLS)).toBe(MENTION_EMPTY_LABEL);
+    expect(mentionEmptyLabel(SKILLS)).toBe('No matching files or skills');
+    expect(mentionEmptyLabel([])).toBe(MENTION_EMPTY_LABEL_FILES_ONLY);
+    expect(mentionEmptyLabel([])).toBe('No matching files');
+  });
+
+  it('inserts a skill mention as the natural @<id> token with a trailing space', () => {
+    // Selecting the top row for `@rel` (release-notes) via applyMention.
+    const items = buildMentionItems(MENTION_FILES, SKILLS, 'rel');
+    expect(items[0]).toEqual({ kind: 'skill', skill: SKILLS[1] });
+    const trigger = mentionQuery('use @rel', 8);
+    expect(trigger).toEqual({ query: 'rel', start: 4, end: 8 });
+    const inserted = applyMention('use @rel', { start: 4, end: 8 }, 'release-notes');
+    expect(inserted).toEqual({ value: 'use @release-notes ', caret: 'use @release-notes '.length });
+    // The hyphenated mention token is still detected while typing and closes
+    // once the inserted trailing space lands.
+    expect(mentionQuery('use @release-notes', 18)).toEqual({
+      query: 'release-notes',
+      start: 4,
+      end: 18,
+    });
+    expect(detectComposerTrigger('use @release-notes ', 19)).toBeNull();
+    // Text after the caret is preserved, same as file mentions.
+    expect(applyMention('@rel+tail', { start: 0, end: 4 }, 'release-notes')).toEqual({
+      value: '@release-notes +tail',
+      caret: 15,
+    });
+  });
+
+  it('keeps OpenCode-style skill mentions and file mentions distinguishable in the flat list', () => {
+    const items = buildMentionItems(['release-notes'], [SKILLS[1]], 'rel');
+    expect(items).toHaveLength(2);
+    expect(items[0].kind).toBe('skill');
+    expect(items[1]).toEqual({ kind: 'file', path: 'release-notes' });
+    // Both insert the same text, but only the skill row carries the badge/branch.
+    expect(applyMention('@rel', { start: 0, end: 4 }, SKILLS[1].id).value).toBe('@release-notes ');
+    expect(applyMention('@rel', { start: 0, end: 4 }, 'release-notes').value).toBe('@release-notes ');
   });
 });

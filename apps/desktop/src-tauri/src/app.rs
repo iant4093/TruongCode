@@ -70,9 +70,10 @@ use crate::bridge::{
     spawn_event_bridge, BridgeHandle, EventSink, PendingPermissions, PermissionCaptureSink,
 };
 use crate::dto::{
-    project_name, reasoning_variants, ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto,
-    McpImportApplyResult, McpImportPreview, MessageDto, ModelDto, ProjectDto, SendPromptResult,
-    SessionDetail, SessionDto, SessionExport, SettingsOverview, UndoResult, WorkspaceSnapshot,
+    project_name, reasoning_variants, ComposerCommand, ComposerMenu, ComposerSkill, HomeOverview,
+    HomeSessionDto, McpImportApplyResult, McpImportPreview, MessageDto, ModelDto, ProjectDto,
+    SendPromptResult, SessionDetail, SessionDto, SessionExport, SettingsOverview, UndoResult,
+    WorkspaceSnapshot,
 };
 use crate::export_file::write_session_export_file;
 use crate::mcp_import::{
@@ -2080,8 +2081,10 @@ impl AppRuntime {
     /// Reuses the terminal UI's command registry: the seven built-ins (in
     /// palette order), then custom `.opencode/commands/*.md` templates from the
     /// live runtime's loaded config, then up to [`MAX_WORKSPACE_FILES`]
-    /// normalized workspace-relative paths (`.gitignore`-aware). The frontend
-    /// merges these with its desktop-only commands and renders the popup.
+    /// normalized workspace-relative paths (`.gitignore`-aware), plus the
+    /// loaded global + project agent skills (T33; project overrides a same-id
+    /// global skill, sorted by id). The frontend merges these with its
+    /// desktop-only commands and renders the grouped `/` and `@` popups.
     /// Returns the stored clean error when no runtime is available (for example
     /// during setup, where the composer is not shown).
     pub async fn composer_menu(&self) -> Result<ComposerMenu, String> {
@@ -2097,7 +2100,27 @@ impl AppRuntime {
             })
             .collect();
         let files = list_workspace_files(&runtime.workspace_root, MAX_WORKSPACE_FILES);
-        Ok(ComposerMenu { commands, files })
+        let skills = runtime
+            .loaded
+            .skills
+            .values()
+            .map(|skill| ComposerSkill {
+                id: skill.id.clone(),
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+                scope: match skill.scope {
+                    opencode_integrations::config::ConfigScope::Global => "global",
+                    opencode_integrations::config::ConfigScope::Project => "project",
+                }
+                .to_owned(),
+                path: opencode_core::normalize_path(&skill.path),
+            })
+            .collect();
+        Ok(ComposerMenu {
+            commands,
+            files,
+            skills,
+        })
     }
 
     /// Compact the active session's conversation history now (`/compact`).

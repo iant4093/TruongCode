@@ -96,11 +96,13 @@ use opencode_tools::glob::GlobTool;
 use opencode_tools::grep::GrepTool;
 use opencode_tools::list::ListTool;
 use opencode_tools::read::ReadTool;
+use opencode_tools::skill::SkillTool;
 use opencode_tools::todowrite::TodoWriteTool;
 use opencode_tools::webfetch::WebfetchTool;
 use opencode_tools::write::WriteTool;
 
 use crate::model_prompt::optimize_system_prompt;
+use crate::skills::{compose_system_prompt_with_skills, skill_infos};
 
 /// Environment variable naming an alternate model catalog TOML file.
 ///
@@ -342,13 +344,17 @@ pub struct Runtime {
     pub title_generation: Option<(Arc<dyn Provider>, ModelSpec)>,
     /// Effective system prompt for [`Runtime::model`]: the loaded prompt
     /// (bundled or overridden) optimized for the selected model id via
-    /// [`optimize_system_prompt`],
-    /// followed by layered `AGENTS.md` instructions when present. Model
-    /// addenda therefore always precede project instructions.
+    /// [`optimize_system_prompt`], followed by the concise **Available skills**
+    /// listing when any skills are loaded (T33), followed by layered `AGENTS.md`
+    /// instructions when present. Model addenda therefore always precede the
+    /// skills listing and project instructions, and project instructions stay
+    /// last. With no skills loaded the prompt is unchanged from pre-T33
+    /// composition.
     pub system_prompt: String,
     /// Tool registry registered on every runner: all built-in tools followed
-    /// by the connected MCP tools. `AgentRunner::new` appends the built-in
-    /// `subagent` tool because [`Runtime::runner_for`] wires [`SubagentConfig`].
+    /// by the `skill` loader tool when skills are loaded (T33), then the
+    /// connected MCP tools. `AgentRunner::new` appends the built-in `subagent`
+    /// tool because [`Runtime::runner_for`] wires [`SubagentConfig`].
     pub tools: Vec<Arc<dyn Tool>>,
     /// In-memory file freshness tracker shared by the tools (clear it after an
     /// undo so later edits must re-read).
@@ -457,12 +463,18 @@ impl Runtime {
             None => None,
         };
 
-        // --- system prompt = model-optimized loaded prompt + AGENTS.md --------
+        // --- system prompt = model-optimized prompt + skills + AGENTS.md -----
         // The model addendum is selected from the effective model chosen above
         // and applied to whichever base prompt was loaded (bundled or user
-        // override), before the layered instructions are appended.
+        // override). The concise skill listing comes next and the layered
+        // instructions always stay last. With no loaded skills the prompt is
+        // byte-for-byte the pre-T33 composition.
         let optimized_prompt = optimize_system_prompt(&loaded.system_prompt.content, &model.id);
-        let system_prompt = compose_system_prompt(&optimized_prompt, &loaded.instructions.text);
+        let system_prompt = compose_system_prompt_with_skills(
+            &optimized_prompt,
+            &loaded.skills,
+            &loaded.instructions.text,
+        );
 
         // --- persistence, snapshots, events -----------------------------------
         let db_path = database_path(&loaded.paths);
@@ -516,6 +528,11 @@ impl Runtime {
             Arc::new(WebfetchTool::new()),
             Arc::new(TodoWriteTool::new()),
         ];
+        // `skill` is registered only when skills exist, so a workspace with no
+        // skill files advertises the same tool list as before T33.
+        if !loaded.skills.is_empty() {
+            tools.push(Arc::new(SkillTool::new(skill_infos(&loaded.skills))));
+        }
         let mcp = McpManager::new();
         let enabled_servers: Vec<McpServerConfig> =
             loaded.config.enabled_mcp_servers().cloned().collect();

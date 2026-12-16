@@ -305,12 +305,35 @@ export interface ComposerCommand {
   builtin: boolean;
 }
 
-/** Composer autocomplete payload: slash commands plus `@` workspace files. */
+/**
+ * One loaded agent skill offered for `@` mention autocomplete (T33).
+ *
+ * Built from the live runtime's loaded global + project skills (project
+ * overrides a same-id global skill), sorted by id. `id` is the skill
+ * directory name that the `skill` tool resolves and that selecting the row
+ * inserts as `@<id>`; `path` is the source `SKILL.md` location (display only).
+ */
+export interface ComposerSkill {
+  /** Stable skill id (skill directory name, e.g. `release-notes`). */
+  id: string;
+  /** Display name from frontmatter `name` (falls back to the id). */
+  name: string;
+  /** Optional one-line description from frontmatter. */
+  description: string | null;
+  /** Configuration layer the skill came from. */
+  scope: 'global' | 'project';
+  /** Source `SKILL.md` path, normalized to `/` separators (display only). */
+  path: string;
+}
+
+/** Composer autocomplete payload: slash commands, `@` workspace files and loaded skills. */
 export interface ComposerMenu {
   /** Built-in commands first, then custom `.opencode/commands` entries. */
   commands: ComposerCommand[];
   /** Normalized workspace-relative file paths, sorted and capped by the host. */
   files: string[];
+  /** Loaded global + project skills for `@` mentions, sorted by id (T33). */
+  skills: ComposerSkill[];
 }
 
 // ---------------------------------------------------------------------------

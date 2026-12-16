@@ -1762,6 +1762,78 @@
   font-size: 12px;
 }
 
+/* T33 `@` mention sections: Skills first, then Files. Headers/counts appear
+   only when the workspace has mentionable skills; a skill-less workspace keeps
+   the original flat file rows. */
+.composer-popup-group {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  min-width: 0;
+}
+
+.composer-popup-group + .composer-popup-group {
+  margin-top: 3px;
+  padding-top: 3px;
+  border-top: 1px solid var(--border);
+}
+
+.composer-popup-section {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 4px 8px 2px;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  user-select: none;
+}
+
+.composer-popup-section-count {
+  min-width: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.composer-popup-badge {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.composer-popup-row.is-active .composer-popup-badge {
+  border-color: var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.composer-popup-skill .composer-popup-icon {
+  color: var(--text-secondary);
+}
+
+.composer-popup-empty {
+  padding: 10px 10px;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-align: center;
+  user-select: none;
+}
+
 .composer-card {
   display: flex;
   flex-direction: column;
@@ -8500,6 +8572,9 @@ html[data-resolved-scheme='light'] .composer-popup { background: #ffffff; border
 html[data-resolved-scheme='light'] .composer-popup-row:hover,
 html[data-resolved-scheme='light'] .composer-popup-row.is-active { background: rgba(0, 0, 0, 0.06); }
 html[data-resolved-scheme='light'] .composer-popup-empty { color: var(--text-muted); }
+html[data-resolved-scheme='light'] .composer-popup-group + .composer-popup-group { border-top-color: rgba(0, 0, 0, 0.09); }
+html[data-resolved-scheme='light'] .composer-popup-section-count,
+html[data-resolved-scheme='light'] .composer-popup-badge { background: rgba(0, 0, 0, 0.05); border-color: rgba(0, 0, 0, 0.1); }
 
 /* ---- Menus, palettes, dropdowns, dialogs, toasts ---- */
 html[data-resolved-scheme='light'] .project-menu,

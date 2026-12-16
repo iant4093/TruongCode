@@ -4,7 +4,7 @@
 // No React, DOM or Tauri here so every rule is unit-testable and shared by
 // `Composer.tsx` (popup rendering) and `App.tsx` (command execution).
 
-import type { ComposerCommand, ComposerMenu } from '../contract';
+import type { ComposerCommand, ComposerMenu, ComposerSkill } from '../contract';
 
 /**
  * Maximum number of workspace-file rows (`@` mentions) rendered in the
@@ -19,6 +19,21 @@ export const MAX_COMPOSER_ITEMS = 10;
  * the composer sits low in a short viewport (e.g. 940×640 empty state).
  */
 export const MAX_SLASH_ITEMS = 16;
+
+/**
+ * Maximum number of skill rows offered in the `@` mention popup. Skills are
+ * listed before files (OpenCode orders references and skills ahead of file
+ * suggestions); the popup is height-capped and scrolls on short viewports.
+ */
+export const MAX_SKILL_ITEMS = 6;
+
+/** Non-selectable empty-state text for the `@` popup when nothing matches. */
+export const MENTION_EMPTY_LABEL = 'No matching files or skills';
+/** Empty-state text when the workspace has no mentionable skills at all. */
+export const MENTION_EMPTY_LABEL_FILES_ONLY = 'No matching files';
+
+/** Group headings rendered above the `@` popup rows when skills exist. */
+export const MENTION_GROUP_LABELS = { skill: 'Skills', file: 'Files' } as const;
 
 /** Placeholder for the workbench composer, matching opencode's prompt. */
 export const COMPOSER_PLACEHOLDER = 'Ask anything…';
@@ -224,9 +239,183 @@ export function filterWorkspaceFiles(
 }
 
 /**
+ * Whether a loaded skill id can be inserted as an `@<id>` mention token.
+ *
+ * The mention trigger is whitespace-delimited (`(?:^|\s)@([^\s]*)$`), so an
+ * id containing whitespace could not be selected as one token, and a leading
+ * `@` would render as `@@id`. Such skills stay available to the model through
+ * the system-prompt listing and the `skill` tool; they are simply not offered
+ * in the mention popup.
+ */
+export function isMentionableSkillId(id: string): boolean {
+  return id.length > 0 && !/\s/.test(id) && !id.startsWith('@');
+}
+
+interface SkillFieldWeights {
+  exact: number;
+  prefix: number;
+  substring: number;
+  subsequence: number;
+}
+
+/** Score one lowercase skill field against `needle` (exact > prefix > substring > subsequence). */
+function skillFieldScore(haystack: string, needle: string, weights: SkillFieldWeights): number | null {
+  if (haystack.length === 0) return null;
+  if (haystack === needle) return weights.exact;
+  if (haystack.startsWith(needle)) {
+    return weights.prefix - Math.min(haystack.length - needle.length, 40);
+  }
+  const at = haystack.indexOf(needle);
+  if (at >= 0) {
+    return weights.substring - Math.min(at, 40) * 4 - Math.min(haystack.length - needle.length, 40);
+  }
+  const indices = subsequenceMatch(needle, haystack);
+  if (!indices) return null;
+  let gaps = 0;
+  for (let index = 1; index < indices.length; index += 1) {
+    gaps += indices[index] - indices[index - 1] - 1;
+  }
+  return (
+    weights.subsequence -
+    gaps * 4 -
+    Math.min(indices[0] ?? 0, 20) * 2 -
+    Math.min(haystack.length - needle.length, 40)
+  );
+}
+
+function skillScore(skill: ComposerSkill, needle: string): number | null {
+  const id = skill.id.toLowerCase();
+  const name = (skill.name ?? '').toLowerCase();
+  const description = (skill.description ?? '').toLowerCase();
+  // Id/name matches always outrank description matches; the description is a
+  // case-insensitive substring fallback ("what does this skill do?").
+  const primary = [
+    skillFieldScore(id, needle, { exact: 1200, prefix: 1000, substring: 800, subsequence: 550 }),
+    skillFieldScore(name, needle, { exact: 1150, prefix: 950, substring: 760, subsequence: 520 }),
+  ].filter((score): score is number => score !== null);
+  if (primary.length > 0) return Math.max(...primary);
+  const at = description.indexOf(needle);
+  if (at < 0) return null;
+  return 400 - Math.min(at * 2, 80) - Math.min(description.length - needle.length, 40);
+}
+
+/**
+ * Filter and rank loaded skills for an `@` query: id/name matches (exact →
+ * prefix → substring → subsequence, case-insensitive) always outrank a
+ * description substring fallback, so users can also find a skill by what it
+ * does. An empty query keeps the host's sorted id order; results are capped
+ * at `limit` (default [`MAX_SKILL_ITEMS`]). Ties keep host order.
+ */
+export function filterSkills(
+  skills: readonly ComposerSkill[],
+  query: string,
+  limit: number = MAX_SKILL_ITEMS,
+): ComposerSkill[] {
+  if (limit <= 0) return [];
+  const needle = query.trim().toLowerCase();
+  if (needle.length === 0) return skills.slice(0, limit);
+  const ranked: Array<{ skill: ComposerSkill; score: number; index: number }> = [];
+  skills.forEach((skill, index) => {
+    const score = skillScore(skill, needle);
+    if (score !== null) ranked.push({ skill, score, index });
+  });
+  ranked.sort((left, right) => right.score - left.score || left.index - right.index);
+  return ranked.slice(0, limit).map((entry) => entry.skill);
+}
+
+/** One selectable `@` popup row: a loaded skill or a workspace file. */
+export type MentionItem =
+  | { kind: 'skill'; skill: ComposerSkill }
+  | { kind: 'file'; path: string };
+
+/**
+ * One rendered `@` popup section. `start` is the flat keyboard-index of the
+ * group's first row in the popup list (groups are contiguous, in the order
+ * returned by [`buildMentionItems`]).
+ */
+export interface MentionGroup {
+  kind: 'skill' | 'file';
+  label: string;
+  start: number;
+  items: MentionItem[];
+}
+
+/**
+ * Build the flat, keyboard-navigable `@` popup list: matching **Skills** first
+ * (mentionable ids only), then matching **Files** exactly as before. Empty
+ * queries keep host order and cap each group; any other query ranks each
+ * group independently.
+ */
+export function buildMentionItems(
+  files: readonly string[],
+  skills: readonly ComposerSkill[],
+  query: string,
+  limits: { skills?: number; files?: number } = {},
+): MentionItem[] {
+  const skillLimit = limits.skills ?? MAX_SKILL_ITEMS;
+  const fileLimit = limits.files ?? MAX_COMPOSER_ITEMS;
+  const mentionable = skills.filter((skill) => isMentionableSkillId(skill.id));
+  const skillItems: MentionItem[] = filterSkills(mentionable, query, skillLimit).map((skill) => ({
+    kind: 'skill' as const,
+    skill,
+  }));
+  const fileItems: MentionItem[] = filterWorkspaceFiles(files, query, fileLimit).map((path) => ({
+    kind: 'file' as const,
+    path,
+  }));
+  return [...skillItems, ...fileItems];
+}
+
+/**
+ * Split a flat [`buildMentionItems`] list into contiguous `Skills` / `Files`
+ * sections (empty groups are omitted) with the flat index where each starts.
+ */
+export function groupMentionItems(items: readonly MentionItem[]): MentionGroup[] {
+  const groups: MentionGroup[] = [];
+  let start = 0;
+  const skills = items.filter((item): item is Extract<MentionItem, { kind: 'skill' }> => item.kind === 'skill');
+  if (skills.length > 0) {
+    groups.push({ kind: 'skill', label: MENTION_GROUP_LABELS.skill, start, items: skills });
+    start += skills.length;
+  }
+  const files = items.filter((item): item is Extract<MentionItem, { kind: 'file' }> => item.kind === 'file');
+  if (files.length > 0) {
+    groups.push({ kind: 'file', label: MENTION_GROUP_LABELS.file, start, items: files });
+  }
+  return groups;
+}
+
+/**
+ * Empty-state text for an `@` query with no matches: mentions skills only
+ * when the workspace actually has a mentionable skill, so a skill-less
+ * workspace keeps the original "No matching files" wording.
+ */
+export function mentionEmptyLabel(skills: readonly ComposerSkill[]): string {
+  return skills.some((skill) => isMentionableSkillId(skill.id))
+    ? MENTION_EMPTY_LABEL
+    : MENTION_EMPTY_LABEL_FILES_ONLY;
+}
+
+/**
+ * Step the highlighted `@` popup row by `delta` (+1 ArrowDown / -1 ArrowUp),
+ * wrapping at both ends. The flat list spans the Skills and Files groups in
+ * order, so keyboard navigation crosses group boundaries naturally.
+ */
+export function stepMentionIndex(active: number, delta: number, count: number): number {
+  if (count <= 0) return 0;
+  const current = Math.min(Math.max(active, 0), count - 1);
+  return (current + delta + count) % count;
+}
+
+/**
  * Replace the active `@query` token with `@path ` and return the new draft plus
  * the caret position right after the inserted trailing space. Any text after
  * the caret is preserved.
+ *
+ * Skill mentions reuse this with the skill id as the token: selecting
+ * `release-notes` inserts `@release-notes ` — the OpenCode-style mention text
+ * that the runtime system-prompt guidance tells the model to load with the
+ * `skill` tool.
  */
 export function applyMention(
   draft: string,
