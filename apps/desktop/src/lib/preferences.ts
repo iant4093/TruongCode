@@ -1,11 +1,12 @@
-// Typed, validated UI preferences persisted in localStorage (T9 + T10 + T40 + T69).
+// Typed, validated UI preferences persisted in localStorage (T9 + T10 + T40 + T69 + T99).
 //
 // Presentation-only settings that apply immediately and survive restarts:
 // spellcheck, the default auto-accept fallback for chats, colour scheme
 // (Dark / Light / System), UI zoom (90–120%), reduce motion (System/On/Off),
 // UI & code font
 // stacks, desktop notification toggles (Agent/Permissions/Questions/Errors),
-// in-app sound toggles (Agent/Permissions/Questions/Errors/Interface), the
+// per-event sound choices (Agent/Permissions/Questions/Errors → pack/default/
+// soft/crisp/none, T99) + the Interface toggle, the
 // question submit key (Enter / Mod+Enter, T69), sound pack + master volume
 // (T40), theme preset (T40), hidden model ids and the model picker's
 // favourite ids (T18).
@@ -30,8 +31,12 @@ import {
 import {
   DEFAULT_SOUND_PACK,
   DEFAULT_SOUND_VOLUME,
+  SOUND_EVENT_KINDS,
   clampSoundVolume,
+  normalizeSoundChoice,
   normalizeSoundPack,
+  type SoundChoices,
+  type SoundEventKind,
   type SoundPackId,
 } from './sounds';
 
@@ -93,11 +98,14 @@ export interface UiPreferences {
   notifyPermissions: boolean;
   notifyQuestions: boolean;
   notifyErrors: boolean;
-  /** In-app synthesized chimes (Web Audio) per event. */
-  soundAgent: boolean;
-  soundPermissions: boolean;
-  soundQuestions: boolean;
-  soundErrors: boolean;
+  /**
+   * T99: per-event synthesized chime choice — `'pack'` follows `soundPack`,
+   * `'default' | 'soft' | 'crisp'` pins that built-in pack for the event, and
+   * `'none'` is silent. Legacy boolean sound toggles (T9–T98) migrate here on
+   * load: `false` → `'none'`, `true`/missing → `'pack'`.
+   */
+  soundByEvent: SoundChoices;
+  /** Interface chime toggle (T10); when on it follows the master `soundPack`. */
   soundInterface: boolean;
   /** Synthesized chime pack (T40): default / soft / crisp. */
   soundPack: SoundPackId;
@@ -123,7 +131,15 @@ export interface UiPreferences {
   keymapOverrides: KeymapOverrides;
 }
 
-export const PREFS_STORAGE_KEY = 'truongcode.ui.preferences.v1';
+/**
+ * T99: preferences schema v2. v1 (T9–T98) stored per-event boolean sound
+ * toggles (`soundAgent`…`soundErrors`); `loadPreferences` migrates a legacy v1
+ * blob into v2 (legacy toggles → `soundByEvent`) and writes the migrated blob
+ * to the v2 key. Every other field keeps its existing validation/defaults.
+ */
+export const PREFS_STORAGE_KEY = 'truongcode.ui.preferences.v2';
+/** Read-only migration source for T9–T98 preferences (never written). */
+export const LEGACY_PREFS_STORAGE_KEY = 'truongcode.ui.preferences.v1';
 
 export const DEFAULT_PREFERENCES: UiPreferences = {
   spellcheck: true,
@@ -140,10 +156,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   notifyPermissions: true,
   notifyQuestions: true,
   notifyErrors: false,
-  soundAgent: true,
-  soundPermissions: true,
-  soundQuestions: true,
-  soundErrors: false,
+  soundByEvent: { agent: 'pack', permissions: 'pack', questions: 'pack', errors: 'pack' },
   soundInterface: false,
   soundPack: DEFAULT_SOUND_PACK,
   soundVolume: DEFAULT_SOUND_VOLUME,
@@ -281,12 +294,48 @@ function boolOr(value: unknown, fallback: boolean): boolean {
   return typeof value === 'boolean' ? value : fallback;
 }
 
+/** T9–T98 per-event boolean sound toggles, in event order. */
+const LEGACY_SOUND_TOGGLES: Readonly<Record<SoundEventKind, string>> = {
+  agent: 'soundAgent',
+  permissions: 'soundPermissions',
+  questions: 'soundQuestions',
+  errors: 'soundErrors',
+};
+
+/**
+ * T99: resolve the stored per-event sound choices.
+ *
+ * - A well-formed `soundByEvent` entry always wins; an invalid value for an
+ *   explicitly present kind clamps to `'pack'` (the default) — corrupt data
+ *   never silently falls back to a legacy toggle or throws.
+ * - Kinds absent from `soundByEvent` (or a missing/non-object map) migrate the
+ *   legacy T9–T98 boolean toggle: `false` → `'none'`, `true`/missing/other →
+ *   `'pack'`.
+ * - Unknown keys in `soundByEvent` are dropped; the result always contains
+ *   exactly the four event kinds.
+ */
+function parseSoundByEvent(raw: Record<string, unknown>): SoundChoices {
+  const explicit = isRecord(raw.soundByEvent) ? raw.soundByEvent : null;
+  const choices = {} as SoundChoices;
+  for (const kind of SOUND_EVENT_KINDS) {
+    if (explicit !== null && Object.prototype.hasOwnProperty.call(explicit, kind)) {
+      choices[kind] = normalizeSoundChoice(explicit[kind]);
+    } else {
+      choices[kind] = raw[LEGACY_SOUND_TOGGLES[kind]] === false ? 'none' : 'pack';
+    }
+  }
+  return choices;
+}
+
 /**
  * Validate arbitrary parsed JSON into preferences, falling back per field.
  * Unknown keys are ignored; unknown enum/zoom values fall back to defaults;
  * hiddenModels / favouriteModels keep only unique non-empty ids; keymap
  * overrides are validated per platform (malformed/reserved/conflicting entries
  * are ignored per action so that action falls back to its defaults).
+ * T99: `soundByEvent` validates each event choice (invalid → `'pack'`), drops
+ * unknown keys, and migrates legacy `soundAgent`…`soundErrors` booleans when
+ * the new map is absent; legacy toggle fields are not kept on the result.
  * `isMac` only affects keymap chord canonicalization; callers may pass it
  * explicitly for deterministic tests.
  */
@@ -306,6 +355,8 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
   // the upgrade; the auto-managed soft cap (8) trims LRU tabs on the next open.
   const openTabs = normalizeOpenTabs(raw.openTabs).slice(0, HARD_MAX_OPEN_TABS);
   const activeTabId = normalizeActiveTabId(openTabs, raw.activeTabId);
+  // T99: per-event sound choices (new map wins, else legacy toggles, else pack).
+  const soundByEvent = parseSoundByEvent(raw);
   return {
     spellcheck: boolOr(raw.spellcheck, DEFAULT_PREFERENCES.spellcheck),
     autoAcceptPermissions: boolOr(raw.autoAcceptPermissions, DEFAULT_PREFERENCES.autoAcceptPermissions),
@@ -331,10 +382,7 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     notifyPermissions: boolOr(raw.notifyPermissions, DEFAULT_PREFERENCES.notifyPermissions),
     notifyQuestions: boolOr(raw.notifyQuestions, DEFAULT_PREFERENCES.notifyQuestions),
     notifyErrors: boolOr(raw.notifyErrors, DEFAULT_PREFERENCES.notifyErrors),
-    soundAgent: boolOr(raw.soundAgent, DEFAULT_PREFERENCES.soundAgent),
-    soundPermissions: boolOr(raw.soundPermissions, DEFAULT_PREFERENCES.soundPermissions),
-    soundQuestions: boolOr(raw.soundQuestions, DEFAULT_PREFERENCES.soundQuestions),
-    soundErrors: boolOr(raw.soundErrors, DEFAULT_PREFERENCES.soundErrors),
+    soundByEvent,
     soundInterface: boolOr(raw.soundInterface, DEFAULT_PREFERENCES.soundInterface),
     soundPack: normalizeSoundPack(raw.soundPack),
     soundVolume: clampSoundVolume(raw.soundVolume ?? DEFAULT_PREFERENCES.soundVolume),
@@ -352,6 +400,7 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
 export function defaultPreferences(): UiPreferences {
   return {
     ...DEFAULT_PREFERENCES,
+    soundByEvent: { ...DEFAULT_PREFERENCES.soundByEvent },
     hiddenModels: [],
     favouriteModels: [],
     openTabs: [],
@@ -388,19 +437,46 @@ function detectMacForPreferences(): boolean {
   }
 }
 
-/** Load validated preferences from localStorage (defaults on missing/corrupt/errors). */
+function readStoredPreferences(
+  storage: PreferenceStorage,
+  key: string,
+  isMac: boolean,
+): UiPreferences | null {
+  try {
+    const raw = storage.getItem(key);
+    if (raw === null || raw.trim().length === 0) return null;
+    return parsePreferences(JSON.parse(raw) as unknown, isMac);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Load validated preferences from localStorage (defaults on missing/corrupt/
+ * errors).
+ *
+ * T99: reads the v2 key first. When only the legacy v1 blob exists (T9–T98) it
+ * is parsed — legacy sound toggles migrate to `soundByEvent` — and the migrated
+ * v2 blob is written best-effort so later loads use the new key. The v1 blob is
+ * left untouched. A corrupt v2 blob falls back to v1 when present, else
+ * defaults. A failing storage backend never breaks the app.
+ */
 export function loadPreferences(
   storage: PreferenceStorage | null = defaultStorage(),
   isMac = detectMacForPreferences(),
 ): UiPreferences {
   if (storage === null) return defaultPreferences();
+  const current = readStoredPreferences(storage, PREFS_STORAGE_KEY, isMac);
+  if (current !== null) return current;
+  const legacy = readStoredPreferences(storage, LEGACY_PREFS_STORAGE_KEY, isMac);
+  if (legacy === null) return defaultPreferences();
   try {
-    const raw = storage.getItem(PREFS_STORAGE_KEY);
-    if (raw === null || raw.trim().length === 0) return defaultPreferences();
-    return parsePreferences(JSON.parse(raw) as unknown, isMac);
+    // Migrate once: persist the v2 blob (with soundByEvent) under the new key.
+    storage.setItem(PREFS_STORAGE_KEY, JSON.stringify(legacy));
   } catch {
-    return defaultPreferences();
+    // Storage may be full/denied; the in-memory migrated prefs still apply.
   }
+  return legacy;
 }
 
 /** Persist preferences; returns false when storage is unavailable or throws. */

@@ -29,7 +29,7 @@
 //  * OS/WebView-reserved chords (quit, hide, minimize, app switcher, reload on
 //    macOS) are rejected by validation.
 //
-// Persistence lives in `truongcode.ui.preferences.v1` (`keymapOverrides`).
+// Persistence lives in the UI preferences blob (`keymapOverrides`; T99: `truongcode.ui.preferences.v2`, migrated from v1).
 // Unknown action ids, malformed values, invalid/reserved chords, duplicates and
 // cross-action conflicts are ignored per action, which falls back to that
 // action's platform defaults — a corrupt preference can never brick input.

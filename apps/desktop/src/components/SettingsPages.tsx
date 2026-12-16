@@ -52,13 +52,19 @@ import {
   type ZoomPercent,
 } from '../lib/preferences';
 import {
+  SOUND_CHOICE_OPTIONS,
+  SOUND_EVENT_ROWS,
+  SOUND_INTERFACE_ROW,
   SOUND_PACKS,
-  SOUND_TOGGLES,
   clampSoundVolume,
+  normalizeSoundChoice,
   playUiSound,
+  previewSoundForEvent,
+  soundChoiceLabel,
   soundPackFor,
   soundVolumeLabel,
   type SoundPackId,
+  type SoundEventKind,
 } from '../lib/sounds';
 import { THEME_PRESETS } from '../lib/themes';
 import {
@@ -1488,11 +1494,24 @@ export function NotificationsPanel({
 }) {
   const pack = soundPackFor(preferences.soundPack);
   const volume = clampSoundVolume(preferences.soundVolume);
-  // Preview is an explicit audition: it ignores the per-event enable toggles
-  // (so a pack can be heard before enabling anything) but respects volume —
-  // at 0 the button is disabled because playUiSound is a true mute.
+  const muted = volume === 0;
+  // Pack Preview is an explicit audition of the master pack's Agent motif: it
+  // ignores the per-event choices (so a pack can be heard even when Agent pins
+  // another sound or None) but respects volume — at 0 the button is disabled
+  // because playUiSound is a true mute.
   function previewSound() {
     playUiSound('agent', undefined, { pack: preferences.soundPack, volume });
+  }
+  // T99: per-row Preview auditions the event's currently selected motif
+  // (master pack for “Use sound pack”, the pinned pack otherwise); None and
+  // volume 0 are disabled because playback would be a true mute.
+  function previewEvent(kind: SoundEventKind) {
+    previewSoundForEvent(kind, preferences);
+  }
+  function changeSoundChoice(kind: SoundEventKind, value: string) {
+    onChangePreferences({
+      soundByEvent: { ...preferences.soundByEvent, [kind]: normalizeSoundChoice(value) },
+    });
   }
   return (
     <section aria-labelledby="settings-notifications-title">
@@ -1551,17 +1570,67 @@ export function NotificationsPanel({
       )}
 
       <h4 className="settings-section-heading">Sound effects</h4>
-      <div className="card settings-pref-card" role="group" aria-label="Sound effects">
-        {SOUND_TOGGLES.map((row) => (
-          <Row key={row.kind} title={row.label} description={row.description}>
-            <ToggleSwitch
-              checked={preferences[row.key]}
-              onChange={(next) => onChangePreferences({ [row.key]: next })}
-              label={`Sound effect: ${row.label}`}
-            />
-          </Row>
-        ))}
+      <p className="muted sound-events-note" id="sound-events-note">
+        Choose a chime for each event. “Use sound pack” follows the Sound pack below (currently{' '}
+        {pack.label}).
+      </p>
+      <div
+        className="card settings-pref-card"
+        role="group"
+        aria-label="Sound effects"
+        aria-describedby="sound-events-note"
+      >
+        {SOUND_EVENT_ROWS.map((row) => {
+          const choice = normalizeSoundChoice(preferences.soundByEvent[row.kind]);
+          const silent = choice === 'none';
+          return (
+            <Row key={row.kind} title={row.label} description={row.description}>
+              <div className="sound-event-control" data-sound-kind={row.kind}>
+                <select
+                  className="settings-select sound-event-select"
+                  aria-label={`Sound for ${row.label}`}
+                  value={choice}
+                  onChange={(event) => changeSoundChoice(row.kind, event.target.value)}
+                >
+                  {SOUND_CHOICE_OPTIONS.map((option) => (
+                    <option key={option.id} value={option.id}>
+                      {soundChoiceLabel(option.id, preferences.soundPack)}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="button sound-preview-button sound-event-preview"
+                  onClick={() => previewEvent(row.kind)}
+                  disabled={silent || muted}
+                  aria-label={`Preview ${row.label} sound`}
+                  aria-describedby="sound-events-hint"
+                  title={
+                    silent
+                      ? `${row.label} is set to None — choose a chime to preview.`
+                      : muted
+                        ? 'Volume is 0 — raise it to preview.'
+                        : `Preview the ${row.label} chime for this event.`
+                  }
+                >
+                  <Play size={11} aria-hidden="true" />
+                  Preview
+                </button>
+              </div>
+            </Row>
+          );
+        })}
+        <Row title={SOUND_INTERFACE_ROW.label} description={SOUND_INTERFACE_ROW.description}>
+          <ToggleSwitch
+            checked={preferences.soundInterface}
+            onChange={(next) => onChangePreferences({ soundInterface: next })}
+            label={`Sound effect: ${SOUND_INTERFACE_ROW.label}`}
+          />
+        </Row>
       </div>
+      <p className="muted sound-events-hint" id="sound-events-hint">
+        Preview is off for None or at 0 volume. Interface chimes follow the master pack.
+      </p>
 
       <h4 className="settings-section-heading">Sound pack</h4>
       <div className="card settings-pref-card" role="group" aria-label="Sound pack and volume">

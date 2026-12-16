@@ -93,7 +93,7 @@ function NotificationsHarness({
   });
 }
 
-describe('Settings → Notifications — T69 Questions toggles', () => {
+describe('Settings → Notifications — T69 Questions rows (T99 per-event select)', () => {
   let container: HTMLDivElement;
   let root: Root;
   let changes: Array<Partial<UiPreferences>>;
@@ -123,7 +123,23 @@ describe('Settings → Notifications — T69 Questions toggles', () => {
     });
   }
 
-  it('adds Questions between Permissions and Errors for both desktop and sound toggles', () => {
+  function soundSelect(label: string): HTMLSelectElement {
+    const element = container.querySelector<HTMLSelectElement>(
+      `[aria-label="Sound for ${label}"]`,
+    );
+    if (!element) throw new Error(`sound select not found: ${label}`);
+    return element;
+  }
+
+  function chooseSound(label: string, value: string): void {
+    act(() => {
+      const element = soundSelect(label);
+      element.value = value;
+      element.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+  }
+
+  it('places Questions between Permissions and Errors for desktop notifications and per-event sound choices', () => {
     render();
     const desktop = container.querySelector('[aria-label="Desktop notifications"]');
     const sound = container.querySelector('[aria-label="Sound effects"]');
@@ -151,39 +167,71 @@ describe('Settings → Notifications — T69 Questions toggles', () => {
     expect(rowByTitle(sound as HTMLElement, 'Questions').querySelector('.settings-pref-desc')?.textContent).toBe(
       'Chime when the agent asks a question.',
     );
+    // T99: the four event rows are selects; Interface stays the only switch.
+    expect(soundSelect('Questions').value).toBe('pack');
+    expect(soundSelect('Questions').getAttribute('aria-label')).toBe('Sound for Questions');
+    expect((sound as HTMLElement).querySelectorAll('button[role="switch"]')).toHaveLength(1);
+    expect(switchButton(sound as HTMLElement).getAttribute('aria-label')).toBe(
+      'Sound effect: Interface',
+    );
+    expect((sound as HTMLElement).querySelector('button[aria-label="Sound effect: Questions"]')).toBeNull();
+    // No duplicate Questions controls.
+    expect((sound as HTMLElement).querySelectorAll('[aria-label="Sound for Questions"]')).toHaveLength(1);
   });
 
-  it('defaults both Questions toggles on and calls onChangePreferences when switched off/on', () => {
+  it('defaults desktop Questions on and the Questions sound to Use sound pack; both persist independently', () => {
     render();
     const desktop = container.querySelector('[aria-label="Desktop notifications"]') as HTMLElement;
     const sound = container.querySelector('[aria-label="Sound effects"]') as HTMLElement;
     const desktopSwitch = switchButton(rowByTitle(desktop, 'Questions'));
-    const soundSwitch = switchButton(rowByTitle(sound, 'Questions'));
+    const questionsSelect = soundSelect('Questions');
     expect(desktopSwitch.getAttribute('aria-label')).toBe('Desktop notification: Questions');
-    expect(soundSwitch.getAttribute('aria-label')).toBe('Sound effect: Questions');
     expect(desktopSwitch.getAttribute('aria-checked')).toBe('true');
-    expect(soundSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(questionsSelect.getAttribute('aria-label')).toBe('Sound for Questions');
+    expect(questionsSelect.value).toBe('pack');
+    expect(Array.from(questionsSelect.options).map((option) => [option.value, option.textContent])).toEqual([
+      ['pack', 'Use sound pack — Default'],
+      ['default', 'Default'],
+      ['soft', 'Soft'],
+      ['crisp', 'Crisp'],
+      ['none', 'None'],
+    ]);
 
     click(desktopSwitch);
     expect(changes).toContainEqual({ notifyQuestions: false });
     expect(switchButton(rowByTitle(desktop, 'Questions')).getAttribute('aria-checked')).toBe('false');
-    // The sound switch and the other categories were not touched.
-    expect(switchButton(rowByTitle(sound, 'Questions')).getAttribute('aria-checked')).toBe('true');
+    // The sound choice and the other categories were not touched.
+    expect(soundSelect('Questions').value).toBe('pack');
     expect(changes).toHaveLength(1);
 
     click(switchButton(rowByTitle(desktop, 'Questions')));
     expect(changes).toContainEqual({ notifyQuestions: true });
-    click(switchButton(rowByTitle(sound, 'Questions')));
-    expect(changes).toContainEqual({ soundQuestions: false });
-    expect(switchButton(rowByTitle(sound, 'Questions')).getAttribute('aria-checked')).toBe('false');
+    // T99: sound is a per-event select (no on/off switch); choosing None persists.
+    chooseSound('Questions', 'none');
+    expect(changes).toContainEqual({
+      soundByEvent: { agent: 'pack', permissions: 'pack', questions: 'none', errors: 'pack' },
+    });
+    expect(soundSelect('Questions').value).toBe('none');
+    chooseSound('Questions', 'crisp');
+    expect(changes).toContainEqual({
+      soundByEvent: { agent: 'pack', permissions: 'pack', questions: 'crisp', errors: 'pack' },
+    });
+    expect(soundSelect('Questions').value).toBe('crisp');
+    expect((sound as HTMLElement).querySelectorAll('button[role="switch"]')).toHaveLength(1);
   });
 
-  it('keeps an explicitly stored off state (questions default on only when missing)', () => {
-    render({ notifyQuestions: false, soundQuestions: false });
+  it('keeps an explicitly stored off state (desktop switch off, Questions choice None)', () => {
+    render({
+      notifyQuestions: false,
+      soundByEvent: { agent: 'pack', permissions: 'pack', questions: 'none', errors: 'pack' },
+    });
     const desktop = container.querySelector('[aria-label="Desktop notifications"]') as HTMLElement;
     const sound = container.querySelector('[aria-label="Sound effects"]') as HTMLElement;
     expect(switchButton(rowByTitle(desktop, 'Questions')).getAttribute('aria-checked')).toBe('false');
-    expect(switchButton(rowByTitle(sound, 'Questions')).getAttribute('aria-checked')).toBe('false');
+    expect(soundSelect('Questions').value).toBe('none');
+    // The Interface toggle is untouched and still off by default.
+    expect(switchButton(sound).getAttribute('aria-checked')).toBe('false');
+    expect(changes).toEqual([]);
   });
 });
 
