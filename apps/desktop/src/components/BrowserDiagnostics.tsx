@@ -15,7 +15,10 @@ import {
   AlertTriangle,
   Bug,
   CircleX,
+  Copy,
+  Download,
   Info,
+  Loader2,
   OctagonAlert,
   RefreshCw,
   Terminal,
@@ -42,6 +45,10 @@ import {
   formatDiagDuration,
   formatNetworkSize,
   networkEmptyCopy,
+  networkBodyDetailNote,
+  networkBodySkippedNote,
+  networkContentTypeLabel,
+  networkEntryHasBody,
   networkKindLabel,
   networkStatusLabel,
   networkStatusTone,
@@ -49,6 +56,7 @@ import {
   type BrowserConsoleFilter,
   type BrowserNetworkFilter,
 } from '../lib/browserDiagnostics';
+import { BROWSER_DIAG_BODY_FOOTNOTE, HAR_EMPTY_TITLE } from '../lib/browserHar';
 
 export type BrowserDiagnosticsTab = 'console' | 'network';
 
@@ -62,6 +70,12 @@ export interface BrowserDiagnosticsProps {
   onRefresh: () => void;
   onClear: (kind: BrowserDiagnosticsTab) => void;
   onClose: () => void;
+  /** T88: export the current tab's captured requests as HAR 1.2 (save dialog). */
+  onExportHar: () => void;
+  /** T88: copy the current tab's HAR 1.2 JSON to the clipboard. */
+  onCopyHar: () => void;
+  /** T88: an export/copy request is in flight (both buttons disabled). */
+  harBusy?: boolean;
 }
 
 function ConsoleLevelIcon({ level }: { level: BrowserConsoleLevel }) {
@@ -129,6 +143,9 @@ function ConsoleRow({ entry }: { entry: BrowserConsoleEntry }) {
 function NetworkRow({ entry }: { entry: BrowserNetworkEntry }) {
   const tone = networkStatusTone(entry);
   const size = formatNetworkSize(entry);
+  const contentType = networkContentTypeLabel(entry);
+  const bodySkipped = networkBodySkippedNote(entry);
+  const hasBody = networkEntryHasBody(entry);
   return (
     <li
       className={`browser-diag-row browser-diag-row--network is-${tone}`}
@@ -172,12 +189,52 @@ function NetworkRow({ entry }: { entry: BrowserNetworkEntry }) {
               {size}
             </span>
           )}
+          {contentType.length > 0 && (
+            <span
+              className="browser-diag-tag browser-diag-ct"
+              title={`Response content type: ${contentType}`}
+              data-browser-diag-content-type={contentType}
+            >
+              {contentType}
+            </span>
+          )}
+          {bodySkipped.length > 0 && (
+            <span
+              className="browser-diag-muted browser-diag-body-skip"
+              title={bodySkipped}
+              data-browser-diag-body-skip
+            >
+              {bodySkipped}
+            </span>
+          )}
           {entry.error !== undefined && entry.error.length > 0 && (
             <span className="browser-diag-error-text" title={entry.error}>
               {entry.error}
             </span>
           )}
         </div>
+        {hasBody && (
+          <details
+            className="browser-diag-body"
+            data-browser-diag-body={entry.id}
+          >
+            <summary data-browser-diag-body-toggle>Show body</summary>
+            <div className="browser-diag-body-note" data-browser-diag-body-note>
+              <span>{networkBodyDetailNote(entry)}</span>
+              {entry.bodyTruncated && (
+                <span
+                  className="browser-diag-body-truncated"
+                  data-browser-diag-body-truncated
+                >
+                  Truncated
+                </span>
+              )}
+            </div>
+            <pre className="browser-diag-body-text" data-browser-diag-body-text>
+              {entry.bodySnippet}
+            </pre>
+          </details>
+        )}
       </div>
     </li>
   );
@@ -191,6 +248,9 @@ export function BrowserDiagnostics({
   onRefresh,
   onClear,
   onClose,
+  onExportHar,
+  onCopyHar,
+  harBusy = false,
 }: BrowserDiagnosticsProps) {
   const [tab, setTab] = useState<BrowserDiagnosticsTab>('console');
   const [consoleFilter, setConsoleFilter] = useState<BrowserConsoleFilter>('all');
@@ -238,6 +298,11 @@ export function BrowserDiagnostics({
   const networkCleared = networkData?.cleared;
   const activeCleared = tab === 'console' ? consoleCleared : networkCleared;
   const clearLabel = tab === 'console' ? 'Clear console messages' : 'Clear network requests';
+  // HAR export covers every captured request in the ring (not just the active
+  // UI filter); disable both actions when there is nothing to export.
+  const hasNetworkToExport = networkTotal > 0;
+  const harDisabled = !hasNetworkToExport || harBusy;
+  const harDisabledTitle = !hasNetworkToExport ? HAR_EMPTY_TITLE : 'Building HAR…';
 
   return (
     <section
@@ -478,6 +543,52 @@ export function BrowserDiagnostics({
               >
                 {networkSummary(networkData)}
               </span>
+              <div
+                className="browser-diag-har"
+                role="group"
+                aria-label="Export network requests"
+                aria-busy={harBusy}
+                data-browser-diag-har
+              >
+                <button
+                  type="button"
+                  className="browser-diag-button browser-diag-har-button"
+                  onClick={onExportHar}
+                  disabled={harDisabled}
+                  aria-busy={harBusy}
+                  aria-label="Export HAR"
+                  title={
+                    harDisabled
+                      ? harDisabledTitle
+                      : 'Export this tab’s captured requests as a HAR 1.2 file'
+                  }
+                  data-browser-har-export
+                >
+                  {harBusy ? (
+                    <Loader2 size={12} aria-hidden="true" className="spin" />
+                  ) : (
+                    <Download size={12} aria-hidden="true" />
+                  )}
+                  <span>Export HAR</span>
+                </button>
+                <button
+                  type="button"
+                  className="browser-diag-button browser-diag-har-button"
+                  onClick={onCopyHar}
+                  disabled={harDisabled}
+                  aria-busy={harBusy}
+                  aria-label="Copy HAR"
+                  title={
+                    harDisabled
+                      ? harDisabledTitle
+                      : 'Copy this tab’s captured requests as HAR 1.2 JSON'
+                  }
+                  data-browser-har-copy
+                >
+                  <Copy size={12} aria-hidden="true" />
+                  <span>Copy HAR</span>
+                </button>
+              </div>
             </div>
             {activeCleared !== undefined && (
               <div className="browser-diag-cleared" role="status" data-browser-diag-cleared>
@@ -511,8 +622,9 @@ export function BrowserDiagnostics({
       </div>
 
       <p className="browser-diag-foot" data-browser-diag-foot>
-        Untrusted page data · no headers, cookies or bodies captured · token-like
-        URL values redacted · buffers reset on navigation
+        Untrusted page data · no request headers, cookies or request bodies captured ·
+        token-like URL values redacted · {BROWSER_DIAG_BODY_FOOTNOTE} · buffers reset
+        on navigation
       </p>
     </section>
   );

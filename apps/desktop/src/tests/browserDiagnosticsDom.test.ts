@@ -18,21 +18,29 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BrowserDiagnostics, type BrowserDiagnosticsProps } from '../components/BrowserDiagnostics';
 import { BrowserPanel } from '../components/BrowserPanel';
 import {
+  buildBrowserHar,
+  exportBrowserHar,
   readBrowserConsole,
   readBrowserNetwork,
   getBrowserState,
   listenBrowserState,
   listenBrowserShowPanel,
+  pickBrowserHarPath,
   setBrowserBounds,
   type BrowserConsoleDiagnostics,
   type BrowserNetworkDiagnostics,
   type BrowserState,
 } from '../contract';
+import { copyToClipboard } from '../lib/clipboard';
 
 vi.mock('../lib/tauri', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../lib/tauri')>();
   return { ...actual, isTauri: () => true };
 });
+
+vi.mock('../lib/clipboard', () => ({
+  copyToClipboard: vi.fn(),
+}));
 
 vi.mock('../contract', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../contract')>();
@@ -59,6 +67,9 @@ vi.mock('../contract', async (importOriginal) => {
     clearBrowserSelection: vi.fn(),
     readBrowserConsole: vi.fn(),
     readBrowserNetwork: vi.fn(),
+    buildBrowserHar: vi.fn(),
+    exportBrowserHar: vi.fn(),
+    pickBrowserHarPath: vi.fn(),
   };
 });
 
@@ -137,6 +148,10 @@ const NETWORK_DIAG: BrowserNetworkDiagnostics = {
       startedAt: T0,
       pending: false,
       sizeCapped: false,
+      contentType: 'application/json',
+      bodySnippet: '{"ok":true,"token":"REDACTED"}',
+      bodyTruncated: false,
+      bodyBytes: 29,
     },
     {
       id: 'n2',
@@ -151,6 +166,10 @@ const NETWORK_DIAG: BrowserNetworkDiagnostics = {
       startedAt: T0 + 20,
       pending: false,
       sizeCapped: false,
+      contentType: 'text/plain',
+      bodySnippet: 'not found',
+      bodyTruncated: false,
+      bodyBytes: 9,
     },
     {
       id: 'n3',
@@ -182,6 +201,8 @@ const NETWORK_DIAG: BrowserNetworkDiagnostics = {
       error: 'Resource failed to load (image)',
       resourceType: 'image',
       sizeCapped: false,
+      contentType: 'image/png',
+      bodySkipped: 'not-text',
     },
     {
       id: 'n5',
@@ -245,6 +266,8 @@ function renderSheet(props: Partial<BrowserDiagnosticsProps> = {}) {
     onRefresh: vi.fn(),
     onClear: vi.fn(),
     onClose: vi.fn(),
+    onExportHar: vi.fn(),
+    onCopyHar: vi.fn(),
   };
   act(() => {
     root.render(
@@ -491,6 +514,149 @@ describe('BrowserDiagnostics — console & network sheet', () => {
     );
   });
 
+  it('shows content-type badges and expands redacted body snippets with truncation notes', () => {
+    renderSheet();
+    click(diag('[data-browser-diag-tab="network"]') as HTMLElement);
+    const rows = diagAll('[data-browser-diag-row="network"]');
+    const okRow = rows[4];
+    expect(okRow.querySelector('[data-browser-diag-content-type]')?.textContent).toBe(
+      'application/json',
+    );
+    const details = okRow.querySelector<HTMLDetailsElement>('details[data-browser-diag-body="n1"]');
+    expect(details).not.toBeNull();
+    expect(details?.querySelector('summary')?.textContent).toBe('Show body');
+    expect(details?.querySelector('[data-browser-diag-body-text]')?.textContent).toBe(
+      '{"ok":true,"token":"REDACTED"}',
+    );
+    expect(details?.querySelector('[data-browser-diag-body-truncated]')).toBeNull();
+    // Redaction happened host-side: the fixture never carries a raw secret.
+    expect(okRow.textContent).not.toContain('SEKRET');
+
+    // Binary response: content-type badge, no body expander, quiet skip note.
+    const imageRow = rows[1];
+    expect(imageRow.querySelector('[data-browser-diag-content-type]')?.textContent).toBe(
+      'image/png',
+    );
+    expect(imageRow.querySelector('details[data-browser-diag-body]')).toBeNull();
+    expect(imageRow.querySelector('[data-browser-diag-body-skip]')).toBeNull();
+    // No-body entries get no expander.
+    expect(rows[0].querySelector('details[data-browser-diag-body]')).toBeNull();
+
+    // Truncation + informative skip reason (too-large) + literal body text.
+    const truncated: BrowserNetworkDiagnostics = {
+      ...NETWORK_DIAG,
+      entries: [
+        {
+          ...NETWORK_DIAG.entries[0],
+          bodySnippet: '<img src=x onerror="window.__t88pwn=1"> {"token":"REDACTED"}',
+          bodyTruncated: true,
+          bodyBytes: 2048,
+        },
+        {
+          ...NETWORK_DIAG.entries[1],
+          contentType: 'application/json',
+          bodySnippet: undefined,
+          bodySkipped: 'too-large',
+          bodyTruncated: undefined,
+          bodyBytes: undefined,
+        },
+      ],
+      total: 2,
+      matched: 2,
+      returned: 2,
+      errors: 0,
+    };
+    renderSheet({ networkData: truncated });
+    click(diag('[data-browser-diag-tab="network"]') as HTMLElement);
+    const first = diag('[data-browser-diag-body="n1"]') as HTMLDetailsElement;
+    expect(first.querySelector('[data-browser-diag-body-truncated]')?.textContent).toBe(
+      'Truncated',
+    );
+    expect(first.querySelector('[data-browser-diag-body-note]')?.textContent).toContain(
+      'Cut at the snippet cap',
+    );
+    expect(first.querySelector('[data-browser-diag-body-note]')?.textContent).toContain(
+      '2.0 kB raw bytes read',
+    );
+    const bodyText = first.querySelector('[data-browser-diag-body-text]')?.textContent ?? '';
+    expect(bodyText).toContain('<img src=x onerror="window.__t88pwn=1">');
+    expect(first.querySelector('img')).toBeNull();
+    expect((window as unknown as { __t88pwn?: unknown }).__t88pwn).toBeUndefined();
+    const tooLarge = diag('[data-browser-diag-row="network"][data-browser-diag-id="n2"]');
+    expect(tooLarge?.querySelector('[data-browser-diag-body-skip]')?.textContent).toBe(
+      'body skipped: over 512 KiB',
+    );
+    expect(tooLarge?.querySelector('details[data-browser-diag-body]')).toBeNull();
+  });
+
+  it('offers Export HAR / Copy HAR on Network only, disabled when empty or busy', () => {
+    const callbacks = renderSheet();
+    // Console tab: no HAR actions.
+    expect(diag('[data-browser-diag-har]')).toBeNull();
+    click(diag('[data-browser-diag-tab="network"]') as HTMLElement);
+    expect(diag('[data-browser-diag-har]')).not.toBeNull();
+    const exportButton = diag('[data-browser-har-export]') as HTMLButtonElement;
+    const copyButton = diag('[data-browser-har-copy]') as HTMLButtonElement;
+    expect(exportButton.textContent).toContain('Export HAR');
+    expect(copyButton.textContent).toContain('Copy HAR');
+    expect(exportButton.getAttribute('aria-label')).toBe('Export HAR');
+    expect(copyButton.getAttribute('aria-label')).toBe('Copy HAR');
+    expect(exportButton.disabled).toBe(false);
+    expect(copyButton.disabled).toBe(false);
+    click(exportButton);
+    click(copyButton);
+    expect(callbacks.onExportHar).toHaveBeenCalledTimes(1);
+    expect(callbacks.onCopyHar).toHaveBeenCalledTimes(1);
+
+    // Failed filter narrowing the rows to zero must NOT disable HAR export:
+    // it always covers the whole captured ring.
+    click(diag('[data-browser-diag-filter="failed"]') as HTMLElement);
+    expect(diagAll('[data-browser-diag-row="network"]')).toHaveLength(3);
+    expect((diag('[data-browser-har-export]') as HTMLButtonElement).disabled).toBe(false);
+
+    // Busy: both disabled, aria-busy, spinner, explanatory title.
+    renderSheet({ harBusy: true });
+    click(diag('[data-browser-diag-tab="network"]') as HTMLElement);
+    const busyExport = diag('[data-browser-har-export]') as HTMLButtonElement;
+    const busyCopy = diag('[data-browser-har-copy]') as HTMLButtonElement;
+    expect(busyExport.disabled).toBe(true);
+    expect(busyCopy.disabled).toBe(true);
+    expect(busyExport.getAttribute('aria-busy')).toBe('true');
+    expect(diag('[data-browser-diag-har]')?.getAttribute('aria-busy')).toBe('true');
+    expect(busyExport.getAttribute('title')).toBe('Building HAR…');
+    expect(busyExport.querySelector('svg.spin')).not.toBeNull();
+    // Disabled buttons never fire the callbacks.
+    click(busyExport);
+    click(busyCopy);
+    expect(callbacks.onExportHar).toHaveBeenCalledTimes(1);
+    expect(callbacks.onCopyHar).toHaveBeenCalledTimes(1);
+
+    // No captured requests: both disabled with the clean empty title/message.
+    renderSheet({
+      networkData: {
+        ...NETWORK_DIAG,
+        entries: [],
+        total: 0,
+        matched: 0,
+        returned: 0,
+        errors: 0,
+      },
+    });
+    click(diag('[data-browser-diag-tab="network"]') as HTMLElement);
+    const emptyExport = diag('[data-browser-har-export]') as HTMLButtonElement;
+    const emptyCopy = diag('[data-browser-har-copy]') as HTMLButtonElement;
+    expect(emptyExport.disabled).toBe(true);
+    expect(emptyCopy.disabled).toBe(true);
+    expect(emptyExport.getAttribute('title')).toBe('No network requests to export yet.');
+    expect(diag('[data-browser-diag-empty="network"]')?.textContent).toContain(
+      'No network requests yet.',
+    );
+    click(emptyExport);
+    click(emptyCopy);
+    expect(callbacks.onExportHar).toHaveBeenCalledTimes(1);
+    expect(callbacks.onCopyHar).toHaveBeenCalledTimes(1);
+  });
+
   it('supports keyboard tab switching (arrows/Home/End) and exposes labelled controls', () => {
     renderSheet();
     const consoleTab = diag('[data-browser-diag-tab="console"]') as HTMLButtonElement;
@@ -638,8 +804,11 @@ describe('BrowserDiagnostics — console & network sheet', () => {
     renderSheet();
     const foot = diag('[data-browser-diag-foot]')?.textContent ?? '';
     expect(foot).toContain('Untrusted page data');
-    expect(foot).toContain('no headers, cookies or bodies captured');
+    expect(foot).toContain('no request headers, cookies or request bodies captured');
     expect(foot).toContain('token-like URL values redacted');
+    expect(foot).toContain('Response bodies are optional text-like snippets only');
+    expect(foot).toContain('redaction is best-effort');
+    expect(foot).toContain('do not share blindly');
   });
 });
 
@@ -689,6 +858,10 @@ async function renderPanel(state: BrowserState = STATE_ONE): Promise<{ closed: (
   vi.mocked(setBrowserBounds).mockResolvedValue(state);
   vi.mocked(readBrowserConsole).mockResolvedValue(CONSOLE_DIAG);
   vi.mocked(readBrowserNetwork).mockResolvedValue(NETWORK_DIAG);
+  vi.mocked(buildBrowserHar).mockResolvedValue('{"log":{"version":"1.2"}}');
+  vi.mocked(exportBrowserHar).mockResolvedValue('/tmp/fixture.har');
+  vi.mocked(pickBrowserHarPath).mockResolvedValue('/tmp/fixture.har');
+  vi.mocked(copyToClipboard).mockResolvedValue(true);
   let closed = 0;
   act(() => {
     root.render(
@@ -726,7 +899,7 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
     expect(toggle().getAttribute('aria-pressed')).toBe('true');
     expect(toggle().classList.contains('is-active')).toBe(true);
     expect(readBrowserConsole).toHaveBeenCalledWith({ limit: 400 });
-    expect(readBrowserNetwork).toHaveBeenCalledWith({ limit: 250 });
+    expect(readBrowserNetwork).toHaveBeenCalledWith({ limit: 250, includeBodies: true });
 
     const sheet = diag('[data-browser-diagnostics]');
     const content = container.querySelector<HTMLElement>('[data-browser-content]');
@@ -807,7 +980,7 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
     click(diag('[data-browser-diag-refresh]') as HTMLElement);
     await settle(10);
     expect(readBrowserConsole).toHaveBeenCalledWith({ limit: 400 });
-    expect(readBrowserNetwork).toHaveBeenCalledWith({ limit: 250 });
+    expect(readBrowserNetwork).toHaveBeenCalledWith({ limit: 250, includeBodies: true });
 
     vi.mocked(readBrowserConsole).mockRejectedValueOnce(new Error('script timed out'));
     vi.mocked(readBrowserNetwork).mockRejectedValueOnce(new Error('script timed out'));
@@ -888,7 +1061,7 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
     });
     await settle(12);
     expect(readBrowserConsole).toHaveBeenCalledWith({ limit: 400 });
-    expect(readBrowserNetwork).toHaveBeenCalledWith({ limit: 250 });
+    expect(readBrowserNetwork).toHaveBeenCalledWith({ limit: 250, includeBodies: true });
     const rows = diagAll('[data-browser-diag-row="console"]');
     expect(rows).toHaveLength(1);
     expect(rows[0].textContent).toContain('second tab error');
@@ -981,5 +1154,121 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
     });
     await settle(6);
     expect(vi.mocked(readBrowserConsole).mock.calls.length).toBe(atClose);
+  });
+
+  it('exports HAR through the save dialog + host command, with busy state and inline notice', async () => {
+    await renderPanel();
+    click(toggle());
+    await settle(10);
+    click(diag('[data-browser-diag-tab="network"]') as HTMLElement);
+
+    let resolvePick: (value: string | null) => void = () => undefined;
+    vi.mocked(pickBrowserHarPath).mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolvePick = resolve;
+        }),
+    );
+    click(diag('[data-browser-har-export]') as HTMLElement);
+    await settle(4);
+    expect(pickBrowserHarPath).toHaveBeenCalledWith('Fixture.har');
+    // While the dialog/host write is pending both actions are disabled/busy.
+    expect((diag('[data-browser-har-export]') as HTMLButtonElement).disabled).toBe(true);
+    expect((diag('[data-browser-har-copy]') as HTMLButtonElement).disabled).toBe(true);
+    expect(diag('[data-browser-diag-har]')?.getAttribute('aria-busy')).toBe('true');
+    expect(exportBrowserHar).not.toHaveBeenCalled();
+    await act(async () => {
+      resolvePick('/tmp/picked');
+      await Promise.resolve();
+    });
+    await settle(10);
+    expect(exportBrowserHar).toHaveBeenCalledWith('/tmp/picked', TAB_ONE);
+    expect(diag('[data-browser-notice]')?.textContent).toContain('HAR exported: fixture.har');
+    expect((diag('[data-browser-har-export]') as HTMLButtonElement).disabled).toBe(false);
+
+    // Cancelling the save dialog is a silent no-op (no export call, no error).
+    vi.mocked(pickBrowserHarPath).mockResolvedValueOnce(null);
+    vi.mocked(exportBrowserHar).mockClear();
+    click(diag('[data-browser-har-export]') as HTMLElement);
+    await settle(10);
+    expect(exportBrowserHar).not.toHaveBeenCalled();
+  });
+
+  it('copies host-built HAR JSON and reports copy/export errors inline', async () => {
+    await renderPanel();
+    click(toggle());
+    await settle(10);
+    click(diag('[data-browser-diag-tab="network"]') as HTMLElement);
+
+    const har = '{"log":{"version":"1.2","entries":[]}}';
+    vi.mocked(buildBrowserHar).mockResolvedValueOnce(har);
+    click(diag('[data-browser-har-copy]') as HTMLElement);
+    await settle(10);
+    expect(buildBrowserHar).toHaveBeenCalledWith(TAB_ONE);
+    expect(copyToClipboard).toHaveBeenCalledWith(har);
+    expect(diag('[data-browser-notice]')?.textContent).toContain('HAR copied to clipboard.');
+    expect(diag('[data-browser-diag-har]')?.getAttribute('aria-busy')).toBe('false');
+
+    // Clipboard failure → clean inline failure notice.
+    vi.mocked(copyToClipboard).mockResolvedValueOnce(false);
+    click(diag('[data-browser-har-copy]') as HTMLElement);
+    await settle(10);
+    expect(diag('[data-browser-notice]')?.textContent).toContain(
+      'Could not copy HAR to the clipboard.',
+    );
+
+    // Host build error → clean inline error.
+    vi.mocked(buildBrowserHar).mockRejectedValueOnce(new Error('No page is loaded.'));
+    click(diag('[data-browser-har-copy]') as HTMLElement);
+    await settle(10);
+    expect(diag('[data-browser-notice]')?.textContent).toContain(
+      'Could not copy HAR: No page is loaded.',
+    );
+
+    // Host export error → clean inline error, busy state cleared.
+    vi.mocked(exportBrowserHar).mockRejectedValueOnce(
+      new Error('Choose a .har file for the HAR export.'),
+    );
+    click(diag('[data-browser-har-export]') as HTMLElement);
+    await settle(12);
+    expect(diag('[data-browser-notice]')?.textContent).toContain(
+      'Could not export HAR: Choose a .har file for the HAR export.',
+    );
+    expect((diag('[data-browser-har-export]') as HTMLButtonElement).disabled).toBe(false);
+    expect(diag('[data-browser-diag-har]')?.getAttribute('aria-busy')).toBe('false');
+
+    // Dialog rejection → clean inline error too.
+    vi.mocked(pickBrowserHarPath).mockRejectedValueOnce(new Error('dialog unavailable'));
+    click(diag('[data-browser-har-export]') as HTMLElement);
+    await settle(10);
+    expect(diag('[data-browser-notice]')?.textContent).toContain(
+      'Could not export HAR: dialog unavailable',
+    );
+  });
+
+  it('disables HAR actions for an empty network ring and never calls HAR commands', async () => {
+    await renderPanel();
+    vi.mocked(readBrowserNetwork).mockResolvedValue({
+      ...NETWORK_DIAG,
+      entries: [],
+      total: 0,
+      matched: 0,
+      returned: 0,
+      errors: 0,
+    });
+    click(toggle());
+    await settle(10);
+    click(diag('[data-browser-diag-tab="network"]') as HTMLElement);
+    const exportButton = diag('[data-browser-har-export]') as HTMLButtonElement;
+    const copyButton = diag('[data-browser-har-copy]') as HTMLButtonElement;
+    expect(exportButton.disabled).toBe(true);
+    expect(copyButton.disabled).toBe(true);
+    click(exportButton);
+    click(copyButton);
+    await settle(6);
+    expect(pickBrowserHarPath).not.toHaveBeenCalled();
+    expect(exportBrowserHar).not.toHaveBeenCalled();
+    expect(buildBrowserHar).not.toHaveBeenCalled();
+    expect(diag('[data-browser-notice]')).toBeNull();
   });
 });

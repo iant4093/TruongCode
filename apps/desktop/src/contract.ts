@@ -2889,9 +2889,22 @@ export interface BrowserConsoleEntry {
 /** T76: network entry kind — fetch, XMLHttpRequest, or failed subresource. */
 export type BrowserNetworkKind = 'fetch' | 'xhr' | 'resource';
 
-/** T76: one captured network entry. No headers, cookies, request bodies or
- * response bodies exist here: method, sanitized URL, status, timing, byte size
- * and a failure reason only. UNTRUSTED page data — plain text only. */
+/** T88: why a text-like response body snippet was not captured. */
+export type BrowserNetworkBodySkip =
+  | 'not-text'
+  | 'too-large'
+  | 'streaming'
+  | 'empty'
+  | 'timeout'
+  | 'unreadable'
+  | 'error';
+
+/** T76/T88: one captured network entry. No request headers, cookies or request
+ * bodies exist here; response headers are reduced to a safe content-type label.
+ * T88 body fields (`contentType`, `bodySnippet`, `bodyTruncated`, `bodyBytes`,
+ * `bodySkipped`) are returned ONLY when the caller asked for `includeBodies`
+ * (default false), are text-like responses only, redacted best-effort and
+ * capped at 2,000 chars / 2 KiB. UNTRUSTED page data — plain text only. */
 export interface BrowserNetworkEntry {
   id: string;
   seq: number;
@@ -2915,6 +2928,19 @@ export interface BrowserNetworkEntry {
   resourceType?: string;
   /** True when `sizeBytes` is a capped/partial measurement. */
   sizeCapped?: boolean;
+  /** T88: sanitized response content-type essence (e.g. `application/json`);
+   * only with `includeBodies: true`. */
+  contentType?: string;
+  /** T88: bounded, redacted response-body snippet (only with
+   * `includeBodies: true`; text-like responses only). UNTRUSTED — render as
+   * plain React text, never HTML. */
+  bodySnippet?: string;
+  /** T88: true when the snippet was cut by a body/char/byte cap. */
+  bodyTruncated?: boolean;
+  /** T88: raw body bytes read for the snippet (capped at 2 KiB). */
+  bodyBytes?: number;
+  /** T88: why no snippet was captured for a text-like response. */
+  bodySkipped?: BrowserNetworkBodySkip;
 }
 
 /** T76: result of reading (or clearing) a tab's console ring buffer. */
@@ -2981,6 +3007,12 @@ export interface BrowserNetworkReadOptions {
   limit?: number;
   /** Only settled failed requests (network error/timeout or non-2xx). */
   failedOnly?: boolean;
+  /** T88: include bounded, redacted response-body snippet fields (default
+   * false so the T76 payload shape is unchanged). The Dock opts in. */
+  includeBodies?: boolean;
+  /** T88: per-entry snippet char cap when `includeBodies` is true (1..=2000,
+   * default 2000). */
+  maxBodyChars?: number;
 }
 
 /** T76: read or clear a tab's bounded console diagnostics (default: active
@@ -3007,7 +3039,50 @@ export function readBrowserNetwork(
     clear: options.clear ?? false,
     limit: options.limit ?? null,
     failedOnly: options.failedOnly ?? false,
+    includeBodies: options.includeBodies ?? false,
+    maxBodyChars: options.maxBodyChars ?? null,
   });
+}
+
+/**
+ * T88: build the current tab's HAR 1.2 JSON from the live host-side network
+ * diagnostics (all ring entries, body snippets included, failed requests with
+ * `status: 0` + `_error`). The host re-validates/redacts everything; the
+ * returned string is intended for "Copy HAR". No request headers/cookies/body
+ * or non-content-type response headers are included.
+ */
+export function buildBrowserHar(tabId?: string | null): Promise<string> {
+  return invoke<string>('browser_har', { tabId: tabId ?? null });
+}
+
+/**
+ * T88: native save dialog for a HAR export (`dialog:allow-save`), filtered to
+ * `.har`. Resolves to the chosen absolute path, or `null` when the user
+ * cancels or outside Tauri. Dialog failures reject so the caller can show an
+ * inline error.
+ */
+export async function pickBrowserHarPath(defaultPath: string): Promise<string | null> {
+  if (!isTauri()) {
+    return null;
+  }
+  const { save } = await import('@tauri-apps/plugin-dialog');
+  const selected = await save({
+    title: 'Export HAR',
+    defaultPath,
+    filters: [{ name: 'HAR', extensions: ['har'] }],
+  });
+  return typeof selected === 'string' && selected.trim().length > 0 ? selected : null;
+}
+
+/**
+ * T88: build the active tab's HAR 1.2 document host-side and atomically write
+ * it to the user-selected `.har` path (`export_browser_har`). Rust validates
+ * the absolute `.har` path/payload and resolves with the final written path
+ * (`.har` appended when the picker omitted it). No generic filesystem plugin
+ * is involved.
+ */
+export function exportBrowserHar(path: string, tabId?: string | null): Promise<string> {
+  return invoke<string>('export_browser_har', { path, tabId: tabId ?? null });
 }
 
 /** Subscribe to `browser-state`; resolves to the unlisten function. */

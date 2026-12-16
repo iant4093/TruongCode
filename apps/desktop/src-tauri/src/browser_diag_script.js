@@ -1,4 +1,4 @@
-/* TruongCode browser diagnostics instrumentation (T76).
+/* TruongCode browser diagnostics instrumentation (T76, T88 bodies).
  *
  * Installed by the host as a child-webview initialization script (document
  * start, before any page script) and re-evaluated after load as a fallback.
@@ -8,8 +8,13 @@
  *   - console.log/info/warn/error/debug (bounded ring, 400 entries),
  *   - uncaught `error` events and `unhandledrejection` (level `exception`),
  *   - fetch + XMLHttpRequest calls (bounded ring, 250 entries): method, URL,
- *     status, ok, duration, size, errors; request/response bodies and headers
- *     are never stored (size only from Content-Length or a capped clone read),
+ *     status, ok, duration, size, errors; request headers/body and response
+ *     headers are never stored. T88 adds a BOUNDED, text-like response-body
+ *     snippet (max 2,000 chars / 2 KiB raw bytes) read from a fetch clone or
+ *     `xhr.responseText` (or JSON response), with best-effort redaction of
+ *     token patterns and sensitive JSON keys. Binary/media/streaming bodies
+ *     are skipped, bodies over 512 KiB are never read, and the snippet is
+ *     only returned when the caller passes `includeBodies: true`,
  *   - failed subresources (`img`/`script`/`link`/media capture-phase error).
  *
  * Stored URLs strip credentials, the fragment, and token-like query values;
@@ -26,7 +31,7 @@
     return;
   }
 
-  const VERSION = 1;
+  const VERSION = 2;
   const MAX_CONSOLE = 400;
   const MAX_NETWORK = 250;
   const MAX_TEXT = 2000;
@@ -39,6 +44,22 @@
   const MAX_ERROR = 300;
   const SIZE_READ_CAP = 65536;
   const SIZE_READ_TIMEOUT_MS = 1500;
+  // T88 response-body snippets: bounded, text-like only, opt-in on read.
+  const MAX_BODY_CHARS = 2000;
+  const MAX_BODY_BYTES = 2048;
+  const MAX_BODY_SOURCE_BYTES = 524288;
+  const BODY_READ_TIMEOUT_MS = 1500;
+  const BODY_SKIP_REASONS = [
+    'not-text',
+    'too-large',
+    'streaming',
+    'empty',
+    'timeout',
+    'unreadable',
+    'error',
+  ];
+  const TextDecoderCtor = typeof TextDecoder === 'function' ? TextDecoder : null;
+  const TextEncoderCtor = typeof TextEncoder === 'function' ? TextEncoder : null;
 
   const stringify = JSON.stringify;
   const UrlCtor = typeof URL === 'function' ? URL : null;
@@ -264,6 +285,357 @@
       }
     } catch (_) {}
     return clipUrl(redactLoose(text));
+  };
+
+  // -- response body snippets (T88) ----------------------------------------
+  //
+  // Captured from a fetch `response.clone()` stream (at most 2 KiB raw read)
+  // or from XHR text/JSON once `loadend` fires. Only text-like content types
+  // qualify; event streams, media, binary and over-512-KiB bodies are skipped.
+  // The snippet is best-effort redacted here AND re-validated/redacted by the
+  // host (`browser_diag.rs`), and is only included in `read()` output when
+  // `includeBodies: true` is requested. Never throws into page code.
+
+  const utf8Length = (text) => {
+    try {
+      if (TextEncoderCtor) return new TextEncoderCtor().encode(text).length;
+      if (BlobCtor) return new BlobCtor([text]).size;
+      return text.length;
+    } catch (_) {
+      return text.length;
+    }
+  };
+
+  const stripAnsiText = (text) => {
+    try {
+      return String(text)
+        .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
+        .replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g, '')
+        .replace(/[\u001b\u009b]/g, '');
+    } catch (_) {
+      return String(text);
+    }
+  };
+
+  const normalizeContentType = (raw) => {
+    let text = '';
+    try {
+      text = String(raw === null || raw === undefined ? '' : raw);
+    } catch (_) {
+      return '';
+    }
+    text = text.split(';')[0].trim().toLowerCase();
+    text = text.replace(/[\u0000-\u001f\u007f-\u009f\s]/g, '').slice(0, 100);
+    return /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/.test(text) ? text : '';
+  };
+
+  const isTextLikeContentType = (contentType) => {
+    if (!contentType) return false;
+    if (/event-stream/i.test(contentType)) return false;
+    return (
+      /^text\//.test(contentType) ||
+      /^application\/(json|javascript|xml|x-www-form-urlencoded)$/.test(contentType) ||
+      /\+json$/.test(contentType) ||
+      /\+xml$/.test(contentType)
+    );
+  };
+
+  const BODY_SENSITIVE_KEY = /(token|secret|password|passwd|authorization|api[-_]?key|apikey|access[-_]?key|accesskey|credential|cookie|session|signature)/i;
+  const sensitiveBodyKey = (name) => {
+    let lower = '';
+    try {
+      lower = String(name === null || name === undefined ? '' : name).toLowerCase();
+    } catch (_) {
+      return false;
+    }
+    if (!lower) return false;
+    if (BODY_SENSITIVE_KEY.test(lower)) return true;
+    return lower === 'auth' || lower === 'key' || lower === 'code' || lower === 'sig';
+  };
+
+  const redactTokenPatterns = (text) => {
+    let out = String(text);
+    try {
+      out = out.replace(
+        /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
+        '[REDACTED PRIVATE KEY]',
+      );
+      out = out.replace(/\bBearer\s+[A-Za-z0-9._~+\/=-]{8,}/gi, 'Bearer REDACTED');
+      out = out.replace(/\bBasic\s+[A-Za-z0-9+\/]{12,}={0,2}/gi, 'Basic REDACTED');
+      out = out.replace(
+        /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}/g,
+        'REDACTED',
+      );
+      out = out.replace(/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}/g, 'REDACTED');
+      out = out.replace(/\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{12,}/g, 'REDACTED');
+      out = out.replace(
+        /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g,
+        'REDACTED',
+      );
+      out = out.replace(/\bAKIA[0-9A-Z]{16}\b/g, 'REDACTED');
+      out = out.replace(/\bAIza[0-9A-Za-z_-]{20,}/g, 'REDACTED');
+      out = out.replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}/g, 'REDACTED');
+      out = out.replace(/\bglpat-[A-Za-z0-9_-]{16,}/g, 'REDACTED');
+      out = out.replace(/\bnpm_[A-Za-z0-9]{20,}/g, 'REDACTED');
+      out = out.replace(/\bhf_[A-Za-z0-9]{20,}/g, 'REDACTED');
+      out = out.replace(/\bya29\.[A-Za-z0-9_-]{12,}/g, 'REDACTED');
+    } catch (_) {}
+    return out;
+  };
+
+  // Scan `key: value` / `key=value` / JSON-like `"key": "value"` pairs and
+  // replace values for sensitive key names. Pure character scan so it works
+  // on truncated JSON and plain text without breaking surrounding structure.
+  const redactAssignments = (text) => {
+    const chars = Array.from(String(text));
+    const n = chars.length;
+    const keyChar = (ch) => /[A-Za-z0-9_-]/.test(ch);
+    const space = (ch) => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+    const headerish = /^(authorization|cookie|set-cookie|x-api-key|proxy-authorization)$/i;
+    let out = '';
+    let i = 0;
+    while (i < n) {
+      const ch = chars[i];
+      const quote = ch === '"' || ch === "'" ? ch : '';
+      if (!quote && (!keyChar(ch) || (i > 0 && keyChar(chars[i - 1])))) {
+        out += ch;
+        i += 1;
+        continue;
+      }
+      const start = quote ? i + 1 : i;
+      let j = start;
+      while (j < n && keyChar(chars[j])) j += 1;
+      if (j === start) {
+        out += ch;
+        i += 1;
+        continue;
+      }
+      const key = chars.slice(start, j).join('');
+      let k = j;
+      if (quote) {
+        if (chars[k] !== quote) {
+          out += ch;
+          i += 1;
+          continue;
+        }
+        k += 1;
+      }
+      while (k < n && space(chars[k])) k += 1;
+      if (chars[k] !== ':' && chars[k] !== '=') {
+        out += ch;
+        i += 1;
+        continue;
+      }
+      if (!sensitiveBodyKey(key)) {
+        out += ch;
+        i += 1;
+        continue;
+      }
+      k += 1;
+      while (k < n && space(chars[k])) k += 1;
+      const valueQuote = k < n && (chars[k] === '"' || chars[k] === "'") ? chars[k] : '';
+      const vStart = valueQuote ? k + 1 : k;
+      let vEnd = vStart;
+      let closed = '';
+      if (valueQuote) {
+        let escaped = false;
+        for (; vEnd < n; vEnd += 1) {
+          const c = chars[vEnd];
+          if (escaped) {
+            escaped = false;
+            continue;
+          }
+          if (c === '\\') {
+            escaped = true;
+            continue;
+          }
+          if (c === valueQuote) {
+            closed = valueQuote;
+            break;
+          }
+        }
+      } else {
+        const isHeader = headerish.test(key);
+        while (vEnd < n) {
+          const c = chars[vEnd];
+          if (
+            c === '\n' ||
+            c === '\r' ||
+            c === '&' ||
+            c === ',' ||
+            c === ';' ||
+            c === '}' ||
+            c === ']' ||
+            c === ')' ||
+            c === '>' ||
+            c === '<' ||
+            c === '"' ||
+            c === "'"
+          ) {
+            break;
+          }
+          if (!isHeader && (c === ' ' || c === '\t')) break;
+          vEnd += 1;
+        }
+      }
+      if (vEnd === vStart) {
+        out += chars.slice(i, k).join('');
+        i = k;
+        continue;
+      }
+      out += chars.slice(i, vStart).join('') + 'REDACTED';
+      if (valueQuote && closed === valueQuote) {
+        out += valueQuote;
+        i = vEnd + 1;
+      } else {
+        i = vEnd;
+      }
+    }
+    return out;
+  };
+
+  const redactJsonDeep = (value, depth, seen) => {
+    try {
+      if (value === null || value === undefined) return value;
+      if (typeof value === 'string') return redactTokenPatterns(value);
+      if (typeof value !== 'object') return value;
+      if (depth > 12) return '[truncated]';
+      if (seen.has(value)) return '[Circular]';
+      seen.add(value);
+      try {
+        if (Array.isArray(value)) {
+          const out = [];
+          for (let i = 0; i < value.length; i += 1) {
+            out.push(redactJsonDeep(value[i], depth + 1, seen));
+          }
+          return out;
+        }
+        const out = Object.create(null);
+        const keys = Object.keys(value);
+        for (let i = 0; i < keys.length; i += 1) {
+          const key = keys[i];
+          out[key] = sensitiveBodyKey(key)
+            ? 'REDACTED'
+            : redactJsonDeep(value[key], depth + 1, seen);
+        }
+        return out;
+      } finally {
+        seen.delete(value);
+      }
+    } catch (_) {
+      return '[Unserializable]';
+    }
+  };
+
+  const redactBodyText = (raw) => {
+    let text = '';
+    try {
+      text = String(raw === null || raw === undefined ? '' : raw);
+    } catch (_) {
+      return '';
+    }
+    text = stripAnsiText(text);
+    if (!text) return '';
+    let redacted = null;
+    if (/^\s*[\[{]/.test(text)) {
+      try {
+        const parsed = JSON.parse(text);
+        redacted = stringify(redactJsonDeep(parsed, 0, new WeakSet()));
+      } catch (_) {
+        redacted = null;
+      }
+    }
+    if (redacted === null) {
+      redacted = redactAssignments(text);
+      redacted = redactTokenPatterns(redacted);
+    } else {
+      redacted = redactAssignments(redacted);
+      redacted = redactTokenPatterns(redacted);
+    }
+    return redacted;
+  };
+
+  // Bound a raw snippet before redaction (fetch already read <= 2 KiB; XHR
+  // text can be large, so take a small 2x window for redaction then cut).
+  const excerptBody = (text) => {
+    const chars = Array.from(text);
+    if (chars.length <= MAX_BODY_CHARS * 2 && utf8Length(text) <= MAX_BODY_BYTES * 2) {
+      return { raw: text, truncated: false };
+    }
+    let out = '';
+    let bytes = 0;
+    const limit = Math.min(chars.length, MAX_BODY_CHARS * 2);
+    for (let i = 0; i < limit; i += 1) {
+      const piece = chars[i];
+      const size = utf8Length(piece);
+      if (bytes + size > MAX_BODY_BYTES * 2) break;
+      out += piece;
+      bytes += size;
+    }
+    return { raw: out, truncated: true };
+  };
+
+  // Escape/normalize control characters, then enforce both the 2,000-char and
+  // 2-KiB caps with a visible ellipsis. `truncated` is true when anything was
+  // cut (source bytes, chars or bytes).
+  const makeBodySnippet = (redacted, sourceTruncated) => {
+    let truncated = sourceTruncated === true;
+    let clean = cleanText(redacted, MAX_BODY_CHARS * 8);
+    if (clean.length >= MAX_BODY_CHARS * 8) truncated = true;
+    let chars = Array.from(clean);
+    if (chars.length > MAX_BODY_CHARS) {
+      chars = chars.slice(0, MAX_BODY_CHARS);
+      truncated = true;
+    }
+    if (utf8Length(chars.join('')) > MAX_BODY_BYTES) {
+      let lo = 0;
+      let hi = chars.length;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (utf8Length(chars.slice(0, mid).join('')) <= MAX_BODY_BYTES - 3) lo = mid;
+        else hi = mid - 1;
+      }
+      chars = chars.slice(0, lo);
+      truncated = true;
+    }
+    if (truncated) {
+      while (chars.length >= MAX_BODY_CHARS) chars.pop();
+      while (chars.length > 0 && utf8Length(chars.join('') + '…') > MAX_BODY_BYTES) chars.pop();
+      chars.push('…');
+    }
+    return { text: chars.join(''), truncated: truncated };
+  };
+
+  const applyBodyText = (entry, text, sourceTruncated) => {
+    try {
+      if (!entry) return;
+      const excerpt = excerptBody(String(text));
+      if (!excerpt.raw) {
+        if (!entry.bodySkipped) entry.bodySkipped = 'empty';
+        return;
+      }
+      const redacted = redactBodyText(excerpt.raw);
+      const snippet = makeBodySnippet(redacted, sourceTruncated === true || excerpt.truncated);
+      if (!snippet.text) {
+        if (!entry.bodySkipped) entry.bodySkipped = 'empty';
+        return;
+      }
+      entry.bodySnippet = snippet.text;
+      entry.bodyTruncated = snippet.truncated;
+      entry.bodyBytes = Math.min(MAX_BODY_BYTES, Math.max(0, utf8Length(excerpt.raw)));
+    } catch (_) {
+      try {
+        entry.bodySkipped = 'error';
+      } catch (__) {}
+    }
+  };
+
+  const skipBody = (entry, reason) => {
+    try {
+      if (!entry) return;
+      if (BODY_SKIP_REASONS.indexOf(reason) === -1) return;
+      if (!entry.bodySkipped) entry.bodySkipped = reason;
+    } catch (_) {}
   };
 
   // -- console capture ------------------------------------------------------
@@ -517,88 +889,352 @@
     } catch (_) {}
   }
 
-  const measureFetchSize = (entry, response) => {
-    try {
-      const headers = response && response.headers;
-      const contentLength =
-        headers && typeof headers.get === 'function' ? headers.get('content-length') : null;
-      if (contentLength !== null && contentLength !== undefined && contentLength !== '') {
-        const length = Number(contentLength);
-        if (isFinite(length) && length >= 0) {
-          entry.sizeBytes = Math.floor(Math.min(length, 1000000000));
+  // Read a fetch clone's stream: collect at most MAX_BODY_BYTES for the
+  // snippet and measure up to SIZE_READ_CAP when Content-Length is absent.
+  // The original response stream is never touched; the clone reader is
+  // cancelled as soon as the bounded work is done.
+  const readFetchBodyStream = (entry, reader, contentLength) => {
+    let finished = false;
+    let timer = null;
+    let total = 0;
+    const rawChunks = [];
+    let rawBytes = 0;
+    const clearTimer = () => {
+      if (timer !== null && clearTimeoutFn) clearTimeoutFn(timer);
+      timer = null;
+    };
+    const stopReading = () => {
+      try {
+        const cancelled = reader.cancel();
+        if (cancelled && typeof cancelled.catch === 'function') cancelled.catch(function () {});
+      } catch (_) {}
+    };
+    const finish = (stoppedEarly, timedOut, failed) => {
+      if (finished) return;
+      finished = true;
+      clearTimer();
+      try {
+        if (contentLength === null) {
+          entry.sizeBytes = Math.min(total, 1000000000);
+          if (stoppedEarly || timedOut || failed) entry.sizeCapped = true;
+        }
+        if (timedOut && rawBytes === 0) {
+          skipBody(entry, 'timeout');
           return;
         }
-      }
-      if (!response || response.status === 204 || response.status === 304) return;
-      const contentType = String(
-        (headers && typeof headers.get === 'function' && headers.get('content-type')) || '',
-      );
-      if (
-        !/^(text\/|application\/(json|javascript|xml|x-www-form-urlencoded|.*\+json|.*\+xml))/i.test(
-          contentType,
-        )
-      ) {
-        return;
-      }
-      if (/event-stream/i.test(contentType)) return;
-      if (
-        typeof response.clone !== 'function' ||
-        !response.body ||
-        typeof response.body.getReader !== 'function'
-      ) {
-        return;
-      }
-      // Read a clone only to measure size (no body text is kept anywhere).
-      const reader = response.clone().body.getReader();
-      let total = 0;
-      let finished = false;
-      let timer = null;
-      const settle = (capped) => {
-        if (timer !== null && clearTimeoutFn) clearTimeoutFn(timer);
-        timer = null;
+        if (failed && rawBytes === 0) {
+          skipBody(entry, 'error');
+          return;
+        }
+        if (rawBytes === 0) {
+          skipBody(entry, 'empty');
+          return;
+        }
+        const joined = new Uint8Array(rawBytes);
+        let offset = 0;
+        for (let i = 0; i < rawChunks.length; i += 1) {
+          joined.set(rawChunks[i], offset);
+          offset += rawChunks[i].byteLength;
+        }
+        let text = '';
         try {
-          entry.sizeBytes = Math.min(total, 1000000000);
-          if (capped) entry.sizeCapped = true;
-        } catch (_) {}
-      };
-      const stopEarly = () => {
+          if (TextDecoderCtor) text = new TextDecoderCtor('utf-8').decode(joined);
+        } catch (_) {
+          text = '';
+        }
+        if (!text) {
+          skipBody(entry, 'unreadable');
+          return;
+        }
+        const sourceTruncated =
+          timedOut ||
+          failed ||
+          total > rawBytes ||
+          (contentLength !== null && contentLength > rawBytes);
+        applyBodyText(entry, text, sourceTruncated);
+      } catch (_) {
+        skipBody(entry, 'error');
+      }
+    };
+    if (setTimeoutFn) {
+      timer = setTimeoutFn(function () {
         if (finished) return;
-        finished = true;
-        try {
-          const cancelled = reader.cancel();
-          if (cancelled && typeof cancelled.catch === 'function') cancelled.catch(function () {});
-        } catch (_) {}
-        settle(true);
-      };
-      if (setTimeoutFn) timer = setTimeoutFn(stopEarly, SIZE_READ_TIMEOUT_MS);
-      const pump = () => {
-        if (finished) return;
+        stopReading();
+        finish(true, true, false);
+      }, BODY_READ_TIMEOUT_MS);
+    }
+    const pump = () => {
+      if (finished) return;
+      try {
         reader.read().then(
           function (chunk) {
             if (finished) return;
             if (!chunk || chunk.done) {
-              finished = true;
-              settle(false);
+              finish(false, false, false);
               return;
             }
-            const value = chunk.value;
-            if (value && typeof value.byteLength === 'number') total += value.byteLength;
-            else if (typeof value === 'string') total += value.length;
+            let bytes = null;
+            try {
+              const value = chunk.value;
+              if (value && typeof value.byteLength === 'number') {
+                bytes =
+                  value instanceof Uint8Array
+                    ? value
+                    : new Uint8Array(value.buffer, value.byteOffset || 0, value.byteLength);
+              }
+            } catch (_) {
+              bytes = null;
+            }
+            if (!bytes) {
+              stopReading();
+              finish(true, false, false);
+              return;
+            }
+            total += bytes.byteLength;
+            if (rawBytes < MAX_BODY_BYTES) {
+              const take = Math.min(MAX_BODY_BYTES - rawBytes, bytes.byteLength);
+              rawChunks.push(bytes.slice(0, take));
+              rawBytes += take;
+            }
+            if (contentLength !== null) {
+              if (rawBytes >= MAX_BODY_BYTES) {
+                const complete = total >= contentLength;
+                stopReading();
+                finish(!complete, false, false);
+              } else {
+                pump();
+              }
+              return;
+            }
             if (total >= SIZE_READ_CAP) {
-              stopEarly();
+              stopReading();
+              finish(true, false, false);
               return;
             }
             pump();
           },
           function () {
             if (finished) return;
-            finished = true;
-            settle(true);
+            finish(true, false, true);
           },
         );
+      } catch (_) {
+        finish(true, false, true);
+      }
+    };
+    pump();
+  };
+
+  // Fallback for clone responses without a readable stream: `clone.text()` is
+  // only used when a bounded Content-Length (<= 512 KiB) is known, so the
+  // clone can never buffer an unbounded body. A timer gives up waiting.
+  const readFetchBodyText = (entry, clone, contentLength) => {
+    let done = false;
+    let timedOut = false;
+    let timer = null;
+    const clearTimer = () => {
+      if (timer !== null && clearTimeoutFn) clearTimeoutFn(timer);
+      timer = null;
+    };
+    if (setTimeoutFn) {
+      timer = setTimeoutFn(function () {
+        timedOut = true;
+      }, BODY_READ_TIMEOUT_MS);
+    }
+    try {
+      const promise = clone.text();
+      if (!promise || typeof promise.then !== 'function') {
+        clearTimer();
+        skipBody(entry, 'unreadable');
+        return;
+      }
+      promise.then(
+        function (value) {
+          if (done) return;
+          done = true;
+          clearTimer();
+          if (timedOut) {
+            skipBody(entry, 'timeout');
+            return;
+          }
+          let text = '';
+          try {
+            text = String(value === null || value === undefined ? '' : value);
+          } catch (_) {
+            text = '';
+          }
+          if (!text) {
+            skipBody(entry, 'empty');
+            return;
+          }
+          applyBodyText(entry, text, contentLength > utf8Length(text));
+        },
+        function () {
+          if (done) return;
+          done = true;
+          clearTimer();
+          skipBody(entry, timedOut ? 'timeout' : 'error');
+        },
+      );
+    } catch (_) {
+      clearTimer();
+      skipBody(entry, 'error');
+    }
+  };
+
+  const captureFetchResponse = (entry, response) => {
+    try {
+      if (!entry || !response) return;
+      const headers = response.headers;
+      const getHeader = (name) => {
+        try {
+          return headers && typeof headers.get === 'function' ? headers.get(name) : null;
+        } catch (_) {
+          return null;
+        }
       };
-      pump();
-    } catch (_) {}
+      const contentType = normalizeContentType(getHeader('content-type'));
+      if (contentType) entry.contentType = contentType;
+      let contentLength = null;
+      const lengthRaw = getHeader('content-length');
+      if (lengthRaw !== null && lengthRaw !== undefined && lengthRaw !== '') {
+        const length = Number(lengthRaw);
+        if (isFinite(length) && length >= 0) {
+          contentLength = Math.floor(Math.min(length, 1000000000));
+        }
+      }
+      if (contentLength !== null) entry.sizeBytes = contentLength;
+      let status = 0;
+      try {
+        status = Number(response.status) || 0;
+      } catch (_) {}
+      if (status === 204 || status === 304 || entry.method === 'HEAD') {
+        skipBody(entry, 'empty');
+        return;
+      }
+      if (!isTextLikeContentType(contentType)) {
+        skipBody(entry, /event-stream/i.test(contentType) ? 'streaming' : 'not-text');
+        return;
+      }
+      if (contentLength !== null && contentLength > MAX_BODY_SOURCE_BYTES) {
+        skipBody(entry, 'too-large');
+        return;
+      }
+      if (contentLength === 0) {
+        skipBody(entry, 'empty');
+        return;
+      }
+      let clone = null;
+      try {
+        if (typeof response.clone === 'function') clone = response.clone();
+      } catch (_) {
+        clone = null;
+      }
+      if (!clone) {
+        skipBody(entry, 'unreadable');
+        return;
+      }
+      let reader = null;
+      try {
+        if (clone.body && typeof clone.body.getReader === 'function') {
+          reader = clone.body.getReader();
+        }
+      } catch (_) {
+        reader = null;
+      }
+      if (reader) {
+        readFetchBodyStream(entry, reader, contentLength);
+        return;
+      }
+      if (contentLength === null || contentLength > MAX_BODY_SOURCE_BYTES || typeof clone.text !== 'function') {
+        skipBody(entry, 'unreadable');
+        return;
+      }
+      readFetchBodyText(entry, clone, contentLength);
+    } catch (_) {
+      skipBody(entry, 'error');
+    }
+  };
+
+  // XHR bodies are only read in `loadend`, after the page's own handlers have
+  // observed the response (listeners here never stop propagation or alter
+  // responseText/response). Only text/JSON response types with a text-like
+  // Content-Type are captured; binary/streaming/oversized bodies are skipped.
+  const captureXhrBody = (entry, xhr, status) => {
+    try {
+      if (!entry || !xhr || status <= 0) return;
+      const getHeader = (name) => {
+        try {
+          return typeof xhr.getResponseHeader === 'function'
+            ? xhr.getResponseHeader(name)
+            : null;
+        } catch (_) {
+          return null;
+        }
+      };
+      const contentType = normalizeContentType(getHeader('content-type'));
+      if (contentType) entry.contentType = contentType;
+      let contentLength = null;
+      const lengthRaw = getHeader('content-length');
+      if (lengthRaw !== null && lengthRaw !== undefined && lengthRaw !== '') {
+        const length = Number(lengthRaw);
+        if (isFinite(length) && length >= 0) {
+          contentLength = Math.floor(Math.min(length, 1000000000));
+        }
+      }
+      if (!isTextLikeContentType(contentType)) {
+        skipBody(entry, /event-stream/i.test(contentType) ? 'streaming' : 'not-text');
+        return;
+      }
+      if (contentLength !== null && contentLength > MAX_BODY_SOURCE_BYTES) {
+        skipBody(entry, 'too-large');
+        return;
+      }
+      if (contentLength === 0) {
+        skipBody(entry, 'empty');
+        return;
+      }
+      if (contentLength === null && entry.sizeBytes > MAX_BODY_SOURCE_BYTES) {
+        skipBody(entry, 'too-large');
+        return;
+      }
+      let responseType = '';
+      try {
+        responseType = String(xhr.responseType || '');
+      } catch (_) {
+        responseType = '';
+      }
+      let text = null;
+      if (responseType === '' || responseType === 'text') {
+        try {
+          if (typeof xhr.responseText === 'string') text = xhr.responseText;
+        } catch (_) {
+          text = null;
+        }
+      } else if (responseType === 'json') {
+        try {
+          const value = xhr.response;
+          if (typeof value === 'string') text = value;
+          else if (value !== null && value !== undefined) text = stringify(value);
+        } catch (_) {
+          text = null;
+        }
+      } else {
+        skipBody(entry, 'unreadable');
+        return;
+      }
+      if (text === null) {
+        skipBody(entry, 'unreadable');
+        return;
+      }
+      if (!text) {
+        skipBody(entry, 'empty');
+        return;
+      }
+      applyBodyText(entry, text, false);
+    } catch (_) {
+      skipBody(entry, 'error');
+    }
   };
 
   try {
@@ -642,7 +1278,7 @@
                   status = Number(response && response.status) || 0;
                 } catch (_) {}
                 finishNetwork(entry, { status: status });
-                measureFetchSize(entry, response);
+                captureFetchResponse(entry, response);
               } catch (error) {
                 finishNetwork(entry, { status: 0, error: failureText(error) });
               }
@@ -715,6 +1351,9 @@
             let error = errorText || (entry && entry.error) || '';
             if (!error && status === 0) error = 'Network error';
             finishNetwork(entry, { status: status, sizeBytes: size, error: error });
+            // T88: response body snippet (text-like responses only), read after
+            // the page's own handlers saw the completed XHR.
+            captureXhrBody(entry, xhr, status);
           } catch (_) {
             finishNetwork(entry, { status: 0, error: 'Network error' });
           }
@@ -768,6 +1407,48 @@
 
   // -- read / clear API -----------------------------------------------------
 
+  // Shape one network entry for `read()` output. Body fields (snippet,
+  // truncation flag, raw byte count, content type, skip reason) are included
+  // ONLY when the caller opted in with `includeBodies: true`, so the default
+  // T76 payload stays byte-for-byte free of body data.
+  const publicNetworkEntry = (entry, includeBodies, maxBodyChars) => {
+    const out = {
+      id: entry.id,
+      seq: entry.seq,
+      kind: entry.kind,
+      method: entry.method,
+      url: entry.url,
+      status: entry.status,
+      ok: entry.ok,
+      durationMs: entry.durationMs,
+      sizeBytes: entry.sizeBytes,
+      startedAt: entry.startedAt,
+      pending: entry.pending,
+    };
+    if (entry.error) out.error = entry.error;
+    if (entry.resourceType) out.resourceType = entry.resourceType;
+    if (entry.sizeCapped) out.sizeCapped = true;
+    if (includeBodies) {
+      if (entry.contentType) out.contentType = entry.contentType;
+      if (entry.bodySkipped) out.bodySkipped = entry.bodySkipped;
+      if (typeof entry.bodySnippet === 'string') {
+        let snippet = entry.bodySnippet;
+        let truncated = entry.bodyTruncated === true;
+        if (snippet.length > maxBodyChars) {
+          snippet = snippet.slice(0, Math.max(0, maxBodyChars - 1)) + '…';
+          truncated = true;
+        }
+        out.bodySnippet = snippet;
+        out.bodyTruncated = truncated;
+        out.bodyBytes = Math.max(
+          0,
+          Math.min(MAX_BODY_BYTES, Math.floor(Number(entry.bodyBytes) || 0)),
+        );
+      }
+    }
+    return out;
+  };
+
   const readBuffer = (options) => {
     const opts = options && typeof options === 'object' ? options : {};
     const kind = opts.kind === 'network' ? 'network' : 'console';
@@ -808,6 +1489,8 @@
     } catch (_) {}
     let errors = 0;
     const selected = [];
+    let includeBodies = false;
+    let maxBodyChars = MAX_BODY_CHARS;
     if (kind === 'console') {
       let wanted = '';
       try {
@@ -833,6 +1516,12 @@
       }
     } else {
       const failedOnly = opts.failedOnly === true;
+      includeBodies = opts.includeBodies === true;
+      try {
+        if (typeof opts.maxBodyChars === 'number' && isFinite(opts.maxBodyChars)) {
+          maxBodyChars = Math.max(1, Math.min(MAX_BODY_CHARS, Math.floor(opts.maxBodyChars)));
+        }
+      } catch (_) {}
       for (let i = 0; i < buf.length; i += 1) {
         const entry = buf[i];
         if (!entry) continue;
@@ -845,7 +1534,13 @@
     result.matched = selected.length;
     result.dropped = kind === 'network' ? counters.droppedNetwork : counters.droppedConsole;
     const start = Math.max(0, selected.length - limit);
-    result.entries = selected.slice(start);
+    if (kind === 'network') {
+      result.entries = selected.slice(start).map(function (entry) {
+        return publicNetworkEntry(entry, includeBodies, maxBodyChars);
+      });
+    } else {
+      result.entries = selected.slice(start);
+    }
     return result;
   };
 
