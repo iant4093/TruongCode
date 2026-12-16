@@ -3,7 +3,7 @@
 // read-only shortcuts reference, and the Models/Providers page grouping helpers.
 // No DOM or Tauri required.
 import { describe, expect, it } from 'vitest';
-import type { McpServerSetting, ModelDto, SetupProvider } from '../contract';
+import type { McpImportPreview, McpServerSetting, ModelDto, SetupProvider } from '../contract';
 import {
   PERMISSION_ACTION_META,
   PERMISSION_EFFECT_META,
@@ -11,6 +11,14 @@ import {
   SETTINGS_TABS,
   filterSetupProviders,
   groupModelsByProvider,
+  mcpImportConfirmLabel,
+  mcpImportCountLabel,
+  mcpImportInitialSelection,
+  mcpImportKeyCountLabel,
+  mcpImportKindLabel,
+  mcpImportOrderedSelection,
+  mcpImportReplacementCount,
+  mcpImportToggleSelection,
   mcpAddRow,
   mcpFormFromServer,
   mcpFormHasErrors,
@@ -520,6 +528,148 @@ describe('MCP management helpers (T13)', () => {
     expect(validateMcpServerForm(blankHeader, [httpServer]).headers).toContain(
       'Enter a value for header `X-New`',
     );
+  });
+});
+
+describe('OpenCode MCP import helpers (T29)', () => {
+  const preview: McpImportPreview = {
+    path: '/Users/me/opencode.json',
+    file_name: 'opencode.json',
+    notices: ['Ignored legacy `mcp.old` because `mcp.servers.old` also defines it.'],
+    servers: [
+      {
+        name: 'linear',
+        kind: 'local',
+        summary: 'npx -y @linear/mcp-server --stdio',
+        env_keys: ['LINEAR_API_KEY', 'LINEAR_TEAM'],
+        header_keys: [],
+        enabled: true,
+        importable: true,
+        replaces_existing: false,
+        notices: ['`timeout` isn\'t supported; the default startup timeout applies.'],
+      },
+      {
+        name: 'docs',
+        kind: 'remote',
+        summary: 'https://mcp.example.test/mcp',
+        env_keys: [],
+        header_keys: ['Authorization'],
+        enabled: false,
+        importable: true,
+        replaces_existing: true,
+        notices: ['OAuth isn\'t supported; imported as a plain remote server.'],
+      },
+      {
+        name: 'many',
+        kind: 'remote',
+        summary: 'https://many.example.test/mcp',
+        env_keys: [],
+        header_keys: ['Authorization', 'X-Trace'],
+        enabled: true,
+        importable: true,
+        replaces_existing: true,
+        notices: [],
+      },
+      {
+        name: 'Bad Name',
+        kind: 'local',
+        summary: 'node broken.js',
+        env_keys: ['SECRET_KEY'],
+        header_keys: [],
+        enabled: true,
+        importable: false,
+        replaces_existing: false,
+        notices: ['Use lowercase letters, numbers, `-` or `_` for the server name (start with a letter or number).'],
+      },
+    ],
+  };
+
+  it('labels kind and secret-free env/header key counts', () => {
+    expect(mcpImportKindLabel('local')).toBe('Local');
+    expect(mcpImportKindLabel('remote')).toBe('Remote');
+    expect(mcpImportKeyCountLabel(preview.servers[0])).toBe('2 env');
+    expect(mcpImportKeyCountLabel(preview.servers[1])).toBe('1 header');
+    expect(mcpImportKeyCountLabel(preview.servers[2])).toBe('2 headers');
+    expect(
+      mcpImportKeyCountLabel({
+        ...preview.servers[0],
+        env_keys: [],
+      }),
+    ).toBeNull();
+    expect(
+      mcpImportKeyCountLabel({
+        ...preview.servers[1],
+        header_keys: [],
+      }),
+    ).toBeNull();
+    // Only key names/counts are exposed; the preview type has no value fields.
+    const wire = JSON.stringify(preview);
+    expect(wire).not.toContain('sk-');
+    expect(wire).not.toContain('Bearer ');
+  });
+
+  it('selects every importable server by default and ignores non-importable rows', () => {
+    expect(mcpImportInitialSelection(preview)).toEqual(['linear', 'docs', 'many']);
+    expect(mcpImportInitialSelection({ ...preview, servers: [] })).toEqual([]);
+    expect(
+      mcpImportInitialSelection({
+        ...preview,
+        servers: preview.servers.filter((server) => !server.importable),
+      }),
+    ).toEqual([]);
+
+    const initial = mcpImportInitialSelection(preview);
+    const afterDeselect = mcpImportToggleSelection(initial, 'docs', preview);
+    expect(afterDeselect).toEqual(['linear', 'many']);
+    expect(initial).toEqual(['linear', 'docs', 'many']); // input not mutated
+    expect(mcpImportToggleSelection(afterDeselect, 'docs', preview)).toEqual([
+      'linear',
+      'many',
+      'docs',
+    ]);
+    // Non-importable and unknown names can never be selected.
+    expect(mcpImportToggleSelection(initial, 'Bad Name', preview)).toEqual(initial);
+    expect(mcpImportToggleSelection(initial, 'ghost', preview)).toEqual(initial);
+  });
+
+  it('orders the selected names by preview order and drops unknown/non-importable names', () => {
+    expect(mcpImportOrderedSelection(['many', 'linear', 'docs'], preview)).toEqual([
+      'linear',
+      'docs',
+      'many',
+    ]);
+    expect(mcpImportOrderedSelection(['Bad Name', 'ghost', 'docs'], preview)).toEqual(['docs']);
+    expect(mcpImportOrderedSelection([], preview)).toEqual([]);
+  });
+
+  it('builds confirm labels and review counts for all selection states', () => {
+    expect(mcpImportConfirmLabel(0)).toBe('Import');
+    expect(mcpImportConfirmLabel(1)).toBe('Import 1 server');
+    expect(mcpImportConfirmLabel(2)).toBe('Import 2 servers');
+    expect(mcpImportConfirmLabel(4)).toBe('Import 4 servers');
+
+    expect(mcpImportCountLabel(preview)).toBe('3 of 4 servers can be imported');
+    expect(
+      mcpImportCountLabel({
+        ...preview,
+        servers: preview.servers.filter((server) => server.importable),
+      }),
+    ).toBe('3 servers found');
+    expect(
+      mcpImportCountLabel({ ...preview, servers: [preview.servers[0]] }),
+    ).toBe('1 server found');
+    expect(
+      mcpImportCountLabel({ ...preview, servers: [preview.servers[3]] }),
+    ).toBe('0 of 1 server can be imported');
+    expect(mcpImportCountLabel({ ...preview, servers: [] })).toBe('No servers');
+  });
+
+  it('counts selected servers that would replace an existing global server', () => {
+    expect(mcpImportReplacementCount(['linear', 'docs', 'many'], preview)).toBe(2);
+    expect(mcpImportReplacementCount(['linear'], preview)).toBe(0);
+    expect(mcpImportReplacementCount(['docs'], preview)).toBe(1);
+    expect(mcpImportReplacementCount(['Bad Name', 'ghost'], preview)).toBe(0);
+    expect(mcpImportReplacementCount([], preview)).toBe(0);
   });
 });
 

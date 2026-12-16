@@ -182,6 +182,7 @@ mod fs_util;
 mod instructions;
 mod loader;
 mod model;
+mod opencode_import;
 mod paths;
 mod prompt;
 mod settings;
@@ -202,6 +203,11 @@ pub use loader::{load, load_with_working_dir, ConfigLoader, LoadedConfig};
 pub use model::{
     catalog_for, load_model_catalog, merge_model_catalogs, parse_model_catalog, resolve_model,
     ResolvedModel, BUNDLED_MODELS_TOML,
+};
+pub use opencode_import::{
+    load_opencode_mcp_import, parse_opencode_mcp_import, sanitize_url_for_display, strip_jsonc,
+    summarize_imported_server, ImportOutcome, ImportedMcpServer, LoadedOpenCodeImport,
+    OpenCodeImportError, OPENCODE_MCP_IMPORT_MAX_BYTES,
 };
 pub use paths::{ConfigPaths, APP_DIR};
 pub use prompt::{

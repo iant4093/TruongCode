@@ -667,6 +667,8 @@ export interface McpServerInput {
   removeEnvKeys?: string[];
   removeHeaderKeys?: string[];
   enabled?: boolean;
+  /** Optional stdio working directory. The add/edit form omits it; imports set it. */
+  cwd?: string;
 }
 
 /** Settings overview returned by `get_settings_overview` / `set_permission` / MCP mutations. */
@@ -769,6 +771,101 @@ export function setMcpServerEnabled(
   enabled: boolean,
 ): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_mcp_server_enabled', { name, enabled });
+}
+
+// ---------------------------------------------------------------------------
+// OpenCode MCP config import (T29)
+// ---------------------------------------------------------------------------
+
+/** One row of the OpenCode MCP import review (secret-free; key names only). */
+export interface McpImportServerPreview {
+  /** Exact OpenCode server key (the target `[mcp.servers.<name>]` key when importable). */
+  name: string;
+  /** `local` (stdio command) or `remote` (streamable HTTP endpoint). */
+  kind: 'local' | 'remote';
+  /** `command args…` for local, or the URL with userinfo/query/fragment stripped for remote. */
+  summary: string;
+  /** Names of environment variables that would be imported — never values. */
+  env_keys: string[];
+  /** Names of request headers that would be imported — never values. */
+  header_keys: string[];
+  enabled: boolean;
+  /** False when the entry cannot be mapped to a valid TruongCode server config. */
+  importable: boolean;
+  /** The global config already has a server with this name (import replaces it completely). */
+  replaces_existing: boolean;
+  /** Blocking reasons first, then advisory notices (unsupported OpenCode fields). */
+  notices: string[];
+}
+
+/**
+ * Secret-free preview returned by `preview_opencode_mcp_import`: the user
+ * explicitly picked this file; env/header values never leave the backend.
+ */
+export interface McpImportPreview {
+  /** Canonical absolute path of the regular file that was read. */
+  path: string;
+  /** Basename for compact display. */
+  file_name: string;
+  servers: McpImportServerPreview[];
+  /** File-level notices (skipped keys, legacy/native conflicts, …). */
+  notices: string[];
+}
+
+/**
+ * Result of `apply_opencode_mcp_import`. The apply is all-or-nothing: every
+ * selected name must be importable, otherwise the command rejects and nothing
+ * is written. `replaced` lists existing servers that were replaced wholesale.
+ * The refreshed overview is fetched separately with `getSettingsOverview()`
+ * (the apply response itself carries no server URLs or secrets).
+ */
+export interface McpImportApplyResult {
+  imported: string[];
+  replaced: string[];
+}
+
+/**
+ * Native JSON/JSONC file picker for the explicit OpenCode MCP import (T29),
+ * using `tauri-plugin-dialog` `open` and the existing `dialog:allow-open`
+ * capability. Resolves to the chosen absolute path, or `null` when the user
+ * cancels or outside Tauri. Dialog failures reject so the caller can toast
+ * them; project `opencode.json` files are never scanned automatically.
+ */
+export async function pickOpencodeMcpFile(): Promise<string | null> {
+  if (!isTauri()) {
+    return null;
+  }
+  const { open } = await import('@tauri-apps/plugin-dialog');
+  const selected = await open({
+    directory: false,
+    multiple: false,
+    title: 'Import OpenCode MCP config',
+    filters: [{ name: 'OpenCode config', extensions: ['json', 'jsonc'] }],
+  });
+  return typeof selected === 'string' && selected.trim().length > 0 ? selected : null;
+}
+
+/**
+ * Preview one explicitly chosen OpenCode `opencode.json`/`.jsonc` MCP import
+ * (T29). Read-only: maps current `mcp.servers` + legacy V1 entries to
+ * TruongCode configs and returns env/header key names only, sanitized remote
+ * URLs and unsupported-field notices. Project files are never auto-read.
+ */
+export function previewOpencodeMcpImport(path: string): Promise<McpImportPreview> {
+  return invoke<McpImportPreview>('preview_opencode_mcp_import', { path });
+}
+
+/**
+ * Apply the reviewed selection from an OpenCode config file. The host re-reads
+ * and re-validates the file, replaces only the selected global servers,
+ * reconnects MCP servers live (busy turns are refused) and resolves with the
+ * imported/replaced names; callers refresh the overview separately. All-or-nothing.
+ */
+export function applyOpencodeMcpImport(
+  path: string,
+  names: string[],
+): Promise<McpImportApplyResult> {
+  return invoke<McpImportApplyResult>('apply_opencode_mcp_import', { path, names });
 }
 
 /**

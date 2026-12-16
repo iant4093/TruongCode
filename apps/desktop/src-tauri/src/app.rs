@@ -52,7 +52,8 @@ use opencode_core::permission::engine::PermissionMode;
 use opencode_core::permission::{PermissionDecision, PermissionRequest};
 use opencode_core::provider::ReasoningEffort;
 use opencode_integrations::config::{
-    catalog_for, load_config, load_model_catalog, ConfigError, ConfigPaths,
+    catalog_for, load_config, load_model_catalog, load_opencode_mcp_import, ConfigError,
+    ConfigPaths,
 };
 use opencode_integrations::mcp::McpServerOutcome;
 use opencode_storage::repository::{NewSession, SessionRecord};
@@ -70,15 +71,18 @@ use crate::bridge::{
 };
 use crate::dto::{
     project_name, reasoning_variants, ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto,
-    MessageDto, ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto, SessionExport,
-    SettingsOverview, UndoResult, WorkspaceSnapshot,
+    McpImportApplyResult, McpImportPreview, MessageDto, ModelDto, ProjectDto, SendPromptResult,
+    SessionDetail, SessionDto, SessionExport, SettingsOverview, UndoResult, WorkspaceSnapshot,
 };
 use crate::export_file::write_session_export_file;
+use crate::mcp_import::{
+    build_mcp_import_preview, imported_server_to_input, select_import_servers,
+};
 use crate::settings::{
-    add_permission_rule, apply_mcp_server, apply_permission, apply_title_model,
-    build_settings_overview, canonical_action, canonical_effect, permission_setting,
-    remove_mcp_server, remove_permission_rule, set_mcp_server_enabled, title_model_setting,
-    McpServerInput,
+    add_permission_rule, apply_imported_mcp_server, apply_mcp_server, apply_permission,
+    apply_title_model, build_settings_overview, canonical_action, canonical_effect,
+    mcp_server_settings, permission_setting, remove_mcp_server, remove_permission_rule,
+    set_mcp_server_enabled, title_model_setting, McpServerInput,
 };
 use crate::setup::{
     apply_onboarding_config, build_setup_info, persist_default_model, persist_reasoning_effort,
@@ -1534,6 +1538,90 @@ impl AppRuntime {
         let name = name.trim().to_owned();
         self.mutate_mcp_config(|table| set_mcp_server_enabled(table, &name, enabled))
             .await
+    }
+
+    /// Preview an explicitly chosen OpenCode `opencode.json` / `.jsonc` MCP
+    /// import (T29) without writing anything.
+    ///
+    /// Read-only and secret-free: the file at `path` (absolute, regular file,
+    /// ≤2 MiB, JSON or JSONC) is read once, current `mcp.servers` and legacy V1
+    /// entries are mapped to TruongCode MCP configs, and the returned
+    /// [`McpImportPreview`] carries only env/header **key names**, non-secret
+    /// command/args or a display-sanitized URL, enabled/importable flags,
+    /// per-server notices and a `replaces_existing` hint. Env/header values are
+    /// never copied into the DTO. No file is auto-discovered: only this
+    /// explicit path is read, so a project-local `opencode.json` is never
+    /// touched unless the user picks it.
+    ///
+    /// Preview is allowed while a turn is running (it changes nothing); a
+    /// runtime that is not ready reports the usual unavailable error.
+    pub async fn preview_opencode_mcp_import(
+        &self,
+        path: &str,
+    ) -> Result<McpImportPreview, String> {
+        let runtime = {
+            let state = self.inner.lock().await;
+            match &state.runtime {
+                Some(runtime) => Arc::clone(runtime),
+                None => return Err(state.unavailable_error()),
+            }
+        };
+        let loaded = load_opencode_mcp_import(path).map_err(|error| error.to_string())?;
+        let raw = read_global_config(&runtime.loaded.paths.global_config)?;
+        let existing: BTreeSet<String> = mcp_server_settings(&raw)
+            .into_iter()
+            .map(|server| server.name)
+            .collect();
+        Ok(build_mcp_import_preview(&loaded, &existing))
+    }
+
+    /// Apply a reviewed OpenCode MCP import (T29) to the **global** config.
+    ///
+    /// The file at `path` is read and parsed again (never trusting a stale
+    /// preview), and every selected name must exist in that file and be
+    /// importable; otherwise the whole call rejects and nothing is written.
+    /// Selected servers are validated with the same rules as the add/edit form
+    /// and written via [`apply_imported_mcp_server`] — an existing server with
+    /// the same name is replaced wholesale (its stale env/header keys are not
+    /// kept), every other server and every unrelated global-config key are
+    /// preserved, and project `opencode.toml` is never touched. The change goes
+    /// through the shared guarded live-config path: a running turn is refused
+    /// cleanly, MCP servers are rebuilt/reconnected for the same
+    /// workspace/model/mode/session, and a failed rebuild restores the previous
+    /// config text and keeps the old runtime. Returns the imported/replaced
+    /// names; the frontend refreshes the overview with `get_settings_overview`.
+    pub async fn apply_opencode_mcp_import(
+        &self,
+        path: &str,
+        names: &[String],
+    ) -> Result<McpImportApplyResult, String> {
+        let loaded = load_opencode_mcp_import(path).map_err(|error| error.to_string())?;
+        let selected = select_import_servers(&loaded.outcome, names)?;
+        let inputs: Vec<McpServerInput> = selected
+            .iter()
+            .map(|server| imported_server_to_input(server))
+            .collect();
+        let imported: Vec<String> = inputs.iter().map(|input| input.name.clone()).collect();
+        let replaced: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        self.mutate_mcp_config(|table| {
+            let mut replaced_names: Vec<String> = Vec::new();
+            for input in &inputs {
+                if apply_imported_mcp_server(table, input)? {
+                    replaced_names.push(input.name.clone());
+                }
+            }
+            match replaced.lock() {
+                Ok(mut guard) => *guard = replaced_names,
+                Err(poisoned) => *poisoned.into_inner() = replaced_names,
+            }
+            Ok(true)
+        })
+        .await?;
+        let replaced = match replaced.into_inner() {
+            Ok(names) => names,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        Ok(McpImportApplyResult { imported, replaced })
     }
 
     /// Change the reasoning-effort variant for the active model (T6.1).

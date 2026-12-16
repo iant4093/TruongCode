@@ -272,6 +272,64 @@ pub struct SettingsOverview {
     pub mcp_servers: Vec<McpServerSettingDto>,
 }
 
+/// One server row in the OpenCode MCP import review (T29).
+///
+/// This DTO is **secret-free by construction**: only env/header key names are
+/// copied from the parsed OpenCode entry (never values), and remote `summary`
+/// is the display URL with userinfo, query and fragment stripped. `name` is
+/// the exact OpenCode server key; an invalid TruongCode config-key slug stays
+/// visible with `importable: false` and the reason in `notices`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpImportServerPreview {
+    /// OpenCode server key (also the target `[mcp.servers.<name>]` key when importable).
+    pub name: String,
+    /// `local` (stdio command) or `remote` (streamable HTTP endpoint).
+    pub kind: String,
+    /// Non-secret display line: `command args…` for local, sanitized URL for remote.
+    pub summary: String,
+    /// Sorted names of environment variables that would be imported — never values.
+    pub env_keys: Vec<String>,
+    /// Sorted names of request headers that would be imported — never values.
+    pub header_keys: Vec<String>,
+    /// Whether the imported server will be enabled in the global config.
+    pub enabled: bool,
+    /// False when the entry cannot be mapped to a valid TruongCode server config.
+    pub importable: bool,
+    /// True when the global config already has a server with this name; an
+    /// explicit import of the selected row replaces that entry completely.
+    pub replaces_existing: bool,
+    /// Blocking reasons first, then advisory notices (unsupported fields).
+    pub notices: Vec<String>,
+}
+
+/// Secret-free preview of one OpenCode `opencode.json`/`.jsonc` MCP import.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpImportPreview {
+    /// Canonical absolute path of the regular file that was read.
+    pub path: String,
+    /// Basename of that file for compact display.
+    pub file_name: String,
+    /// Mapped server rows sorted by name.
+    pub servers: Vec<McpImportServerPreview>,
+    /// File-level notices (skipped keys, legacy/native conflicts, …).
+    pub notices: Vec<String>,
+}
+
+/// Result of applying an explicit reviewed OpenCode MCP import (T29).
+///
+/// The apply is all-or-nothing: every selected name must exist in the file and
+/// be importable, otherwise the whole command rejects and nothing is written.
+/// The refreshed [`SettingsOverview`] is fetched separately with
+/// `get_settings_overview` (so the apply response itself carries no server URLs
+/// or secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpImportApplyResult {
+    /// Names written to `[mcp.servers.<name>]` (in the requested order).
+    pub imported: Vec<String>,
+    /// Subset of `imported` whose existing entry was replaced completely.
+    pub replaced: Vec<String>,
+}
+
 /// One selectable reasoning variant in the composer's variant menu (T6.1).
 ///
 /// `id` is what `set_reasoning_effort` accepts (`default`, `low`, `medium`,

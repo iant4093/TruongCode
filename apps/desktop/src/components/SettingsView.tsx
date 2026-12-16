@@ -112,6 +112,7 @@ export function SettingsView({
   onUpsertMcpServer,
   onDeleteMcpServer,
   onSetMcpServerEnabled,
+  onApplyOpencodeMcpImport,
   remoteStatus,
   remoteLoading,
   remoteError,
@@ -179,6 +180,7 @@ export function SettingsView({
   onUpsertMcpServer: (input: McpServerInput) => Promise<string | null>;
   onDeleteMcpServer: (name: string) => Promise<string | null>;
   onSetMcpServerEnabled: (name: string, enabled: boolean) => Promise<string | null>;
+  onApplyOpencodeMcpImport: (path: string, names: string[]) => Promise<string | null>;
   remoteStatus: RemoteStatus | null;
   remoteLoading: boolean;
   remoteError: string | null;
@@ -429,6 +431,7 @@ export function SettingsView({
               onUpsertServer={onUpsertMcpServer}
               onDeleteServer={onDeleteMcpServer}
               onSetServerEnabled={onSetMcpServerEnabled}
+              onApplyImport={onApplyOpencodeMcpImport}
             />
           )}
         </div>

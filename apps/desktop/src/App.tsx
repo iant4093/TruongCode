@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import {
   addPermissionRule,
+  applyOpencodeMcpImport,
   bootstrap,
   cancelTurn,
   checkUpdateFeed,
@@ -1681,6 +1682,62 @@ export function App() {
     } catch (reason) {
       const message = describeError(reason);
       pushToast('error', `Could not update the MCP server: ${message}`);
+      return message;
+    }
+  }
+
+  // Explicit OpenCode `opencode.json`/`.jsonc` MCP import (T29). The MCP panel
+  // owns the file picker + secret-free preview review; this handler applies the
+  // reviewed selection through the host's guarded write/reconnect path (the
+  // host re-reads and re-validates the file, replaces only the selected
+  // servers and refuses a running turn), then updates the overview and toasts.
+  // Returns the clean host error so the review dialog can keep it inline.
+  async function handleApplyOpencodeMcpImport(
+    path: string,
+    names: string[],
+  ): Promise<string | null> {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) {
+      const message = 'Settings are read-only right now; try again in a moment.';
+      pushToast('error', message);
+      return message;
+    }
+    if (cur.board.busy) {
+      const message = 'A turn is running — stop it before changing MCP servers.';
+      pushToast('error', message);
+      return message;
+    }
+    if (names.length === 0) {
+      return 'Select at least one MCP server to import.';
+    }
+    settingsSeqRef.current += 1;
+    try {
+      const result = await applyOpencodeMcpImport(path, names);
+      // Apply itself returns only names; refresh the overview separately (it
+      // reconnects live and reflects replaced entries) so the MCP list and
+      // config state stay in sync without the apply response carrying URLs.
+      let overview: SettingsOverview | null = null;
+      let refreshError: string | null = null;
+      try {
+        overview = await getSettingsOverview();
+      } catch (reason) {
+        refreshError = describeError(reason);
+      }
+      update((s) => ({
+        ...s,
+        settingsOverview: overview ?? s.settingsOverview,
+        settingsLoading: false,
+        settingsError: refreshError ?? (overview !== null ? null : s.settingsError),
+      }));
+      const count = result.imported.length;
+      pushToast('success', `Imported ${count} MCP ${count === 1 ? 'server' : 'servers'}.`);
+      if (refreshError !== null) {
+        pushToast('error', `Could not refresh MCP servers: ${refreshError}`);
+      }
+      return null;
+    } catch (reason) {
+      const message = describeError(reason);
+      pushToast('error', `Could not import MCP servers: ${message}`);
       return message;
     }
   }
@@ -5319,6 +5376,7 @@ export function App() {
         onUpsertMcpServer={handleUpsertMcpServer}
         onDeleteMcpServer={handleDeleteMcpServer}
         onSetMcpServerEnabled={handleSetMcpServerEnabled}
+        onApplyOpencodeMcpImport={handleApplyOpencodeMcpImport}
       />
     </div>
   );

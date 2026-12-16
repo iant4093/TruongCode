@@ -29,6 +29,7 @@ pub mod bridge;
 pub mod commands;
 pub mod dto;
 pub mod export_file;
+pub mod mcp_import;
 pub mod remote;
 pub mod session_search;
 pub mod settings;
@@ -42,20 +43,20 @@ mod tests;
 pub use app::{AppRuntime, DesktopOptions, WORKSPACE_ENV_VAR};
 pub use bridge::{EventSink, TauriEventSink, AGENT_EVENT_NAME};
 pub use commands::{
-    add_permission_rule, bootstrap, cancel_turn, compact_now, complete_setup, delete_mcp_server,
-    delete_session, export_session_json, fork_session, get_composer_menu, get_home_overview,
-    get_settings_overview, get_setup_info, list_models, list_projects, list_sessions, load_session,
-    new_session, open_session_anywhere, open_workspace, read_workspace_file,
-    remove_permission_rule, rename_session, reply_permission, search_sessions,
-    search_workspace_files, send_prompt, set_mcp_server_enabled, set_model, set_permission,
-    set_reasoning_effort, set_title_model, switch_mode, undo_snapshot, upsert_mcp_server,
-    workspace_relative_path, write_session_export,
+    add_permission_rule, apply_opencode_mcp_import, bootstrap, cancel_turn, compact_now,
+    complete_setup, delete_mcp_server, delete_session, export_session_json, fork_session,
+    get_composer_menu, get_home_overview, get_settings_overview, get_setup_info, list_models,
+    list_projects, list_sessions, load_session, new_session, open_session_anywhere, open_workspace,
+    preview_opencode_mcp_import, read_workspace_file, remove_permission_rule, rename_session,
+    reply_permission, search_sessions, search_workspace_files, send_prompt, set_mcp_server_enabled,
+    set_model, set_permission, set_reasoning_effort, set_title_model, switch_mode, undo_snapshot,
+    upsert_mcp_server, workspace_relative_path, write_session_export,
 };
 pub use dto::{
-    ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto, McpServerSettingDto, MessageDto,
-    ModelDto, PermissionPatternDto, PermissionSettingDto, ProjectDto, ReasoningVariantDto,
-    SendPromptResult, SessionDetail, SessionDto, SessionExport, SettingsOverview, UndoResult,
-    WorkspaceSnapshot,
+    ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto, McpImportApplyResult,
+    McpImportPreview, McpImportServerPreview, McpServerSettingDto, MessageDto, ModelDto,
+    PermissionPatternDto, PermissionSettingDto, ProjectDto, ReasoningVariantDto, SendPromptResult,
+    SessionDetail, SessionDto, SessionExport, SettingsOverview, UndoResult, WorkspaceSnapshot,
 };
 pub use remote::{
     build_router, remote_regenerate_pin, remote_start, remote_status, remote_stop,
@@ -190,6 +191,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             upsert_mcp_server,
             delete_mcp_server,
             set_mcp_server_enabled,
+            preview_opencode_mcp_import,
+            apply_opencode_mcp_import,
             undo_snapshot,
             new_session,
             load_session,

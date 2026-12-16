@@ -37,8 +37,12 @@ function focusable(panel: HTMLElement | null): HTMLElement[] {
   );
 }
 
-/** Shared modal keyboard behaviour: Escape cancels, Tab stays inside the panel. */
-function useDialogKeyboard(
+/**
+ * Shared modal keyboard behaviour: Escape cancels, Tab stays inside the panel.
+ * Exported so the T29 OpenCode import review/error modals share the exact same
+ * focus-trap semantics as the add/edit and remove dialogs.
+ */
+export function useDialogKeyboard(
   panelRef: RefObject<HTMLDivElement | null>,
   options: { blocked: () => boolean; onCancel: () => void },
 ) {

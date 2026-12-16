@@ -11066,3 +11066,293 @@ html[data-resolved-scheme='light'] .top-tabs-menu-sep {
     width: 34px;
   }
 }
+
+/* ------------------------------------------------- T29 OpenCode MCP import -- */
+.mcp-toolbar-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.mcp-import-server {
+  flex: none;
+  min-height: 30px;
+  padding: 5px 11px;
+}
+
+.mcp-empty-add.mcp-import-server {
+  margin-left: 6px;
+}
+
+.confirm-dialog.mcp-import-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(620px, calc(100vw - 32px));
+  max-height: min(calc(100vh - 48px), 640px);
+  overflow: hidden;
+  padding: 20px;
+}
+
+.mcp-import-dialog .mcp-dialog-heading {
+  flex: none;
+  margin-bottom: 8px;
+}
+
+.mcp-import-heading-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.mcp-import-close {
+  flex: none;
+  margin-left: auto;
+}
+
+.mcp-import-file {
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.mcp-import-desc-sep {
+  color: var(--text-muted);
+}
+
+.mcp-import-path {
+  flex: none;
+  margin: 0 0 10px;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mcp-import-file-notices {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  list-style: none;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--surface-stage);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.mcp-import-file-notices li,
+.mcp-import-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+}
+
+.mcp-import-file-notices svg,
+.mcp-import-notice svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--text-muted);
+}
+
+.mcp-import-list {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  margin: 0 -2px 4px;
+  padding: 0 2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.mcp-import-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  flex: none;
+  padding: 9px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.022);
+  cursor: pointer;
+}
+
+.mcp-import-row:hover {
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.mcp-import-row.is-selected {
+  border-color: var(--border-strong);
+}
+
+.mcp-import-row.is-disabled {
+  cursor: default;
+  opacity: 0.78;
+}
+
+.mcp-import-row.is-disabled:hover {
+  background: rgba(255, 255, 255, 0.022);
+}
+
+.mcp-import-check {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 2px 0 0;
+  accent-color: #d6d6d6;
+}
+
+.mcp-import-row-copy {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mcp-import-row-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 6px;
+}
+
+.mcp-import-name {
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.mcp-import-count {
+  font-size: 10.5px;
+}
+
+.mcp-import-row-summary {
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.mcp-import-row-keys {
+  font-size: 10.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.mcp-import-row-notices {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
+}
+
+.mcp-import-notice {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.mcp-import-notice.is-blocking {
+  color: var(--danger-text);
+}
+
+.mcp-import-empty {
+  padding: 14px 4px;
+  font-size: 12px;
+}
+
+.mcp-import-error {
+  flex: none;
+  margin-top: 8px;
+  overflow-wrap: anywhere;
+}
+
+.mcp-import-working {
+  flex: none;
+  margin: 8px 0 0;
+}
+
+.mcp-import-footer {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.mcp-import-hint {
+  flex: 1 1 160px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.mcp-import-actions {
+  margin: 0;
+  margin-left: auto;
+}
+
+.mcp-import-actions .button {
+  min-height: 32px;
+}
+
+.mcp-import-failure-icon {
+  color: var(--danger-text);
+}
+
+.mcp-import-failure-dialog .mcp-import-error {
+  margin-top: 2px;
+}
+
+html[data-resolved-scheme='light'] .mcp-import-row {
+  background: #faf9f6;
+  border-color: #e2ded5;
+}
+
+html[data-resolved-scheme='light'] .mcp-import-row:hover {
+  background: #f1eee8;
+}
+
+html[data-resolved-scheme='light'] .mcp-import-row.is-disabled:hover {
+  background: #faf9f6;
+}
+
+html[data-resolved-scheme='light'] .mcp-import-row.is-selected {
+  border-color: #b3aea3;
+}
+
+html[data-resolved-scheme='light'] .mcp-import-file-notices {
+  background: #faf9f6;
+  border-color: #e2ded5;
+}
+
+html[data-resolved-scheme='light'] .mcp-import-check {
+  accent-color: #2b2a25;
+}
+
+@media (max-width: 560px) {
+  .mcp-import-row {
+    padding: 8px;
+  }
+
+  .mcp-import-footer {
+    align-items: stretch;
+  }
+
+  .mcp-import-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}
