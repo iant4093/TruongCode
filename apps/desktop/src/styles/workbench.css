@@ -14463,11 +14463,22 @@ html[data-resolved-scheme='light'] .settings-worktree-startup-output > pre {
   padding: 2px 2px 4px 0;
 }
 
+/* T63: quiet staging status while pasted/dropped/picked images are optimized. */
+.composer-image-busy {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 2px 2px 4px 0;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
 .composer-attachment {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  max-width: 230px;
+  max-width: 280px;
   min-width: 0;
   padding: 3px 4px 3px 3px;
   border: 1px solid var(--border);
@@ -14493,7 +14504,7 @@ html[data-resolved-scheme='light'] .settings-worktree-startup-output > pre {
 }
 
 .composer-attachment-name {
-  max-width: 118px;
+  max-width: 186px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -14504,6 +14515,17 @@ html[data-resolved-scheme='light'] .settings-worktree-startup-output > pre {
 
 .composer-attachment-size {
   color: var(--text-muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* T63: `Resized 4032×3024 → 2048×1536` (or `Compressed 7.4 MB → 1.2 MB`). */
+.composer-attachment-note {
+  max-width: 186px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
 }

@@ -73,10 +73,12 @@ import {
   clipboardImageFiles,
   droppedFiles,
   formatImageSize,
+  imageOptimizationNote,
+  imageOptimizationSummary,
   removePendingImage,
   resolveImageQueueAction,
   stageImageFiles,
-  stageReadAttachments,
+  stageReadAttachmentFiles,
   transferHasFiles,
   uniqueErrors,
   type PendingImage,
@@ -344,6 +346,9 @@ function ComposerImpl({
   const plusRef = useRef<HTMLButtonElement>(null);
   const [plusOpen, setPlusOpen] = useState(false);
   const [plusBusy, setPlusBusy] = useState<PlusMenuAction | null>(null);
+  // T63: true while pasted/dropped/picked images are being read and
+  // downscaled/re-encoded before they enter the staged strip.
+  const [imageBusy, setImageBusy] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const dragDepthRef = useRef(0);
   const imageIdRef = useRef(0);
@@ -742,11 +747,14 @@ function ComposerImpl({
   /** Read browser `File`s (drop, paste, browser-preview picker) and stage them. */
   async function addImageFiles(files: readonly File[]): Promise<void> {
     if (files.length === 0 || locked) return;
+    setImageBusy(true);
     try {
       const result = await stageImageFiles(imagesRef.current, files, nextImageId);
       applyImageResult(result);
     } catch (reason) {
       onAttachError(`Could not attach the image: ${describeError(reason)}`);
+    } finally {
+      setImageBusy(false);
     }
   }
 
@@ -761,6 +769,7 @@ function ComposerImpl({
       return;
     }
     setPlusBusy('attach-image');
+    setImageBusy(true);
     try {
       const paths = await pickImageFiles();
       if (paths.length === 0) return; // cancelled: no-op
@@ -774,7 +783,9 @@ function ComposerImpl({
         }
       }
       if (read.length > 0) {
-        const result = stageReadAttachments(imagesRef.current, read, nextImageId);
+        // T63: downscale/re-encode large picker reads before staging so the
+        // send payload, SQLite row and provider upload all shrink.
+        const result = await stageReadAttachmentFiles(imagesRef.current, read, nextImageId);
         onImagesChange(result.images);
         for (const error of uniqueErrors([...readErrors, ...result.errors])) {
           onAttachError(error);
@@ -787,6 +798,7 @@ function ComposerImpl({
     } catch (reason) {
       onAttachError(`Could not attach the image: ${describeError(reason)}`);
     } finally {
+      setImageBusy(false);
       setPlusBusy(null);
     }
   }
@@ -1303,6 +1315,20 @@ function ComposerImpl({
             ))}
           </div>
         )}
+        {imageBusy && (
+          <div
+            className="composer-image-busy"
+            role="status"
+            data-testid="composer-image-busy"
+          >
+            <span className="thinking-dots" aria-hidden="true">
+              <span />
+              <span />
+              <span />
+            </span>
+            <span>Optimizing image…</span>
+          </div>
+        )}
         {images.length > 0 && (
           <div
             className="composer-attachments"
@@ -1323,6 +1349,19 @@ function ComposerImpl({
                     {image.name}
                   </span>
                   <span className="composer-attachment-size">{formatImageSize(image.size)}</span>
+                  {image.optimization && (
+                    <span
+                      className="composer-attachment-note"
+                      data-testid="composer-attachment-note"
+                      title={imageOptimizationSummary(
+                        image.optimization,
+                        image.size,
+                        image.media_type,
+                      )}
+                    >
+                      {imageOptimizationNote(image.optimization, image.size)}
+                    </span>
+                  )}
                 </span>
                 <button
                   type="button"

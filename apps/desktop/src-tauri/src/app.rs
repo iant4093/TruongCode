@@ -69,7 +69,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::attachments::{validate_attachments, AttachmentInput};
+use crate::attachments::{validate_attachments_owned, AttachmentInput};
 use crate::bridge::{
     spawn_event_bridge, BridgeHandle, EventSink, PendingPermissions, PermissionCaptureSink,
 };
@@ -438,7 +438,7 @@ impl AppRuntime {
     /// this returns as soon as the prompt is accepted. A second prompt while
     /// `busy` is refused with a clear error.
     pub async fn send_prompt(&self, prompt: &str) -> Result<SendPromptResult, String> {
-        self.send_prompt_with_attachments(prompt, &[]).await
+        self.send_prompt_with_attachments(prompt, Vec::new()).await
     }
 
     /// Start a turn for `prompt` with optional image attachments.
@@ -449,10 +449,14 @@ impl AppRuntime {
     /// [`crate::attachments`]. An empty prompt is accepted only when at least
     /// one valid image is present; a text-only call with an empty prompt keeps
     /// the existing `prompt cannot be empty` error.
+    ///
+    /// T63: takes the parsed `Vec<AttachmentInput>` by value and validates it
+    /// with [`crate::attachments::validate_attachments_owned`], so the base64
+    /// payloads are moved (not cloned) into the runner's `ImageAttachment`s.
     pub async fn send_prompt_with_attachments(
         &self,
         prompt: &str,
-        attachments: &[AttachmentInput],
+        attachments: Vec<AttachmentInput>,
     ) -> Result<SendPromptResult, String> {
         let mut state = self.inner.lock().await;
         if state.retired {
@@ -479,7 +483,7 @@ impl AppRuntime {
             Some(runtime) => Arc::clone(runtime),
             None => return Err(state.unavailable_error()),
         };
-        let images: Vec<ImageAttachment> = validate_attachments(attachments)?;
+        let images: Vec<ImageAttachment> = validate_attachments_owned(attachments)?;
         if prompt.trim().is_empty() && images.is_empty() {
             return Err("prompt cannot be empty".to_owned());
         }
